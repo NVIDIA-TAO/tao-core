@@ -1,0 +1,24 @@
+# Selection metadata for the segformer fixture; the recipe is the minimal default_config.py.
+contract_version: 1
+id: segformer
+title: SegFormer fixture
+description: Tiny test model for the semantic-segmentation task.
+tasks:
+- segmentation.semantic.v1
+data_format: semantic.class-mask
+roles:
+- model
+operations:
+- predict
+- evaluate
+- train
+- analyze
+- embed
+- mine
+- infer
+entry: pack:SegFormerPack
+requirements:
+  device: cpu
+  modules:
+  - numpy
+supports_epochs: true

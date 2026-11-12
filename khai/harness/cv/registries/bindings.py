@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The binding catalog: which model bindings the host can plan with.
 
 A binding is a model id bound to its pack and configuration (``ModelRegistry.bind``), with its
-permitted operations and worker requirements. The composition root (khai.apps; the dev host before it
+permitted operations and worker requirements. The composition root (khai-apps; the dev host before it
 exists) builds the catalog from configuration and injects it into the CV context (``CvContext``). In
 the full system the catalog follows the registry release the GPU image serves (D103). Staging reads it
 (``runner.staging``: candidates, an experiment's binding); running a revision binds the run spec's own

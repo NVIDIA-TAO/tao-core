@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """One revision's run spec: one gear's run of one teacher (``khai.core.cv.schema.RunSpec``: its
 workflow and settings, binding, starting checkpoint, staged datasets, KPI, scoring and budget), turned
 into the runner's step graph and run.
@@ -8,7 +7,7 @@ into the runner's step graph and run.
 Division of work (SDD A.4; "the plan decides what may run, the runner decides which allowed step comes
 next"): the CV agent's fine-tune loop owns the plan and its revisions and starts one gear session per
 teacher; the session stages the data and runs the revision's spec here. The runner turns the spec into
-steps (compiling its workflow config, ``khai/core/cv/workflows/<id>.yaml``), executes them as Jobs
+steps (compiling its workflow config, ``khai.core/cv/workflows/<id>.yaml``), executes them as Jobs
 through the ExecutionPort with crash-safe receipts (``engine``, ``operations``), decides each round
 from the observations (``decisions``) and reports events and a RunResult (``results``). DEFT lays out
 all allowed rounds when the run starts and the policies decide at run time (routing, KPI stop, pool
@@ -41,7 +40,7 @@ from khai.harness.cv.registries.models import BindingRequest, ModelBinding
 from khai.harness.cv.runner.cache import is_reference
 from khai.harness.cv.runner.compose import register_model
 from khai.harness.cv.runner.engine import RunLimits
-from khai.harness.cv.runner.steps import (
+from khai.harness.cv.runner.gears import (
     BoundRunner,
     Evaluation,
     RunInputs,

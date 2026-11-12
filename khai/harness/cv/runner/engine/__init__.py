@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The runner engine: ``Runner`` executes compiled graphs (``khai.core.cv.schema.StepGraph``) with
 receipts, explicit recovery and run control. Statuses, events and stop causes are
 ``khai.core.cv.vocab``'s; the graph language (output references, stop conditions) is ``graph``.

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """``auto_labeling`` method params: how the mined samples are labelled (shapes only; values:
 defaults.py
 ``methods.auto_labeling``).

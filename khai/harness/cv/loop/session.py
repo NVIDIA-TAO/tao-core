@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Configuration and the locked service session each khai.cv action runs in (``run_action``).
+"""Configuration and the locked service session each khai.op action runs in (``run_action``).
 
 The config is a JSON file; relative paths in it are resolved against the file's directory::
 
@@ -22,7 +21,7 @@ The config is a JSON file; relative paths in it are resolved against the file's 
 scripted backends; ``production`` runs the Data Gear and the Model Gear as sessions on the workflow
 runner (``DataGearSessions``, ``ModelGearSessions``). Production needs ``data_gear``::
 
-    "data_gear": {"root": "gears", "khai_op": ["/opt/khai-cv/.venv/bin/khai-op"], "gpus": 1}
+    "data_gear": {"root": "gears", "khai_op": ["/opt/khai.op/.venv/bin/khai-op"], "gpus": 1}
 
 ``root`` holds both gears' sessions, the runner workspace (its artifact cache holds the site's
 checkpoints and every model the gears produce) and the local Jobs; ``khai_op`` is the command the
@@ -131,9 +130,9 @@ class SessionConfig:
     @classmethod
     def load(cls, path: Path) -> "SessionConfig":
         if not path.is_file():
-            raise ValidationError("invalid_config", f"No khai-cv config at {path}", {"path": str(path)})
-        raw = read_json(path, "khai-cv config")
-        require_schema(CONFIG_SCHEMA, raw, "invalid_config", "The khai-cv config is invalid")
+            raise ValidationError("invalid_config", f"No khai.op config at {path}", {"path": str(path)})
+        raw = read_json(path, "khai.op config")
+        require_schema(CONFIG_SCHEMA, raw, "invalid_config", "The khai.op config is invalid")
         root = path.parent
         execution = raw["execution"]
         return cls(
@@ -176,7 +175,7 @@ def service_session(config: SessionConfig, owner: str) -> Iterator[CvService]:
 
 
 def load_site(path: Path) -> CvContext:
-    """The site a khai.cv config names: its bindings over the built-in models and the CV defaults
+    """The site a khai.op config names: its bindings over the built-in models and the CV defaults
     with the site's overrides; ``invalid_config`` for a malformed file, ``invalid_binding`` for a
     malformed binding.
     """

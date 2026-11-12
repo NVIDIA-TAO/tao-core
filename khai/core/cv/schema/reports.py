@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Reports the runner produces (written to ``runs/<id>/reports/<name>.json``; the host runner names them).
 
 * GapReport          per evaluation round: ranked, evidence-backed failures on the proxy set (packs gap
@@ -183,6 +182,7 @@ class RunResult(OpenDocument):
     manifest: Optional[Ref] = None
     root_cause: Optional[Ref] = None
     outcome: Optional[Branch] = None
+    hyperparameters: Optional[Object] = None  # an HPO run's winning tuned values (flat dot path -> value)
     usage: Optional[Object] = None
     error: Optional[Object] = None
 

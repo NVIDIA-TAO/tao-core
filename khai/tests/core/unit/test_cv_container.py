@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""The CV operation container contract v2: the request, progress, failure and describe documents."""
+"""The CV operation container contract: the request, progress, failure and describe documents."""
 
 import pytest
 
@@ -35,8 +34,8 @@ REQUEST = {
 }
 
 
-def test_contract_two_lists_idle_beside_run_check_and_describe():
-    assert container.CONTRACT_VERSION == 2
+def test_contract_lists_idle_beside_run_check_and_describe():
+    assert container.CONTRACT_VERSION == 1
     assert list(VERBS) == ["run", "idle", "check", "describe"]
     assert WORKER_OPTIONS[WorkerVerb.IDLE] == ("heartbeat",)
     assert set(container.EXIT_CODES) == set(Exit)
@@ -75,7 +74,7 @@ def test_a_failure_names_its_status_and_contract():
     with pytest.raises(ValueError):
         JobFailure.parse({**failure.to_json(), "status": "succeeded"})
     with pytest.raises(ValueError):
-        JobFailure.parse({**failure.to_json(), "container_contract": 1})
+        JobFailure.parse({**failure.to_json(), "container_contract": 2})
 
 
 def test_a_progress_line_keeps_counts_non_negative():
@@ -86,7 +85,7 @@ def test_a_progress_line_keeps_counts_non_negative():
 
 
 def test_describe_requires_every_contract_verb():
-    document = {"container_contract": 2, "domain": "cv", "entrypoint": "khai-op", "version": "1"}
+    document = {"container_contract": 1, "domain": "cv", "entrypoint": "khai-op", "version": "1"}
     document["verbs"] = VERBS
     assert Describe.parse(document).operations == {}
     with pytest.raises(ValueError, match="idle"):

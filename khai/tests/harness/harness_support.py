@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Shared fixtures: a site (bindings over built-in catalog models), a TaskSpec (a CV request), a
 scenario and a controllable clock."""
 
 import copy
 import itertools
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,10 @@ from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.schema import digest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# ``fixture_models`` resolves as a top-level package through the ``sys.path`` entry above; the
+# ``khai.config`` declaration that names it is scoped by ``tests/harness/conftest.py``.
 
 PROFILE = "segmentation.semantic.v1"
 EXECUTOR = "executor-1"
@@ -93,7 +97,7 @@ def scenario(**changes: Any) -> dict[str, Any]:
 
 
 def write_site(path: Path) -> Path:
-    """The fixture site as a khai.cv config's ``site`` file."""
+    """The fixture site as a khai.op config's ``site`` file."""
     path.write_text(json.dumps({"bindings": BINDINGS}))
     return path
 

@@ -1,4 +1,4 @@
-# Vision encoder evaluated by retrieval: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/embedding/retrieval/
+# Vision encoder evaluated by retrieval: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/embedding/retrieval/
 id: embedding.retrieval.v1
 category: embedding
 title: Vision encoder evaluated by retrieval

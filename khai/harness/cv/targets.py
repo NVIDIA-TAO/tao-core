@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The targets an agent judges a gear stage against, derived from a plan revision's gears.
 
 A revision's ``kpi`` is the request's KPI (``khai.core.cv.kpi``): objectives plus guards. The first

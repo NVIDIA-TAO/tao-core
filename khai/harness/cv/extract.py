@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Report extraction: the small stage outcome the CV agent judges from.
 
 Values are copied from the job results, never computed or compared with the targets. Target

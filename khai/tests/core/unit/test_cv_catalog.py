@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """CV catalog data, predefined gear workflows, schemas, requests and defaults."""
 
 import json
@@ -12,23 +11,33 @@ from jsonschema import Draft202012Validator
 
 import khai.core.cv
 from khai.core.cv.defaults import default_method, load, method_params
+from khai.core.cv.request import normalize
 from khai.core.cv.schema import (
     KINDS,
     SCHEMAS,
+    Agreement,
     MethodInfo,
     MethodSpec,
     PlanRevision,
     Request,
-    Workflow,
+    RunModel,
+    RunResult,
     WorkflowRef,
     export_schemas,
     kind_schemas,
-    normalize,
     run_digest,
 )
+from khai.core.cv.schema.components import TrainRequest, TrialProposal, TrialProposalRequest
 from khai.core.cv.schema.methods import PARAMS
-from khai.core.cv.vocab import ComponentKind, TaskCategory
-from khai.core.cv.workflows.definitions import predefined_workflows, settings_schema, workflow_names
+from khai.core.cv.validation import json_schema
+from khai.core.cv.vocab import ComponentKind, Gear, TaskCategory
+from khai.core.cv.workflows.definitions import (
+    check_workflow,
+    predefined_workflows,
+    settings_schema,
+    workflow_gear,
+    workflow_names,
+)
 from khai.core.cv.workflows.steps import step_gives, step_needs, step_roles, steps
 
 LOOP = {
@@ -64,16 +73,6 @@ def test_every_task_profile_is_valid_and_filed_by_category(catalog_tasks):
         assert all("." in kind for kind in profile.gap_analysis.failure_kinds)
 
 
-def test_every_model_manifest_satisfies_its_schema_and_tasks_exist(catalog_manifests, catalog_tasks):
-    tasks = {profile.id: profile for profile in catalog_tasks.values()}
-    assert len({row["id"] for row in catalog_manifests.values()}) == len(catalog_manifests)
-    for folder, manifest in catalog_manifests.items():
-        assert manifest["id"].replace("-", "_") == folder
-        Draft202012Validator(manifest["config_schema"]).validate(manifest["defaults"])
-        assert set(manifest["tasks"]) <= set(tasks)
-        assert manifest["data_format"] in {tasks[task].annotation.data_format for task in manifest["tasks"]}
-
-
 def test_steps_name_known_kinds_and_valid_option_schemas():
     for name, step in steps().items():
         assert step.kind in {kind.value for kind in KINDS}
@@ -82,7 +81,7 @@ def test_steps_name_known_kinds_and_valid_option_schemas():
 
 def test_predefined_workflows_are_the_gear_workflows_at_version_1():
     workflows = predefined_workflows()
-    assert sorted(workflows) == ["compress", "deft", "deft_mining", "evaluate", "train"]
+    assert sorted(workflows) == ["compress", "deft", "deft_mining", "evaluate", "hpo", "train"]
     assert {workflow["version"] for workflow in workflows.values()} == {1}
     assert all("stages" not in workflow for workflow in workflows.values())
     assert workflow_names()["evaluation"] == "evaluate"
@@ -131,7 +130,7 @@ def test_deft_is_the_data_gear_loop_ending_with_the_checker():
         "check",
     ]
     assert deft["baseline"][-1]["step"] == "check"
-    assert {steps()[step["step"]].gear for step in deft["round"]} == {"data_gear"}
+    assert workflow_gear(deft) == Gear.DATA_GEAR
 
 
 def test_compress_is_one_model_gear_loop():
@@ -141,8 +140,37 @@ def test_compress_is_one_model_gear_loop():
     assert [step["step"] for step in compress["final"]][-1] == "student_eval"
 
 
+def test_a_steps_gear_is_the_file_it_is_declared_in():
+    assert {steps()[name].gear for name in ("evaluate", "predict", "train", "keep_best")} == {None}
+    assert {steps()[name].gear for name in ("mine", "check", "auto_label")} == {Gear.DATA_GEAR}
+    assert {steps()[name].gear for name in ("distill", "compile", "fit")} == {Gear.MODEL_GEAR}
+
+
+def test_a_workflow_uses_the_steps_of_one_gear_plus_the_common_ones():
+    assert workflow_gear(LOOP) is None
+    mined = {**LOOP, "round": [{"step": "train", "data": "training"}, {"step": "check_pool"}]}
+    assert workflow_gear(mined) == Gear.DATA_GEAR
+    for extra in ("search_student", "compile", "keep_pareto"):
+        with pytest.raises(ValueError, match="mix"):
+            check_workflow({**LOOP, "round": [{"step": "check_pool"}, {"step": extra}]})
+
+
+def test_a_predefined_workflows_gear_is_its_folder():
+    assert workflow_gear(predefined_workflows()["deft"]) == Gear.DATA_GEAR
+    assert workflow_gear(predefined_workflows()["compress"]) == Gear.MODEL_GEAR
+    assert workflow_gear(predefined_workflows()["hpo"]) == Gear.HPO_GEAR
+    assert {workflow_gear(predefined_workflows()[name]) for name in ("train", "evaluate")} == {None}
+
+
+def test_defaults_name_a_workflow_of_each_gear():
+    with pytest.raises(ValueError, match="model_gear"):
+        load({"planner": {"workflows": {"model_gear": "deft"}}})
+    with pytest.raises(ValueError, match="data_gear"):
+        load({"planner": {"workflows": {"data_gear": "train"}}})
+
+
 def test_a_config_is_checked_against_the_catalog():
-    Workflow.check(LOOP)
+    check_workflow(LOOP)
     cases = {
         "unknown option": {**LOOP, "baseline": [{"step": "evaluate", "colour": "red"}]},
         "undeclared setting": {**LOOP, "rounds": {"$setting": "m"}},
@@ -160,7 +188,7 @@ def test_a_config_is_checked_against_the_catalog():
     }
     for case, config in cases.items():
         with pytest.raises(ValueError):
-            Workflow.check(config)
+            check_workflow(config)
 
 
 @pytest.mark.parametrize(
@@ -181,17 +209,17 @@ def test_a_config_is_checked_against_the_catalog():
 )
 def test_malformed_or_type_incompatible_settings_are_rejected(settings, required):
     with pytest.raises(ValueError, match="setting"):
-        Workflow.check({**LOOP, "settings": settings, "required_settings": required})
+        check_workflow({**LOOP, "settings": settings, "required_settings": required})
 
 
 def test_a_setting_must_fit_the_step_options_that_refer_to_it():
     train = {"step": "train", "data": "training", "epochs": {"$setting": "e"}}
-    Workflow.check(
+    check_workflow(
         {**LOOP, "settings": {**LOOP["settings"], "e": {"type": "integer", "default": 2}}, "round": [train]}
     )
     for spec in ({"type": "string"}, {"type": "integer", "default": 0}, {"$type": "role"}):
         with pytest.raises(ValueError, match="setting e"):
-            Workflow.check({**LOOP, "settings": {**LOOP["settings"], "e": spec}, "round": [train]})
+            check_workflow({**LOOP, "settings": {**LOOP["settings"], "e": spec}, "round": [train]})
 
 
 def test_the_gate_and_final_parts_wire_slots_in_order():
@@ -204,9 +232,9 @@ def test_the_gate_and_final_parts_wire_slots_in_order():
             {"step": "evaluate", "id": "again", "of": "candidate"},
         ],
     }
-    Workflow.check(config)
+    check_workflow(config)
     with pytest.raises(ValueError, match="needs"):
-        Workflow.check({**config, "gate": [{"step": "keep_best"}]})
+        check_workflow({**config, "gate": [{"step": "keep_best"}]})
 
 
 def test_optional_and_named_slots_resolve_against_the_options():
@@ -365,8 +393,16 @@ def test_request_blocks_roles_and_limits_are_enforced():
 
 def test_defaults_name_a_workflow_per_gear_and_split_budgets_per_gear():
     defaults = load()
-    assert defaults["planner"]["workflows"] == {"data_gear": "deft_mining", "model_gear": "compress"}
-    assert set(defaults["planner"]["deployment"]["budget_splits"]) == {"data_gear", "model_gear"}
+    assert defaults["planner"]["workflows"] == {
+        "data_gear": "deft_mining",
+        "model_gear": "compress",
+        "hpo_gear": "hpo",
+    }
+    assert set(defaults["planner"]["deployment"]["budget_splits"]) == {
+        "data_gear",
+        "model_gear",
+        "hpo_gear",
+    }
     assert "workflow_stages" not in defaults["limits"]
     defaults["planner"]["selection"]["k"] = 99
     assert load()["planner"]["selection"]["k"] == 3
@@ -432,3 +468,109 @@ def test_coco_area_ranges_grow_and_only_the_last_is_unbounded():
     for ranges in ({"small": None, "large": 10}, {"small": 10, "large": 5}, {"small": 0}):
         with pytest.raises(ValueError):
             load({"packs": {"scoring": {"coco": {**coco, "area_ranges": ranges}}}})
+
+
+# ---- HPO gear -----------------------------------------------------------------------------------------
+def test_hpo_is_the_hpo_gear_workflow():
+    hpo = predefined_workflows()["hpo"]
+    assert workflow_gear(hpo) == Gear.HPO_GEAR
+    assert [step["step"] for step in hpo["round"]] == [
+        "propose_trial",
+        "train",
+        "evaluate",
+        "keep_best",
+    ]
+    assert hpo["round"][1]["tuning"] == "hyperparameters"
+    assert hpo["round_failures"] == {"max": {"$setting": "max_failed_trials"}}
+    Draft202012Validator.check_schema(settings_schema(hpo))
+
+
+def test_a_slot_placeholder_is_the_named_options_slot_or_omitted_when_null():
+    step = {"step": "train", "data": "training"}
+    assert step_needs(step) == ["checkpoint"]
+    assert step_needs({**step, "of": "start"}) == ["start"]
+    assert step_needs({**step, "tuning": "hyperparameters"}) == ["checkpoint", "hyperparameters"]
+    assert step_needs({**step, "of": "start", "tuning": "hyperparameters"}) == [
+        "start",
+        "hyperparameters",
+    ]
+
+
+def test_round_failures_max_is_an_integer_or_a_declared_integer_setting():
+    config = {
+        **LOOP,
+        "settings": {**LOOP["settings"], "m": {"type": "integer", "default": 2}},
+    }
+    check_workflow({**config, "round_failures": {"max": 2}})
+    check_workflow({**config, "round_failures": {"max": {"$setting": "m"}}})
+    for bad in (
+        {"max": -1},
+        {"max": {"$setting": "undeclared"}},
+        {"max": {"$setting": "n"}},
+    ):
+        with pytest.raises(ValueError):
+            check_workflow(
+                {
+                    **config,
+                    "settings": {**config["settings"], "n": {"type": "string"}},
+                    "round_failures": bad,
+                }
+            )
+
+
+def test_the_trial_proposer_contract():
+    assert KINDS[ComponentKind.TRIAL_PROPOSER] == (TrialProposalRequest, TrialProposal)
+    request = {
+        "schema_version": 1,
+        "model": "siglip2",
+        "space": {"params": {"train.lr": {"low": 1e-6, "high": 1e-3, "type": "number"}}},
+        "method": "random",
+        "seed": 0,
+        "trial": 1,
+        "trials": 8,
+        "default_first": True,
+        "base_config": {},
+        "grid_points": 3,
+        "sample_attempts": 20,
+        "history": [{"hyperparameters": {"train.lr": 1e-4}, "evaluation": {"metrics": {}}}],
+    }
+    TrialProposalRequest.check(request)
+    TrialProposal.check(
+        {"schema_version": 1, "trial": 1, "hyperparameters": {}, "default": True, "attempts": 1}
+    )
+    Draft202012Validator.check_schema(json_schema(TrialProposalRequest))
+    Draft202012Validator.check_schema(json_schema(TrialProposal))
+    with pytest.raises(ValueError):
+        TrialProposalRequest.check({**request, "method": "anneal"})
+
+
+def test_a_train_request_and_run_result_may_carry_tuned_values():
+    train = {
+        "schema_version": 1,
+        "checkpoint": {"uri": "/c", "sha256": "a" * 64, "schema": "model-checkpoint"},
+        "validation": {"uri": "/v", "sha256": "b" * 64, "schema": "dataset"},
+        "training": {"uri": "/t", "sha256": "c" * 64, "schema": "dataset"},
+        "hyperparameters": {"train.lr": 0.001},
+    }
+    TrainRequest.check(train)
+    result = {
+        "schema_version": 1,
+        "run_id": "run_1",
+        "status": "succeeded",
+        "kpi_status": "met",
+        "outcome": "stop",
+        "hyperparameters": {"train.lr": 0.001},
+    }
+    RunResult.check(result)
+
+
+def test_a_run_models_config_carries_tuned_values_into_a_revision():
+    RunModel.check({"binding": "b", "config": {"train.lr": 0.001}})
+    agreement = {
+        "workflow": "hpo",
+        "gear": "hpo_gear",
+        "model": {"binding": "segformer", "config": {"train.lr": 0.001}},
+        "candidates": ["segformer"],
+        "budget": {"gpu_hours": 4},
+    }
+    Agreement.check(agreement)

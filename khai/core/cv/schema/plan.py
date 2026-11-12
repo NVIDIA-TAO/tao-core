@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Run spec and plan revisions (``khai.cv.run-spec.v1`` / ``khai.cv.plan.v1``).
 
 A plan is revision 1 (the full base: its ``goal`` and ``agreement``) plus later revisions that store only
@@ -38,7 +37,7 @@ Scoring = dict[str, Object]
 
 
 class Pins(Document):
-    """What a run spec or plan is pinned to: the khai.cv version, the GPU image, the pack source, the registry
+    """What a run spec or plan is pinned to: the khai.op version, the GPU image, the pack source, the registry
     release and the policy version.
     """
 
@@ -86,10 +85,15 @@ class RunSpec(Document):
 
 
 class RunModel(Document):
-    """The model a revision runs: a site binding and its starting checkpoint (None: the binding's own)."""
+    """The model a revision runs: a site binding and its starting checkpoint (None: the binding's own).
+    ``config``: nested model-config overrides passed to the binding (the same shape as
+    ``RunSpec.model.config``); an HPO run's flat ``hyperparameters`` become it through
+    ``config.tuning.as_config``.
+    """
 
     binding: Text
     checkpoint: Optional[Ref] = None
+    config: Optional[Object] = None
 
 
 class Goal(Document):

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Staging: what a gear session does with its request's data before its revision's run spec runs.
 
 * ``stage_datasets``: each role's location becomes a content-addressed snapshot reference (a ``probe``

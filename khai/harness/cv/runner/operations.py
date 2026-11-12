@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Operations: the one place the host turns work into Jobs (contract v2, ``khai.core.cv.container``); the
+"""Operations: the one place the host turns work into Jobs (contract, ``khai.core.cv.container``); the
 planner runs none.
 
 Every step that touches data or a model, and every planning-time dataset read, is one Job whose

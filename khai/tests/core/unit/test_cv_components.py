@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Component request contracts enforce what they document, in the model and in the published JSON Schema."""
 
 import pytest
@@ -44,7 +43,7 @@ def test_a_train_request_needs_exactly_one_source(request_):
 
 
 def test_a_pack_manifest_names_its_tasks_and_has_no_legacy_task_profile(catalog_manifests):
-    manifest = catalog_manifests["segformer"]
+    manifest = catalog_manifests["probe_model"]
     PackManifest.check(manifest)
     single = {key: value for key, value in manifest.items() if key != "tasks"}
     for invalid in (

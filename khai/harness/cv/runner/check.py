@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Whether an operation image speaks this host's contracts, before any Job is sent to it.
 
 ``check_image`` compares the image's container contract and CV contract major versions (from its
@@ -23,7 +22,7 @@ from khai.core.cv.schema import CONTRACT_VERSION as CV_CONTRACT
 # ``capabilities.versions`` of its ``khai-op describe`` document.
 DESCRIBED_CONTRACT, VERSIONS = "container_contract", "versions"
 IMAGE_REMEDIATION = (
-    "Use an operation image built from this host's khai sources (rebuild or pull it): its "
+    "Use an operation image built from this host's khai.op and khai.core (rebuild or pull it): its "
     "container contract and CV contract major versions must equal the host's"
 )
 
@@ -54,7 +53,7 @@ class ImageVersions:
 
     container_contract: Any
     cv_contract: Any
-    khai_core: Any
+    core_version: Any
 
     @classmethod
     def of(cls, image: Mapping[str, Any]) -> "ImageVersions":
@@ -72,7 +71,7 @@ class ImageVersions:
         """The three versions on one line."""
         return (
             f"container contract {self.container_contract}, CV contract {self.cv_contract}, "
-            f"khai-core {self.khai_core}"
+            f"khai.core {self.core_version}"
         )
 
 

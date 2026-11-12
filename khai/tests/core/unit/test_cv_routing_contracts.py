@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Routing contracts the DEFT runner uses: the paths a routing decision may choose, the route step's
 routed_kinds, the plan limits a revision may change, and no decision answers among the run files."""
 

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """``augment`` method params: generative augmentations chosen from root-cause findings (shapes only; values:
 defaults.py ``methods.augment``).
 """

@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Runner graph execution: validation, receipts, recovery, control, review and the wall-time budget."""
 
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 from harness_cv_support import SIMPLE, deft_runner, local_defaults, revision_operations
 
+from khai.core.cv.container import JobState, JobStatus
 from khai.core.cv.schema import ComponentSchemas
 from khai.core.errors import KhaiError
 from khai.harness.cv.runner import (
@@ -27,12 +29,19 @@ from khai.harness.cv.runner import (
     output_of,
 )
 from khai.harness.cv.runner.engine import RunLimits, RunnerOptions
-from khai.harness.cv.runner.local import local_ports
-from khai.harness.cv.runner.operations import Job
+from khai.harness.cv.runner.gears import BoundRunner
+from khai.harness.cv.runner.local import LOG_TAIL_LINES, LocalOperations, local_ports
+from khai.harness.cv.runner.operations import OPERATIONS_DIR, Job, OperationClient, OperationPorts
 from khai.harness.cv.runner.run_spec import no_gain_patience, run_revision
-from khai.harness.cv.runner.steps import BoundRunner
-from khai.harness.cv.runner.workspace import WorkspaceProviders as LocalProviders
-from khai.harness.cv.runner.workspace import WorkspaceRunStore as SQLiteRunStore
+from khai.harness.cv.runner.workspace import (
+    WorkspaceProviders,
+)
+from khai.harness.cv.runner.workspace import (
+    WorkspaceProviders as LocalProviders,
+)
+from khai.harness.cv.runner.workspace import (
+    WorkspaceRunStore as SQLiteRunStore,
+)
 
 # A Job that only records its process id and sleeps: what a long GPU operation looks like to the runner.
 SLEEPER_PAYLOAD = {
@@ -526,10 +535,6 @@ class RetrySubmissionTests(RuntimeControlTests):
     """
 
     def test_a_retried_step_submits_a_new_job(self):
-        from khai.core.cv.container import JobState, JobStatus
-        from khai.harness.cv.runner.operations import OperationPorts
-        from khai.harness.cv.runner.workspace import WorkspaceProviders
-
         submitted = []
 
         class Execution:
@@ -582,12 +587,6 @@ class AbandonedCancelTests(RuntimeControlTests):
 
     def _abandoned(self, status):
         """A run whose first step is RUNNING with one live Job ``job-1`` on the fake backend."""
-        import json
-
-        from khai.core.cv.container import JobState, JobStatus
-        from khai.harness.cv.runner.operations import OPERATIONS_DIR, OperationPorts
-        from khai.harness.cv.runner.workspace import WorkspaceProviders
-
         jobs = {"job-1": status}
 
         class Execution:
@@ -633,8 +632,6 @@ class AbandonedCancelTests(RuntimeControlTests):
         return runner, key, jobs
 
     def test_cancel_waits_for_the_jobs_terminal_state_before_cancelling_the_run(self):
-        from khai.core.cv.container import JobState, JobStatus
-
         runner, key, jobs = self._abandoned(JobStatus(JobState.RUNNING))
         tuned = local_defaults()
         tuned["runner"]["engine"]["terminate_grace_s"] = 0.01
@@ -655,18 +652,14 @@ class LocalBackendHardeningTests(unittest.TestCase):
     submission, not its wait.
     """
 
-    @unittest.skipUnless(hasattr(__import__("os"), "killpg"), "POSIX only")
+    @unittest.skipUnless(hasattr(os, "killpg"), "POSIX only")
     def test_stop_kills_the_jobs_child_processes(self):
-        import os
-
-        from khai.harness.cv.runner.local import LocalOperations
-
         with tempfile.TemporaryDirectory() as root:
             local = LocalOperations(root)
             folder = local.folder("j1")
             folder.mkdir(parents=True)
             child = Path(root) / "child.pid"
-            parent = __import__("subprocess").Popen(
+            parent = subprocess.Popen(
                 [
                     sys.executable,
                     "-c",
@@ -689,9 +682,6 @@ class LocalBackendHardeningTests(unittest.TestCase):
                 os.kill(pid, 0)
 
     def test_a_failed_process_reports_its_last_output_with_secrets_masked(self):
-        from khai.core.cv.container import JobState
-        from khai.harness.cv.runner.local import LOG_TAIL_LINES, LocalOperations
-
         script = (
             "import sys;"
             "[print('noise', n, flush=True) for n in range(40)];"
@@ -717,10 +707,6 @@ class LocalBackendHardeningTests(unittest.TestCase):
             self.assertNotIn(secret, status.error)
 
     def test_a_reattached_job_times_out_from_its_submission(self):
-        from khai.core.cv.container import JobState, JobStatus
-        from khai.harness.cv.runner.operations import OperationClient, OperationPorts
-        from khai.harness.cv.runner.workspace import WorkspaceProviders
-
         cancelled = []
 
         class Execution:

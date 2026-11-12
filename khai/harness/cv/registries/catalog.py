@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV catalog: a generated view of the site's bindings and the model, task and workflow registries.
 
 ``entries``: one row per site binding, model spec, task profile and workflow (what the planner's

@@ -1,33 +1,42 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Field types the CV document models share, ``Budget`` and ``CacheRef``.
+"""Field types the CV document models share, ``Budget``, ``CacheRef`` and the workflow setting
+documents (``SettingRef``, ``Deployment``, ``SearchSpace``, ``SelectionPolicy``) that
+``schema.workflow`` and ``workflows.steps`` both name.
 
 ``CacheRef`` is the unpublished, content-addressed reference CV components exchange inside a run (a local
 cache object named by its sha256). A published object is a khai.core ``ArtifactRef``
 (``khai.core.contracts.artifacts``).
 """
 
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from khai.core.cv.document import Document, OpenDocument, Versioned, first_error
+from khai.core.cv.vocab import Precision, Runtime, SearchMethod
 
 __all__ = [
     "Budget",
     "CacheRef",
     "Count",
+    "Deployment",
     "Document",
     "Fraction",
+    "HyperparameterSpace",
     "Identifier",
     "Metrics",
     "NonNegativeFloat",
     "Object",
     "OpenDocument",
+    "ParamRange",
     "Positive",
     "PositiveFloat",
     "Ref",
+    "SearchSpace",
+    "SelectionPolicy",
+    "SETTING_KEY",
+    "SettingRef",
     "Sha256",
     "Similarity",
     "Text",
@@ -68,3 +77,82 @@ class CacheRef(Document):
 
 
 Ref = CacheRef
+
+
+SETTING_KEY = "$setting"  # the one key of a setting reference
+
+
+class SettingRef(Document):
+    """``{$setting: name}``: the value of a workflow setting (or its default)."""
+
+    setting: Text = Field(alias=SETTING_KEY)
+
+
+class Deployment(Document):
+    """Where the deployable model runs (a request's ``deployment`` block); latency / memory limits are KPI
+    guards.
+    """
+
+    device: Text
+    runtime: Runtime
+    precision: Optional[Precision] = None
+    batch: Optional[int] = Field(None, ge=1)
+
+
+class SearchSpace(Document):
+    """What the NAS controller may search. ``catalog``: ``candidates`` (catalog model / variant ids; default:
+    the smaller members of the teacher's family). ``weight_sharing`` / ``agentic`` need ``experimental:
+    true``.
+    """
+
+    method: SearchMethod
+    candidates: Optional[list[Text]] = None
+    options: Optional[Object] = None
+    experimental: Optional[bool] = None
+
+
+class SelectionPolicy(Document):
+    """How mining picks pool samples near the failures (embedding neighbours in one pinned space).
+    ``embedding_space`` left out: the one space the proxy and the pool rows carry, pinned when the plan is
+    compiled.
+    """
+
+    embedding_space: Optional[Text] = None
+    top_k: int = Field(ge=1)
+    max_samples: int = Field(ge=1)
+    similarity_threshold: float = Field(ge=-1, le=1)
+
+
+class ParamRange(Document):
+    """The search domain of one tunable config field: ``low``/``high`` (linear or ``log``-scaled, quantized
+    by ``step``) or explicit ``choices``; ``type`` is filled when the range is resolved against the model's
+    config schema.
+    """
+
+    low: Optional[float] = None
+    high: Optional[float] = None
+    scale: Literal["linear", "log"] = "linear"
+    step: Optional[float] = None
+    choices: Optional[tuple] = None
+    type: Optional[Literal["number", "integer", "string", "boolean"]] = None
+
+    @model_validator(mode="after")
+    def _a_range(self) -> "ParamRange":
+        """``low`` and ``high`` together, or ``choices``; ``ValueError`` otherwise."""
+        ranged = self.low is not None or self.high is not None
+        if ranged != (self.low is not None and self.high is not None) or (
+            not ranged and not self.choices
+        ):
+            raise ValueError("a param range needs low and high together, or choices")
+        return self
+
+
+class HyperparameterSpace(Document):
+    """A workflow's hyperparameter search space: the model's default search space plus these changes — a
+    ``ParamRange`` adds or narrows a param, ``null`` removes one. ``grid_points``/``sample_attempts`` bound
+    a grid's fan-out and random sampling.
+    """
+
+    params: dict[Text, Optional[ParamRange]] = Field(min_length=1)
+    grid_points: Optional[int] = Field(None, ge=2)
+    sample_attempts: Optional[int] = Field(None, ge=1)

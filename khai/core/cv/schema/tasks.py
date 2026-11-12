@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Task profiles (``khai.cv.task.v1``): what one CV task is, shared by the planner and every model of the
 task.
 
-Shapes here; values are data, one file per task in ``khai/core/cv/catalog/tasks/<category>/<name>.yaml``.
-Consumers load and validate these documents. The scoring and gap-analysis code is khai.cv's
-(``khai/cv/tasks/<category>/<name>/``); it reads its numbers from the profile and holds none.
+Shapes here; values are data, one file per task in ``khai.core/cv/catalog/tasks/<category>/<name>.yaml``.
+Consumers load and validate these documents. The scoring and gap-analysis code is khai.op's
+(``khai.op/tasks/<category>/<name>/``); it reads its numbers from the profile and holds none.
 """
 
 from typing import Optional

@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV vocabulary: every closed set of names the CV contracts, the planner, the runner and the packs
 agree on.
 
 Each set is defined once, here, as an ``Enum`` whose members are their wire strings (``Role.PROXY ==
-"proxy"``). The schema models (``khai.core.cv.schema``) type their fields with these enums, and khai.cv code
+"proxy"``). The schema models (``khai.core.cv.schema``) type their fields with these enums, and khai.op code
 compares against the members instead of writing the strings. Open catalogs that grow without code (step types)
-are data in ``khai/core/cv/catalog/`` and ``khai/core/cv/workflows/``; tunable values are in
-``khai/core/cv/defaults.py``.
+are data in ``khai.core/cv/catalog/`` and ``khai.core/cv/workflows/``; tunable values are in
+``khai.core/cv/defaults.py``.
 """
 
 from enum import Enum
@@ -65,7 +64,7 @@ class TransferMode(Name):
 
 
 class ArtifactSchema(Name):
-    """Content types of the objects khai.cv stores (``CacheRef.schema``; ``ArtifactRef.kind`` once
+    """Content types of the objects khai.op stores (``CacheRef.schema``; ``ArtifactRef.kind`` once
     published).
     """
 
@@ -93,6 +92,7 @@ class Slot(Name):
     """
 
     CHECKPOINT = "checkpoint"
+    START = "start"  # the revision's starting weights (every round may train from them)
     CANDIDATE = "candidate"
     EVALUATION = "evaluation"
     ACCEPTED = "accepted"  # the evaluation the KPI compares against (set after the baseline)
@@ -104,6 +104,7 @@ class Slot(Name):
     STUDENT = "student"
     SCORES = "scores"
     ENGINE = "engine"
+    HYPERPARAMETERS = "hyperparameters"  # a trial's proposed config values (flat dot path -> value)
 
 
 class Part(Name):
@@ -162,7 +163,7 @@ class Orientation(Name):
 # ---- model-architecture gear -------------------------------------------------------------------------------
 class Module(Name):
     """A gear's building block. Each module has many interchangeable methods, chosen by name
-    (``schema.MethodSpec``); packs implement one file per method (``khai/cv/<gear>_gear/<module>/``),
+    (``schema.MethodSpec``); packs implement one file per method (``khai.op/<gear>_gear/<module>/``),
     the host (khai.harness) chooses among them.
     """
 
@@ -260,7 +261,7 @@ TASK_CATEGORY_TITLES = {
 
 
 class DataLayout(Name):
-    """The layout a dataset location is detected as (``khai.cv.core.datasets.probe``)."""
+    """The layout a dataset location is detected as (the data stack's ``probe`` service)."""
 
     KHAI = "khai"  # annotations.jsonl + images/ (the packs' prepared format)
     COCO = "coco"  # a JSON with images, annotations and categories
@@ -291,6 +292,13 @@ class QuantizedPrecision(Name):
     INT8 = "int8"
     FP8 = "fp8"
     FP16 = "fp16"
+
+
+class HpoMethod(Name):
+    """How the trial proposer draws a trial's hyperparameters (HPO gear)."""
+
+    RANDOM = "random"
+    GRID = "grid"
 
 
 class SearchMethod(Name):
@@ -351,7 +359,7 @@ class BudgetPart(Name):
     """The parts of one revision's run a GPU budget is split across."""
 
     TEACHER = "teacher"  # the data gear: improving the teacher
-    SEARCH = "search"  # the NAS controller's candidates
+    SEARCH = "search"  # the NAS controller's students or the HPO proposer's trials
     DISTILL = "distill"  # the full distillation of the chosen student
     RESERVE = "reserve"  # retries and the final benchmark
 
@@ -402,9 +410,10 @@ class Operation(Name):
     CHECK_EMBEDDINGS = "check_embeddings"
 
 
-# The gear module whose methods serve an operation (``khai/cv/<gear>_gear/<module>/``). Operations not listed
-# are the bound model's own (predict, evaluate, train, embed, infer, export) or a dataset service (probe, profile,
-# snapshot, check_*).
+# The gear module whose methods serve an operation (``khai.op/<gear>_gear/<module>/``).
+# Operations not listed
+# are the bound model's own (predict, evaluate, train, embed, infer, export) or a dataset service (probe,
+# profile, snapshot, check_*).
 OPERATION_MODULE = {
     Operation.ANALYZE: Module.GAP_ANALYSIS,
     Operation.MINE: Module.MINING,
@@ -451,6 +460,7 @@ class ComponentKind(Name):
     LABELER = "labeler"
     VERIFIER = "verifier"
     FITTER = "fitter"
+    TRIAL_PROPOSER = "trial-proposer"
 
 
 class ComponentId(Name):
@@ -468,6 +478,7 @@ class ComponentId(Name):
     PARETO_SELECTOR = "student.pareto"
     QUANTIZER = "student.quantize"
     COMPILER = "student.compile"
+    TRIAL_PROPOSER = "hpo.propose"
 
 
 COMPONENT_VERSION = "1.0.0"  # the version every built-in component registers under
@@ -513,7 +524,7 @@ class ErrorCode(Name):
     AMBIGUOUS_NAME = "ambiguous_name"
     BINDING_CHANGED = "binding_changed"
     BUDGET_EXCEEDED = "budget_exceeded"
-    CANCELLED = "cancelled"  # a Job stopped at a safe point: its cancel file (container contract v2)
+    CANCELLED = "cancelled"  # a Job stopped at a safe point: its cancel file (container contract)
     CATALOG_CHANGED = "catalog_changed"
     DATASET = "dataset"
     DEADLINE_PASSED = "deadline_passed"  # a Job stopped at a safe point: its deadline passed
@@ -762,6 +773,7 @@ class EngineEvent(Name):
     STOPPED = "stopped"
     GRAPH_COMPLETED = "graph_completed"
     STEP_SKIPPED = "step_skipped"
+    ROUND_FAILED = "round_failed"
 
 
 class EventType(Name):
@@ -793,6 +805,7 @@ class EventType(Name):
     PROGRESS_DIGEST = "ProgressDigest"
     RUN_FINISHED = "RunFinished"
     STEP_SKIPPED = "StepSkipped"
+    ROUND_FAILED = "RoundFailed"
 
 
 EVENT_TYPE = {
@@ -811,6 +824,7 @@ EVENT_TYPE = {
     EngineEvent.STOPPED: EventType.STOPPED,
     EngineEvent.GRAPH_COMPLETED: EventType.RUN_FINISHED,
     EngineEvent.STEP_SKIPPED: EventType.STEP_SKIPPED,
+    EngineEvent.ROUND_FAILED: EventType.ROUND_FAILED,
 }
 _ENGINE_EVENT = {value.value: key.value for key, value in EVENT_TYPE.items()}
 

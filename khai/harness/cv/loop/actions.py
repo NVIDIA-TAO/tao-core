@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""The khai.cv actions: one registry for the agents' tools and the plan runtime.
+"""The khai.op actions: one registry for the agents' tools and the plan runtime.
 
 ``ACTIONS`` is a dispatch table: each action names its parameters (``Param``) and the
 ``CvService`` call it makes (its ``handler``). The gateway builds one agent tool per action, with
@@ -310,7 +309,7 @@ def run_action(config_path: Path, owner: str, name: str, values: Mapping[str, An
     """
     action = ACTIONS.get(name)
     if action is None:
-        raise ValidationError("unknown_action", f"No khai-cv action {name}", {"action": name})
+        raise ValidationError("unknown_action", f"No khai.op action {name}", {"action": name})
     level = logging.DEBUG if name in QUIET_ACTIONS else logging.INFO
     facts = {
         "action": name,

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Gear sessions: the request and result documents a fine-tune loop exchanges with a Data / Model Gear
 session, and their generated JSON Schema (what a host validates with when it does not use the models)."""
 

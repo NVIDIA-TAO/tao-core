@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """CV payload types and the typed outcome of the CV run result."""
 
 import pytest
 
 from khai.core.cv import payloads
 from khai.core.cv.schema import SCHEMAS, PlanRevision, Request, RunResult, RunSpec
+from khai.core.cv.schema.packs import CONTRACT_VERSION, OutputFile, PackResult
 from khai.core.cv.schema.plan import ExperimentDefinition
-from khai.core.cv.vocab import Branch, RunResultStatus
+from khai.core.cv.vocab import ArtifactSchema, Branch, Operation, RunResultStatus
 
 SCHEMA_TYPES = {
     payloads.REQUEST_TYPE: Request,
@@ -68,15 +68,15 @@ def test_a_failed_run_result_has_no_outcome():
 
 def test_operation_results_name_predictions_exports_and_tracking():
     """infer / export / train results carry their files and tracking run; unknown fields stay rejected."""
-    from khai.core.cv.schema.packs import CONTRACT_VERSION, OutputFile, PackResult
-    from khai.core.cv.vocab import ArtifactSchema, Operation
     base = {"contract_version": CONTRACT_VERSION, "model": "m", "task_profile": "t", "status": "succeeded"}
-    PackResult.check({**base, "operation": Operation.INFER, "predictions": OutputFile.PREDICTIONS.value, "count": 2})
+    PackResult.check({**base, "operation": Operation.INFER,
+                      "predictions": OutputFile.PREDICTIONS.value, "count": 2})
     PackResult.check({**base, "operation": Operation.EXPORT, "exported": [OutputFile.ONNX.value],
                       "export_metadata": OutputFile.EXPORT_METADATA.value})
     PackResult.check({**base, "operation": Operation.TRAIN, "checkpoint": OutputFile.CHECKPOINT.value,
-                      "tracking": {"provider": "wandb", "mode": "offline", "run_id": "r", "directory": "tracking"}})
+                      "tracking": {"provider": "wandb", "mode": "offline",
+                                   "run_id": "r", "directory": "tracking"}})
     with pytest.raises(ValueError):
         PackResult.check({**base, "operation": Operation.EXPORT, "engine": "model.engine"})
-    assert {ArtifactSchema.TRAINING_STATE, ArtifactSchema.ONNX_MODEL, ArtifactSchema.ONNX_DATA, ArtifactSchema.TRACKING} \
-        <= set(ArtifactSchema)
+    assert {ArtifactSchema.TRAINING_STATE, ArtifactSchema.ONNX_MODEL, ArtifactSchema.ONNX_DATA,
+            ArtifactSchema.TRACKING} <= set(ArtifactSchema)

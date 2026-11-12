@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The DEFT loop's history, one record per iteration: root causes, the action taken, its effect.
 
 Built from a finished run's step results (``Runner.result``) by step id: ``baseline``, and per

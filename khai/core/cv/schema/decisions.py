@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Payloads of the CV decision points (AITL guidance): what the runner asks and what an answer may say.
 
 A decision point is a handoff the runner owns: it saves the question (its allowed actions, the coded
@@ -23,7 +22,7 @@ decision unanswered at its deadline stops the run with ``decision_unanswered``.
 | student_shortfall | ``keep_pareto`` (nothing fits) | stop with the best, or propose a plan revision        |
 
 The models are the contract; the host runner's rules give each point's coded answer
-(``khai.harness.cv.runner.decisions``).
+(``khai.harness.cv.runner.gears.<gear>.decisions``).
 """
 
 from typing import Literal, Optional

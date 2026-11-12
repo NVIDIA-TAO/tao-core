@@ -1,16 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """A local backend for development and tests: each Job runs as ``khai-op run`` in a child process on this
 machine.
 
-Each Job has its own folder ``<root>/<job_id>/`` laid out as in the operation container (contract v2,
+Each Job has its own folder ``<root>/<job_id>/`` laid out as in the operation container (contract,
 ``khai.core.cv.container``): ``job.json``, ``inputs/<sha256>``, ``outputs/`` (``result.json``,
 ``manifest.json``), ``progress.jsonl`` and the ``cancel`` file. ``LocalOperations`` is both the
 ``ExecutionPort`` (submit / status / result / cancel by Job id) and the ``JobFiles`` (stage / outputs)
-the runner's ``OperationClient`` takes. ``command`` is the ``khai-op`` to run, for example the khai.cv
+the runner's ``OperationClient`` takes. ``command`` is the ``khai-op`` to run, for example the khai.op
 environment's: this process never imports the operation package. Production runs the same Jobs in the
-compute Project's container (khai.integrations) instead.
+compute Project's container (khai-integrations) instead.
 
 A cancel writes the Job's ``cancel`` file; a process still running one cancel poll later
 (``packs.container.cancel_poll_s`` plus ``runner.engine.process_poll_s``) is terminated, as stopping the

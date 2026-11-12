@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Shared CV contracts, vocabulary and configuration data that both the host (khai.harness) and the GPU worker
-(khai.cv) read, defined once so neither imports the other. Catalog metadata and runtime configuration
+(khai.op) read, defined once so neither imports the other. Catalog metadata and runtime configuration
 have separate owners.
 
 - ``schema/``: every CV document (request, workflow, plan revision / run spec, step graph, events, reports,
@@ -24,6 +23,6 @@ have separate owners.
 Pydantic stays inside this package; the generic khai.core modules never import it. Every CV contract lives
 here, including those only khai.harness parts exchange (planning envelopes, the runner's workspace layout, the
 catalog query, the gear sessions); CV planning, the DEFT loop and scientific policies are implemented in
-khai.harness, and GPU operations in khai.cv. JSON Schema files for non-Python readers: ``python -m
+khai.harness, and GPU operations in khai.op. JSON Schema files for non-Python readers: ``python -m
 khai.core.cv schemas --out DIR`` (generated; nothing is committed). Decisions: ``README.md``.
 """

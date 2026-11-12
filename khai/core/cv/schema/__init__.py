@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV document models, one module per document family. ``SCHEMAS`` names every published one;
 ``export_schemas`` writes them as self-contained JSON Schema files.
 """
@@ -58,7 +57,7 @@ from khai.core.cv.schema.plan import (
     run_digest,
 )
 from khai.core.cv.schema.reports import GapReport, RootCauseReport, RunManifest, RunResult, SearchReport
-from khai.core.cv.schema.request import Request, canonical_role, normalize, workflow_id
+from khai.core.cv.schema.request import Request, canonical_role, workflow_id
 from khai.core.cv.schema.workflow import Deployment, SearchSpace, SelectionPolicy, Step, Workflow, WorkflowRef
 from khai.core.cv.validation import json_schema
 
@@ -183,7 +182,6 @@ __all__ = [
     "SearchReport",
     "Request",
     "canonical_role",
-    "normalize",
     "workflow_id",
     "Deployment",
     "SearchSpace",

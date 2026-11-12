@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The runner's local artifact cache: content-addressed files under ``<workspace>/objects/<sha256>``
 (host scratch).
 

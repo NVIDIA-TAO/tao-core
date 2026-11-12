@@ -1,4 +1,4 @@
-# Instance segmentation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/segmentation/instance/
+# Instance segmentation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/segmentation/instance/
 id: segmentation.instance.v1
 category: segmentation
 title: Instance segmentation

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV metric and KPI convention: plain dicts, the same shape in every CV package.
 
     metrics = {"<task_id>": {"<metric_id>": <number>, ...}, ...}

@@ -1,4 +1,4 @@
-# Panoptic segmentation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/segmentation/panoptic/
+# Panoptic segmentation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/segmentation/panoptic/
 id: segmentation.panoptic.v1
 category: segmentation
 title: Panoptic segmentation

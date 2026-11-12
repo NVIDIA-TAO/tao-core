@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV agent loop's model catalog (``ModelCatalog``): the site's bindings by binding id, the ones of a
 task, catalog summaries and each task's metrics with their directions.
 """

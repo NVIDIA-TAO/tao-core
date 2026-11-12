@@ -1,69 +1,56 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Workflow configs (``khai.cv.workflow.v1``): configuration, not code.
 
 A workflow is one run's loop, of one gear: an optional ``gate``, a ``baseline`` once, then up to
 ``rounds`` repetitions of ``round``, and ``final`` steps that close the loop. A stop in the gate ends the
 run; a stop in the baseline or a round ends the rounds and the final steps still run. Each entry names a
-step type from ``khai/core/cv/workflows/data/steps.yaml`` and sets its options; ``{$setting: name}`` binds an
-option to a workflow setting so a request tunes steps without a new workflow. Steps pass results
-through slots; a config is valid only if every slot a step needs was given earlier.
+step type from ``khai.core/cv/workflows/steps/<gear>.yaml`` and sets its options; ``{$setting: name}`` binds
+an option to a workflow setting so a request tunes steps without a new workflow. Steps pass results
+through slots; a config is valid only if every slot a step needs was given earlier, and only if its steps
+belong to one gear plus the common steps.
 
-Validation (``Workflow.check(config)``): the shape, then every step against the catalog, setting references
-and slot wiring. The predefined configs are ``khai/core/cv/workflows/<id>.yaml``.
+Validation: ``Workflow.check(config)`` validates the shape; the catalog rules (step types, options,
+setting references, slot wiring, one gear) are ``khai.core.cv.workflows.validate.check_workflow``, which
+the workflows layer calls after the shape check — schema cannot import the catalog without a cycle.
+The predefined configs are ``khai.core/cv/workflows/<gear>/<id>.yaml``. ``SettingRef``, ``Deployment``,
+``SearchSpace`` and ``SelectionPolicy`` live in ``schema.common`` — the step catalog names them without
+importing this module.
 """
 
-from collections.abc import Mapping
-from typing import Any, Optional, Union
+from typing import Optional, Union
 
 from pydantic import Field
 
-from khai.core.cv.schema.common import Document, Identifier, Object, Sha256, Text
-from khai.core.cv.vocab import Precision, Role, Runtime, SearchMethod, StopReason, WorkflowSource
+from khai.core.cv.schema.common import (
+    SETTING_KEY,  # noqa: F401 - re-exported: ``workflows.steps`` names it here
+    Count,
+    Deployment,  # noqa: F401 - re-exported: requests and step catalogs name it here
+    Document,
+    HyperparameterSpace,  # noqa: F401 - re-exported: requests and step catalogs name it here
+    Identifier,
+    Object,
+    SearchSpace,  # noqa: F401 - re-exported: step catalogs name it here
+    SelectionPolicy,  # noqa: F401 - re-exported: step catalogs name it here
+    SettingRef,
+    Sha256,
+    Text,
+)
+from khai.core.cv.vocab import Role, StopReason, WorkflowSource
 
-SETTING_KEY = "$setting"  # the one key of a setting reference
-
-
-class SettingRef(Document):
-    """``{$setting: name}``: the value of a workflow setting (or its default)."""
-
-    setting: Text = Field(alias=SETTING_KEY)
-
-
-class Deployment(Document):
-    """Where the deployable model runs (a request's ``deployment`` block); latency / memory limits are KPI
-    guards.
-    """
-
-    device: Text
-    runtime: Runtime
-    precision: Optional[Precision] = None
-    batch: Optional[int] = Field(None, ge=1)
-
-
-class SearchSpace(Document):
-    """What the NAS controller may search. ``catalog``: ``candidates`` (catalog model / variant ids; default:
-    the smaller members of the teacher's family). ``weight_sharing`` / ``agentic`` need ``experimental:
-    true``.
-    """
-
-    method: SearchMethod
-    candidates: Optional[list[Text]] = None
-    options: Optional[Object] = None
-    experimental: Optional[bool] = None
-
-
-class SelectionPolicy(Document):
-    """How mining picks pool samples near the failures (embedding neighbours in one pinned space).
-    ``embedding_space`` left out: the one space the proxy and the pool rows carry, pinned when the plan is
-    compiled.
-    """
-
-    embedding_space: Optional[Text] = None
-    top_k: int = Field(ge=1)
-    max_samples: int = Field(ge=1)
-    similarity_threshold: float = Field(ge=-1, le=1)
+__all__ = [
+    "Deployment",
+    "HyperparameterSpace",
+    "Rounds",
+    "RoundFailures",
+    "SearchSpace",
+    "SelectionPolicy",
+    "SETTING_KEY",
+    "SettingRef",
+    "Step",
+    "Workflow",
+    "WorkflowRef",
+]
 
 
 class Step(Document):
@@ -77,6 +64,14 @@ class Step(Document):
 
 
 Rounds = Union[int, SettingRef]
+
+
+class RoundFailures(Document):
+    """How many failed rounds a workflow tolerates before the run fails (``round_failed`` events count
+    them).
+    """
+
+    max: Union[Count, SettingRef]
 
 
 class Workflow(Document):
@@ -97,17 +92,9 @@ class Workflow(Document):
     baseline: list[Step]
     round: list[Step]
     rounds: Rounds
+    round_failures: Optional[RoundFailures] = None  # failed rounds tolerated before the run fails
     final: list[Step] = []
     stops: list[StopReason] = []  # the stop reasons it can end with, for readers and the catalog
-
-    @classmethod
-    def check(cls, value: Mapping[str, Any], name: str | None = None) -> Mapping[str, Any]:
-        """The shape, then the catalog rules (``khai.core.cv.workflows.definitions.check_workflow``)."""
-        super().check(value, name)
-        from khai.core.cv.workflows.definitions import check_workflow
-
-        check_workflow(value)
-        return value
 
 
 class WorkflowRef(Document):

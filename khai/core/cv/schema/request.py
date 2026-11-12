@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV request (``khai.cv.request.v1``): what a user writes as ``request.yaml`` or the CV agent produces as
 the TaskSpec payload. One file selects a workflow and everything it needs; the harness planner completes
 and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one gear) at a time.
 
     schema_version: 1
-    workflow: deft            # a predefined workflow (khai/core/cv/workflows/), or your own config
+    workflow: deft            # a predefined workflow (khai.core/cv/workflows/), or your own config
     deft:                     # that workflow's settings, in a block named after its id (only this block)
       iterations: 3
       selection_policy: {embedding_space: siglip2.image.v1, top_k: 10, max_samples: 100,
@@ -27,15 +26,35 @@ named after its ``id``; it must not reuse a predefined id. Role names other docu
 """
 
 from collections.abc import Mapping
-from copy import deepcopy
+from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, Union
 
+import yaml
 from pydantic import Field, model_validator
 
 from khai.core.cv import kpi as M
 from khai.core.cv.schema.common import Budget, Document, Object, OpenDocument, Text
 from khai.core.cv.schema.workflow import Deployment
-from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Orientation, PoolSource, Role, TargetKind
+from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Gear, Orientation, PoolSource, Role, TargetKind
+
+_WORKFLOWS_DIR = Path(__file__).resolve().parent.parent / "workflows"
+
+
+@lru_cache(maxsize=1)
+def _workflow_names() -> dict[str, str]:
+    """Every predefined workflow id and alias -> its id: the names a request's settings block may use.
+    Read from the catalog's YAML identities as data (``defaults._check_workflow_names`` does the same) —
+    schema cannot import ``workflows.definitions`` without a cycle.
+    """
+    names = {}
+    for gear in ("common", *Gear.values()):
+        for path in sorted(_WORKFLOWS_DIR.glob(f"{gear}/*.yaml")):
+            config = yaml.safe_load(path.read_text())
+            names[config["id"]] = config["id"]
+            for alias in config.get("aliases", []):
+                names[alias] = config["id"]
+    return names
 
 
 def canonical_role(role: str) -> str:
@@ -146,10 +165,8 @@ class Requirements(Document):
         """Every extra top-level field is a mapping named after a predefined workflow (id or alias) or the
         custom workflow's ``id``, and only the mining pool is split by source; ``ValueError`` otherwise.
         """
-        from khai.core.cv.workflows.definitions import workflow_names
-
         custom = self.workflow.get("id") if isinstance(self.workflow, dict) else None
-        allowed = {*workflow_names(), *([custom] if custom else [])}
+        allowed = {*_workflow_names(), *([custom] if custom else [])}
         for key, value in (self.model_extra or {}).items():
             if key not in allowed:
                 raise ValueError(f"unknown field {key!r} (a settings block must be named after a workflow)")
@@ -177,108 +194,10 @@ class Request(Requirements):
     data: dict[str, Union[DatasetEntry, Pool]] = Field(min_length=1)
 
 
-def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Validate a request and return it in canonical form (a copy).
-
-    Canonical form: role names canonical; ``task`` a list; ``model.candidates`` a list (``model.id`` becomes
-    the one candidate); ``kpi`` in the objectives form with each objective's ``task``; a predefined
-    ``workflow`` named by its id (not an alias) and its settings block named after that id (``{}`` when
-    omitted; a custom workflow's block keeps its config's id; ``workflow_id`` names it). The canonical form is
-    itself a valid request, so normalizing it again changes nothing. ``max_candidates`` and ``orientation``
-    stay unset unless given, so the planner's defaults apply; a ``null`` model or KPI counts as omitted.
-    ``defaults`` are the caller's loaded khai.cv defaults (the shipped ones when omitted). Raises
-    ``ValueError`` naming the first invalid field.
-    """
-    from khai.core.cv.defaults import load as load_defaults
-    from khai.core.cv.workflows.definitions import workflow_names
-
-    Request.check(request, "request")
-    value = deepcopy(dict(request))
-    max_candidates = (defaults or load_defaults())["limits"]["candidates"]
-    workflow, settings = _pop_settings_block(value)
-    custom = isinstance(value["workflow"], dict)
-    if custom or workflow in workflow_names().values():  # an unknown workflow is left for the planner
-        value["workflow"] = value["workflow"] if custom else workflow
-        value[workflow] = settings
-    value["data"] = _canonical_data(value["data"])
-    value["task"] = [value["task"]] if isinstance(value["task"], str) else value["task"]
-    value["model"] = _canonical_model(value.get("model") or {}, max_candidates)
-    if value.get("kpi") is None:
-        value.pop("kpi", None)
-    else:
-        value["kpi"] = _canonical_kpi(value["kpi"], value["task"][0])
-    value.setdefault("decisions", {"answerer": Answerer.AGENT.value})
-    value.setdefault("target", {"kind": TargetKind.LOCAL.value})
-    return value
-
-
 def workflow_id(request: Mapping[str, Any]) -> str:
     """The id of a request's workflow: a predefined workflow's id for its id or alias, or a custom config's
     id.
     """
-    from khai.core.cv.workflows.definitions import workflow_names
-
     if isinstance(request["workflow"], Mapping):
         return request["workflow"]["id"]
-    return workflow_names().get(request["workflow"], request["workflow"])
-
-
-def _pop_settings_block(request: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Remove the workflow's settings block (named after its id or one of its aliases; ``{}`` if absent) and
-    return the workflow id with it; ``ValueError`` for another workflow's block or for two blocks.
-    """
-    from khai.core.cv.workflows.definitions import workflow_names
-
-    custom = request["workflow"]["id"] if isinstance(request["workflow"], dict) else None
-    names = workflow_names()
-    workflow = workflow_id(request)
-    blocks = [key for key in request if key in names or key == custom]
-    belongs = (lambda key: key == custom) if custom else (lambda key: names[key] == workflow)
-    stray = [key for key in blocks if not belongs(key)]
-    if stray:
-        raise ValueError(
-            f"Settings block {stray[0]!r} does not belong to workflow {workflow!r};"
-            f" put the settings under {workflow!r}"
-        )
-    if len(blocks) > 1:
-        raise ValueError(f"Settings for workflow {workflow!r} are given twice ({', '.join(blocks)})")
-    return workflow, request.pop(blocks[0]) if blocks else {}
-
-
-def _canonical_data(data: Mapping[str, Any]) -> dict[str, Any]:
-    """Datasets by canonical role, each a mapping (a bare URI becomes ``{uri}``); the benchmark is sealed."""
-    canonical = {}
-    for key, dataset in data.items():
-        role = canonical_role(key)
-        if role in canonical:
-            raise ValueError(f"Dataset role {role} is given twice ({key})")
-        canonical[role] = {"uri": dataset} if isinstance(dataset, str) else dataset
-    if Role.BENCHMARK in canonical:
-        canonical[Role.BENCHMARK.value]["sealed"] = True
-    return canonical
-
-
-def _canonical_model(model: Mapping[str, Any], max_candidates: int) -> dict[str, Any]:
-    """The model block with ``model.id`` as the one candidate (a ``null`` field counts as omitted);
-    ``ValueError`` when ``max_candidates`` exceeds the limit.
-    """
-    canonical = {key: value for key, value in model.items() if value is not None}
-    if "id" in canonical:
-        canonical["candidates"] = [canonical.pop("id")]
-        canonical["max_candidates"] = 1
-    if canonical.get("max_candidates", 1) > max_candidates:
-        raise ValueError(f"model.max_candidates is at most {max_candidates}")
-    return canonical
-
-
-def _canonical_kpi(kpi: Mapping[str, Any], primary_task: str) -> dict[str, Any]:
-    """The KPI in the objectives form, each objective with its task (``primary_task`` by default), each metric
-    once.
-    """
-    canonical = M.normalize(kpi)
-    for objective in canonical["objectives"]:
-        objective.setdefault("task", primary_task)
-    metrics = [(o["task"], o["metric"]) for o in canonical["objectives"]]
-    if len(set(metrics)) != len(metrics):
-        raise ValueError("Each KPI metric may appear once")
-    return canonical
+    return _workflow_names().get(request["workflow"], request["workflow"])

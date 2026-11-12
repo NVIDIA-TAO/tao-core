@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Host-side CV in khai.harness: what the CV agent's loop calls to plan and run each teacher (see
 ``README.md``).
 
@@ -16,6 +15,7 @@
                   ``catalog``, ``defaults``, ``recipes`` (gear stages), ``extract`` (values from a gear
                   result), ``ports``
 
-Contracts, names and values come from ``khai.core.cv``. Nothing here imports the khai.cv operation
-package (``khai.cv``), numpy or torch: every operation runs as a Job in the khai.cv operation container.
+Contracts, names and values come from ``khai.core.cv``. Nothing here imports the khai.op operation
+package (``khai.op``), numpy or torch: every operation runs as a Job in the
+khai.op operation container.
 """

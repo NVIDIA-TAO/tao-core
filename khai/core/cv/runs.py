@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The DEFT runner's workspace on the harness host (``<workspace>/.khai/``): run state, events, control,
 reports and a local object cache. Host-side and CV-owned; GPU work runs as Jobs through ExecutionPort in the
 operation container.

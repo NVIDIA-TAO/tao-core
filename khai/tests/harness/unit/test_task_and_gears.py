@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 from harness_support import (
     BINDINGS,
@@ -142,8 +144,6 @@ def test_the_data_gear_job_is_a_core_request_and_converts_back_to_the_run_settin
 def test_a_hybrid_site_names_hybrid_mining_with_the_plans_budget(harness, tmp_path):
     """With the site's ``hybrid_mining``, the request names it with the policy's budget and top_k
     (exploration off without a prompt bank); the run gets them back as its selection policy."""
-    from types import SimpleNamespace
-
     gears = PlanCompiler(harness.context).draft(task())["first_gears"]
     policy = gears["data_gear"]["selection_policy"]
     binding = SimpleNamespace(binding=SimpleNamespace(config={}))

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Results: what the runner records about a run from its saved state (numbers and metadata only).
 
 One definition for whatever reports a run (the gear session that ran it): the run's contract status,
@@ -65,13 +64,16 @@ def usage_by_part(run, defaults):
     for step in run["graph"]["steps"]:
         state = run["steps"][step["id"]]
         part = usage.setdefault(
-            step.get("part", Part.ROUND.value), {"seconds": 0.0, "completed": 0, "skipped": 0}
+            step.get("part", Part.ROUND.value),
+            {"seconds": 0.0, "completed": 0, "skipped": 0, "failed": 0},
         )
         if state["status"] == StepState.COMPLETED:
             part["completed"] += 1
             part["seconds"] = round(part["seconds"] + (state.get("duration_seconds") or 0.0), decimals)
         elif state["status"] == StepState.SKIPPED:
             part["skipped"] += 1
+        elif state["status"] == StepState.FAILED:
+            part["failed"] += 1
     return usage
 
 
@@ -138,6 +140,22 @@ class ResultScope:
     role: str = Role.PROXY.value
 
 
+def _trial_hyperparameters(ordered, best, train_steps):
+    """An HPO run's winning configuration: the ``hyperparameters`` in the provenance of the TRAIN
+    result (``train_steps``: the graph's trainer steps) whose checkpoint is the run's best (None
+    otherwise).
+    """
+    if best is None:
+        return None
+    winner = best["provenance"]["checkpoint"]
+    for step_id, result in reversed(ordered):
+        if step_id not in train_steps:
+            continue
+        if (result.get("checkpoint") or {}).get("sha256") == winner["sha256"]:
+            return result.get("provenance", {}).get("hyperparameters")
+    return None
+
+
 def run_result(results, run, scope):
     """The RunResult payload of a finished run: the best proxy evaluation, baseline vs best, KPI
     status, stop reason and cause, the run's outcome (succeeded runs only) and usage. ``results``:
@@ -152,6 +170,16 @@ def run_result(results, run, scope):
         for step in run["graph"]["steps"]
         if isinstance(results.get(step["id"]), dict)
     ]
+    pairs = [
+        (step["id"], results[step["id"]])
+        for step in run["graph"]["steps"]
+        if isinstance(results.get(step["id"]), dict)
+    ]
+    train_steps = {
+        step["id"]
+        for step in run["graph"]["steps"]
+        if step.get("component", "").startswith("train.")
+    }
     evaluations = [
         result
         for result in ordered
@@ -183,6 +211,11 @@ def run_result(results, run, scope):
         "metrics": metrics,
         "baseline_metrics": {task: evaluations[0]["metrics"]} if evaluations else {},
         **({"best_checkpoint": best["provenance"]["checkpoint"]} if best else {}),
+        **(
+            {"hyperparameters": tuned}
+            if (tuned := _trial_hyperparameters(pairs, best, train_steps))
+            else {}
+        ),
         **({"outcome": outcome(ordered, cause, met)} if status == RunResultStatus.SUCCEEDED else {}),
         "usage": {"parts": usage_by_part(run, scope.defaults)},
     }

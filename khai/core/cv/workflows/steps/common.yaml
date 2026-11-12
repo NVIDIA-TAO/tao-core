@@ -1,0 +1,63 @@
+# The shared step types of the step catalog: the step types any gear's workflow (khai.cv.workflow.v1)
+# is composed from. A step type's gear is the file it is declared in; a common step runs in every gear's workflow.
+#
+# Per step type:
+#   kind        the component kind it invokes (vocab.ComponentKind)
+#   operation   the model operation it spends, counted in the plan's budget bound (vocab.Operation), or null
+#   summary     what it does (shown in the step's catalog entry, StepType.describe)
+#   options     name -> {type, default?, choices?, minimum?, maximum?, nullable?, configurable?, required?}
+#                 type: a named type of khai.core.cv.workflows.steps.TYPES (role, roles, slot, boolean, integer, texts, object,
+#                       deployment, search_space, selection_policy, strategy, quantized_precision, data_source,
+#                       distill_mode, hyperparameter_space, hpo_method)
+#                 configurable: the value may be {$setting: name}, bound to a workflow setting
+#   roles       options that name dataset roles ("data:training" = the training role when option data is training)
+#   needs/gives slots (vocab.Slot); "{name}" = the slot the option ``name`` names (omitted when it is null);
+#                 "selection?" = only when data is selection
+#
+# A new step type is one entry in its gear's file plus its request builder in khai.harness
+# (khai.harness/cv/runner/gears/common/steps.py).
+
+evaluate:
+  kind: evaluator
+  operation: evaluate
+  summary: Score a checkpoint on a dataset role with the task's shared evaluation; stops the loop when the KPI is met.
+  options:
+    role: {type: role, default: proxy}
+    of: {type: slot, choices: [checkpoint, candidate, students, student], default: checkpoint}
+    stop_at_kpi: {type: boolean, default: true}
+  roles: [role]
+  needs: ["{of}"]
+  gives: [evaluation]
+
+predict:
+  kind: inferencer
+  operation: predict
+  summary: Predict on a dataset role and prepare the task's failure analysis request.
+  options:
+    role: {type: role, default: proxy}
+    of: {type: slot, choices: [checkpoint, candidate, students, student], default: checkpoint}
+  roles: [role]
+  needs: ["{of}"]
+  gives: [analysis_request]
+
+train:
+  kind: trainer
+  operation: train
+  summary: Fine-tune from the current checkpoint on mined samples or on a training role, validating on a role.
+  options:
+    of: {type: slot, choices: [checkpoint, start], default: checkpoint}
+    tuning: {type: slot, choices: [hyperparameters], nullable: true}
+    data: {type: data_source, default: selection}
+    pool: {type: role, default: mining_pool}
+    validate_on: {type: role, default: proxy}
+    epochs: {type: integer, minimum: 1, nullable: true, configurable: true}
+  roles: [validate_on, "data:training", "pool:selection"]
+  needs: ["{of}", "selection?", "{tuning}"]
+  gives: [candidate]
+
+keep_best:
+  kind: checkpoint-selector
+  operation: null
+  summary: Keep the candidate only if it is better under the KPI than the accepted evaluation.
+  needs: [accepted, evaluation]
+  gives: [checkpoint, accepted]

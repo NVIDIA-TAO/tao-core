@@ -1,4 +1,4 @@
-# Semantic segmentation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/segmentation/semantic/
+# Semantic segmentation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/segmentation/semantic/
 id: segmentation.semantic.v1
 category: segmentation
 title: Semantic segmentation
@@ -57,4 +57,4 @@ reference_models:
 - {name: SegFormer, source: 'tao-pytorch: cv/segformer'}
 - {name: Mask2Former, source: 'tao-pytorch: cv/mask2former'}
 - name: OneFormer
-  source: 'khai-cv: models/oneformer; tao-pytorch: cv/oneformer'
+  source: 'khai.op: models/oneformer; tao-pytorch: cv/oneformer'

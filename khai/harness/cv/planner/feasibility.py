@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Feasibility before any Job: what the loop's teacher checks answer at once.
 
 * ``serving_bindings``: the site bindings that serve the request's task (and the models it names);

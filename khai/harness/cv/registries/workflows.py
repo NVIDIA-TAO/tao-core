@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The workflow registry: workflow configs, loaded and checked as data.
 
-The predefined workflows (deft, deft_mining, train, evaluate, compress) are YAML files in khai.core
-(``khai/core/cv/workflows/``). A user or agent may also bring their own config (``khai.cv.workflow.v1``,
-composed from the step catalog ``khai/core/cv/workflows/data/steps.yaml``): ``resolve_workflow``
+The predefined workflows (deft, deft_mining, train, evaluate, compress, hpo) are YAML files in khai.core
+(``khai.core/cv/workflows/``). A user or agent may also bring their own config (``khai.cv.workflow.v1``,
+composed from the step catalogs
+``khai.core/cv/workflows/steps/<gear>.yaml``): ``resolve_workflow``
 accepts a predefined id or a config, and a config passes the same checks as the predefined ones
 (``khai.core.cv.schema.Workflow.check``). This module reads them without importing runner code, so the
 planner can validate requests and bound budgets from the same files the runner runs (as registries read
@@ -28,11 +28,11 @@ from typing import Any
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from khai.core.cv.schema import Workflow as WorkflowConfig
 from khai.core.cv.schema import WorkflowRef
 from khai.core.cv.validation import digest
 from khai.core.cv.vocab import ErrorCode, Part, WorkflowSource
 from khai.core.cv.workflows.definitions import (
+    check_workflow,
     is_setting,
     predefined_workflows,
     resolve,
@@ -97,6 +97,7 @@ class Workflow:
     rounds_spec: object
     settings: dict  # JSON Schema properties of the request's workflow block
     required_settings: tuple
+    round_failures: object = None  # resolved by ``max_failed_rounds`` (a count or a setting reference)
     gate: tuple = ()
     final: tuple = ()
     optional_roles: tuple = ()
@@ -116,6 +117,15 @@ class Workflow:
     def rounds(self, settings: Mapping[str, Any]) -> int:
         """Maximum rounds for these settings (0 without a round)."""
         return 0 if not self.round else resolve(self.rounds_spec, settings, self.settings) or 0
+
+    def max_failed_rounds(self, settings: Mapping[str, Any]) -> int:
+        """Failed rounds this workflow tolerates for these settings (0 when it declares none)."""
+        if self.round_failures is None:
+            return 0
+        max_failed = resolve(self.round_failures.get("max"), settings, self.settings)
+        if type(max_failed) is not int or max_failed < 0:
+            raise ValueError(f"Workflow {self.id}: round_failures.max must be a non-negative integer")
+        return max_failed
 
     def ref(self) -> dict[str, Any]:
         """The WorkflowRef a run spec pins (``khai.cv.workflow-ref.v1``)."""
@@ -183,7 +193,7 @@ def load_workflow(
     (``khai.core.cv.schema.Workflow.check``).
     """
     raw = deepcopy(source) if isinstance(source, dict) else yaml.safe_load(source)
-    WorkflowConfig.check(raw, f"workflow {raw.get('id') if isinstance(raw, dict) else ''}")
+    check_workflow(raw, f"workflow {raw.get('id') if isinstance(raw, dict) else ''}")
     steps = [step for part in Part for step in raw.get(part.value, [])]
     return Workflow(
         id=raw["id"],
@@ -193,6 +203,7 @@ def load_workflow(
         baseline=tuple(raw["baseline"]),
         round=tuple(raw["round"]),
         rounds_spec=raw["rounds"],
+        round_failures=raw.get("round_failures"),
         gate=tuple(raw.get("gate", [])),
         final=tuple(raw.get("final", [])),
         settings=dict(raw.get("settings") or {}),
@@ -261,7 +272,7 @@ def _predefined() -> tuple[Workflow, ...]:
 
 
 def default_workflows() -> WorkflowRegistry:
-    """A registry of the predefined workflows (``khai/core/cv/workflows/``)."""
+    """A registry of the predefined workflows (``khai.core/cv/workflows/``)."""
     return WorkflowRegistry(_predefined())
 
 

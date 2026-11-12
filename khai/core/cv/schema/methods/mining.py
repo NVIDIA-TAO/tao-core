@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """``mining`` method params: how pool samples near the failures are picked (shapes only; values:
 defaults.py ``methods.mining``).
 """

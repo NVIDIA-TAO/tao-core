@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""CvPlanBackend: the plan threads' ``PlanBackend`` over the khai.cv actions."""
+"""CvPlanBackend: the plan threads' ``PlanBackend`` over the khai.op actions."""
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -15,7 +14,7 @@ RunAction = Callable[[Path, str, str, Mapping[str, Any]], Any]
 
 
 class CvPlanBackend:
-    """Each call is one khai.cv action (``run_action``) with the configured khai.cv config."""
+    """Each call is one khai.op action (``run_action``) with the configured khai.op config."""
 
     def __init__(self, config_path: Path, run: RunAction = run_action) -> None:
         self._config_path = config_path

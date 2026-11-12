@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """``nas`` method params: how a candidate student network is built, one method per search method
 (``vocab.SearchMethod``). Shapes only; values: defaults.py ``methods.nas``.
 None takes params yet.

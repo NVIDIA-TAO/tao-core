@@ -1,16 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Boundaries of the host-side CV (``khai.harness.cv``: planner, runner, registries), checked on
 source.
 
-* They never import the khai.cv operation package (``khai.cv``) or numpy, torch, PIL, scipy or
+* They never import the khai.op operation package (``khai.op``) or numpy, torch, PIL, scipy or
   OpenCV: they read numbers and metadata and decide; every operation on data or a model is a Job.
 * The runner never imports the planner; the planner never imports the runner and holds no Job handle
   (the execution port, ``khai.core.cv.container``); the registries and the context import neither.
-* Every default of the host's sections of ``khai/core/cv/defaults.yaml`` is read somewhere in
+* Every default of the host's sections of ``khai.core/cv/defaults.yaml`` is read somewhere in
   ``khai.harness.cv`` or ``khai.core.cv`` (no dead configuration); the worker's sections are checked in
-  khai.cv.
+  khai.op.
 * No module compares a value against a string literal that is a vocabulary member.
 """
 
@@ -37,7 +36,7 @@ PARTS = (
     "ids.py",
     "documents.py",
 )
-COMPUTE = ("numpy", "torch", "PIL", "scipy", "cv2", "khai.cv")
+COMPUTE = ("numpy", "torch", "PIL", "scipy", "cv2", "khai.op")
 # part -> the modules it never imports
 RULES = {
     **{part: COMPUTE for part in PARTS},
@@ -134,7 +133,7 @@ class ContractTests(unittest.TestCase):
         }
         unused = ["/".join(leaf) for leaf in leaves(host_defaults(load())) if leaf[-1] not in strings]
         self.assertEqual(
-            unused, [], "a default nobody reads: remove it from khai/core/cv/defaults.yaml or use it"
+            unused, [], "a default nobody reads: remove it from khai.core/cv/defaults.yaml or use it"
         )
 
     def test_project_id_is_only_the_execution_container(self):
@@ -183,5 +182,5 @@ def test_only_composition_roots_load_the_cv_defaults():
         text = path.read_text()
         for number, line in enumerate(text.splitlines(), 1):
             if "load_defaults(" in line or "defaults.load(" in line:
-                offenders.append(f"{path.relative_to(ROOT.parents[1])}:{number}")
+                offenders.append(f"{path.relative_to(ROOT)}:{number}")
     assert not offenders, f"load_defaults() outside composition roots: {offenders}"

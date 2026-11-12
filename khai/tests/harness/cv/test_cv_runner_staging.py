@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """A gear session's staging (``khai.harness.cv.runner.staging``): the objective, staging a request's
 data, and the checks on staged data. The dataset services are a fake here (no Jobs)."""
 
@@ -9,9 +8,17 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from harness_cv_support import BINDING, LATENCY_GUARD, binding_config, mgd_fixture, pas_request
+from harness_cv_support import (
+    BINDING,
+    LATENCY_GUARD,
+    binding_config,
+    fake_mgd_datasets,
+    mgd_fixture,
+    pas_request,
+)
 
-from khai.core.cv.schema import normalize
+from khai.core.cv.defaults import load
+from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import ErrorCategory, KhaiError
 from khai.harness.cv.context import CvContext
@@ -75,7 +82,7 @@ class StagingCase(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
-        self.fixture, self.binding, self.inputs = mgd_fixture(root)
+        self.fixture, self.binding, self.inputs = mgd_fixture(root, datasets=fake_mgd_datasets)
         config = binding_config(
             self.binding,
             id=BINDING,
@@ -187,8 +194,6 @@ class CheckTests(StagingCase):
         self.assertIn("selection_policy.embedding_space", raised.exception.message)
 
     def test_hybrid_mining_needs_no_embeddings_and_pins_no_space(self):
-        from khai.core.cv.defaults import load
-
         hybrid = load({"methods": {"mining": {"default": "hybrid_mining"}}})
         config = binding_config(
             self.binding,

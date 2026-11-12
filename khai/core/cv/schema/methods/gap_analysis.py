@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """``gap_analysis`` method params: how failures and ranked failure groups are found in saved predictions
 (shapes only; values: defaults.py ``methods.gap_analysis``).
 """

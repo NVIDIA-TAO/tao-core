@@ -1,0 +1,129 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pack adapter: one manifest-driven ``ModelSpec`` for every khai.op model.
+
+The pack's manifest supplies identity, operations, defaults and a configuration schema; the task adapter (per task
+profile, not per model) supplies the data format, metric, analyzer and result reading. Adding a model therefore
+needs no host code.
+"""
+import json
+from copy import deepcopy
+from pathlib import Path
+from typing import Any, Mapping
+
+from khai.core.cv.schema import CONTRACT_VERSION, RESULT_FILE, PackResult
+from khai.core.cv.schema.packs import IMAGES_DIR
+from khai.core.cv.vocab import DEFT_OPERATIONS, REQUIRED_PACK_OPERATIONS, ErrorCode, Module, Operation
+from khai.core.errors import ValidationError
+from khai.op import tasks
+from khai.op.context import ScoringContext
+from khai.op.datasets import Snapshot
+from khai.op.jobs.binding import ModelSpec, NativeRun, OperationIO, PackBinding, ScoredData
+from khai.op.jobs.tasks import task_adapter
+from khai.op.loader import load_manifest
+
+
+def _data_paths(directory: Path, manifest: str) -> dict[str, str]:
+    """A job's ``{manifest, images}`` for a materialized dataset directory."""
+    return {"manifest": str(directory / manifest), "images": str(directory / IMAGES_DIR)}
+
+
+class PackModelSpec(ModelSpec):
+    """The ``ModelSpec`` of one khai.op pack: its manifest and its task's adapter."""
+
+    def __init__(self, pack: str | Path) -> None:
+        """Load and check the pack's manifest: its task has code in ``khai.op.tasks`` (else ``ValidationError``
+        ``unsupported_task``), its data format is the task's and it declares every required operation (else ValueError).
+        """
+        self.pack_dir = Path(pack).resolve()
+        manifest = load_manifest(self.pack_dir)
+        if manifest["tasks"][0] not in tasks.TASKS:
+            raise ValidationError(ErrorCode.UNSUPPORTED_TASK.value, f"No task {manifest['task_profile']} in khai.op.tasks")
+        task = task_adapter(manifest["tasks"][0])
+        if manifest["data_format"] != task.data_format.name:
+            raise ValueError(f"Pack data format {manifest['data_format']} differs from task format {task.data_format.name}")
+        missing = set(REQUIRED_PACK_OPERATIONS) - set(manifest["operations"])
+        if missing:
+            raise ValueError(f"Pack {manifest['id']} must implement {', '.join(sorted(missing))}")
+        # Packs without "train" (e.g. frozen encoders) join evaluation workflows but cannot be DEFT-trained.
+        self.operations = tuple(op for op in DEFT_OPERATIONS if op in manifest["operations"])
+        self.manifest, self.task = manifest, task
+        self.id, self.title = manifest["id"], manifest["title"]
+        self.task_profile, self.data_format = task.profile, task.data_format
+        self.metric, self.metrics = deepcopy(task.metric), task.metrics
+        self.failure_kinds = task.failure_kinds
+        self.supports_epochs = bool(manifest.get("supports_epochs"))
+
+    def job(self, operation: str, binding: PackBinding, io: OperationIO) -> dict[str, Any]:
+        """The PackJob of one native operation on the bound pack; it carries the component Job's decision values and
+        the plan's scoring options (``scoring.options``).
+        """
+        job = {"contract_version": CONTRACT_VERSION, "operation": operation, "model": self.id, "pack": str(binding.pack),
+               "checkpoint": str(io.checkpoint), "config": binding.config, "output": str(io.output),
+               **self._job_data(operation, io), **io.resolved.native(io.scoring)}
+        if operation == Operation.MINE:   # the resolved mining params as the policy, and the pool ids to skip
+            mining = {"policy": dict(io.resolved.method(Module.MINING).params), "exclude": list(io.exclude)}
+            job["options"] = {**job.get("options", {}), **mining}
+        return job
+
+    def _job_data(self, operation: str, io: OperationIO) -> dict[str, Any]:
+        """The job's data fields: ``training`` (+ ``validation``, ``epochs``) to train, ``dataset`` and ``pool`` to
+        mine, else ``dataset``.
+        """
+        layout = self.data_format.manifest
+        if operation == Operation.MINE:
+            return {"dataset": _data_paths(io.dataset, layout), "pool": _data_paths(io.mining, layout)}
+        if operation != Operation.TRAIN:
+            return {"dataset": _data_paths(io.dataset, layout)}
+        data = {"training": {"manifest": str(io.training), "images": str(io.mining / IMAGES_DIR)}}
+        if io.validation is not None:
+            data["validation"] = _data_paths(io.validation, layout)
+        if io.epochs is not None:
+            data["epochs"] = io.epochs
+        return data
+
+    def _result(self, operation: str, output: Path) -> dict[str, Any]:
+        """The native run's validated ``result.json`` in ``output``; raises ValueError unless it answers ``operation``
+        of this model.
+        """
+        result = PackResult.check(json.loads((output / RESULT_FILE).read_text()), "pack result")
+        if (result["operation"], result["model"]) != (operation, self.id):
+            raise ValueError("Pack result does not match the requested operation")
+        return result
+
+    def trained_checkpoint(self, binding: PackBinding, output: Path) -> Path:
+        """The checkpoint file the pack's ``train`` result names in ``output``."""
+        return output / self._result(Operation.TRAIN, output)["checkpoint"]
+
+    @staticmethod
+    def scoring_context(binding: PackBinding, scored: ScoredData) -> ScoringContext:
+        """How ``scored`` is scored: the plan's scoring options when given (fair comparison), else the binding's
+        ``task_options``, with the Job's decision values.
+        """
+        options = scored.scoring if scored.scoring is not None else binding.config.get("task_options")
+        return ScoringContext(options=options, resolved=scored.resolved)
+
+    def collect(self, binding: PackBinding, run: NativeRun, scored: ScoredData) -> tuple[list[dict], dict, list, dict | None]:
+        """``(records, predictions_ref, assets, metrics)`` of a native predict / evaluate run (no assets); ``metrics``
+        is None for predict, and an evaluate run's reported metrics must agree with the task's own scoring.
+        """
+        result = self._result(run.operation, run.output)
+        records, predictions, measurements = self.task.read_measurements(run.output / result["measurements"], scored.data,
+                                                                         scored.artifacts)
+        metrics = None
+        if run.operation == Operation.EVALUATE:
+            metrics = self.task.checked_metrics(measurements, result["metrics"], self.scoring_context(binding, scored))
+        return records, predictions, [], metrics
+
+    def recompute_metrics(self, binding: PackBinding, scored: ScoredData, result: Mapping[str, Any]) -> dict[str, float]:
+        """The task's metrics recomputed from the measurements saved as ``result``'s ``predictions``."""
+        measurements = scored.artifacts.read_json(result["predictions"])
+        return self.task.recompute_metrics(measurements, scored.data, self.scoring_context(binding, scored))
+
+    def analysis_request(self, binding: PackBinding, data: Snapshot, records: list[dict]) -> tuple[dict, dict]:
+        """The binding configuration's ``gap_options`` as the analyzer request's ``options`` (when set); no context."""
+        return ({"options": dict(binding.config["gap_options"])} if binding.config.get("gap_options") else {}), {}
+
+    def delivery(self, binding: PackBinding, data: Snapshot) -> dict[str, Any]:
+        """The task's delivery-manifest fields for ``data``."""
+        return self.task.delivery(data)

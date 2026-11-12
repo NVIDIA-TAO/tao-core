@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Run events: the lines of ``events.jsonl`` in the run workspace (``khai.cv.run-event.v1``).
 
 The host runner appends them (``khai.harness.cv.runner``); readers page through them by ``seq``. Delivery is
@@ -44,6 +43,7 @@ EVENT_PAYLOADS = {
     " budget_used, budget_left",
     EventType.RUN_FINISHED: "status, kpi_status, stop_reason",
     EventType.STEP_SKIPPED: "step (a stop ended the rounds before it; the final steps still run)",
+    EventType.ROUND_FAILED: "round, step, error (a tolerated failed round; round_failures bounds them)",
 }
 
 

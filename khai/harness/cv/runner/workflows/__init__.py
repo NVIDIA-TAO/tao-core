@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Compiling workflows: configuration over the one runner loop (D56). The predefined configs are one YAML
-file each in khai.core (``khai/core/cv/workflows/``); a run spec may name a custom one by
+file each in khai.core (``khai.core/cv/workflows/``); a run spec may name a custom one by
 ``workflow_ref``, whose config travels once in the plan's request and is compiled the same way.
 
     deft.yaml         data gear: evaluate, check -> [check pool, predict, analyze, route, mine, augment,
@@ -17,14 +16,13 @@ file each in khai.core (``khai/core/cv/workflows/``); a run spec may name a cust
 A workflow is one run's loop, of one gear: an optional ``gate``, a ``baseline`` once, up to ``rounds``
 repetitions of ``round`` and ``final`` steps. A stop in the gate ends the run; a stop in the baseline or
 a round ends the rounds and the final steps still run (the engine skips the rest). A config composes step
-types from the catalog (``khai/core/cv/workflows/data/steps.yaml``) and binds their options to settings;
-the step library (``khai.harness.cv.runner.steps``) builds each one. ``build`` is the one entry point: it
+types from the catalogs (``khai.core/cv/workflows/steps/*.yaml``) and binds their options to settings;
+the step library (``khai.harness.cv.runner.gears``) builds each one. ``build`` is the one entry point: it
 validates the settings against the config, checks the inputs once (checkpoint, dataset formats, role
 separation, each step's own preconditions), then lays out the sections as the runner's step graph. No
 workflow has code of its own.
 """
 
-import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -42,8 +40,9 @@ from khai.harness.cv.registries.workflows import (
     resolve,
     resolve_ref,
 )
-from khai.harness.cv.runner.decisions.common import resolve_kpi
-from khai.harness.cv.runner.steps import PREPARE, STEPS, StepPlan
+from khai.harness.cv.runner.engine.graph import round_of, round_step_id
+from khai.harness.cv.runner.gears import StepPlan, builder, prepare
+from khai.harness.cv.runner.gears.common.decisions import resolve_kpi
 
 
 def check_settings(workflow, settings):
@@ -56,7 +55,7 @@ def check_settings(workflow, settings):
         fail(
             ErrorCode.INVALID_SETTINGS,
             f"{workflow.id} settings: {error}",
-            remediation=f"See the settings of {workflow.id}: khai-cv workflows",
+            remediation=f"See the settings of {workflow.id}: khai.op workflows",
         )
     for key, value in settings.items():
         if workflow.settings.get(key, {}).get("type") == "integer" and type(value) is not int:
@@ -92,14 +91,6 @@ class WorkflowSources:
     configs: Mapping[str, Any] | None = None
 
 
-ROUND_STEP = re.compile(r"^i(?P<number>[1-9][0-9]*)_")  # a round step's id: i<round>_<name>
-
-
-def round_step_id(number: int, name: str) -> str:
-    """The id of round ``number``'s step ``name`` in a run's graph."""
-    return f"i{number}_{name}"
-
-
 def _step_name(step: Mapping[str, Any]) -> str:
     """A step's id in the graph: its own ``id``, else its step type."""
     return step.get("id", step["step"])
@@ -108,12 +99,6 @@ def _step_name(step: Mapping[str, Any]) -> str:
 def _round_step_name(number: int, step: Mapping[str, Any]) -> str:
     """A round step's id in the graph: its name, prefixed with its round."""
     return round_step_id(number, _step_name(step))
-
-
-def round_of(step_id: str) -> int | None:
-    """The round a graph step belongs to (``round_step_id``), or None outside the rounds."""
-    match = ROUND_STEP.match(step_id)
-    return int(match["number"]) if match else None
 
 
 def build(bound, inputs, workflows=None):
@@ -157,17 +142,21 @@ def build(bound, inputs, workflows=None):
         settings=settings,
         patience=inputs.patience,
     )
+    plan.rounds = workflow.rounds(settings)  # known before the preconditions (the grid check needs it)
+    plan.step_options = [
+        (step["step"], resolve(options(step), settings, workflow.settings))
+        for step in workflow.steps()
+    ]
     for step in workflow.steps():  # each step's own preconditions, before any model job
-        if step["step"] in PREPARE:
-            PREPARE[step["step"]](plan, resolve(options(step), settings, workflow.settings))
+        if step["step"] in prepare():
+            prepare()[step["step"]](plan, resolve(options(step), settings, workflow.settings))
 
     def lay_out(section, part, name):
         """Add ``section``'s steps to the graph in ``part``, each with the id ``name(step)``."""
         plan.part = part
         for step in section:
-            STEPS[step["step"]](plan, name(step), resolve(options(step), settings, workflow.settings))
+            builder(step["step"])(plan, name(step), resolve(options(step), settings, workflow.settings))
 
-    plan.rounds = workflow.rounds(settings)
     lay_out(workflow.gate, Part.GATE, _step_name)
     lay_out(workflow.baseline, Part.BASELINE, _step_name)
     if Slot.EVALUATION in plan.slots:
@@ -178,6 +167,8 @@ def build(bound, inputs, workflows=None):
         lay_out(workflow.round, Part.ROUND, partial(_round_step_name, number))
     lay_out(workflow.final, Part.FINAL, _step_name)
     graph = deepcopy({"schema_version": SCHEMA_VERSION, "steps": plan.steps})
+    if workflow.round_failures is not None:
+        graph["round_failures"] = {"max": workflow.max_failed_rounds(settings)}
     runner.validate(graph)
     return graph
 

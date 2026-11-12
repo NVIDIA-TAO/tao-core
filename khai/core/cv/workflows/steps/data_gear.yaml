@@ -1,0 +1,97 @@
+# The data-gear step types of the step catalog: the step types a data-gear workflow (khai.cv.workflow.v1)
+# is composed from. A step type's gear is the file it is declared in.
+#
+# Per step type:
+#   kind        the component kind it invokes (vocab.ComponentKind)
+#   operation   the model operation it spends, counted in the plan's budget bound (vocab.Operation), or null
+#   summary     what it does (shown in the step's catalog entry, StepType.describe)
+#   options     name -> {type, default?, choices?, minimum?, maximum?, nullable?, configurable?, required?}
+#                 type: a named type of khai.core.cv.workflows.steps.TYPES (role, roles, slot, boolean, integer, texts, object,
+#                       deployment, search_space, selection_policy, strategy, quantized_precision, data_source,
+#                       distill_mode, hyperparameter_space, hpo_method)
+#                 configurable: the value may be {$setting: name}, bound to a workflow setting
+#   roles       options that name dataset roles ("data:training" = the training role when option data is training)
+#   needs/gives slots (vocab.Slot); "{name}" = the slot the option ``name`` names (omitted when it is null);
+#                 "selection?" = only when data is selection
+#
+# A new step type is one entry in its gear's file plus its request builder in khai.harness
+# (khai.harness/cv/runner/gears/data_gear/steps.py).
+
+check_pool:
+  kind: checker
+  operation: null
+  summary: Count pool samples not trained on yet; stops the loop when none are left.
+  options:
+    pool: {type: role, default: mining_pool}
+  roles: [pool]
+
+analyze:
+  kind: analyzer
+  operation: null
+  summary: Find failures with the task's gap analyzer (from saved measurements; no model loaded).
+  needs: [analysis_request]
+  gives: [report]
+
+route:
+  kind: routing
+  operation: null
+  summary: >-
+    Route each failure kind to an allowed fix; a kind outside routed_kinds parks a routing decision (review), else
+    stops the loop. Stops on no failures.
+  options:
+    policy: {type: selection_policy, configurable: true, required: true}
+    routed_kinds: {type: texts, nullable: true, configurable: true}   # null: every kind the task reports
+  needs: [report]
+  gives: [routing]
+
+mine:
+  kind: enhancer
+  operation: null
+  summary: Select pool samples near the failures (embedding neighbours), never from held-out roles.
+  options:
+    policy: {type: selection_policy, configurable: true, required: true}
+    pool: {type: role, default: mining_pool}
+    query: {type: role, default: proxy}
+    heldout: {type: roles, default: [benchmark]}
+  roles: [pool, query, heldout]
+  needs: [report, routing]
+  gives: [selection]
+
+augment:
+  kind: enhancer
+  operation: augment
+  summary: "Mining & augmentation: generative augmentations of pool samples chosen from validated root-cause findings."
+  options:
+    pool: {type: role, default: mining_pool}
+  roles: [pool]
+  needs: [report, routing]
+  gives: [selection]
+
+generate:
+  kind: enhancer
+  operation: generate
+  summary: "Data generation: an installed, qualified synthetic-data operation, when the task manifest permits it."
+  needs: [report, routing]
+  gives: [selection]
+
+auto_label:
+  kind: labeler
+  operation: pseudo_label
+  summary: Label the round's new samples (each routing path labels its own output).
+  needs: [selection]
+  gives: [selection]
+
+verify:
+  kind: verifier
+  operation: verify
+  summary: "VLM verification: accept labelled samples under the task criteria; rejects go back to routing (coded retry limits)."
+  needs: [selection]
+  gives: [selection]
+
+check:
+  kind: kpi-checker
+  operation: null
+  summary: "KPI & Config checker after every evaluation: coded target, improvement, round and budget rules pick the next branch (data gear, model gear, stop); the last one is the run's outcome."
+  options:
+    deployment: {type: deployment, configurable: true, nullable: true}
+  needs: [evaluation]

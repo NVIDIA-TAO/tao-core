@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The decision values a Job carries, resolved once from the CV defaults; the worker decides nothing itself.
 
 When the host builds a Job (a component Job or a dataset service), it resolves every value the Job's work
 decides with, once, from the defaults its composition root loaded
 (``khai.core.cv.defaults.load(overrides)``),
-and puts them in the PackJob. The worker (``khai.cv.core.resolved``) reads them only from the Job and
+and puts them in the PackJob. The worker (``khai.op.resolved``) reads them only from the Job and
 fails it (``invalid_arguments``) when one it needs is missing. So the host and the worker cannot disagree,
 and changing a value needs no image rebuild. The mapping lives here because both sides use it: the host to
 build Jobs, the worker's tools to run a pack's scripts by hand with the same values.
