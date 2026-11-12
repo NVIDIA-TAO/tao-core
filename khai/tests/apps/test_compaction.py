@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Opt-in compaction configuration and estimated counting without tokenizer dependencies."""
+
+import asyncio
+import builtins
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from khai.core.contracts.agents import AgentRef
+from khai.core.contracts.llm import ModelRef
+from khai.core.errors import ValidationError
+from khai.harness.agents.cv_agent import DELEGATE_TOOL
+from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.context import EstimatedTokenCounter
+from khai.harness.context.retrieval import RetrievalPorts
+
+from khai.apps.bootstrap.factory import (
+    ApplicationFactory,
+    _AgentSettings,
+    _build_agents,
+)
+from khai.apps.config.compaction import CompactionSettings
+from khai.apps.config.llm import LLMSettings
+from apps_support import make_config
+
+LLM_ENV = {
+    "KHAI_LLM_MODEL": "configured-model",
+    "KHAI_LLM_MAX_CONTEXT_TOKENS": "16000",
+    "KHAI_LLM_MAX_OUTPUT_TOKENS": "2048",
+    "KHAI_LLM_BASE_URL": "https://models.example/v1",
+    "KHAI_CHAT_SYSTEM_PROMPT": "Help the user.",
+}
+COMPACTION_ENV = {"KHAI_CONTEXT_COMPACTION": "true"}
+
+
+def settings(**overrides):
+    return LLMSettings.from_environment({**LLM_ENV, **COMPACTION_ENV, **overrides})
+
+
+def test_compaction_is_disabled_by_default_and_does_not_create_estimator():
+    configured = LLMSettings.from_environment(LLM_ENV)
+    assert configured.compaction is None
+    with patch(
+        "khai.apps.bootstrap.factory.EstimatedTokenCounter", side_effect=AssertionError("must not create")
+    ):
+        agents = _build_agents(
+            _AgentSettings(llm=configured, cv=None, gateway=AgentRef(name="intake", version="1")),
+            RetrievalPorts(),
+        )
+    assert agents.intake.definition.compaction is None
+    assert agents.intake._builder._packer is None
+
+
+def test_compaction_needs_only_opt_in_and_uses_default_policy():
+    configured = settings().compaction
+    assert configured == CompactionSettings()
+    policy = configured.policy()
+    assert (policy.trigger_ratio, policy.target_ratio, policy.keep_recent_exchanges) == (0.8, 0.6, 2)
+    assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (1024, 30, 4)
+
+
+def test_compaction_environment_configures_all_policy_limits():
+    configured = settings(
+        KHAI_CONTEXT_TRIGGER_RATIO="0.9",
+        KHAI_CONTEXT_TARGET_RATIO="0.5",
+        KHAI_CONTEXT_KEEP_RECENT_EXCHANGES="3",
+        KHAI_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS="512",
+        KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS="7.5",
+        KHAI_CONTEXT_MAX_SUMMARY_CALLS="2",
+    ).compaction
+    policy = configured.policy()
+    assert (policy.trigger_ratio, policy.target_ratio, policy.keep_recent_exchanges) == (0.9, 0.5, 3)
+    assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (512, 7.5, 2)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"KHAI_CONTEXT_COMPACTION": "tru"},
+        {"KHAI_CONTEXT_TRIGGER_RATIO": "nan"},
+        {"KHAI_CONTEXT_TARGET_RATIO": "0.99"},
+        {"KHAI_CONTEXT_KEEP_RECENT_EXCHANGES": "0"},
+        {"KHAI_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS": "2049"},
+        {"KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS": "inf"},
+        {"KHAI_CONTEXT_MAX_SUMMARY_CALLS": "0"},
+        {"KHAI_CONTEXT_MAX_SUMMARY_CALLS": "abc"},
+        {"KHAI_LLM_MODEL": ""},
+    ],
+)
+def test_invalid_compaction_configuration_fails_before_provider_setup(overrides):
+    with pytest.raises(ValidationError):
+        settings(**overrides)
+
+
+@pytest.mark.parametrize("with_cv", [False, True])
+def test_composition_uses_estimator_for_configured_model_and_all_shared_loop_agents(with_cv):
+    configured = settings()
+    cv = KhaiCvToolSettings(config_path=Path("/configured/cv.json")) if with_cv else None
+    agents = _build_agents(
+        _AgentSettings(llm=configured, cv=cv, gateway=AgentRef(name="intake", version="1")),
+        RetrievalPorts(),
+    )
+    assert agents.intake.definition.model.model == ModelRef(
+        provider="openai-compatible", name="configured-model"
+    )
+    assert agents.intake.definition.compaction == configured.compaction.policy()
+    counter = agents.intake._builder._packer._counter
+    assert isinstance(counter, EstimatedTokenCounter)
+    if with_cv:
+        assert agents.supervisor._agent.definition.compaction == configured.compaction.policy()
+        assert agents.supervisor._agent._builder._packer._counter is counter
+        binding = agents.intake._builder.dispatcher.registry.resolve(DELEGATE_TOOL)
+        assert binding.handler._agent._agent.definition.compaction == configured.compaction.policy()
+        assert binding.handler._agent._agent._builder._packer._counter is counter
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_startup_needs_no_tokenizer_files_or_optional_imports(tmp_path, enabled):
+    original_import = builtins.__import__
+    blocked = (
+        "khai.integrations.llm.token_counter",
+        "transformers",
+        "tokenizers",
+        "huggingface_hub",
+        "jinja2",
+    )
+
+    def without_tokenizers(name, *args, **kwargs):
+        assert not any(name == prefix or name.startswith(prefix + ".") for prefix in blocked)
+        return original_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=without_tokenizers):
+        configured = settings(KHAI_CONTEXT_COMPACTION=str(enabled).lower())
+        config = replace(make_config(tmp_path), llm=configured)
+        application = asyncio.run(ApplicationFactory(config).open())
+        try:
+            agent = application.chat._agent
+            assert agent.definition.model.model.name == "configured-model"
+            assert (agent.definition.compaction is not None) == enabled
+            if enabled:
+                assert isinstance(agent._builder._packer._counter, EstimatedTokenCounter)
+            else:
+                assert agent._builder._packer is None
+        finally:
+            asyncio.run(application.close_resources())

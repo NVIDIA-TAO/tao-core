@@ -1,0 +1,19 @@
+[Unit]
+Description=KHAI execution worker
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User={{SERVICE_USER}}
+Group={{SERVICE_GROUP}}
+UMask=0007
+WorkingDirectory={{WORKING_DIR}}
+ExecStart={{PYTHON}} -m khai.integrations.compute.workers.bootstrap --config {{CONFIG}}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec={{TIMEOUT_STOP_SEC}}
+
+[Install]
+WantedBy=multi-user.target

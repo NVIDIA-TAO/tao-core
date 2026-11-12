@@ -1,0 +1,127 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Explicit target-side authorization for generic container images and mounts."""
+
+import stat
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from khai.core.contracts.jobs import BindMount, ContainerSpec
+from khai.core.errors import CapabilityError, ValidationError
+
+
+def _valid_path(path: Path) -> bool:
+    return (
+        isinstance(path, Path)
+        and path.is_absolute()
+        and path != Path(path.anchor)
+        and ".." not in path.parts
+        and not str(path).startswith("//")
+        and not any(ord(character) < 32 or ord(character) == 127 for character in str(path))
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class LaunchPolicy:
+    """Configured target mount roots and Docker socket for container admission.
+
+    Any image reference the host asks for is launched; this policy no longer
+    carries an approved-image allowlist. khai.core still requires every
+    reference to name a SHA-256 digest, so a tag is rejected before a request
+    reaches the worker, but the repository it names is not constrained here.
+
+    Construction performs no filesystem access, including when validating a
+    remote deployment on the client. Call ``validate`` on the execution target
+    before creating a container or admitting a Job. Roots are trusted target
+    configuration, not values supplied by an agent or a container request.
+    Empty roots permit containers without mounts only. This is admission
+    validation, not protection against concurrent privileged host path changes.
+
+    ``data_dir`` is the worker's data directory, where transfers save and read
+    files. A container that asks for it with ``ContainerSpec.data_dir_mount``
+    gets it mounted read-write at that path. It lies inside an approved root, so
+    that mount passes the same checks as every other.
+    """
+
+    allowed_mount_roots: tuple[Path, ...]
+    docker_socket: Path
+    data_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.allowed_mount_roots) is not tuple
+            or any(not _valid_path(root) for root in self.allowed_mount_roots)
+            or len(set(self.allowed_mount_roots)) != len(self.allowed_mount_roots)
+            or not _valid_path(self.docker_socket)
+        ):
+            raise ValidationError("invalid_launch_policy", "Explicit mount policy is invalid")
+        if self.data_dir is not None and (
+            not _valid_path(self.data_dir)
+            or not any(self.data_dir.is_relative_to(root) for root in self.allowed_mount_roots)
+        ):
+            raise ValidationError(
+                "invalid_launch_policy", "The data directory must lie inside an approved mount root"
+            )
+
+    def mounted(self, container: ContainerSpec) -> ContainerSpec:
+        """Return ``container`` as it is launched: its data directory request as a bind mount."""
+        if container.data_dir_mount is None:
+            return container
+        if self.data_dir is None:
+            raise CapabilityError(
+                "data_dir_not_configured", "This worker has no data directory to mount"
+            )
+        mount = BindMount(source=str(self.data_dir), target=container.data_dir_mount, read_only=False)
+        return replace(container, mounts=(*container.mounts, mount), data_dir_mount=None)
+
+    def validate(self, container: ContainerSpec) -> None:
+        """Reject unsupported Docker options, escaping mounts and socket exposure.
+
+        The image reference is not checked here. Existing roots and sources
+        resolve on the target. Only regular files and directories may be
+        mounted; special files, socket sources and any ancestor exposing the
+        configured Docker socket are rejected. The data directory mount is
+        checked like the others. Public errors intentionally omit private host
+        paths.
+        """
+        if not isinstance(container, ContainerSpec):
+            raise ValidationError("invalid_container_request", "Expected a ContainerSpec")
+        from khai.integrations.compute.workers.docker import docker_options
+
+        container = self.mounted(container)
+        docker_options(container)
+        if not container.mounts:
+            return
+        roots = []
+        try:
+            for configured_root in self.allowed_mount_roots:
+                root = configured_root.resolve(strict=True)
+                if root == Path(root.anchor) or not root.is_dir():
+                    raise ValidationError("invalid_mount_root", "Approved mount root is not a directory")
+                roots.append(root)
+            docker_socket = self.docker_socket.resolve(strict=False)
+        except (OSError, RuntimeError):
+            raise ValidationError(
+                "mount_root_unavailable", "Cannot validate configured target mount roots"
+            ) from None
+        for mount in container.mounts:
+            try:
+                source = Path(mount.source).resolve(strict=True)
+                mode = source.stat().st_mode
+            except (OSError, RuntimeError):
+                raise ValidationError(
+                    "mount_source_unavailable", "Cannot validate the target mount source"
+                ) from None
+            if (
+                source == Path(source.anchor)
+                or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))
+                or docker_socket.is_relative_to(source)
+            ):
+                raise ValidationError(
+                    "unsafe_mount_source", "Mount source exposes a protected target path"
+                )
+            if not any(source.is_relative_to(root) for root in roots):
+                raise ValidationError(
+                    "mount_source_not_allowed", "Mount source is outside approved roots"
+                )

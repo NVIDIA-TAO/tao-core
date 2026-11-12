@@ -1,0 +1,704 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Docker adapter semantics using an injected Engine API, without running containers."""
+
+from dataclasses import replace
+
+import pytest
+
+from khai.core.contracts.jobs import BindMount, ContainerSpec, ResourceRequirements
+from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.integrations.compute.workers.docker import DockerRuntime
+
+IMAGE = "registry.example.invalid/team/cv@sha256:" + "a" * 64
+IMAGE_ID = "sha256:" + "b" * 64
+ENDPOINT = "unix:///var/run/docker.sock"
+
+
+class FakeAPIError(Exception):
+    def __init__(self, status_code: int):
+        super().__init__("unredacted provider diagnostic")
+        self.status_code = status_code
+
+
+class FakeSDKError(Exception):
+    pass
+
+
+class Output:
+    def __init__(self, chunks=(), failure=None):
+        self.chunks = iter(chunks)
+        self.failure = failure
+        self.closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self.chunks)
+        except StopIteration:
+            if self.failure is not None:
+                raise self.failure
+            raise
+
+    def close(self):
+        self.closed = True
+
+
+class Engine:
+    def __init__(self):
+        self.calls = []
+        self.failures = {}
+        self.os = "linux"
+        self.image = {"Id": IMAGE_ID, "Os": "linux", "RepoDigests": [IMAGE]}
+        self.container = {
+            "Id": "container-1",
+            "Image": IMAGE_ID,
+            "Config": {"Image": IMAGE, "Labels": {"khai.profile": "fingerprint"}},
+            "State": {"Running": True},
+        }
+        self.execution = {
+            "Running": False,
+            "ExitCode": 0,
+            "Pid": 0,
+            "ContainerID": "container-1",
+        }
+        self.output = Output((b"stdout", b"stderr"))
+        self.create_reply = {"Id": "container-1", "Warnings": []}
+        self.closed = False
+
+    def _call(self, method, *args, **kwargs):
+        self.calls.append((method, args, kwargs))
+        if method in self.failures:
+            raise self.failures[method]
+
+    def info(self):
+        self._call("info")
+        return {"OSType": self.os}
+
+    def inspect_image(self, image):
+        self._call("inspect_image", image)
+        return self.image
+
+    def inspect_container(self, identity):
+        self._call("inspect_container", identity)
+        return self.container
+
+    def create_host_config(self, **kwargs):
+        self._call("create_host_config", **kwargs)
+        return {"host_options": kwargs}
+
+    def create_container(self, **kwargs):
+        self._call("create_container", **kwargs)
+        return self.create_reply
+
+    def start(self, identity):
+        self._call("start", identity)
+
+    def stop(self, identity, **kwargs):
+        self._call("stop", identity, **kwargs)
+
+    def remove_container(self, identity, **kwargs):
+        self._call("remove_container", identity, **kwargs)
+
+    def exec_create(self, identity, **kwargs):
+        self._call("exec_create", identity, **kwargs)
+        return {"Id": "exec-1"}
+
+    def exec_start(self, identity, **kwargs):
+        self._call("exec_start", identity, **kwargs)
+        return self.output
+
+    def exec_inspect(self, identity):
+        self._call("exec_inspect", identity)
+        return self.execution
+
+    def close(self):
+        self._call("close")
+        self.closed = True
+
+
+def runtime(engine):
+    return DockerRuntime(ENDPOINT, client=engine, api_errors=(FakeAPIError,), sdk_errors=(FakeSDKError,))
+
+
+def profile():
+    return ContainerSpec(
+        image=IMAGE,
+        argv=("/app/start-worker-environment", "--config", "/config/start.json"),
+        mounts=(BindMount(source="/srv/datasets", target="/inputs"),),
+        environment={"MODE": "cv"},
+        workdir="/workspace",
+        resources=ResourceRequirements(cpu_millis=1500, memory_bytes=1024**3, gpu_devices=("GPU-123",)),
+    )
+
+
+def test_create_preserves_explicit_startup_profile_without_pull_or_shell():
+    engine = Engine()
+    adapter = runtime(engine)
+    assert adapter.create_container(profile(), "khai-project-1", {"khai.profile": "fp"}) == "container-1"
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert host == {
+        "auto_remove": False,
+        "restart_policy": {"Name": "no"},
+        "mounts": [{"Type": "bind", "Source": "/srv/datasets", "Target": "/inputs", "ReadOnly": True}],
+        "nano_cpus": 1_500_000_000,
+        "mem_limit": 1024**3,
+        "device_requests": [{"Driver": "nvidia", "Capabilities": [["gpu"]], "DeviceIDs": ["GPU-123"]}],
+    }
+    launch = next(kwargs for method, _, kwargs in engine.calls if method == "create_container")
+    assert launch["image"] == IMAGE
+    assert launch["entrypoint"] == ["/app/start-worker-environment"]
+    assert launch["command"] == ["--config", "/config/start.json"]
+    assert launch["environment"] == {"MODE": "cv"}
+    assert launch["working_dir"] == "/workspace"
+    assert launch["stdin_open"] is False and launch["tty"] is False
+    assert launch["labels"] == {"khai.profile": "fp"}
+    assert [name for name, _, _ in engine.calls] == [
+        "info",
+        "inspect_image",
+        "create_host_config",
+        "create_container",
+    ]
+
+
+def test_no_implicit_gpu_or_resource_limits():
+    engine = Engine()
+    adapter = runtime(engine)
+    adapter.create_container(replace(profile(), resources=ResourceRequirements()), "project", {})
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert "device_requests" not in host
+    assert "nano_cpus" not in host and "mem_limit" not in host
+
+
+def test_all_gpus_is_an_explicit_request():
+    engine = Engine()
+    runtime(engine).create_container(
+        replace(profile(), resources=ResourceRequirements(gpu_devices=("all",))), "project", {}
+    )
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert host["device_requests"] == [{"Driver": "nvidia", "Capabilities": [["gpu"]], "Count": -1}]
+
+
+@pytest.mark.parametrize(
+    "image_patch,code",
+    [
+        ({"RepoDigests": ["other@sha256:" + "c" * 64]}, "image_digest_mismatch"),
+        ({"Os": "windows"}, "unsupported_image_os"),
+    ],
+)
+def test_unqualified_image_fails_before_mutation(image_patch, code):
+    engine = Engine()
+    engine.image.update(image_patch)
+    with pytest.raises(CapabilityError) as error:
+        runtime(engine).create_container(profile(), "project", {})
+    assert error.value.code == code
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+def test_missing_image_is_not_pulled():
+    engine = Engine()
+    engine.failures["inspect_image"] = FakeAPIError(404)
+    with pytest.raises(CapabilityError) as error:
+        runtime(engine).create_container(profile(), "project", {})
+    assert error.value.code == "container_image_missing"
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+def test_tagged_digest_reference_matches_loaded_manifest_digest():
+    engine = Engine()
+    tagged = IMAGE.replace("cv@", "cv:release@")
+    assert (
+        runtime(engine).create_container(replace(profile(), image=tagged), "project", {})
+        == "container-1"
+    )
+
+
+def test_unsupported_engine_is_closed():
+    engine = Engine()
+    engine.os = "windows"
+    with pytest.raises(CapabilityError, match="Linux"):
+        runtime(engine)
+    assert engine.closed
+
+
+def test_failed_engine_probe_closes_client_and_sanitizes_error():
+    engine = Engine()
+    engine.failures["info"] = OSError("secret endpoint detail")
+    with pytest.raises(ProviderError) as error:
+        runtime(engine)
+    assert error.value.code == "docker_transport_error"
+    assert "secret" not in str(error.value)
+    assert engine.closed
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "tcp://localhost:2375",
+        "https://engine.example",
+        "unix://host/run/docker.sock",
+        "unix:///",
+        "unix:///run/docker.sock?credential=secret",
+        "unix:///run/docker.sock#fragment",
+    ],
+)
+def test_only_explicit_target_local_unix_endpoint(endpoint):
+    engine = Engine()
+    with pytest.raises(ValidationError):
+        DockerRuntime(endpoint, client=engine)
+    assert engine.calls == []
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 301, True, 1.5])
+def test_invalid_timeout_rejected_before_engine_call(timeout):
+    engine = Engine()
+    with pytest.raises(ValidationError):
+        DockerRuntime(ENDPOINT, timeout_seconds=timeout, client=engine)
+    assert engine.calls == []
+
+
+def test_container_inspection_preserves_identity_and_immutable_labels():
+    engine = Engine()
+    observed = runtime(engine).inspect_container("project")
+    assert observed.container_id == "container-1"
+    assert observed.image_id == IMAGE_ID
+    assert observed.image_reference == IMAGE
+    assert observed.running
+    engine.container["Config"]["Labels"]["khai.profile"] = "changed"
+    assert observed.labels["khai.profile"] == "fingerprint"
+    with pytest.raises(TypeError):
+        observed.labels["mutate"] = "no"
+
+
+def test_only_inspect_container_404_means_absent():
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures["inspect_container"] = FakeAPIError(404)
+    assert adapter.inspect_container("project") is None
+    for failure in (FakeAPIError(403), FakeAPIError(500), OSError("secret")):
+        engine.failures["inspect_container"] = failure
+        with pytest.raises(ProviderError):
+            adapter.inspect_container("project")
+
+
+def test_malformed_empty_labels_are_not_accepted_as_an_empty_mapping():
+    engine = Engine()
+    engine.container["Config"]["Labels"] = []
+    with pytest.raises(ProviderError) as error:
+        runtime(engine).inspect_container("project")
+    assert error.value.code == "docker_invalid_response"
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        (FakeAPIError(409), "docker_api_rejected"),
+        (FakeAPIError(500), "docker_outcome_unknown"),
+        (OSError("private socket detail"), "docker_outcome_unknown"),
+        (FakeSDKError("private SDK detail"), "docker_configuration_error"),
+    ],
+)
+def test_mutation_failures_are_safe_and_not_retried(failure, expected):
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures["start"] = failure
+    with pytest.raises(ProviderError) as error:
+        adapter.start_container("container-1")
+    assert error.value.code == expected
+    assert "private" not in str(error.value) and "unredacted" not in str(error.value)
+    assert [name for name, _, _ in engine.calls].count("start") == 1
+    assert error.value.info.retryable is False
+
+
+def test_container_stop_requests_project_termination_but_does_not_report_terminal():
+    engine = Engine()
+    adapter = runtime(engine)
+    assert adapter.stop_container("container-1", timeout_seconds=7) is None
+    assert engine.calls[-1] == ("stop", ("container-1",), {"timeout": 7})
+    assert adapter.inspect_container("container-1").running  # caller must verify it stopped
+
+
+@pytest.mark.parametrize(
+    "operation,method", [("stop_container", "stop"), ("remove_container", "remove_container")]
+)
+def test_cleanup_404_requires_reinspection_to_confirm_absence(operation, method):
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures[method] = FakeAPIError(404)
+    engine.failures["inspect_container"] = FakeAPIError(404)
+    assert getattr(adapter, operation)("container-1") is None
+    assert [(name, args) for name, args, _ in engine.calls[-2:]] == [
+        (method, ("container-1",)),
+        ("inspect_container", ("container-1",)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "operation,method", [("stop_container", "stop"), ("remove_container", "remove_container")]
+)
+def test_cleanup_404_does_not_claim_absence_when_container_is_still_visible(operation, method):
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures[method] = FakeAPIError(404)
+    with pytest.raises(ProviderError) as error:
+        getattr(adapter, operation)("container-1")
+    assert error.value.code == "docker_cleanup_pending"
+    assert error.value.info.retryable is True
+    assert error.value.info.details == {"status_code": 404}
+    assert [name for name, _, _ in engine.calls].count(method) == 1
+    assert "unredacted" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "operation,method", [("stop_container", "stop"), ("remove_container", "remove_container")]
+)
+def test_cleanup_404_does_not_hide_failed_confirmation(operation, method):
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures[method] = FakeAPIError(404)
+    engine.failures["inspect_container"] = OSError("private engine detail")
+    with pytest.raises(ProviderError) as error:
+        getattr(adapter, operation)("container-1")
+    assert error.value.code == "docker_transport_error"
+    assert error.value.info.retryable is True
+    assert "private" not in str(error.value)
+
+
+def test_remove_409_is_retryable_without_repeating_or_forcing_removal():
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures["remove_container"] = FakeAPIError(409)
+    with pytest.raises(ProviderError) as error:
+        adapter.remove_container("container-1")
+    assert error.value.code == "docker_cleanup_pending"
+    assert error.value.info.retryable is True
+    assert error.value.info.details == {"status_code": 409}
+    assert engine.calls[-1] == ("remove_container", ("container-1",), {"force": False, "v": False})
+    assert [name for name, _, _ in engine.calls].count("remove_container") == 1
+    assert "unredacted" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "operation,method,status",
+    [
+        ("stop_container", "stop", 403),
+        ("stop_container", "stop", 409),
+        ("remove_container", "remove_container", 403),
+    ],
+)
+def test_other_cleanup_rejections_are_not_mislabeled_as_transient(operation, method, status):
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures[method] = FakeAPIError(status)
+    with pytest.raises(ProviderError) as error:
+        getattr(adapter, operation)("container-1")
+    assert error.value.code == "docker_api_rejected"
+    assert error.value.info.retryable is False
+    assert [name for name, _, _ in engine.calls] == ["info", method]
+
+
+def test_job_command_is_literal_exec_inside_existing_container():
+    engine = Engine()
+    adapter = runtime(engine)
+    spec = replace(profile(), argv=("python", "-m", "cv.operation", "literal; $(touch nope)"))
+    assert adapter.create_exec("container-1", spec) == "exec-1"
+    assert engine.calls[-1] == (
+        "exec_create",
+        ("container-1",),
+        {
+            "cmd": list(spec.argv),
+            "environment": {"MODE": "cv"},
+            "workdir": "/workspace",
+            "stdout": True,
+            "stderr": True,
+            "stdin": False,
+            "tty": False,
+            "privileged": False,
+        },
+    )
+    assert not any(name in ("create_container", "start", "stop") for name, _, _ in engine.calls)
+
+
+def test_exec_start_is_called_before_return_and_output_is_bounded_then_closed():
+    engine = Engine()
+    engine.output = Output((b"x" * 150000, b"done"))
+    stream = runtime(engine).start_exec("exec-1")
+    assert engine.calls[-1] == (
+        "exec_start",
+        ("exec-1",),
+        {
+            "detach": False,
+            "tty": False,
+            "stream": True,
+            "demux": False,
+        },
+    )
+    chunks = list(stream)
+    assert max(map(len, chunks)) <= 65536
+    assert b"".join(chunks) == b"x" * 150000 + b"done"
+    assert engine.output.closed
+
+
+def test_stream_can_be_closed_before_first_read_without_cancelling_job():
+    engine = Engine()
+    stream = runtime(engine).start_exec("exec-1")
+    stream.close()
+    stream.close()
+    assert list(stream) == []
+    assert engine.output.closed
+    assert not any(name == "stop" for name, _, _ in engine.calls)
+
+
+def test_stream_failure_is_sanitized_and_closes_connection():
+    engine = Engine()
+    engine.output = Output((b"partial",), OSError("unredacted private stream error"))
+    stream = runtime(engine).start_exec("exec-1")
+    assert next(stream) == b"partial"
+    with pytest.raises(ProviderError) as error:
+        next(stream)
+    assert error.value.code == "docker_stream_lost"
+    assert "private" not in str(error.value)
+    assert engine.output.closed
+
+
+def test_unexpected_programming_error_is_not_hidden_as_transport():
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures["start"] = AssertionError("programming bug")
+    with pytest.raises(AssertionError):
+        adapter.start_container("container-1")
+
+
+def test_exec_inspection_does_not_turn_never_started_zero_into_success():
+    observed = runtime(Engine()).inspect_exec("exec-1")
+    assert observed.running is False and observed.exit_code == 0 and observed.pid == 0
+    assert observed.container_id == "container-1"
+    # The worker's persisted start evidence, not this adapter, determines success.
+    assert not hasattr(observed, "succeeded")
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"Running": "false"},
+        {"ExitCode": False},
+        {"Pid": -1},
+        {"ContainerID": None},
+    ],
+)
+def test_malformed_exec_observations_never_become_terminal(patch):
+    engine = Engine()
+    engine.execution.update(patch)
+    with pytest.raises(ProviderError) as error:
+        runtime(engine).inspect_exec("exec-1")
+    assert error.value.code == "docker_invalid_response"
+
+
+def test_create_warning_does_not_expose_raw_provider_diagnostic():
+    engine = Engine()
+    engine.create_reply["Warnings"] = ["private daemon information"]
+    with pytest.raises(ProviderError) as error:
+        runtime(engine).create_container(profile(), "project", {})
+    assert error.value.code == "docker_configuration_warning"
+    assert "private" not in str(error.value)
+
+
+def test_readiness_probes_explicit_gpu_request_without_container_mutation():
+    calls = []
+    engine = Engine()
+    engine.info = lambda: {
+        "OSType": "linux",
+        "Runtimes": {"nvidia": {"path": "nvidia-container-runtime"}},
+    }
+
+    def probe(argv):
+        calls.append(argv)
+        return "0, GPU-123, 580.95.05\n" if argv[0] == "nvidia-smi" else "1.18.0"
+
+    runtime = DockerRuntime(ENDPOINT, client=engine, gpu_probe=probe)
+    assert calls == []  # Constructing a CPU-capable adapter needs no NVIDIA stack.
+    runtime.check_ready(profile())
+    assert len(calls) == 2
+    assert [name for name, _, _ in engine.calls] == ["inspect_image"]
+
+
+def test_readiness_rechecks_docker_access():
+    engine = Engine()
+    provider = runtime(engine)
+    engine.failures["info"] = OSError("private socket error")
+    with pytest.raises(ProviderError) as error:
+        provider.check_ready(profile())
+    assert error.value.code == "docker_transport_error"
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+def test_missing_image_readiness_is_actionable_and_retryable():
+    engine = Engine()
+    provider = runtime(engine)
+    profile_cpu = replace(profile(), resources=ResourceRequirements())
+    engine.failures["inspect_image"] = FakeAPIError(404)
+    with pytest.raises(CapabilityError) as error:
+        provider.check_ready(profile_cpu)
+    assert error.value.code == "container_image_missing"
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+    del engine.failures["inspect_image"]
+    provider.check_ready(profile_cpu)
+
+
+def test_explicit_image_pull_uses_sdk_and_revalidates_pinned_content():
+    engine = Engine()
+    engine.failures["inspect_image"] = FakeAPIError(404)
+
+    def pull(image, **kwargs):
+        engine._call("pull", image, **kwargs)
+        del engine.failures["inspect_image"]
+        return iter(({"status": "Downloading"}, {"status": "Complete"}))
+
+    engine.pull = pull
+    adapter = runtime(engine)
+    adapter.pull_image(replace(profile(), resources=ResourceRequirements()))
+    assert [name for name, _, _ in engine.calls].count("pull") == 1
+    assert engine.calls[-1][0] == "inspect_image"
+    adapter.pull_image(replace(profile(), resources=ResourceRequirements()))
+    assert [name for name, _, _ in engine.calls].count("pull") == 1
+
+
+def test_pull_failure_is_sanitized_and_never_creates_container():
+    engine = Engine()
+    engine.failures["inspect_image"] = FakeAPIError(404)
+    engine.pull = lambda *args, **kwargs: iter(({"errorDetail": {"message": "private registry token"}},))
+    with pytest.raises(ProviderError) as error:
+        runtime(engine).pull_image(replace(profile(), resources=ResourceRequirements()))
+    assert error.value.code == "image_pull_failed"
+    assert "private" not in str(error.value)
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+def test_docker_options_are_normalized_for_sdk_without_overriding_owned_fields():
+    engine = Engine()
+    options = {
+        "shm_size": 1024**3,
+        "ipc_mode": "private",
+        "network_mode": "bridge",
+        "init": True,
+        "ulimits": [{"name": "memlock", "soft": -1, "hard": -1}],
+        "user": "1000:1000",
+    }
+    runtime(engine).create_container(replace(profile(), docker_options=options), "project", {})
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert host["shm_size"] == 1024**3
+    assert host["ulimits"] == [{"Name": "memlock", "Soft": -1, "Hard": -1}]
+    assert host["auto_remove"] is False
+    assert host["restart_policy"] == {"Name": "no"}
+    launch = next(kwargs for method, _, kwargs in engine.calls if method == "create_container")
+    assert launch["user"] == "1000:1000"
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "privileged",
+        "mounts",
+        "volumes",
+        "devices",
+        "device_requests",
+        "image",
+        "command",
+        "labels",
+        "auto_remove",
+        "restart_policy",
+    ],
+)
+def test_docker_options_cannot_bypass_ownership_or_mount_confinement(option):
+    engine = Engine()
+    with pytest.raises(ValidationError):
+        runtime(engine).create_container(
+            replace(profile(), docker_options={option: True}), "project", {}
+        )
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"shm_size": -1},
+        {"init": "true"},
+        {"ipc_mode": "container:other"},
+        {"ipc_mode": "host"},
+        {"network_mode": "host"},
+        {"network_mode": " bad network "},
+        {"network_mode": "container:other"},
+        {"ulimits": [{"name": "nofile", "soft": 100, "hard": 10}]},
+    ],
+)
+def test_invalid_sdk_option_values_are_rejected(options):
+    engine = Engine()
+    with pytest.raises(ValidationError):
+        runtime(engine).create_container(replace(profile(), docker_options=options), "project", {})
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+def test_container_cleanup_uses_sdk_without_force_or_image_pruning():
+    engine = Engine()
+    engine.remove_container = lambda *args, **kwargs: engine._call("remove_container", *args, **kwargs)
+    runtime(engine).remove_container("container-1")
+    assert engine.calls[-1] == ("remove_container", ("container-1",), {"force": False, "v": False})
+
+
+@pytest.mark.parametrize(
+    "size,expected", [("2g", 2 * 1024**3), ("128MB", 128 * 1024**2), ("1024", 1024)]
+)
+def test_sdk_shared_memory_size_input_accepts_units(size, expected):
+    engine = Engine()
+    runtime(engine).create_container(
+        replace(profile(), docker_options={"shm_size": size}), "project", {}
+    )
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert host["shm_size"] == expected
+
+
+@pytest.mark.parametrize(
+    "ulimits",
+    [
+        [{"name": "nofile\\x00", "soft": 1, "hard": 2}],
+        [{"name": "nofile", "soft": 1, "hard": 2}, {"name": "nofile", "soft": 2, "hard": 3}],
+    ],
+)
+def test_ulimit_names_are_valid_and_unique(ulimits):
+    engine = Engine()
+    with pytest.raises(ValidationError):
+        runtime(engine).create_container(
+            replace(profile(), docker_options={"ulimits": ulimits}), "project", {}
+        )
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+@pytest.mark.parametrize("network", ["bridge", "none", "project_data-network.1"])
+def test_allowed_isolated_or_named_docker_networks(network):
+    engine = Engine()
+    runtime(engine).create_container(
+        replace(profile(), docker_options={"network_mode": network}), "project", {}
+    )
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert host["network_mode"] == network
+
+
+def test_container_exit_observation_and_bounded_diagnostic_tail():
+    engine = Engine()
+    engine.container["State"] = {
+        "Running": False,
+        "ExitCode": 137,
+        "OOMKilled": True,
+        "Error": "engine note",
+    }
+    output = Output((b"a" * 65536, b"tail"))
+    engine.logs = lambda *args, **kwargs: output
+    adapter = runtime(engine)
+    observation = adapter.inspect_container("container-1")
+    assert observation.exit_code == 137 and observation.oom_killed is True
+    assert observation.error == "engine note"
+    assert adapter.container_logs("container-1", max_bytes=8) == b"aaaatail"
+    assert output.closed

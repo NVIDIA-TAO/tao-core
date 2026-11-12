@@ -1,0 +1,50 @@
+# Credentials and local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.token
+
+# Local databases, run state and operator-supplied data
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+/state/
+/artifacts/
+/datasets/
+/checkpoints/
+/khai/runtime/
+
+# Model weights, checkpoints and caches
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+**/huggingface/
+
+# Python build products and tool caches
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage*
+htmlcov/
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.tmp

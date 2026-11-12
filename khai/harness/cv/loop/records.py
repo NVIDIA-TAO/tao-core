@@ -1,0 +1,187 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Loop records and their states.
+
+A plan waits in the queue (``queued``) until the plan executor starts it, then runs attempts one
+at a time. An attempt is one teacher run with the gears of one plan
+revision. It has a Data Gear stage and, when the agent asks for it, a Model Gear stage. Each
+stage runs steps.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
+
+from khai.harness.cv.targets import Gear
+
+SECONDS_PER_HOUR = 3600
+
+
+class LoopStatus(str, Enum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    AWAITING_DECISION = "awaiting_decision"
+    STOPPING = "stopping"
+    CANDIDATE_FOUND = "candidate_found"
+    EXHAUSTED = "exhausted"
+    STOPPED = "stopped"
+
+    @property
+    def terminal(self) -> bool:
+        return self in (LoopStatus.CANDIDATE_FOUND, LoopStatus.EXHAUSTED, LoopStatus.STOPPED)
+
+
+class StageStatus(str, Enum):
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class StepStatus(str, Enum):
+    PENDING = "pending"
+    SUBMITTING = "submitting"
+    SUBMITTED = "submitted"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def terminal(self) -> bool:
+        return self in (StepStatus.SUCCEEDED, StepStatus.FAILED, StepStatus.CANCELLED)
+
+
+DEFAULT_OWNER = "local"
+
+
+@dataclass(frozen=True)
+class Plan:
+    plan_id: str
+    spec: Mapping[str, Any]
+    status: LoopStatus
+    reason: str
+    created_at: float
+    owner: str = DEFAULT_OWNER
+    parent_plan_id: str | None = None  # the plan this one replaced (``replan``)
+    started_at: float | None = None  # when the plan executor started it; None while queued
+    executor_id: str | None = None  # the plan executor driving it, while its lease lasts
+    lease_until: float | None = None
+    submitted_reported_at: float | None = None  # when the user was told it was submitted
+    ended_reported_at: float | None = None  # when the user was told it ended
+
+    @property
+    def revision(self) -> int:
+        """The PlanSpec revision this record holds (1 for the original plan)."""
+        return self.spec.get("revision", 1)
+
+    @property
+    def deadline(self) -> float | None:
+        """The wall-time limit, counted from the start (a queued plan has none yet)."""
+        wall_time = self.spec["budget"].get("wall_clock_s")
+        if wall_time is None or self.started_at is None:
+            return None
+        return self.started_at + wall_time
+
+    @property
+    def gpu_seconds(self) -> float:
+        return self.spec["budget"]["gpu_hours"] * SECONDS_PER_HOUR
+
+    @property
+    def max_teachers(self) -> int:
+        return self.spec["scope"]["max_teachers"]
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """One teacher run of the plan: the revision whose gears it runs (``gears`` is read from that
+    revision, not stored with the attempt)."""
+
+    plan_id: str
+    number: int
+    revision: int
+    gears: Mapping[str, Any]
+    reason: str
+
+    @property
+    def model_id(self) -> str:
+        return self.gears["model"]["model_id"]
+
+    @property
+    def gpu_seconds(self) -> float:
+        return self.gears["budget"]["gpu_hours"] * SECONDS_PER_HOUR
+
+
+@dataclass(frozen=True)
+class Stage:
+    """One gear of one attempt, with the extracted outcome and the agent's judgment of it."""
+
+    plan_id: str
+    attempt: int
+    gear: Gear
+    status: StageStatus
+    outcome: Mapping[str, Any] | None = None
+    judgment: Mapping[str, Any] | None = None
+    ended_at: float | None = None  # when it ended and its outcome was extracted
+    progress_reported_at: float | None = None  # when the user was told it ended
+    decision_overdue_reported_at: float | None = None  # when told its decision is overdue
+
+    @property
+    def ref(self) -> str:
+        """The stage's id within its plan, ``<attempt>/<gear>``."""
+        return f"{self.attempt}/{self.gear.value}"
+
+
+@dataclass(frozen=True)
+class AgentReport:
+    """What an agent reported after acting on a plan (its private history is stored elsewhere)."""
+
+    plan_id: str
+    revision: int
+    agent: str
+    report: str
+    created_at: float
+
+
+class CommandKind(str, Enum):
+    """What the user commanded for an existing plan, through Intake."""
+
+    CHANGE = "change"
+    STOP = "stop"
+
+
+@dataclass(frozen=True)
+class PlanCommand:
+    """The user's command about an existing plan, waiting for the plan supervisor.
+
+    ``text`` is the command in Intake's words. ``handled_at`` and ``report`` are set when the plan
+    supervisor has acted on it; ``reported_at`` when the user was told.
+    """
+
+    command_id: str
+    plan_id: str
+    kind: CommandKind
+    text: str
+    created_at: float
+    handled_at: float | None = None
+    report: str | None = None
+    reported_at: float | None = None
+
+
+@dataclass(frozen=True)
+class StepRecord:
+    plan_id: str
+    attempt: int
+    gear: Gear
+    index: int
+    name: str
+    status: StepStatus
+    job: Mapping[str, Any] | None = None
+    result: Mapping[str, Any] | None = None
+    error: str | None = None
+    gpu_seconds: float = 0.0
+
+    @property
+    def job_id(self) -> str:
+        return f"{self.plan_id}.{self.attempt}.{self.gear.value}.{self.name}"

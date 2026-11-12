@@ -1,0 +1,348 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import asyncio
+import json
+
+import pytest
+from harness_support import SCENARIO, task, write_site
+
+from khai.core.contracts.tools import ToolCall, ToolFailureKind
+from khai.core.errors import KhaiError, NotFoundError, ValidationError
+from khai.harness.agents.instructions import (
+    CV_AGENT,
+    GEAR_AGENT,
+    INTAKE,
+    PLAN_SUPERVISOR,
+    agent_instructions,
+)
+from khai.harness.agents.khai_cv_tool import (
+    CV_AGENT_ROLE,
+    INTAKE_ROLE,
+    KhaiCvToolSettings,
+    khai_cv_bindings,
+    khai_cv_instructions,
+    khai_cv_tool_refs,
+)
+from khai.harness.cv.loop.actions import run_action
+from khai.harness.cv.loop.session import load_site
+from khai.harness.cv.registries.packaged import model_manifests
+from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
+from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
+
+
+@pytest.fixture
+def config(tmp_path):
+    write_site(tmp_path / "site.json")
+    (tmp_path / "scenario.json").write_text(json.dumps(SCENARIO))
+    (tmp_path / "task.json").write_text(json.dumps(task()))
+    path = tmp_path / "khai-cv.json"
+    path.write_text(
+        json.dumps(
+            {
+                "db": "state/loop.sqlite",
+                "workspace": "state/work",
+                "site": "site.json",
+                "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "state/jobs"},
+            }
+        )
+    )
+    return path
+
+
+def test_actions_return_json_and_advance_the_loop(config):
+    models = run_action(config, "s1", "catalog", {})
+    draft = run_action(config, "s1", "task-draft", {"task": task()})
+    created = run_action(
+        config,
+        "s1",
+        "plan-create",
+        {"task": task(), "digest": draft["digest"], "idempotency_key": "c1"},
+    )
+    started = run_action(
+        config,
+        "s1",
+        "start",
+        {"plan_id": created["plan_id"], "executor": "e1", "idempotency_key": "s1"},
+    )
+    status = run_action(config, "s1", "status", {"plan_id": created["plan_id"]})
+
+    assert [model["id"] for model in models["models"]] == ["teacher-a", "teacher-b", "weak-x"]
+    assert (created["status"], started["attempt"]) == ("queued", 1)
+    assert (status["status"], status["next"]) == ("awaiting_decision", "decide")
+    assert status["attempts"][0]["stages"][0]["values"] == {"kpi": 0.85, "latency": 20.0}
+
+
+def test_the_config_sets_how_long_a_decision_may_wait(config):
+    raw = json.loads(config.read_text())
+    config.write_text(json.dumps({**raw, "decision_overdue_seconds": 0.001}))
+    draft = run_action(config, "s1", "task-draft", {"task": task()})
+    created = run_action(
+        config, "s1", "plan-create", {"task": task(), "digest": draft["digest"], "idempotency_key": "c1"}
+    )
+    plan_id = created["plan_id"]
+    run_action(config, "s1", "start", {"plan_id": plan_id, "executor": "e1", "idempotency_key": "s1"})
+    run_action(config, "s1", "status", {"plan_id": plan_id})  # the stage ends: awaiting a decision
+
+    told = run_action(config, "s1", "queue", {})["to_report"]
+    events = [(item["event"], item.get("ref")) for item in told]
+    assert events == [("submitted", None), ("progress", "1/data"), ("decision_overdue", "1/data")]
+    run_action(config, "s1", "reported", {"plan_id": plan_id, "event": "progress", "ref": "1/data"})
+    assert [item["event"] for item in run_action(config, "s1", "queue", {})["to_report"]] == [
+        "submitted",
+        "decision_overdue",
+    ]
+
+    config.write_text(json.dumps({**raw, "decision_overdue_seconds": 0}))
+    with pytest.raises(ValidationError):
+        run_action(config, "s1", "queue", {})
+
+
+def test_a_retried_write_returns_the_first_response(config):
+    values = {"task": task(), "idempotency_key": "c1"}
+
+    first = run_action(config, "s1", "plan-create", values)
+    again = run_action(config, "s1", "plan-create", values)
+
+    assert first == again
+    assert len(run_action(config, "s1", "status", {})["plans"]) == 1
+
+
+def test_a_refused_action_raises_its_error(config):
+    with pytest.raises(KhaiError) as refused:
+        run_action(
+            config, "s1", "plan-create", {"task": task(), "digest": "0" * 64, "idempotency_key": "c1"}
+        )
+    with pytest.raises(ValidationError) as missing:
+        run_action(config.parent / "missing.json", "s1", "status", {})
+
+    assert refused.value.info.code == "unconfirmed_task"
+    assert missing.value.info.code == "invalid_config"
+
+
+def test_run_action_is_the_action_as_a_function_call(config):
+    created = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})
+
+    assert created["status"] == "queued"
+    assert run_action(config, "s2", "status", {})["plans"] == []
+    with pytest.raises(ValidationError) as unknown:
+        run_action(config, "s1", "unknown", {})
+    assert unknown.value.info.code == "unknown_action"
+
+
+def _settings(config):
+    return KhaiCvToolSettings(config_path=config)
+
+
+def _call(name, arguments):
+    return ToolCall(call_id="call-1", name=name, arguments=arguments)
+
+
+def _dispatch(settings, role, call, context):
+    dispatcher = ToolDispatcher(ToolRegistry(khai_cv_bindings(settings)))
+    allowed = khai_cv_tool_refs(role)
+    return asyncio.run(
+        dispatcher.invoke(
+            call, DispatchContext(allowed_tools=allowed, tool_timeout_seconds=30, tool_context=context)
+        )
+    )
+
+
+def test_each_action_of_a_role_is_its_own_tool(config):
+    settings = _settings(config)
+    registry = ToolRegistry(khai_cv_bindings(settings))
+    refs = khai_cv_tool_refs(CV_AGENT_ROLE)
+    tools = {definition.name: definition for definition in registry.definitions(refs)}
+    bindings = {binding.ref.name: binding for binding in registry.select(refs)}
+
+    assert sorted(tools) == [
+        "attempt",
+        "catalog",
+        "model",
+        "plan",
+        "plan_propose",
+        "runs",
+        "status",
+        "task_draft",
+    ]
+    schema = tools["plan_propose"].input_schema
+    assert list(schema["required"]) == ["task", "idempotency_key"]
+    assert schema["properties"]["task"]["type"] == "object"
+    assert "lease" not in tools["status"].input_schema["properties"]
+    assert bindings["status"].effect is ToolEffect.READ_ONLY
+    assert bindings["plan_propose"].effect is ToolEffect.SIDE_EFFECTING
+    assert "# Agent: CV agent" in khai_cv_instructions(CV_AGENT_ROLE)
+
+
+@pytest.mark.parametrize("agent", [INTAKE, CV_AGENT, PLAN_SUPERVISOR, GEAR_AGENT])
+def test_each_agent_has_packaged_instructions_without_skill_front_matter(agent):
+    text = agent_instructions(agent)
+
+    assert text.startswith("# Agent: ")
+    assert "## Execution Contract" in text
+    assert not text.startswith("---")
+
+
+def test_a_role_without_instructions_gets_only_the_tool_rules():
+    assert "# Agent:" not in khai_cv_instructions(INTAKE_ROLE)
+
+
+def test_a_tool_runs_its_action_in_process_and_records_the_created_plan(config):
+    settings = _settings(config)
+    context = ToolContext(owner="s1")
+    arguments = {"task": task(), "idempotency_key": "p1"}
+    proposed = _dispatch(settings, CV_AGENT_ROLE, _call("plan_propose", arguments), context)
+    assert proposed.ok and proposed.output["result"]["proposed"] and context.created_plan_id is None
+
+    created = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), context)
+    refused = _dispatch(settings, CV_AGENT_ROLE, _call("status", {"plan_id": "nope"}), context)
+    other_role = _dispatch(
+        settings, CV_AGENT_ROLE, _call("stop", {"plan_id": "nope", "idempotency_key": "s"}), context
+    )
+
+    assert created.ok and context.created_plan_id == created.output["result"]["plan_id"]
+    assert refused.failure.kind is ToolFailureKind.TOOL_ERROR
+    assert refused.failure.details["error"]["code"] == "unknown_plan"
+    assert "outcome" not in refused.failure.details
+    assert other_role.failure.kind is ToolFailureKind.NOT_ALLOWED
+
+
+def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(config):
+    settings = _settings(config)
+    turn = ToolContext(owner="s1")
+    proposed = _dispatch(
+        settings, CV_AGENT_ROLE, _call("plan_propose", {"task": task(), "idempotency_key": "p1"}), turn
+    )
+    turn.agent_runs.append(object())  # the CV agent ran in this turn: the user has not seen it yet
+
+    create = _dispatch(
+        settings, CV_AGENT_ROLE, _call("plan_create", {"task": task(), "idempotency_key": "c1"}), turn
+    )
+    same_turn = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), turn)
+    waiting = _dispatch(settings, INTAKE_ROLE, _call("plan_proposal", {}), ToolContext(owner="s1"))
+
+    assert proposed.ok and run_action(config, "s1", "status", {})["plans"] == []
+    assert create.failure.kind is ToolFailureKind.NOT_ALLOWED
+    assert same_turn.failure.details["error"]["code"] == "approval_pending"
+    assert waiting.output["result"]["proposal"]["digest"] == proposed.output["result"]["digest"]
+
+
+def test_approving_creates_exactly_the_proposed_plan_once(config):
+    proposed = run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"})
+
+    approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"})
+    again = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"})
+    with pytest.raises(NotFoundError) as nothing:
+        run_action(config, "s1", "plan-approve", {"idempotency_key": "a2"})
+    plan = run_action(config, "s1", "plan", {"plan_id": approved["plan_id"]})["spec"]
+
+    assert (approved, approved["status"]) == (again, "queued")
+    assert plan["task_digest"] == proposed["digest"]
+    assert plan["defaults_applied"] == proposed["defaults_applied"]
+    assert nothing.value.code == "no_proposal"
+    assert run_action(config, "s1", "plan-proposal", {}) == {"proposal": None}
+    with pytest.raises(NotFoundError):
+        run_action(config, "s2", "plan-approve", {"idempotency_key": "a1"})
+
+
+def test_a_new_proposal_replaces_the_one_before(config):
+    run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"})
+    changed = {**task(), "budget": {"gpu_hours": 3}}
+    second = run_action(config, "s1", "plan-propose", {"task": changed, "idempotency_key": "p2"})
+
+    approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"})
+
+    spec = run_action(config, "s1", "plan", {"plan_id": approved["plan_id"]})["spec"]
+    assert spec["task_digest"] == second["digest"] and spec["budget"]["gpu_hours"] == 3
+
+
+def test_a_proposal_shows_the_loop_the_user_approves(config):
+    proposed = run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"})
+
+    loop = proposed["summary"]["loop"]
+    assert loop["rounds"] >= 1 and loop["max_teachers"] >= 1
+    assert loop["workflow"] and loop["steps"]
+
+
+def test_the_catalog_tools_return_plain_json_for_bindings_with_default_operations(config):
+    settings = _settings(config)
+    context = ToolContext(owner="s1")
+
+    catalog = _dispatch(settings, CV_AGENT_ROLE, _call("catalog", {}), context)
+    model = _dispatch(settings, CV_AGENT_ROLE, _call("model", {"model_id": "teacher-a"}), context)
+
+    assert catalog.ok, catalog.failure
+    assert model.ok, model.failure
+    row = next(row for row in catalog.output["result"]["models"] if row["id"] == "teacher-a")
+    assert (type(row["kind"]), type(row["capabilities"][0])) == (str, str)
+
+
+def test_the_model_tool_inlines_config_schema_references(config):
+    settings = _settings(config)
+    context = ToolContext(owner="s1")
+    catalog = _dispatch(settings, CV_AGENT_ROLE, _call("catalog", {}), context).output["result"]
+
+    for row in catalog["models"]:
+        model = _dispatch(settings, CV_AGENT_ROLE, _call("model", {"model_id": row["id"]}), context)
+        text = repr(model.output["result"]["config_schema"])
+        assert "$ref" not in text and "$defs" not in text, row["id"]
+
+
+def test_the_completed_task_of_a_draft_can_be_created_as_it_is(config):
+    draft = run_action(config, "s1", "task-draft", {"task": task()})
+    completed = draft["task"]
+
+    plan = run_action(
+        config,
+        "s1",
+        "plan-create",
+        {"task": completed, "digest": draft["digest"], "idempotency_key": "c1"},
+    )
+
+    assert completed["kpi"]["objectives"][0]["direction"] == "maximize"
+    assert plan["status"] == "queued"
+
+
+def test_a_given_direction_must_match_the_metric(config):
+    wrong = task()
+    wrong["kpi"]["objectives"][0]["direction"] = "minimize"
+
+    with pytest.raises(KhaiError) as refused:
+        run_action(config, "s1", "task-draft", {"task": wrong})
+
+    assert refused.value.info.code == "invalid_task"
+    assert any("direction" in issue for issue in refused.value.info.details["issues"])
+
+
+def test_the_intake_plan_command_tool_posts_a_plan_command(config):
+    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})[
+        "plan_id"
+    ]
+    context = ToolContext(owner="s1")
+    arguments = {"plan_id": plan_id, "kind": "stop", "text": "wrong data", "idempotency_key": "k1"}
+
+    posted = _dispatch(_settings(config), INTAKE_ROLE, _call("plan_command", arguments), context)
+
+    assert [ref.name for ref in khai_cv_tool_refs(INTAKE_ROLE)] == [
+        "attempt",
+        "plan",
+        "plan_approve",
+        "plan_command",
+        "plan_proposal",
+        "runs",
+        "status",
+    ]
+    assert posted.ok and context.posted_command
+    assert run_action(config, "s1", "status", {"plan_id": plan_id})["next"] == "command"
+
+
+def test_a_site_binding_may_name_a_research_pack_folder_beside_the_site(tmp_path):
+    manifest = {**model_manifests()["segformer"], "id": "segformer-research", "title": "Research"}
+    (tmp_path / "packs" / "research").mkdir(parents=True)
+    (tmp_path / "packs" / "research" / "manifest.json").write_text(json.dumps(manifest))
+    binding = {"id": "research", "model": "segformer-research", "pack": "packs/research"}
+    (tmp_path / "site.json").write_text(json.dumps({"bindings": [binding]}))
+
+    context = load_site(tmp_path / "site.json")
+
+    assert context.host("research").binding.pack == str((tmp_path / "packs" / "research").resolve())

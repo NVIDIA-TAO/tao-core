@@ -1,0 +1,282 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CLI commands end to end: argparse -> httpx -> uvicorn -> gateway -> SQLite."""
+
+import asyncio
+import contextlib
+import io
+import threading
+import time
+import unittest
+from unittest import mock
+
+from khai.core.contracts.requests import UserRequest
+from khai.core.contracts.scope import SessionKey
+
+from khai.apps.cli.main import main
+from khai.apps.config.app import DUMMY_USER_ID
+from apps_support import TemporaryDirectoryMixin, make_config, open_application
+
+STARTUP_TIMEOUT_SECONDS = 10
+
+
+@contextlib.contextmanager
+def serve(app):
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise TimeoutError("gateway did not start")
+        time.sleep(0.01)
+    try:
+        yield server.servers[0].sockets[0].getsockname()[1]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=STARTUP_TIMEOUT_SECONDS)
+
+
+class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        from khai.apps.gateway.app import create_app
+        from khai.apps.gateway.service import SessionService
+
+        self.config = make_config(self.directory)
+        self.application = open_application(self.config)
+        server = serve(create_app(SessionService(self.application.sessions)))
+        self.port = server.__enter__()
+        self.addCleanup(server.__exit__, None, None, None)
+
+    def run_cli(self, *argv, port=None):
+        environment = {"KHAI_GATEWAY_PORT": str(port or self.port)}
+        out, err = io.StringIO(), io.StringIO()
+        code = main(list(argv), environment=environment, stdout=out, stderr=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def new_session(self) -> str:
+        code, out, _ = self.run_cli("session", "new", "--no-chat")
+        self.assertEqual(code, 0)
+        return out.strip()
+
+    def key(self, session_id):
+        return SessionKey(session_id=session_id, scope=self.config.scope)
+
+    def test_new_list_and_show_by_unique_prefix(self):
+        session_id = self.new_session()
+        _, listing, _ = self.run_cli("session", "list")
+        self.assertIn(session_id, listing)
+        code, shown, _ = self.run_cli("session", "show", session_id[:8])
+        self.assertEqual(code, 0)
+        self.assertIn(f"session {session_id}", shown)
+        self.assertIn("messages: 0", shown)
+
+    def test_ambiguous_and_unknown_prefixes_fail(self):
+        ids = [self.new_session() for _ in range(2)]
+        common = ""
+        for a, b in zip(*ids):
+            if a != b:
+                break
+            common += a
+        code, _, err = self.run_cli("session", "show", common)
+        self.assertEqual(code, 1)
+        self.assertIn("ambiguous_session", err)
+        code, _, err = self.run_cli("session", "show", "zzzz-not-a-session")
+        self.assertEqual(code, 1)
+        self.assertIn("session_not_found", err)
+
+    def test_resume_prints_history_without_touching_plans(self):
+        session_id = self.new_session()
+        asyncio.run(
+            self.application.sessions.accept(
+                UserRequest(request_id="r1", task_id="t1", session=self.key(session_id), text="train a model")
+            )
+        )
+        code, out, _ = self.run_cli("session", "resume", session_id, "--no-chat")
+        self.assertEqual(code, 0)
+        self.assertIn("you> train a model", out)
+        self.assertNotIn("plan", out)
+
+    def test_show_names_the_dummy_user(self):
+        session_id = self.new_session()
+        _, out, _ = self.run_cli("session", "show", session_id)
+        self.assertIn(f"user {DUMMY_USER_ID}", out)
+        self.assertIn("messages: 0", out)
+
+    def test_plan_commands_report_that_plans_are_not_implemented(self):
+        session_id = self.new_session()
+        for command in (("plan", "list", session_id), ("plan", "show", session_id, "any-plan")):
+            with self.subTest(command=command):
+                code, out, err = self.run_cli(*command)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("plans_not_implemented", err)
+
+    def test_delete_requires_confirmation_unless_yes(self):
+        session_id = self.new_session()
+        with mock.patch("builtins.input", return_value="n"):
+            code, out, _ = self.run_cli("session", "delete", session_id)
+        self.assertEqual((code, out.strip()), (1, "cancelled"))
+        self.assertIn(session_id, self.run_cli("session", "list")[1])
+
+        with mock.patch("builtins.input", return_value="y"):
+            code, out, _ = self.run_cli("session", "delete", session_id)
+        self.assertEqual((code, out.strip()), (0, f"deleted {session_id}"))
+        self.assertNotIn(session_id, self.run_cli("session", "list")[1])
+
+        other = self.new_session()
+        self.assertEqual(self.run_cli("session", "delete", other, "--yes")[0], 0)
+
+    def test_delete_without_a_terminal_cancels_instead_of_crashing(self):
+        session_id = self.new_session()
+        with mock.patch("builtins.input", side_effect=EOFError):
+            code, out, _ = self.run_cli("session", "delete", session_id)
+        self.assertEqual((code, out.strip()), (1, "cancelled"))
+        self.assertIn(session_id, self.run_cli("session", "list")[1])
+
+    def test_gateway_serve_validates_configuration_before_starting(self):
+        out, err = io.StringIO(), io.StringIO()
+        base = {
+            "KHAI_GATEWAY_AGENT_NAME": "intake",
+            "KHAI_GATEWAY_AGENT_VERSION": "1",
+            "KHAI_ENV_FILE": str(self.directory / "no-such.env"),
+        }
+        for environment, expected in (
+            ({"KHAI_ENV_FILE": base["KHAI_ENV_FILE"]}, "missing_gateway_agent"),
+            ({**base, "KHAI_GATEWAY_HOST": "0.0.0.0"}, "gateway_host_not_loopback"),
+            ({**base, "KHAI_GATEWAY_PORT": "nope"}, "invalid_config"),
+        ):
+            with self.subTest(expected=expected):
+                err.truncate(0)
+                err.seek(0)
+                self.assertEqual(main(["gateway", "serve"], environment=environment, stdout=out, stderr=err), 1)
+                self.assertIn(expected, err.getvalue())
+
+    def run_cli_with_env_file(self, env_text, *argv, environment=None):
+        env_file = self.directory / ".env"
+        env_file.write_text(env_text, encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        code = main(
+            list(argv),
+            environment={"KHAI_ENV_FILE": str(env_file), **(environment or {})},
+            stdout=out,
+            stderr=err,
+        )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_client_finds_the_gateway_address_in_the_env_file(self):
+        session_id = self.new_session()
+        code, out, _ = self.run_cli_with_env_file(f"KHAI_GATEWAY_PORT={self.port}\n", "session", "list")
+        self.assertEqual(code, 0)
+        self.assertIn(session_id, out)
+
+    def test_real_environment_overrides_the_env_files_gateway_address(self):
+        code, _, err = self.run_cli_with_env_file(
+            f"KHAI_GATEWAY_PORT={self.port}\n", "session", "list", environment={"KHAI_GATEWAY_PORT": "1"}
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("gateway_unreachable", err)
+
+    def test_client_ignores_every_other_env_file_setting(self):
+        # Only the two address variables are read from the file; the model key and other
+        # settings in it are neither used nor printed by client commands.
+        text = f"KHAI_GATEWAY_PORT={self.port}\nKHAI_LLM_API_KEY=sk-secret\nKHAI_LLM_MODEL=x\nKHAI_TOKEN_PORT=1\n"
+        code, _, err = self.run_cli_with_env_file(text, "session", "list")
+        self.assertEqual(code, 0)
+        self.assertNotIn("sk-secret", err)
+
+    def test_malformed_env_file_is_reported_by_client_commands_too(self):
+        code, _, err = self.run_cli_with_env_file("not a valid line\n", "session", "list")
+        self.assertEqual(code, 1)
+        self.assertIn("invalid_env_file", err)
+        self.assertNotIn("not a valid line", err)
+
+    def test_unreachable_gateway_is_reported(self):
+        import socket
+
+        # Reserve a free port, then close the socket so nothing listens on it.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            free_port = probe.getsockname()[1]
+        code, _, err = self.run_cli("session", "list", port=free_port)
+        self.assertEqual(code, 1)
+        self.assertIn("gateway_unreachable", err)
+
+
+
+class ClientContractTests(unittest.TestCase):
+    """GatewayClient against canned transports; no server needed."""
+
+    def client(self, handler):
+        import httpx
+
+        from khai.apps.cli.client import GatewayClient
+
+        return GatewayClient("http://gateway.test", transport=httpx.MockTransport(handler))
+
+    def test_unsupported_or_missing_api_version_is_rejected(self):
+        import httpx
+
+        from khai.apps.cli.client import GatewayError
+
+        for body in ({"api_version": 2, "sessions": []}, {"sessions": []}):
+            with self.subTest(body=body):
+                client = self.client(lambda request, body=body: httpx.Response(200, json=body))
+                with self.assertRaises(GatewayError) as caught:
+                    client.list_sessions()
+                self.assertEqual(caught.exception.code, "unsupported_api_version")
+
+    def test_user_supplied_ids_are_escaped_in_paths(self):
+        import httpx
+
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.raw_path.decode())
+            return httpx.Response(200, json={"api_version": 1})
+
+        self.client(handler).get_plan("a/b?c", "../x")
+        self.assertEqual(seen, ["/v1/sessions/a%2Fb%3Fc/plans/..%2Fx"])
+
+    def test_missing_optional_dependency_is_reported_not_raised(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict("sys.modules", {"httpx": None}):
+            code = main(["session", "list"], environment={}, stdout=out, stderr=err)
+        self.assertEqual(code, 1)
+        self.assertIn("missing_dependency", err.getvalue())
+
+    def test_malformed_or_unversioned_responses_become_gateway_errors(self):
+        import httpx
+
+        from khai.apps.cli.client import GatewayError
+
+        cases = (
+            (httpx.Response(200, text="not json"), "invalid_response"),
+            (httpx.Response(200, json=["a list"]), "invalid_response"),
+            (httpx.Response(500, text="<html>boom</html>"), "gateway_error"),
+            (httpx.Response(500, json={"api_version": 1, "error": {"code": "x"}}), "gateway_error"),
+            (httpx.Response(500, json={"error": {"code": "x", "message": "m"}}), "unsupported_api_version"),
+            (httpx.Response(500, json={"api_version": 2, "error": {"code": "x", "message": "m"}}),
+             "unsupported_api_version"),
+            (httpx.Response(404, json={"api_version": 1, "error": {"code": "c", "message": "m"}}), "c"),
+        )
+        for response, code in cases:
+            with self.subTest(code=code, status=response.status_code):
+                client = self.client(lambda request, response=response: response)
+                with self.assertRaises(GatewayError) as caught:
+                    client.list_sessions()
+                self.assertEqual(caught.exception.code, code)
+
+    def test_unrelated_missing_modules_are_not_blamed_on_the_http_dependencies(self):
+        with mock.patch("khai.apps.cli.main._COMMANDS", {("session", "list"): mock.Mock(
+                side_effect=ModuleNotFoundError("boom", name="khai.harness"))}):
+            with self.assertRaises(ModuleNotFoundError):
+                main(["session", "list"], environment={},
+                     stdout=io.StringIO(), stderr=io.StringIO())
+
+
+if __name__ == "__main__":
+    unittest.main()

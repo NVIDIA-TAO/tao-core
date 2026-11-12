@@ -1,0 +1,49 @@
+{
+  "polls_to_finish": 2,
+  "gpu_seconds_per_job": 600,
+  "models": {
+    "segformer": {
+      "baseline": {
+        "metrics": {
+          "miou": 0.8
+        }
+      },
+      "evaluate": {
+        "metrics": {
+          "miou": 0.85
+        }
+      },
+      "latency": {
+        "metrics": {
+          "latency_ms": 20.0
+        }
+      }
+    },
+    "oneformer": {
+      "baseline": {
+        "metrics": {
+          "miou": 0.82
+        }
+      },
+      "evaluate": {
+        "metrics": {
+          "miou": 0.93
+        }
+      },
+      "latency": {
+        "metrics": {
+          "latency_ms": 83.0
+        }
+      }
+    }
+  },
+  "model_gear": {
+    "teacher-b": {
+      "student": "student-s",
+      "metrics": {
+        "miou": 0.91,
+        "latency_ms": 24.0
+      }
+    }
+  }
+}

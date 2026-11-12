@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The plan runtime the factory composes: the plan supervisor and the gear agent."""
+
+import unittest
+from pathlib import Path
+
+from khai.harness.agents.agent_tasks import DefaultAnswers
+from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+
+from khai.apps.bootstrap.factory import _Agents, _plan_runtime
+from khai.apps.config.cv import PlanRuntimeSettings
+
+
+class PlanWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.cv = KhaiCvToolSettings(config_path=Path("khai-cv.json"))
+
+    def test_the_executor_answers_gear_decisions_with_the_gear_agent(self):
+        gear = DefaultAnswers()
+        agents = _Agents(intake=object(), supervisor=object(), gear=gear)
+
+        runtime = _plan_runtime(self.cv, agents, PlanRuntimeSettings(poll_seconds=5))
+
+        self.assertIs(runtime.executor._tasks, gear)
+
+    def test_no_plan_runtime_without_a_plan_supervisor_or_when_it_is_off(self):
+        self.assertIsNone(_plan_runtime(self.cv, _Agents(intake=object()), PlanRuntimeSettings()))
+        agents = _Agents(intake=object(), supervisor=object())
+        self.assertIsNone(_plan_runtime(self.cv, agents, PlanRuntimeSettings(poll_seconds=0)))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,414 @@
+{
+  "methodology": "Lexical token-density reference only: tokenized projected strings + shared explicit framing. Not OpenAI endpoint/template counts.",
+  "algorithm": "model-content-lexical-v2",
+  "overall": {
+    "legacy_framework_json_bytes_div3": {
+      "n": 66,
+      "mape_percent": 171.35,
+      "weighted_absolute_percent": 55.47,
+      "signed_mean_percent": 160.94,
+      "underestimate_percent": 16.67,
+      "p95_absolute_percent": 600.0,
+      "max_underestimate_percent": 51.68
+    },
+    "projection_bytes_div3": {
+      "n": 66,
+      "mape_percent": 49.7,
+      "weighted_absolute_percent": 44.44,
+      "signed_mean_percent": 29.65,
+      "underestimate_percent": 31.82,
+      "p95_absolute_percent": 117.87,
+      "max_underestimate_percent": 53.45
+    },
+    "current_estimator": {
+      "n": 66,
+      "mape_percent": 44.89,
+      "weighted_absolute_percent": 45.51,
+      "signed_mean_percent": 34.19,
+      "underestimate_percent": 27.27,
+      "p95_absolute_percent": 99.79,
+      "max_underestimate_percent": 49.72
+    }
+  },
+  "by_category": {
+    "arabic": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 149.67,
+        "weighted_absolute_percent": 58.31,
+        "signed_mean_percent": 149.67,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 385.92,
+        "max_underestimate_percent": 0
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 60.14,
+        "weighted_absolute_percent": 40.74,
+        "signed_mean_percent": 55.61,
+        "underestimate_percent": 33.33,
+        "p95_absolute_percent": 121.57,
+        "max_underestimate_percent": 7.83
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 54.29,
+        "weighted_absolute_percent": 40.51,
+        "signed_mean_percent": 43.08,
+        "underestimate_percent": 50.0,
+        "p95_absolute_percent": 107.12,
+        "max_underestimate_percent": 13.84
+      }
+    },
+    "chinese": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 143.61,
+        "weighted_absolute_percent": 64.11,
+        "signed_mean_percent": 143.61,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 332.39,
+        "max_underestimate_percent": 0
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 30.33,
+        "weighted_absolute_percent": 24.64,
+        "signed_mean_percent": 30.33,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 50.7,
+        "max_underestimate_percent": 0
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 26.39,
+        "weighted_absolute_percent": 23.99,
+        "signed_mean_percent": 26.39,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 45.37,
+        "max_underestimate_percent": 0
+      }
+    },
+    "code": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 138.89,
+        "weighted_absolute_percent": 98.73,
+        "signed_mean_percent": 138.89,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 220.71,
+        "max_underestimate_percent": 0
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 56.51,
+        "weighted_absolute_percent": 57.35,
+        "signed_mean_percent": 56.51,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 59.01,
+        "max_underestimate_percent": 0
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 53.81,
+        "weighted_absolute_percent": 56.18,
+        "signed_mean_percent": 53.81,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 58.56,
+        "max_underestimate_percent": 0
+      }
+    },
+    "emoji": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 162.29,
+        "weighted_absolute_percent": 50.87,
+        "signed_mean_percent": 155.04,
+        "underestimate_percent": 16.67,
+        "p95_absolute_percent": 429.17,
+        "max_underestimate_percent": 21.75
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 27.43,
+        "weighted_absolute_percent": 39.0,
+        "signed_mean_percent": -23.27,
+        "underestimate_percent": 83.33,
+        "p95_absolute_percent": 50.42,
+        "max_underestimate_percent": 50.42
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 29.09,
+        "weighted_absolute_percent": 39.23,
+        "signed_mean_percent": -29.09,
+        "underestimate_percent": 100.0,
+        "p95_absolute_percent": 49.72,
+        "max_underestimate_percent": 49.72
+      }
+    },
+    "english": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 246.05,
+        "weighted_absolute_percent": 168.04,
+        "signed_mean_percent": 246.05,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 397.06,
+        "max_underestimate_percent": 0
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 113.56,
+        "weighted_absolute_percent": 119.05,
+        "signed_mean_percent": 113.56,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 120.8,
+        "max_underestimate_percent": 0
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 55.79,
+        "weighted_absolute_percent": 58.76,
+        "signed_mean_percent": 55.79,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 59.7,
+        "max_underestimate_percent": 0
+      }
+    },
+    "high_entropy": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 36.78,
+        "weighted_absolute_percent": 48.26,
+        "signed_mean_percent": -36.78,
+        "underestimate_percent": 100.0,
+        "p95_absolute_percent": 51.68,
+        "max_underestimate_percent": 51.68
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 50.92,
+        "weighted_absolute_percent": 52.33,
+        "signed_mean_percent": -50.92,
+        "underestimate_percent": 100.0,
+        "p95_absolute_percent": 53.45,
+        "max_underestimate_percent": 53.45
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 16.66,
+        "weighted_absolute_percent": 17.23,
+        "signed_mean_percent": -16.66,
+        "underestimate_percent": 100.0,
+        "p95_absolute_percent": 18.77,
+        "max_underestimate_percent": 18.77
+      }
+    },
+    "japanese": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 129.73,
+        "weighted_absolute_percent": 54.98,
+        "signed_mean_percent": 129.73,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 313.16,
+        "max_underestimate_percent": 0
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 26.86,
+        "weighted_absolute_percent": 20.22,
+        "signed_mean_percent": 26.86,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 50.0,
+        "max_underestimate_percent": 0
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 23.26,
+        "weighted_absolute_percent": 19.64,
+        "signed_mean_percent": 23.26,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 44.88,
+        "max_underestimate_percent": 0
+      }
+    },
+    "json": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 145.44,
+        "weighted_absolute_percent": 102.65,
+        "signed_mean_percent": 145.44,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 234.65,
+        "max_underestimate_percent": 0
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 42.61,
+        "weighted_absolute_percent": 40.59,
+        "signed_mean_percent": 42.61,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 48.82,
+        "max_underestimate_percent": 0
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 58.96,
+        "weighted_absolute_percent": 62.87,
+        "signed_mean_percent": 58.96,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 66.67,
+        "max_underestimate_percent": 0
+      }
+    },
+    "numbers": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 25.87,
+        "weighted_absolute_percent": 28.11,
+        "signed_mean_percent": -7.95,
+        "underestimate_percent": 66.67,
+        "p95_absolute_percent": 30.06,
+        "max_underestimate_percent": 30.06
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 30.71,
+        "weighted_absolute_percent": 32.57,
+        "signed_mean_percent": -30.71,
+        "underestimate_percent": 100.0,
+        "p95_absolute_percent": 33.0,
+        "max_underestimate_percent": 33.0
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 98.3,
+        "weighted_absolute_percent": 99.51,
+        "signed_mean_percent": 98.3,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 99.79,
+        "max_underestimate_percent": 0
+      }
+    },
+    "short": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 587.12,
+        "weighted_absolute_percent": 485.71,
+        "signed_mean_percent": 587.12,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 838.46,
+        "max_underestimate_percent": 0
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 70.38,
+        "weighted_absolute_percent": 72.11,
+        "signed_mean_percent": 70.38,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 74.7,
+        "max_underestimate_percent": 0
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 47.81,
+        "weighted_absolute_percent": 53.06,
+        "signed_mean_percent": 47.81,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 61.45,
+        "max_underestimate_percent": 0
+      }
+    },
+    "vietnamese": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 6,
+        "mape_percent": 119.46,
+        "weighted_absolute_percent": 49.7,
+        "signed_mean_percent": 119.46,
+        "underestimate_percent": 0.0,
+        "p95_absolute_percent": 304.71,
+        "max_underestimate_percent": 0
+      },
+      "projection_bytes_div3": {
+        "n": 6,
+        "mape_percent": 37.22,
+        "weighted_absolute_percent": 27.91,
+        "signed_mean_percent": 35.16,
+        "underestimate_percent": 33.33,
+        "p95_absolute_percent": 70.31,
+        "max_underestimate_percent": 4.1
+      },
+      "current_estimator": {
+        "n": 6,
+        "mape_percent": 29.44,
+        "weighted_absolute_percent": 27.48,
+        "signed_mean_percent": 14.43,
+        "underestimate_percent": 50.0,
+        "p95_absolute_percent": 45.68,
+        "max_underestimate_percent": 17.97
+      }
+    }
+  },
+  "by_tokenizer": {
+    "cl100k_base": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 33,
+        "mape_percent": 151.09,
+        "weighted_absolute_percent": 47.85,
+        "signed_mean_percent": 139.82,
+        "underestimate_percent": 18.18,
+        "p95_absolute_percent": 600.0,
+        "max_underestimate_percent": 51.68
+      },
+      "projection_bytes_div3": {
+        "n": 33,
+        "mape_percent": 39.2,
+        "weighted_absolute_percent": 38.47,
+        "signed_mean_percent": 17.2,
+        "underestimate_percent": 39.39,
+        "p95_absolute_percent": 116.94,
+        "max_underestimate_percent": 53.45
+      },
+      "current_estimator": {
+        "n": 33,
+        "mape_percent": 37.57,
+        "weighted_absolute_percent": 40.99,
+        "signed_mean_percent": 22.74,
+        "underestimate_percent": 36.36,
+        "p95_absolute_percent": 99.15,
+        "max_underestimate_percent": 49.72
+      }
+    },
+    "o200k_base": {
+      "legacy_framework_json_bytes_div3": {
+        "n": 33,
+        "mape_percent": 191.61,
+        "weighted_absolute_percent": 64.13,
+        "signed_mean_percent": 182.05,
+        "underestimate_percent": 15.15,
+        "p95_absolute_percent": 600.0,
+        "max_underestimate_percent": 49.96
+      },
+      "projection_bytes_div3": {
+        "n": 33,
+        "mape_percent": 60.19,
+        "weighted_absolute_percent": 51.23,
+        "signed_mean_percent": 42.09,
+        "underestimate_percent": 24.24,
+        "p95_absolute_percent": 120.8,
+        "max_underestimate_percent": 51.8
+      },
+      "current_estimator": {
+        "n": 33,
+        "mape_percent": 52.21,
+        "weighted_absolute_percent": 50.64,
+        "signed_mean_percent": 45.63,
+        "underestimate_percent": 18.18,
+        "p95_absolute_percent": 101.9,
+        "max_underestimate_percent": 33.03
+      }
+    }
+  }
+}

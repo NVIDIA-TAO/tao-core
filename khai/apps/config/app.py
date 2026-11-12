@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""AppConfig: the global application configuration, composed of focused child configs.
+
+The gateway has no authentication yet. Every request acts as one placeholder user
+(DUMMY_USER_ID); real identity is added later behind the same scope labels.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from khai.core.contracts.agents import AgentRef
+from khai.core.contracts.scope import AccessScope
+from khai.core.errors import ValidationError
+from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+
+from khai.apps.config.cv import (
+    PlanRuntimeSettings,
+    cv_knowledge_enabled,
+    cv_tool_settings,
+    plan_runtime_settings,
+)
+from khai.apps.config.database import DatabaseConfig
+from khai.apps.config.gpu_smoke import GpuSmokeConfig
+from khai.apps.config.knowledge import KnowledgeSettings
+from khai.apps.config.llm import LLMSettings
+from khai.apps.config.logs import LogSettings
+from khai.apps.config.server import ServerConfig
+from khai.apps.config.worker_listener import WorkerListenerConfig
+
+DUMMY_USER_ID = "dummy-user"
+DEFAULT_WORKSPACE_ID = "default"
+
+# Settings this application no longer reads, with what replaced them. A leftover one is refused
+# rather than ignored, so an old .env cannot silently change meaning.
+RETIRED_SETTINGS = {
+    "KHAI_WORKER_LISTENER_HOST": "it was renamed to KHAI_WORKER_LISTENER_ADDRESS",
+    "KHAI_GPU_SMOKE_TEST": "run the GPU smoke test with `khai smoke-test gpu` instead",
+    "KHAI_GPU_SMOKE_WORKER_DATA_ROOT": "the worker now uses its own data directory (data_dir in its worker.json)",
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class AppConfig:
+    """Explicit application settings: identity, plus server, database, logging and optional model children."""
+
+    scope: AccessScope
+    gateway_agent: AgentRef
+    server: ServerConfig = field(default_factory=ServerConfig)
+    database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    llm: LLMSettings | None = None
+    worker_listener: WorkerListenerConfig | None = None
+    gpu_smoke: GpuSmokeConfig = field(default_factory=GpuSmokeConfig)
+    cv: KhaiCvToolSettings | None = None
+    cv_knowledge: bool = True
+    plans: PlanRuntimeSettings = field(default_factory=PlanRuntimeSettings)
+    logging: LogSettings = field(default_factory=LogSettings)
+    knowledge: KnowledgeSettings | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scope, AccessScope) or not isinstance(
+            self.gateway_agent, AgentRef
+        ):
+            raise ValidationError(
+                "invalid_config", "scope and gateway_agent must be typed identities"
+            )
+        if not isinstance(self.server, ServerConfig) or not isinstance(
+            self.database, DatabaseConfig
+        ):
+            raise ValidationError(
+                "invalid_config", "server and database must be typed configurations"
+            )
+        if self.knowledge is not None and not isinstance(
+            self.knowledge, KnowledgeSettings
+        ):
+            raise ValidationError(
+                "invalid_config", "knowledge must be typed RAG configuration"
+            )
+        if self.knowledge is not None and self.knowledge.path == self.database.path:
+            raise ValidationError(
+                "invalid_config", "RAG and conversation databases must be separate"
+            )
+        if self.worker_listener is not None and not isinstance(
+            self.worker_listener, WorkerListenerConfig
+        ):
+            raise ValidationError(
+                "invalid_config", "worker_listener must be a typed configuration"
+            )
+        if not isinstance(self.gpu_smoke, GpuSmokeConfig):
+            raise ValidationError(
+                "invalid_config", "gpu_smoke must be a typed configuration"
+            )
+        if self.cv is not None and self.llm is None:
+            raise ValidationError(
+                "invalid_config", "The khai-cv tools need a chat model (KHAI_LLM_MODEL)"
+            )
+
+    @classmethod
+    def from_environment(cls, environment: Mapping[str, str]) -> "AppConfig":
+        """Build configuration from KHAI_* variables; the gateway agent has no default."""
+        _refuse_retired_settings(environment)
+        agent_name = environment.get("KHAI_GATEWAY_AGENT_NAME", "")
+        agent_version = environment.get("KHAI_GATEWAY_AGENT_VERSION", "")
+        if not agent_name.strip() or not agent_version.strip():
+            raise ValidationError(
+                "missing_gateway_agent",
+                "Set KHAI_GATEWAY_AGENT_NAME and KHAI_GATEWAY_AGENT_VERSION",
+            )
+        return cls(
+            scope=AccessScope(
+                user_id=DUMMY_USER_ID,
+                workspace_id=environment.get("KHAI_WORKSPACE_ID", DEFAULT_WORKSPACE_ID),
+            ),
+            gateway_agent=AgentRef(name=agent_name, version=agent_version),
+            server=ServerConfig.from_environment(environment),
+            database=DatabaseConfig.from_environment(environment),
+            llm=LLMSettings.from_environment(environment),
+            worker_listener=WorkerListenerConfig.from_environment(environment),
+            gpu_smoke=GpuSmokeConfig.from_environment(environment),
+            cv=cv_tool_settings(environment),
+            cv_knowledge=cv_knowledge_enabled(environment),
+            plans=plan_runtime_settings(environment),
+            logging=LogSettings.from_environment(environment),
+            knowledge=KnowledgeSettings.from_environment(environment),
+        )
+
+
+def _refuse_retired_settings(environment: Mapping[str, str]) -> None:
+    for name, replacement in RETIRED_SETTINGS.items():
+        if name in environment:
+            raise ValidationError(
+                "retired_setting", f"{name} is no longer read: {replacement}"
+            )

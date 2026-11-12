@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Site task defaults: fill a partial TaskSpec (a partial CV request) so one intent can start a plan
+without questions.
+
+The defaults come from a JSON file named in the khai.cv config; each section is a partial CV request
+(``khai.core.cv.schema.Requirements``)::
+
+    {"request": {"workflow": "deft_mining",
+                 "deft_mining": {"iterations": 2,
+                                 "selection_policy": {"top_k": 5, "max_samples": 200,
+                                                      "similarity_threshold": 0.5}},
+                 "budget": {"gpu_hours": 10},
+                 "deployment": {"device": "jetson-agx-orin", "runtime": "trt", "precision": "fp16"}},
+     "profiles": {"<task profile>": {"kpi": {"objectives": [{"metric": "...", "target": 0.7}],
+                                             "guards": [{"task": "system", "metric": "latency_ms",
+                                                         "max": 33}]}}}}
+
+``teacher`` (optional) holds what each teacher's attempt gets: ``wall_clock_s``, the time its Data Gear
+loop may run (after it the loop starts no new iteration, the running one finishes, and the plan
+supervisor may propose the next teacher); a proposal may give a teacher its own.
+
+``model_gear`` (optional) holds the Model Gear workflow's settings (``compress``: the search space,
+search rounds, candidates per round, ...) every plan's gears use; the deployment comes from the
+TaskSpec.
+
+Completion only adds what the partial TaskSpec leaves out, the task profile's section first, then
+``request``; a value the user gave is never replaced (a mapping is filled key by key, except the
+``data``, ``model``, ``task`` and ``workflow`` blocks, which are filled only when left out; any other
+value is kept whole). Each filled value is reported, so the agent can tell the user what it assumed. A
+partial TaskSpec may also give ``data_root``, which expands into one dataset per role the loop reads at
+``<data_root>/<role>``, and may leave ``task`` out when ``model.id`` names a site binding.
+"""
+
+import copy
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from khai.core.cv.vocab import Role
+from khai.core.cv.workflows.definitions import workflow_names
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.schema import read_json, require_schema
+
+DATA_ROOT_FIELD = "data_root"
+# Request blocks a default fills only when the TaskSpec leaves them out, never key by key.
+WHOLE_BLOCKS = ("data", "model", "task", "workflow")
+DATA_ROLES = (Role.PROXY.value, Role.MINING_POOL.value, Role.BENCHMARK.value)
+PARTIAL_REQUEST_SCHEMA = {"type": "object"}  # checked as a request once completed
+
+DEFAULTS_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "request": PARTIAL_REQUEST_SCHEMA,
+        "profiles": {"type": "object", "additionalProperties": PARTIAL_REQUEST_SCHEMA},
+        "model_gear": {"type": "object"},  # the Model Gear workflow's settings (``compress``)
+        "teacher": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"wall_clock_s": {"type": "number", "exclusiveMinimum": 0}},
+        },
+    },
+}
+
+
+@dataclass(frozen=True)
+class Completion:
+    """The completed task and one ``"<path> = <value> (<why>)"`` line per value that was filled in."""
+
+    task: Any
+    applied: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class SiteDefaults:
+    """Configured defaults; the empty instance fills nothing."""
+
+    values: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def model_gear(self) -> dict[str, Any]:
+        """The Model Gear workflow's settings (without the deployment)."""
+        return dict(self.values.get("model_gear", {}))
+
+    @property
+    def teacher_wall_clock_s(self) -> float | None:
+        """Each teacher's Data Gear loop time in seconds (``None``: only the plan's budget)."""
+        return self.values.get("teacher", {}).get("wall_clock_s")
+
+    @classmethod
+    def load(cls, path: Path) -> "SiteDefaults":
+        raw = read_json(path, "task defaults")
+        require_schema(DEFAULTS_SCHEMA, raw, "invalid_config", "The task defaults are invalid")
+        return cls(raw)
+
+    def complete(self, partial: Any, context: CvContext) -> Completion:
+        """Fill what ``partial`` leaves out; a ``partial`` that is not an object is returned as is."""
+        if not isinstance(partial, Mapping):
+            return Completion(partial)
+        task = copy.deepcopy(dict(partial))
+        applied: list[str] = []
+        _expand_data_root(task, applied)
+        _infer_task(task, context, applied)
+        profile = self.values.get("profiles", {}).get(_primary_task(task), {})
+        _fill(task, profile, f"default for {_primary_task(task)}", applied)
+        _fill(task, self.values.get("request", {}), "default", applied)
+        return Completion(task, applied)
+
+
+def _other_workflows(task: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
+    """``defaults`` without the settings blocks of workflows other than the task's own."""
+    names = workflow_names()
+    workflow = task.get("workflow", defaults.get("workflow"))
+    chosen = names.get(workflow) if isinstance(workflow, str) else None
+    return {key: value for key, value in defaults.items() if key not in names or names[key] == chosen}
+
+
+def _expand_data_root(task: dict[str, Any], applied: list[str]) -> None:
+    root = task.pop(DATA_ROOT_FIELD, None)
+    if not isinstance(root, str):
+        return
+    data = task.setdefault("data", {})
+    if not isinstance(data, dict):
+        return
+    for role in DATA_ROLES:
+        if role not in data:
+            data[role] = f"{root.rstrip('/')}/{role}"
+            _note(applied, f"data.{role}", data[role], "from the data root")
+
+
+def _infer_task(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:
+    """``task`` from the site binding ``model.id`` names, when the TaskSpec leaves it out."""
+    model = task.get("model")
+    key = model.get("id") if isinstance(model, Mapping) else None
+    if "task" in task or not isinstance(key, str) or key not in context.bindings:
+        return
+    task["task"] = context.host(key).binding.profile
+    _note(applied, "task", task["task"], f"the task of {key}")
+
+
+def _primary_task(task: Mapping[str, Any]) -> Any:
+    value = task.get("task")
+    return value[0] if isinstance(value, list) and value else value
+
+
+def _fill(task: dict[str, Any], defaults: Mapping[str, Any], why: str, applied: list[str]) -> None:
+    for path, value in _missing(task, _other_workflows(task, defaults)):
+        _note(applied, path, value, why)
+
+
+def _missing(
+    target: dict[str, Any], defaults: Mapping[str, Any], path: str = ""
+) -> list[tuple[str, Any]]:
+    """Copy into ``target`` every default it lacks; ``(path, value)`` of each one copied. A
+    ``WHOLE_BLOCKS`` block the TaskSpec gives is kept as it is.
+    """
+    filled = []
+    for key, value in defaults.items():
+        where = f"{path}.{key}" if path else key
+        if key not in target:
+            target[key] = copy.deepcopy(value)
+            filled.append((where, value))
+        elif path or key not in WHOLE_BLOCKS:
+            filled += _merge_missing(target[key], value, where)
+    return filled
+
+
+def _merge_missing(given: Any, default: Any, path: str) -> list[tuple[str, Any]]:
+    if isinstance(given, dict) and isinstance(default, Mapping):
+        return _missing(given, default, path)
+    return []
+
+
+def _note(applied: list[str], path: str, value: Any, why: str) -> None:
+    applied.append(f"{path} = {json.dumps(value)} ({why})")

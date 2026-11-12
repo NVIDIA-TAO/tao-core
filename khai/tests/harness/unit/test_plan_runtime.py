@@ -1,0 +1,369 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The plan scheduler (thread 2) and the plan executor (thread 3), one round at a time."""
+
+import asyncio
+import threading
+
+import pytest
+
+from khai.core.errors import ConflictError
+from khai.harness.agents.agent_tasks import AgentTaskResult, AnsweredBy
+from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR, PlanSupervisor
+from khai.harness.cv.loop.backend import CvPlanBackend
+from khai.harness.planning.manager import PlanScheduler
+from khai.harness.projects.supervisor import PlanExecutor
+
+OWNER = "session-1"
+
+
+def _backend(tmp_path, actions):
+    return CvPlanBackend(tmp_path / "khai-cv.json", run=actions)
+
+
+class FakeRun:
+    def __init__(self, report="decided", error=None):
+        self.report, self.error, self.plan_id = report, error, "plan-1"
+
+
+class FakeSupervisor:
+    name = PLAN_SUPERVISOR.name
+    supervise = PlanSupervisor.supervise  # builds the task as the real one does, then calls run
+
+    def __init__(self):
+        self.tasks, self.inputs = [], []
+
+    async def run(self, task, owner, earlier_reports):
+        self.tasks.append((task.plan_id, owner, list(earlier_reports)))
+        self.inputs.append(task.to_input())
+        return FakeRun()
+
+
+class Actions:
+    """Canned khai.cv outputs per action; records every call."""
+
+    def __init__(self, outputs):
+        self.outputs, self.calls = outputs, []
+
+    def __call__(self, config_path, owner, action, values):
+        self.calls.append((owner, action, dict(values)))
+        output = self.outputs[action]
+        if isinstance(output, Exception):
+            raise output
+        return output
+
+
+def _executor(tmp_path, actions, supervisor=None, max_plans=1):
+    return PlanExecutor(_backend(tmp_path, actions), supervisor or FakeSupervisor(), 0.0, max_plans)
+
+
+def test_the_executor_asks_the_plan_supervisor_when_the_plan_waits_for_a_decision(tmp_path):
+    actions = Actions(
+        {
+            "status": {"next": "decide", "commands": []},
+            "runs": {"runs": [{"report": "teacher A misses the KPI"}]},
+            "record-run": {},
+        }
+    )
+    supervisor = FakeSupervisor()
+    executor = _executor(tmp_path, actions, supervisor)
+
+    ended = asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER}))
+
+    assert ended is False
+    assert supervisor.tasks == [("plan-1", OWNER, ["teacher A misses the KPI"])]
+    status_call, _, record_call = actions.calls
+    assert status_call[1:] == ("status", {"plan_id": "plan-1", "lease": executor.executor_id})
+    assert record_call[1:] == (
+        "record-run",
+        {"plan_id": "plan-1", "run": {"agent": "khai-plan-supervisor", "report": "decided"}},
+    )
+
+
+@pytest.mark.parametrize("next_action", ["wait", "queued"])
+def test_the_executor_only_advances_a_plan_that_has_nothing_to_decide(tmp_path, next_action):
+    actions = Actions({"status": {"next": next_action, "commands": []}})
+    supervisor = FakeSupervisor()
+
+    assert (
+        asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "p", "owner": OWNER}))
+        is False
+    )
+    assert supervisor.tasks == []
+
+
+ROUTING = {
+    "point": "routing",
+    "step": "i1_route",
+    "question": "Route occlusion?",
+    "answer_schema": {"type": "object", "required": ["routes"]},
+    "recommendation": {"routes": {"occlusion": "mine"}},
+    "context": {"gaps": []},
+}
+GEAR_DECISION = {"next": "gear_decision", "commands": [], "decision": ROUTING, "active": {"attempt": 2}}
+
+
+class FakeTasks:
+    def __init__(self, result):
+        self.result, self.tasks = result, []
+
+    def run(self, task):
+        self.tasks.append(task)
+        return AgentTaskResult(self.result, AnsweredBy.AGENT)
+
+
+def test_a_parked_gear_decision_is_answered_by_an_agent_task(tmp_path):
+    actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
+    tasks = FakeTasks({"routes": {"occlusion": "augment"}})
+    executor = PlanExecutor(_backend(tmp_path, actions), FakeSupervisor(), 0.0, 1, tasks)
+
+    assert asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER})) is False
+
+    [task] = tasks.tasks
+    assert (task.name, task.result_schema, task.default) == (
+        "decide.routing",
+        ROUTING["answer_schema"],
+        ROUTING["recommendation"],
+    )
+    assert task.request == {key: ROUTING[key] for key in ("question", "context", "recommendation")}
+    _, answer_call = actions.calls
+    assert answer_call[1:] == (
+        "decision-answer",
+        {
+            "plan_id": "plan-1",
+            "decision": {
+                "step": "i1_route",
+                "answer": {"routes": {"occlusion": "augment"}},
+                "answered_by": "agent",
+            },
+            "idempotency_key": "decide-plan-1-2-i1_route",
+        },
+    )
+
+
+def test_without_an_agent_a_gear_decision_takes_its_recommendation(tmp_path):
+    actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
+
+    asyncio.run(_executor(tmp_path, actions).step({"plan_id": "plan-1", "owner": OWNER}))
+
+    decision = actions.calls[1][2]["decision"]
+    assert (decision["answer"], decision["answered_by"]) == (ROUTING["recommendation"], "default")
+
+
+def test_the_execution_is_over_when_the_plan_ended_or_another_executor_drives_it(tmp_path):
+    executor = _executor(tmp_path, Actions({"status": {"next": "done", "commands": []}}))
+    assert asyncio.run(executor.step({"plan_id": "p", "owner": OWNER})) is True
+
+    leased = ConflictError("plan_leased", "leased")
+    executor = _executor(tmp_path, Actions({"status": leased}))
+    assert asyncio.run(executor.step({"plan_id": "p", "owner": OWNER})) is True
+
+
+class FakeHost:
+    def __init__(self, busy=False):
+        self.busy, self.turns = busy, []
+
+    async def start_turn(self, session_id, text):
+        if self.busy:
+            raise ConflictError("turn_in_progress", "busy")
+        self.turns.append((session_id, text))
+        return None
+
+
+class FakeExecutor:
+    def __init__(self, slots=1):
+        self.slots, self.submitted, self.handling = slots, [], []
+
+    @property
+    def free_slots(self):
+        return self.slots - len(self.submitted)
+
+    def executing(self, plan_id):
+        return plan_id in [plan["plan_id"] for plan in self.submitted]
+
+    def busy(self, plan_id):
+        return self.executing(plan_id) or plan_id in [plan["plan_id"] for plan in self.handling]
+
+    def submit(self, plan):
+        self.submitted.append(plan)
+        return True
+
+    def handle_commands(self, plan):
+        self.handling.append(plan)
+        return True
+
+
+@pytest.fixture
+def chat_loop():
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    yield loop
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+
+
+def _scheduler(tmp_path, actions, executor, host, chat_loop):
+    scheduler = PlanScheduler(_backend(tmp_path, actions), executor, 0.0)
+    scheduler._host, scheduler._chat_loop = host, chat_loop  # what start() sets, without its thread
+    return scheduler
+
+
+def _queue(queued=(), executing=(), to_report=(), commands=()):
+    return {
+        "queued": list(queued),
+        "executing": list(executing),
+        "commands": list(commands),
+        "to_report": list(to_report),
+    }
+
+
+def test_the_scheduler_submits_one_plan_at_a_time_oldest_first(tmp_path, chat_loop):
+    queued = [{"plan_id": "p1", "owner": OWNER}, {"plan_id": "p2", "owner": OWNER}]
+    executor = FakeExecutor(slots=1)
+    scheduler = _scheduler(tmp_path, Actions({"queue": _queue(queued)}), executor, FakeHost(), chat_loop)
+
+    scheduler.step()
+
+    assert [plan["plan_id"] for plan in executor.submitted] == ["p1"]
+
+
+def test_after_a_restart_unleased_executing_plans_come_first(tmp_path, chat_loop):
+    executing = [
+        {"plan_id": "running-elsewhere", "owner": OWNER, "status": "running", "leased": True},
+        {"plan_id": "orphan", "owner": OWNER, "status": "running", "leased": False},
+    ]
+    executor = FakeExecutor(slots=2)
+    queue = _queue([{"plan_id": "new", "owner": OWNER}], executing)
+    scheduler = _scheduler(tmp_path, Actions({"queue": queue}), executor, FakeHost(), chat_loop)
+
+    scheduler.step()
+
+    assert [plan["plan_id"] for plan in executor.submitted] == ["orphan", "new"]
+
+
+def test_the_user_is_told_once_and_a_busy_session_is_tried_again(tmp_path, chat_loop):
+    report = {
+        "plan_id": "p1",
+        "owner": OWNER,
+        "event": "ended",
+        "status": "candidate_found",
+        "text": "Plan p1 has ended (candidate_found). Its report: deploy student-s",
+    }
+    actions = Actions({"queue": _queue(to_report=[report]), "reported": {}})
+    busy = FakeHost(busy=True)
+    _scheduler(tmp_path, actions, FakeExecutor(), busy, chat_loop).step()
+    assert [call[1] for call in actions.calls] == ["queue"]
+
+    free = FakeHost()
+    _scheduler(tmp_path, actions, FakeExecutor(), free, chat_loop).step()
+    ((session_id, text),) = free.turns
+    assert session_id == OWNER
+    assert text == "[automatic] Plan p1 has ended (candidate_found). Its report: deploy student-s"
+    assert actions.calls[-1][1:] == ("reported", {"plan_id": "p1", "event": "ended"})
+
+
+def test_a_plan_end_is_told_only_after_the_executor_is_done_with_the_plan(tmp_path, chat_loop):
+    ended = {"plan_id": "p1", "owner": OWNER, "event": "ended", "text": "Plan p1 has ended."}
+    actions = Actions({"queue": _queue(to_report=[ended]), "reported": {}})
+    executing = FakeExecutor(slots=2)
+    executing.submitted.append({"plan_id": "p1", "owner": OWNER})
+    host = FakeHost()
+
+    _scheduler(tmp_path, actions, executing, host, chat_loop).step()
+    assert host.turns == [] and [call[1] for call in actions.calls] == ["queue"]
+
+    _scheduler(tmp_path, actions, FakeExecutor(), host, chat_loop).step()
+    assert len(host.turns) == 1 and actions.calls[-1][1] == "reported"
+
+
+COMMAND = {"command_id": "command-1", "kind": "stop", "text": "stop it", "created_at": "t"}
+
+
+def test_a_pending_plan_command_wakes_the_plan_supervisor_before_any_decision(tmp_path):
+    actions = Actions(
+        {"status": {"next": "command", "commands": [COMMAND]}, "runs": {"runs": []}, "record-run": {}}
+    )
+    supervisor = FakeSupervisor()
+
+    ended = asyncio.run(
+        _executor(tmp_path, actions, supervisor).step({"plan_id": "plan-1", "owner": OWNER})
+    )
+
+    assert ended is False
+    assert supervisor.inputs == [
+        {
+            "instruction": "command",
+            "plan_id": "plan-1",
+            "command": {"command_id": "command-1", "kind": "stop", "text": "stop it"},
+        }
+    ]
+    assert actions.calls[-1][2]["run"] == {
+        "agent": "khai-plan-supervisor",
+        "report": "decided",
+        "command_id": "command-1",
+    }
+
+
+class StatusSequence(Actions):
+    """Actions whose ``status`` output is the next of a list (the last one repeats)."""
+
+    def __init__(self, statuses, outputs):
+        super().__init__(outputs)
+        self.statuses = list(statuses)
+
+    def __call__(self, config_path, owner, action, values):
+        if action == "status":
+            self.calls.append((owner, action, dict(values)))
+            return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        return super().__call__(config_path, owner, action, values)
+
+
+def test_the_commands_are_read_again_after_each_one_is_handled(tmp_path):
+    second = {**COMMAND, "command_id": "command-2", "kind": "change", "text": "accuracy above 0.8"}
+    actions = StatusSequence(
+        [{"commands": [COMMAND, second]}, {"commands": []}],  # handling the first moved the second
+        {"runs": {"runs": []}, "record-run": {}},
+    )
+    supervisor = FakeSupervisor()
+
+    asyncio.run(
+        _executor(tmp_path, actions, supervisor)._handle_commands({"plan_id": "plan-1", "owner": OWNER})
+    )
+
+    assert [task["command"]["command_id"] for task in supervisor.inputs] == ["command-1"]
+
+
+def test_the_scheduler_has_plan_commands_of_plans_without_an_execution_handled(tmp_path, chat_loop):
+    waiting = {"plan_id": "p1", "owner": OWNER, "status": "queued"}
+    executor = FakeExecutor()
+    scheduler = _scheduler(
+        tmp_path, Actions({"queue": _queue(commands=[waiting])}), executor, FakeHost(), chat_loop
+    )
+
+    scheduler.step()
+
+    assert executor.handling == [waiting]
+    assert executor.submitted == []
+
+
+def test_the_user_is_told_what_the_plan_supervisor_did_about_a_plan_command(tmp_path, chat_loop):
+    handled = {
+        "plan_id": "p1",
+        "owner": OWNER,
+        "event": "handled",
+        "ref": "command-1",
+        "text": "The plan supervisor handled the user's command to change plan p1.",
+    }
+    actions = Actions({"queue": _queue(to_report=[handled]), "reported": {}})
+    host = FakeHost()
+
+    _scheduler(tmp_path, actions, FakeExecutor(), host, chat_loop).step()
+
+    ((_, text),) = host.turns
+    assert text == "[automatic] The plan supervisor handled the user's command to change plan p1."
+    assert actions.calls[-1][1:] == (
+        "reported",
+        {"plan_id": "p1", "event": "handled", "ref": "command-1"},
+    )

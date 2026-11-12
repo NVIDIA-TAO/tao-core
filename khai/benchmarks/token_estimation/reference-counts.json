@@ -1,0 +1,336 @@
+{
+  "counts": {
+    "dev-english-0": {
+      "qwen3": 56,
+      "nemotron": 52,
+      "mistral": 49
+    },
+    "dev-english-1": {
+      "qwen3": 164,
+      "nemotron": 164,
+      "mistral": 177
+    },
+    "dev-english-2": {
+      "qwen3": 569,
+      "nemotron": 584,
+      "mistral": 657
+    },
+    "dev-vietnamese-3": {
+      "qwen3": 68,
+      "nemotron": 64,
+      "mistral": 113
+    },
+    "dev-vietnamese-4": {
+      "qwen3": 224,
+      "nemotron": 224,
+      "mistral": 497
+    },
+    "dev-vietnamese-5": {
+      "qwen3": 809,
+      "nemotron": 824,
+      "mistral": 1937
+    },
+    "dev-chinese-6": {
+      "qwen3": 60,
+      "nemotron": 72,
+      "mistral": 71
+    },
+    "dev-chinese-7": {
+      "qwen3": 184,
+      "nemotron": 264,
+      "mistral": 287
+    },
+    "dev-chinese-8": {
+      "qwen3": 649,
+      "nemotron": 984,
+      "mistral": 1097
+    },
+    "dev-japanese-9": {
+      "qwen3": 64,
+      "nemotron": 68,
+      "mistral": 77
+    },
+    "dev-japanese-10": {
+      "qwen3": 204,
+      "nemotron": 244,
+      "mistral": 317
+    },
+    "dev-japanese-11": {
+      "qwen3": 729,
+      "nemotron": 904,
+      "mistral": 1217
+    },
+    "dev-arabic-12": {
+      "qwen3": 72,
+      "nemotron": 56,
+      "mistral": 108
+    },
+    "dev-arabic-13": {
+      "qwen3": 244,
+      "nemotron": 184,
+      "mistral": 472
+    },
+    "dev-arabic-14": {
+      "qwen3": 889,
+      "nemotron": 664,
+      "mistral": 1837
+    },
+    "dev-code-15": {
+      "qwen3": 226,
+      "nemotron": 300,
+      "mistral": 156
+    },
+    "dev-code-16": {
+      "qwen3": 366,
+      "nemotron": 444,
+      "mistral": 336
+    },
+    "dev-code-17": {
+      "qwen3": 891,
+      "nemotron": 984,
+      "mistral": 1011
+    },
+    "dev-json-18": {
+      "qwen3": 241,
+      "nemotron": 315,
+      "mistral": 169
+    },
+    "dev-json-19": {
+      "qwen3": 441,
+      "nemotron": 519,
+      "mistral": 401
+    },
+    "dev-json-20": {
+      "qwen3": 1191,
+      "nemotron": 1284,
+      "mistral": 1271
+    },
+    "dev-numbers-21": {
+      "qwen3": 308,
+      "nemotron": 304,
+      "mistral": 297
+    },
+    "dev-numbers-22": {
+      "qwen3": 1428,
+      "nemotron": 1424,
+      "mistral": 1417
+    },
+    "dev-numbers-23": {
+      "qwen3": 5628,
+      "nemotron": 5624,
+      "mistral": 5617
+    },
+    "dev-short-24": {
+      "qwen3": 31,
+      "nemotron": 26,
+      "mistral": 20
+    },
+    "dev-short-25": {
+      "qwen3": 39,
+      "nemotron": 34,
+      "mistral": 32
+    },
+    "dev-short-26": {
+      "qwen3": 69,
+      "nemotron": 64,
+      "mistral": 77
+    },
+    "dev-high_entropy-27": {
+      "qwen3": 555,
+      "nemotron": 565,
+      "mistral": 595
+    },
+    "dev-high_entropy-28": {
+      "qwen3": 2663,
+      "nemotron": 2729,
+      "mistral": 2907
+    },
+    "dev-high_entropy-29": {
+      "qwen3": 10568,
+      "nemotron": 10844,
+      "mistral": 11577
+    },
+    "dev-emoji-30": {
+      "qwen3": 41,
+      "nemotron": 64,
+      "mistral": 41
+    },
+    "dev-emoji-31": {
+      "qwen3": 93,
+      "nemotron": 224,
+      "mistral": 137
+    },
+    "dev-emoji-32": {
+      "qwen3": 288,
+      "nemotron": 824,
+      "mistral": 497
+    },
+    "verification-english-0": {
+      "qwen3": 74,
+      "nemotron": 69,
+      "mistral": 69
+    },
+    "verification-english-1": {
+      "qwen3": 254,
+      "nemotron": 249,
+      "mistral": 277
+    },
+    "verification-english-2": {
+      "qwen3": 929,
+      "nemotron": 924,
+      "mistral": 1057
+    },
+    "verification-vietnamese-3": {
+      "qwen3": 93,
+      "nemotron": 87,
+      "mistral": 169
+    },
+    "verification-vietnamese-4": {
+      "qwen3": 349,
+      "nemotron": 339,
+      "mistral": 777
+    },
+    "verification-vietnamese-5": {
+      "qwen3": 1309,
+      "nemotron": 1284,
+      "mistral": 3057
+    },
+    "verification-chinese-6": {
+      "qwen3": 67,
+      "nemotron": 90,
+      "mistral": 88
+    },
+    "verification-chinese-7": {
+      "qwen3": 219,
+      "nemotron": 354,
+      "mistral": 372
+    },
+    "verification-chinese-8": {
+      "qwen3": 789,
+      "nemotron": 1344,
+      "mistral": 1437
+    },
+    "verification-japanese-9": {
+      "qwen3": 74,
+      "nemotron": 85,
+      "mistral": 102
+    },
+    "verification-japanese-10": {
+      "qwen3": 254,
+      "nemotron": 329,
+      "mistral": 442
+    },
+    "verification-japanese-11": {
+      "qwen3": 929,
+      "nemotron": 1244,
+      "mistral": 1717
+    },
+    "verification-arabic-12": {
+      "qwen3": 91,
+      "nemotron": 68,
+      "mistral": 167
+    },
+    "verification-arabic-13": {
+      "qwen3": 339,
+      "nemotron": 244,
+      "mistral": 767
+    },
+    "verification-arabic-14": {
+      "qwen3": 1269,
+      "nemotron": 904,
+      "mistral": 3017
+    },
+    "verification-code-15": {
+      "qwen3": 256,
+      "nemotron": 336,
+      "mistral": 197
+    },
+    "verification-code-16": {
+      "qwen3": 516,
+      "nemotron": 624,
+      "mistral": 541
+    },
+    "verification-code-17": {
+      "qwen3": 1491,
+      "nemotron": 1704,
+      "mistral": 1831
+    },
+    "verification-json-18": {
+      "qwen3": 246,
+      "nemotron": 326,
+      "mistral": 182
+    },
+    "verification-json-19": {
+      "qwen3": 466,
+      "nemotron": 574,
+      "mistral": 466
+    },
+    "verification-json-20": {
+      "qwen3": 1291,
+      "nemotron": 1504,
+      "mistral": 1531
+    },
+    "verification-numbers-21": {
+      "qwen3": 728,
+      "nemotron": 724,
+      "mistral": 717
+    },
+    "verification-numbers-22": {
+      "qwen3": 3528,
+      "nemotron": 3524,
+      "mistral": 3517
+    },
+    "verification-numbers-23": {
+      "qwen3": 14028,
+      "nemotron": 14024,
+      "mistral": 14017
+    },
+    "verification-short-24": {
+      "qwen3": 32,
+      "nemotron": 27,
+      "mistral": 22
+    },
+    "verification-short-25": {
+      "qwen3": 44,
+      "nemotron": 39,
+      "mistral": 42
+    },
+    "verification-short-26": {
+      "qwen3": 89,
+      "nemotron": 84,
+      "mistral": 117
+    },
+    "verification-high_entropy-27": {
+      "qwen3": 627,
+      "nemotron": 652,
+      "mistral": 688
+    },
+    "verification-high_entropy-28": {
+      "qwen3": 3023,
+      "nemotron": 3164,
+      "mistral": 3372
+    },
+    "verification-high_entropy-29": {
+      "qwen3": 12008,
+      "nemotron": 12584,
+      "mistral": 13437
+    },
+    "verification-emoji-30": {
+      "qwen3": 44,
+      "nemotron": 70,
+      "mistral": 60
+    },
+    "verification-emoji-31": {
+      "qwen3": 108,
+      "nemotron": 254,
+      "mistral": 232
+    },
+    "verification-emoji-32": {
+      "qwen3": 348,
+      "nemotron": 944,
+      "mistral": 877
+    }
+  },
+  "fixture_sha256": "664750de8d14a8a4bf8d962ce9835f7ebb69ef067af7b6d2c907f8053428dc8b",
+  "source_sha256": "885ed8dd895c40d199e4fca0c74a60ea2c10a127c96aee8340c6d1441358030e"
+}

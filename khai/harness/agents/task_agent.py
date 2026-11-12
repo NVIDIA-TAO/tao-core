@@ -1,0 +1,171 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""TaskAgent: one run of an agent with its khai.cv tools for one structured task about a plan.
+
+The CV agent and the plan supervisor work the same way, each from its ``AgentDefinition``: the
+context builder's request (instructions, evidence, the task as JSON with the agent's earlier
+reports about the plan), then the shared tool loop until the agent answers with its report.
+A model or tool-loop failure is returned in ``AgentRun``. Cancellation and
+checkpoint failures propagate, leaving uncertain effects in their durable waiting state.
+"""
+
+import json
+import logging
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Protocol
+
+from khai.core.contracts.agents import AgentRef
+from khai.core.contracts.llm import AgentModelConfig, Message, Role
+from khai.core.contracts.scope import SessionKey
+from khai.core.errors import KhaiError, ProviderError, ValidationError
+from khai.core.interfaces.llm import LLMPort
+from khai.harness.agents.definitions import AgentDefinition
+from khai.harness.context.builder import ContextBuilder, ContextInput
+from khai.harness.context.checkpoints import LoopCheckpoint
+from khai.harness.logs import bind, elapsed_ms, log_event
+from khai.harness.tools.loop import run_tool_loop
+from khai.harness.tools.registry import ToolContext
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class PlanTask(Protocol):
+    """The structured input of one agent run: the plan it is about (if any) and its JSON form."""
+
+    @property
+    def plan_id(self) -> str | None: ...
+
+    def to_input(self) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class AgentRun:
+    """One agent run: which agent, its task, its private history and its report or failure.
+
+    ``messages`` is the original private history (the task, tool exchange and final answer).
+    A failed/interrupted run may retain pending tool calls; it cannot be persisted as completed.
+    ``report`` is set when the run succeeded, ``error`` otherwise.
+    ``created_plan_id`` is the plan the run created (``plan-create``, ``replan``), if any.
+    """
+
+    agent: AgentRef
+    task_name: str
+    task: PlanTask
+    model: AgentModelConfig
+    fingerprint: str
+    messages: tuple[Message, ...]
+    report: str | None = None
+    error: KhaiError | None = None
+    created_plan_id: str | None = None
+    invocation_id: str | None = None
+    checkpoint: LoopCheckpoint | None = field(default=None, repr=False)
+
+    @property
+    def plan_id(self) -> str | None:
+        """The plan the run's report is about: the one it created, else the task's plan."""
+        return self.created_plan_id or self.task.plan_id
+
+    @property
+    def plan_ids(self) -> tuple[str, ...]:
+        """Every plan the run worked on: the task's plan and the one it created (a replan has both)."""
+        return tuple(plan for plan in (self.task.plan_id, self.created_plan_id) if plan is not None)
+
+
+class TaskAgent:
+    """Run one internal agent (its ``AgentDefinition``) for a structured task about a plan.
+
+    Every request is built by the context builder from the definition: its instructions (the
+    agent's rules, its tools' rules and agent instructions), retrieved evidence when the definition
+    has a retrieval policy, and the task as JSON with the agent's earlier reports. There are no retries
+    and no fallback model: a model failure, or a run past its limits, ends the run with an error.
+    """
+
+    def __init__(self, definition: AgentDefinition, llm: LLMPort, builder: ContextBuilder) -> None:
+        builder.validate_agent(definition)
+        self._definition = definition
+        self._llm = llm
+        self._builder = builder
+        self.fingerprint = definition.fingerprint(builder.dispatcher)
+
+    @property
+    def definition(self) -> AgentDefinition:
+        return self._definition
+
+    async def run(
+        self,
+        task: PlanTask,
+        owner: str,
+        earlier_reports: Sequence[str],
+        session: SessionKey | None = None,
+        *,
+        context: ToolContext | None = None,
+    ) -> AgentRun:
+        """Run once for ``task`` on ``owner``'s plans, with the agent's earlier reports (oldest
+        first) and, for retrieval, the chat ``session`` it works for; failures are returned, not
+        raised. Logged as ``agent.start`` and ``agent.end``."""
+        with bind(agent=self._definition.ref.name, plan_id=task.plan_id):
+            log_event(_LOGGER, "agent.start")
+            started = time.monotonic()
+            run = await self._run(task, owner, earlier_reports, session, context)
+            log_event(
+                _LOGGER,
+                "agent.end",
+                level=logging.INFO if run.error is None else logging.WARNING,
+                duration_ms=elapsed_ms(started),
+                ok=run.error is None,
+                error_code=run.error.info.code if run.error is not None else None,
+                created_plan_id=run.created_plan_id,
+            )
+            return run
+
+    async def _run(
+        self,
+        task: PlanTask,
+        owner: str,
+        earlier_reports: Sequence[str],
+        session: SessionKey | None,
+        context: ToolContext | None,
+    ) -> AgentRun:
+        definition = self._definition
+        task_input = {**task.to_input(), "earlier_reports": list(earlier_reports)}
+        task_message = Message(role=Role.USER, content=json.dumps(task_input))
+        own = context or ToolContext(owner=owner, session=session)
+        if own.owner != owner or own.session != session:
+            raise ValidationError(
+                "agent_context_mismatch", "Agent context belongs to another owner/session"
+            )
+        run = AgentRun(
+            agent=definition.ref,
+            task_name=definition.task_name,
+            task=task,
+            model=definition.model,
+            fingerprint=self.fingerprint,
+            messages=(task_message,),
+            invocation_id=own.invocation_id,
+        )
+        context = ContextInput(
+            definition=definition,
+            task=task_input,
+            session=session,
+            invocation_id=own.invocation_id,
+        )
+        try:
+            result = await run_tool_loop(self._llm, self._builder, context, own)
+        except KhaiError as error:
+            progress = own.last_checkpoint
+            return replace(
+                run,
+                error=error,
+                created_plan_id=own.created_plan_id,
+                checkpoint=progress,
+                messages=(task_message, *(progress.exchange if progress else ())),
+            )
+        run = replace(run, created_plan_id=own.created_plan_id, checkpoint=own.last_checkpoint)
+        history = (task_message, *result.exchange)
+        if not result.turn.text.strip():
+            empty = ProviderError("empty_model_reply", f"The {definition.ref.name} returned no report")
+            return replace(run, messages=history, error=empty)
+        return replace(run, messages=(*history, result.turn.as_message()), report=result.turn.text)

@@ -1,0 +1,1336 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Trusted-network worker registration and JSON-RPC over plaintext WebSockets.
+
+The host listens; local and remote workers connect back over INET. Binding
+labels partition traffic; they provide no
+authentication. A listener without configured bindings accepts any well-formed
+worker registration and applies no scope or target partitioning to its requests.
+Accepted operations survive connection loss and are never replayed.
+
+Besides registration and heartbeats, a worker sends one other request: it asks the
+host to sign an object URL for a transfer of the Job it runs (``worker.resolve_object_url``).
+"""
+
+import asyncio
+import errno
+import ipaddress
+import logging
+import re
+import socket
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
+from khai.core.errors import (
+    CapabilityError,
+    ConflictError,
+    ErrorInfo,
+    KhaiError,
+    ProviderError,
+    ValidationError,
+)
+from khai.integrations.compute.channel import (
+    RpcMessage,
+    RpcProtocolError,
+    WorkerChannel,
+    encode_message,
+    rpc_error,
+    rpc_request,
+    rpc_result,
+)
+from khai.integrations.compute.object_url_messages import ObjectUrlReply, ObjectUrlRequest
+from khai.integrations.compute.transport import (
+    MAX_FRAME_BYTES,
+    RequestNotSentCancelled,
+    RequestNotSentError,
+    reconnect_delay,
+    validate_timeout,
+)
+
+if TYPE_CHECKING:
+    from khai.integrations.compute.object_urls import ObjectUrlSigner
+
+_LOGGER = logging.getLogger(__name__)
+OBJECT_URL_METHOD = "worker.resolve_object_url"
+DEFAULT_OBJECT_URL_WAIT_SECONDS = 120.0
+_MAX_PENDING_REQUESTS = 64
+_MAX_PENDING_OBJECT_URLS = 16
+_MAX_PENDING_CONTACTS = 64
+# Room in a worker's send queue beyond one reply per in-flight command: heartbeats,
+# refusals and object URL requests.
+_SEND_QUEUE_HEADROOM = 64
+# Repeated failures to reach the host are logged at most this often.
+_CONNECT_FAILURE_LOG_INTERVAL_SECONDS = 60
+_WORKER_METHODS = frozenset("worker." + action.value for action in WorkerAction)
+
+
+def _is_heartbeat_ack(message: RpcMessage, heartbeat_id: int) -> bool:
+    """Whether a reply acknowledges exactly the worker's outstanding heartbeat."""
+    result = message.value.get("result")
+    return (
+        message.id == f"heartbeat:{heartbeat_id}"
+        and "error" not in message.value
+        and type(result) is dict
+        and set(result) == {"heartbeat_id"}
+        and type(result["heartbeat_id"]) is int
+        and result["heartbeat_id"] == heartbeat_id
+    )
+
+
+def _failure_reason(error: BaseException) -> str:
+    """Name a connection failure by a code only; messages can carry peer-supplied text."""
+    if isinstance(error, KhaiError):
+        return error.code
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return "timeout"
+    if isinstance(error, OSError) and error.errno in errno.errorcode:
+        return errno.errorcode[error.errno]
+    return "connection_failed"
+
+
+async def _settle_resource_task(task: asyncio.Task) -> bool:
+    """Finish owned resource work despite repeated cancellation."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    return cancelled
+
+
+def _library():
+    try:
+        from websockets.asyncio.client import connect
+        from websockets.asyncio.server import serve
+    except ImportError:
+        raise ProviderError(
+            "missing_compute_dependency", "Install khai[compute] for worker connections"
+        ) from None
+    return connect, serve
+
+
+def _text(value: str) -> None:
+    if type(value) is not str or not value or len(value) > 256 or any(ord(c) < 33 for c in value):
+        raise ValidationError("invalid_worker_configuration", "Worker identity is invalid")
+
+
+def _address(value: str, *, allow_wildcard: bool = False) -> None:
+    try:
+        address = ipaddress.ip_address(value) if type(value) is str else None
+    except ValueError:
+        address = None
+    if address is None or address.is_multicast or (address.is_unspecified and not allow_wildcard):
+        raise ValidationError("invalid_worker_address", "Use an explicit IP address")
+
+
+def _port(value: int, *, allow_zero: bool = False) -> None:
+    if type(value) is not int or not (0 if allow_zero else 1) <= value <= 65535:
+        raise ValidationError("invalid_worker_port", "Worker port is outside the supported range")
+
+
+def _limit(value: int, maximum: int = 4096) -> None:
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ValidationError(
+            "invalid_connection_limit", "Connection limit is outside the supported range"
+        )
+
+
+def _unavailable() -> ProviderError:
+    return ProviderError(
+        "worker_connection_unavailable",
+        "Worker connection is unavailable; reconcile execution before retrying",
+        details={"outcome": "unknown"},
+        retryable=True,
+    )
+
+
+def _object_url_unavailable() -> ProviderError:
+    return ProviderError(
+        "object_url_unavailable",
+        "The host did not answer the object URL request in time",
+        retryable=True,
+    )
+
+
+def _require_request_binding(request: WorkerRequest, scope: AccessScope, target_id: str) -> None:
+    if not isinstance(request, WorkerRequest):
+        raise ValidationError("invalid_worker_request", "Expected a WorkerRequest")
+    key = request.key or request.project_key
+    for item in (request.spec, request.handle, request.project_spec, request.project_handle):
+        if item is not None:
+            key = item.key
+    if key is None or key.scope != scope or key.target_id != target_id:
+        raise ValidationError("worker_binding_mismatch", "Request does not belong to this worker")
+
+
+@dataclass(frozen=True, kw_only=True)
+class WorkerBinding:
+    """Configured trusted-network identity; this is routing, not authentication."""
+
+    worker_id: str
+    scope: AccessScope
+    target_id: str
+
+    def __post_init__(self) -> None:
+        _text(self.worker_id)
+        _text(self.target_id)
+        if not isinstance(self.scope, AccessScope):
+            raise ValidationError("invalid_worker_binding", "A validated AccessScope is required")
+
+
+class _HostConnection:
+    def __init__(self, registration: WorkerRegistration, channel: WorkerChannel) -> None:
+        self.registration, self.channel = registration, channel
+        self.ready = False
+        self.pending: dict[str, tuple[WorkerRequest, asyncio.Future]] = {}
+        self.abandoned: dict[str, WorkerAction] = {}
+        self.object_url_answers: set[asyncio.Task] = set()
+
+    def abandon(self, request: WorkerRequest, future: asyncio.Future) -> None:
+        self.pending.pop(request.request_id, None)
+        if not future.done():
+            self.abandoned[request.request_id] = request.action
+            future.cancel()
+            if len(self.abandoned) >= _MAX_PENDING_REQUESTS:
+                # Accepted work is still unknown. Reconnect clears exhausted
+                # correlation capacity without replaying any command.
+                self.abort()
+
+    def abort(self) -> None:
+        self.fail_pending()
+        self.channel.abort()
+
+    def fail_pending(self) -> None:
+        """Fail unresolved calls without aborting the closing handshake."""
+        self.ready = False
+        for _, future in self.pending.values():
+            if not future.done():
+                future.set_exception(_unavailable())
+
+
+class _RegisteredTransport:
+    def __init__(
+        self, listener: "HostWorkerListener", worker_id: str, binding: WorkerBinding | None
+    ) -> None:
+        self.listener, self.worker_id, self.binding = listener, worker_id, binding
+
+    async def call(self, request: WorkerRequest) -> WorkerReply:
+        if self.binding is not None:
+            try:
+                _require_request_binding(request, self.binding.scope, self.binding.target_id)
+            except ValidationError as error:
+                raise RequestNotSentError(error.code, error.info.message) from None
+        return await self.listener._call(self.worker_id, request)
+
+
+class HostWorkerListener:
+    """Listen on an explicit INET endpoint and route registered worker identities.
+
+    ``workers`` is an optional allowlist. When supplied, only those worker/scope/target
+    identities may register, and each request must belong to the addressed worker's binding.
+    When omitted the listener uses open enrollment: any well-formed registration is accepted
+    and a registered worker is handed whatever request names it, without comparing scope or
+    target. Neither mode authenticates peers.
+
+    ``bind_host`` may be a wildcard address (``0.0.0.0`` or ``::``) to accept connections
+    on every interface. Workers still need one explicit reachable address, so
+    ``advertise_host`` names it; it defaults to ``bind_host`` and is unset for a wildcard bind.
+
+    ``object_urls`` signs the object URLs workers ask for while running Jobs' transfers. Without
+    it, every such request is refused with ``object_urls_unsupported``.
+    """
+
+    def __init__(
+        self,
+        bind_host: str,
+        port: int,
+        *,
+        advertise_host: str | None = None,
+        workers: tuple[WorkerBinding, ...] | None = None,
+        heartbeat_timeout_seconds: float = 30,
+        request_timeout_seconds: float = 30,
+        max_connections: int = 64,
+        registration_timeout_seconds: float = 5,
+        max_pending_registrations: int = 8,
+        object_urls: "ObjectUrlSigner | None" = None,
+    ) -> None:
+        _address(bind_host, allow_wildcard=True)
+        if advertise_host is None:
+            advertise_host = None if ipaddress.ip_address(bind_host).is_unspecified else bind_host
+        else:
+            _address(advertise_host)
+        _port(port, allow_zero=True)
+        for value in (heartbeat_timeout_seconds, request_timeout_seconds, registration_timeout_seconds):
+            validate_timeout(value)
+        _limit(max_connections)
+        _limit(max_pending_registrations)
+        if workers is not None:
+            if (
+                not isinstance(workers, tuple)
+                or not workers
+                or any(not isinstance(item, WorkerBinding) for item in workers)
+            ):
+                raise ValidationError("invalid_worker_bindings", "Configure the allowed worker bindings")
+            if len({item.worker_id for item in workers}) != len(workers) or len(
+                {(item.scope, item.target_id) for item in workers}
+            ) != len(workers):
+                raise ValidationError(
+                    "duplicate_worker_binding", "Worker and target bindings must be unique"
+                )
+        self.bind_host, self.port, self.advertise_host = bind_host, port, advertise_host
+        self.heartbeat_timeout_seconds = heartbeat_timeout_seconds
+        self.request_timeout_seconds = request_timeout_seconds
+        self.max_connections = max_connections
+        self.registration_timeout_seconds = registration_timeout_seconds
+        self.max_pending_registrations = max_pending_registrations
+        self._open_enrollment = workers is None
+        self._bindings = {item.worker_id: item for item in workers or ()}
+        self.object_urls = object_urls
+        self._registration_changed = asyncio.Event()
+        self._connections: dict[str, _HostConnection] = {}
+        self._handlers: set[asyncio.Task] = set()
+        self._registering: set[asyncio.Task] = set()
+        self._server: Any = None
+        self._bound_port: int | None = None
+        self._closing = False
+        self._lifecycle = asyncio.Lock()
+
+    @property
+    def bound_port(self) -> int | None:
+        return self._bound_port
+
+    @property
+    def is_listening(self) -> bool:
+        return self._server is not None and self._server.is_serving() and not self._closing
+
+    @property
+    def open_enrollment(self) -> bool:
+        """Whether any well-formed registration is accepted, without configured bindings."""
+        return self._open_enrollment
+
+    def binding(self, worker_id: str) -> WorkerBinding:
+        """Return the configured scope/target binding before dispatch.
+
+        Open-enrollment listeners have no configured bindings, so every identity is unknown.
+        """
+        try:
+            return self._bindings[worker_id]
+        except (KeyError, TypeError):
+            raise ValidationError("unknown_worker", "Worker is not configured on this host") from None
+
+    def _require_worker(self, worker_id: str) -> None:
+        if self._open_enrollment:
+            _text(worker_id)
+        else:
+            self.binding(worker_id)
+
+    def _notify_registration_change(self) -> None:
+        changed, self._registration_changed = self._registration_changed, asyncio.Event()
+        changed.set()
+
+    def transport(self, worker_id: str) -> _RegisteredTransport:
+        self._require_worker(worker_id)
+        return _RegisteredTransport(self, worker_id, self._bindings.get(worker_id))
+
+    def is_connected(self, worker_id: str) -> bool:
+        """Report registered presence, independently from Project/container readiness."""
+        self._require_worker(worker_id)
+        connection = self._connections.get(worker_id)
+        return bool(connection and connection.ready and connection.channel.active)
+
+    async def wait_for_worker(
+        self, worker_id: str, *, timeout_seconds: float = 30
+    ) -> WorkerRegistration:
+        self._require_worker(worker_id)
+        validate_timeout(timeout_seconds)
+
+        async def wait() -> WorkerRegistration:
+            while not self._closing:
+                if self.is_connected(worker_id):
+                    return self._connections[worker_id].registration
+                await self._registration_changed.wait()
+            raise _unavailable()
+
+        try:
+            return await asyncio.wait_for(wait(), timeout_seconds)
+        except asyncio.TimeoutError:
+            raise _unavailable() from None
+
+    async def wait_for_any_worker(self, *, timeout_seconds: float | None = None) -> WorkerRegistration:
+        """Return a connected worker's registration, waiting until one registers.
+
+        With several connected, the one registered first is returned. Without a
+        timeout this waits until a worker registers or the listener closes; a closed
+        listener or an expired timeout raises ``worker_connection_unavailable``.
+        """
+        if timeout_seconds is not None:
+            validate_timeout(timeout_seconds)
+
+        async def wait() -> WorkerRegistration:
+            while not self._closing:
+                for connection in self._connections.values():
+                    if connection.ready and connection.channel.active:
+                        return connection.registration
+                await self._registration_changed.wait()
+            raise _unavailable()
+
+        try:
+            return await asyncio.wait_for(wait(), timeout_seconds)
+        except asyncio.TimeoutError:
+            raise _unavailable() from None
+
+    async def start(self) -> None:
+        """Start a plaintext WebSocket listener; composition chooses the trusted interface."""
+        async with self._lifecycle:
+            if self._server is not None or self._closing:
+                raise ConflictError("worker_listener_started", "Listener cannot be started twice")
+            _, serve = _library()
+
+            async def bind():
+                return await serve(
+                    self._handle,
+                    self.bind_host,
+                    self.port,
+                    family=socket.AF_INET6
+                    if ipaddress.ip_address(self.bind_host).version == 6
+                    else socket.AF_INET,
+                    open_timeout=self.registration_timeout_seconds,
+                    close_timeout=self.request_timeout_seconds,
+                    ping_interval=self.heartbeat_timeout_seconds / 2,
+                    ping_timeout=self.heartbeat_timeout_seconds,
+                    max_size=MAX_FRAME_BYTES,
+                    max_queue=16,
+                    compression=None,
+                )
+
+            pending = asyncio.create_task(bind())
+            cancelled = await _settle_resource_task(pending)
+            try:
+                server = pending.result()
+            except OSError:
+                if cancelled:
+                    raise asyncio.CancelledError from None
+                raise ProviderError(
+                    "worker_listener_unavailable", "Host listener could not start"
+                ) from None
+            if cancelled:
+                server.close()
+                cleanup = asyncio.create_task(server.wait_closed())
+                await _settle_resource_task(cleanup)
+                cleanup.result()
+                raise asyncio.CancelledError
+            self._server = server
+            self._bound_port = self._server.sockets[0].getsockname()[1]
+
+    async def _handshake(self, channel: WorkerChannel) -> _HostConnection:
+        message = await channel.read()
+        if message.method != "worker.register" or message.id is None:
+            raise RpcProtocolError(-32600, "Register before sending worker traffic")
+        try:
+            registration = WorkerRegistration.from_dict(message.value.get("params"))
+            if self._open_enrollment:
+                _text(registration.worker_id)
+            else:
+                binding = self.binding(registration.worker_id)
+                if (registration.scope, registration.target_id) != (binding.scope, binding.target_id):
+                    raise ValidationError(
+                        "worker_binding_mismatch", "Registration does not match its binding"
+                    )
+            if self._closing or registration.worker_id in self._connections:
+                raise ConflictError(
+                    "worker_already_connected", "Worker already has an active connection", retryable=True
+                )
+            if len(self._connections) >= self.max_connections:
+                raise ProviderError(
+                    "worker_connection_limit", "Registered worker limit reached", retryable=True
+                )
+        except KhaiError as error:
+            await channel.send(
+                rpc_error(
+                    message.id,
+                    -32001 if error.info.retryable else -32602,
+                    "Worker registration was rejected",
+                    data={"code": error.code, "retryable": error.info.retryable},
+                )
+            )
+            raise
+        connection = _HostConnection(registration, channel)
+        self._connections[registration.worker_id] = connection
+        try:
+            await channel.send(
+                rpc_result(
+                    message.id,
+                    {
+                        "registration": registration.to_dict(),
+                        "lease_timeout_seconds": float(self.heartbeat_timeout_seconds),
+                    },
+                )
+            )
+        except BaseException:
+            if self._connections.get(registration.worker_id) is connection:
+                self._connections.pop(registration.worker_id)
+            raise
+        connection.ready = True
+        self._notify_registration_change()
+        return connection
+
+    async def _handle(self, websocket: Any) -> None:
+        channel = WorkerChannel(websocket, timeout_seconds=self.request_timeout_seconds)
+        task = asyncio.current_task()
+        connection = None
+        close_code = 1000
+        if self._closing or len(self._registering) >= self.max_pending_registrations:
+            await channel.close(code=1013)
+            return
+        self._handlers.add(task)
+        self._registering.add(task)
+        try:
+            try:
+                connection = await asyncio.wait_for(
+                    self._handshake(channel), self.registration_timeout_seconds
+                )
+            finally:
+                self._registering.discard(task)
+            await self._receive(connection)
+        except RpcProtocolError as error:
+            close_code = 1002
+            try:
+                await channel.send(rpc_error(None, error.rpc_code, error.info.message))
+            except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
+                pass
+        except ValidationError:
+            close_code = 1002
+        except ConflictError as error:
+            close_code = 1013 if error.info.retryable else 1002
+        except ProviderError as error:
+            close_code = 1013 if error.code == "worker_connection_limit" else 1000
+        except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
+            pass
+        finally:
+            if connection is not None:
+                connection.fail_pending()
+                for answer in tuple(connection.object_url_answers):
+                    answer.cancel()
+                await asyncio.gather(*connection.object_url_answers, return_exceptions=True)
+                worker_id = connection.registration.worker_id
+                if self._connections.get(worker_id) is connection:
+                    self._connections.pop(worker_id)
+            self._handlers.discard(task)
+            self._registering.discard(task)
+            # Let the library flush the correlated protocol error before close;
+            # only broken/expired close handshakes are aborted by WorkerChannel.
+            await channel.close(code=close_code)
+
+
+    # Loop waiting for new messages coming from the worker here until the channel is closed
+    async def _receive(self, connection: _HostConnection) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.heartbeat_timeout_seconds
+        last_heartbeat = 0
+
+        while connection.channel.active:
+            if deadline <= loop.time():
+                raise _unavailable()
+            message = await asyncio.wait_for(connection.channel.read(), deadline - loop.time())
+
+            if message.method is not None:
+                if message.id is None:  # No operations are performed for notifications.
+                    continue
+                if message.method == OBJECT_URL_METHOD:
+                    self._answer_object_url(connection, message)
+                    continue
+                if message.method != "worker.heartbeat":
+                    await connection.channel.send(rpc_error(message.id, -32601, "Method not found"))
+                    continue
+                params = message.value.get("params")
+                heartbeat = params.get("heartbeat_id") if type(params) is dict else None
+                if (
+                    type(heartbeat) is not int
+                    or heartbeat <= last_heartbeat
+                    or set(params) != {"heartbeat_id"}
+                ):
+                    await connection.channel.send(rpc_error(message.id, -32602, "Invalid heartbeat"))
+                    raise _unavailable()
+                last_heartbeat = heartbeat
+                deadline = loop.time() + self.heartbeat_timeout_seconds
+                await connection.channel.send(rpc_result(message.id, {"heartbeat_id": heartbeat}))
+                continue
+
+
+            if "error" in message.value:
+                if message.id in connection.abandoned:
+                    connection.abandoned.pop(message.id)
+                    continue
+                pending = connection.pending.get(message.id)
+                if pending is None or pending[1].done():
+                    raise ValidationError(
+                        "worker_reply_mismatch", "RPC error does not match a pending command"
+                    )
+                # Reject only this RPC. Protocol failures carry no durable Job
+                # admission evidence, so callers must reconcile any submission.
+                pending[1].set_result(
+                    WorkerReply(
+                        request_id=pending[0].request_id,
+                        action=pending[0].action,
+                        error=ProviderError(
+                            "worker_rpc_rejected",
+                            "Worker rejected the command protocol",
+                            details={
+                                "rpc_code": message.value["error"]["code"],
+                                "outcome": "unknown",
+                            },
+                        ).info,
+                    )
+                )
+                continue
+
+
+            reply = WorkerReply.from_dict(message.value.get("result"))
+            if message.id != reply.request_id:
+                raise ValidationError("worker_reply_mismatch", "Response identity differs from payload")
+            abandoned = connection.abandoned.get(reply.request_id)
+            if abandoned is not None and abandoned == reply.action:
+                connection.abandoned.pop(reply.request_id)
+                continue
+            pending = connection.pending.get(reply.request_id)
+            if pending is None or pending[0].action != reply.action or pending[1].done():
+                raise ValidationError("worker_reply_mismatch", "Reply does not match a pending command")
+            pending[1].set_result(reply)
+
+    def _answer_object_url(self, connection: _HostConnection, message: RpcMessage) -> None:
+        """Answer a worker's object URL request in its own task, so the reader keeps reading."""
+        answer = asyncio.create_task(self._send_object_url_reply(connection, message))
+        connection.object_url_answers.add(answer)
+        answer.add_done_callback(connection.object_url_answers.discard)
+
+    async def _send_object_url_reply(self, connection: _HostConnection, message: RpcMessage) -> None:
+        try:
+            request = ObjectUrlRequest.from_dict(message.value.get("params"))
+            if message.id != request.request_id:
+                raise ValidationError("worker_request_mismatch", "RPC and payload identities differ")
+        except KhaiError:
+            response = rpc_error(message.id, -32602, "Invalid object URL request")
+        else:
+            if len(connection.object_url_answers) > _MAX_PENDING_OBJECT_URLS:
+                busy = ProviderError(
+                    "object_url_busy", "Too many object URL requests are pending", retryable=True
+                )
+                reply = ObjectUrlReply(request_id=request.request_id, error=busy.info)
+            else:
+                reply = await self._object_url(connection.registration, request)
+            response = rpc_result(message.id, reply.to_dict())
+        try:
+            await connection.channel.send(response)
+        except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
+            # The connection is closing; the worker asks again on its next one.
+            pass
+
+    async def _object_url(
+        self, registration: WorkerRegistration, request: ObjectUrlRequest
+    ) -> ObjectUrlReply:
+        """Sign the requested URL for this worker's own Job, or reply with the refusal."""
+        try:
+            if self.object_urls is None:
+                raise CapabilityError("object_urls_unsupported", "This host does not sign object URLs")
+            key = request.job.key
+            if key.scope != registration.scope or key.target_id != registration.target_id:
+                raise ValidationError(
+                    "worker_binding_mismatch", "Request does not belong to this worker"
+                )
+            return await self.object_urls.resolve(registration, request)
+        except KhaiError as error:
+            return ObjectUrlReply(request_id=request.request_id, error=error.info)
+
+    async def _call(self, worker_id: str, request: WorkerRequest) -> WorkerReply:
+        message = rpc_request("worker." + request.action.value, request.to_dict(), request.request_id)
+        try:
+            encode_message(message)
+        except ValidationError as error:
+            raise RequestNotSentError(error.code, error.info.message) from None
+        connection = self._connections.get(worker_id)
+        if self._closing or connection is None or not connection.ready or not connection.channel.active:
+            raise RequestNotSentError(
+                "worker_connection_unavailable", "Worker is not connected", retryable=True
+            )
+        if request.request_id in connection.pending or request.request_id in connection.abandoned:
+            raise ConflictError("duplicate_worker_request", "Request identity is already pending")
+        if len(connection.pending) + len(connection.abandoned) >= _MAX_PENDING_REQUESTS:
+            raise RequestNotSentError(
+                "worker_request_limit", "Worker pending request limit reached", retryable=True
+            )
+        future = asyncio.get_running_loop().create_future()
+        connection.pending[request.request_id] = (request, future)
+        queued = asyncio.Event()
+        sent = False
+
+        async def exchange() -> WorkerReply:
+            nonlocal sent
+            await connection.channel.send(message, queued=queued)
+            sent = True
+            return await asyncio.shield(future)
+
+        try:
+            return await asyncio.wait_for(exchange(), self.request_timeout_seconds)
+        except asyncio.CancelledError:
+            if queued.is_set():
+                connection.abandon(request, future)
+                raise
+            raise RequestNotSentCancelled from None
+        except asyncio.TimeoutError:
+            if sent:
+                connection.abandon(request, future)
+            elif queued.is_set():
+                connection.abort()
+            else:
+                raise RequestNotSentError(
+                    "worker_send_timeout", "Request timed out before send", retryable=True
+                ) from None
+            raise _unavailable() from None
+        except RequestNotSentError:
+            raise
+        except (KhaiError, OSError, ConnectionError):
+            connection.pending.pop(request.request_id, None)
+            future.cancel()
+            if connection.ready:
+                connection.abort()
+            raise _unavailable() from None
+        finally:
+            connection.pending.pop(request.request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()
+            elif not future.done():
+                future.cancel()
+
+    async def close(self) -> None:
+        """Close host channels; workers independently enforce the persisted outage deadline."""
+        async with self._lifecycle:
+            self._closing = True
+            self._notify_registration_change()
+            if self._server is not None:
+                self._server.close()
+            for connection in tuple(self._connections.values()):
+                connection.abort()
+            handlers = tuple(self._handlers)
+            for task in handlers:
+                task.cancel()
+            await asyncio.gather(*handlers, return_exceptions=True)
+            if self._server is not None:
+                await self._server.wait_closed()
+            self._server = None
+            self._bound_port = None
+
+
+class _Uplink:
+    """The send side of one registered host connection: a queue its Tx task writes in order.
+
+    The Tx task is the channel's only writer. Queuing never waits, and a message is validated
+    when it is queued, so an invalid one fails its producer rather than the connection. A full
+    queue means the host stopped reading: the connection is aborted (``worker_send_backlog``).
+    """
+
+    def __init__(self, channel: WorkerChannel, capacity: int) -> None:
+        self.channel = channel
+        self._queue: asyncio.Queue[RpcMessage] = asyncio.Queue(maxsize=capacity)
+        self._closed = False
+
+    @property
+    def open(self) -> bool:
+        """Whether a message queued now can still reach the host on this connection."""
+        return not self._closed and self.channel.active
+
+    def send(self, message: RpcMessage) -> None:
+        """Queue ``message`` for the Tx task; raises when this connection cannot send it."""
+        encode_message(message)
+        if not self.open:
+            raise ConnectionError("Host connection is closed")
+        try:
+            self._queue.put_nowait(message)
+        except asyncio.QueueFull:
+            self.abort()
+            raise ProviderError(
+                "worker_send_backlog", "Messages to the host are not being sent"
+            ) from None
+
+    async def transmit(self) -> None:
+        """The Tx task: write queued messages in order until the channel fails."""
+        while True:
+            message = await self._queue.get()
+            await self.channel.send(message)
+            self._queue.task_done()
+
+    async def flush(self, timeout_seconds: float) -> None:
+        """Wait up to ``timeout_seconds`` for the Tx task to write what is queued now."""
+        try:
+            await asyncio.wait_for(self._queue.join(), timeout_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    def close(self) -> None:
+        """Accept no more messages; any still queued are dropped with the connection."""
+        self._closed = True
+
+    def abort(self) -> None:
+        self.close()
+        self.channel.abort()
+
+
+class WorkerConnection:
+    """Initiate persistent WebSocket RPC and reconnect without replaying operations.
+
+    A connection first registers with one request and its reply. Then an Rx task reads and
+    routes every host message, while a Tx task, the channel's only writer, sends what the other
+    tasks queue: command replies and refusals, heartbeats and object URL requests.
+    """
+
+    def __init__(
+        self,
+        registration: WorkerRegistration,
+        host: str,
+        port: int,
+        *,
+        dispatch: Callable[[WorkerRequest], Awaitable[WorkerReply]],
+        reject_admission: Callable[[WorkerRequest, ErrorInfo], Awaitable[WorkerReply]] | None = None,
+        on_host_contact: Callable[[float], Awaitable[None]] | None = None,
+        contact_clock: Callable[[], float] = time.time,
+        heartbeat_interval_seconds: float = 5,
+        connect_timeout_seconds: float = 10,
+        reconnect_delay_seconds: float = 1,
+        expected_host_timeout_seconds: float = 30,
+        max_inflight_requests: int = _MAX_PENDING_REQUESTS,
+    ) -> None:
+        _address(host)
+        _port(port)
+        if not isinstance(registration, WorkerRegistration) or not callable(dispatch):
+            raise ValidationError("invalid_worker_connection", "Registration and dispatch are required")
+        for value in (
+            heartbeat_interval_seconds,
+            connect_timeout_seconds,
+            reconnect_delay_seconds,
+            expected_host_timeout_seconds,
+        ):
+            validate_timeout(value)
+        if heartbeat_interval_seconds >= expected_host_timeout_seconds:
+            raise ValidationError("invalid_heartbeat_interval", "Heartbeat must precede host expiry")
+        if not callable(contact_clock):
+            raise ValidationError("invalid_worker_clock", "Contact clock must be callable")
+        for hook in (reject_admission, on_host_contact):
+            if hook is not None and not callable(hook):
+                raise ValidationError("invalid_worker_hook", "Worker hooks must be callable")
+        _limit(max_inflight_requests)
+        self.registration, self.host, self.port = registration, host, port
+        self.dispatch, self._reject_admission = dispatch, reject_admission
+        self._on_host_contact = on_host_contact
+        self.contact_clock = contact_clock
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds
+        self.connect_timeout_seconds = connect_timeout_seconds
+        self.reconnect_delay_seconds = reconnect_delay_seconds
+        self.expected_host_timeout_seconds = expected_host_timeout_seconds
+        self.max_inflight_requests = max_inflight_requests
+        self._commands: dict[str, asyncio.Task] = {}
+        # Set while a registered connection is served; object URL requests wait for it.
+        self._serving = asyncio.Event()
+        self._uplink: _Uplink | None = None
+        self._object_url_waiters: dict[str, asyncio.Future] = {}
+        self._running = False
+        self._healthy_connection = False
+        self._registered = False
+        # Connection attempts since the last healthy connection, for logs only.
+        self._connect_attempts = 0
+        self._registration_failure: tuple[str, bool] | None = None
+
+    def set_rejection_handler(
+        self, handler: Callable[[WorkerRequest, ErrorInfo], Awaitable[WorkerReply]]
+    ) -> None:
+        if self._running:
+            raise ConflictError("worker_connection_running", "Configure rejection before starting")
+        if not callable(handler):
+            raise ValidationError("invalid_rejection_handler", "Rejection handler must be callable")
+        self._reject_admission = handler
+
+    def set_host_contact_handler(self, handler: Callable[[float], Awaitable[None]]) -> None:
+        """Bind the durable watchdog acknowledgement before connecting."""
+        if self._running:
+            raise ConflictError("worker_connection_running", "Configure contact hook before starting")
+        if not callable(handler):
+            raise ValidationError("invalid_worker_hook", "Contact handler must be callable")
+        self._on_host_contact = handler
+
+    async def _contact(self, observed_at: float) -> None:
+        if self._on_host_contact is not None:
+            await self._on_host_contact(observed_at)
+
+    # Calls to this function is block waiting until the host return the resolved URL
+    async def resolve_object_url(
+        self, request: ObjectUrlRequest, *, wait_seconds: float = DEFAULT_OBJECT_URL_WAIT_SECONDS
+    ) -> ObjectUrlReply:
+        """Ask the host to sign an object URL, waiting up to ``wait_seconds`` for an answer.
+
+        While the host is unreachable the request waits for the next registered connection;
+        a connection lost mid-request is retried on the next one, since signing has no side
+        effect. A refusal is a reply carrying ``error``. Raises ``object_url_unavailable``
+        (retryable) when no answer arrives in time.
+        """
+        if not isinstance(request, ObjectUrlRequest):
+            raise ValidationError("invalid_object_url_request", "Expected an ObjectUrlRequest")
+        validate_timeout(wait_seconds)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
+        while (remaining := deadline - loop.time()) > 0:
+            try:
+                return await asyncio.wait_for(self._object_url_attempt(request), remaining)
+            except asyncio.TimeoutError:
+                break
+            except (ConnectionError, OSError, RequestNotSentError):
+                continue
+        raise _object_url_unavailable()
+
+    async def _object_url_attempt(self, request: ObjectUrlRequest) -> ObjectUrlReply:
+        await self._serving.wait()
+        uplink = self._uplink
+        if uplink is None or not uplink.open:
+            raise ConnectionError("Host connection is not available")
+        if request.request_id in self._object_url_waiters:
+            raise ConflictError("duplicate_object_url_request", "Object URL request is already pending")
+        answer = asyncio.get_running_loop().create_future()
+        self._object_url_waiters[request.request_id] = answer
+        try:
+            uplink.send(rpc_request(OBJECT_URL_METHOD, request.to_dict(), request.request_id))
+            return await answer
+        finally:
+            if self._object_url_waiters.get(request.request_id) is answer:
+                del self._object_url_waiters[request.request_id]
+            if not answer.done():
+                answer.cancel()
+
+    def _settle_object_url(self, message: RpcMessage) -> None:
+        """Deliver the host's answer to its waiting request; a malformed one closes the channel."""
+        answer = self._object_url_waiters.pop(message.id)
+        if "error" in message.value:
+            answer.set_exception(
+                ProviderError(
+                    "object_url_rejected",
+                    "Host rejected the object URL request",
+                    details={"rpc_code": message.value["error"]["code"]},
+                )
+            )
+            return
+        try:
+            reply = ObjectUrlReply.from_dict(message.value.get("result"))
+            if reply.request_id != message.id:
+                raise ValidationError("object_url_reply_mismatch", "Reply identity differs from request")
+        except KhaiError:
+            answer.set_exception(ConnectionError("Host sent a malformed object URL reply"))
+            raise
+        answer.set_result(reply)
+
+    def _end_serving(self) -> None:
+        self._serving.clear()
+        self._uplink = None
+        for answer in self._object_url_waiters.values():
+            if not answer.done():
+                answer.set_exception(ConnectionError("Host connection closed"))
+        self._object_url_waiters.clear()
+
+    async def drain(self) -> None:
+        completion = asyncio.gather(*tuple(self._commands.values()), return_exceptions=True)
+        cancelled = False
+        while not completion.done():
+            try:
+                await asyncio.shield(completion)
+            except asyncio.CancelledError:
+                cancelled = True
+        completion.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Retry with capped backoff until stopped; the service watchdog owns safety deadlines."""
+        if not isinstance(stop, asyncio.Event):
+            raise ValidationError("invalid_worker_stop", "An explicit stop event is required")
+        if self._running:
+            raise ConflictError("worker_connection_running", "Worker connection is already running")
+        _library()  # Fail missing optional dependencies rather than retrying forever.
+        self._running = True
+        stopped = asyncio.create_task(stop.wait())
+        attempt = None
+        try:
+            failures = 0
+            last_failure_logged: float | None = None
+            while not stop.is_set():
+                attempt = asyncio.create_task(self._connect_and_serve())
+                done, _ = await asyncio.wait((attempt, stopped), return_when=asyncio.FIRST_COMPLETED)
+                if stopped in done:
+                    return
+                try:
+                    await attempt
+                    reason = "connection_closed"
+                except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError) as error:
+                    reason = _failure_reason(error)
+                failures = 1 if self._healthy_connection else failures + 1
+                if self._healthy_connection:
+                    self._connect_attempts = 0
+                delay = reconnect_delay(failures, self.reconnect_delay_seconds)
+                now = time.monotonic()
+                if self._registered:
+                    _LOGGER.warning(
+                        "Disconnected from host %s:%d (%s); reconnecting in %.1fs",
+                        self.host,
+                        self.port,
+                        reason,
+                        delay,
+                    )
+                    last_failure_logged = None
+                elif (
+                    last_failure_logged is None
+                    or now - last_failure_logged >= _CONNECT_FAILURE_LOG_INTERVAL_SECONDS
+                ):
+                    _LOGGER.warning(
+                        "Cannot connect to host %s:%d (%s, attempt %d); retrying in %.1fs",
+                        self.host,
+                        self.port,
+                        reason,
+                        self._connect_attempts,
+                        delay,
+                    )
+                    last_failure_logged = now
+                try:
+                    await asyncio.wait_for(asyncio.shield(stopped), delay)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if attempt is not None:
+                attempt.cancel()
+            stopped.cancel()
+            await asyncio.gather(*(task for task in (attempt, stopped) if task), return_exceptions=True)
+            self._running = False
+
+    async def _connect_and_serve(self) -> None:
+        connect, _ = _library()
+        from websockets.exceptions import WebSocketException
+
+        self._healthy_connection = False
+        self._registered = False
+        self._connect_attempts += 1
+        _LOGGER.info(
+            "Connecting to host %s:%d as worker %s (attempt %d)",
+            self.host,
+            self.port,
+            self.registration.worker_id,
+            self._connect_attempts,
+        )
+        channel = None
+        close_code = 1000
+        try:
+            host = f"[{self.host}]" if ipaddress.ip_address(self.host).version == 6 else self.host
+            try:
+                websocket = await connect(
+                    f"ws://{host}:{self.port}",
+                    proxy=None,
+                    open_timeout=self.connect_timeout_seconds,
+                    close_timeout=self.connect_timeout_seconds,
+                    ping_interval=self.heartbeat_interval_seconds,
+                    ping_timeout=self.expected_host_timeout_seconds,
+                    max_size=MAX_FRAME_BYTES,
+                    max_queue=16,
+                    compression=None,
+                )
+            except WebSocketException:
+                raise ConnectionError("Worker WebSocket could not connect") from None
+            channel = WorkerChannel(websocket, timeout_seconds=self.connect_timeout_seconds)
+
+            async def register() -> float:
+                await channel.send(
+                    rpc_request("worker.register", self.registration.to_dict(), "register")
+                )
+                ack = await channel.read()
+                if ack.id == "register" and ack.method is None and "error" in ack.value:
+                    error = ack.value["error"]
+                    data = error.get("data")
+                    reason = data.get("code") if type(data) is dict else None
+                    if type(reason) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason) is None:
+                        reason = "worker_registration_rejected"
+                    retryable = type(data) is dict and data.get("retryable") is True
+                    failure = (reason, retryable)
+                    if failure != self._registration_failure:
+                        _LOGGER.warning(
+                            "Worker registration rejected: code=%s retryable=%s", reason, retryable
+                        )
+                    self._registration_failure = failure
+                    raise ProviderError(
+                        "worker_registration_rejected",
+                        "Host rejected worker registration",
+                        details={"reason_code": reason, "rpc_code": error["code"]},
+                        retryable=retryable,
+                    )
+                value = ack.value.get("result")
+                if (
+                    ack.id != "register"
+                    or ack.method is not None
+                    or "error" in ack.value
+                    or type(value) is not dict
+                    or set(value) != {"registration", "lease_timeout_seconds"}
+                    or WorkerRegistration.from_dict(value["registration"]) != self.registration
+                ):
+                    raise ValidationError("invalid_worker_ack", "Host did not confirm worker identity")
+                lease = value["lease_timeout_seconds"]
+                validate_timeout(lease)
+                if lease > self.expected_host_timeout_seconds:
+                    raise ValidationError(
+                        "worker_lease_mismatch", "Host lease exceeds configured expiry"
+                    )
+                if self.heartbeat_interval_seconds >= lease:
+                    raise ValidationError(
+                        "invalid_heartbeat_interval", "Heartbeat must precede host expiry"
+                    )
+                return float(lease)
+
+            lease = await asyncio.wait_for(register(), self.connect_timeout_seconds)
+            self._registration_failure = None
+            self._registered = True
+            _LOGGER.info(
+                "Registered with host %s:%d as worker %s (lease %gs)",
+                self.host,
+                self.port,
+                self.registration.worker_id,
+                lease,
+            )
+            await self._serve(channel, lease_timeout_seconds=lease, registered=True)
+        except ValidationError:
+            close_code = 1002
+            raise
+        finally:
+            if channel is not None:
+                await channel.close(code=close_code)
+
+    async def _serve(
+        self,
+        channel: WorkerChannel,
+        *,
+        lease_timeout_seconds: float | None = None,
+        registered: bool = False,
+    ) -> None:
+        """Serve one connection with parallel Rx and Tx tasks until a task ends.
+
+        Heartbeats and host-contact persistence run beside Rx and Tx. When one task ends, the
+        others are cancelled, and messages still queued are dropped with the connection.
+        """
+        uplink = _Uplink(channel, self.max_inflight_requests + _SEND_QUEUE_HEADROOM)
+        pong = asyncio.Event()
+        heartbeat = [0]
+        contacts: asyncio.Queue[float] = asyncio.Queue(maxsize=_MAX_PENDING_CONTACTS)
+
+        def observe_contact() -> None:
+            try:
+                contacts.put_nowait(self.contact_clock())
+            except asyncio.QueueFull:
+                raise ProviderError(
+                    "worker_contact_backlog",
+                    "Host contact persistence could not keep up with observations",
+                ) from None
+
+        if registered:
+            observe_contact()
+        lease = lease_timeout_seconds or self.expected_host_timeout_seconds
+
+        async def persist_contact() -> None:
+            # Preserve receipt times and their order: coalescing can invent a
+            # contact gap when persistence is slow. A bounded queue closes the
+            # connection on overload instead of creating fresh contact evidence.
+            while channel.active:
+                observed_at = await contacts.get()
+                try:
+                    await self._contact(observed_at)
+                except ProviderError as error:
+                    if error.code != "worker_safeguard_retryable" or not error.info.retryable:
+                        raise
+                    # A committed stop is retried by the independent watchdog;
+                    # later validated acknowledgements retry contact persistence.
+
+        def acknowledge_heartbeat(message: RpcMessage) -> None:
+            # Any mismatch closes the connection; run() logs it with this code.
+            if pong.is_set() or not _is_heartbeat_ack(message, heartbeat[0]):
+                raise ValidationError("invalid_host_heartbeat", "Host heartbeat does not match")
+            self._healthy_connection = True
+            pong.set()
+            observe_contact()
+
+        async def receive() -> None:
+            while channel.active:
+                message = await self._read_message(uplink)
+                if message.method is None:
+                    if message.id in self._object_url_waiters:
+                        self._settle_object_url(message)
+                    else:
+                        acknowledge_heartbeat(message)
+                elif message.id is None:
+                    _LOGGER.debug("Ignored a host notification; it needs no reply")
+                else:
+                    request = self._validated_request(uplink, message)
+                    if request is not None:
+                        await self._admit(uplink, request)
+
+        async def heartbeats() -> None:
+            while channel.active:
+                heartbeat[0] += 1
+                pong.clear()
+                uplink.send(
+                    rpc_request(
+                        "worker.heartbeat", {"heartbeat_id": heartbeat[0]}, f"heartbeat:{heartbeat[0]}"
+                    )
+                )
+                await asyncio.wait_for(pong.wait(), lease)
+                await asyncio.sleep(self.heartbeat_interval_seconds)
+
+        # This is the main loop after a connection is open successfully, receiving messages
+        tasks = (
+            asyncio.create_task(receive()),
+            asyncio.create_task(uplink.transmit()),
+            asyncio.create_task(heartbeats()),
+            asyncio.create_task(persist_contact()),
+        )
+        if registered:
+            self._uplink = uplink
+            self._serving.set()
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                await task
+        finally:
+            uplink.close()
+            if registered:
+                self._end_serving()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _read_message(self, uplink: _Uplink) -> RpcMessage:
+        """Read one frame, answering a malformed one before the connection closes."""
+        try:
+            return await uplink.channel.read()
+        except RpcProtocolError as error:
+            uplink.send(rpc_error(None, error.rpc_code, error.info.message))
+            await uplink.flush(self.connect_timeout_seconds)
+            raise
+
+    def _validated_request(self, uplink: _Uplink, message: RpcMessage) -> WorkerRequest | None:
+        """Return the host's command, or answer why it is refused and return None.
+
+        A refused command leaves the connection open for the host's next message.
+        """
+        if message.method not in _WORKER_METHODS:
+            _LOGGER.warning("Refused a host message with unknown method %.64r", message.method)
+            uplink.send(rpc_error(message.id, -32601, "Method not found"))
+            return None
+        try:
+            request = WorkerRequest.from_dict(message.value.get("params"))
+            if message.id != request.request_id or message.method != "worker." + request.action.value:
+                raise ValidationError("worker_request_mismatch", "RPC and payload identities differ")
+            _require_request_binding(request, self.registration.scope, self.registration.target_id)
+        except KhaiError as error:
+            _LOGGER.warning(
+                "Refused an invalid %s command from the host (error=%s)", message.method, error.code
+            )
+            uplink.send(rpc_error(message.id, -32602, "Invalid worker command parameters"))
+            return None
+        return request
+
+    async def _admit(self, uplink: _Uplink, request: WorkerRequest) -> None:
+        """Dispatch a valid command unless it repeats a running one or capacity is full."""
+        action = request.action.value
+        if request.request_id in self._commands:
+            _LOGGER.warning(
+                "Refused host request %r (%s): the same request is still running",
+                request.request_id,
+                action,
+            )
+            await self._reject(uplink, request, "worker_request_pending")
+        elif len(self._commands) >= self.max_inflight_requests:
+            _LOGGER.warning(
+                "Refused host request %r (%s): the limit of %d in-flight requests is reached",
+                request.request_id,
+                action,
+                self.max_inflight_requests,
+            )
+            await self._reject(uplink, request, "worker_request_limit", admission=True)
+        else:
+            _LOGGER.debug("Dispatching host request %r (%s)", request.request_id, action)
+            task = asyncio.create_task(self._dispatch(request, uplink))
+            self._commands[request.request_id] = task
+            task.add_done_callback(lambda done, key=request.request_id: self._finished(key, done))
+
+    async def _reject(
+        self, uplink: _Uplink, request: WorkerRequest, code: str, *, admission: bool = False
+    ) -> None:
+        details = {}
+        if admission and code == "worker_request_limit":
+            details["request_admission"] = "not_dispatched"
+        error = ProviderError(
+            code, "Worker request could not be dispatched", details=details, retryable=True
+        ).info
+        reply = WorkerReply(request_id=request.request_id, action=request.action, error=error)
+        if admission and self._reject_admission is not None:
+            reply = await self._reject_admission(request, error)
+            if (
+                not isinstance(reply, WorkerReply)
+                or reply.request_id != request.request_id
+                or reply.action != request.action
+            ):
+                raise ProviderError("worker_reply_mismatch", "Rejection returned an invalid reply")
+        self._send_reply(uplink, reply)
+
+    @staticmethod
+    def _send_reply(uplink: _Uplink, reply: WorkerReply) -> None:
+        """Queue ``reply``, or, when it exceeds the frame limit, a ``worker_reply_too_large`` error."""
+        try:
+            uplink.send(rpc_result(reply.request_id, reply.to_dict()))
+        except ValidationError as error:
+            if error.code != "worker_frame_too_large":
+                raise
+            too_large = WorkerReply(
+                request_id=reply.request_id,
+                action=reply.action,
+                error=ProviderError(
+                    "worker_reply_too_large", "Worker reply exceeds channel byte limit"
+                ).info,
+            )
+            uplink.send(rpc_result(reply.request_id, too_large.to_dict()))
+
+    def _finished(self, request_id: str, task: asyncio.Task) -> None:
+        if self._commands.get(request_id) is task:
+            self._commands.pop(request_id)
+        if not task.cancelled():
+            task.exception()
+
+    async def _dispatch(self, request: WorkerRequest, uplink: _Uplink) -> None:
+        try:
+            reply = await self.dispatch(request)
+            if (
+                not isinstance(reply, WorkerReply)
+                or reply.request_id != request.request_id
+                or reply.action != request.action
+            ):
+                raise ProviderError("worker_reply_mismatch", "Worker dispatch returned an invalid reply")
+        except KhaiError as error:
+            reply = WorkerReply(request_id=request.request_id, action=request.action, error=error.info)
+        except Exception:
+            reply = WorkerReply(
+                request_id=request.request_id,
+                action=request.action,
+                error=ProviderError("worker_internal_error", "Worker command could not complete").info,
+            )
+        # A reply goes back only on the connection its command arrived on.
+        if uplink.open:
+            try:
+                self._send_reply(uplink, reply)
+            except (KhaiError, ConnectionError):
+                uplink.abort()

@@ -1,0 +1,266 @@
+[
+  {
+    "split": "dev",
+    "category": "english",
+    "first_index": 0,
+    "text": "The project evaluates an image classifier against a fixed validation dataset. Preserve the acceptance target and report the measured accuracy before proposing another training pass.",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "vietnamese",
+    "first_index": 3,
+    "text": "Hãy kiểm tra chất lượng mô hình trên tập dữ liệu kiểm định. Giữ nguyên mục tiêu độ chính xác và ngân sách thực thi; báo cáo kết quả cùng nguồn bằng chứng.",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "chinese",
+    "first_index": 6,
+    "text": "请检查模型的验证结果，保留用户指定的精度目标和计算预算。如果结果不符合要求，请说明原因并提供可验证的证据。",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "japanese",
+    "first_index": 9,
+    "text": "モデルの検証結果を確認してください。指定された精度目標と計算時間の制限を維持し、結果と根拠を報告してください。",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "arabic",
+    "first_index": 12,
+    "text": "يرجى مراجعة نتائج النموذج والحفاظ على حدود الميزانية والوقت. قدم ملخصا واضحا مع المراجع والأدلة المتاحة.",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "code",
+    "first_index": 15,
+    "text": "def normalize(values):\n    total = sum(values)\n    if total == 0:\n        raise ValueError(\"empty denominator\")\n    return [value / total for value in values]\n",
+    "tools": true,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "json",
+    "first_index": 18,
+    "text": "{\"project_id\": \"p-23\", \"metrics\": {\"accuracy\": 0.91, \"latency_ms\": 12.7}, \"artifacts\": [\"file:///tmp/model.bin\"], \"status\": \"completed\"}",
+    "tools": true,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "numbers",
+    "first_index": 21,
+    "text": "101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "short",
+    "first_index": 24,
+    "text": "Why?",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "high_entropy",
+    "first_index": 27,
+    "text": "i3XqGDQZgb2CXaCUo96bbJ9yoBboCGppoDsb2KPm=3hvUU8B1RtM53GMcpZAlJTRyCHYHzFbcT/MzlG/YJ3pH9LDrJ+aY15W0HKBd4LmGFxwJONDbolL3ZZ1q2RfbaXqhOwekIkrUDuEbzBmh6HnN1bbjUkTSJo/ZHoQzLuPdt+4t3u9WBqa5c1+Ll4/THywnRCmgRtGv46bnv=YwnR28w5SF=pVfl7nXN2xws4N+5iJgce4Z1wNYyLofr5K8DsZ1aRfh5cp=BhkpWg7y/7tqFgQca/tMDue7//hnO/JSRqJtqfs/DQP9ztvu36tvJLMpbpeJeePsZG4kGZf9lY=1ugH7t6j7cu6062WSlCkURqe+0JJ3DzwqbQBLexiiq1zANpaIGQCSVpGFoAK67rQdeH5kX5uT3yTVM36+LlqoLXdSUwHkVc/0Or7+jY2QTC8/y0Ckvi7+hNAhtqWamCbON2nsJrMqSZ0/JF3XLysh0hWJ+X/iGLuGxIaCDtzYSFQynasM51H=E2AW=tlOIxazBA3LV6WGWPQOAOP8Y3X0NwrU4Jj2FEcHWBxQbG9SASNnn5re1IxHVkQU0rNpKlZ4vo+T2b6OuCXZmOk/C7VNrIjiUxWpUUtgzGgmdM5ocT0+Nw2hTgzGykp1ELnUvM7=dZ3uyL7z5Xj7ajRdyiE26cd2crhfbPWS2RzP/Pp",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "dev",
+    "category": "emoji",
+    "first_index": 30,
+    "text": "🙂👍🏽👩‍💻🔧🚀🧪✅❌",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "english",
+    "first_index": 0,
+    "text": "Before scheduling another experiment, check whether the dataset contains duplicate frames. Compare the current object-detection baseline with the prior checkpoint using the same validation split. Explain the measured improvements and retain every artifact reference required to reproduce the result.",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "vietnamese",
+    "first_index": 3,
+    "text": "Hệ thống đang phân tích dữ liệu từ camera ở nhà máy. Cần kiểm tra những mẫu bị phân loại sai, xác nhận giới hạn bộ nhớ và ghi lại thời gian xử lý thực tế. Đừng thay đổi yêu cầu của người dùng hoặc suy đoán kết quả chưa được đo đạc.",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "chinese",
+    "first_index": 6,
+    "text": "生产线上的摄像头收集了新的图像数据。我们需要确认标签是否完整，检查重复样本，并使用相同的评估方法比较新旧模型。请保留日志和模型文件的引用。",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "japanese",
+    "first_index": 9,
+    "text": "工場のカメラから新しい画像が届きました。重複データとラベルの欠落を確認し、以前のモデルと同じ条件で評価してください。再現に必要な設定とログも保存します。",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "arabic",
+    "first_index": 12,
+    "text": "وصلت صور جديدة من كاميرات المصنع. تحقق من العينات المتكررة ومن اكتمال التصنيفات، ثم قارن النموذج الجديد بالنسخة السابقة تحت نفس الظروف واحتفظ بالمراجع اللازمة لإعادة التجربة.",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "code",
+    "first_index": 15,
+    "text": "class ArtifactReader:\n    def __init__(self, storage):\n        self._storage = storage\n\n    def read_checked(self, ref):\n        payload = self._storage.read(ref.uri)\n        if sha256(payload).hexdigest() != ref.checksum:\n            raise IntegrityError(\"checksum mismatch\")\n        return payload\n",
+    "tools": true,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "json",
+    "first_index": 18,
+    "text": "{\"operation\":\"evaluate\",\"job_id\":\"job-z319\",\"inputs\":{\"dataset\":\"artifact://validation/v4\",\"model\":\"artifact://checkpoint/09\"},\"resources\":{\"gpu_count\":2,\"timeout_seconds\":900},\"labels\":[\"cat\",\"car\",\"person\"]}",
+    "tools": true,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "numbers",
+    "first_index": 21,
+    "text": "14.106000,14.143000,14.180000,14.217000,14.254000,14.291000,14.328000,14.365000,14.402000,14.439000,14.476000,14.513000,14.550000,14.587000,14.624000,14.661000,14.698000,14.735000,14.772000,14.809000,14.846000,14.883000,14.920000,14.957000,14.994000,15.031000,15.068000,15.105000,15.142000,15.179000,15.216000,15.253000,15.290000,15.327000,15.364000,15.401000,15.438000,15.475000,15.512000,15.549000,15.586000,15.623000,15.660000,15.697000,15.734000,15.771000,15.808000,15.845000,15.882000,15.919000,15.956000,15.993000,16.030000,16.067000,16.104000,16.141000,16.178000,16.215000,16.252000,16.289000,16.326000,16.363000,16.400000,16.437000,16.474000,16.511000,16.548000,16.585000,16.622000,16.659000",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "short",
+    "first_index": 24,
+    "text": "Which artifact?",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "high_entropy",
+    "first_index": 27,
+    "text": "hGH3goNKYJVXWMpNh1D0SSnq/80=HewKsD4TLbUxBzMGhGWNF7qB8FHboidT5gOEFo5ODE8=JKRtZGF5CtrcQMDHF7qFH10K62u7gSZHD++2FerGgWADaaL8fZqOW+RPkuLY9FUioM+4GfR8Y7tA0Hmag5dwwYbHvtvh9L0kHCvMSezm7cJ2DXmU5iIZH+k2zBAftwrGYBEvFhZZ13p95PAY3R+wkKLIhUKKntrKgr+lSXUmOGr2suqeA6YAbgbhSL8wYNQN8uoE/5S3S8z9xVCbTs+ZhXu6JwKUhOhixQQbLxypBoiJR8SzqjbrFru9M2JQ+HrPXuQa/E/S486z/9p1wnxPJEZLmOj6902TZPfyViW=bo3LL+y+HPkHfVvqcMZktJx/mWaNFB06/=lHlJk5H5PayxokNi=F4VyOQw7hH1SDMfYfGuWovGv6V3Al0oSwZA0ykWQir2u2CjOp/KitDAbURvS7739RJnwv7VaKqvPAYE5wcoh3rbnDrOfTJagvoENluKUSKhrBmV==7QwwNq52cFb0qXmr2zodAeUQSXtFfHHvuwl=4lq94HygNnEnHIHZr4FK2v=zNJjJ/Vi1QdRcZ9lrJxDmdmkPFJboxJEWkvUcagMT0qXkm1BC2lo+nk=BB3T+OC9Nf6WhfUOklPm9/b/Q7ZsxaH52FiZK/DNM8RvqSDw1IIgrcMe7KzPLDFb6igfIq/WeNh+6UtEu6SAH3BFMCXMMFb9zcEjpHrCVbNH9hxoelAhg=Aamr0I7fk7o20K6Jc+/T2H8+6+Q/dfQsaOc8eTJJHJGd",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  },
+  {
+    "split": "verification",
+    "category": "emoji",
+    "first_index": 30,
+    "text": "🧑🏻‍🔬📷🏭🌙🦺🧯🔄📁📈",
+    "tools": false,
+    "repeats": [
+      1,
+      5,
+      20
+    ]
+  }
+]

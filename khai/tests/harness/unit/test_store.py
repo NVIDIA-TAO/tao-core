@@ -1,0 +1,198 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import sqlite3
+
+import pytest
+
+from khai.core.errors import NotFoundError, SchemaVersionError
+from khai.harness.cv.loop.records import Attempt, CommandKind, LoopStatus, Plan, Stage, StageStatus
+from khai.harness.cv.loop.store import SCHEMA_VERSION, LoopStore, Proposal
+from khai.harness.cv.targets import Gear
+
+PLAN = Plan(
+    plan_id="p", spec={"budget": {"gpu_hours": 1}}, status=LoopStatus.RUNNING, reason="r", created_at=1.0
+)
+
+
+def test_state_survives_reopening(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    store = LoopStore(path)
+    with store.transaction():
+        store.add_plan(PLAN)
+        store.add_attempt(
+            Attempt(
+                plan_id="p", number=1, revision=1, gears={"model": {"model_id": "m"}}, reason="first"
+            )
+        )
+        store.add_stage(
+            Stage(plan_id="p", attempt=1, gear=Gear.DATA, status=StageStatus.RUNNING),
+            ("baseline", "mine"),
+        )
+    store.close()
+
+    reopened = LoopStore(path)
+
+    [stage] = reopened.stages("p")
+    assert (stage.gear, stage.status) == (Gear.DATA, StageStatus.RUNNING)
+    assert [step.name for step in reopened.steps(stage)] == ["baseline", "mine"]
+    assert reopened.gpu_seconds("p") == 0
+
+
+def test_a_failed_transaction_writes_nothing(tmp_path):
+    store = LoopStore(tmp_path / "loop.sqlite")
+
+    with pytest.raises(RuntimeError), store.transaction():
+        store.add_plan(PLAN)
+        raise RuntimeError("crash before commit")
+
+    with pytest.raises(NotFoundError):
+        store.plan("p")
+
+
+def test_a_newer_store_schema_is_rejected(tmp_path):
+    version = SCHEMA_VERSION + 1
+    path = tmp_path / "loop.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute(f"PRAGMA user_version = {version}")
+    connection.close()
+
+    with pytest.raises(SchemaVersionError):
+        LoopStore(path)
+
+
+# A schema 8 store, made from a current one: no plan proposals.
+_AS_SCHEMA_8 = """
+DROP TABLE proposals;
+PRAGMA user_version = 8;
+"""
+
+# A schema 7 store, made from a schema 8 one: stages without their end and report times.
+_AS_SCHEMA_7 = (
+    _AS_SCHEMA_8
+    + """
+ALTER TABLE stages DROP COLUMN ended_at;
+ALTER TABLE stages DROP COLUMN progress_reported_at;
+ALTER TABLE stages DROP COLUMN decision_overdue_reported_at;
+PRAGMA user_version = 7;
+"""
+)
+
+# A schema 6 store, made from a schema 7 one: plan events, stored requests by request id, and
+# revision decisions under ``decision.command``.
+_AS_SCHEMA_6 = (
+    _AS_SCHEMA_7
+    + """
+DROP INDEX plan_commands_plan;
+ALTER TABLE plan_commands RENAME COLUMN command_id TO event_id;
+ALTER TABLE plan_commands RENAME COLUMN text TO request;
+ALTER TABLE plan_commands RENAME TO plan_events;
+CREATE INDEX plan_events_plan ON plan_events(plan_id);
+ALTER TABLE idempotency_keys RENAME COLUMN idempotency_key TO request_id;
+ALTER TABLE idempotency_keys RENAME COLUMN action TO tool;
+ALTER TABLE idempotency_keys RENAME TO requests;
+PRAGMA user_version = 6;
+"""
+)
+
+
+def _schema_6_store(path):
+    store = LoopStore(path)
+    with store.transaction():
+        store.add_plan(PLAN)
+        store.add_revision("p", {"revision": 2, "decision": {"command": "propose", "attempt": 2}}, 2.0)
+    store.close()
+    connection = sqlite3.connect(path)
+    connection.executescript(_AS_SCHEMA_6)
+    connection.execute(
+        "INSERT INTO plan_events (event_id, plan_id, kind, request, created_at)"
+        " VALUES ('event-1', 'p', 'stop', 'wrong data', 3.0)"
+    )
+    connection.execute("INSERT INTO requests VALUES ('o', 'key-1', 'start', 'f', '{}')")
+    connection.commit()
+    connection.close()
+
+
+def test_a_schema_6_store_gets_plan_commands_idempotency_keys_and_decision_actions(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    _schema_6_store(path)
+
+    store = LoopStore(path)
+
+    [command] = store.pending_commands()
+    assert (command.command_id, command.kind, command.text) == (
+        "event-1",
+        CommandKind.STOP,
+        "wrong data",
+    )
+    assert store.stored_response("o", "key-1").action == "start"
+    assert store.revision("p", 2)["decision"] == {"action": "propose", "attempt": 2}
+    version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
+    assert version == SCHEMA_VERSION == 9
+
+
+def test_a_schema_7_store_counts_its_ended_stages_as_reported(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    store = LoopStore(path)
+    with store.transaction():
+        store.add_plan(PLAN)
+        for number in (1, 2):
+            store.add_attempt(Attempt(plan_id="p", number=number, revision=1, gears={}, reason="r"))
+        store.add_stage(Stage(plan_id="p", attempt=1, gear=Gear.DATA, status=StageStatus.FAILED), ())
+        store.add_stage(Stage(plan_id="p", attempt=2, gear=Gear.DATA, status=StageStatus.RUNNING), ())
+    store.close()
+    connection = sqlite3.connect(path)
+    connection.executescript(_AS_SCHEMA_7)
+    connection.close()
+
+    ended, running = LoopStore(path).stages("p")
+
+    assert (ended.progress_reported_at, ended.decision_overdue_reported_at, ended.ended_at) == (
+        0,
+        0,
+        None,
+    )
+    assert (running.progress_reported_at, running.decision_overdue_reported_at) == (None, None)
+
+
+def test_a_schema_5_store_gains_the_plan_commands_table(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    LoopStore(path).close()
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        _AS_SCHEMA_6.replace(
+            "PRAGMA user_version = 6;", "DROP TABLE plan_events; PRAGMA user_version = 5;"
+        )
+    )
+    connection.close()
+
+    store = LoopStore(path)
+
+    assert store.pending_commands() == []
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def test_a_schema_8_store_gains_the_proposals_table(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    LoopStore(path).close()
+    connection = sqlite3.connect(path)
+    connection.executescript(_AS_SCHEMA_8)
+    connection.close()
+
+    store = LoopStore(path)
+
+    assert store.proposal("o") is None
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def test_each_owner_keeps_one_proposal_the_next_replaces(tmp_path):
+    store = LoopStore(tmp_path / "loop.sqlite")
+    with store.transaction():
+        store.put_proposal("o", Proposal({"model": {"id": "a"}}, "d1", {"digest": "d1"}, 1.0))
+        store.put_proposal("o", Proposal({"model": {"id": "b"}}, "d2", {"digest": "d2"}, 2.0))
+        store.put_proposal("other", Proposal({}, "d3", {"digest": "d3"}, 3.0))
+
+    assert store.proposal("o") == Proposal({"model": {"id": "b"}}, "d2", {"digest": "d2"}, 2.0)
+    with store.transaction():
+        store.delete_proposal("o")
+    assert (store.proposal("o"), store.proposal("other").digest) == (None, "d3")

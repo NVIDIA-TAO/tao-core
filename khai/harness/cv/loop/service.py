@@ -1,0 +1,1490 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The KHAI CV service: every action the agents run, and the loop rules behind them.
+
+The CV agent proposes a plan (``propose_plan``, kept per owner as the plan proposal); once the user
+approves it, Intake creates exactly that plan (``approve_plan``). A plan made by ``create_plan``,
+``approve_plan`` or ``replan`` waits ``queued`` until the plan executor starts it. The plan
+supervisor drives the loop; this service decides what is allowed. After each gear stage the plan
+supervisor judges the stage against its targets, then:
+
+- accuracy not met: propose the next teacher (a new revision with its gears);
+- accuracy met, a performance target (latency, memory) not met: start the Model Gear;
+- every target met: finish with that stage as the candidate to deploy;
+- nothing left to try: finish as exhausted.
+
+Write actions take a caller-chosen ``idempotency_key``: repeating a call returns the first
+response, and reusing a key for different arguments is a conflict. Write actions only change
+stored state; ``reconcile`` is what submits, polls and cancels jobs.
+
+Every decision of the plan supervisor (propose, model-gear, finish) writes a new revision of the plan:
+the previous PlanSpec with its revision increased, the decision recorded and, for propose, the
+next teacher's gears. The original plan (revision 1) and every revision are kept; attempts record
+what actually ran and the revision whose gears they ran.
+
+A service acts for one owner (a user or chat session): it lists, reads and changes only that
+owner's plans, and idempotency keys are unique per owner. ``reconcile`` advances every owner's
+started plans, and ``queue`` lists every owner's plans for the plan scheduler.
+
+The user's command about an existing plan is a plan command (``plan-command``: ``change`` or
+``stop``), posted by Intake and handled by the plan supervisor (``replan``, ``stop``); while a plan
+has a pending command its ``next`` is ``command``. The supervisor's report marks the command
+handled (``record-run`` with its ``command_id``), and the user is told.
+
+The user is told (``queue``'s ``to_report``, recorded by ``reported``) when a plan starts
+(``submitted``), when each gear stage of a running plan ends, with its values and failed steps
+(``progress``), when a plan has waited for the plan supervisor's decision longer than
+``ServicePorts.decision_overdue_seconds`` after a stage ended (``decision_overdue``, once per
+stage), when a plan command was handled (``handled``) and when the plan ends (``ended``).
+
+One plan executor drives a started plan at a time: ``start`` and ``status`` with ``lease`` take or renew
+its lease (``LEASE_SECONDS``), and a plan leased to another executor is refused with
+``plan_leased``.
+"""
+
+import hashlib
+import json
+import logging
+import math
+import shutil
+import time
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from khai.core.cv.container import ExecutionPort
+from khai.core.cv.schema import workflow_id
+from khai.core.cv.validation import inline_refs
+from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
+from khai.harness.cv.documents import plain
+from khai.harness.cv.extract import extract
+from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
+from khai.harness.cv.loop.records import (
+    DEFAULT_OWNER,
+    SECONDS_PER_HOUR,
+    AgentReport,
+    Attempt,
+    CommandKind,
+    LoopStatus,
+    Plan,
+    PlanCommand,
+    Stage,
+    StageStatus,
+)
+from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
+from khai.harness.cv.planner.model_catalog import CvModelCatalog
+from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
+from khai.harness.cv.runner.mining import mining_method
+from khai.harness.cv.runner.report import round_table
+from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
+from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
+from khai.harness.cv.task import (
+    INVALID_PLAN_SPEC,
+    INVALID_PLAN_SPEC_MESSAGE,
+    PLAN_SPEC_SCHEMA,
+    PlanCompiler,
+    PlanHeader,
+    Replan,
+)
+from khai.harness.logs import log_event
+from khai.harness.runs.bridge import StageRunner
+from khai.harness.runs.supervisor import (
+    WALL_TIME_REASON,
+    budget_spent,
+    gpu_stop_reason,
+    past_deadline,
+)
+
+QUEUED_REASON = "waiting for the plan executor"
+DELIVERY_DIR = "delivery"
+MODEL_CARD = "model_card.json"
+REPORT = "report.md"
+MODEL_SUFFIX = ".model"
+LEASE_SECONDS = 120.0
+REPORT_EVENTS = ("submitted", "ended", "handled", "progress", "decision_overdue")
+# What the user is told about each event (``queue``'s ``to_report`` items carry it as ``text``).
+REPORT_TEXTS = {
+    "submitted": (
+        "Plan {plan_id} was submitted for execution. The gears are running; you will get the"
+        " result when the plan ends."
+    ),
+    "progress": "Progress on plan {plan_id}: {summary}.",
+    "decision_overdue": (
+        "Plan {plan_id} is waiting longer than expected: {summary}. It keeps waiting; the user can"
+        " stop or change it."
+    ),
+    "ended": "Plan {plan_id} has ended ({status}). The plan supervisor's final report:\n\n{report}",
+    "handled": (
+        "The plan supervisor handled the user's command to {kind} plan {plan_id}. Its"
+        " report:\n\n{report}"
+    ),
+}
+# How long a plan may wait for the plan supervisor's decision after a stage ended before the user is
+# told (once per stage).
+DECISION_OVERDUE_SECONDS = 600.0
+MAX_AGENT_RUNS = 50
+_LOGGER = logging.getLogger(__name__)
+VALUE_TOLERANCE = 1e-6
+DECISION_KINDS = (LoopStatus.CANDIDATE_FOUND.value, LoopStatus.EXHAUSTED.value)
+
+_REASON = {"type": "string", "minLength": 1, "maxLength": 1000}
+_STAGE_REF = {
+    "attempt": {"type": "integer", "minimum": 1},
+    "stage": {"enum": [gear.value for gear in Gear]},
+}
+ARGUMENTS_MESSAGE = "The arguments do not match the tool schema"
+# A partial TaskSpec: only the fields the user changed. The new task is checked in full later.
+CHANGE_SCHEMA = {"type": "object", "minProperties": 1}
+# A change that gives one of these request blocks replaces it whole; any other block is merged.
+REPLACED_BLOCKS = ("data", "model", "task", "workflow")
+
+JUDGMENT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["attempt", "stage", "targets"],
+    "properties": {
+        **_STAGE_REF,
+        "targets": {
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["value", "met"],
+                "properties": {"value": {"type": ["number", "null"]}, "met": {"type": "boolean"}},
+            },
+        },
+    },
+}
+
+PROPOSAL_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["judgment", "gears", "reason"],
+    "properties": {"judgment": JUDGMENT_SCHEMA, "gears": DRAFT_SCHEMA, "reason": _REASON},
+}
+
+AGENT_RUN_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["agent", "report"],
+    "properties": {"agent": TEXT_SCHEMA, "report": TEXT_SCHEMA, "command_id": TEXT_SCHEMA},
+}
+
+COMMAND_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["kind", "text"],
+    "properties": {
+        "kind": {"enum": [kind.value for kind in CommandKind]},
+        "text": {"type": "string", "minLength": 1, "maxLength": 4000},
+    },
+}
+
+MODEL_GEAR_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["judgment", "reason"],
+    "properties": {"judgment": JUDGMENT_SCHEMA, "reason": _REASON},
+}
+
+DECISION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["kind", "judgment", "reason"],
+    "properties": {
+        "kind": {"enum": list(DECISION_KINDS)},
+        "judgment": JUDGMENT_SCHEMA,
+        "candidate": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["attempt", "stage"],
+            "properties": _STAGE_REF,
+        },
+        "reason": _REASON,
+    },
+    "if": {"properties": {"kind": {"const": LoopStatus.CANDIDATE_FOUND.value}}},
+    "then": {"required": ["candidate"]},
+}
+
+# The decision recorded in a plan revision: what the plan supervisor sent, with the action and
+# the attempt it started (propose, model-gear) or the kind and the candidate to deploy (finish).
+RECORDED_DECISION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["action", "judgment", "reason"],
+    "properties": {
+        "action": {"enum": ["propose", "model-gear", "finish"]},
+        "attempt": _STAGE_REF["attempt"],
+        "kind": DECISION_SCHEMA["properties"]["kind"],
+        "candidate": {
+            **DECISION_SCHEMA["properties"]["candidate"],
+            "required": ["attempt", "stage", "deploy_model", "checkpoint"],
+            "properties": {
+                **_STAGE_REF,
+                "deploy_model": TEXT_SCHEMA,
+                "checkpoint": {"type": ["string", "null"]},
+            },
+        },
+        "judgment": JUDGMENT_SCHEMA,
+        "reason": _REASON,
+    },
+    "if": {"properties": {"action": {"const": "finish"}}},
+    "then": {
+        "required": ["kind"],
+        "properties": {"attempt": False},
+        "if": DECISION_SCHEMA["if"],
+        "then": DECISION_SCHEMA["then"],
+        "else": {"properties": {"candidate": False}},
+    },
+    "else": {"required": ["attempt"], "properties": {"kind": False, "candidate": False}},
+}
+
+ANSWERED_BY = ("agent", "default")
+ANSWER_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["step", "answer", "answered_by"],
+    "properties": {
+        "step": TEXT_SCHEMA,
+        "answer": {"type": "object"},
+        "answered_by": {"enum": list(ANSWERED_BY)},
+    },
+}
+
+REVISION_SCHEMA = {"allOf": [PLAN_SPEC_SCHEMA, {"properties": {"decision": RECORDED_DECISION_SCHEMA}}]}
+
+
+def _new_plan_id() -> str:
+    return f"plan-{uuid.uuid4().hex[:12]}"
+
+
+@dataclass(frozen=True)
+class ServicePorts:
+    """``execution`` runs operation Jobs; ``model_gear`` runs Model Gear requests. ``context`` is
+    the site the plans are made against (its bindings are the teachers), ``defaults`` the site's task
+    defaults and ``stages`` the Data Gear and Model Gear stages (the scripted recipes of
+    ``cv/recipes.py`` by default, or the gear sessions)."""
+
+    store: LoopStore
+    execution: ExecutionPort
+    model_gear: ExecutionPort
+    context: CvContext
+    defaults: SiteDefaults = field(default_factory=SiteDefaults)
+    stages: Mapping[Gear, tuple[Step, ...]] = field(default_factory=lambda: STAGES)
+    clock: Callable[[], float] = time.time
+    new_plan_id: Callable[[], str] = field(default=_new_plan_id)
+    decision_overdue_seconds: float = DECISION_OVERDUE_SECONDS
+
+
+@dataclass(frozen=True)
+class WriteCall:
+    """One write call: the caller's idempotency key, the action and its arguments."""
+
+    idempotency_key: str
+    action: str
+    arguments: Mapping[str, Any]
+
+
+class CvService:
+    """Not thread-safe: callers serialize access (``run_action`` holds a file lock)."""
+
+    def __init__(self, ports: ServicePorts, workspace: Path, owner: str = DEFAULT_OWNER) -> None:
+        self._ports = ports
+        self._owner = owner
+        self._store = ports.store
+        self._context = ports.context
+        self._catalog = CvModelCatalog(ports.context)
+        self._teachers = Teachers(
+            ports.context, ports.defaults.model_gear, ports.defaults.teacher_wall_clock_s
+        )
+        self._stages = ports.stages
+        self._compiler = PlanCompiler(ports.context, ports.defaults)
+        self._runner = StageRunner(
+            ports.store, {Gear.DATA: ports.execution, Gear.MODEL: ports.model_gear}, ports.stages
+        )
+        self._workspace = workspace
+
+    def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
+        recipes = {
+            gear.value: [{"step": step.name, "operation": step.operation} for step in steps]
+            for gear, steps in self._stages.items()
+        }
+        return {
+            "models": self._catalog.summaries(task_profile),
+            "recipe_version": RECIPE_VERSION,
+            "recipes": recipes,
+        }
+
+    def model(self, model_id: str) -> dict[str, Any]:
+        """A site binding's catalog row, its configuration and the configuration schema, with its
+        ``$defs`` references inlined (model providers reject ``$ref`` inside tool results)."""
+        host = self._catalog.get(model_id)
+        row = next(row for row in self._catalog.summaries() if row["id"] == host.id)
+        return {
+            **row,
+            "config": host.binding.config,
+            "config_schema": inline_refs(plain(host.binding.spec.manifest.get("config_schema", {}))),
+            "supports_epochs": bool(host.binding.spec.manifest.get("supports_epochs")),
+        }
+
+    def draft_task(self, task: Any) -> dict[str, Any]:
+        return self._compiler.draft(task)
+
+    def validate_revision(self, plan_id: str, gears: Any) -> dict[str, Any]:
+        """Check a gears draft for the plan's next revision; when valid, return the full gears."""
+        context = self._gears_context(self._owned_plan(plan_id))
+        issues = self._teachers.revision_issues(gears, context)
+        if issues:
+            return {"valid": False, "issues": issues}
+        return {"valid": True, "issues": [], "gears": self._teachers.compile(gears, context)}
+
+    def status(self, plan_id: str | None = None, lease: str | None = None) -> dict[str, Any]:
+        """The owner's plans, or one plan's view. With ``lease`` (an executor id), also take or
+        renew that executor's lease on the started plan."""
+        if plan_id is None:
+            return {"plans": [self._brief(plan) for plan in self._store.plans(self._owner)]}
+        plan = self._owned_plan(plan_id)
+        if lease is not None and plan.started_at is not None and not plan.status.terminal:
+            with self._store.transaction():
+                plan = self._leased(plan, lease)
+        return self._view(plan)
+
+    def plan_revisions(self, plan_id: str, revision: int | None = None) -> dict[str, Any]:
+        """The plan's revisions (number, decision, time) and the full PlanSpec of ``revision``
+        (the current one when omitted)."""
+        plan = self._owned_plan(plan_id)
+        wanted = plan.revision if revision is None else revision
+        spec = self._store.revision(plan_id, wanted)
+        if spec is None:
+            raise NotFoundError(
+                "unknown_revision",
+                f"Plan {plan_id} has no revision {wanted}",
+                {"plan_id": plan_id, "revision": wanted},
+            )
+        summaries = self._store.revision_summaries(plan_id)
+        return {
+            "plan_id": plan_id,
+            "current_revision": plan.revision,
+            "revisions": [{**item, "created_at": _timestamp(item["created_at"])} for item in summaries],
+            "spec": spec,
+        }
+
+    def queue(self) -> dict[str, Any]:
+        """Every owner's plans, for the plan scheduler, oldest first: ``queued`` (waiting to be
+        started, with no pending plan command), ``executing`` (started and not ended, with their
+        lease), ``commands`` (queued or ended plans with a pending plan command, which no
+        execution handles) and ``to_report`` (a start, a stage's end, an overdue decision, an
+        end or a handled plan command the user has not been told about)."""
+        plans = self._store.plans()
+        now = self._ports.clock()
+        with_commands = {command.plan_id for command in self._store.pending_commands()}
+        executing = [
+            {
+                **self._entry(plan),
+                "status": plan.status.value,
+                "executor_id": plan.executor_id,
+                "leased": plan.lease_until is not None and plan.lease_until > now,
+            }
+            for plan in plans
+            if plan.started_at is not None and not plan.status.terminal
+        ]
+        return {
+            "queued": [
+                self._entry(plan)
+                for plan in plans
+                if plan.status is LoopStatus.QUEUED and plan.plan_id not in with_commands
+            ],
+            "executing": executing,
+            "commands": [
+                {**self._entry(plan), "status": plan.status.value}
+                for plan in plans
+                if plan.plan_id in with_commands
+                and (plan.status is LoopStatus.QUEUED or plan.status.terminal)
+            ],
+            "to_report": [
+                *(item for plan in plans for item in self._unreported(plan)),
+                *(self._handled(command) for command in self._store.unreported_commands()),
+            ],
+        }
+
+    def post_command(self, idempotency_key: str, plan_id: str, command: Any) -> dict[str, Any]:
+        """Post the user's command about a plan (``change`` or ``stop``) for the plan supervisor."""
+        call = WriteCall(idempotency_key, "post_command", {"plan_id": plan_id, "command": command})
+        return self._once(call, lambda: self._post_command(self._owned_plan(plan_id), command))
+
+    def reported(self, plan_id: str, event: str, ref: str | None = None) -> dict[str, Any]:
+        """Record that the user was told about ``event`` (``REPORT_EVENTS``). ``ref`` is the
+        ``to_report`` item's: the plan command for ``handled``, the gear stage (``<attempt>/<gear>``)
+        for ``progress`` and ``decision_overdue``."""
+        if event not in REPORT_EVENTS:
+            raise ValidationError(
+                "invalid_event", f"event must be one of {', '.join(REPORT_EVENTS)}", {"event": event}
+            )
+        plan = self._owned_plan(plan_id)
+        field_name = f"{event}_reported_at"
+        if event == "handled":
+            record, update = self._plan_command(plan_id, ref), self._store.update_command
+            field_name = "reported_at"
+        elif event in ("progress", "decision_overdue"):
+            record, update = self._stage_ref(plan_id, ref), self._store.update_stage
+        else:
+            record, update = plan, self._store.update_plan
+        if getattr(record, field_name) is None:
+            with self._store.transaction():
+                update(replace(record, **{field_name: self._ports.clock()}))
+        return {"plan_id": plan_id, "event": event, **({"ref": ref} if ref else {})}
+
+    def record_run(self, plan_id: str, run: Any) -> dict[str, Any]:
+        """Store an agent's report about the plan, at its current revision. With ``command_id``,
+        the report is about that plan command and marks it handled; when handling it replaced
+        the plan, the plan's other pending commands move to the new plan."""
+        require_schema(AGENT_RUN_SCHEMA, run, "invalid_agent_run", ARGUMENTS_MESSAGE)
+        plan = self._owned_plan(plan_id)
+        command = self._plan_command(plan_id, run["command_id"]) if "command_id" in run else None
+        stored = AgentReport(
+            plan_id=plan_id,
+            revision=plan.revision,
+            agent=run["agent"],
+            report=run["report"],
+            created_at=self._ports.clock(),
+        )
+        with self._store.transaction():
+            self._store.add_agent_run(stored)
+            if command is not None and command.handled_at is None:
+                self._store.update_command(
+                    replace(command, handled_at=stored.created_at, report=run["report"])
+                )
+                replaced_by = self._store.replaced_by(plan_id)
+                if replaced_by is not None:
+                    self._store.move_pending_commands(plan_id, replaced_by)
+        return {"plan_id": plan_id, "revision": plan.revision}
+
+    def runs(self, plan_id: str, last: int) -> dict[str, Any]:
+        """The plan's last agent reports, oldest first."""
+        self._owned_plan(plan_id)
+        count = max(1, min(last, MAX_AGENT_RUNS))
+        return {
+            "plan_id": plan_id,
+            "runs": [
+                {
+                    "revision": run.revision,
+                    "agent": run.agent,
+                    "report": run.report,
+                    "created_at": _timestamp(run.created_at),
+                }
+                for run in self._store.agent_runs(plan_id, count)
+            ],
+        }
+
+    def attempt_result(self, plan_id: str, number: int) -> dict[str, Any]:
+        self._owned_plan(plan_id)
+        attempt = self._attempt(plan_id, number)
+        stages = [stage for stage in self._store.stages(plan_id) if stage.attempt == number]
+        return {
+            "attempt": number,
+            "revision": attempt.revision,
+            "reason": attempt.reason,
+            "stages": [self._stage_detail(stage) for stage in stages],
+        }
+
+    def create_plan(
+        self, idempotency_key: str, task: Any, expected_digest: str | None = None
+    ) -> dict[str, Any]:
+        """Complete the task with the defaults and compile it into a plan, queued for the plan
+        executor.
+
+        With ``expected_digest``, only the exact task of that draft is compiled.
+        """
+        call = WriteCall(idempotency_key, "create_plan", {"task": task, "digest": expected_digest})
+        return self._once(call, lambda: self._create_plan(task, expected_digest))
+
+    def propose_plan(
+        self, idempotency_key: str, task: Any, expected_digest: str | None = None
+    ) -> dict[str, Any]:
+        """Complete and check the task like ``create_plan`` and keep it as this owner's plan
+        proposal, replacing the one before. No plan exists until the user approves it
+        (``approve_plan``). With ``expected_digest``, only the exact task of that draft is
+        proposed. Returns the draft (``task-draft``'s output)."""
+        call = WriteCall(idempotency_key, "propose_plan", {"task": task, "digest": expected_digest})
+        return self._once(call, lambda: self._propose_plan(task, expected_digest))
+
+    def approve_plan(self, idempotency_key: str) -> dict[str, Any]:
+        """Create the plan of this owner's proposal, exactly as proposed, queued for the plan
+        executor; the proposal is then gone. ``no_proposal`` when there is none."""
+        call = WriteCall(idempotency_key, "approve_plan", {})
+        return self._once(call, self._approve_plan)
+
+    def proposal(self) -> dict[str, Any]:
+        """This owner's plan proposal waiting for approval (its draft and when it was proposed),
+        or ``{"proposal": None}``."""
+        stored = self._store.proposal(self._owner)
+        if stored is None:
+            return {"proposal": None}
+        return {"proposal": {**stored.draft, "proposed_at": _timestamp(stored.created_at)}}
+
+    def replan(self, idempotency_key: str, plan_id: str, change: Any, reason: str) -> dict[str, Any]:
+        """Replace a plan because the user changed its goal: a new plan, linked to the old one.
+
+        The new plan's task is the old plan's task with ``change`` applied (a partial TaskSpec;
+        ``data`` or ``datasets`` replace the datasets as a whole), completed and checked like
+        any new task. The old plan is stopped (unless it already ended) and keeps its history;
+        the new plan records ``parent_plan_id`` and is queued like any new plan. A plan can be
+        replaced once.
+        """
+        call = WriteCall(
+            idempotency_key, "replan", {"plan_id": plan_id, "change": change, "reason": reason}
+        )
+        return self._once(call, lambda: self._replan(self._owned_plan(plan_id), change, reason))
+
+    def start(self, idempotency_key: str, plan_id: str, executor: str) -> dict[str, Any]:
+        """Start a queued plan for ``executor``: attempt 1's Data Gear, and the executor's lease."""
+        call = WriteCall(idempotency_key, "start", {"plan_id": plan_id, "executor": executor})
+        return self._once(call, lambda: self._start(self._owned_plan(plan_id), executor))
+
+    def propose(self, idempotency_key: str, plan_id: str, proposal: Any) -> dict[str, Any]:
+        """Judge the latest stage and start the next teacher in a new revision."""
+        call = WriteCall(idempotency_key, "propose", {"plan_id": plan_id, "proposal": proposal})
+        return self._once(call, lambda: self._propose(plan_id, proposal))
+
+    def start_model_gear(self, idempotency_key: str, plan_id: str, decision: Any) -> dict[str, Any]:
+        """Judge the teacher and run the Model Gear on the latest attempt."""
+        call = WriteCall(idempotency_key, "start_model_gear", {"plan_id": plan_id, "decision": decision})
+        return self._once(call, lambda: self._start_model_gear(plan_id, decision))
+
+    def finish(self, idempotency_key: str, plan_id: str, decision: Any) -> dict[str, Any]:
+        """End the loop with ``candidate_found`` or ``exhausted``."""
+        call = WriteCall(idempotency_key, "finish", {"plan_id": plan_id, "decision": decision})
+        return self._once(call, lambda: self._finish(plan_id, decision))
+
+    def answer_decision(self, idempotency_key: str, plan_id: str, decision: Any) -> dict[str, Any]:
+        """Answer the decision the running gear stage is parked on (``status`` ``decision``)."""
+        call = WriteCall(idempotency_key, "answer_decision", {"plan_id": plan_id, "decision": decision})
+        return self._once(call, lambda: self._answer_decision(plan_id, decision))
+
+    def stop(self, idempotency_key: str, plan_id: str, reason: str) -> dict[str, Any]:
+        """Stop the loop; a running stage is cancelled by the next reconciles."""
+        call = WriteCall(idempotency_key, "stop", {"plan_id": plan_id, "reason": reason})
+        return self._once(call, lambda: self._stop(self._owned_plan(plan_id), reason))
+
+    def reconcile(self) -> None:
+        """Move every unfinished loop toward its plan: limits, job submission, polling and
+        cancellation."""
+        for plan in self._store.active_plans():
+            if plan.status is not LoopStatus.QUEUED:
+                self._reconcile(plan)
+
+    def _once(self, call: WriteCall, act: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        # The fingerprint format is stored with each response; changing its keys would make
+        # retries of earlier calls conflict.
+        fingerprint = digest({"tool": call.action, "arguments": call.arguments})
+        stored = self._store.stored_response(self._owner, call.idempotency_key)
+        if stored is not None:
+            if stored.fingerprint != fingerprint:
+                raise ConflictError(
+                    "idempotency_key_reused",
+                    "This idempotency_key was already used for another call",
+                    {"idempotency_key": call.idempotency_key, "action": stored.action},
+                )
+            return stored.response
+        with self._store.transaction():
+            response = act()
+            self._store.add_response(
+                self._owner, call.idempotency_key, StoredResponse(call.action, fingerprint, response)
+            )
+        return response
+
+    def _create_plan(
+        self, task: Any, expected_digest: str | None, replan: "Replan | None" = None
+    ) -> dict[str, Any]:
+        now = self._ports.clock()
+        header = PlanHeader(
+            plan_id=self._ports.new_plan_id(), compiled_at=_timestamp(now), replan=replan
+        )
+        spec = self._compiler.compile(task, expected_digest, header)
+        plan = Plan(
+            plan_id=header.plan_id,
+            spec=spec,
+            status=LoopStatus.QUEUED,
+            reason=QUEUED_REASON,
+            created_at=now,
+            owner=self._owner,
+            parent_plan_id=replan.parent_plan_id if replan else None,
+        )
+        self._store.add_plan(plan)
+        return {
+            "plan_id": plan.plan_id,
+            "status": plan.status.value,
+            "task": spec["source_task"],
+            "defaults_applied": spec["defaults_applied"],
+        }
+
+    def _propose_plan(self, task: Any, expected_digest: str | None) -> dict[str, Any]:
+        draft = self._compiler.draft(task)
+        if expected_digest is not None and draft["digest"] != expected_digest:
+            raise ValidationError(
+                "unconfirmed_task",
+                "The task differs from the draft with that digest",
+                {"expected_digest": draft["digest"]},
+            )
+        proposal = Proposal(task, draft["digest"], draft, self._ports.clock())
+        self._store.put_proposal(self._owner, proposal)
+        return {**draft, "proposed": True}
+
+    def _approve_plan(self) -> dict[str, Any]:
+        stored = self._store.proposal(self._owner)
+        if stored is None:
+            raise NotFoundError("no_proposal", "There is no plan proposal to approve", {})
+        created = self._create_plan(stored.task, stored.digest)
+        self._store.delete_proposal(self._owner)
+        return created
+
+    def _start(self, plan: Plan, executor: str) -> dict[str, Any]:
+        if plan.status is not LoopStatus.QUEUED:
+            raise ConflictError(
+                "plan_not_queued",
+                f"Plan {plan.plan_id} is {plan.status.value}, not queued",
+                {"status": plan.status.value},
+            )
+        now = self._ports.clock()
+        plan = replace(
+            plan,
+            status=LoopStatus.RUNNING,
+            reason="attempt 1 started",
+            started_at=now,
+            executor_id=executor,
+            lease_until=now + LEASE_SECONDS,
+        )
+        self._store.update_plan(plan)
+        self._start_attempt(plan, "initial teacher from the task")
+        return {"plan_id": plan.plan_id, "status": plan.status.value, "attempt": 1}
+
+    def _leased(self, plan: Plan, executor: str) -> Plan:
+        """The plan with ``executor``'s lease taken or renewed; refused while another holds it."""
+        now = self._ports.clock()
+        held = plan.lease_until is not None and plan.lease_until > now
+        if held and plan.executor_id != executor:
+            raise ConflictError(
+                "plan_leased",
+                f"Plan {plan.plan_id} is driven by another plan executor",
+                {"executor_id": plan.executor_id},
+            )
+        plan = replace(plan, executor_id=executor, lease_until=now + LEASE_SECONDS)
+        self._store.update_plan(plan)
+        return plan
+
+    def _post_command(self, plan: Plan, command: Any) -> dict[str, Any]:
+        require_schema(COMMAND_SCHEMA, command, "invalid_command", ARGUMENTS_MESSAGE)
+        replaced_by = self._store.replaced_by(plan.plan_id)
+        if replaced_by is not None:
+            raise ConflictError(
+                "plan_replaced",
+                f"Plan {plan.plan_id} was replaced by {replaced_by}; post the command there",
+                {"replaced_by": replaced_by},
+            )
+        kind = CommandKind(command["kind"])
+        if kind is CommandKind.STOP and plan.status.terminal:
+            raise ConflictError(
+                "loop_finished",
+                f"The loop already ended: {plan.status.value}",
+                {"status": plan.status.value},
+            )
+        stored = PlanCommand(
+            command_id=f"command-{uuid.uuid4().hex[:12]}",
+            plan_id=plan.plan_id,
+            kind=kind,
+            text=command["text"],
+            created_at=self._ports.clock(),
+        )
+        self._store.add_command(stored)
+        return {
+            "command_id": stored.command_id,
+            "plan_id": plan.plan_id,
+            "kind": kind.value,
+            "status": "pending",
+        }
+
+    def _plan_command(self, plan_id: str, command_id: str | None) -> PlanCommand:
+        command = self._store.command(command_id) if command_id else None
+        if command is None or command.plan_id != plan_id:
+            raise NotFoundError(
+                "unknown_command",
+                f"Plan {plan_id} has no plan command {command_id}",
+                {"plan_id": plan_id, "command_id": command_id},
+            )
+        return command
+
+    def _handled(self, command: PlanCommand) -> dict[str, Any]:
+        plan = self._store.plan(command.plan_id)
+        return self._report(
+            plan, "handled", command.command_id, kind=command.kind.value, report=command.report
+        )
+
+    def _entry(self, plan: Plan) -> dict[str, Any]:
+        return {"plan_id": plan.plan_id, "owner": plan.owner, "revision": plan.revision}
+
+    def _report(self, plan: Plan, event: str, ref: str | None = None, **fields: Any) -> dict[str, Any]:
+        """A ``to_report`` item: whose plan, the event, its ``ref`` (what ``reported`` names) and the
+        ``text`` the user is told (``REPORT_TEXTS``, filled from ``fields``)."""
+        text = REPORT_TEXTS[event].format(plan_id=plan.plan_id, status=plan.status.value, **fields)
+        return {
+            **self._entry(plan),
+            "event": event,
+            "status": plan.status.value,
+            "text": text,
+            **({"ref": ref} if ref else {}),
+        }
+
+    def _unreported(self, plan: Plan) -> list[dict[str, Any]]:
+        """What the user has not been told about the plan yet: its start, its stages' ends and an
+        overdue decision while it runs, then its end. A plan that never started, or that was
+        replaced, is not reported (the user asked for that); an ended plan's report covers its
+        stages."""
+        if plan.started_at is None:
+            return []
+        items = []
+        if plan.submitted_reported_at is None:
+            items.append(self._report(plan, "submitted"))
+        if not plan.status.terminal:
+            items.extend(self._unreported_stages(plan))
+        elif plan.ended_reported_at is None and self._store.replaced_by(plan.plan_id) is None:
+            runs = self._store.agent_runs(plan.plan_id, 1)
+            report = (runs[0].report if runs else None) or plan.reason or "no report"
+            items.append(self._report(plan, "ended", report=report))
+        return items
+
+    def _unreported_stages(self, plan: Plan) -> list[dict[str, Any]]:
+        """The running plan's ended stages the user was not told about (``progress``), and its
+        decision when it is overdue (``decision_overdue``)."""
+        stages = self._store.stages(plan.plan_id)
+        ended = [
+            stage
+            for stage in stages
+            if stage.ended_at is not None and stage.progress_reported_at is None
+        ]
+        items = []
+        if ended:
+            attempts = self._store.attempts(plan.plan_id)
+            items = [
+                self._report(
+                    plan,
+                    "progress",
+                    stage.ref,
+                    summary=_progress_summary(stage, attempts[stage.attempt - 1].model_id),
+                )
+                for stage in ended
+            ]
+        latest = stages[-1] if stages else None
+        if (
+            plan.status is LoopStatus.AWAITING_DECISION
+            and latest is not None
+            and latest.ended_at is not None
+            and latest.decision_overdue_reported_at is None
+        ):
+            waited = self._ports.clock() - latest.ended_at
+            if waited >= self._ports.decision_overdue_seconds:
+                summary = _overdue_summary(plan, latest, waited)
+                items.append(self._report(plan, "decision_overdue", latest.ref, summary=summary))
+        return items
+
+    def _stage_ref(self, plan_id: str, ref: str | None) -> Stage:
+        """The plan's stage named ``<attempt>/<gear>``."""
+        attempt, _, gear = (ref or "").partition("/")
+        try:
+            return self._stage(plan_id, int(attempt), Gear(gear))
+        except ValueError:
+            raise ValidationError(
+                "invalid_stage", "stage must be <attempt>/<gear>, e.g. 1/data", {"stage": ref}
+            ) from None
+
+    def _replan(self, old: Plan, change: Any, reason: str) -> dict[str, Any]:
+        require_schema(CHANGE_SCHEMA, change, "invalid_change", ARGUMENTS_MESSAGE)
+        replaced_by = self._store.replaced_by(old.plan_id)
+        if replaced_by is not None:
+            raise ConflictError(
+                "plan_replaced",
+                f"Plan {old.plan_id} was already replaced by {replaced_by}",
+                {"replaced_by": replaced_by},
+            )
+        task = dict(old.spec["source_task"])
+        if "workflow" in change:
+            task.pop(workflow_id(task))  # the old workflow's settings go with it
+        for block in REPLACED_BLOCKS:
+            if block in change:
+                task.pop(block, None)
+        if DATA_ROOT_FIELD in change:
+            task.pop("data")  # new data replaces every dataset
+        created = self._create_plan(merged(task, change), None, Replan(old.plan_id, reason))
+        parent_status = old.status
+        if not old.status.terminal:
+            stopped = self._stop(old, f"replanned as {created['plan_id']}: {reason}")
+            parent_status = LoopStatus(stopped["status"])
+        return {**created, "parent_plan_id": old.plan_id, "parent_status": parent_status.value}
+
+    def _answer_decision(self, plan_id: str, decision: Any) -> dict[str, Any]:
+        require_schema(ANSWER_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
+        plan = self._owned_plan(plan_id)
+        stages = self._store.stages(plan_id)
+        if not stages or stages[-1].status is not StageStatus.RUNNING:
+            raise ConflictError(
+                "decision_not_pending", "No gear stage of the plan is running", {"plan_id": plan_id}
+            )
+        stage = stages[-1]
+        self._runner.answer_decision(
+            stage, decision["step"], decision["answer"], decision["answered_by"]
+        )
+        return {
+            "plan_id": plan_id,
+            "status": plan.status.value,
+            "attempt": stage.attempt,
+            "stage": stage.gear.value,
+            "step": decision["step"],
+            "answered_by": decision["answered_by"],
+        }
+
+    def _propose(self, plan_id: str, proposal: Any) -> dict[str, Any]:
+        require_schema(PROPOSAL_SCHEMA, proposal, "invalid_proposal", ARGUMENTS_MESSAGE)
+        plan = self._awaiting_decision(plan_id)
+        self._record_judgment(plan, proposal["judgment"])
+        number = len(self._store.attempts(plan_id)) + 1
+        if number > plan.max_teachers:
+            raise BudgetExceeded(
+                "max_teachers_reached",
+                f"All {plan.max_teachers} teachers are used; finish the loop",
+                {"max_teachers": plan.max_teachers},
+            )
+        context = self._gears_context(plan)
+        self._teachers.check(proposal["gears"], context)
+        decision = {"action": "propose", "attempt": number, **_decision_fields(proposal)}
+        plan = self._revise(plan, decision, self._teachers.compile(proposal["gears"], context))
+        self._start_attempt(plan, proposal["reason"])
+        return self._resume(plan, number, Gear.DATA, f"attempt {number} started")
+
+    def _start_model_gear(self, plan_id: str, decision: Any) -> dict[str, Any]:
+        require_schema(MODEL_GEAR_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
+        plan = self._awaiting_decision(plan_id)
+        latest = self._store.stages(plan_id)[-1]
+        if latest.gear is not Gear.DATA or latest.status is not StageStatus.SUCCEEDED:
+            raise ConflictError(
+                "model_gear_not_ready",
+                "The Model Gear needs the latest attempt's Data Gear stage to have succeeded",
+                {"attempt": latest.attempt, "stage": latest.gear.value},
+            )
+        judged = self._record_judgment(plan, decision["judgment"])["targets"]
+        performance_met = all(judged[name]["met"] for name in PERFORMANCE if name in judged)
+        if not judged[ACCURACY]["met"] or performance_met:
+            raise ValidationError(
+                "model_gear_not_needed",
+                "The Model Gear runs only when the teacher meets the "
+                "accuracy KPI but misses a performance target",
+                {"judgment": judged},
+            )
+        attempt = self._attempt(plan_id, latest.attempt)
+        if self._attempt_gpu_spent(attempt):
+            raise BudgetExceeded(
+                "attempt_gpu_budget_exhausted",
+                "This attempt's teacher has no GPU hours left",
+                {"attempt": attempt.number},
+            )
+        self._add_stage(
+            Stage(plan_id=plan_id, attempt=attempt.number, gear=Gear.MODEL, status=StageStatus.RUNNING)
+        )
+        model_gear = {"action": "model-gear", "attempt": attempt.number, **_decision_fields(decision)}
+        plan = self._revise(plan, model_gear)
+        reason = f"attempt {attempt.number} Model Gear started"
+        return self._resume(plan, attempt.number, Gear.MODEL, reason)
+
+    def _revise(
+        self, plan: Plan, decision: Mapping[str, Any], gears: Mapping[str, Any] | None = None
+    ) -> Plan:
+        """Store revision n+1 of the plan: the decision and, when there is one, the next teacher's
+        gears."""
+        now = self._ports.clock()
+        spec = {
+            **plan.spec,
+            "revision": plan.revision + 1,
+            "decision": dict(decision),
+            "revised_at": _timestamp(now),
+        }
+        if gears is not None:
+            spec["gears"] = dict(gears)
+        require_schema(REVISION_SCHEMA, spec, INVALID_PLAN_SPEC, INVALID_PLAN_SPEC_MESSAGE)
+        self._store.add_revision(plan.plan_id, spec, now)
+        return replace(plan, spec=spec)
+
+    def _resume(self, plan: Plan, attempt: int, gear: Gear, reason: str) -> dict[str, Any]:
+        """Set the plan running again after a decision started ``gear`` on ``attempt``."""
+        self._store.update_plan(replace(plan, status=LoopStatus.RUNNING, reason=reason))
+        return {
+            "plan_id": plan.plan_id,
+            "status": LoopStatus.RUNNING.value,
+            "attempt": attempt,
+            "stage": gear.value,
+            "revision": plan.revision,
+        }
+
+    def _finish(self, plan_id: str, decision: Any) -> dict[str, Any]:
+        require_schema(DECISION_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
+        plan = self._awaiting_decision(plan_id)
+        self._record_judgment(plan, decision["judgment"])
+        status = LoopStatus(decision["kind"])
+        outcome = {"action": "finish", "kind": status.value, **_decision_fields(decision)}
+        if status is LoopStatus.CANDIDATE_FOUND:
+            outcome["candidate"] = self._candidate(plan_id, decision["candidate"])
+        plan = self._revise(plan, outcome)
+        self._store.update_plan(replace(plan, status=status, reason=decision["reason"]))
+        response = {"plan_id": plan_id, "status": status.value, "revision": plan.revision}
+        if "candidate" in outcome:
+            response["candidate"] = outcome["candidate"]
+        delivered = outcome.get("candidate") or self._best_data_gear(plan_id)
+        response["delivery"] = self._deliver(plan, delivered, decision)
+        return response
+
+    def _best_data_gear(self, plan_id: str) -> dict[str, Any] | None:
+        """Without a candidate, the best checkpoint the plan has: the latest succeeded Data Gear
+        stage's (its run's best, which may be the starting checkpoint), named after the teacher.
+        """
+        for stage in reversed(self._store.stages(plan_id)):
+            if stage.gear is Gear.DATA and stage.status is StageStatus.SUCCEEDED:
+                return {
+                    "attempt": stage.attempt,
+                    "stage": stage.gear.value,
+                    "deploy_model": self._attempt(plan_id, stage.attempt).model_id,
+                    "checkpoint": stage.outcome["artifacts"].get("checkpoint"),
+                }
+        return None
+
+    def _deliver(
+        self, plan: Plan, candidate: Mapping[str, Any] | None, decision: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The plan's delivery folder (``<workspace>/<plan>/delivery``), written whatever the plan's
+        finish: the deployable model (the candidate's, else the best Data Gear checkpoint; when it is
+        a local file), its model card (``model_card.json``: the task, the deployed model, where it
+        came from, every target with its judged value and ``met``, and the file's sha256) and
+        ``report.md`` (per attempt and Data Gear iteration: root causes -> actions -> metric; the
+        final values against the targets; why the plan ended).
+        """
+        directory = self._workspace / plan.plan_id / DELIVERY_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        candidate = candidate or {}
+        source = _local_file(candidate.get("checkpoint"))
+        delivered = None
+        if source is not None:
+            delivered = directory / f"{candidate['deploy_model']}{source.suffix or MODEL_SUFFIX}"
+            shutil.copyfile(source, delivered)
+        task = plan.spec["source_task"]
+        targets = self._view(plan)["targets"]
+        judged = self._judged(plan.plan_id, candidate, decision["judgment"])
+        card = {
+            "plan_id": plan.plan_id,
+            "revision": plan.revision,
+            "task": task["task"],
+            "workflow": task["workflow"],
+            "deployment": task.get("deployment"),
+            "model": candidate.get("deploy_model"),
+            "from": {"attempt": candidate["attempt"], "stage": candidate["stage"]}
+            if candidate
+            else None,
+            "teacher": (
+                self._attempt(plan.plan_id, candidate["attempt"]).model_id if candidate else None
+            ),
+            "targets": {
+                name: {**target, "met": False, **judged.get(name, {})}
+                for name, target in targets.items()
+            },
+            "file": delivered.name if delivered else None,
+            "sha256": _sha256(delivered) if delivered else None,
+            "source": candidate.get("checkpoint"),
+        }
+        (directory / MODEL_CARD).write_text(json.dumps(card, indent=2))
+        (directory / REPORT).write_text(self._report_md(plan, card, decision))
+        return {
+            "directory": str(directory),
+            "model": str(delivered) if delivered else None,
+            "model_card": str(directory / MODEL_CARD),
+            "report": str(directory / REPORT),
+        }
+
+    def _judged(
+        self, plan_id: str, candidate: Mapping[str, Any], judgment: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        """The judged targets of the delivered stage: the finish judgment when it judged that stage,
+        else the stage's own recorded judgment (none: every target stays unmet).
+        """
+        if not candidate:
+            return {}
+        if (judgment["attempt"], judgment["stage"]) == (candidate["attempt"], candidate["stage"]):
+            return judgment["targets"]
+        stage = self._stage(plan_id, candidate["attempt"], Gear(candidate["stage"]))
+        return (stage.judgment or {}).get("targets", {})
+
+    def _report_md(self, plan: Plan, card: Mapping[str, Any], decision: Mapping[str, Any]) -> str:
+        """``report.md``: per attempt (teacher) and Data Gear iteration, root causes -> actions ->
+        metric (the Data Gear ``signals.rounds``); the final values against the targets; the end.
+        """
+        lines = [f"# Plan {plan.plan_id}", "", f"Task: {card['task']}", ""]
+        for attempt in self._store.attempts(plan.plan_id):
+            lines += [f"## Attempt {attempt.number}: teacher {attempt.model_id}", ""]
+            for stage in self._store.stages(plan.plan_id):
+                if stage.attempt != attempt.number:
+                    continue
+                rounds = ((stage.outcome or {}).get("signals") or {}).get("rounds")
+                lines.append(f"{stage.gear.value} gear: {stage.status.value}")
+                if rounds:
+                    lines += ["", *round_table(rounds)]
+                lines.append("")
+        lines += ["## Final values against the targets", "", "| Target | Value | Goal | Met |"]
+        lines.append("|---|---|---|---|")
+        for name, target in card["targets"].items():
+            goal = f"{target.get('direction', '')} {target.get('target', '')}".strip()
+            lines.append(f"| {name} | {target.get('value')} | {goal} | {target['met']} |")
+        lines += [
+            "",
+            "## Why the plan ended",
+            "",
+            f"{decision['kind']}: {decision['reason']}",
+            "",
+            f"Delivered: {card['file'] or 'no local model file'} (from {card['from']}).",
+            "",
+        ]
+        return "\n".join(lines)
+
+    def _stop(self, plan: Plan, reason: str) -> dict[str, Any]:
+        if plan.status.terminal:
+            raise ConflictError(
+                "loop_finished",
+                f"The loop already ended: {plan.status.value}",
+                {"status": plan.status.value},
+            )
+        if plan.status is LoopStatus.RUNNING:
+            plan = replace(plan, status=LoopStatus.STOPPING, reason=reason)
+        elif plan.status in (LoopStatus.AWAITING_DECISION, LoopStatus.QUEUED):
+            plan = replace(plan, status=LoopStatus.STOPPED, reason=reason)
+        self._store.update_plan(plan)
+        return {"plan_id": plan.plan_id, "status": plan.status.value}
+
+    def _reconcile(self, plan: Plan) -> None:
+        if past_deadline(plan.deadline, self._ports.clock()) and plan.status is not LoopStatus.STOPPING:
+            with self._store.transaction():
+                self._stop(plan, WALL_TIME_REASON)
+            plan = self._store.plan(plan.plan_id)
+            if plan.status.terminal:
+                return
+        stage = self._store.stages(plan.plan_id)[-1]
+        if stage.status is not StageStatus.RUNNING:
+            if plan.status is LoopStatus.STOPPING:
+                with self._store.transaction():
+                    self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
+            return
+        budget_reason = self._gpu_exhausted(plan, stage)
+        if plan.status is LoopStatus.STOPPING or budget_reason:
+            status = self._runner.drain(stage)
+        else:
+            status = self._runner.advance(stage, self._inputs(plan, stage))
+        if status is not StageStatus.RUNNING:
+            self._end_stage(plan, replace(stage, status=status), budget_reason)
+
+    def _end_stage(self, plan: Plan, stage: Stage, budget_reason: str | None) -> None:
+        attempt = self._attempt(plan.plan_id, stage.attempt)
+        outcome = extract(
+            self._runner.reports(stage), targets(attempt.gears), self._context.defaults["limits"]
+        )
+        outcome["gpu_hours_used"] = (
+            self._store.gpu_seconds(plan.plan_id, attempt.number) / SECONDS_PER_HOUR
+        )
+        with self._store.transaction():
+            self._store.update_stage(replace(stage, outcome=outcome, ended_at=self._ports.clock()))
+            if plan.status is LoopStatus.STOPPING:
+                self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
+            else:
+                reason = budget_reason or _stage_ended_reason(stage)
+                self._store.update_plan(
+                    replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason)
+                )
+        log_event(
+            _LOGGER,
+            "plan.stage_ended",
+            plan_id=plan.plan_id,
+            revision=plan.revision,
+            attempt=stage.attempt,
+            gear=stage.gear.value,
+            stage_status=stage.status.value,
+            budget_reason=budget_reason,
+        )
+
+    def _gpu_exhausted(self, plan: Plan, stage: Stage) -> str | None:
+        attempt = self._attempt(plan.plan_id, stage.attempt)
+        return gpu_stop_reason(
+            (self._store.gpu_seconds(plan.plan_id), plan.gpu_seconds),
+            (self._store.gpu_seconds(plan.plan_id, attempt.number), attempt.gpu_seconds),
+        )
+
+    def _attempt_gpu_spent(self, attempt: Attempt) -> bool:
+        return budget_spent(
+            self._store.gpu_seconds(attempt.plan_id, attempt.number), attempt.gpu_seconds
+        )
+
+    def _start_attempt(self, plan: Plan, reason: str) -> int:
+        """Start the next attempt with the gears of the plan's current revision."""
+        number = len(self._store.attempts(plan.plan_id)) + 1
+        attempt = Attempt(
+            plan_id=plan.plan_id,
+            number=number,
+            revision=plan.revision,
+            gears=plan.spec["gears"],
+            reason=reason,
+        )
+        self._store.add_attempt(attempt)
+        self._add_stage(
+            Stage(plan_id=plan.plan_id, attempt=number, gear=Gear.DATA, status=StageStatus.RUNNING)
+        )
+        return number
+
+    def _add_stage(self, stage: Stage) -> None:
+        self._store.add_stage(stage, tuple(step.name for step in self._stages[stage.gear]))
+
+    def _inputs(self, plan: Plan, stage: Stage) -> StageInputs:
+        attempt = self._attempt(plan.plan_id, stage.attempt)
+        trained_teacher = None
+        if stage.gear is Gear.MODEL:
+            data_stage = self._stage(plan.plan_id, attempt.number, Gear.DATA)
+            trained_teacher = data_stage.outcome["artifacts"]["checkpoint"]
+        output_root = self._workspace / plan.plan_id / f"attempt-{attempt.number}" / stage.gear.value
+        return StageInputs(
+            gears=attempt.gears,
+            binding=self._catalog.get(attempt.model_id),
+            output_root=output_root,
+            plan_id=plan.plan_id,
+            revision=self._stage_revision(plan, attempt, stage.gear),
+            trained_teacher=trained_teacher,
+            mining_method=mining_method(self._context.defaults),
+        )
+
+    def _stage_revision(self, plan: Plan, attempt: Attempt, gear: Gear) -> int:
+        """The plan revision a gear stage runs: the attempt's for its Data Gear, the revision its
+        ``model-gear`` decision wrote for its Model Gear (each revision runs one gear).
+        """
+        if gear is Gear.DATA:
+            return attempt.revision
+        for number in range(attempt.revision + 1, plan.revision + 1):
+            decision = (self._store.revision(plan.plan_id, number) or {}).get("decision") or {}
+            if decision.get("action") == "model-gear" and decision.get("attempt") == attempt.number:
+                return number
+        return plan.revision
+
+    def _gears_context(self, plan: Plan) -> GearsContext:
+        left = (plan.gpu_seconds - self._store.gpu_seconds(plan.plan_id)) / SECONDS_PER_HOUR
+        return GearsContext(task=plan.spec["source_task"], gpu_hours_left=max(0.0, left))
+
+    def _owned_plan(self, plan_id: str) -> Plan:
+        """The plan, if it is this owner's; another owner's plan is reported as unknown."""
+        plan = self._store.plan(plan_id)
+        if plan.owner != self._owner:
+            raise NotFoundError("unknown_plan", f"No plan {plan_id!r}", {"plan_id": plan_id})
+        return plan
+
+    def _awaiting_decision(self, plan_id: str) -> Plan:
+        plan = self._owned_plan(plan_id)
+        if plan.status is not LoopStatus.AWAITING_DECISION:
+            raise ConflictError(
+                "loop_not_awaiting_decision",
+                f"The loop is {plan.status.value}",
+                {"status": plan.status.value},
+            )
+        return plan
+
+    def _record_judgment(self, plan: Plan, judgment: Mapping[str, Any]) -> Mapping[str, Any]:
+        latest = self._store.stages(plan.plan_id)[-1]
+        issues = _judgment_issues(latest, judgment)
+        if issues:
+            extracted = _values(latest.outcome)
+            raise ValidationError(
+                "judgment_mismatch",
+                "The judgment does not match the extracted outcome",
+                {
+                    "issues": issues,
+                    "attempt": latest.attempt,
+                    "stage": latest.gear.value,
+                    "extracted": extracted,
+                },
+            )
+        self._store.update_stage(replace(latest, judgment=judgment))
+        return judgment
+
+    def _candidate(self, plan_id: str, reference: Mapping[str, Any]) -> dict[str, Any]:
+        stage = self._stage(plan_id, reference["attempt"], Gear(reference["stage"]))
+        judged = (stage.judgment or {}).get("targets", {})
+        if (
+            stage.status is not StageStatus.SUCCEEDED
+            or not judged
+            or not all(target["met"] for target in judged.values())
+        ):
+            raise ValidationError(
+                "invalid_candidate",
+                "A candidate must be a succeeded stage judged to meet every target",
+                {**reference, "status": stage.status.value},
+            )
+        model_id = self._attempt(plan_id, stage.attempt).model_id
+        deploy = (
+            stage.outcome["artifacts"].get("student", model_id) if stage.gear is Gear.MODEL else model_id
+        )
+        return {
+            **reference,
+            "deploy_model": deploy,
+            "checkpoint": stage.outcome["artifacts"].get("checkpoint"),
+        }
+
+    def _attempt(self, plan_id: str, number: int) -> Attempt:
+        attempts = self._store.attempts(plan_id)
+        if not 1 <= number <= len(attempts):
+            raise NotFoundError(
+                "unknown_attempt",
+                f"Plan {plan_id} has no attempt {number}",
+                {"plan_id": plan_id, "attempt": number},
+            )
+        return attempts[number - 1]
+
+    def _stage(self, plan_id: str, attempt: int, gear: Gear) -> Stage:
+        for stage in self._store.stages(plan_id):
+            if (stage.attempt, stage.gear) == (attempt, gear):
+                return stage
+        raise NotFoundError(
+            "unknown_stage",
+            f"Attempt {attempt} has no {gear.value} gear stage",
+            {"attempt": attempt, "stage": gear.value},
+        )
+
+    def _brief(self, plan: Plan) -> dict[str, Any]:
+        brief = {
+            "plan_id": plan.plan_id,
+            "status": plan.status.value,
+            "next": (
+                "command" if self._store.pending_commands(plan.plan_id) else _next_action(plan.status)
+            ),
+            "task": plan.spec["source_task"]["task"],
+            "revision": plan.revision,
+        }
+        if plan.parent_plan_id is not None:
+            brief["parent_plan_id"] = plan.parent_plan_id
+        replaced_by = self._store.replaced_by(plan.plan_id)
+        if replaced_by is not None:
+            brief["replaced_by"] = replaced_by
+        return brief
+
+    def _view(self, plan: Plan) -> dict[str, Any]:
+        attempts = self._store.attempts(plan.plan_id)
+        stages = self._store.stages(plan.plan_id)
+        gears = plan.spec["gears"]
+        view = {
+            **self._brief(plan),
+            "reason": plan.reason,
+            "targets": targets(gears),
+            "budget": self._budget_view(plan, len(attempts)),
+            "attempts": [_attempt_view(attempt, stages) for attempt in attempts],
+            "active": None,
+            "commands": [
+                {
+                    "command_id": command.command_id,
+                    "kind": command.kind.value,
+                    "text": command.text,
+                    "created_at": _timestamp(command.created_at),
+                }
+                for command in self._store.pending_commands(plan.plan_id)
+            ],
+        }
+        if stages and stages[-1].status is StageStatus.RUNNING:
+            decision = self._runner.pending_decision(stages[-1])
+            if decision is not None and view["next"] == "wait":
+                view["next"] = "gear_decision"
+                view["decision"] = dict(decision)
+            view["active"] = {
+                "attempt": stages[-1].attempt,
+                "stage": stages[-1].gear.value,
+                "steps": [
+                    {"step": step.name, "status": step.status.value}
+                    for step in self._store.steps(stages[-1])
+                ],
+            }
+            progress = self._runner.progress(stages[-1])
+            if progress is not None:
+                view["active"]["progress"] = dict(progress)
+        return view
+
+    def _budget_view(self, plan: Plan, teachers_used: int) -> dict[str, Any]:
+        budget = {
+            "max_teachers": plan.max_teachers,
+            "teachers_used": teachers_used,
+            "gpu_hours": plan.spec["budget"]["gpu_hours"],
+            "gpu_hours_used": self._store.gpu_seconds(plan.plan_id) / SECONDS_PER_HOUR,
+        }
+        if plan.deadline is not None:
+            budget["seconds_left"] = max(0, round(plan.deadline - self._ports.clock()))
+        return budget
+
+    def _stage_detail(self, stage: Stage) -> dict[str, Any]:
+        steps = [
+            {
+                "step": step.name,
+                "status": step.status.value,
+                "error": step.error,
+                "output": step.job.get("output") if step.job else None,
+                "gpu_seconds": step.gpu_seconds,
+            }
+            for step in self._store.steps(stage)
+        ]
+        return {
+            "stage": stage.gear.value,
+            "status": stage.status.value,
+            "outcome": stage.outcome,
+            "judgment": stage.judgment,
+            "steps": steps,
+        }
+
+
+def _timestamp(seconds: float) -> str:
+    return (
+        datetime.fromtimestamp(seconds, timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _judgment_issues(latest: Stage, judgment: Mapping[str, Any]) -> list[str]:
+    if (judgment["attempt"], judgment["stage"]) != (latest.attempt, latest.gear.value):
+        return [f"judge the latest stage: attempt {latest.attempt}, stage {latest.gear.value}"]
+    extracted = latest.outcome["targets"]
+    if set(judgment["targets"]) != set(extracted):
+        return [f"targets: judge exactly the targets {sorted(extracted)}"]
+    issues = []
+    for name, target in judgment["targets"].items():
+        value = extracted[name]["value"]
+        if value is None and (target["value"] is not None or target["met"]):
+            issues.append(f"targets/{name}: no value was reported, so value must be null and met false")
+        elif value is not None and (
+            target["value"] is None or not math.isclose(target["value"], value, rel_tol=VALUE_TOLERANCE)
+        ):
+            issues.append(f"targets/{name}: value must be the extracted {value}")
+        elif (issue := _met_issue(name, target["met"], extracted[name])) is not None:
+            issues.append(issue)
+    return issues
+
+
+def _met_issue(name: str, judged: bool, target: Mapping[str, Any]) -> str | None:
+    """The issue when the judged ``met`` disagrees with the extracted ``target``, else None."""
+    met = meets(target["value"], target)
+    if judged == met:
+        return None
+    reaches = "meets" if met else "does not meet"
+    threshold = f"{bound(target['direction'])} {target['target']}"
+    return f"targets/{name}: {target['value']} {reaches} {threshold}, so met must be {str(met).lower()}"
+
+
+def _attempt_view(attempt: Attempt, stages: list[Stage]) -> dict[str, Any]:
+    own = [stage for stage in stages if stage.attempt == attempt.number]
+    return {
+        "attempt": attempt.number,
+        "model": attempt.model_id,
+        "revision": attempt.revision,
+        "reason": attempt.reason,
+        "stages": [_stage_view(stage) for stage in own],
+    }
+
+
+def _decision_fields(decision: Mapping[str, Any]) -> dict[str, Any]:
+    """The judgment and reason of a decision, as recorded in the plan revision."""
+    return {"judgment": decision["judgment"], "reason": decision["reason"]}
+
+
+def _values(outcome: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Each target's extracted value from a stage outcome."""
+    return {name: target["value"] for name, target in (outcome or {}).get("targets", {}).items()}
+
+
+def _stage_view(stage: Stage) -> dict[str, Any]:
+    values = _values(stage.outcome)
+    view = {
+        "stage": stage.gear.value,
+        "status": stage.status.value,
+        "values": values,
+        "judgment": stage.judgment,
+    }
+    if stage.outcome and stage.outcome["artifacts"].get("student"):
+        view["student"] = stage.outcome["artifacts"]["student"]
+    return view
+
+
+def _local_file(location: Any) -> Path | None:
+    """The local file a checkpoint location names (a ``file:`` URI or a path), if it exists."""
+    if not isinstance(location, str):
+        return None
+    path = Path(urlparse(location).path) if location.startswith("file:") else Path(location)
+    return path if path.is_file() else None
+
+
+def _sha256(path: Path) -> str:
+    digest_ = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest_.update(block)
+    return digest_.hexdigest()
+
+
+def _next_action(status: LoopStatus) -> str:
+    if status is LoopStatus.AWAITING_DECISION:
+        return "decide"
+    if status is LoopStatus.QUEUED:
+        return "queued"
+    return "done" if status.terminal else "wait"
+
+
+def _stage_ended_reason(stage: Stage) -> str:
+    """Why a plan waits after a stage ended without running out of a budget."""
+    return f"attempt {stage.attempt} {stage.gear.value} gear {stage.status.value}"
+
+
+def _progress_summary(stage: Stage, model_id: str) -> str:
+    """One line about an ended stage: its teacher and status, each target's value against its
+    target, and the failed steps' errors."""
+    outcome = stage.outcome or {}
+    parts = [f"attempt {stage.attempt} {stage.gear.value} gear ({model_id}) {stage.status.value}"]
+    measured = [
+        f"{target['metric']}"
+        f" {'not measured' if target['value'] is None else _number(target['value'])}"
+        f" (target {_number(target['target'])})"
+        for target in outcome.get("targets", {}).values()
+    ]
+    if measured:
+        parts.append(", ".join(measured))
+    failed = [step for step in outcome.get("steps", []) if step.get("error")]
+    if failed:
+        parts.append("; ".join(f"{step['step']} failed: {step['error']}" for step in failed))
+    return "; ".join(parts)
+
+
+def _number(value: Any) -> str:
+    return f"{value:.4g}" if isinstance(value, float) else str(value)
+
+
+def _overdue_summary(plan: Plan, stage: Stage, waited: float) -> str:
+    """One line about a late decision: how long, after which stage, and why the plan waits when
+    that is more than the stage ending (a budget ran out)."""
+    text = (
+        f"the plan has waited {_duration(waited)} for the plan supervisor's decision after"
+        f" attempt {stage.attempt}'s {stage.gear.value} gear ended"
+    )
+    return text if plan.reason == _stage_ended_reason(stage) else f"{text} ({plan.reason})"
+
+
+def _duration(seconds: float) -> str:
+    """``45 s`` under two minutes, ``12 min`` under two hours, else ``3.5 h``."""
+    if seconds < 120:
+        return f"{round(seconds)} s"
+    if seconds < 7200:
+        return f"{round(seconds / 60)} min"
+    return f"{seconds / 3600:.1f} h"

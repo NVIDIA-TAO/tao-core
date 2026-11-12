@@ -1,0 +1,227 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Runs one gear stage's recipe, a step at a time, through that gear's execution backend.
+
+Each step's job is saved as SUBMITTING before it is submitted. A step left in SUBMITTING
+(the process died, or the submit call failed) is reconciled by looking its deterministic job
+id up: a job the backend never received is submitted again, a known one is not. A failed submit
+keeps the step SUBMITTING with the error recorded on it (the outcome is uncertain); it is
+reconciled on the next advance, never retried in a loop, so the plan's wall-time and GPU budgets
+bound the retries. The GPU time a
+backend charges for a finished job is recorded on its step.
+
+A gear session backend may park its job on a decision (``DecidingPort``): the stage reports it
+(``pending_decision``) and passes the answer on (``answer_decision``); the job then continues. It
+may also report where its run is (``ProgressPort``: ``progress``) for the plan's status.
+"""
+
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from khai.core.cv.container import ExecutionPort, JobState, JobStatus
+from khai.core.errors import ConflictError, KhaiError
+from khai.harness.cv.extract import StepReport
+from khai.harness.cv.loop.records import Stage, StageStatus, StepRecord, StepStatus
+from khai.harness.cv.loop.store import LoopStore
+from khai.harness.cv.recipes import StageInputs, Step, StepOutput
+from khai.harness.cv.schema import schema_issues
+from khai.harness.cv.targets import Gear
+
+
+@runtime_checkable
+class DecidingPort(Protocol):
+    """A gear backend whose session can park on a decision (``cv/data_gear.py``)."""
+
+    def pending_decision(self, job_id: str) -> Mapping[str, Any] | None:
+        """The decision the job is parked on (with the session's ``step``), or None."""
+
+    def answer_decision(
+        self, job_id: str, step: str, answer: Mapping[str, Any], answered_by: str
+    ) -> None:
+        """Answer the job's parked decision of ``step``; the job continues."""
+
+
+@runtime_checkable
+class ProgressPort(Protocol):
+    """A gear backend that reports where its session's run is (``cv/gear_session.py``)."""
+
+    def progress(self, job_id: str) -> Mapping[str, Any] | None:
+        """The session's live progress (state, run steps, round, evaluations), or None."""
+
+
+_FINAL_STEP_STATUS = {
+    JobState.SUCCEEDED: StepStatus.SUCCEEDED,
+    JobState.FAILED: StepStatus.FAILED,
+    JobState.CANCELLED: StepStatus.CANCELLED,
+}
+
+
+class StageRunner:
+    """Advances gear stages; never decides what to run next across stages."""
+
+    def __init__(
+        self,
+        store: LoopStore,
+        backends: Mapping[Gear, ExecutionPort],
+        stages: Mapping[Gear, tuple[Step, ...]],
+    ) -> None:
+        self._store = store
+        self._backends = backends
+        self._stages = stages
+
+    def advance(self, stage: Stage, inputs: StageInputs) -> StageStatus:
+        """Move the stage forward as far as it can go now; RUNNING while a job is in flight."""
+        done: dict[str, StepOutput] = {}
+        for record, step in self._pairs(stage):
+            if record.status is StepStatus.PENDING:
+                try:
+                    record = self._submit(record, step.job(inputs, done))
+                except KhaiError as error:
+                    record = self._save(replace(record, status=StepStatus.FAILED, error=error.message))
+            if record.status is StepStatus.SUBMITTING:
+                record = self._reconcile(record)
+            if record.status is StepStatus.SUBMITTED:
+                record = self._poll(record, step)
+            if record.status is not StepStatus.SUCCEEDED:
+                return StageStatus.FAILED if record.status.terminal else StageStatus.RUNNING
+            done[step.name] = _output(record)
+        return StageStatus.SUCCEEDED
+
+    def drain(self, stage: Stage) -> StageStatus:
+        """Stop the stage: submit nothing more, cancel what is in flight; CANCELLED once nothing is."""
+        in_flight = False
+        for record, step in self._pairs(stage):
+            if record.status is StepStatus.PENDING:
+                self._save(replace(record, status=StepStatus.CANCELLED))
+            elif record.status in (StepStatus.SUBMITTING, StepStatus.SUBMITTED):
+                in_flight = self._cancel(record, step) or in_flight
+        return StageStatus.RUNNING if in_flight else StageStatus.CANCELLED
+
+    def pending_decision(self, stage: Stage) -> Mapping[str, Any] | None:
+        """The decision a job of the stage is parked on, or None."""
+        for record, _ in self._pairs(stage):
+            backend = self._backend(record)
+            if record.status is StepStatus.SUBMITTED and isinstance(backend, DecidingPort):
+                decision = backend.pending_decision(record.job_id)
+                if decision is not None:
+                    return decision
+        return None
+
+    def progress(self, stage: Stage) -> Mapping[str, Any] | None:
+        """Where the stage's running job is, when its backend reports it (``ProgressPort``)."""
+        for record, _ in self._pairs(stage):
+            backend = self._backend(record)
+            if record.status is StepStatus.SUBMITTED and isinstance(backend, ProgressPort):
+                progress = backend.progress(record.job_id)
+                if progress is not None:
+                    return progress
+        return None
+
+    def answer_decision(
+        self, stage: Stage, step: str, answer: Mapping[str, Any], answered_by: str
+    ) -> None:
+        """Pass the answer to the stage's job parked on a decision of ``step``."""
+        for record, _ in self._pairs(stage):
+            backend = self._backend(record)
+            if record.status is StepStatus.SUBMITTED and isinstance(backend, DecidingPort):
+                if (backend.pending_decision(record.job_id) or {}).get("step") == step:
+                    backend.answer_decision(record.job_id, step, answer, answered_by)
+                    return
+        raise ConflictError(
+            "decision_not_pending",
+            f"No job of the stage is parked on a decision of {step}",
+            {"step": step},
+        )
+
+    def reports(self, stage: Stage) -> list[StepReport]:
+        """Every step of the stage, as the report extractor reads it."""
+        return [
+            StepReport(
+                step=step,
+                status=record.status.value,
+                output=_output(record) if record.status is StepStatus.SUCCEEDED else None,
+                error=record.error,
+            )
+            for record, step in self._pairs(stage)
+        ]
+
+    def _pairs(self, stage: Stage) -> list[tuple[StepRecord, Step]]:
+        return list(zip(self._store.steps(stage), self._stages[stage.gear]))
+
+    def _backend(self, record: StepRecord) -> ExecutionPort:
+        return self._backends[record.gear]
+
+    def _submit(self, record: StepRecord, job: Mapping[str, Any]) -> StepRecord:
+        record = self._save(replace(record, status=StepStatus.SUBMITTING, job=job))
+        return self._send(record)
+
+    def _send(self, record: StepRecord) -> StepRecord:
+        try:
+            self._backend(record).submit(record.job_id, record.job)
+        except KhaiError as error:
+            return self._save(replace(record, error=error.message))
+        return self._save(replace(record, status=StepStatus.SUBMITTED, error=None))
+
+    def _reconcile(self, record: StepRecord) -> StepRecord:
+        if self._backend(record).status(record.job_id) is None:
+            return self._send(record)
+        return self._save(replace(record, status=StepStatus.SUBMITTED))
+
+    def _poll(self, record: StepRecord, step: Step) -> StepRecord:
+        status = self._backend(record).status(record.job_id)
+        if status is None:
+            return self._save(replace(record, status=StepStatus.SUBMITTING))
+        if not status.state.terminal:
+            return record
+        if status.state is not JobState.SUCCEEDED:
+            return self._finish(record, status)
+        result = dict(self._backend(record).result(record.job_id))
+        issues = schema_issues(step.result_schema, result)
+        if issues:
+            return self._save(
+                replace(
+                    record,
+                    status=StepStatus.FAILED,
+                    error=f"invalid result: {issues[0]}",
+                    gpu_seconds=status.gpu_seconds,
+                )
+            )
+        return self._save(
+            replace(record, status=StepStatus.SUCCEEDED, result=result, gpu_seconds=status.gpu_seconds)
+        )
+
+    def _cancel(self, record: StepRecord, step: Step) -> bool:
+        """Request cancellation of an in-flight job; True while it has not stopped yet."""
+        status = self._backend(record).status(record.job_id)
+        if status is None:
+            self._save(
+                replace(record, status=StepStatus.CANCELLED, error="stopped before the job started")
+            )
+            return False
+        if status.state.terminal:
+            self._poll(replace(record, status=StepStatus.SUBMITTED), step)
+            return False
+        self._backend(record).cancel(record.job_id)
+        return True
+
+    def _finish(self, record: StepRecord, status: JobStatus) -> StepRecord:
+        return self._save(
+            replace(
+                record,
+                status=_FINAL_STEP_STATUS[status.state],
+                error=status.error,
+                gpu_seconds=status.gpu_seconds,
+            )
+        )
+
+    def _save(self, record: StepRecord) -> StepRecord:
+        with self._store.transaction():
+            self._store.update_step(record)
+        return record
+
+
+def _output(record: StepRecord) -> StepOutput:
+    return StepOutput(output=Path(record.job.get("output", "")), result=record.result)

@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The runtime agents' instructions: one Markdown file per agent, part of that agent's system
+prompt. They ship with khai.harness as package data (``<agent>.md``, read with
+``importlib.resources``) and are not developer skills: no front matter, not named ``SKILL.md``.
+"""
+
+from importlib.resources import files
+
+INTAKE = "intake"
+CV_AGENT = "cv-agent"
+PLAN_SUPERVISOR = "plan-supervisor"
+GEAR_AGENT = "gear-agent"
+
+
+def agent_instructions(agent: str) -> str:
+    """The instructions of ``agent`` (``INTAKE``, ``CV_AGENT``, ``PLAN_SUPERVISOR`` or
+    ``GEAR_AGENT``)."""
+    return (files(__name__) / f"{agent}.md").read_text(encoding="utf-8").strip()

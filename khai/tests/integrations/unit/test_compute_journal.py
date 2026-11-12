@@ -1,0 +1,538 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Real SQLite job intent, identity, recovery and bounded log evidence."""
+
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+
+from khai.core.contracts.callbacks import ExecutionRef
+from khai.core.contracts.jobs import (
+    ContainerSpec,
+    JobAdmission,
+    JobAdmissionState,
+    JobKey,
+    JobSpec,
+    JobState,
+    job_handle,
+)
+from khai.core.contracts.scope import AccessScope
+from khai.core.errors import (
+    ConflictError,
+    NotFoundError,
+    ProviderError,
+    SchemaVersionError,
+    ValidationError,
+)
+from khai.integrations.compute.journal import JobJournal, SubmissionState
+
+
+def test_host_reservation_and_attempt_evidence_survive_reopen(journal, spec):
+    handle = journal.reserve_submission(spec).handle
+    assert journal.load(handle).submission_state is SubmissionState.RESERVED
+    journal.begin_submission(handle, "attempt-one")
+    restored = JobJournal(journal.path)
+    assert restored.load(handle).submission_state is SubmissionState.ATTEMPTED
+    assert restored.load(handle).submission_attempt == "attempt-one"
+    with pytest.raises(ConflictError):
+        restored.begin_submission(handle, "attempt-two")
+    restored.uncertain_submission(handle, "attempt-one")
+    assert restored.load(handle).submission_state is SubmissionState.UNKNOWN
+    with pytest.raises(ConflictError):
+        restored.begin_submission(handle, "attempt-three")
+    restored.accept_submission(handle)
+    assert restored.load(handle).submission_state is SubmissionState.ACCEPTED
+    with pytest.raises(ConflictError):
+        restored.change(handle, lambda old: replace(old, submission_state=SubmissionState.UNKNOWN))
+
+
+def test_rejection_requires_proof_and_matching_attempt(journal, spec):
+    handle = journal.reserve_submission(spec).handle
+    journal.begin_submission(handle, "attempt")
+    unmarked = ConflictError("job_busy", "Worker is busy").info
+    rejected = ConflictError("job_busy", "Worker is busy", details={"job_admission": "rejected"}).info
+    for error, attempt in ((unmarked, "attempt"), (rejected, "another-attempt")):
+        with pytest.raises(ConflictError):
+            journal.reject_submission(handle, error, attempt=attempt)
+    assert journal.load(handle).submission_state is SubmissionState.ATTEMPTED
+    journal.reject_submission(handle, rejected, attempt="attempt")
+    restored = JobJournal(journal.path).load(handle)
+    assert restored.submission_state is SubmissionState.REJECTED
+    assert restored.snapshot.state is JobState.FAILED
+    assert restored.snapshot.error == rejected
+    with pytest.raises(ConflictError):
+        journal.accept_submission(handle)
+
+
+def test_retiring_a_reservation_cannot_erase_a_concurrent_attempt(journal, spec):
+    handle = journal.reserve_submission(spec).handle
+    journal.begin_submission(handle, "attempt")
+    result = journal.reject_submission(handle, ConflictError("job_not_submitted", "Closed").info)
+    assert result.submission_state is SubmissionState.ATTEMPTED
+    assert not result.snapshot.state.terminal
+
+
+def test_only_one_concurrent_controller_can_claim_delivery(journal, spec):
+    handle = journal.reserve_submission(spec).handle
+
+    def claim(attempt):
+        try:
+            journal.begin_submission(handle, attempt)
+            return attempt
+        except ConflictError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(claim, ("one", "two", "three", "four")))
+    winners = [result for result in results if result is not None]
+    assert winners == [journal.load(handle).submission_attempt]
+
+
+def test_unspecified_evidence_cannot_be_reclassified_as_never_dispatched(journal, spec):
+    handle = journal.reserve(spec).handle
+    assert journal.reserve_submission(spec).submission_state is None
+    with pytest.raises(ConflictError):
+        journal.begin_submission(handle, "retry")
+    prior = journal.load(handle)
+    assert journal.reject_submission(handle, ConflictError("closed", "Closed").info) == prior
+
+
+def test_record_without_host_admission_fields_remains_unspecified(journal, spec):
+    entry = journal.reserve(spec)
+    raw = json.loads(journal._encode(entry))
+    del raw["submission_state"], raw["submission_attempt"]
+    assert journal._decode(json.dumps(raw)) == entry
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"submission_state": "reserved"},
+        {"submission_state": SubmissionState.ATTEMPTED},
+        {"submission_attempt": "without-state"},
+        {"submission_state": SubmissionState.REJECTED},
+    ],
+)
+def test_contradictory_host_admission_evidence_is_rejected(journal, spec, fields):
+    with pytest.raises(ValidationError):
+        replace(journal.reserve(spec), **fields)
+
+
+@pytest.fixture
+def spec():
+    return JobSpec(
+        key=JobKey(
+            scope=AccessScope(user_id="user", workspace_id="workspace"),
+            target_id="target",
+            execution=ExecutionRef(plan_id="plan", project_id="project", run_id="run", job_id="job"),
+        ),
+        submission_key="submit",
+        container=ContainerSpec(image="cv@sha256:" + "a" * 64, argv=("operation",)),
+    )
+
+
+@pytest.fixture
+def journal(tmp_path):
+    return JobJournal(tmp_path / "jobs.sqlite")
+
+
+def test_reserve_is_durable_idempotent_and_does_not_start_execution(journal, spec):
+    first = journal.reserve(spec)
+    assert first.handle == job_handle(spec)
+    assert first.spec == spec
+    assert first.snapshot.state is JobState.SUBMITTED
+    assert first.exec_id is None and not first.start_requested
+    assert journal.reserve(spec) == first
+    reopened = JobJournal(journal.path)
+    assert reopened.load(first.handle) == first
+    assert reopened.lookup(spec.key, spec.submission_key) == first.handle
+
+
+def test_submission_conflicts_cannot_overwrite_accepted_request(journal, spec):
+    first = journal.reserve(spec)
+    with pytest.raises(ConflictError):
+        journal.reserve(replace(spec, container=replace(spec.container, argv=("other",))))
+    with pytest.raises(ConflictError):
+        journal.reserve(replace(spec, submission_key="other-submission"))
+    other_job = replace(
+        spec, key=replace(spec.key, execution=replace(spec.key.execution, job_id="other"))
+    )
+    with pytest.raises(ConflictError) as error:
+        journal.reserve(other_job)
+    assert error.value.code == "submission_key_conflict"
+    assert journal.load(first.handle) == first
+
+
+def test_submission_identity_is_partitioned_by_scope_and_target(journal, spec):
+    requests = (
+        spec,
+        replace(spec, key=replace(spec.key, target_id="other-target")),
+        replace(spec, key=replace(spec.key, scope=replace(spec.key.scope, user_id="other"))),
+        replace(spec, key=replace(spec.key, scope=replace(spec.key.scope, workspace_id="other"))),
+    )
+    for request in requests:
+        assert journal.reserve(request).spec == request
+    assert len(journal.entries()) == 4
+
+
+def test_wrong_handle_and_lookup_identity_fail_without_mutation(journal, spec):
+    entry = journal.reserve(spec)
+    wrong = replace(entry.handle, request_digest="f" * 64)
+    for operation in (journal.load, journal.request_cancel, journal.mark_logs_incomplete):
+        with pytest.raises(ConflictError):
+            operation(wrong)
+    with pytest.raises(ConflictError):
+        journal.lookup(spec.key, "different")
+    with pytest.raises(NotFoundError):
+        journal.load(replace(entry.handle, key=replace(spec.key, target_id="absent")))
+    assert journal.lookup(replace(spec.key, target_id="absent"), spec.submission_key) is None
+    assert journal.load(entry.handle) == entry
+
+
+def test_cancel_tombstone_survives_later_submission_and_reopen(journal, spec):
+    handle = job_handle(spec)
+    cancelled = journal.request_cancel(handle)
+    assert cancelled.spec is None and cancelled.cancel_intent
+    accepted = journal.reserve(spec)
+    assert accepted.spec == spec and accepted.cancel_intent
+    assert accepted.snapshot.cancel_requested
+    assert JobJournal(journal.path).load(handle) == accepted
+
+
+def test_concurrent_reserve_and_cancel_never_lose_intent(journal, spec):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [
+            pool.submit(
+                journal.reserve if index % 2 else journal.request_cancel,
+                spec if index % 2 else job_handle(spec),
+            )
+            for index in range(24)
+        ]
+        for future in futures:
+            future.result()
+    entry = journal.load(job_handle(spec))
+    assert entry.spec == spec and entry.cancel_intent
+    assert len(journal.entries()) == 1
+
+
+def test_terminal_evidence_and_completed_cancel_are_immutable(journal, spec):
+    entry = journal.reserve(spec)
+    terminal = replace(entry.snapshot, state=JobState.SUCCEEDED, exit_code=0, version=1)
+    finished = journal.observe(terminal)
+    assert journal.request_cancel(entry.handle) == finished
+    assert journal.load(entry.handle) == finished
+    with pytest.raises(ConflictError):
+        journal.change(entry.handle, lambda old: replace(old, cancel_intent=True))
+    assert journal.observe(replace(entry.snapshot, version=20)) == finished
+    cancelled = replace(terminal, state=JobState.CANCELLED, cancel_requested=True, version=21)
+    with pytest.raises(ConflictError):
+        journal.observe(cancelled)
+
+
+def test_out_of_order_observation_does_not_rewind_and_equal_version_conflicts(journal, spec):
+    entry = journal.reserve(spec)
+    newer = replace(entry.snapshot, state=JobState.RUNNING, version=2, container_id="container")
+    assert journal.observe(newer).snapshot == newer
+    assert journal.observe(replace(entry.snapshot, version=1)).snapshot == newer
+    with pytest.raises(ConflictError):
+        journal.observe(replace(newer, state=JobState.UNKNOWN))
+    assert journal.load(entry.handle).snapshot == newer
+
+
+def test_atomic_changes_preserve_request_execution_and_start_evidence(journal, spec):
+    entry = journal.reserve(spec)
+    running = journal.change(
+        entry.handle,
+        lambda old: replace(
+            old,
+            exec_id="exec",
+            start_requested=True,
+            start_acknowledged=True,
+            snapshot=replace(old.snapshot, state=JobState.RUNNING, version=1),
+        ),
+    )
+    changes = (
+        {"spec": None},
+        {"exec_id": "different"},
+        {"start_acknowledged": False},
+        {"start_requested": False, "start_acknowledged": False},
+        {"snapshot": replace(running.snapshot, version=0)},
+    )
+    for fields in changes:
+        with pytest.raises(ConflictError):
+            journal.change(entry.handle, lambda old: replace(old, **fields))
+    assert journal.load(entry.handle) == running
+    with pytest.raises(ValidationError):
+        journal.change(entry.handle, lambda _: None)
+    assert journal.load(entry.handle) == running
+
+
+def test_failed_transaction_does_not_publish_partial_update(journal, spec):
+    entry = journal.reserve(spec)
+
+    def fail(old):
+        raise RuntimeError("test interruption")
+
+    with pytest.raises(RuntimeError):
+        journal.change(entry.handle, fail)
+    assert journal.load(entry.handle) == entry
+
+
+def test_entry_cannot_contain_mismatched_records_or_impossible_start_evidence(journal, spec):
+    entry = journal.reserve(spec)
+    for fields in (
+        {"cancel_intent": 1},
+        {"start_requested": True},
+        {"start_acknowledged": True},
+        {"exec_id": ""},
+        {"exec_id": "bad\x00id"},
+        {"spec": replace(spec, submission_key="different")},
+        {"snapshot": replace(entry.snapshot, handle=replace(entry.handle, request_digest="f" * 64))},
+    ):
+        with pytest.raises(ValidationError):
+            replace(entry, **fields)
+
+
+def test_logs_bound_tail_retention_and_utf8_bytes(tmp_path, spec):
+    journal = JobJournal(tmp_path / "logs.sqlite", log_limit_bytes=12)
+    handle = journal.reserve(spec).handle
+    journal.append_logs(handle, b"first\nsecond\n")
+    output = journal.logs(handle, tail=1, max_bytes=100)
+    assert output.text == "second\n" and output.truncated
+    assert journal.logs(handle, tail=0, max_bytes=100).text == ""
+    journal.append_logs(handle, "漢字🙂\n".encode())
+    for limit in range(1, 13):
+        output = journal.logs(handle, tail=10, max_bytes=limit)
+        assert len(output.text.encode("utf-8")) <= limit
+        assert output.truncated
+    journal.mark_logs_incomplete(handle)
+    assert JobJournal(journal.path).logs(handle, tail=10, max_bytes=100).incomplete
+
+
+def test_retention_does_not_decode_unbounded_data_or_lose_truncation(tmp_path, spec):
+    journal = JobJournal(tmp_path / "logs.sqlite", log_limit_bytes=8)
+    handle = journal.reserve(spec).handle
+    journal.append_logs(handle, b"x" * 100000 + b"ending\n")
+    result = journal.logs(handle, tail=10, max_bytes=100)
+    assert result.text.endswith("ending\n") and result.truncated
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT length(logs) FROM compute_jobs").fetchone()[0] == 8
+
+
+@pytest.mark.parametrize(
+    "tail,max_bytes", [(-1, 1), (10001, 1), (True, 1), (1, 0), (1, 262145), (1, True)]
+)
+def test_invalid_log_limits_fail_before_query(journal, spec, tail, max_bytes):
+    with pytest.raises(ValidationError):
+        journal.logs(job_handle(spec), tail=tail, max_bytes=max_bytes)
+
+
+def test_logs_checks_identity_before_append_or_read(journal, spec):
+    handle = journal.reserve(spec).handle
+    wrong = replace(handle, request_digest="f" * 64)
+    with pytest.raises(ConflictError):
+        journal.append_logs(wrong, b"unexpected")
+    with pytest.raises(ConflictError):
+        journal.logs(wrong, tail=10, max_bytes=100)
+    with pytest.raises(ValidationError):
+        journal.append_logs(handle, "not bytes")
+    assert journal.logs(handle, tail=10, max_bytes=100).text == ""
+
+
+@pytest.mark.parametrize("path", [None, "", ":memory:"])
+def test_persistent_journal_path_is_explicit(path):
+    with pytest.raises(ValidationError):
+        JobJournal(path)
+
+
+def test_unknown_database_and_record_schema_versions_fail_explicitly(journal, spec):
+    handle = journal.reserve(spec).handle
+    with sqlite3.connect(journal.path) as db:
+        raw = json.loads(db.execute("SELECT record FROM compute_jobs").fetchone()[0])
+        raw["schema_version"] = 2
+        db.execute("UPDATE compute_jobs SET record=?", (json.dumps(raw),))
+    with pytest.raises(SchemaVersionError):
+        journal.load(handle)
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE compute_metadata SET version=2")
+    with pytest.raises(SchemaVersionError):
+        JobJournal(journal.path)
+
+
+def test_corrupt_persisted_evidence_and_sqlite_errors_are_sanitized(journal, spec):
+    handle = journal.reserve(spec).handle
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE compute_jobs SET record=?", ("confidential-invalid-json",))
+    with pytest.raises(ProviderError) as failure:
+        journal.load(handle)
+    assert failure.value.code == "invalid_job_record"
+    assert "confidential" not in str(failure.value)
+    with sqlite3.connect(journal.path) as db:
+        db.execute("DROP TABLE compute_jobs")
+    with pytest.raises(ProviderError) as failure:
+        journal.load(handle)
+    assert str(journal.path) not in str(failure.value)
+    with pytest.raises(SchemaVersionError):
+        JobJournal(journal.path)
+
+
+def test_connections_close_after_each_operation(journal, spec, tmp_path):
+    handle = journal.reserve(spec).handle
+    moved = tmp_path / "moved.sqlite"
+    journal.path.rename(moved)
+    assert JobJournal(moved).load(handle).handle == handle
+
+
+def test_lookup_and_recovery_reject_records_under_the_wrong_index(journal, spec):
+    entry = journal.reserve(spec)
+    other = replace(spec, key=replace(spec.key, target_id="other-target"))
+    other_entry = journal.reserve(other)
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE compute_jobs SET record=?", (journal._encode(other_entry),))
+    with pytest.raises(ConflictError):
+        journal.lookup(entry.handle.key, entry.handle.submission_key)
+    with pytest.raises(ConflictError):
+        journal.entries()
+
+
+def test_corrupted_log_storage_cannot_escape_as_a_raw_type_error(journal, spec):
+    handle = journal.reserve(spec).handle
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE compute_jobs SET logs='invalid-text-column'")
+    with pytest.raises(ProviderError):
+        journal.logs(handle, tail=1, max_bytes=100)
+    with pytest.raises(ProviderError):
+        journal.append_logs(handle, b"new output")
+
+
+def test_worker_rejection_is_atomic_durable_and_cannot_later_accept(journal, spec):
+    error = ConflictError("project_busy", "Project busy").info
+    handle = job_handle(spec)
+    assert journal.worker_admission(handle) is None
+    receipt = journal.reject_worker_submission(spec, error)
+    assert receipt == JobAdmission(handle=handle, state=JobAdmissionState.REJECTED, error=error)
+    reopened = JobJournal(journal.path)
+    assert reopened.worker_admission(handle) == receipt
+    assert reopened.reserve(spec).submission_state is SubmissionState.REJECTED
+    assert (
+        reopened.reject_worker_submission(spec, ProviderError("changed", "Later error").info) == receipt
+    )
+    assert reopened.load(handle).snapshot.state is JobState.FAILED
+    assert reopened.load(handle).exec_id is None
+    with pytest.raises(ConflictError):
+        reopened.accept_submission(handle)
+    with pytest.raises(ConflictError):
+        reopened.reject_worker_submission(
+            replace(spec, container=replace(spec.container, argv=("different",))), error
+        )
+    with pytest.raises(ConflictError):
+        reopened.worker_admission(replace(handle, request_digest="b" * 64))
+
+
+def test_worker_acceptance_wins_over_later_rejection(journal, spec):
+    accepted = journal.reserve(spec)
+    receipt = journal.reject_worker_submission(spec, ConflictError("busy", "Busy").info)
+    assert receipt == JobAdmission(handle=accepted.handle, state=JobAdmissionState.ACCEPTED)
+    assert journal.load(accepted.handle) == accepted
+    assert JobJournal(journal.path).worker_admission(accepted.handle) == receipt
+
+
+def test_worker_accept_reject_race_has_one_immutable_classification(journal, spec):
+    other = JobJournal(journal.path)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        accepted = pool.submit(journal.reserve, spec)
+        rejected = pool.submit(other.reject_worker_submission, spec, ConflictError("busy", "Busy").info)
+        entry, receipt = accepted.result(), rejected.result()
+    assert journal.worker_admission(job_handle(spec)) == receipt
+    assert (entry.submission_state is SubmissionState.REJECTED) == (
+        receipt.state is JobAdmissionState.REJECTED
+    )
+    assert len(journal.entries()) == 1
+
+
+def test_worker_rejection_preserves_submission_key_uniqueness(journal, spec):
+    error = ConflictError("busy", "Busy").info
+    journal.reject_worker_submission(spec, error)
+    other = replace(spec, key=replace(spec.key, execution=replace(spec.key.execution, job_id="other")))
+    with pytest.raises(ConflictError) as caught:
+        journal.reject_worker_submission(other, error)
+    assert caught.value.code == "submission_key_conflict"
+    assert journal.worker_admission(job_handle(other)) is None
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_not_sent_proof_resets_only_the_matching_pending_attempt(journal, spec, uncertain):
+    handle = journal.reserve_submission(spec).handle
+    journal.begin_submission(handle, "attempt-one")
+    if uncertain:
+        journal.uncertain_submission(handle, "attempt-one")
+    before = journal.load(handle)
+    with pytest.raises(ConflictError):
+        journal.reset_not_sent(handle, "another-attempt")
+    assert journal.load(handle) == before
+    restored = JobJournal(journal.path)
+    reset = restored.reset_not_sent(handle, "attempt-one")
+    assert reset.submission_state is SubmissionState.RESERVED
+    assert reset.submission_attempt is None
+    restored.begin_submission(handle, "attempt-two")
+    with pytest.raises(ConflictError):
+        journal.reset_not_sent(handle, "attempt-one")
+    restored.accept_submission(handle)
+    with pytest.raises(ConflictError):
+        journal.reset_not_sent(handle, "attempt-two")
+    assert restored.load(handle).submission_state is SubmissionState.ACCEPTED
+
+
+def test_rejection_receipt_recovers_lost_reply_without_an_rpc_attempt_marker(journal, spec):
+    handle = journal.reserve_submission(spec).handle
+    journal.begin_submission(handle, "lost-rpc")
+    journal.uncertain_submission(handle, "lost-rpc")
+    error = ConflictError("project_busy", "Busy").info
+    receipt = JobAdmission(handle=handle, state=JobAdmissionState.REJECTED, error=error)
+    observed = journal.observe_admission(receipt)
+    assert observed.submission_state is SubmissionState.REJECTED
+    assert observed.snapshot.error == error
+    assert JobJournal(journal.path).observe_admission(receipt) == observed
+    for contradictory in (
+        JobAdmission(handle=handle, state=JobAdmissionState.ACCEPTED),
+        replace(receipt, error=ProviderError("different", "Different evidence").info),
+    ):
+        with pytest.raises(ConflictError):
+            journal.observe_admission(contradictory)
+    with pytest.raises(ConflictError):
+        journal.reset_not_sent(handle, "lost-rpc")
+
+
+def test_worker_rejection_cannot_overwrite_terminal_stop_evidence(journal, spec):
+    handle = job_handle(spec)
+    stopped = journal.request_cancel(handle)
+    terminal = journal.observe(replace(stopped.snapshot, state=JobState.CANCELLED, version=1))
+    with pytest.raises(ConflictError):
+        journal.reject_worker_submission(spec, ConflictError("busy", "Busy").info)
+    assert journal.load(handle) == terminal
+
+
+def test_not_sent_reset_and_stop_retirement_commit_together(journal, spec, monkeypatch):
+    handle = journal.reserve_submission(spec).handle
+    attempted = journal.begin_submission(handle, "attempt")
+    error = ConflictError("job_not_submitted", "Project stop requested before Job dispatch").info
+    original = journal._encode
+
+    def fail_commit(entry):
+        assert entry.submission_state is SubmissionState.REJECTED
+        raise ProviderError("persist_failed", "Storage failure before commit")
+
+    monkeypatch.setattr(journal, "_encode", fail_commit)
+    with pytest.raises(ProviderError):
+        journal.reset_not_sent(handle, "attempt", retire_error=error)
+    assert JobJournal(journal.path).load(handle) == attempted
+    monkeypatch.setattr(journal, "_encode", original)
+    retired = journal.reset_not_sent(handle, "attempt", retire_error=error)
+    assert retired.submission_state is SubmissionState.REJECTED
+    assert retired.submission_attempt is None
+    assert retired.snapshot.error == error
+    assert JobJournal(journal.path).load(handle) == retired

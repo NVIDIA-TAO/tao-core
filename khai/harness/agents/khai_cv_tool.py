@@ -1,0 +1,288 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The khai.cv actions as agent tools: one tool per action, limited to the agent's role.
+
+Roles: the CV agent proposes plans; Intake creates the proposed plan once the user approves it,
+reads a plan's state and posts the user's commands about a plan (plan commands); the plan
+supervisor judges each gear stage of an executing plan, decides the next step, and replaces or
+stops a plan when the user commands it.
+
+Each tool is an action of ``cv/loop/actions.py``, registered in the shared ``ToolRegistry``
+(``khai_cv_bindings``) and run by the ``ToolDispatcher``: its name is the action's with ``_`` for
+``-`` (``task-draft`` is ``task_draft``), its JSON arguments are the action's parameters, and the
+read actions are read-only bindings. A role's tools are its allowlist (``khai_cv_tool_refs``). A
+call runs the action as a function call in this process (``run_action``), on a worker thread
+(``run_action_async``). The plan threads reach the actions through ``CvPlanBackend``.
+"""
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKind
+from khai.core.errors import KhaiError, ValidationError
+from khai.harness.agents.definitions import ExecutionLimits, ToolRef
+from khai.harness.agents.instructions import CV_AGENT, PLAN_SUPERVISOR, agent_instructions
+from khai.harness.cv.loop.actions import ACTIONS, Action, Kind, Param, run_action
+from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
+
+DEFAULT_CV_MAX_TOOL_ROUNDS = 12
+DEFAULT_CV_MAX_TOOL_CALLS = 32
+DEFAULT_CV_TOOL_TIMEOUT_SECONDS = 900.0
+DEFAULT_CV_RUN_TIMEOUT_SECONDS = 600.0
+DEFAULT_TURN_TIMEOUT_SECONDS = 1200.0
+DEFAULT_MAX_HANDOFFS = 2
+MAX_OUTPUT_BYTES = 200_000
+
+TOOL_VERSION = "1"
+TEXT_SCHEMA = {"type": "string", "pattern": r"\S"}
+# An agent task's ``earlier_reports``: the agent's earlier reports, oldest first.
+REPORTS_SCHEMA = {"type": "array", "items": {"type": "string"}}
+
+TOOL_RULES = """\
+## khai-cv tools
+
+The instructions below name the khai-cv tools you have (`status`, `task_draft`, `plan_propose`…). Each
+tool's arguments are named in its schema; `task`, `proposal`, `decision`, `change` and `gears`
+are JSON objects.
+
+- Every tool that changes something takes an `idempotency_key`: a new one for each action, the
+  same one only to retry the identical call.
+- A refused call returns `{"error": {"code", "message", "details"}}` and changes nothing.
+- A failed call with `outcome: unknown` may have happened: run `status`, or retry the identical
+  call with the same `idempotency_key`.
+- You see only the plans of this conversation.
+- You do not see tool results from earlier turns. Run `status` again instead of relying on
+  values from memory.
+- Never invent plan state, values or ids: report only what the tools returned.
+"""
+
+
+@dataclass(frozen=True)
+class KhaiCvRole:
+    """What one agent may do with khai.cv: its actions, the agent instructions that teach it (if
+    any, ``agents/instructions``), extra rules."""
+
+    actions: frozenset[str]
+    instructions: str | None = None
+    rules: str = ""
+
+
+# The actions that create a plan; their output names it.
+PLAN_CREATING_ACTIONS = frozenset({"plan-create", "plan-approve", "replan"})
+PLAN_COMMAND_ACTION = "plan-command"
+APPROVE_ACTION = "plan-approve"
+PROPOSAL_ACTION = "plan-proposal"
+READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
+APPROVAL_PENDING = "approval_pending"
+
+# The CV agent proposes plans; it never creates one (only the user's approval does).
+CV_AGENT_ROLE = KhaiCvRole(
+    actions=READ_ACTIONS | {"catalog", "model", "task-draft", "plan-propose"},
+    instructions=CV_AGENT,
+    rules="- Give `plan_propose` the same `task` that `task_draft` accepted, with its `digest`.\n",
+)
+PLAN_SUPERVISOR_ROLE = KhaiCvRole(
+    actions=READ_ACTIONS
+    | {"catalog", "model", "task-draft", "revision-validate", "propose", "model-gear", "finish"}
+    | {"replan", "stop"},
+    instructions=PLAN_SUPERVISOR,
+)
+# Intake: creates the proposed plan the user approved, reads a plan's state and posts the user's
+# commands about a plan; never changes a plan.
+INTAKE_ROLE = KhaiCvRole(
+    actions=READ_ACTIONS | {PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION},
+    rules=(
+        "- `plan_proposal` shows the plan proposal waiting for the user's approval. Only when the"
+        " user approved it, call `plan_approve` with a new `idempotency_key`: it creates exactly"
+        " that plan. It is refused in the turn the proposal was made (`approval_pending`): the"
+        " user must see the proposal first.\n"
+        "- Read: `status` with the `plan_id` for how a plan is going (while a gear stage runs,"
+        " `active.progress` says where its run is: the DEFT `round`, the `running` step, the"
+        " `next` one, `steps_done` of `steps_total`, when the teacher's loop time ends and each"
+        " finished evaluation's `metrics`), `plan` for its revisions, `runs` for the plan"
+        " supervisor's reports.\n"
+        "- You never change a plan yourself. When the user wants to change or stop one, post it"
+        " for the plan supervisor with `plan_command`: the `plan_id`, `kind` (`change` or `stop`),"
+        " the `text` in your words and a new `idempotency_key`.\n"
+    ),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class KhaiCvToolSettings:
+    """Where the khai.cv config is, and the agents' tool limits.
+
+    ``config_path`` is every action's config. ``max_tool_rounds`` limits the model calls of one
+    agent run, ``max_tool_calls`` its tool calls, and ``tool_timeout_seconds`` is each tool call's
+    deadline (``cv_agent`` runs a whole CV agent within it). A chat turn lasts at most
+    ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
+    supervisor run at most ``run_timeout_seconds``.
+    """
+
+    config_path: Path
+    max_tool_rounds: int = DEFAULT_CV_MAX_TOOL_ROUNDS
+    max_tool_calls: int = DEFAULT_CV_MAX_TOOL_CALLS
+    tool_timeout_seconds: float = DEFAULT_CV_TOOL_TIMEOUT_SECONDS
+    run_timeout_seconds: float = DEFAULT_CV_RUN_TIMEOUT_SECONDS
+    turn_timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SECONDS
+    max_handoffs: int = DEFAULT_MAX_HANDOFFS
+
+    def __post_init__(self) -> None:
+        for name in ("max_tool_rounds", "max_tool_calls"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValidationError("invalid_cv_setting", f"{name} must be a positive integer")
+        if type(self.max_handoffs) is not int or self.max_handoffs < 0:
+            raise ValidationError("invalid_cv_setting", "max_handoffs must be zero or more")
+        for name in ("tool_timeout_seconds", "run_timeout_seconds", "turn_timeout_seconds"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or value <= 0:
+                raise ValidationError("invalid_cv_setting", f"{name} must be positive")
+
+    def limits(
+        self,
+        max_context_tokens: int,
+        context_reserve_tokens: int,
+        model_timeout_seconds: float,
+        *,
+        gateway: bool = False,
+    ) -> ExecutionLimits:
+        """An agent's limits with these tool settings: Intake's (``gateway``) invocation is a whole
+        chat turn and may hand work to the CV agent ``max_handoffs`` times; the CV agent's and the
+        plan supervisor's are ``run_timeout_seconds`` long and hand nothing off."""
+        return ExecutionLimits(
+            max_model_turns=self.max_tool_rounds,
+            max_tool_calls=self.max_tool_calls,
+            max_handoffs=self.max_handoffs if gateway else 0,
+            max_context_tokens=max_context_tokens,
+            context_reserve_tokens=context_reserve_tokens,
+            model_timeout_seconds=model_timeout_seconds,
+            tool_timeout_seconds=float(self.tool_timeout_seconds),
+            invocation_timeout_seconds=(
+                self.turn_timeout_seconds if gateway else self.run_timeout_seconds
+            ),
+        )
+
+
+def tool_name(action: str) -> str:
+    """The tool name of a khai.cv action: ``task-draft`` is ``task_draft``."""
+    return action.replace("-", "_")
+
+
+def khai_cv_bindings(settings: KhaiCvToolSettings) -> tuple[BoundTool, ...]:
+    """One registry binding per action an agent role may use: read actions are read-only."""
+    agent_actions = CV_AGENT_ROLE.actions | PLAN_SUPERVISOR_ROLE.actions | INTAKE_ROLE.actions
+    return tuple(
+        BoundTool(
+            definition=_definition(action),
+            handler=KhaiCvActionHandler(settings, action),
+            effect=(
+                ToolEffect.READ_ONLY
+                if action in READ_ACTIONS | {PROPOSAL_ACTION}
+                else ToolEffect.SIDE_EFFECTING
+            ),
+            max_output_bytes=MAX_OUTPUT_BYTES,
+        )
+        for action in sorted(agent_actions)
+    )
+
+
+def khai_cv_tool_refs(role: KhaiCvRole) -> tuple[ToolRef, ...]:
+    """The role's allowlist: its actions' tools, sorted by name."""
+    return tuple(
+        ToolRef(name=tool_name(action), version=TOOL_VERSION) for action in sorted(role.actions)
+    )
+
+
+def khai_cv_instructions(role: KhaiCvRole) -> str:
+    """The tool rules, the role's rules and the role's agent instructions, if it has them."""
+    rules = TOOL_RULES + role.rules
+    if role.instructions is None:
+        return rules
+    return f"{rules}\n{agent_instructions(role.instructions)}"
+
+
+class KhaiCvActionHandler:
+    """Run one khai.cv action for a tool call and return its JSON output as ``{"result": …}``.
+
+    The action runs as a function call on a worker thread (so the event loop stays free while it
+    waits for the loop lock), with the configured config and the context's owner (so each
+    conversation sees only its own plans and idempotency keys). An action's refusal is returned as
+    a definite failure carrying the error, so the model can correct itself. A plan the action
+    creates is recorded as ``context.created_plan_id``; a posted plan command sets
+    ``context.posted_command``. ``plan-approve`` is refused (``approval_pending``) in a turn that
+    ran the CV agent: the proposal it made has not been shown to the user yet.
+    """
+
+    def __init__(self, settings: KhaiCvToolSettings, action: str) -> None:
+        self._settings = settings
+        self._action = action
+
+    async def __call__(
+        self, arguments: Mapping[str, Any], context: ToolContext
+    ) -> Mapping[str, Any] | ToolFailure:
+        if self._action == APPROVE_ACTION and context.agent_runs:
+            return ToolFailure(
+                kind=ToolFailureKind.TOOL_ERROR,
+                message=(
+                    "The plan was proposed in this turn: show it to the user and wait for their approval"
+                ),
+                details={"error": {"code": APPROVAL_PENDING}},
+            )
+        try:
+            output = await run_action_async(self._settings, context.owner, self._action, arguments)
+        except KhaiError as error:
+            info = error.info
+            return ToolFailure(
+                kind=ToolFailureKind.TOOL_ERROR, message=info.message, details={"error": info.to_dict()}
+            )
+        if self._action in PLAN_CREATING_ACTIONS:
+            context.created_plan_id = output["plan_id"]
+        if self._action == PLAN_COMMAND_ACTION:
+            context.posted_command = True
+        return {"result": output}
+
+
+async def run_action_async(
+    settings: KhaiCvToolSettings, owner: str, action: str, values: Mapping[str, Any]
+) -> Any:
+    """Run one khai.cv action on a worker thread, so the event loop stays free while it waits for
+    the loop lock; raises the action's error."""
+    return await asyncio.to_thread(run_action, settings.config_path, owner, action, values)
+
+
+def _definition(action: str) -> ToolDefinition:
+    spec = ACTIONS[action]
+    return ToolDefinition(
+        name=tool_name(action),
+        version=TOOL_VERSION,
+        description=f"khai-cv {action}: {spec.help}",
+        input_schema=_input_schema(spec),
+    )
+
+
+def _input_schema(action: Action) -> dict[str, Any]:
+    """The tool's JSON schema: the action's parameters, without the plan runtime's own."""
+    params = [param for param in action.params if not param.internal]
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [param.name for param in params if param.required],
+        "properties": {param.name: _property(param) for param in params},
+    }
+
+
+def _property(param: Param) -> dict[str, Any]:
+    if param.kind is Kind.JSON:
+        schema: dict[str, Any] = {"type": "object"}
+    elif param.kind is Kind.INTEGER:
+        schema = {"type": "integer", "minimum": 1}
+    elif param.choices:
+        schema = {"type": "string", "enum": list(param.choices)}
+    else:
+        schema = dict(TEXT_SCHEMA)
+    return {**schema, "description": param.help}
