@@ -526,8 +526,12 @@ class ErrorCode(Name):
     BUDGET_EXCEEDED = "budget_exceeded"
     CANCELLED = "cancelled"  # a Job stopped at a safe point: its cancel file (container contract)
     CATALOG_CHANGED = "catalog_changed"
+    CHECKSUM_MISMATCH = "checksum_mismatch"  # a downloaded model file differs from what its source listed
     DATASET = "dataset"
+    DATASET_ABSOLUTE_LINK = "dataset_absolute_link"  # a dataset symlink by absolute path: broken once mounted
+    DATASET_OUTSIDE_STORES = "dataset_outside_stores"  # a dataset path outside the site's data store
     DEADLINE_PASSED = "deadline_passed"  # a Job stopped at a safe point: its deadline passed
+    DISK_FULL = "disk_full"
     DUPLICATE_EXPERIMENT = "duplicate_experiment"
     DUPLICATE_METHOD = "duplicate_method"
     EXPERIMENTAL_SPACE = "experimental_space"
@@ -549,12 +553,14 @@ class ErrorCode(Name):
     INVALID_WORKFLOW = "invalid_workflow"
     MISSING_DATASETS = "missing_datasets"
     MISSING_DEPLOYMENT = "missing_deployment"
+    MODEL_SOURCE_MISSING = "model_source_missing"  # a model needs files no catalog source provides
     MODEL_NOT_IN_IMAGE = "model_not_in_image"
     NO_IMAGES = "no_images"
     NO_MODEL_GEAR = "no_model_gear"
     NOT_AVAILABLE = "not_available"
     NOT_IMPLEMENTED = "not_implemented"
     OP_FAILED = "op_failed"
+    PATH_OUTSIDE_STORES = "path_outside_stores"  # a Job names a host path no container mount holds
     PIN_MISMATCH = "pin_mismatch"
     PROBE_ON_TARGET = "probe_on_target"
     ROLE_OVERLAP = "role_overlap"
@@ -569,6 +575,7 @@ class ErrorCode(Name):
     UNKNOWN_TASK = "unknown_task"
     UNKNOWN_TOOL = "unknown_tool"
     UNKNOWN_WORKFLOW = "unknown_workflow"
+    UNSUPPORTED_STORE = "unsupported_store"  # a store backend this release does not run
     UNREACHABLE = "unreachable"
     UNSUPPORTED_OPERATION = "unsupported_operation"
     UNSUPPORTED_SPACE = "unsupported_space"

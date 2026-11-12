@@ -57,6 +57,42 @@ network_policies:
       # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
       - path: /usr/local/bin/python3.*
 
+  # Teacher weights the harness downloads into the models store when a plan is approved
+  # (khai.integrations model_sources), with NGC_API_KEY / HF_TOKEN from .env. Downloads follow
+  # redirects to the providers' file hosts, listed here too.
+  model_sources:
+    name: model_sources
+    endpoints:
+      # NGC: catalog API, token exchange, and the model file hosts it redirects to
+      - host: api.ngc.nvidia.com
+        port: 443
+        tls: skip
+      - host: authn.nvidia.com
+        port: 443
+        tls: skip
+      - host: files.ngc.nvidia.com
+        port: 443
+        tls: skip
+      - host: xfiles.ngc.nvidia.com
+        port: 443
+        tls: skip
+      # Hugging Face: Hub API and the LFS / Xet file hosts it redirects to
+      - host: huggingface.co
+        port: 443
+        tls: skip
+      - host: cdn-lfs.huggingface.co
+        port: 443
+        tls: skip
+      - host: cdn-lfs-us-1.hf.co
+        port: 443
+        tls: skip
+      - host: cas-bridge.xethub.hf.co
+        port: 443
+        tls: skip
+    binaries:
+      # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3.*
+
   s3_endpoint:
     name: s3_endpoint
     endpoints:

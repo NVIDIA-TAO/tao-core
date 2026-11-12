@@ -12,7 +12,7 @@ operation container (contract). The job names the operation, checkpoint, configu
 (``khai.op.tasks.<category>.<name>.evaluation``).
 """
 
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from pydantic import Field, model_validator
 
@@ -148,6 +148,37 @@ class Requirements(Document):
     modules: list[str]
 
 
+# Where model files come from: ``ngc://<org>/[<team>/]<model>:<version>`` or ``hf://<org>/<repo>@<revision>``.
+SOURCE_PATTERN = (
+    r"^(ngc://[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*){1,2}:[A-Za-z0-9][A-Za-z0-9._-]*"
+    r"|hf://[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._/-]*)$"
+)
+SourceUri = Annotated[str, Field(pattern=SOURCE_PATTERN)]
+ConfigKey = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")]
+
+
+class WeightSources(Document):
+    """Base weights per variant: the host downloads the ``variant`` key's source into the ``config`` key."""
+
+    config: ConfigKey
+    variant: ConfigKey
+    variants: dict[str, SourceUri] = Field(min_length=1)
+
+
+class CheckpointSource(Document):
+    """A model's starting checkpoint: a source and, when it holds several files, the checkpoint's."""
+
+    source: SourceUri
+    file: Optional[Text] = None
+
+
+class ModelSources(Document):
+    """Where a model's files come from: base weights per variant and starting checkpoint (both optional)."""
+
+    weights: Optional[WeightSources] = None
+    checkpoint: Optional[CheckpointSource] = None
+
+
 class ModelMetadata(Document):
     """Selection facts and worker registration, without runtime defaults or configuration schemas."""
 
@@ -172,6 +203,7 @@ class ModelMetadata(Document):
     roles: Optional[list[PackRole]] = None
     supports_epochs: Optional[bool] = None  # train() honors the job's per-experiment epochs
     license: Optional[str] = None
+    sources: Optional[ModelSources] = None  # where its base weights and starting checkpoint come from
 
     @model_validator(mode="after")
     def _no_repeats(self):

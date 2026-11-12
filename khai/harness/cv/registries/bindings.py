@@ -34,6 +34,7 @@ from khai.harness.cv.registries.models import (
     ModelSpec,
     source_files,
 )
+from khai.harness.cv.schema import merged
 
 # A binding id has the canonical identifier form of an experiment id (the experiment that names the
 # binding).
@@ -73,6 +74,43 @@ class HostBinding:
     digest: str
     checkpoint: Mapping[str, Any] | None = None
     priority: float | None = None
+
+
+def starting_checkpoint(host: HostBinding) -> dict[str, Any] | None:
+    """Where a teacher starts: the site's checkpoint, else its catalog checkpoint source, else None."""
+    if host.checkpoint is not None:
+        return dict(host.checkpoint)
+    source = host.binding.spec.sources.get("checkpoint")
+    return dict(source) if source else None
+
+
+def weight_source(host: HostBinding, overrides: Mapping[str, Any] | None = None) -> tuple[str, str] | None:
+    """The ``sources.weights`` URI of the variant a session runs (binding config with ``overrides`` over
+    it) and the config key for its folder; None when there are none or the config already names a folder.
+    """
+    weights = host.binding.spec.sources.get("weights")
+    if not weights:
+        return None
+    config = merged(host.binding.config, overrides or {})
+    if config_value(config, weights["config"]):
+        return None
+    variant = config_value(config, weights["variant"])
+    if variant not in weights["variants"]:
+        fail(
+            ErrorCode.MODEL_SOURCE_MISSING,
+            f"Model {host.binding.model} declares no weight source for variant {variant!r}",
+        )
+    return weights["variants"][variant], weights["config"]
+
+
+def config_value(config: Mapping[str, Any], key: str) -> Any:
+    """The value at a dotted ``key`` of a configuration, or None."""
+    value: Any = config
+    for part in key.split("."):
+        if not isinstance(value, Mapping):
+            return None
+        value = value.get(part)
+    return value
 
 
 def _binding_id(value: dict[str, Any], taken: Mapping[str, HostBinding]) -> str:

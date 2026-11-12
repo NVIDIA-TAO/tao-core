@@ -4,7 +4,7 @@
 """Durable compute coordination through independently configured target plugins."""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +16,7 @@ from khai.core.contracts.compute_projects import (
     ProjectKey,
     ProjectSnapshot,
     ProjectSpec,
+    ProjectState,
     project_key,
 )
 from khai.core.contracts.jobs import (
@@ -41,6 +42,10 @@ from khai.integrations.compute.delivery import (
 )
 from khai.integrations.compute.journal import JobEntry, JobJournal, SubmissionState
 from khai.integrations.compute.projects import ProjectEntry, ProjectJournal
+
+_PROJECT_READY = (ProjectState.READY, ProjectState.RUNNING)
+_PROJECT_PREPARING = (ProjectState.STARTING, ProjectState.PULLING)
+MAX_DISPATCH_DELAY_SECONDS = 30.0
 
 
 class ComputeController:
@@ -179,6 +184,119 @@ class ComputeController:
             return entry.snapshot
         return await self._project_observe(handle, await plugin.get_project(handle))
 
+    # --- Project generations: a closed Project never reopens, so a key whose Project ended runs its
+    # later Jobs in the next generation, ``<project_id>.<n>``; a Job in generation n > 1 has the
+    # submission key ``<submission key>.g<n>``.
+
+    async def start_job(
+        self,
+        project: ProjectSpec,
+        job: JobSpec,
+        *,
+        ready_seconds: float,
+        submit_seconds: float,
+        poll_seconds: float,
+    ) -> JobHandle:
+        """Run ``job`` in the open generation of ``project`` (the next one when the latest ended):
+        prepared, awaited until ready (``wait_project_ready``) and submitted while the worker is busy
+        (``submit_when_dispatched``). ``job``'s key names ``project``'s base Project id."""
+        generations = await self._generations(project.key)
+        number = len(generations) or 1
+        if generations and (await self.get_project(generations[-1])).state.terminal:
+            number += 1
+        handle = await self.prepare_project(replace(project, key=_generation(project.key, number)))
+        await self.wait_project_ready(handle, timeout_seconds=ready_seconds, poll_seconds=poll_seconds)
+        key, submission_key = _in_generation(job.key, job.submission_key, number)
+        return await self.submit_when_dispatched(
+            replace(job, key=key, submission_key=submission_key),
+            timeout_seconds=submit_seconds,
+            poll_seconds=poll_seconds,
+        )
+
+    async def find_job(self, key: JobKey, submission_key: str) -> JobHandle | None:
+        """The accepted Job of a base ``key`` in its newest generation that has it (``lookup``); None
+        when none accepted it; ``job_submission_unknown`` when acceptance is not confirmed."""
+        for number in range(len(await self._generations(project_key(key))), 0, -1):
+            if (handle := await self.lookup(*_in_generation(key, submission_key, number))) is not None:
+                return handle
+        return None
+
+    async def cancel_generations(self, key: ProjectKey) -> None:
+        """Cancel every generation of a base Project ``key`` that has not ended."""
+        for handle in await self._generations(key):
+            await self.cancel_project(handle)
+
+    async def close_plan(self, plan_id: str) -> None:
+        """Close the plan's Projects that have not ended; one still running a Job is cancelled."""
+        for handle in await self._open_plan_projects(plan_id):
+            try:
+                await self.close_project(handle)
+            except ConflictError as error:
+                if error.code != "project_has_active_job":
+                    raise
+                await self.cancel_project(handle)
+
+    async def cancel_plan(self, plan_id: str) -> None:
+        """Cancel the plan's Projects that have not ended, a running Job included."""
+        for handle in await self._open_plan_projects(plan_id):
+            await self.cancel_project(handle)
+
+    async def _generations(self, key: ProjectKey) -> list[ProjectHandle]:
+        """The prepared generations of a base Project ``key``, first generation first."""
+        handles: list[ProjectHandle] = []
+        while (handle := await self.lookup_project(_generation(key, len(handles) + 1))) is not None:
+            handles.append(handle)
+        return handles
+
+    async def _open_plan_projects(self, plan_id: str) -> list[ProjectHandle]:
+        entries = await asyncio.to_thread(self.projects.entries)
+        handles = sorted(
+            (entry.handle for entry in entries if entry.handle.key.scope == self.scope),
+            key=lambda handle: (handle.key.project_id, handle.key.target_id),
+        )
+        handles = [handle for handle in handles if handle.key.plan_id == plan_id]
+        return [handle for handle in handles if not (await self.get_project(handle)).state.terminal]
+
+    async def wait_project_ready(
+        self,
+        handle: ProjectHandle,
+        *,
+        timeout_seconds: float,
+        poll_seconds: float,
+        on_state: Callable[[ProjectState], None] | None = None,
+    ) -> ProjectSnapshot:
+        """Poll the Project until it is ready or running; ``on_state`` sees each new state.
+
+        ``project_not_ready`` (details ``state`` and ``error``) when it ends or fails while
+        preparing; ``project_ready_timeout`` (retryable) past ``timeout_seconds``.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        reported = None
+        while True:
+            snapshot = await self.get_project(handle)
+            if snapshot.state is not reported:
+                reported = snapshot.state
+                if on_state is not None:
+                    on_state(snapshot.state)
+            if snapshot.state in _PROJECT_READY:
+                return snapshot
+            if snapshot.state not in _PROJECT_PREPARING:
+                cause = snapshot.error.code if snapshot.error is not None else "-"
+                raise ProviderError(
+                    "project_not_ready",
+                    f"Project {handle.key.project_id} did not become ready"
+                    f" ({snapshot.state.value}: {cause})",
+                    {"state": snapshot.state.value, "error": cause},
+                )
+            if loop.time() >= deadline:
+                raise ProviderError(
+                    "project_ready_timeout",
+                    f"Project {handle.key.project_id} was not ready in time",
+                    retryable=True,
+                )
+            await asyncio.sleep(poll_seconds)
+
     async def close_project(self, handle: ProjectHandle) -> ProjectSnapshot:
         if not isinstance(handle, ProjectHandle):
             raise ValidationError("invalid_project_handle", "Expected a validated ProjectHandle")
@@ -275,6 +393,27 @@ class ComputeController:
         plugin = self._plugin(spec.key)
         async with self._submission_lock(job_handle(spec)):
             return await self._submit(spec, plugin)
+
+    async def submit_when_dispatched(
+        self, spec: JobSpec, *, timeout_seconds: float, poll_seconds: float
+    ) -> JobHandle:
+        """``submit``, asked again while the request was provably not dispatched (worker busy, not
+        ready or not connected), waiting ``poll_seconds`` doubled each time up to
+        ``MAX_DISPATCH_DELAY_SECONDS``, until ``timeout_seconds``; any other error is raised at once."""
+        loop = asyncio.get_running_loop()
+        deadline, delay = loop.time() + timeout_seconds, poll_seconds
+        while True:
+            try:
+                return await self.submit(spec)
+            except KhaiError as error:
+                not_dispatched = isinstance(error, (RequestNotSentError, RequestNotAdmittedError)) or (
+                    error.info.retryable
+                    and error.info.details.get("request_admission") == "not_dispatched"
+                )
+                if not not_dispatched or loop.time() + delay > deadline:
+                    raise
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, MAX_DISPATCH_DELAY_SECONDS)
 
     async def _submit(self, spec: JobSpec, plugin: ComputePort) -> JobHandle:
         existing = await asyncio.to_thread(self.journal.lookup, spec.key, spec.submission_key)
@@ -484,3 +623,15 @@ class ComputeController:
         if size > max_bytes or len(logs.text.splitlines()) > tail:
             raise ProviderError("worker_log_limit", "Worker exceeded the requested log limit")
         return logs
+
+
+def _generation(key: ProjectKey, number: int) -> ProjectKey:
+    return replace(key, project_id=f"{key.project_id}.{number}")
+
+
+def _in_generation(key: JobKey, submission_key: str, number: int) -> tuple[JobKey, str]:
+    """A Job's key and submission key in generation ``number`` of its base Project."""
+    execution = replace(key.execution, project_id=f"{key.execution.project_id}.{number}")
+    return replace(key, execution=execution), (
+        submission_key if number == 1 else f"{submission_key}.g{number}"
+    )

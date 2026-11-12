@@ -713,7 +713,7 @@ class Runner:
         # alongside the next round's.
         if self.operations is not None:
             for job in self.operations.jobs(run["id"], key):
-                status = self.operations.client.ports.execution.status(job)
+                status = self.operations.client.compute.status(job)
                 if status is not None and not status.state.terminal:
                     return False
         run["failed_rounds"] = run.get("failed_rounds", 0) + 1

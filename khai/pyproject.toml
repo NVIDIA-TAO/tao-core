@@ -89,8 +89,8 @@ testpaths = ["tests"]
 pythonpath = ["tests/apps", "tests/harness", "tests/harness/unit", "tests/op", "tests/system"]
 addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers"]
 markers = [
-    "integration: spawns khai-op processes (seconds, not milliseconds)",
-    "gpu: needs a CUDA GPU (skipped without one; run on a GPU machine)",
+    "integration: runs real Jobs through ComputeController (seconds, not milliseconds)",
+    "gpu: needs a CUDA GPU on the test worker (skipped without one; run on a GPU machine)",
 ]
 
 [tool.coverage.run]

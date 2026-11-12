@@ -11,6 +11,12 @@
 # on KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT, for GPU workers. Inside the sandbox
 # the listener binds 0.0.0.0, because the forward is its only way in and a host address such as
 # 10.0.0.5 does not exist there.
+#
+# KHAI_SANDBOX_MOUNTS (optional): comma-separated absolute host folders bind-mounted into the
+# sandbox at the same path (append :ro for read-only), for gear-session Jobs on a worker of this machine, where
+# the gateway and the worker must see the same folders. It needs the OpenShell gateway to allow
+# host bind mounts (README, "Gear-session Jobs under OpenShell") and the sandbox policy to allow
+# the folders.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -64,8 +70,33 @@ delete_sandbox() {
   openshell sandbox delete "$SANDBOX_NAME"
 }
 
+# mount_args ARRAY: append --driver-config-json binding each KHAI_SANDBOX_MOUNTS folder at its
+# own path; nothing when the setting is empty.
+mount_args() {
+  local -n arguments=$1
+  local entry path read_only mounts="" entries=()
+  IFS=, read -r -a entries <<<"${SETTINGS[KHAI_SANDBOX_MOUNTS]:-}"
+  for entry in "${entries[@]}"; do
+    [ -n "$entry" ] || continue
+    path=${entry%:ro}
+    read_only=false
+    [ "$path" = "$entry" ] || read_only=true
+    case "$path" in
+      /*) ;;
+      *) fail "KHAI_SANDBOX_MOUNTS: $path is not an absolute host path" ;;
+    esac
+    case "$path" in
+      *[\"\\]*) fail "KHAI_SANDBOX_MOUNTS: $path contains a quote or backslash" ;;
+    esac
+    mounts+="${mounts:+,}{\"type\":\"bind\",\"source\":\"$path\",\"target\":\"$path\",\"read_only\":$read_only}"
+  done
+  if [ -n "$mounts" ]; then
+    arguments+=(--driver-config-json "{\"docker\":{\"mounts\":[$mounts]}}")
+  fi
+}
+
 cmd_create() {
-  local env_arguments=()
+  local env_arguments=() mount_arguments=()
   require_image
   [ -f "$POLICY_FILE" ] || fail "policy file $POLICY_FILE not found"
   if sandbox_exists; then
@@ -74,10 +105,12 @@ cmd_create() {
   fi
   SETTINGS[KHAI_WORKER_LISTENER_ADDRESS]=$SANDBOX_LISTENER_ADDRESS
   gateway_env_args env_arguments
+  mount_args mount_arguments
   openshell sandbox create \
     --name "$SANDBOX_NAME" \
     --from "$IMAGE_TAG" \
     --policy "$POLICY_FILE" \
+    "${mount_arguments[@]}" \
     "${env_arguments[@]}" \
     --detach \
     -- uv run --no-sync khai gateway serve

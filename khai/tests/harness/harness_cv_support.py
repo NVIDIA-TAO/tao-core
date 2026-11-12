@@ -12,7 +12,6 @@ bumps the generation, and a trained checkpoint predicts the annotation exactly (
 """
 
 import json
-import os
 from pathlib import Path
 
 from khai.core.cv.defaults import load as load_defaults
@@ -26,15 +25,11 @@ from khai.harness.cv.registries.workflows import (
 )
 from khai.harness.cv.runner import Runner, default_registry, register_model
 from khai.harness.cv.runner.engine import RunnerOptions
-from khai.harness.cv.runner.local import local_ports
 from khai.harness.cv.runner.operations import (
     OperationClient,
-    OperationPorts,
     RevisionOperations,
 )
 from khai.harness.cv.runner.workspace import WorkspaceProviders
-
-KHAI_OP = os.environ.get("KHAI_OP", "")
 
 SIMPLE = {
     "type": "object",
@@ -45,7 +40,6 @@ SIMPLE = {
 POLICY = {"embedding_space": "fixture-v1", "top_k": 2, "max_samples": 1, "similarity_threshold": 0.9}
 # A 2x2 annotation whose uncompressed RLE (column-major) excludes pixel (0, 0).
 REGION = {"mask": {"size": [2, 2], "counts": [1, 3]}}
-EXECUTION_DIR = "execution"  # <root>/execution: the local Jobs of a fixture
 TEST_PLAN, TEST_REVISION = "plan_test", 1
 # Local Jobs answer in milliseconds: poll often.
 LOCAL_OVERRIDES = {"execution": {"poll_s": 0.02}, "runner": {"engine": {"process_poll_s": 0.02}}}
@@ -114,21 +108,20 @@ def local_defaults():
     return load_defaults(LOCAL_OVERRIDES)
 
 
-def revision_operations(providers: WorkspaceProviders, ports: OperationPorts, identity):
+def revision_operations(providers: WorkspaceProviders, compute, identity):
     """The runner's Jobs for one plan revision ``identity`` (``(plan_id, revision)``) over
     ``providers``' cache."""
-    return RevisionOperations(OperationClient(ports, providers, local_defaults()), *identity)
+    return RevisionOperations(OperationClient(compute, providers, local_defaults()), *identity)
 
 
 def deft_runner(registry, root):
-    """A Runner on local providers under ``root`` whose Jobs would run as local khai-op processes
-    (``<root>/execution``); the default tier's tests never submit one."""
+    """A Runner on local providers under ``root`` with no compute: the default tier's tests never
+    submit a Job (the system tier runs them through ComputeController)."""
     providers = WorkspaceProviders(root, defaults=local_defaults())
-    ports = local_ports(Path(root) / EXECUTION_DIR, [KHAI_OP])
     return Runner(
         registry,
         providers,
-        RunnerOptions(operations=revision_operations(providers, ports, (TEST_PLAN, TEST_REVISION))),
+        RunnerOptions(operations=revision_operations(providers, None, (TEST_PLAN, TEST_REVISION))),
     )
 
 

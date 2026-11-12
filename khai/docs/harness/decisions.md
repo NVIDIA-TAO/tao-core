@@ -301,9 +301,9 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   "scripted"`, the default) run the loop end to end for tests, the demo and the mock setups; there
   the Model Gear is `UnavailableModelGear` (it fails every request with a reason) unless the
   scenario scripts it.
-- **Gear Jobs run locally.** The gear sessions run their Jobs as `khai-op` processes on the host
-  (`runner.local`); there is no ExecutionPort to a compute cluster yet, and the site's checkpoints
-  must already be in the session root's artifact cache. A run verifies the artifacts its graph
+- **Gear Jobs run only through ComputeController.** The gear sessions never start a process for a
+  Job: each runs in a compute Project on a GPU worker (`cv/runner/operations.py`); a process
+  composed without the compute backend refuses with `compute_backend_unavailable`. A run verifies the artifacts its graph
   references, each distinct reference once; a file verified before is hashed again only when its
   size or modification time changed. A session's driver is a thread of the
   process that polls it; after a restart the next `status` resumes it.

@@ -1,0 +1,113 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The site's stores (``cv/stores.py``) and the container path rewrite of a Job request."""
+
+import json
+from pathlib import PurePosixPath
+
+import pytest
+
+from khai.core.cv.defaults import load as load_cv_defaults
+from khai.core.errors import ValidationError
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.loop.session import load_site
+from khai.harness.cv.planner.feasibility import dataset_location_issues
+from khai.harness.cv.stores import ContainerPaths, Stores
+
+ROOTS = load_cv_defaults()["packs"]["container"]["roots"]
+
+
+def local(root):
+    return {"backend": "local", "root": str(root)}
+
+
+def codes_and_paths(issues):
+    return [(issue["code"], issue["path"]) for issue in issues]
+
+
+def test_relative_roots_resolve_against_the_site_folder(tmp_path):
+    stores = Stores.load({"data": local("datasets"), "models": local("models")}, tmp_path)
+    assert (stores.data, stores.models) == (tmp_path / "datasets", tmp_path / "models")
+
+
+def test_a_store_backend_this_release_does_not_run_is_refused(tmp_path):
+    with pytest.raises(ValidationError) as raised:
+        Stores.load({"data": {"backend": "s3", "bucket": "b"}, "models": local("m")}, tmp_path)
+    assert raised.value.code == "unsupported_store"
+
+
+def test_the_site_file_declares_its_stores(tmp_path):
+    site = tmp_path / "site.json"
+    site.write_text(
+        json.dumps({"bindings": [], "stores": {"data": local("d"), "models": local("m"), "sources": {}}})
+    )
+    assert load_site(site).stores == Stores(tmp_path / "d", tmp_path / "m", {})
+    site.write_text(json.dumps({"bindings": []}))
+    assert load_site(site).stores is None
+
+
+def test_a_dataset_must_sit_under_the_data_store(tmp_path):
+    context = CvContext(bindings={}, stores=Stores(tmp_path / "d", tmp_path / "m"))
+    data = {
+        "proxy": str(tmp_path / "d" / "pas" / "proxy"),
+        "benchmark": {"uri": f"file://{tmp_path}/elsewhere", "sealed": True},
+        "mining_pool": {"local": str(tmp_path / "d" / "../outside")},
+    }
+    assert codes_and_paths(dataset_location_issues(context, data)) == [
+        ("dataset_outside_stores", ["data", "benchmark", "uri"]),
+        ("dataset_outside_stores", ["data", "mining_pool", "local"]),
+    ]
+    assert dataset_location_issues(CvContext(bindings={}), data) == []
+
+
+def test_store_paths_are_rewritten_to_the_container_roots_and_references_kept(tmp_path):
+    paths = ContainerPaths.of(Stores(tmp_path / "d", tmp_path / "m"), ROOTS)
+    ref = {"schema": "model-checkpoint", "sha256": "a" * 64, "uri": f"file://{tmp_path}/objects/a"}
+    job = {
+        "payload": {
+            "options": {"location": f"{tmp_path}/d/pas/proxy", "role": "proxy"},
+            "config": {"model": {"snapshot": f"{tmp_path}/m/hf/google/siglip/abc"}},
+            "inputs": [ref],
+            "output": ".",
+            "already": "/khai/data/pas",
+        }
+    }
+    payload = paths.translate(job)["payload"]
+    assert payload["options"] == {"location": "/khai/data/pas/proxy", "role": "proxy"}
+    assert payload["config"]["model"]["snapshot"] == "/khai/models/hf/google/siglip/abc"
+    assert payload["inputs"] == [ref]
+    assert (payload["output"], payload["already"]) == (".", "/khai/data/pas")
+    assert [(m.target, m.read_only) for m in paths.mounts] == [
+        ("/khai/data", True),
+        ("/khai/models", True),
+    ]
+
+
+def test_a_host_path_outside_every_store_is_refused(tmp_path):
+    with pytest.raises(ValidationError) as raised:
+        ContainerPaths.of(Stores(tmp_path / "d", tmp_path / "m"), ROOTS).translate({"location": "/home/x"})
+    assert raised.value.code == "path_outside_stores"
+
+
+def test_a_dataset_with_an_absolute_symlink_is_reported_and_a_relative_one_is_not(tmp_path):
+    data = tmp_path / "d"
+    (data / "raw" / "val").mkdir(parents=True)
+    (data / "pas" / "proxy").mkdir(parents=True)
+    (data / "pas" / "proxy" / "images").symlink_to(data / "raw" / "val")
+    (data / "pas" / "pool").mkdir()
+    (data / "pas" / "pool" / "images").symlink_to("../../raw/val")
+    context = CvContext(bindings={}, stores=Stores(data, tmp_path / "m"))
+    data_paths = {"proxy": str(data / "pas" / "proxy"), "mining_pool": str(data / "pas" / "pool")}
+    assert codes_and_paths(dataset_location_issues(context, data_paths)) == [
+        ("dataset_absolute_link", ["data", "proxy"])
+    ]
+
+
+def test_research_pack_folders_are_mounted_read_only_and_host_paths_are_matched_first(tmp_path):
+    stores = Stores(PurePosixPath("/khai/data/datasets"), tmp_path / "m")
+    paths = ContainerPaths.of(stores, ROOTS, ("/opt/packs/mypack", "siglip2-pas"))
+    (pack,) = [mount for mount in paths.mounts if mount.source == "/opt/packs/mypack"]
+    assert pack.read_only and PurePosixPath(pack.target).parent == PurePosixPath("/khai/packs")
+    assert paths.translate({"pack": "/opt/packs/mypack"}) == {"pack": str(pack.target)}
+    assert paths.translate({"x": "/khai/data/datasets/pas"}) == {"x": "/khai/data/pas"}

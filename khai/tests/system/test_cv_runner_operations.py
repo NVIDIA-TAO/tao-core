@@ -1,36 +1,34 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The runner's operation client (``runner.operations``) over the local backend (``runner.local``):
-idempotent submission, reconciliation after a restart, confirmed cancellation, timeouts, typed
-failures and what each Job stages. Real Jobs run ``KHAI_OP`` (the khai.op environment's khai-op)."""
+
+"""The runner's operation client (``runner.operations``) over the compute backend, every Job through
+ComputeController (``compute_jobs``): idempotent submission, reconciliation after a restart, confirmed
+cancellation, timeouts, typed failures and what each Job stages."""
 
 import json
-import os
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from cv_support import KHAI_OP, NO_KHAI_OP, local_defaults, mgd_datasets
+from compute_jobs import CV_IMAGE, NO_CV_IMAGE, ComputeJobs, sleeping
+from cv_support import local_defaults, mgd_datasets
 
 from khai.core.cv.container import INPUTS_DIR, JobState, Stage
 from khai.core.errors import KhaiError
 from khai.harness.cv.errors import RunCancelled
-from khai.harness.cv.runner.local import local_ports
 from khai.harness.cv.runner.operations import (
     DatasetOperations,
     Job,
     OperationClient,
     OperationFailed,
-    OperationPorts,
     OperationScope,
     Submission,
 )
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 
 SCOPE = OperationScope("plan_ops", 3, "run_ops", Stage.PLANNING)
-SLEEPER_PAYLOAD = {
+PROBE_PAYLOAD = {
     "contract_version": 1,
     "operation": "probe",
     "model": "",
@@ -38,87 +36,92 @@ SLEEPER_PAYLOAD = {
     "checkpoint": "",
     "config": {},
     "output": ".",
-    "options": {"uri": "/nowhere"},
+    "options": {"uri": "nowhere"},
 }
 
 
-def sleeper(marker):
-    """A ``khai-op`` stand-in whose Job writes its process id to ``marker`` and sleeps (a long GPU
-    operation that never reads its cancel file)."""
-    code = (
-        f"import os,time; from pathlib import Path; Path({str(marker)!r}).write_text(str(os.getpid())); "
-        "time.sleep(30)"
-    )
-    return [sys.executable, "-c", code]
-
-
 class Recording:
-    """An ExecutionPort that counts what it forwards; ``unreachable`` submits fail before reaching the
-    backend."""
+    """A site's Jobs, counting what it forwards; ``unreachable`` submits fail before reaching the
+    controller."""
 
-    def __init__(self, port, unreachable=0):
-        self.port, self.unreachable = port, unreachable
+    def __init__(self, site, unreachable=0):
+        self.site, self.unreachable = site, unreachable
         self.calls, self.requests = {"submit": 0, "status": 0}, []
 
-    def submit(self, job_id, job):
+    def submit(self, request):
         if self.unreachable:
             self.unreachable -= 1
-            raise ConnectionError("backend unreachable")
+            raise ConnectionError("controller unreachable")
         self.calls["submit"] += 1
-        self.requests.append(job)
-        return self.port.submit(job_id, job)
+        self.requests.append(request)
+        return self.site.submit(request)
 
-    def status(self, job_id):
+    def status(self, request):
         self.calls["status"] += 1
-        return self.port.status(job_id)
+        return self.site.status(request)
 
-    def result(self, job_id):
-        return self.port.result(job_id)
+    def stage(self, request, files):
+        return self.site.stage(request, files)
 
-    def cancel(self, job_id):
-        return self.port.cancel(job_id)
+    def outputs(self, request):
+        return self.site.outputs(request)
+
+    def cancel(self, request):
+        return self.site.cancel(request)
 
 
-class CancelWhen:
-    """Run control that requests a cancel once ``marker`` exists (the Job is running)."""
+class CancelWhenStarted:
+    """Run control that requests a cancel once a Job of ``compute`` marked itself started (it runs)."""
 
-    def __init__(self, marker):
-        self.marker = marker
+    def __init__(self, compute):
+        self.compute = compute
 
     def check_cancelled(self):
-        if self.marker.exists():
+        if any((folder / "started").exists() for folder in self.compute.job_folders()):
             raise RunCancelled("cancel_requested", "The run was asked to stop")
 
 
-@unittest.skipUnless(KHAI_OP, NO_KHAI_OP)
+@unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)
 class OperationClientTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
         self.providers = WorkspaceProviders(self.root / "state", defaults=local_defaults())
-        # Snapshot Jobs under state/execution
+        # Snapshot Jobs on the fixture's own worker
         self.datasets = mgd_datasets(self.providers, self.root / "data")
+        self.compute = None
 
     def tearDown(self):
         self.directory.cleanup()
 
     def ports(self, unreachable=0):
-        """A recording ExecutionPort over a new local backend (``<root>/execution``) and that
-        backend's files."""
-        local = local_ports(self.root / "execution", [KHAI_OP])
-        recording = Recording(local.execution, unreachable)
-        return recording, OperationPorts(recording, local.files)
+        """A new site's Jobs, recorded (on this test's worker and folders, as after a restart), twice:
+        the recording and the Jobs the client runs on."""
+        if self.compute is None:
+            self.compute = ComputeJobs(self.root)
+        recording = Recording(self.compute.new_site(), unreachable)
+        return recording, recording
 
-    def client(self, ports):
-        return OperationClient(ports, self.providers, local_defaults())
+    def client(self, site):
+        return OperationClient(site, self.providers, local_defaults())
 
     def jobs(self):
-        folder = self.root / "execution"
-        return sorted(folder.iterdir()) if folder.is_dir() else []
+        return self.compute.job_folders() if self.compute is not None else []
+
+    def sleeping(self):
+        """Jobs that sleep on the worker until cancelled, and their compute instance."""
+        compute = ComputeJobs(self.root, argv=sleeping())
+        return compute, compute.site
+
+    def assert_cancelled(self, ports, compute):
+        """The Job's cancel was confirmed and its Project's container stopped."""
+        intent = json.loads(next((self.providers.work / SCOPE.run_id / "operations").iterdir()).read_text())
+        self.assertEqual(ports.status(intent["request"]).state, JobState.CANCELLED)
+        self.assertEqual(compute.open_projects(SCOPE.plan_id), [])
 
     def profile_job(self):
         payload = {
-            **SLEEPER_PAYLOAD,
+            **PROBE_PAYLOAD,
             "operation": "profile",
             "options": {"dataset": self.datasets["proxy"]},
         }
@@ -135,9 +138,7 @@ class OperationClientTests(unittest.TestCase):
     def test_a_restart_reconciles_with_status_instead_of_resubmitting(self):
         first, ports = self.ports()
         submission = Submission(SCOPE, "planning.profile")
-        answer = (
-            self.client(ports).run(submission, self.profile_job()).document(self.providers.artifacts)
-        )
+        answer = self.client(ports).run(submission, self.profile_job()).document(self.providers.artifacts)
         self.assertEqual(len(list((self.providers.work / SCOPE.run_id / "operations").iterdir())), 1)
         restarted, ports = self.ports()  # a new process: a new backend over the same folders
         rerun = self.client(ports).run(submission, self.profile_job()).document(self.providers.artifacts)
@@ -196,36 +197,26 @@ class OperationClientTests(unittest.TestCase):
             self.assertFalse(staged & images, request["operation"])
 
     def test_cancel_ends_in_a_confirmed_terminal_state(self):
-        marker = self.root / "job.pid"
-        ports = local_ports(self.root / "sleeper", sleeper(marker))
+        compute, ports = self.sleeping()
         with self.assertRaises(RunCancelled):
             self.client(ports).run(
-                Submission(SCOPE, "run.sleep", control=CancelWhen(marker)), Job(SLEEPER_PAYLOAD)
+                Submission(SCOPE, "run.sleep", control=CancelWhenStarted(compute)), Job(PROBE_PAYLOAD)
             )
-        intent = json.loads(
-            next((self.providers.work / SCOPE.run_id / "operations").iterdir()).read_text()
-        )
-        self.assertEqual(ports.execution.status(intent["job_id"]).state, JobState.CANCELLED)  # confirmed
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int(marker.read_text()), 0)  # the worker process is gone
+        self.assert_cancelled(ports, compute)
 
     def test_a_cancel_reaches_a_staging_job_through_the_dataset_services(self):
-        marker = self.root / "job.pid"
-        ports = local_ports(self.root / "sleeper", sleeper(marker))
-        services = DatasetOperations(self.client(ports), SCOPE, CancelWhen(marker))
+        compute, ports = self.sleeping()
+        services = DatasetOperations(self.client(ports), SCOPE, CancelWhenStarted(compute))
         with self.assertRaises(RunCancelled):
-            services.probe("/data/somewhere")  # a staging Job, stopped by the session's cancel
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int(marker.read_text()), 0)  # the worker process is gone
+            services.probe(str(self.root / "somewhere"))  # a staging Job, stopped by the session's cancel
+        self.assert_cancelled(ports, compute)
 
     def test_a_job_past_its_timeout_is_cancelled_and_fails_retryably(self):
-        marker = self.root / "job.pid"
-        client = self.client(local_ports(self.root / "sleeper", sleeper(marker)))
+        compute, ports = self.sleeping()
         with self.assertRaises(OperationFailed) as raised:
-            client.run(Submission(SCOPE, "run.sleep"), Job(SLEEPER_PAYLOAD, (), timeout_s=0.5))
+            self.client(ports).run(Submission(SCOPE, "run.sleep"), Job(PROBE_PAYLOAD, (), timeout_s=5))
         self.assertTrue(raised.exception.info.retryable)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int(marker.read_text()), 0)
+        self.assert_cancelled(ports, compute)
 
     def test_a_failed_job_surfaces_the_workers_typed_error(self):
         _, ports = self.ports()
@@ -257,9 +248,7 @@ class OperationClientTests(unittest.TestCase):
                     services.snapshot(str(location), kind)  # not prepared yet: the same key later
                 shutil.copytree(self.root / "data" / "proxy", location, dirs_exist_ok=True)
                 if again:  # a later check sees the data (or code) now
-                    self.assertEqual(
-                        services.snapshot(str(location), kind)["profile"]["sample_count"], 2
-                    )
+                    self.assertEqual(services.snapshot(str(location), kind)["profile"]["sample_count"], 2)
                 else:  # a run's failed step stays failed on resume
                     with self.assertRaises(OperationFailed):
                         services.snapshot(str(location), kind)

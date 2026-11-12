@@ -627,3 +627,151 @@ def test_non_delivery_reset_after_project_stop_retires_the_new_reservation(setup
     assert entry.submission_attempt is None
     assert entry.snapshot.error.code == "job_not_submitted"
     assert asyncio.run(controller.get(entry.handle)).state is JobState.FAILED
+
+
+TIMINGS = {"ready_seconds": 5, "submit_seconds": 5, "poll_seconds": 0.01}
+
+
+def ended(plugin, handle):
+    """The worker reports the Project's container stopped."""
+    prior = plugin.snapshots[handle]
+    plugin.snapshots[handle] = replace(prior, state=ProjectState.CANCELLED, version=prior.version + 1)
+
+
+def test_a_job_starts_in_the_first_generation_and_is_found_there(setup):
+    controller, _, spec = setup
+    job = job_spec(spec)
+
+    async def scenario():
+        assert await controller.find_job(job.key, job.submission_key) is None
+        started = await controller.start_job(spec, job, **TIMINGS)
+        assert (started.key.execution.project_id, started.submission_key) == ("project.1", "submission")
+        assert await controller.find_job(job.key, job.submission_key) == started
+
+    asyncio.run(scenario())
+
+
+def test_after_its_project_ends_a_job_runs_in_the_next_generation_with_its_own_submission_key(setup):
+    controller, plugin, spec = setup
+    job = job_spec(spec)
+
+    async def scenario():
+        first = await controller.start_job(spec, job, **TIMINGS)
+        await controller.cancel_generations(spec.key)
+        ended(plugin, project_handle(replace(spec, key=replace(spec.key, project_id="project.1"))))
+        again = replace(job, key=replace(job.key, execution=replace(job.key.execution, job_id="job-2")))
+        second = await controller.start_job(spec, again, **TIMINGS)
+        assert (second.key.execution.project_id, second.submission_key) == ("project.2", "submission.g2")
+        assert await controller.find_job(job.key, job.submission_key) == first  # still found in gen 1
+
+    asyncio.run(scenario())
+
+
+def test_closing_and_cancelling_a_plan_stop_only_its_open_projects(setup):
+    controller, plugin, spec = setup
+    other_plan = replace(spec, key=replace(spec.key, plan_id="other-plan"))
+
+    async def scenario():
+        mine = await controller.prepare_project(spec)
+        theirs = await controller.prepare_project(other_plan)
+        await controller.close_plan("plan")
+        assert controller.projects.load(mine).stop_kind == "close"
+        assert controller.projects.load(theirs).stop_kind is None
+        await controller.cancel_plan("other-plan")
+        assert controller.projects.load(theirs).stop_kind == "cancel"
+
+    asyncio.run(scenario())
+
+
+def test_wait_project_ready_reports_each_state_until_ready(setup):
+    controller, plugin, spec = setup
+    seen = []
+
+    async def scenario():
+        handle = await controller.prepare_project(spec)
+        ready = plugin.snapshots[handle]
+        plugin.snapshots[handle] = replace(ready, state=ProjectState.STARTING, version=2)
+
+        async def become_ready():
+            await asyncio.sleep(0.05)
+            plugin.snapshots[handle] = replace(ready, state=ProjectState.READY, version=3)
+
+        task = asyncio.create_task(become_ready())
+        snapshot = await controller.wait_project_ready(
+            handle, timeout_seconds=5, poll_seconds=0.01, on_state=seen.append
+        )
+        await task
+        return snapshot
+
+    assert asyncio.run(scenario()).state is ProjectState.READY
+    assert seen == [ProjectState.STARTING, ProjectState.READY]
+
+
+def test_wait_project_ready_fails_for_an_ended_project_and_times_out_while_preparing(setup):
+    controller, plugin, spec = setup
+
+    async def scenario():
+        handle = await controller.prepare_project(spec)
+        ready = plugin.snapshots[handle]
+        plugin.snapshots[handle] = replace(ready, state=ProjectState.STARTING, version=2)
+        with pytest.raises(ProviderError) as timeout:
+            await controller.wait_project_ready(handle, timeout_seconds=0.05, poll_seconds=0.01)
+        assert (timeout.value.code, timeout.value.info.retryable) == ("project_ready_timeout", True)
+        await controller.cancel_project(handle)
+        with pytest.raises(ProviderError) as ended:
+            await controller.wait_project_ready(handle, timeout_seconds=5, poll_seconds=0.01)
+        return ended.value
+
+    error = asyncio.run(scenario())
+    assert error.code == "project_not_ready"
+    assert error.info.details == {"state": "stop_requested", "error": "-"}
+
+
+def test_submit_when_dispatched_asks_again_only_while_the_request_was_not_sent(setup, monkeypatch):
+    from khai.integrations.compute.delivery import RequestNotSentError
+
+    controller, plugin, spec = setup
+    accept = plugin.submit
+    refusals = [RequestNotSentError("worker_busy", "busy")] * 2
+
+    async def busy_then_accept(job):
+        if refusals:
+            raise refusals.pop()
+        return await accept(job)
+
+    monkeypatch.setattr(plugin, "submit", busy_then_accept)
+    job = job_spec(spec)
+
+    async def scenario():
+        await controller.prepare_project(spec)
+        return await controller.submit_when_dispatched(job, timeout_seconds=5, poll_seconds=0.01)
+
+    assert asyncio.run(scenario()) == job_handle(job)
+    assert refusals == []
+
+
+def test_submit_when_dispatched_raises_other_errors_and_gives_up_at_its_deadline(setup, monkeypatch):
+    from khai.integrations.compute.delivery import RequestNotSentError
+
+    controller, plugin, spec = setup
+    job = job_spec(spec)
+
+    async def refuse(job):
+        raise RequestNotSentError("worker_busy", "busy")
+
+    async def scenario():
+        await controller.prepare_project(spec)
+        monkeypatch.setattr(plugin, "submit", refuse)
+        with pytest.raises(RequestNotSentError):
+            await controller.submit_when_dispatched(job, timeout_seconds=0.05, poll_seconds=0.01)
+        rejected = ProviderError("bad_image", "no", {"job_admission": "rejected"})
+
+        async def reject(job):
+            raise rejected
+
+        monkeypatch.setattr(plugin, "submit", reject)
+        with pytest.raises(ProviderError) as raised:
+            await controller.submit_when_dispatched(job, timeout_seconds=5, poll_seconds=0.01)
+        return raised.value
+
+    assert asyncio.run(scenario()).code == "bad_image"

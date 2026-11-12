@@ -7,6 +7,7 @@ The stubs record their arguments instead of building images or creating sandboxe
 check the answers → .env → commands path, not Docker or OpenShell themselves.
 """
 
+import json
 import os
 import shutil
 import stat
@@ -160,6 +161,39 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(forwards, ["127.0.0.1:8650", "10.1.2.3:2333"])
         self.assertEqual(self.calls("uv"), [])
         self.assertIn("scripts/sandbox.sh", result.stdout)
+
+    def test_sandbox_mounts_become_same_path_bind_mounts_and_stay_out_of_the_gateway(self):
+        self.install_stubs()
+        self.assertEqual(self.onboard("y", API_KEY, "gpt-test", "", "", "", "", "", "", "n").returncode, 0)
+        with (self.root / ".env").open("a", encoding="utf-8") as env:
+            env.write("KHAI_SANDBOX_MOUNTS=/srv/khai,/srv/mirror:ro\n")
+        self.log.unlink()
+
+        result = subprocess.run(
+            ["bash", str(self.root / "scripts/sandbox.sh"), "create"],
+            capture_output=True,
+            check=False,
+            text=True,
+            env={"PATH": str(self.bin), "HOME": str(self.home), "STUB_LOG": str(self.log)},
+            timeout=30,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = next(call for call in self.calls("openshell") if call[:2] == ["sandbox", "create"])
+        config = json.loads(create[create.index("--driver-config-json") + 1])
+        self.assertEqual(
+            config,
+            {
+                "docker": {
+                    "mounts": [
+                        {"type": "bind", "source": "/srv/khai", "target": "/srv/khai", "read_only": False},
+                        {"type": "bind", "source": "/srv/mirror", "target": "/srv/mirror", "read_only": True},
+                    ]
+                }
+            },
+        )
+        passed = [create[index + 1] for index, word in enumerate(create) if word == "--env"]
+        self.assertFalse([value for value in passed if value.startswith("KHAI_SANDBOX_MOUNTS=")])
 
     def test_running_again_offers_the_current_settings_and_keeps_a_backup(self):
         self.install_stubs(openshell=False)

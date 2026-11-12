@@ -18,7 +18,7 @@ call runs the action as a function call in this process (``run_action``), on a w
 
 import asyncio
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -120,7 +120,8 @@ class KhaiCvToolSettings:
     agent run, ``max_tool_calls`` its tool calls, and ``tool_timeout_seconds`` is each tool call's
     deadline (``cv_agent`` runs a whole CV agent within it). A chat turn lasts at most
     ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
-    supervisor run at most ``run_timeout_seconds``.
+    supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
+    ``model_store`` are the composition root's injected providers, not settings.
     """
 
     config_path: Path
@@ -130,6 +131,8 @@ class KhaiCvToolSettings:
     run_timeout_seconds: float = DEFAULT_CV_RUN_TIMEOUT_SECONDS
     turn_timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SECONDS
     max_handoffs: int = DEFAULT_MAX_HANDOFFS
+    compute: Any = field(default=None, compare=False, repr=False)
+    model_store: Any = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         for name in ("max_tool_rounds", "max_tool_calls"):
@@ -252,7 +255,8 @@ async def run_action_async(
 ) -> Any:
     """Run one khai.cv action on a worker thread, so the event loop stays free while it waits for
     the loop lock; raises the action's error."""
-    return await asyncio.to_thread(run_action, settings.config_path, owner, action, values)
+    providers = {"compute": settings.compute, "model_store": settings.model_store}
+    return await asyncio.to_thread(run_action, settings.config_path, owner, action, values, **providers)
 
 
 def _definition(action: str) -> ToolDefinition:

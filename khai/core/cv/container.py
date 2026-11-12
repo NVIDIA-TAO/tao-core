@@ -21,15 +21,15 @@ A Job's directory holds its request and everything it reports, so no other chann
 Exit 0 means ``result.json`` and ``manifest.json`` exist and are valid. The CV payload of a request is
 ``schema.PackJob`` (``payloads.OPERATION_TYPE``); the operations are ``vocab.Operation``.
 
-A host runs Jobs through an ``ExecutionPort`` (submit / status / result / cancel by Job id) and its
-``JobFiles`` (stage the inputs, read the outputs); an execution backend implements both.
+A host runs operation Jobs on a GPU worker through ComputeController (khai.harness
+``runner.operations``). ``ExecutionPort`` (submit / status / result / cancel by id) is what a plan's
+stages run through: the gear sessions.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntEnum
-from pathlib import Path
 from typing import Any, Literal, Optional, Protocol
 
 from pydantic import Field, field_validator
@@ -163,8 +163,8 @@ class JobStatus:
 
 
 class ExecutionPort(Protocol):
-    """Runs one ``job.json`` per Job id, in an operation container (or a stand-in for one). Job ids are
-    deterministic, so a host that restarts reconciles with ``status`` instead of submitting again.
+    """Runs one request per id (a plan stage's gear session). Ids are deterministic, so a host that
+    restarts reconciles with ``status`` instead of submitting again.
     """
 
     def submit(self, job_id: str, job: Mapping[str, Any]) -> None:
@@ -178,18 +178,6 @@ class ExecutionPort(Protocol):
 
     def cancel(self, job_id: str) -> None:
         """Ask the Job to stop; it is cancelled only once ``status`` says so."""
-
-
-class JobFiles(Protocol):
-    """The files side of a Job, provided by the same backend: its staged inputs (``inputs/<sha256>``)
-    and its ``outputs/`` folder.
-    """
-
-    def stage(self, job_id: str, files: Mapping[str, Path]) -> None:
-        """Make each ``sha256 -> file`` available as the Job's ``inputs/<sha256>``."""
-
-    def outputs(self, job_id: str) -> Path:
-        """The Job's ``outputs/`` folder, readable once the Job ended."""
 
 
 class JobRequest(Document):
@@ -322,7 +310,6 @@ __all__ = [
     "ExecutionPort",
     "Exit",
     "JobFailure",
-    "JobFiles",
     "JobRequest",
     "JobState",
     "JobStatus",

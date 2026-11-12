@@ -168,6 +168,64 @@ A Job can move objects before and after its container operation, or only move th
 - Deployment: under OpenShell, `scripts/sandbox.sh` forwards `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (default `0.0.0.0:2333`) into the sandbox, so workers on this machine dial `127.0.0.1:2333` and workers on other machines dial `<this host's address>:2333`; the gateway forward stays on loopback. With Docker, `scripts/container.sh` uses the host network, so the listener binds that address on this machine directly. Open enrollment has no worker authentication, so restrict the port to trusted networks with a firewall.
 - The gateway installs no GPU operation code or dependencies: GPU operations run in the worker image and the host reads only the shared contracts in `khai.core`.
 
+## Gear-session Jobs on a worker
+
+Every gear-session Job runs in a compute Project on a registered worker, through ComputeController;
+the harness never starts a process for a Job. The khai-cv config's `data_gear.execution` names the
+images and which one each operation uses (khai.harness `cv/loop/session.py`). It may also name
+the worker (`worker_id`; default: the first to register) and the operation containers' `container_user`
+(`user[:group]`, able to write the Job folders) and `shm_size`. The gateway runs the gear sessions' Jobs
+through its worker listener when that section is present:
+
+- One Project (a long-lived container of one pinned image, started with `khai-op idle`) per plan
+  Project and image, prepared on its first Job, closed when the gear stage ends and cancelled when
+  the plan is stopped.
+- The worker runs on this machine: every Project mounts `<data_gear.root>/compute/jobs` read-write at
+  `/khai/jobs` and the site's data and models stores read-only at `/khai/data` and `/khai/models`;
+  inputs are hard-linked into the Job's folder and outputs are read where the Job wrote them. The
+  worker's `allowed_mount_roots` must cover those folders.
+- A remote worker (files through an S3 bucket) is not supported yet.
+
+See the limits in khai.harness `cv/runner/operations.py` (`ComputeSite`) and [components](docs/components.md).
+
+### Gear-session Jobs under OpenShell
+
+Mounts mode needs the gateway and the worker to see the same folders, and an OpenShell sandbox has its
+own filesystem. Verified on OpenShell 0.1.6 (Docker driver) with the worker running natively on the same
+machine and a PAS plan run from the sandboxed gateway:
+
+1. Let the OpenShell gateway bind host folders into sandboxes. In `~/.config/openshell/gateway.toml`
+   (and `OPENSHELL_GATEWAY_CONFIG=<that file>` in `~/.config/openshell/gateway.env`, then
+   `systemctl --user restart openshell-gateway`):
+
+   ```toml
+   [openshell]
+   version = 2
+
+   [openshell.gateway]
+   compute_driver = "docker"
+
+   [openshell.drivers.docker]
+   socket_path = "/var/run/docker.sock"
+   allow_driver_config = true
+   enable_bind_mounts = true
+
+   [openshell.drivers.docker.resource_admission]
+   enabled = false
+   ```
+
+   OpenShell calls host bind mounts an unsafe operator override: every sandbox of that gateway may then
+   mount host folders.
+2. In `.env`, set `KHAI_SANDBOX_MOUNTS` to the folders the CV config, the site's stores and
+   the gear sessions' folder (`data_gear.root`) live in (comma-separated absolute paths, `:ro` for read-only);
+   `scripts/sandbox.sh create` mounts each at its own path.
+3. Use a copy of the sandbox policy that allows those folders (`filesystem_policy.read_write` or
+   `read_only`) and runs the gateway as a user that can write them (`process.run_as_user` and
+   `run_as_group`, numeric IDs allowed), and point `KHAI_SANDBOX_POLICY_FILE` at it.
+4. Model downloads: `NGC_API_KEY` / `HF_TOKEN` in `.env`; the policy's `model_sources` rule allows the
+   NGC and Hugging Face hosts. `scripts/sandbox.sh` passes them with `--env`, so code in the sandbox can
+   read them; moving them to an OpenShell provider is not done yet.
+
 ## GPU smoke test
 
 A check of the whole host→worker path on real hardware, run on request through the gateway:

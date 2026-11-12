@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The model gear's deployment measurement on a real GPU: a torch pack (the khai.op pack template
 under its own id) bound to ``device: cuda`` is evaluated, then timed by the worker's
-``measure.local_gpu`` through ``check_deployment`` (a ``khai-op`` Job on the local backend). The run
-reports the measured latency and peak GPU memory as its ``system`` metrics, and the latency guard
-decides its KPI status. Skipped without ``KHAI_OP`` or a CUDA GPU in its environment (run it on the
-GPU machine)."""
+``measure.local_gpu`` through ``check_deployment`` (a Job through ComputeController). The run reports
+the measured latency and peak GPU memory as its ``system`` metrics, and the latency guard decides its
+KPI status. Skipped without ``KHAI_TEST_CV_IMAGE`` or a CUDA GPU on the test worker (run it on the GPU
+machine)."""
 
 import json
 import shutil
@@ -14,7 +14,8 @@ import unittest
 from pathlib import Path
 
 import pytest
-from cv_support import KHAI_OP, MEASURED_EVAL, deft_runner, in_worker, local_defaults, mgd_datasets
+from compute_jobs import CV_IMAGE, NO_CV_IMAGE, in_worker
+from cv_support import MEASURED_EVAL, deft_runner, local_defaults, mgd_datasets
 
 from khai.core.cv.vocab import Answerer
 from khai.harness.cv.registries.bindings import register_external_packs
@@ -33,20 +34,24 @@ DEPLOYMENT = {"device": "orin", "runtime": "trt"}
 GUARD = {"task": "system", "metric": "latency_ms", "max": 1000}
 CUDA = "import torch; print(torch.cuda.is_available())"
 TEMPLATE = (
-    "from khai.op import plugins; "
-    "print(next(p.packs_root for p in plugins.active() if p.packs_root) / '_template')"
+    "import shutil; from khai.op import plugins; "
+    "template = next(p.packs_root for p in plugins.active() if p.packs_root) / '_template'; "
+    "shutil.copytree(template, OUT + '/template'); print('copied')"
 )
+INITIAL = "import torch; torch.save({'score': torch.zeros(1)}, OUT + '/initial.pth'); print('saved')"
 
 
-@unittest.skipUnless(
-    KHAI_OP and in_worker(CUDA) == "True", "needs KHAI_OP with a CUDA GPU (run on the GPU machine)"
-)
+@unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)
 class GpuMeasureTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
+        if in_worker(self.root, CUDA)[0] != "True":
+            self.skipTest("needs a CUDA GPU on the test worker (run on the GPU machine)")
         pack = self.root / "packs/tiny_referring"
-        shutil.copytree(in_worker(TEMPLATE), pack)
+        copied, outputs = in_worker(self.root, TEMPLATE)
+        self.assertEqual(copied, "copied")
+        shutil.copytree(outputs / "template", pack)
         manifest = {
             **json.loads((pack / "manifest.json").read_text()),
             "id": "tiny-referring",
@@ -66,8 +71,10 @@ class GpuMeasureTests(unittest.TestCase):
     def test_the_worker_times_the_model_on_the_gpu_and_the_guard_reads_it(self):
         kpi = {"objectives": [{"metric": "mean_expression_iou", "target": 0.0}], "guards": [GUARD]}
         initial = self.root / "initial.pth"
-        # The template's state
-        in_worker(f"import torch; torch.save({{'score': torch.zeros(1)}}, {str(initial)!r})")
+        # The template's state, saved by torch on the worker
+        saved, outputs = in_worker(self.root, INITIAL)
+        self.assertEqual(saved, "saved")
+        shutil.copyfile(outputs / "initial.pth", initial)
         with deft_runner(self.registry, self.root / "state") as runner:
             datasets = mgd_datasets(
                 WorkspaceProviders(self.root / "state", defaults=local_defaults()),

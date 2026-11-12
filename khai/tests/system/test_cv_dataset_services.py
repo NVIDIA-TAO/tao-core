@@ -2,20 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """The dataset services as Jobs (probe, profile, snapshot, check_disjoint, check_embeddings) on the
 CPU fixtures, through the operation client and the local backend; and the host's check of every output
-against the Job's manifest. Real Jobs run ``KHAI_OP`` (the khai.op environment's khai-op)."""
+against the Job's manifest. Every Job runs through ComputeController (``compute_jobs``)."""
 
 import os
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import pytest
-from cv_support import KHAI_OP, NO_KHAI_OP, POLICY, local_defaults, mgd_datasets
+from compute_jobs import CV_IMAGE, NO_CV_IMAGE, ComputeJobs, compute_site
+from cv_support import POLICY, local_defaults, mgd_datasets
 
 from khai.core.cv.container import RESULT_FILE, Stage
-from khai.harness.cv.runner.local import local_ports
 from khai.harness.cv.runner.operations import (
     DatasetOperations,
     OperationClient,
@@ -28,18 +27,14 @@ pytestmark = pytest.mark.integration
 SCOPE = OperationScope("plan_ops", 1, "run_ops", Stage.PLANNING)
 
 
-def tampering(khai_op):
-    """``khai-op run``, then one output changed after its manifest was written (a corrupted worker
-    disk)."""
-    script = (
-        "import subprocess, sys; args = sys.argv[1:]; "
-        f"code = subprocess.call([{khai_op!r}, *args]); "
-        f"open(args[args.index('--outputs') + 1] + '/{RESULT_FILE}', 'a').write(' '); sys.exit(code)"
-    )
-    return [sys.executable, "-c", script]
+def tampering(argv, folder):
+    """``khai-op run`` on the worker, then one output changed after its manifest was written (a
+    corrupted worker disk)."""
+    script = f'"$@"; code=$?; printf " " >> {folder}/outputs/{RESULT_FILE}; exit $code'
+    return ("sh", "-c", script, "sh", *argv)
 
 
-@unittest.skipUnless(KHAI_OP, NO_KHAI_OP)
+@unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)
 class DatasetServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -47,9 +42,7 @@ class DatasetServiceTests(unittest.TestCase):
         cls.root = Path(cls.directory.name)
         cls.providers = WorkspaceProviders(cls.root / "state", defaults=local_defaults())
         cls.datasets = mgd_datasets(cls.providers, cls.root / "data")
-        client = OperationClient(
-            local_ports(cls.root / "execution", [KHAI_OP]), cls.providers, local_defaults()
-        )
+        client = OperationClient(compute_site(cls.root), cls.providers, local_defaults())
         cls.services = DatasetOperations(client, SCOPE)
 
     @classmethod
@@ -101,8 +94,8 @@ class DatasetServiceTests(unittest.TestCase):
             self.services.check_embeddings(refs, "another-space")
 
     def test_a_tampered_output_is_refused(self):
-        ports = local_ports(self.root / "tampering", tampering(KHAI_OP))
-        services = DatasetOperations(OperationClient(ports, self.providers, local_defaults()), SCOPE)
+        site = ComputeJobs(self.root, argv=tampering).site
+        services = DatasetOperations(OperationClient(site, self.providers, local_defaults()), SCOPE)
         with self.assertRaisesRegex(OperationFailed, "does not match its sha256"):
             services.profile(self.datasets["proxy"])
 

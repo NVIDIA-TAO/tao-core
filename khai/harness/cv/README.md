@@ -5,12 +5,12 @@ The host-side CV of KHAI: what the CV agent's loop calls to plan and run each te
 ## Install and test
 
 ```bash
-python -m pip install -e deps/khai.core -e ".[test]"   # or a khai.core checkout with khai.core.cv
-python -m pytest tests/cv                             # the suites that run real Jobs skip
-KHAI_OP=<khai.op environment>/bin/khai-op python -m pytest tests/cv   # every suite, Jobs on CPU
+python -m pip install -e ".[test]"                    # from the khai/ folder; khai.core.cv installs with it
+python -m pytest tests/harness/cv                     # the suites that run real Jobs skip
+KHAI_TEST_CV_IMAGE=<ref>@sha256:<digest> python -m pytest tests/harness/cv   # every suite, Jobs through ComputeController
 ```
 
-The harness never imports khai.op: the local backend (`runner/local.py`) runs each Job as a `khai-op` child process, so the khai.op environment only provides that executable. No GPU is needed; the GPU measure test skips without CUDA.
+The harness never imports khai.op and never starts a process for a Job: every Job runs in a compute Project on a GPU worker, through ComputeController. `runner/operations.py` runs each Job on the gateway's injected compute (khai.integrations `RegisteredCompute`: the worker's ComputeController). The suites that run real Jobs (`tests/harness/compute_jobs.py`) start a worker on this machine and the gateway's compute backend in the test process, and run every Job through ComputeController in a compute Project of `KHAI_TEST_CV_IMAGE` (a pinned khai-cv operation image; Docker required); without it they skip. Only the GPU measure test needs a GPU.
 
 ## Use
 
@@ -29,7 +29,7 @@ issues = TeacherSelection(context).teacher_issues(teacher, completion.request)
 models = CvModelCatalog(context).summaries(completion.request["task"][0])
 ```
 
-A gear session stages the request's data (`runner.staging`: `stage_datasets`, then `check_datasets` and `check_experiment`) and runs one plan revision (`runner.run_spec.run_revision`) with the Jobs going through an `ExecutionPort` and `JobFiles` (`khai.core.cv.container`): `runner.local.local_ports` for development and tests (a local Job that fails reports its exit code and the last lines of its output, secret-looking values masked; a staging Job that crashed is reported as such, not as a layout problem). A deployment measurement taken on another device than the deployment's (`target.estimated`) does not become the run's `system` metrics, so the deployment guards stay unjudged (`runner.results.deployment_measurement`). The unit of work is Plan revision → Run → Job; the compute Project a revision's Jobs run in is one container per revision (`execution_project_id`), plus one for its sealed final benchmark.
+A gear session stages the request's data (`runner.staging`: `stage_datasets`, then `check_datasets` and `check_experiment`) and runs one plan revision (`runner.run_spec.run_revision`) with every Job going through ComputeController (`runner/operations.py`: `ComputeSite`, over the gateway's injected `RegisteredCompute`) (a Job that fails reports the controller's error and the last lines of its log, secret-looking values masked; a staging Job that crashed is reported as such, not as a layout problem). A deployment measurement taken on another device than the deployment's (`target.estimated`) does not become the run's `system` metrics, so the deployment guards stay unjudged (`runner.results.deployment_measurement`). The unit of work is Plan revision → Run → Job; the compute Project a revision's Jobs run in is one container per revision (`execution_project_id`), plus one for its sealed final benchmark.
 
 A revision runs one of three gears — `data_gear`, `model_gear`, `hpo_gear` (declared, not built yet) — and in-gear decision points (`check`, `route`) are answered by the run's answerer: the spec's `decisions.answerer` is the agent by default (a step's `ask` request parks on a `decision_requested` event and waits, the coded rule's verdict going only as its recommendation); `policy` answers with the rule directly, for tests and offline runs. The router is registered with the routing kind's request plus `ask` (`router_schemas`). An unanswered decision stops the run with `decision_unanswered` at its `decision_deadline` (`runner.engine.decision_timeout_s`); `Runner.pending_decision` is what a gear session reports so the scheduler can wake the gear agent. Between gears the CV agent decides.
 
@@ -53,7 +53,7 @@ runner/         one gear session (one gear's run of one teacher); every Job thro
                 staging.py               the request's data staged and checked
                 run_spec.py  check.py   a revision's run spec → step graph → run; the image check
                 workflows/  steps/  decisions/  engine/    by role, then by gear
-                operations.py  local.py  the Job client; the local backend
+                operations.py            the Job client
                 selections.py            every iteration's mined samples joined for training
                 mining.py                the site's mining method (neighbour selector or the model's hybrid mine)
                 results.py  workspace.py  cache.py  compose.py
@@ -92,8 +92,8 @@ The loop's TaskSpec is the core CV request (`khai.core.cv.schema.Request`): `tas
 | A step type | khai.core's step catalog, a builder in `runner/gears/<gear>/steps.py`, and a rule in `runner/gears/<gear>/decisions/` if it decides. |
 | A gear (for example HPO) | `runner/gears/<gear>/` (its `steps.py` and `decisions/`), a workflow config, and its gear session. |
 | A loop port | One module in `planner/` if it decides before a teacher runs; in `runner/` if it runs Jobs. |
-| An execution backend | An `ExecutionPort` and `JobFiles` beside `runner/local.py`, for example on ENG's compute port. |
+| Where Jobs run | The gateway's khai.integrations `RegisteredCompute` (the worker's ComputeController), injected by the composition root; `ComputeSite` (`runner/operations.py`) runs a site's Jobs on it, and the controller's `close_plan`/`cancel_plan` end a plan's compute Projects. |
 
 ## CI
 
-Merge requests run the repository's DEVELOP pipeline (`.gitlab-ci.yml`, then the Jenkins job `khai.harness-develop`). The real-Job suites run only where that job installs khai.op and sets `KHAI_OP`; otherwise they skip. Commit with `git commit -s` (the pre-commit DCO hook).
+Run the suites locally from `khai/` as shown in [Install and test](#install-and-test). The real-Job suites run only where `KHAI_TEST_CV_IMAGE` is set and Docker runs; otherwise they skip. Commit with `git commit -s` (the pre-commit DCO hook).

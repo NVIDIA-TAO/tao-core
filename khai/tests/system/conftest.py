@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from compute_jobs import close_all, close_since, open_count
 
 REQUIRED = {
     "khai.gears": ("data_gear", "model_gear", "model_gear_deploy", "hpo_gear"),
@@ -40,8 +41,6 @@ def asked_for_by_path(config: pytest.Config) -> bool:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line("markers", "integration: runs real khai-op Jobs (seconds, not milliseconds")
-    config.addinivalue_line("markers", "gpu: needs a CUDA GPU in the KHAI_OP environment")
     missing = missing_entry_points()
     if missing and asked_for_by_path(config):
         pytest.exit(
@@ -63,3 +62,17 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
         terminalreporter.write_line(
             f"tests/system not collected: missing entry points {', '.join(missing)}", yellow=True
         )
+
+
+@pytest.fixture(autouse=True)
+def _close_compute_jobs():
+    """Cancel the Projects and stop the workers a test started (a class's shared one at session end)."""
+    count = open_count()
+    yield
+    close_since(count)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _close_every_compute_job():
+    yield
+    close_all()

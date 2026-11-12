@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.storage.s3_endpoints import S3Endpoint, S3EndpointRegistry
 
+    from khai.integrations.compute.backends.registered import RegisteredCompute
     from khai.apps.host.gpu_smoke import GpuSmokeRunner, SmokeEvent
 
 # Reuse uvicorn's logger so the listener's address appears with the server's own startup lines.
@@ -104,6 +105,7 @@ def create_app(
     worker_listener: "HostWorkerListener | None" = None,
     gpu_smoke: "GpuSmokeRunner | None" = None,
     storage_endpoints: "S3EndpointRegistry | None" = None,
+    cv_compute: "RegisteredCompute | None" = None,
 ) -> "FastAPI":
     """Build the gateway app; fastapi is imported here so importing this module stays cheap.
 
@@ -111,6 +113,8 @@ def create_app(
     startup, and closed when it stops. ``gpu_smoke`` runs GPU smoke tests on that listener's
     workers on request; an active run is cancelled when the app stops, before the listener closes.
     ``storage_endpoints`` holds the S3 credentials users manage through ``/v1/storage/endpoints``.
+    ``cv_compute`` (the gear sessions' compute backend) runs its calls on the app's event loop from
+    when the app starts, before the plans start.
     """
     from fastapi import FastAPI, Query, Request
     from fastapi.exceptions import RequestValidationError
@@ -165,6 +169,8 @@ def create_app(
                 )
             if gpu_smoke is not None:
                 cleanup.push_async_callback(gpu_smoke.close)
+            if cv_compute is not None:
+                cv_compute.start(asyncio.get_running_loop())
             if plans is not None and chat is not None:
                 cleanup.push_async_callback(asyncio.to_thread, plans.stop)
                 plans.start(chat, asyncio.get_running_loop())
