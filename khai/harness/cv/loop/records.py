@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Loop records and their states.
 
 A plan waits in the queue (``queued``) until the plan executor starts it, then runs attempts one

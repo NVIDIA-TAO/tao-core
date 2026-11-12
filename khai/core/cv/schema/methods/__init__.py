@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Interchangeable methods of a gear module (``vocab.Module``): how a request names one, how the worker
 lists them, and every method's params.
 
 Each method's params has a model here (``methods/<module>.py``, ``PARAMS = {method name: model}``).
 Values live in ``defaults.py`` under ``methods.<module>``: the default method and its
 parameters. Read them through ``khai.core.cv.defaults.method_params``. The host chooses
-methods and resolves params into the Job (``khai.core.cv.resolved``); khai.cv holds the method scripts.
+methods and resolves params into the Job (``khai.core.cv.resolved``); khai.op holds the method scripts.
 Adding a method requires its params model here, defaults in defaults.py and its worker
 implementation.
 """
@@ -61,7 +60,7 @@ class MethodSpec(Document):
 
 
 class MethodInfo(Document):
-    """One installed method, as the worker lists it (``khai.cv.core.registry``)."""
+    """One installed method, as the worker lists it (``khai.op.registry``)."""
 
     module: Module
     name: Text

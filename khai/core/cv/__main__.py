@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """``python -m khai.core.cv [schemas --out DIR | values [--overrides FILE]]``: list the published CV schemas,
 write them as JSON Schema files (for non-Python readers; generated from the models, never edited by hand), or
 print every decision value a Job may carry (``resolved.job_values``), to run a pack's scripts by hand.

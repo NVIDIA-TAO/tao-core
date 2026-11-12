@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The Model Gear backend placeholder.
 
 Student search, distillation and quantization belong to the Model Gear workstream. Until that

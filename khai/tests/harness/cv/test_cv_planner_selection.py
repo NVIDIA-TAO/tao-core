@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 import unittest
 
 from khai.core.cv.defaults import load
@@ -36,7 +35,7 @@ class SelectionTests(unittest.TestCase):
                 candidates, Selection(priors={"a1": {"metric": float("nan")}}), defaults=load()
             )
 
-    def test_k_and_its_bound_come_from_the_khai_core_defaults(self):
+    def test_k_and_its_bound_come_from_the_core_defaults(self):
         candidates = [Candidate(candidate_id=f"m{i}", family=f"f{i}", details={}) for i in range(5)]
         self.assertEqual(
             len(select_candidates(candidates, defaults=load())), load()["planner"]["selection"]["k"]

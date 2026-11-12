@@ -1,17 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Contracts: task profiles and model specs from the khai.core catalog, bindings, schema-checked
 components, dataset snapshots."""
 
+import importlib
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
-from importlib.resources import files
 from pathlib import Path
 
+import yaml
 from harness_cv_support import local_defaults, mgd_fixture_pack
 
+from khai.core.cv.catalog import reader
+from khai.core.cv.config import spec
+from khai.core.cv.config.spec import ConfigSpec
 from khai.core.errors import KhaiError
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.registries.packaged import task_profiles
@@ -23,6 +27,7 @@ from khai.harness.cv.runner import (
     default_models,
     register_operations,
 )
+from khai.harness.cv.runner.gears.common.decisions import rootcause
 
 REF = {"uri": "file:///fixture", "sha256": "a" * 64, "schema": "fixture.v1"}
 
@@ -45,30 +50,6 @@ class TaskRegistryTests(unittest.TestCase):
 
 
 class ModelRegistryTests(unittest.TestCase):
-    def test_every_pack_is_a_model_spec_with_its_task_metric_and_operations(self):
-        models = default_models()
-        self.assertEqual(
-            models.ids(),
-            ["dinov3", "mask-grounding-dino", "oneformer", "segformer", "siglip2", "siglip2-pas"],
-        )
-        described = {
-            key: (models.describe(key)["operations"], models.describe(key)["metric"]["id"])
-            for key in models.ids()
-        }
-        self.assertEqual(described["segformer"], (["predict", "evaluate", "train"], "miou"))
-        self.assertEqual(described["siglip2"], (["predict", "evaluate", "train"], "retrieval_map"))
-        mgd = models.describe("mask-grounding-dino")
-        self.assertEqual(
-            (mgd["data_format"], mgd["analyzer"]),
-            ("mgd.referring", "analyze.mask-grounding-dino.referring"),
-        )
-        self.assertEqual(
-            mgd["failure_kinds"],
-            ["referring.false_presence", "referring.false_absence", "referring.low_mask_iou"],
-        )
-        with self.assertRaises(KhaiError):
-            models.get("yolo")
-
     def test_specs_are_unique_and_cannot_contradict_their_task_metric(self):
         spec = default_models().get("segformer")
         with self.assertRaisesRegex(ValueError, "unique"):
@@ -210,8 +191,6 @@ class ComponentRegistryTests(unittest.TestCase):
 
 class RootCauseContractTests(unittest.TestCase):
     def test_the_report_shape_is_fixed_and_the_rules_are_delegated(self):
-        from khai.harness.cv.runner.decisions.common import rootcause
-
         kpi = {"objectives": [{"task": "segmentation.semantic.v1", "metric": "mIoU", "target": 0.5}]}
         cause = {
             "cause": "data_coverage",
@@ -235,19 +214,6 @@ if __name__ == "__main__":
 
 
 class PackagedCatalogTests(unittest.TestCase):
-    def test_every_catalog_model_is_a_valid_manifest_with_its_recipe(self):
-        from khai.harness.cv.registries.packaged import model_manifests
-
-        manifests = model_manifests()
-        self.assertEqual(
-            sorted(manifests),
-            ["dinov3", "mask_grounding_dino", "oneformer", "segformer", "siglip2", "siglip2_pas"],
-        )
-        for folder, manifest in manifests.items():
-            self.assertEqual(manifest["id"].replace("-", "_"), folder)
-            self.assertIn("defaults", manifest)
-            self.assertIn("config_schema", manifest)
-
     def test_task_profiles_are_keyed_by_id(self):
         profiles = task_profiles()
         self.assertTrue(profiles)
@@ -255,19 +221,34 @@ class PackagedCatalogTests(unittest.TestCase):
         self.assertEqual(profiles["segmentation.referring.v1"].category, "segmentation")
 
     def test_a_model_filed_under_the_wrong_name_fails(self):
-        import khai.harness.cv.registries.packaged as packaged
-
+        entry = {
+            "contract_version": 1,
+            "id": "misfiled-model",
+            "title": "Misfiled",
+            "data_format": "probe.v1",
+            "operations": ["predict"],
+            "entry": "pack:ProbePack",
+            "requirements": {"device": "cpu", "modules": ["torch"]},
+            "tasks": ["probe.v1"],
+        }
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "models").mkdir()
-            (root / "tasks").mkdir()
-            real = (packaged.CATALOG / "models" / "mask_grounding_dino.yaml").read_text()
-            (root / "models" / "wrong.yaml").write_text(real)
-            packaged.CATALOG = root
-            packaged._manifests.cache_clear()
+            package = Path(directory) / "contract_models"
+            (package / "wrong").mkdir(parents=True)
+            (package / "__init__.py").write_text("")
+            (package / "wrong" / "catalog.yaml").write_text(yaml.safe_dump(entry))
+            sys.path.insert(0, directory)
+            importlib.invalidate_caches()
+            entry_points = spec._entry_point_specs
+            spec._entry_point_specs = lambda: ()
             try:
-                with self.assertRaisesRegex(ValueError, "filed as mask_grounding_dino.yaml"):
-                    packaged.model_manifests()
+                with spec.installed(ConfigSpec(name="contract", models="contract_models")):
+                    with self.assertRaisesRegex(
+                        ValueError, "must be filed as misfiled_model/catalog.yaml"
+                    ):
+                        reader.model_manifests()
             finally:
-                packaged.CATALOG = files("khai.core.cv.catalog")
-                packaged._manifests.cache_clear()
+                spec._entry_point_specs = entry_points
+                spec.specs.cache_clear()
+                sys.path.remove(directory)
+                sys.modules.pop("contract_models", None)
+                importlib.invalidate_caches()

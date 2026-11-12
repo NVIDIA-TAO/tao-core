@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The decision values a Job carries are resolved from the given defaults, with a request's method on top."""
 
 import json
 
 import pytest
 
+from khai.core.cv.__main__ import main
 from khai.core.cv.defaults import load
 from khai.core.cv.resolved import POOL, SCORING, Uses, job_values, method_choice, resolve, with_values
 from khai.core.cv.vocab import Method, Module
@@ -59,8 +59,6 @@ def test_job_values_hold_every_modules_default_method_and_merge_into_a_job():
 
 
 def test_the_values_command_prints_the_job_values_with_overrides(tmp_path, capsys):
-    from khai.core.cv.__main__ import main
-
     overrides = tmp_path / "overrides.yaml"
     overrides.write_text("packs:\n  scoring:\n    coco:\n      recall_points: 11\n")
     main(["values", "--overrides", str(overrides)])

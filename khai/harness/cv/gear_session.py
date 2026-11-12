@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Gear sessions on the workflow runner (``cv/runner``): what the Data Gear and the Model Gear
 sessions share.
 
@@ -41,6 +40,7 @@ from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.runner.compose import default_registry, register_model
 from khai.harness.cv.runner.engine import Runner, RunnerOptions
+from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.local import local_ports
 from khai.harness.cv.runner.operations import (
     DatasetOperations,
@@ -51,7 +51,6 @@ from khai.harness.cv.runner.operations import (
 )
 from khai.harness.cv.runner.run_spec import run_key, run_revision
 from khai.harness.cv.runner.staging import StagingContext, check_datasets, stage_datasets
-from khai.harness.cv.runner.steps import BoundRunner
 from khai.harness.cv.runner.workflows import round_of
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import merged, schema_issues
@@ -83,7 +82,7 @@ _JOB_STATE = {
 class GearSite:
     """Where gear sessions run: the CV ``context`` (the teachers' bindings), the ``root`` folder
     (``sessions/``, the runner workspace whose artifact cache holds the site's checkpoints and every
-    model the gears produce, and the local Jobs), the ``khai_op`` command the Jobs run (a khai.cv
+    model the gears produce, and the local Jobs), the ``khai_op`` command the Jobs run (a khai.op
     environment's ``khai-op``) and the GPUs the Jobs can use (``gpus``; None: not configured).
     """
 

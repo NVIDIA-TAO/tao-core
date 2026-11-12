@@ -1,16 +1,16 @@
 # khai.harness.cv
 
-The host-side CV of KHAI: what the CV agent's loop calls to plan and run each teacher. It decides from numbers and metadata; every operation on data or a model is one Job that khai.cv's `khai-op` runs in the GPU operation container. Contracts, vocabulary, predefined workflows and defaults are khai.core's (`khai.core.cv`). The CV agent, its loop and the khai-cv actions are KHAI-243.
+The host-side CV of KHAI: what the CV agent's loop calls to plan and run each teacher. It decides from numbers and metadata; every operation on data or a model is one Job that khai.op's `khai-op` runs in the GPU operation container. Contracts, vocabulary, predefined workflows and defaults are khai.core's (`khai.core.cv`). The CV agent, its loop and the khai.op actions are KHAI-243.
 
 ## Install and test
 
 ```bash
-python -m pip install -e ".[test]"                    # from the khai/ folder; khai.core.cv installs with it
-python -m pytest tests/harness/cv                     # the suites that run real Jobs skip
-KHAI_OP=<khai.cv environment>/bin/khai-op python -m pytest tests/harness/cv   # every suite, Jobs on CPU
+python -m pip install -e deps/khai.core -e ".[test]"   # or a khai.core checkout with khai.core.cv
+python -m pytest tests/cv                             # the suites that run real Jobs skip
+KHAI_OP=<khai.op environment>/bin/khai-op python -m pytest tests/cv   # every suite, Jobs on CPU
 ```
 
-The harness never imports khai.cv: the local backend (`runner/local.py`) runs each Job as a `khai-op` child process, so the khai.cv environment only provides that executable. No GPU is needed; the GPU measure test skips without CUDA.
+The harness never imports khai.op: the local backend (`runner/local.py`) runs each Job as a `khai-op` child process, so the khai.op environment only provides that executable. No GPU is needed; the GPU measure test skips without CUDA.
 
 ## Use
 
@@ -44,7 +44,7 @@ planner/        before a teacher runs; no Jobs. One module per loop port:
 task.py  gears.py  targets.py  defaults.py  extract.py
                 the loop's TaskSpec, PlanSpec revisions and their gears, the targets judged, the
                 site's task defaults, the stage outcome
-loop/           the CV service (the khai-cv actions), its store and session
+loop/           the CV service (the khai.op actions), its store and session
 recipes.py  execution/  the scripted gear recipes and backends
 data_gear.py    the Data Gear session: stages the data and runs the revision on runner/
 model_gear.py   the Model Gear session: runs the compress workflow on runner/
@@ -59,7 +59,7 @@ runner/         one gear session (one gear's run of one teacher); every Job thro
                 results.py  workspace.py  cache.py  compose.py
 ```
 
-Tests are in `tests/harness/cv` (shared fixtures in `tests/harness/harness_cv_support.py`).
+Tests are in `tests/cv` (shared fixtures in `tests/cv_support.py`).
 
 ## Loop ports
 
@@ -78,22 +78,22 @@ The loop's TaskSpec is the core CV request (`khai.core.cv.schema.Request`): `tas
 - The planner runs no Job, holds no Job handle and never imports the runner.
 - The runner never imports the planner; every Job goes through `runner/operations.py`.
 - The registries and `context.py` import neither.
-- Nothing imports `khai.cv`, numpy, torch, PIL, scipy or OpenCV.
+- Nothing imports `khai.op`, numpy, torch, PIL, scipy or OpenCV.
 - Every tunable value is read from the CV defaults (`khai.core.cv.defaults`), and every host default is read somewhere.
 - Comparisons use `khai.core.cv.vocab` members, not string literals.
 
-`tests/harness/cv/test_cv_contracts.py` checks the imports, that every host default is read, and the comparisons on source.
+`tests/cv/test_cv_contracts.py` checks the imports, that every host default is read, and the comparisons on source.
 
 ## Extend
 
 | To add | Change |
 |---|---|
 | A task (for example OD) | khai.core: its task profile, model manifests and workflow config. Nothing here. |
-| A step type | khai.core's step catalog, a builder in `runner/steps/<gear>.py`, and a rule in `runner/decisions/<gear>/` if it decides. |
-| A gear (for example HPO) | `runner/steps/<gear>.py`, `runner/decisions/<gear>/`, a workflow config, and its gear session. |
+| A step type | khai.core's step catalog, a builder in `runner/gears/<gear>/steps.py`, and a rule in `runner/gears/<gear>/decisions/` if it decides. |
+| A gear (for example HPO) | `runner/gears/<gear>/` (its `steps.py` and `decisions/`), a workflow config, and its gear session. |
 | A loop port | One module in `planner/` if it decides before a teacher runs; in `runner/` if it runs Jobs. |
 | An execution backend | An `ExecutionPort` and `JobFiles` beside `runner/local.py`, for example on ENG's compute port. |
 
 ## CI
 
-Run the suites locally from `khai/` as shown in [Install and test](#install-and-test). The real-Job suites run only where `KHAI_OP` is set to a khai.cv environment's `khai-op`; otherwise they skip. Commit with `git commit -s` (the pre-commit DCO hook).
+Merge requests run the repository's DEVELOP pipeline (`.gitlab-ci.yml`, then the Jenkins job `khai.harness-develop`). The real-Job suites run only where that job installs khai.op and sets `KHAI_OP`; otherwise they skip. Commit with `git commit -s` (the pre-commit DCO hook).

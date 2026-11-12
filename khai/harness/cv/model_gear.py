@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Model Gear: the student loop for the deployment target, as its own session on the workflow runner
 (``cv/runner``, the ``compress`` workflow).
 
@@ -9,7 +8,7 @@ mixed precision, QKD, each measured where it deploys) and, when no rung meets ev
 students (the NAS controller), profiles them on the target, distills the teacher into them, scores
 them, keeps the Pareto-best and takes the chosen one down the same ladder. The fine-tune loop only
 starts the session, polls it and reads its final outcome. The ``compress`` steps ``fit`` and
-``measure_students`` are not built yet (``runner/steps/model_gear.py``): until they are, a session
+``measure_students`` are not built yet (``runner/gears/model_gear/steps.py``): until they are, a session
 fails with their reason.
 
 - ``ModelGearSession`` is the stage's single step. Its job is khai.core's session request
@@ -37,7 +36,7 @@ from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput, sealed
 from khai.harness.cv.registries.workflows import resolve_workflow
-from khai.harness.cv.runner.steps import BoundRunner
+from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
 

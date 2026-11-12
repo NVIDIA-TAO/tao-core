@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Experience memory: what the CV host learned from finished rounds, recalled as priors.
 
 After each completed round and each run's outcome the CV host distils records from the round's committed

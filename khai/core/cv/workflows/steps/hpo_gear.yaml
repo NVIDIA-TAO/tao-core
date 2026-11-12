@@ -1,0 +1,29 @@
+# The hpo-gear step types of the step catalog: the step types an hpo-gear workflow (khai.cv.workflow.v1)
+# is composed from. A step type's gear is the file it is declared in.
+#
+# Per step type:
+#   kind        the component kind it invokes (vocab.ComponentKind)
+#   operation   the model operation it spends, counted in the plan's budget bound (vocab.Operation), or null
+#   summary     what it does (shown in the step's catalog entry, StepType.describe)
+#   options     name -> {type, default?, choices?, minimum?, maximum?, nullable?, configurable?, required?}
+#                 type: a named type of khai.core.cv.workflows.steps.TYPES (role, roles, slot, boolean, integer, texts, object,
+#                       deployment, search_space, selection_policy, strategy, quantized_precision, data_source,
+#                       distill_mode, hyperparameter_space, hpo_method)
+#                 configurable: the value may be {$setting: name}, bound to a workflow setting
+#   roles       options that name dataset roles ("data:training" = the training role when option data is training)
+#   needs/gives slots (vocab.Slot); "{name}" = the slot named by that option (omitted when it is null);
+#                 "selection?" = only when data is selection
+#
+# A new step type is one entry in its gear's file plus its request builder in khai-harness
+# (the hpo gear's step builders).
+
+propose_trial:
+  kind: trial-proposer
+  operation: null
+  summary: Propose the next trial's hyperparameters from the search space, the method and the trials so far.
+  options:
+    space: {type: hyperparameter_space, nullable: true, configurable: true}
+    method: {type: hpo_method, default: random, configurable: true}
+    seed: {type: integer, minimum: 0, default: 0, configurable: true}
+    default_first: {type: boolean, default: true, configurable: true}
+  gives: [hyperparameters]

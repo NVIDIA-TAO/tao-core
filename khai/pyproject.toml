@@ -30,6 +30,8 @@ rag-local = ["khai[rag-index]", "sentence-transformers>=3.3,<7", "torch>=2.2"]
 rag-endpoint = ["khai[rag-index]", "httpx>=0.27,<1"]
 rag-pdf = ["pypdf>=5,<7"]
 rag-storage = ["khai[s3]"]
+# khai.op: the CV operation package (``khai-op`` and the operation image's worker runtime).
+op = ["numpy>=1.26,<3"]
 # khai.apps: the gateway service, its HTTP client and the model provider. Worker enrollment and
 # per-call S3 storage stay available with RAG. GPU operations are installed in the worker image.
 apps = ["khai[compute,s3]", "fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
@@ -45,10 +47,13 @@ test = [
     "pydantic>=2.11,<3",
     "sqlite-vec>=0.1.6,<0.2",
     "pypdf>=5,<7",
+    # The op and system suites import numpy (pack datasets, cv_support).
+    "numpy>=1.26,<3",
 ]
 
 [project.scripts]
 khai = "khai.apps.cli.main:main"
+khai-op = "khai.op.cli:main"
 
 [dependency-groups]
 # `uv sync` installs this group: every suite's dependencies on a CPU machine.
@@ -81,7 +86,7 @@ testpaths = ["tests"]
 # folders hold the suites' helper modules (apps_support, harness_support, ...). Some
 # tests import a sibling test module by name (test_cli, test_knowledge, test_sessions); tests/apps
 # comes first because harness/unit also has a test_knowledge.
-pythonpath = ["tests/apps", "tests/harness", "tests/harness/unit"]
+pythonpath = ["tests/apps", "tests/harness", "tests/harness/unit", "tests/op", "tests/system"]
 addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers"]
 markers = [
     "integration: spawns khai-op processes (seconds, not milliseconds)",
@@ -108,6 +113,9 @@ known-first-party = ["khai"]
 # rules, and khai.apps had no ruff configuration (ruff's default rules only).
 "core/**" = ["UP"]
 "tests/core/**" = ["UP"]
+# khai.op and its suites were written at 120 columns; they are not reformatted here.
+"op/**" = ["E501", "UP"]
+"tests/op/**" = ["E501"]
 "apps/**" = ["E1", "E2", "E3", "E5", "W", "I", "UP"]
 "tests/apps/**" = ["E1", "E2", "E3", "E5", "W", "I", "UP"]
 

@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The schema-checked ComponentRegistry the engine invokes steps through (contracts:
 ``khai.core.cv.schema.KINDS``).
 
 Graphs name components; nothing else runs. The components that do work run as Jobs
-(``runner.operations.OperationComponent``; the work is khai.cv's ``core/runtime``); the runner's own
+(``runner.operations.OperationComponent``; the work is khai.op's ``core/runtime``); the runner's own
 components are pure decisions (routing, checkpoint choice, the NAS controller).
 """
 

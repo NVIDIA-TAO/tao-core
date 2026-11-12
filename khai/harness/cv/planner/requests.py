@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Validate a CV request (``khai.cv.request.v1``, the TaskSpec payload) against the contract, its
 workflow and the task profiles. Metadata only: it never touches GPUs or data.
 """
@@ -8,7 +7,7 @@ workflow and the task profiles. Metadata only: it never touches GPUs or data.
 from collections.abc import Mapping
 from typing import Any
 
-from khai.core.cv.schema import normalize
+from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ErrorCode, Role
 from khai.core.errors import KhaiError
 from khai.core.validation import validate_json

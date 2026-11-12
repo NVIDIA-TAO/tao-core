@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV agent loop's input determination (``InputDetermination``): a partial request completed against
 its workflow and the defaults, with one line per value that was filled in.
 """

@@ -1,0 +1,26 @@
+# HPO: sequential hyperparameter search. Each trial fine-tunes the start checkpoint on the training set with one
+# proposed configuration and is scored on the proxy set; the best trial's checkpoint is kept.
+id: hpo
+version: 1
+title: Hyperparameter search (HPO gear)
+description: >-
+  Evaluate the start checkpoint on the proxy set; then per trial: propose a configuration from the search space,
+  fine-tune the start checkpoint with it, evaluate on the proxy set and keep the better checkpoint.
+settings:
+  trials:            {type: integer, minimum: 1, maximum: 50, default: 8, description: "Trials, run one after another"}
+  space:             {$type: hyperparameter_space, description: "Changes to the model's default search space; omit to use it"}
+  method:            {$type: hpo_method, default: random, description: "How trials are proposed"}
+  seed:              {type: integer, minimum: 0, default: 0, description: "Seed of the proposals"}
+  default_first:     {type: boolean, default: true, description: "Trial 1 trains with the model's default configuration"}
+  epochs:            {type: integer, minimum: 1, description: "Epochs per trial; omit to use the model default"}
+  max_failed_trials: {type: integer, minimum: 0, default: 2, description: "Failed trials tolerated; one more stops the run for inspection"}
+baseline:
+  - {step: evaluate, id: baseline, role: proxy, stop_at_kpi: false}
+round:
+  - {step: propose_trial, id: trial, space: {$setting: space}, method: {$setting: method}, seed: {$setting: seed}, default_first: {$setting: default_first}}
+  - {step: train, of: start, data: training, validate_on: proxy, tuning: hyperparameters, epochs: {$setting: epochs}}
+  - {step: evaluate, of: candidate, role: proxy}
+  - {step: keep_best, id: best}
+rounds: {$setting: trials}
+round_failures: {max: {$setting: max_failed_trials}}
+stops: [target_met, max_rounds]

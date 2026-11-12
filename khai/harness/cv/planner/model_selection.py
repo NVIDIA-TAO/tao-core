@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV agent loop's model selection (``ModelSelection``): the first teacher (the top-ranked serving
 binding) and why a binding, or the request itself, cannot start.
 """

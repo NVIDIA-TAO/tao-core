@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The graph language the engine executes (``khai.core.cv.schema.StepGraph``): output references, stop
 conditions and the checks that run on a graph before any work.
 
@@ -10,6 +9,7 @@ reference is checked against the referenced component's output schema (path and 
 value is validated again just before the component is invoked.
 """
 
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from typing import Any
@@ -18,6 +18,19 @@ from jsonschema import Draft202012Validator, ValidationError, validators
 
 from khai.core.cv.schema import Link
 from khai.core.cv.vocab import NUMERIC_COMPARISONS, Comparison
+
+ROUND_STEP = re.compile(r"^i(?P<number>[1-9][0-9]*)_")  # a round step's id: i<round>_<name>
+
+
+def round_step_id(number: int, name: str) -> str:
+    """The id of round ``number``'s step ``name`` in a run's graph."""
+    return f"i{number}_{name}"
+
+
+def round_of(step_id: str) -> int | None:
+    """The round a graph step belongs to (``round_step_id``), or None outside the rounds."""
+    match = ROUND_STEP.match(step_id)
+    return int(match["number"]) if match else None
 
 
 def stop_when(path: Sequence[str | int], value: Any, cause: str) -> dict[str, Any]:

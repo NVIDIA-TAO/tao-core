@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Package layering: generic khai.core never imports khai.core.cv, pydantic or yaml; khai.core.cv imports only
 the generic names it is allowed to (all present on khai.core main), so it works on plain main."""
 
 import ast
+import importlib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3] / "core"  # the khai.core package folder
+ROOT = Path(__file__).resolve().parents[3] / "core"
 CV_ONLY = {"pydantic", "yaml"}
 # Every generic khai.core name khai.core.cv may import; each exists on khai.core main (76acf05). Adding a name
 # here requires that name on main first.
@@ -66,7 +66,8 @@ def cv_generic_imports() -> dict[str, set[str]]:
             else:
                 continue
             for module, names in modules.items():
-                if module.startswith("khai.core.") and not module.startswith("khai.core.cv"):
+                is_generic = module == "khai.core" or module.startswith("khai.core.")
+                if is_generic and not module.startswith("khai.core.cv"):
                     found.setdefault(module, set()).update(names)
     return found
 
@@ -78,7 +79,5 @@ def test_cv_imports_only_the_allowed_generic_names():
 
 
 def test_the_allowed_generic_names_exist():
-    import importlib
-
     for module, names in CV_GENERIC_IMPORTS.items():
         assert all(hasattr(importlib.import_module(module), name) for name in names)

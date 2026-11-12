@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The runner engine: executes a graph's ordered steps over registered components, with explicit
 recovery.
 
@@ -37,7 +36,6 @@ from khai.core.cv.vocab import (
 from khai.core.errors import BudgetExceeded
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.errors import DecisionRequired, RunCancelled
-from khai.harness.cv.runner.decisions.parking import check_answer, parked
 from khai.harness.cv.runner.engine.control import RunControl
 from khai.harness.cv.runner.engine.graph import (
     check_links,
@@ -47,7 +45,9 @@ from khai.harness.cv.runner.engine.graph import (
     linked_validator,
     matches,
     resolve,
+    round_of,
 )
+from khai.harness.cv.runner.gears.common.decisions.parking import check_answer, parked
 
 
 class RunBusy(RuntimeError):
@@ -473,6 +473,8 @@ class Runner:
         if self._skip_if_stopped(current, step):
             return None
         run, key = current.run, step["id"]
+        if run["steps"][key]["status"] == StepState.SKIPPED:
+            return None
         try:
             current.control.check_cancelled()
         except RunCancelled as error:
@@ -560,8 +562,8 @@ class Runner:
             state.update(status=StepState.CANCELLED, finished_at=time.time())
             return self._cancelled(run, error, step=key)
         except BaseException as error:
-            self._fail(run, key, error)
-            raise
+            if not self._fail(run, key, error):
+                raise
         return None
 
     def _invoke(self, current: _Pass, step: Mapping[str, Any], request: Any) -> Any:
@@ -613,8 +615,9 @@ class Runner:
         try:
             request = parked(error)
         except ValueError as invalid:
-            self._fail(run, key, invalid)
-            raise
+            if not self._fail(run, key, invalid):
+                raise
+            return None
         deadline = time.time() + self.defaults["runner"]["engine"]["decision_timeout_s"]
         state.update(
             status=StepState.AWAITING_REVIEW,
@@ -667,9 +670,12 @@ class Runner:
             },
         )
 
-    def _fail(self, run: dict[str, Any], key: str, error: BaseException) -> None:
+    def _fail(self, run: dict[str, Any], key: str, error: BaseException) -> bool:
         """Record a step's failure (an interruption that is not an ``Exception`` leaves its outcome
-        uncertain).
+        uncertain). Returns whether the run tolerates it: a round step's definite failure below the
+        graph's ``round_failures.max`` counts as a failed round (``round_failed``) — the step stays
+        FAILED, the rest of its round is skipped and the next round runs. Anything else needs
+        explicit recovery and is re-raised by the caller.
         """
         state = run["steps"][key]
         state.update(
@@ -683,8 +689,59 @@ class Runner:
                 "step": key,
             },
         )
+        if self._tolerated(run, key, error):
+            return True
         run.update(status=RunState.NEEDS_RECOVERY, reason=f"Step {key}: {state['error']}")
         self.runs.save(run, {"event": EngineEvent.STEP_FAILED, "step": key, "error": state["error"]})
+        return False
+
+    def _tolerated(self, run: dict[str, Any], key: str, error: BaseException) -> bool:
+        """Whether the failure is a tolerated failed round: the failed step is in a round (a
+        definite ``Exception`` failure — an uncertain one still needs explicit recovery) and the
+        run's failed rounds stay under the graph's ``round_failures.max``.
+        """
+        steps = {step["id"]: step for step in run["graph"]["steps"]}
+        max_failed = (run["graph"].get("round_failures") or {}).get("max", 0)
+        if (
+            not isinstance(error, Exception)
+            or steps[key].get("part") != Part.ROUND
+            or run.get("failed_rounds", 0) >= max_failed
+        ):
+            return False
+        # Only continue when every Job the failed step submitted is confirmed terminal; a Job
+        # still running (a timeout whose cancellation was unconfirmed, a lost Job) must not run
+        # alongside the next round's.
+        if self.operations is not None:
+            for job in self.operations.jobs(run["id"], key):
+                status = self.operations.client.ports.execution.status(job)
+                if status is not None and not status.state.terminal:
+                    return False
+        run["failed_rounds"] = run.get("failed_rounds", 0) + 1
+        failed_round = round_of(key)
+        for step_id, step in steps.items():
+            if (
+                step_id != key
+                and step.get("part") == Part.ROUND
+                and round_of(step_id) == failed_round
+                and run["steps"][step_id]["status"] == StepState.PENDING
+            ):
+                run["steps"][step_id].update(
+                    status=StepState.SKIPPED, finished_at=time.time()
+                )
+                self.runs.save(
+                    run, {"event": EngineEvent.STEP_SKIPPED, "step": step_id}
+                )
+        run.update(status=RunState.RUNNING, reason=None)
+        self.runs.save(
+            run,
+            {
+                "event": EngineEvent.ROUND_FAILED,
+                "round": failed_round,
+                "step": key,
+                "error": run["steps"][key]["error"],
+            },
+        )
+        return True
 
     def _apply_stops(self, current: _Pass, step: Mapping[str, Any]) -> dict[str, Any] | None:
         """The first ``stop_if`` entry that holds on the step's result stops the loop. In the baseline

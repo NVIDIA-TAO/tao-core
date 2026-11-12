@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The step graph (``khai.cv.step-graph.v1``): what the runner compiles a run's workflow into and its
 engine runs.
 
@@ -15,7 +14,7 @@ from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import Field, model_validator
 
-from khai.core.cv.schema.common import Document, Object, Text
+from khai.core.cv.schema.common import Count, Document, Object, Text
 from khai.core.cv.vocab import Comparison, Part
 
 Path = list[Union[str, Annotated[int, Field(ge=0)]]]  # keys and list indexes
@@ -75,8 +74,15 @@ class GraphStep(Document):
     part: Optional[Part] = None
 
 
+class ResolvedRoundFailures(Document):
+    """``round_failures`` resolved for one run's graph: how many failed rounds it tolerates."""
+
+    max: Count
+
+
 class StepGraph(Document):
     """A step graph (``khai.cv.step-graph.v1``): the ordered steps the runner's engine runs."""
 
     schema_version: Literal[1]
     steps: list[GraphStep] = Field(min_length=1)  # at most limits.graph_steps (checked by the engine)
+    round_failures: Optional[ResolvedRoundFailures] = None

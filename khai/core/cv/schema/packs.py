@@ -1,16 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""The khai.cv <-> model pack contract (``khai.cv.pack.v1``): what a pack declares and how KHAI runs it.
+"""The khai.op <-> model pack contract (``khai.cv.pack.v1``): what a pack declares and how KHAI runs it.
 
 A model pack is a directory with ``manifest.json`` (``PackManifest``) and an entry class implementing
-``khai.cv.core.ModelPack``. Every operation is one Job: the host writes a
+``khai.op.ModelPack``. Every operation is one Job: the host writes a
 ``khai.core.cv.container.JobRequest`` whose payload is a ``PackJob`` (``payload_type``
 ``khai.core.cv.payloads.OPERATION_TYPE``) into the Job's directory and runs ``khai-op run`` in the Project's
-operation container (contract v2). The job names the operation, checkpoint, configuration, input datasets
+operation container (contract). The job names the operation, checkpoint, configuration, input datasets
 (paths inside the staged inputs), the plan's scoring options and the output directory; the worker writes
 ``result.json`` (``PackResult``) and the output manifest there. Scoring is shared per task
-(``khai.cv.tasks.<category>.<name>.evaluation``).
+(``khai.op.tasks.<category>.<name>.evaluation``).
 """
 
 from typing import Literal, Optional
@@ -18,11 +17,11 @@ from typing import Literal, Optional
 from pydantic import Field, model_validator
 
 from khai.core.cv.schema.common import Document, Object, Text
-from khai.core.cv.vocab import MODULE_GEAR, Device, Name, Operation, PackRole, PackStatus, SearchMethod
+from khai.core.cv.vocab import Device, Name, Operation, PackRole, PackStatus, SearchMethod
 
 CONTRACT_VERSION = 1
-WORKER_PACKAGE = "khai.cv"  # the worker runtime (model code, tasks, gear-module methods)
-WORKER_MODULE = f"{WORKER_PACKAGE}.core.cli"  # ``python -m <WORKER_MODULE> run|selfcheck ...``
+WORKER_PACKAGE = "khai.op"  # the worker runtime (model code, tasks, gear-module methods)
+WORKER_MODULE = f"{WORKER_PACKAGE}.cli"  # ``python -m <WORKER_MODULE> run|selfcheck ...``
 WORKER_ENTRYPOINT = "khai-op"  # the same worker as a console script
 # ``run --job <JOB_FILE>`` writes ``<output>/<RESULT_FILE>``
 JOB_FILE, RESULT_FILE = ("job.json", "result.json")
@@ -30,9 +29,7 @@ SELFCHECK_CONFIG_FILE = "config.json"  # ``selfcheck --config <file>``
 PACK_MANIFEST_FILE = "manifest.json"  # a pack's ``PackManifest``
 PACK_MODULE_PREFIX = "khai_pack_"  # a loaded pack's unique import name: <prefix><id>_<location digest>
 INFERENCE_SCRIPT = "inference"  # ``khai-op inference``: predict without annotations (scripts/inference.py)
-METHODS_ENTRY_POINT = f"{WORKER_PACKAGE}.methods"  # entry-point group external method packages register under
-# Built-in methods, one package per gear
-GEAR_PACKAGES = {gear: f"{WORKER_PACKAGE}.{gear.value}" for gear in sorted(set(MODULE_GEAR.values()))}
+METHODS_ENTRY_POINT = "khai.methods"  # entry-point group external method packages register under
 UNVERSIONED_PACKAGE = (
     "installed"  # a selfcheck's version of an importable module without distribution metadata
 )
@@ -130,7 +127,7 @@ def worker_command(python: str, verb: WorkerVerb, **options: str) -> list[str]:
 # The standard pack layout every built-in pack (and the template) follows.
 LAYOUT = {
     PACK_MANIFEST_FILE: "identity, operations, requirements, defaults and configuration schema"
-    " (built-in packs: composed from khai/core/cv/catalog/models/ and cv/config/)",
+    " (built-in packs: composed from the declared catalog entries and model configurations)",
     "pack.py": "KHAI entry class used by the core flows",
     "README.md": "model documentation",
     "dataloader/": "data processing, dataset classes and transforms",
@@ -264,7 +261,7 @@ class PackResult(Document):
     predictions: Optional[str] = None  # infer: JSONL file, one prediction per row
     exported: Optional[list[str]] = None  # export: the exported model files (relative to output)
     export_metadata: Optional[str] = None  # export: their metadata file (``OutputFile.EXPORT_METADATA``)
-    tracking: Optional[Object] = None  # train: the experiment tracker's run (provider, mode, run id, directory)
+    tracking: Optional[Object] = None  # train: the experiment tracker's run (provider, mode, run id)
     log: Optional[list] = None
     container_contract: Optional[int] = Field(None, ge=1)  # the operation container contract that ran the Job
     usage: Optional[JobUsage] = None

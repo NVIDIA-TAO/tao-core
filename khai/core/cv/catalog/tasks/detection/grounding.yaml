@@ -1,4 +1,4 @@
-# Phrase-grounded box detection: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/detection/grounding/
+# Phrase-grounded box detection: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/detection/grounding/
 id: detection.grounding.v1
 category: detection
 title: Phrase-grounded box detection

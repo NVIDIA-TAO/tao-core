@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The runner's default registries: every model of the catalog, and the components a graph can name.
 
 The working components run as Jobs (``runner.operations.OperationComponent``: the request goes to
@@ -40,12 +39,9 @@ from khai.harness.cv.registries.models import (
     catalog_specs,
 )
 from khai.harness.cv.registries.tasks import default_tasks
-from khai.harness.cv.runner.decisions.common import register_checkers
-from khai.harness.cv.runner.decisions.data_gear import FailureRouter, IterationSettings
-from khai.harness.cv.runner.decisions.model_gear.nas import register_model_gear
+from khai.harness.cv.runner import gears
 from khai.harness.cv.runner.engine.components import ComponentRegistry
 from khai.harness.cv.runner.operations import OperationComponent, Target
-from khai.harness.cv.runner.selections import AccumulatedSelection
 
 # component -> (contract kind, the operation whose Job does its work, description, the decision values it
 # uses)
@@ -172,12 +168,7 @@ def default_registry(models: ModelRegistry | None = None) -> ComponentRegistry:
                 Target(operation, uses=uses),
             )
         )
-    # the runner's own decisions, in-process
-    registry.register(FailureRouter(registry), FailureRouter.schemas)
-    registry.register(IterationSettings(), IterationSettings.schemas)
-    registry.register(AccumulatedSelection(), AccumulatedSelection.schemas)
-    register_checkers(registry)
-    register_model_gear(registry)
+    gears.register_decisions(registry)  # the runner's own decisions, in-process
     return registry
 
 

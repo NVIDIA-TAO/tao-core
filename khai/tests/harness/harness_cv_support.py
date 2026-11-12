@@ -1,28 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Shared CPU fixtures for the CV planner and runner suites (``khai.harness.cv``).
-
-Jobs run through the local backend (``runner.local``): ``khai-op run`` from the khai.cv environment,
-named by the ``KHAI_OP`` environment variable (for example ``<khai.cv checkout>/.venv/bin/khai-op``).
-This process never imports the operation package; suites that need real Jobs skip when ``KHAI_OP`` is
-unset.
-
-The fake Mask Grounding DINO pack keeps the real manifest (from khai.core's catalog), the khai-op runner
-and the referring task (data format, scoring, gap analysis); only the network is a CPU double, run inside
-the khai-op process. A checkpoint is JSON: ``generation`` 0 predicts a single pixel (IoU 0 on every
-fixture annotation); each training run bumps the generation, and a trained checkpoint predicts the
-annotation exactly (IoU 1) unless ``learns`` is false. Dataset snapshots are Jobs too
-(``DatasetOperations.snapshot``).
+"""Shared CPU fixtures for the CV planner and runner suites (``khai.harness.cv``) — the default
+tier: no gear package and no op stack is needed. The fake Mask Grounding DINO pack keeps the real
+manifest (from khai.core's catalog), the khai-op runner and the referring task (data format,
+scoring, gap analysis); only the network is a CPU double, written into the pack, and the role
+snapshots are ``fake_mgd_datasets`` references — engine tests never reach the op service. Tests
+that run real Jobs live in the system tier (``tests/system/cv_support.py``). A checkpoint is JSON:
+``generation`` 0 predicts a single pixel (IoU 0 on every fixture annotation); each training run
+bumps the generation, and a trained checkpoint predicts the annotation exactly (IoU 1) unless
+``learns`` is false.
 """
 
 import json
 import os
-import subprocess
-import unittest
 from pathlib import Path
 
-from khai.core.cv.container import Stage
 from khai.core.cv.defaults import load as load_defaults
 from khai.core.cv.payloads import REQUEST_TYPE
 from khai.harness.cv.registries.models import BindingRequest
@@ -36,16 +28,13 @@ from khai.harness.cv.runner import Runner, default_registry, register_model
 from khai.harness.cv.runner.engine import RunnerOptions
 from khai.harness.cv.runner.local import local_ports
 from khai.harness.cv.runner.operations import (
-    DatasetOperations,
     OperationClient,
     OperationPorts,
-    OperationScope,
     RevisionOperations,
 )
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 
 KHAI_OP = os.environ.get("KHAI_OP", "")
-NO_KHAI_OP = "set KHAI_OP to the khai-cv environment's khai-op to run real Jobs"
 
 SIMPLE = {
     "type": "object",
@@ -58,7 +47,6 @@ POLICY = {"embedding_space": "fixture-v1", "top_k": 2, "max_samples": 1, "simila
 REGION = {"mask": {"size": [2, 2], "counts": [1, 3]}}
 EXECUTION_DIR = "execution"  # <root>/execution: the local Jobs of a fixture
 TEST_PLAN, TEST_REVISION = "plan_test", 1
-PLANNER_PLAN, PLANNER_REVISION = "planner", 1  # planning Jobs made before a plan exists
 # Local Jobs answer in milliseconds: poll often.
 LOCAL_OVERRIDES = {"execution": {"poll_s": 0.02}, "runner": {"engine": {"process_poll_s": 0.02}}}
 # The predefined deft loop without the routing paths not built yet (augment, generate, auto_label,
@@ -111,20 +99,6 @@ MINING_DEFT = {
     ],
     "rounds": {"$setting": "iterations"},
 }
-# Evaluate a checkpoint, then measure it where it deploys (``check_deployment``: the worker's
-# measure.local_gpu).
-MEASURED_EVAL = {
-    "id": "measured_eval",
-    "version": 1,
-    "title": "Evaluate and measure",
-    "description": "evaluate, then time on the worker",
-    "settings": {"deployment": {"$type": "deployment"}},
-    "required_settings": ["deployment"],
-    "baseline": [{"step": "evaluate", "id": "baseline", "role": "proxy", "stop_at_kpi": False}],
-    "round": [],
-    "rounds": 0,
-    "final": [{"step": "check_deployment", "id": "latency", "deployment": {"$setting": "deployment"}}],
-}
 
 
 def mining_workflows():
@@ -146,18 +120,9 @@ def revision_operations(providers: WorkspaceProviders, ports: OperationPorts, id
     return RevisionOperations(OperationClient(ports, providers, local_defaults()), *identity)
 
 
-def planner_datasets(providers: WorkspaceProviders, ports: OperationPorts):
-    """The planner's dataset services (stage ``planning``) over ``providers``' cache."""
-    defaults = local_defaults()
-    scope = OperationScope(
-        PLANNER_PLAN, PLANNER_REVISION, defaults["runner"]["default_run_id"], Stage.PLANNING
-    )
-    return DatasetOperations(OperationClient(ports, providers, defaults), scope)
-
-
 def deft_runner(registry, root):
-    """A Runner on local providers under ``root`` whose Jobs run as local khai-op processes
-    (``<root>/execution``)."""
+    """A Runner on local providers under ``root`` whose Jobs would run as local khai-op processes
+    (``<root>/execution``); the default tier's tests never submit one."""
     providers = WorkspaceProviders(root, defaults=local_defaults())
     ports = local_ports(Path(root) / EXECUTION_DIR, [KHAI_OP])
     return Runner(
@@ -167,22 +132,10 @@ def deft_runner(registry, root):
     )
 
 
-def require_khai_op():
-    """Skip the calling test unless real Jobs can run (``KHAI_OP``)."""
-    if not KHAI_OP:
-        raise unittest.SkipTest(NO_KHAI_OP)
-
-
-def datasets_of(providers):
-    """The dataset services (stage ``planning``) over ``providers``' cache, on local khai-op Jobs."""
-    require_khai_op()
-    return planner_datasets(providers, local_ports(providers.root / EXECUTION_DIR, [KHAI_OP]))
-
-
 FAKE_MGD_PACK = """import json
 from pathlib import Path
 import numpy as np
-from khai.cv.core import ModelPack
+from khai_pytorch.ops.pack import ModelPack
 
 
 class FakeMgdPack(ModelPack):
@@ -243,43 +196,30 @@ def write_mgd_roles(root):
     return roles
 
 
-def mgd_datasets(providers, root, format="mgd.referring"):
-    """``write_mgd_roles`` snapshotted by khai-op Jobs into ``providers``' cache: the role snapshot
-    references."""
-    services = datasets_of(providers)
+def fake_mgd_datasets(root, format="mgd.referring"):
+    """``write_mgd_roles`` with snapshot-shaped references and no Jobs: the role snapshot
+    references for engine tests that never reach the op service."""
     return {
-        role: services.snapshot(str(data), {"role": role, "format": format})["dataset"]
+        role: {"uri": f"file://{data}", "sha256": "0" * 64, "schema": "dataset"}
         for role, data in write_mgd_roles(root).items()
     }
 
 
-def fixture_datasets(root):
-    """The planner's dataset services (stage ``planning``) over the ``mgd_fixture`` under ``root``."""
-    return datasets_of(WorkspaceProviders(Path(root) / "state", defaults=local_defaults()))
+def mgd_fixture(root, datasets):
+    """A runner with the fake MGD pack bound, the role snapshots ``datasets`` makes and an untrained
+    checkpoint that learns. ``datasets`` is a callable ``(data_dir, format) -> roles`` —
+    ``fake_mgd_datasets`` for tests that never reach the op service."""
+    return _mgd_fixture(root, {"generation": 0, "learns": True}, datasets)
 
 
-def mgd_fixture(root):
-    """A runner with the fake MGD pack bound, the role snapshots and an untrained checkpoint that
-    learns."""
-    return _mgd_fixture(root, {"generation": 0, "learns": True})
-
-
-def non_learning_mgd_fixture(root):
-    """``mgd_fixture`` with a checkpoint that training never improves."""
-    return _mgd_fixture(root, {"generation": 0, "learns": False})
-
-
-def _mgd_fixture(root, initial):
+def _mgd_fixture(root, initial, datasets):
     root = Path(root)
     pack = mgd_fixture_pack(root)
     registry = default_registry()
     request = BindingRequest("mask-grounding-dino", pack, {"device": "cpu"}, timeout_seconds=60)
     binding = register_model(registry, request)
     runner = deft_runner(registry, root / "state")
-    # The runner's cache
-    roles = mgd_datasets(
-        WorkspaceProviders(root / "state", defaults=local_defaults()), root / "data", binding.format
-    )
+    roles = datasets(root / "data", binding.format)
     (root / "initial.pth").write_text(json.dumps(initial))
     checkpoint = runner.artifacts.put_file(root / "initial.pth", "model-checkpoint")
     return (
@@ -330,26 +270,3 @@ def binding_config(binding, **extra):
         "requirements": {"device": "cpu", "modules": ["numpy"]},
         **extra,
     }
-
-
-FIXTURES = Path(__file__).resolve().parent / "cv" / "fixtures"
-
-
-def recorded_referring_analysis():
-    """The failure report the Mask Grounding DINO analyzer answers for the five referring expressions
-    of khai.cv's ``tests/cv/cv_support.referring_request`` (recorded from the khai.cv environment)."""
-    return json.loads((FIXTURES / "referring_analysis.json").read_text())
-
-
-def worker_python():
-    """The khai.cv environment's interpreter, beside ``KHAI_OP``."""
-    return str(Path(KHAI_OP).with_name("python")) if KHAI_OP else ""
-
-
-def in_worker(code):
-    """Run ``code`` in the khai.cv environment (never in this process); its stripped stdout, or "" on
-    failure."""
-    if not KHAI_OP:
-        return ""
-    completed = subprocess.run([worker_python(), "-c", code], capture_output=True, text=True)
-    return completed.stdout.strip() if completed.returncode == 0 else ""

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The khai.core.cv YAML data ships with the package: every file is matched by a package-data glob.
 
 The check reads pyproject.toml and expands its globs the way setuptools does (relative to the package
@@ -11,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[3]  # khai/: the project root and the `khai` package
+ROOT = Path(__file__).resolve().parents[3]
 PACKAGE = ROOT / "core"
 
 

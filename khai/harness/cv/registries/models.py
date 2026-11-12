@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The model registry and host-owned bindings.
 
 The registry holds a ``ModelSpec`` per model of the khai.core catalog

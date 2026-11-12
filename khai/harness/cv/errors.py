@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV harness's failures as khai.core (ENG) errors: ``fail`` raises the ENG class for the failure's
 kind and keeps the diagnostic fields in ``details``; ``DecisionRequired`` parks a step on a decision.
 
@@ -58,8 +57,8 @@ class DecisionAsk:
 
 class DecisionRequired(RuntimeError):
     """A step needs a decision before it continues: the engine parks the step on ``ask``
-    (``runner.decisions.parking``) and runs it again with the answer (``Runner.answer_decision``). The
-    message is the question.
+    (``runner.gears.common.decisions.parking``) and runs it again with the answer
+    (``Runner.answer_decision``). The message is the question.
     """
 
     def __init__(self, question: str, ask: DecisionAsk) -> None:

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The planner's loop ports (``khai.harness.cv.planner``): the model catalog over the site's bindings,
 input determination with the filled values listed, and teacher selection with its checks."""
 
@@ -9,9 +8,16 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from harness_cv_support import BINDING, MODEL, binding_config, mgd_fixture, pas_request
+from harness_cv_support import (
+    BINDING,
+    MODEL,
+    binding_config,
+    fake_mgd_datasets,
+    mgd_fixture,
+    pas_request,
+)
 
-from khai.core.cv.schema import normalize
+from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import KhaiError, NotFoundError
 from khai.harness.cv.context import CvContext
@@ -31,7 +37,7 @@ class PortsCase(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
-        self.fixture, binding, inputs = mgd_fixture(root)
+        self.fixture, binding, inputs = mgd_fixture(root, datasets=fake_mgd_datasets)
         config = binding_config(
             binding, id=BINDING, name="PAS fixture", simulation=True, checkpoint=inputs["checkpoint"]
         )

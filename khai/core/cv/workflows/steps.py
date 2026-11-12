@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Describe workflow step types and resolve their options, dataset roles and input/output slots."""
 
 import json
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from functools import lru_cache
@@ -13,13 +13,22 @@ from typing import Annotated, Any, Literal, Optional, Union
 import yaml
 from pydantic import Field, TypeAdapter, ValidationError
 
-from khai.core.cv.schema.common import Document, Text, first_error
-from khai.core.cv.schema.workflow import Deployment, SearchSpace, SelectionPolicy, SettingRef
+from khai.core.cv.schema.common import (
+    Deployment,
+    Document,
+    HyperparameterSpace,
+    SearchSpace,
+    SelectionPolicy,
+    SettingRef,
+    Text,
+    first_error,
+)
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import (
     ComponentKind,
     DistillMode,
     Gear,
+    HpoMethod,
     Operation,
     QuantizedPrecision,
     Role,
@@ -27,9 +36,13 @@ from khai.core.cv.vocab import (
     Strategy,
 )
 
-STEPS_FILE = Path(__file__).resolve().parent / "data" / "steps.yaml"
+STEPS_DIR = Path(__file__).resolve().parent / "steps"
 
-_OF_SLOT = "{of}"  # needs / gives: the slot named by option ``of``
+_COMMON = "common"  # the steps.yaml file of the step types every gear's workflow may use
+
+_PLACEHOLDER = re.compile(
+    r"^\{(\w+)\}$"
+)  # needs / gives: the slot named by this option, or omitted when null
 
 _OPTIONAL_SLOT = "?"  # needs / gives suffix: only when option ``data`` names that slot
 
@@ -54,6 +67,8 @@ TYPES = {
     "deployment": Deployment,
     "search_space": SearchSpace,
     "selection_policy": SelectionPolicy,
+    "hyperparameter_space": HyperparameterSpace,
+    "hpo_method": HpoMethod,
 }
 
 
@@ -82,11 +97,12 @@ class OptionSpec(Document):
 
 
 class StepType(Document):
-    """One step type of ``steps.yaml``: its gear, the component kind it invokes, the model operation it
-    spends, its options, the roles it reads and the slots it needs and gives.
+    """One step type of ``steps/<gear>.yaml``: the gear it belongs to (``None`` for the common steps every
+    gear's workflow may use), the component kind it invokes, the model operation it spends, its options,
+    the roles it reads and the slots it needs and gives.
     """
 
-    gear: Gear = Gear.DATA_GEAR
+    gear: Optional[Gear] = None
     kind: ComponentKind
     operation: Optional[Operation] = None
     summary: Text
@@ -139,14 +155,25 @@ def _adapter(step_type: StepType, name: str) -> TypeAdapter:
 
 @lru_cache(maxsize=1)
 def steps() -> dict[str, StepType]:
-    """Every step type, by name (validated ``steps.yaml``)."""
-    raw = yaml.safe_load(STEPS_FILE.read_text())
-    try:
-        catalog = {name: StepType.model_validate_json(json.dumps(spec)) for name, spec in raw.items()}
-    except ValidationError as error:
-        raise ValueError(f"Invalid step catalog: {first_error(error)}") from None
+    """Every step type, by name (validated ``steps/<gear>.yaml``; the file gives the gear, names are unique
+    across files).
+    """
+    catalog = {}
+    for path in sorted(STEPS_DIR.glob("*.yaml")):
+        gear = None if path.stem == _COMMON else Gear(path.stem) if path.stem in Gear.values() else None
+        if path.stem != _COMMON and gear is None:
+            raise ValueError(f"Step catalog: {path.name} is not common.yaml or a gear of vocab.Gear")
+        raw = yaml.safe_load(path.read_text())
+        for name, spec in raw.items():
+            spec = {**spec, "gear": gear}
+            if name in catalog:
+                raise ValueError(f"Step catalog: step type {name!r} is defined twice")
+            try:
+                catalog[name] = StepType.model_validate_json(json.dumps(spec))
+            except ValidationError as error:
+                raise ValueError(f"Invalid step catalog: {first_error(error)}") from None
     for name, step in catalog.items():
-        slots = [slot for slot in [*step.needs, *step.gives] if slot != _OF_SLOT]
+        slots = [slot for slot in [*step.needs, *step.gives] if not _PLACEHOLDER.match(slot)]
         unknown = {slot.rstrip(_OPTIONAL_SLOT) for slot in slots} - set(Slot.values())
         if unknown:
             raise ValueError(f"Step catalog: {name} names unknown slots {sorted(unknown)}")
@@ -188,13 +215,17 @@ def step_roles(step: Mapping[str, Any]) -> set[str]:
 
 
 def _slots(step: Mapping[str, Any], names: list[str]) -> list[str]:
-    """``names`` (a step type's ``needs`` or ``gives``) for one step: ``{of}`` becomes the slot its ``of``
-    option names, and ``slot?`` is kept only when its ``data`` option names that slot.
+    """``names`` (a step type's ``needs`` or ``gives``) for one step: ``{name}`` becomes the slot the
+    option ``name`` names (omitted when that option is null), and ``slot?`` is kept only when its ``data``
+    option names that slot.
     """
     values, slots = options(step), []
     for slot in names:
-        if slot == _OF_SLOT:
-            slots.append(values["of"])
+        placeholder = _PLACEHOLDER.match(slot)
+        if placeholder:
+            named = values.get(placeholder.group(1))
+            if named is not None:
+                slots.append(named)
         elif slot.endswith(_OPTIONAL_SLOT):
             if values.get(_DATA_OPTION) == slot.removesuffix(_OPTIONAL_SLOT):
                 slots.append(slot.removesuffix(_OPTIONAL_SLOT))

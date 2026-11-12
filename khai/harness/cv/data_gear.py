@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Data Gear: the DEFT loop for one teacher, as its own session on the workflow runner (``cv/runner``).
 
 The Data Gear is a loop, not a fixed list of steps: each round it evaluates the teacher, diagnoses its
@@ -44,7 +43,8 @@ from khai.core.cv.vocab import ErrorCode, Gear, Module
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput, sealed
-from khai.harness.cv.runner.decisions.common.checker import resolve_kpi
+from khai.harness.cv.runner.gears import BoundRunner
+from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import FROM_POLICY, HYBRID, KNN, has_prompts
 from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.runner.results import ResultScope, run_result
@@ -53,7 +53,6 @@ from khai.harness.cv.runner.staging import (
     check_experiment,
     objective,
 )
-from khai.harness.cv.runner.steps import BoundRunner
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
 

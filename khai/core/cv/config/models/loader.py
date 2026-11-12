@@ -1,9 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+"""Resolve built-in Python defaults, YAML recipes and caller overrides without worker imports.
 
-"""Resolve built-in Python defaults, YAML recipes and caller overrides without worker imports."""
+Model configurations are discovered through the ``khai.config`` declarations (``config/spec.py``):
+every declared ``models`` package contributes one folder per model. ``config_dirs()`` returns the
+folders the configuration is read from — every declared models package plus each declaration's
+sibling ``common`` package when it has one.
+"""
 
 import importlib
+import importlib.util
 import pkgutil
 from collections.abc import Mapping
 from copy import deepcopy
@@ -14,26 +20,37 @@ from typing import Any
 
 import yaml
 
-from khai.core.cv.config import models
+from khai.core.cv.config.spec import register_cache_reset, specs
 from khai.core.cv.schema.common import Document
 from khai.core.validation import validate_json, validate_schema
-
-CONFIG_DIR = Path(__file__).resolve().parents[1]
 
 
 @lru_cache(maxsize=None)
 def _configurations() -> dict[str, ModuleType]:
-    """Discover model packages once, on first use; ids come from folder names, never from callers."""
+    """Discover the model packages of every declaration once, on first use; ids come from folder
+    names, never from callers. A model id declared by two packages fails naming both.
+    """
     configurations = {}
-    for module_info in pkgutil.iter_modules(models.__path__):
-        if not module_info.ispkg:
+    owners = {}
+    for declaration in specs():
+        if declaration.models is None:
             continue
-        name = module_info.name
-        module = importlib.import_module(f"{models.__name__}.{name}.default_config")
-        experiment = getattr(module, "ExperimentConfig", None)
-        if not (isinstance(experiment, type) and issubclass(experiment, Document)):
-            raise ValueError(f"Model package {name!r} must define default_config.ExperimentConfig")
-        configurations[name.replace("_", "-")] = module
+        package = importlib.import_module(declaration.models)
+        for module_info in pkgutil.iter_modules(package.__path__):
+            if not module_info.ispkg:
+                continue
+            name = module_info.name
+            module = importlib.import_module(f"{declaration.models}.{name}.default_config")
+            experiment = getattr(module, "ExperimentConfig", None)
+            if not (isinstance(experiment, type) and issubclass(experiment, Document)):
+                raise ValueError(f"Model package {name!r} must define default_config.ExperimentConfig")
+            model_id = name.replace("_", "-")
+            if model_id in configurations:
+                raise ValueError(
+                    f"Model {model_id!r} is declared by both {owners[model_id]} and {declaration.models}"
+                )
+            configurations[model_id] = module
+            owners[model_id] = declaration.models
     return configurations
 
 
@@ -43,6 +60,44 @@ def _configuration(model_id: str) -> ModuleType:
         return _configurations()[model_id]
     except KeyError:
         raise ValueError(f"Unknown model configuration: {model_id!r}") from None
+
+
+def _common_dir(models_package: str) -> Path | None:
+    """The folder of the ``common`` package sibling to a declared models package (``a.b.models``
+    pairs with ``a.b.common``), or ``None`` when the declaration has no parent package or the
+    sibling does not exist.
+    """
+    parent, _, _ = models_package.rpartition(".")
+    if not parent:
+        return None
+    found = importlib.util.find_spec(f"{parent}.common")
+    if found is None or not found.submodule_search_locations:
+        return None
+    return Path(next(iter(found.submodule_search_locations))).resolve()
+
+
+@lru_cache(maxsize=None)
+def _config_dirs() -> tuple[Path, ...]:
+    """The folder of every declared models package plus each declaration's sibling ``common``
+    package folder when it has one, computed once."""
+    directories = []
+    for declaration in specs():
+        if declaration.models is None:
+            continue
+        package = importlib.import_module(declaration.models)
+        directories.append(Path(next(iter(package.__path__))).resolve())
+        common = _common_dir(declaration.models)
+        if common is not None:
+            directories.append(common)
+    return tuple(directories)
+
+
+def config_dirs() -> tuple[Path, ...]:
+    """The folders the configuration is read from: every declared models package and each
+    declaration's sibling ``common`` package when it has one. ``ValueError`` propagates from an
+    unimportable declaration.
+    """
+    return _config_dirs()
 
 
 def merge(base: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
@@ -75,6 +130,11 @@ def _recipe(model_id: str) -> dict[str, Any]:
     return value
 
 
+def model_ids() -> tuple[str, ...]:
+    """The built-in model ids (folder names), sorted."""
+    return tuple(sorted(_configurations()))
+
+
 def load_model(model_id: str, overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Apply caller overrides over Python defaults and the packaged YAML recipe, then validate."""
     module = _configuration(model_id)
@@ -87,3 +147,13 @@ def load_model(model_id: str, overrides: Mapping[str, Any] | None = None) -> dic
 def model_recipe(model_id: str) -> dict[str, Any]:
     """Return the resolved defaults and schema used to assemble a compatible worker manifest."""
     return {"defaults": load_model(model_id), "config_schema": model_schema(model_id)}
+
+
+def _reset_caches() -> None:
+    """Drop every cache derived from the declarations (``config.spec.installed`` runs it)."""
+    _configurations.cache_clear()
+    _config_dirs.cache_clear()
+    _recipe.cache_clear()
+
+
+register_cache_reset(_reset_caches)

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """``verify`` method params: how labelled or generated data is checked before it enters training (shapes
 only; values: defaults.py ``methods.verify``).
 """

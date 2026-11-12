@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The ``payload_type`` of every CV document that travels inside a record, defined once.
 
 A record (khai.core's PlanSpec, ProjectSpec, RunRequest and RunResult; ``planning.TaskSpec``; a Job's

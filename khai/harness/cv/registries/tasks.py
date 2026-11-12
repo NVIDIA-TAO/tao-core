@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Task registry: the task profiles of the khai.core CV catalog (``registries.packaged.task_profiles``).
 
 Each profile is the shared contract for every model of a task: annotation rows, metrics (the first is the
 primary KPI), the scoring protocol and the gap analyzer's failure vocabulary. The harness reads them as
-data; the scoring and analysis code that implements them runs in khai.cv's operation container.
+data; the scoring and analysis code that implements them runs in khai.op's operation container.
 """
 
 from collections.abc import Mapping

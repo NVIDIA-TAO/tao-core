@@ -1,4 +1,4 @@
-# Referring segmentation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/segmentation/referring/
+# Referring segmentation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/segmentation/referring/
 id: segmentation.referring.v1
 category: segmentation
 title: Referring segmentation
@@ -45,4 +45,4 @@ gap_analysis:
   slices: {short_expression_words: 3, medium_expression_words: 8}
 reference_models:
 - name: Mask Grounding DINO
-  source: 'khai-cv: models/mask_grounding_dino; tao-pytorch: cv/mask_grounding_dino'
+  source: 'khai.op: models/mask_grounding_dino; tao-pytorch: cv/mask_grounding_dino'

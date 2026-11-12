@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """``quantize`` method params: the fit ladder's precision rungs, PTQ, mixed precision and QKD (shapes only;
 values: defaults.py ``methods.quantize``).
 """

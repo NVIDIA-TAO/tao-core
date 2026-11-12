@@ -1,4 +1,4 @@
-# Relative depth estimation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/depth/relative/
+# Relative depth estimation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/depth/relative/
 id: depth.relative.v1
 category: depth
 title: Relative depth estimation

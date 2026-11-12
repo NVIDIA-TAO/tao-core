@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Gear recipes: the fixed sequence of jobs each gear stage of a plan revision's gears runs.
 
 Data Gear (the teacher): baseline evaluation on the proxy set, mining from the pool, fine-tuning,
 then measuring accuracy on the proxy set and performance on the deployment target. Each step is one
-khai.cv operation Job (``khai.core.cv.schema.PackJob`` in, ``PackResult`` out); all scientific work
+khai.op operation Job (``khai.core.cv.schema.PackJob`` in, ``PackResult`` out); all scientific work
 happens inside the operations.
 
 Model Gear (the student): one job handed to the Model Gear backend with the trained teacher and

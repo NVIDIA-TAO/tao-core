@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""The CV operation container contract, version 2: what a ``khai-op`` image does for one Job.
+"""The CV operation container contract: what a ``khai-op`` image does for one Job.
 
 ENG's compute stack keeps one long-lived container per compute Project (one per plan revision, and one
 for its sealed final benchmark) and runs every Job as one command
@@ -39,7 +38,7 @@ from khai.core.cv.schema.common import Document, Object, Text
 from khai.core.cv.schema.packs import WORKER_ENTRYPOINT, JobUsage, WorkerVerb
 from khai.core.cv.vocab import Name
 
-CONTRACT_VERSION = 2
+CONTRACT_VERSION = 1
 DOMAIN = "cv"
 ENTRYPOINT = WORKER_ENTRYPOINT  # khai-op
 IMAGE_DIGEST_ENV = "KHAI_IMAGE_DIGEST"  # set by the host when it creates the container: the image's digest
@@ -54,15 +53,17 @@ class Label(Name):
     CORE_VERSION = "ai.nvidia.khai.core.version"
     DOMAIN_VERSION = "ai.nvidia.khai.domain.version"
     CV_CONTRACT = "ai.nvidia.khai.cv.contract"
+    STACK = "ai.nvidia.khai.stack"
 
 
 IMAGE_LABELS = {
     Label.CONTAINER_CONTRACT: "CONTRACT_VERSION this image implements",
     Label.DOMAIN: "domain id: cv",
     Label.ENTRYPOINT: "the operation command: khai-op",
-    Label.CORE_VERSION: "khai-core version inside the image",
-    Label.DOMAIN_VERSION: "khai-cv version inside the image",
+    Label.CORE_VERSION: "khai.core version inside the image",
+    Label.DOMAIN_VERSION: "stack package version inside the image",
     Label.CV_CONTRACT: "CV payload contract (schema.CONTRACT_VERSION)",
+    Label.STACK: "stacks the image activates (KHAI_STACK)",
 }
 
 
@@ -194,7 +195,7 @@ class JobFiles(Protocol):
 class JobRequest(Document):
     """``job.json``: one CV operation Job, written by the host (``khai.harness.cv.runner.operations``) into
     the Job's directory before ``khai-op run`` is submitted, and read by the worker
-    (``khai.cv.core.container``). ``payload`` is a ``schema.PackJob`` (``payload_type``
+    (``khai.op.container``). ``payload`` is a ``schema.PackJob`` (``payload_type``
     ``payloads.OPERATION_TYPE``).
 
     ``stage``: why the Job runs (only a final benchmark Job sees the ``sealed`` root). ``idempotency_key``:
@@ -234,7 +235,7 @@ class JobRequest(Document):
 
 class ProgressLine(Document):
     """One line of ``progress.jsonl``: the worker appends one while an operation runs
-    (``khai.cv.core.runtime.progress``), on a phase change, else at most once per phase per
+    (``khai.op.progress``), on a phase change, else at most once per phase per
     ``progress_every_s``. ``t``: when (RFC 3339, UTC); ``step`` of ``of``: the position within the
     phase; ``metrics``: the latest values (a training loss, ...).
     """

@@ -138,7 +138,7 @@
   }
  ],
  "gap_report": {
-  "analyzer": "khai.cv.tasks.segmentation.referring.gap_analyzer:ReferringGapAnalyzer",
+  "analyzer": "khai.op.tasks.segmentation.referring.gap_analyzer:ReferringGapAnalyzer",
   "analyzer_version": "1.1.0",
   "bad_sample_count": 3,
   "kind": "khai.gap-report",
@@ -165,7 +165,7 @@
   "Failures are observed measurements, not causal explanations."
  ],
  "provenance": {
-  "analyzer": "khai.cv.tasks.segmentation.referring.gap_analyzer:ReferringGapAnalyzer",
+  "analyzer": "khai.op.tasks.segmentation.referring.gap_analyzer:ReferringGapAnalyzer",
   "analyzer_version": "1.1.0",
   "component_id": "analyze.mask-grounding-dino.referring",
   "component_version": "1.0.0",

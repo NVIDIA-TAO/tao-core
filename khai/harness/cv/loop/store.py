@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """SQLite persistence for plans, attempts, stages, steps, agent reports, plan commands, the plan
 proposal waiting for each owner's approval and the responses stored under idempotency keys.
 

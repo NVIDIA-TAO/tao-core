@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The host resolves every decision value into the Job (``khai.core.cv.resolved``), from its injected
 defaults: the Job a component or a dataset service sends carries them, an override of the defaults
 reaches the Job, and an image whose contracts differ from the host's is refused before any Job
@@ -158,7 +157,7 @@ class ImageCompatibilityTests(unittest.TestCase):
     def test_a_matching_image_passes_and_reports_the_versions(self):
         result = check_image(self.described())
         self.assertTrue(result.ok)
-        self.assertIn("khai-core 9.9", result.detail)  # reported, not compared: the contracts are
+        self.assertIn("khai.core 9.9", result.detail)  # reported, not compared: the contracts are
         labels = {
             Label.CONTAINER_CONTRACT.value: str(HOST.container_contract),
             Label.CV_CONTRACT.value: f"{CV_CONTRACT}.3",

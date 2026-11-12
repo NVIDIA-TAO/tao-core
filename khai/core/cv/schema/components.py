@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Component contracts: what a DEFT step's component is, and the request / result model of each component
 kind.
 
 Every step is a component: a versioned request -> result function. The runner's engine (khai.harness)
 registers and invokes components and checks every request and result against these models (as JSON Schema,
-specialized per binding where a task narrows them, e.g. an evaluator's metric bounds); khai.cv implements the
+specialized per binding where a task narrows them, e.g. an evaluator's metric bounds); khai.op implements the
 components that do the work. Both sides read the contracts from here, so neither imports the other's
 internals. ``KINDS`` maps each ``vocab.ComponentKind`` to its (request, result) models.
 """
@@ -21,13 +20,14 @@ from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
 from khai.core.cv.kpi import Kpi
 from khai.core.cv.schema.common import Document, Fraction, Object, OpenDocument, Ref, Sha256, Text, Versioned
-from khai.core.cv.schema.workflow import SelectionPolicy
+from khai.core.cv.schema.workflow import HyperparameterSpace, SelectionPolicy
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import (
     Branch,
     ComponentKind,
     Disposition,
     FitAction,
+    HpoMethod,
     Role,
     RoutingReason,
     RoutingStatus,
@@ -284,6 +284,7 @@ class TrainRequest(Versioned):
     selection: Optional[Selection] = None
     training: Optional[Ref] = None
     epochs: Optional[int] = Field(None, ge=1)
+    hyperparameters: Optional[Object] = None  # a trial's tuned values (flat dot path -> value)
 
     @model_validator(mode="after")
     def _one_training_source(self) -> "TrainRequest":
@@ -440,6 +441,43 @@ class Fitted(OpenDocument):
     model: Optional[Ref] = None
 
 
+# ---- HPO gear -----------------------------------------------------------------------------------------
+class TrialRecord(Document):
+    """One finished trial, as the proposer reads it in the request's ``history``."""
+
+    hyperparameters: Optional[Object] = None
+    evaluation: Optional[Object] = None
+
+
+class TrialProposalRequest(Versioned):
+    """The ``trial-proposer`` request: the resolved search space, the method, the trial counter and the
+    finished trials so far (``history``); ``base_config`` the model config a trial's values apply over.
+    """
+
+    model: Text
+    space: HyperparameterSpace  # resolved: every param's ``type`` filled
+    method: HpoMethod
+    seed: int = Field(ge=0)
+    trial: int = Field(ge=1)
+    trials: int = Field(ge=1)
+    default_first: bool
+    base_config: Object
+    grid_points: int = Field(ge=2)
+    sample_attempts: int = Field(ge=1)
+    history: list[TrialRecord]
+
+
+class TrialProposal(Versioned):
+    """The ``trial-proposer`` result: one trial's hyperparameters (``{}`` for the default trial), whether
+    it is the default, and how many sampling attempts the proposal took.
+    """
+
+    trial: int = Field(ge=1)
+    hyperparameters: Object
+    default: bool
+    attempts: int = Field(ge=1)
+
+
 # ---- data-gear enrichment and the checker (skeleton: open until their operations land) ---------------------
 class Enriched(OpenDocument):
     """The ``labeler`` / ``verifier`` result: the round's labelled or verified samples; the ``rejected``
@@ -478,6 +516,7 @@ KINDS = {
     ComponentKind.LABELER: (GearRequest, Enriched),
     ComponentKind.VERIFIER: (GearRequest, Enriched),
     ComponentKind.KPI_CHECKER: (GearRequest, CheckResult),
+    ComponentKind.TRIAL_PROPOSER: (TrialProposalRequest, TrialProposal),
 }
 
 

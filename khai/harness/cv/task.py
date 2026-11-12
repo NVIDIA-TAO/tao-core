@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The TaskSpec the CV agent writes from Intake's intent, and the PlanSpec compiled from it.
 
 The TaskSpec is the CV request (``khai.core.cv.schema.Request``): the workflow and its settings, the
@@ -35,7 +34,7 @@ from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, require_schema
 from khai.harness.cv.targets import bound, targets
 
-COMPILER_VERSION = f"khai-harness {__version__}"
+COMPILER_VERSION = f"khai.harness {__version__}"
 
 _TEXT = TEXT_SCHEMA
 _OBJECT = {"type": "object"}

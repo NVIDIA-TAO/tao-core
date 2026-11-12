@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The Data Gear's mining method: the site's ``methods.mining.default`` (``khai.core.cv.defaults``, with
 the site's ``cv_defaults``), resolved into every mine Job's ``options.methods.mining``.
 

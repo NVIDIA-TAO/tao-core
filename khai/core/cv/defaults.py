@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Shared deployment defaults for existing CV host and worker callers.
 
-Model experiment defaults live separately in ``cv.config.common.common_config``.
+Model experiment defaults live separately in the ``common`` package of each declared
+configuration (``khai.config``).
 ``load(overrides)`` merges and validates deployment settings without starting a runtime.
 """
 
@@ -20,7 +20,7 @@ from pydantic import Field, field_validator
 from khai.core.cv.schema.common import Document, Fraction, Positive, PositiveFloat, Text
 from khai.core.cv.schema.methods import PARAMS, params_model
 from khai.core.cv.schema.packs import Requirements
-from khai.core.cv.vocab import Branch, BudgetPart, Gear, Module, Orientation, Role
+from khai.core.cv.vocab import BudgetPart, Gear, Module, Orientation, Role
 
 # Read workflow identities only when validating a supplied configuration.
 WORKFLOWS = Path(__file__).resolve().parent / "workflows"
@@ -90,13 +90,13 @@ class GearWorkflows(Document):
 
     data_gear: Text
     model_gear: Text
-    hpo_gear: Optional[Text] = None  # no workflow yet: the gear is declared, not built
+    hpo_gear: Text
 
 
 class DeploymentPlanning(Document):
     """The ``planner.deployment`` section: the share of a revision's GPU budget per part, by gear."""
 
-    budget_splits: dict[Branch, dict[BudgetPart, Fraction]]  # per gear; each split sums to 1
+    budget_splits: dict[Gear, dict[BudgetPart, Fraction]]  # per gear; each split sums to 1
 
 
 class Planner(Document):
@@ -122,6 +122,13 @@ class Environment(Document):
     selfcheck_timeout_s: Seconds = Field(gt=0)
     probe_timeout_s: Seconds = Field(gt=0)
     error_tail_chars: Positive
+
+
+class Hpo(Document):
+    """The ``runner.hpo`` section: the trial proposer's grid fan-out and random-sampling attempts."""
+
+    grid_points: int = Field(ge=2)
+    sample_attempts: int = Field(ge=1)
 
 
 class Operations(Document):
@@ -152,6 +159,7 @@ class Runner(Document):
     environment: Environment
     operations: Operations
     engine: Engine
+    hpo: Hpo
 
 
 class Display(Document):
@@ -233,7 +241,7 @@ class Container(Document):
 
 
 class Packs(Document):
-    """The ``packs`` section: the worker's (khai.cv) values."""
+    """The ``packs`` section: the worker's (khai.op) values."""
 
     container: Container
     module_digest_chars: Positive
@@ -281,7 +289,7 @@ def check(value: dict[str, Any]) -> dict[str, Any]:
     complete and valid, and each gear naming a predefined workflow. ``ValueError`` names the first
     problem.
     """
-    Defaults.check(value, "khai-cv defaults")
+    Defaults.check(value, "khai.op defaults")
     _check_budget_splits(value["planner"]["deployment"]["budget_splits"], value["planner"]["workflows"])
     if value["planner"]["selection"]["k"] > value["limits"]["candidates"]:
         raise ValueError("CV defaults: planner.selection.k exceeds limits.candidates")
@@ -291,13 +299,23 @@ def check(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def _check_workflow_names(planner: Mapping[str, Any]) -> None:
-    """Each gear names a predefined workflow; ``ValueError`` listing the unknown ones."""
-    known = {yaml.safe_load(path.read_text())["id"] for path in WORKFLOWS.glob("*.yaml")}
-    named = {name for name in planner["workflows"].values() if name is not None}
-    if named - known:
-        raise ValueError(
-            f"khai-cv defaults: unknown workflows {sorted(named - known)}; predefined: {sorted(known)}"
-        )
+    """Each gear names a predefined workflow of that gear (its folder is the gear); ``ValueError`` naming
+    the unknown or mismatched ones.
+    """
+    known = {
+        yaml.safe_load(path.read_text())["id"]: path.parent.name
+        for gear in ("common", *Gear.values())
+        for path in WORKFLOWS.glob(f"{gear}/*.yaml")
+    }
+    for gear, name in planner["workflows"].items():
+        if name is None:
+            continue
+        if name not in known:
+            raise ValueError(
+                f"khai.op defaults: unknown workflow {name!r}; predefined: {sorted(known)}"
+            )
+        if known[name] != gear:
+            raise ValueError(f"khai.op defaults: workflow {name!r} is not a {gear} workflow")
 
 
 def _check_methods(methods: Mapping[str, Mapping[str, Any]]) -> None:
@@ -309,25 +327,25 @@ def _check_methods(methods: Mapping[str, Mapping[str, Any]]) -> None:
         default = entry.pop("default", None)
         if default not in known:
             raise ValueError(
-                f"khai-cv defaults: methods.{module.value}.default must be one of {sorted(known)}"
+                f"khai.op defaults: methods.{module.value}.default must be one of {sorted(known)}"
             )
         if set(entry) != set(known):
             raise ValueError(
-                f"khai-cv defaults: methods.{module.value} must give params for exactly {sorted(known)}"
+                f"khai.op defaults: methods.{module.value} must give params for exactly {sorted(known)}"
             )
         for name, values in entry.items():
-            known[name].check(values, f"khai-cv defaults: methods.{module.value}.{name}")
+            known[name].check(values, f"khai.op defaults: methods.{module.value}.{name}")
 
 
 def _check_budget_splits(splits: Mapping[str, Mapping[str, float]], workflows: Mapping[str, Any]) -> None:
     """One split per gear that names a workflow, each summing to 1; ``ValueError`` otherwise."""
     gears = {gear for gear in Gear.values() if workflows.get(gear)}
     if set(splits) != gears:
-        raise ValueError(f"khai-cv defaults: budget splits are given for exactly the gears {sorted(gears)}")
+        raise ValueError(f"khai.op defaults: budget splits are given for exactly the gears {sorted(gears)}")
     for gear, split in splits.items():
         total = sum(split.values())
         if not math.isclose(total, 1, rel_tol=0, abs_tol=_SUM_TOLERANCE):
-            raise ValueError(f"khai-cv defaults: budget split for {gear} sums to {total}, not 1")
+            raise ValueError(f"khai.op defaults: budget split for {gear} sums to {total}, not 1")
 
 
 @lru_cache(maxsize=1)
@@ -337,7 +355,7 @@ def _shipped() -> dict[str, Any]:
 
 
 def load(overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The khai.cv defaults (a fresh copy), with ``overrides`` merged in and validated."""
+    """The khai.op defaults (a fresh copy), with ``overrides`` merged in and validated."""
     return check(_merge(_shipped(), overrides)) if overrides else deepcopy(_shipped())
 
 
@@ -394,11 +412,12 @@ def default_values() -> dict[str, Any]:
                 "image_extensions": [".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"],
                 "embedding_roles": ["proxy", "mining_pool"],
             },
-            "workflows": {"data_gear": "deft_mining", "model_gear": "compress"},
+            "workflows": {"data_gear": "deft_mining", "model_gear": "compress", "hpo_gear": "hpo"},
             "deployment": {
                 "budget_splits": {
                     "data_gear": {"teacher": 0.9, "reserve": 0.1},
                     "model_gear": {"search": 0.6, "distill": 0.25, "reserve": 0.15},
+                    "hpo_gear": {"search": 0.9, "reserve": 0.1},
                 }
             },
         },
@@ -414,6 +433,7 @@ def default_values() -> dict[str, Any]:
                 "terminate_grace_s": 5,
                 "decision_timeout_s": 3600,
             },
+            "hpo": {"grid_points": 3, "sample_attempts": 20},
         },
         "execution": {"poll_s": 1, "timeout_s": 86400},
         "packs": {

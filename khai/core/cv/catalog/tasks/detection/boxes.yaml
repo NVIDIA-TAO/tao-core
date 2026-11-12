@@ -1,4 +1,4 @@
-# Object detection: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/detection/boxes/
+# Object detection: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/detection/boxes/
 id: detection.boxes.v1
 category: detection
 title: Object detection

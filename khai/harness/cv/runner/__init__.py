@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """CV runner: runs one gear session (one gear's run of one teacher) on the harness host. It stages the
 request's data, lays out the workflow's steps, runs them through components and decides from numbers;
 every step that touches data or a model is one Job through the ExecutionPort (``operations``), run by
-khai.cv in the operation container (the harness decides, khai.cv computes).
+khai.op in the operation container (the harness decides, khai.op computes).
 
 One role per folder:
 
@@ -41,11 +40,6 @@ from khai.harness.cv.runner.compose import (
     register_model,
     register_operations,
 )
-from khai.harness.cv.runner.decisions.common import Comparator
-from khai.harness.cv.runner.decisions.data_gear import (
-    FailureRouter,
-    route_failures,
-)
 from khai.harness.cv.runner.engine import (
     InvocationContext,
     RecoveryRequired,
@@ -58,6 +52,7 @@ from khai.harness.cv.runner.engine.components import (
     ComponentDescriptor,
     ComponentRegistry,
 )
+from khai.harness.cv.runner.gears.common.decisions import Comparator
 from khai.harness.cv.runner.run_spec import benchmark_graph
 from khai.harness.cv.runner.workflows import build
 
@@ -81,8 +76,6 @@ __all__ = [
     "Resources",
     "output_of",
     "Comparator",
-    "FailureRouter",
-    "route_failures",
     "Workflow",
     "WorkflowRegistry",
     "build",

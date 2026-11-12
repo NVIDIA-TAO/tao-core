@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Identifier helpers: ``<prefix>_<hex>`` ids whose prefix (``vocab.IdPrefix``) keeps run and command
 identities distinct.
 """

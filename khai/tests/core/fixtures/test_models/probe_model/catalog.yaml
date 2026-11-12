@@ -1,0 +1,17 @@
+# Selection metadata for the probe model; the runtime recipe lives in default_config.py/experiment.yaml.
+contract_version: 1
+id: probe-model
+title: Probe
+description: The smallest declared model, for loader and catalog-reader tests.
+tasks:
+- segmentation.semantic.v1
+data_format: semantic.class-mask
+operations:
+- predict
+- evaluate
+- train
+entry: pack:ProbePack
+requirements:
+  device: cpu
+  modules:
+  - numpy

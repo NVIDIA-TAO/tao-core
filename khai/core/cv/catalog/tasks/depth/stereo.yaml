@@ -1,4 +1,4 @@
-# Stereo depth estimation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/depth/stereo/
+# Stereo depth estimation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/depth/stereo/
 id: depth.stereo.v1
 category: depth
 title: Stereo depth estimation

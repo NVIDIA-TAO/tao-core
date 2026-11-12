@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Portable mining identities, evidence and results; no array or worker dependencies.
 
 These records describe a selection, not the outer DEFT job envelope. Existing

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Task, model and workflow registries: the source of truth the CV catalog (``catalog``) is a view of,
 with the site's bindings (``bindings``).
 

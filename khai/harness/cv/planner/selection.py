@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Deterministic top-K selection, with model-family diversity before variants.
 
 K and the orientation default to ``planner.selection`` in the CV defaults (``khai.core.cv.defaults``);

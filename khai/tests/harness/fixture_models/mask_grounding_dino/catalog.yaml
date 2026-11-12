@@ -1,0 +1,25 @@
+# Selection metadata for the mask-grounding-dino fixture; the recipe is the minimal default_config.py.
+contract_version: 1
+id: mask-grounding-dino
+title: Mask Grounding DINO fixture
+description: Tiny test model for the referring-segmentation task.
+tasks:
+- segmentation.referring.v1
+data_format: mgd.referring
+roles:
+- model
+operations:
+- predict
+- evaluate
+- train
+- analyze
+- embed
+- mine
+- pseudo_label
+- infer
+entry: pack:MaskGroundingDinoPack
+requirements:
+  device: cpu
+  modules:
+  - numpy
+supports_epochs: true

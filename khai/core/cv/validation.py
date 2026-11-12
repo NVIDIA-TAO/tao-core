@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """CV helpers for identities and schemas: canonical JSON, digests, file checksums, atomic JSON writes and the
 self-contained JSON Schema of a pydantic model (references inlined, or kept local for agent / tool contracts).
 

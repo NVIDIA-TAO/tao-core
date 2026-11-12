@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The CV model catalog as curated knowledge in the structured store, and the policy to retrieve it.
 
 Each site binding of the catalog becomes one approved ``KnowledgeRecord`` in collection
@@ -31,7 +30,7 @@ from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.schema import digest
 
 CATALOG_COLLECTION = "cv-catalog"
-APPROVED_BY = "khai-harness CV catalog"
+APPROVED_BY = "khai.harness CV catalog"
 # The structured store matches the query text inside each record; every catalog record has it.
 CATALOG_QUERY = "task profile"
 RETRIEVAL_LIMIT = 5

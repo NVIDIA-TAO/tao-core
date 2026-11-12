@@ -1,4 +1,4 @@
-# Metric depth estimation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/depth/metric/
+# Metric depth estimation: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai.op/tasks/depth/metric/
 id: depth.metric.v1
 category: depth
 title: Metric depth estimation

@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Site task defaults: fill a partial TaskSpec (a partial CV request) so one intent can start a plan
 without questions.
 
-The defaults come from a JSON file named in the khai.cv config; each section is a partial CV request
+The defaults come from a JSON file named in the khai.op config; each section is a partial CV request
 (``khai.core.cv.schema.Requirements``)::
 
     {"request": {"workflow": "deft_mining",

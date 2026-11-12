@@ -1,21 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Shared mining contracts validate portable data without importing worker frameworks."""
 
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from khai.core.cv.config import load_model
-from khai.core.cv.config.models.siglip2.mining import SigLIP2PromptBank
 from khai.core.cv.defaults import load, method_params
-from khai.core.cv.schema.methods.mining import HybridMiningParams, UncertaintyPolicy
+from khai.core.cv.schema.methods.mining import HybridMiningParams
 from khai.core.cv.schema.mining import Exclusions, ImageMiningRequest, MiningResult, PredictionEvidence
 from khai.core.cv.vocab import Method, Module
+
+FIXTURES_ROOT = Path(__file__).resolve().parents[1] / "fixtures"
 
 
 def test_method_defaults_preserve_knn_and_validate_hybrid():
@@ -46,40 +46,6 @@ def test_invalid_hybrid_policy(change):
     values = method_params(Module.MINING, Method.HYBRID_MINING)
     with pytest.raises(ValueError):
         HybridMiningParams.check(values | change)
-
-
-def test_prompt_configuration_is_optional_and_independent():
-    """Plain SigLIP2 and PAS share a nullable prompt bank without affecting normal operations."""
-    bank = {
-        "groups": [
-            {"name": "color", "concepts": {"red": ["red", "red"], "blue": ["blue"]}, "semantics": "exclusive"}
-        ],
-        "uncertainty": {
-            "temperature": 1.0,
-            "entropy_weight": 0.5,
-            "margin_weight": 0.5,
-            "disagreement_weight": 0.0,
-        },
-        "view_names": [],
-    }
-    for model_id in ("siglip2", "siglip2-pas"):
-        assert load_model(model_id)["mining"]["prompts"] is None
-        configured = load_model(model_id, {"mining": {"prompts": bank}})
-        parsed = SigLIP2PromptBank.parse(configured["mining"]["prompts"])
-        assert parsed.groups[0].concepts["red"] == ["red"]
-    with pytest.raises(ValueError, match="measured views"):
-        SigLIP2PromptBank.parse(
-            bank
-            | {
-                "uncertainty": dict(
-                    temperature=1.0, entropy_weight=0.0, margin_weight=0.0, disagreement_weight=1.0
-                )
-            }
-        )
-    with pytest.raises(ValueError, match="sum to one"):
-        UncertaintyPolicy.parse(
-            dict(temperature=1.0, entropy_weight=1.0, margin_weight=1.0, disagreement_weight=0.0)
-        )
 
 
 def test_records_roundtrip_and_reject_unsupported_versions_and_bad_identities():
@@ -126,15 +92,20 @@ def test_contract_imports_need_no_numpy_model_or_worker_runtime():
     script = """
 import importlib.abc
 import sys
+sys.path.insert(0, sys.argv[1])
 class RejectWorkers(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        blocked = {'numpy', 'torch', 'transformers', 'khai.cv', 'khai.harness'}
-        if any(fullname == name or fullname.startswith(name + '.') for name in blocked):
+        parts = fullname.split('.')
+        top2 = '.'.join(parts[:2])
+        if parts[0] in {'numpy', 'torch', 'transformers'} or top2 in {'khai.op', 'khai.harness'}:
             raise AssertionError(fullname)
 sys.meta_path.insert(0, RejectWorkers())
 from khai.core.cv.schema.mining import MiningResult
-from khai.core.cv.config import model_recipe
-for name in ('siglip2', 'siglip2-pas'):
-    assert model_recipe(name)['defaults']['mining']['prompts'] is None
+from khai.core.cv.config import ConfigSpec, installed, model_recipe
+with installed(ConfigSpec(name='test', models='test_models')):
+    defaults = model_recipe('probe-model')['defaults']
+    assert defaults['seed'] == 9 and defaults['options']['strength'] == 0.75
 """
-    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [sys.executable, "-c", script, str(FIXTURES_ROOT)], check=True, capture_output=True, text=True
+    )

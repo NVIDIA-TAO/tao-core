@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The runner's workspace on the harness host (SDD A.6 ``<workspace>/.khai/``; layout:
 ``khai.core.cv.runs``).
 
@@ -23,6 +22,7 @@ composition root that needs other values passes ``defaults`` (``khai.core.cv.def
 by the composition root).
 """
 
+import fcntl
 import hashlib
 import json
 import os
@@ -117,8 +117,6 @@ class WorkspaceRunStore:
     @contextmanager
     def _keys_locked(self) -> Iterator[None]:
         """Hold the idempotency keys' lock (blocking), so check-and-create is atomic across processes."""
-        import fcntl  # Linux containers / macOS dev hosts.
-
         (self.root / KEYS_DIR).mkdir(parents=True, exist_ok=True)
         with (self.root / KEYS_DIR / KEYS_LOCK_FILE).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -259,8 +257,6 @@ class WorkspaceRunStore:
         """Hold the run's lock (one runner process per run); raises ``RunBusy`` when another process
         holds it.
         """
-        import fcntl  # Linux containers / macOS dev hosts.
-
         with (self._dir(run_id) / LOCK_FILE).open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

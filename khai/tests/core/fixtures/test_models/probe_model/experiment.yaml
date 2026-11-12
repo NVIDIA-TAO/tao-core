@@ -1,0 +1,4 @@
+# The probe recipe over the Python defaults; caller overrides take precedence.
+seed: 9
+options:
+  strength: 0.75

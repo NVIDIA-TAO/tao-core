@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """Gear sessions: what the fine-tune loop (khai.harness) sends a Data Gear or a Model Gear session, and what
 it reads back when the session succeeded.
 

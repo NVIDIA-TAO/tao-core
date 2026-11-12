@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The base of every CV document model.
 
 A ``Document`` is a wire contract: it is validated the way it travels, as JSON (strict types; enum and literal

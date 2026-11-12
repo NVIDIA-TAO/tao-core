@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 """The KHAI CV service: every action the agents run, and the loop rules behind them.
 
 The CV agent proposes a plan (``propose_plan``, kept per owner as the plan proposal); once the user
