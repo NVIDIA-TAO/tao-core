@@ -1,0 +1,182 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "khai"
+dynamic = ["version"]
+description = "KHAI: shared contracts, agent harness, providers and the gateway application"
+readme = "README.md"
+requires-python = ">=3.10"
+# khai.core and khai.harness. The extras below install each deployment's own surface: the gateway
+# host (`apps`) and a GPU worker service (`compute`).
+dependencies = [
+    "jsonschema>=4.23,<5",
+    "referencing>=0.35,<1",
+    "pydantic>=2.11,<3",  # khai.core.cv
+    "pyyaml>=6,<7",  # khai.core.cv catalog, workflows and defaults
+]
+
+[project.optional-dependencies]
+# khai.integrations providers.
+compute = ["docker>=7.1,<8", "pydantic>=2.11,<3", "requests>=2.26,<3", "websockets>=16,<17"]
+openai = ["httpx>=0.27,<1"]
+s3 = ["boto3>=1.40.28,<2"]
+tokenizer = ["transformers>=4.45,<6", "jinja2>=3.1,<4"]
+# Document retrieval. Indexing is embedded; model and PDF dependencies are independently optional.
+rag-index = ["sqlite-vec>=0.1.6,<0.2"]
+rag = ["khai[rag-index]"]
+rag-local = ["khai[rag-index]", "sentence-transformers>=3.3,<7", "torch>=2.2"]
+rag-endpoint = ["khai[rag-index]", "httpx>=0.27,<1"]
+rag-pdf = ["pypdf>=5,<7"]
+rag-storage = ["khai[s3]"]
+# khai.apps: the gateway service, its HTTP client and the model provider. Worker enrollment and
+# per-call S3 storage stay available with RAG. GPU operations are installed in the worker image.
+apps = ["khai[compute,s3]", "fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
+# What the suites import beyond the runtime: every package's former test/dev extras.
+test = [
+    "pytest>=8,<10",
+    "pytest-cov>=5,<8",
+    "ruff>=0.9,<1",
+    "httpx>=0.27,<1",
+    "jinja2>=3.1,<4",
+    "websockets>=16,<17",
+    "boto3>=1.40.28,<2",
+    "pydantic>=2.11,<3",
+    "sqlite-vec>=0.1.6,<0.2",
+    "pypdf>=5,<7",
+]
+
+[project.scripts]
+khai = "khai.apps.cli.main:main"
+
+[dependency-groups]
+# `uv sync` installs this group: every suite's dependencies on a CPU machine.
+# Docker uses --no-dev, so the gateway image installs only its extras.
+dev = ["khai[apps,test]"]
+
+[tool.setuptools.dynamic]
+version = { attr = "khai.__version__" }
+
+# setup.py lists the packages (this folder is the `khai` package itself).
+[tool.setuptools.package-data]
+khai = ["py.typed"]
+"khai.core" = ["cv/**/*.yaml"]
+"khai.harness.agents.instructions" = ["*.md"]
+"khai.integrations" = ["compute/scripts/*.sh", "compute/scripts/*.py", "compute/scripts/*.service.in"]
+
+[tool.uv.sources]
+# CPU embeddings do not need CUDA libraries in the Linux gateway image.
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'", extra = "rag-local" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+# A plain `pytest` from this folder runs every suite; `pytest -m "not integration"` is the fast loop.
+testpaths = ["tests"]
+# The suites hold no __init__.py; importlib mode keeps same-named test modules apart, and these
+# folders hold the suites' helper modules (apps_support, harness_support, ...). Some
+# tests import a sibling test module by name (test_cli, test_knowledge, test_sessions); tests/apps
+# comes first because harness/unit also has a test_knowledge.
+pythonpath = ["tests/apps", "tests/harness", "tests/harness/unit"]
+addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers"]
+markers = [
+    "integration: spawns khai-op processes (seconds, not milliseconds)",
+    "gpu: needs a CUDA GPU (skipped without one; run on a GPU machine)",
+]
+
+[tool.coverage.run]
+source = ["khai"]
+
+[tool.ruff]
+target-version = "py310"
+# khai.core used 110 columns; khai.harness and khai.integrations used 105.
+line-length = 110
+extend-exclude = ["build"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["khai"]
+
+[tool.ruff.lint.per-file-ignores]
+# Each package keeps the rules it was linted with before the move: khai.core had no pyupgrade
+# rules, and khai.apps had no ruff configuration (ruff's default rules only).
+"core/**" = ["UP"]
+"tests/core/**" = ["UP"]
+"apps/**" = ["E1", "E2", "E3", "E5", "W", "I", "UP"]
+"tests/apps/**" = ["E1", "E2", "E3", "E5", "W", "I", "UP"]
+
+# Dependency licences, checked with liccheck: the [project] dependencies and the packages they
+# pull in. Same set as TAO: permissive licences plus NVIDIA's own. liccheck compares the
+# lower-cased name a package declares (classifier, License or License-Expression field, without
+# a trailing "License"), so one licence can need several spellings. An SPDX "A AND B" is matched
+# as one string: list it only if every part is allowed.
+[tool.liccheck]
+dependencies = true
+authorized_licenses = [
+    # MIT
+    "mit",
+    "mit-cmu",
+    # Apache 2.0
+    "apache-2.0",
+    "apache 2.0",
+    "apache software",
+    # BSD
+    "bsd",
+    "bsd-2-clause",
+    "bsd-3-clause",
+    "3-clause bsd",
+    "freebsd",
+    "0bsd",
+    # Other permissive licences
+    "isc",
+    "isc license (iscl)",
+    "psf-2.0",
+    "python software foundation",
+    "mpl-2.0",
+    "mozilla public license 2.0 (mpl 2.0)",
+    "zlib",
+    "bsl-1.0",
+    "cc0-1.0",
+    # NVIDIA's own packages (CUDA wheels)
+    "licenseref-nvidia-proprietary",
+    "nvidia proprietary software",
+    # Combinations of the licences above
+    "apache-2.0 and mit",
+    "apache-2.0 and cnri-python",
+    "mpl-2.0 and mit",
+    "bsd-3-clause and 0bsd and mit and zlib and cc0-1.0",
+    "apache-2.0 and apache-2.0 with llvm-exception and bsd-2-clause and bsd-3-clause and bsl-1.0 and isc and mit and zlib",
+]
+unauthorized_licenses = [
+    "gpl",
+    "gpl-2.0-only",
+    "gpl-3.0-only",
+    "gpl-3.0-or-later",
+    "lgpl",
+    "lgpl-3.0-only",
+    "agpl-3.0-only",
+    "gnu general public license v2 (gplv2)",
+    "gnu general public license v3 (gplv3)",
+    "gnu lesser general public license v3 (lgplv3)",
+    "gnu affero general public license v3",
+    "gnu general public license (gpl)",
+    "gnu general public license v2 or later (gplv2+)",
+    "gnu general public license v3 or later (gplv3+)",
+    "gnu library or lesser general public license (lgpl)",
+    "gnu lesser general public license v2 (lgplv2)",
+    "gnu lesser general public license v2 or later (lgplv2+)",
+    "gnu lesser general public license v3 or later (lgplv3+)",
+    "gnu affero general public license v3 or later (agplv3+)",
+]
+
+[tool.liccheck.authorized_packages]
+# KHAI's own package declares no licence.
+khai = ">=0"
+# NVIDIA's CUDA meta-package declares no licence.
+cuda-toolkit = ">=0"

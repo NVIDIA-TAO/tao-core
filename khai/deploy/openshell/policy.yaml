@@ -1,0 +1,103 @@
+---
+version: 1
+
+# filesystem_policy, landlock and process are fixed when the sandbox is created (recreate the
+# sandbox to change them). network_policies can be changed live with `openshell policy set`.
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /lib
+    - /bin
+    - /sbin
+    - /etc
+    - /app            # the application and /app/.venv
+    - /opt/khai/models # optional bundled CPU embedding model; never writable
+    - /proc
+    - /dev
+    - /var/log
+  read_write:
+    - /var/lib/khai   # conversation and knowledge SQLite databases
+    - /tmp            # uv cache and scratch space
+
+landlock:
+  compatibility: best_effort
+
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+
+# Egress is default-deny: only the endpoints below are reachable, and only by the listed binaries.
+network_policies:
+  # The gateway's only outbound call: HTTPS to the model endpoint (KHAI_LLM_BASE_URL).
+  # Edit `host` (and `port`) to match your endpoint.
+  model_endpoint:
+    name: model_endpoint
+    endpoints:
+      - host: api.openai.com
+        port: 443
+        # Relay TLS untouched. The gateway's HTTP client does not trust OpenShell's CA, so
+        # without this chat fails with CERTIFICATE_VERIFY_FAILED. See README "How chat reaches
+        # the model under OpenShell".
+        tls: skip
+    binaries:
+      # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3.*
+
+  nvidia_model_endpoint:
+    name: nvidia_model_endpoint
+    endpoints:
+      - host: inference-api.nvidia.com
+        port: 443
+        # Relay TLS untouched. The gateway's HTTP client does not trust OpenShell's CA, so
+        # without this chat fails with CERTIFICATE_VERIFY_FAILED. See README "How chat reaches
+        # the model under OpenShell".
+        tls: skip
+    binaries:
+      # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3.*
+
+  s3_endpoint:
+    name: s3_endpoint
+    endpoints:
+      - host: 10.86.83.44
+        port: 8333
+        allowed_ips:
+          - 10.86.83.44/32
+    binaries:
+      # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
+      - path: /usr/local/bin/python3.*
+
+
+  # S3-compatible object storage for `khai smoke-test gpu`, whose last step downloads the
+  # rendered image inside the gateway. The endpoint is given per run, so no rule is enabled by
+  # default. To allow one, uncomment the rule below, set `host`, `port` and `allowed_ips` to match
+  # the --s3-endpoint you use, and apply it to a running sandbox with
+  #   openshell policy set --policy <this file> <KHAI_SANDBOX_NAME>
+  # (network rules can change live). OpenShell refuses private (RFC 1918) destinations unless
+  # `allowed_ips` covers them; keep it to the one /32. Without `protocol` any method and path is
+  # allowed, and plain http:// is relayed.
+  # The worker channel needs no rule here: workers dial in through `openshell forward` on the
+  # worker listener port (see scripts/sandbox.sh), and replies travel on that same connection.
+  # s3_endpoint:
+  #   name: s3_endpoint
+  #   endpoints:
+  #     - host: 10.0.0.10
+  #       port: 8333
+  #       allowed_ips:
+  #         - 10.0.0.10/32
+  #   binaries:
+  #     # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
+  #     - path: /usr/local/bin/python3.*
+
+  # Connectivity tests from a shell inside the sandbox. Remove before real use.
+  allow_google_com_443:
+    name: allow_google_com_443
+    endpoints:
+      - host: google.com
+        port: 443
+      - host: www.google.com
+        port: 443
+    binaries:
+      - path: /usr/bin/wget # For wget to trust the Openshell CA cert then we need either customized the SSL cert with wget --ca-certificate or just skip the TLS termination: tls: skip
+      - path: /usr/bin/curl

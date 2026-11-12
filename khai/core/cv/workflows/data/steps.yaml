@@ -1,0 +1,247 @@
+# The step catalog: every step type a workflow (khai.cv.workflow.v1) is composed from.
+#
+# Per step type:
+#   gear        data (default) or model: the loop it belongs to (vocab.Gear)
+#   kind        the component kind it invokes (vocab.ComponentKind)
+#   operation   the model operation it spends, counted in the plan's budget bound (vocab.Operation), or null
+#   summary     what it does (shown in the step's catalog entry, StepType.describe)
+#   options     name -> {type, default?, choices?, minimum?, maximum?, nullable?, configurable?, required?}
+#                 type: a named type of khai.core.cv.workflows.steps.TYPES (role, roles, slot, boolean, integer, texts, object,
+#                       deployment, search_space, selection_policy, strategy, quantized_precision, data_source,
+#                       distill_mode)
+#                 configurable: the value may be {$setting: name}, bound to a workflow setting
+#   roles       options that name dataset roles ("data:training" = the training role when option data is training)
+#   needs/gives slots (vocab.Slot); "{of}" = the slot named by option ``of``; "selection?" = only when data is selection
+#
+# A new step type is one entry here plus its request builder in khai.harness (khai/harness/cv/runner/steps/).
+
+evaluate:
+  kind: evaluator
+  operation: evaluate
+  summary: Score a checkpoint on a dataset role with the task's shared evaluation; stops the loop when the KPI is met.
+  options:
+    role: {type: role, default: proxy}
+    of: {type: slot, choices: [checkpoint, candidate, students, student], default: checkpoint}
+    stop_at_kpi: {type: boolean, default: true}
+  roles: [role]
+  needs: ["{of}"]
+  gives: [evaluation]
+
+predict:
+  kind: inferencer
+  operation: predict
+  summary: Predict on a dataset role and prepare the task's failure analysis request.
+  options:
+    role: {type: role, default: proxy}
+    of: {type: slot, choices: [checkpoint, candidate, students, student], default: checkpoint}
+  roles: [role]
+  needs: ["{of}"]
+  gives: [analysis_request]
+
+analyze:
+  kind: analyzer
+  operation: null
+  summary: Find failures with the task's gap analyzer (from saved measurements; no model loaded).
+  needs: [analysis_request]
+  gives: [report]
+
+route:
+  kind: routing
+  operation: null
+  summary: >-
+    Route each failure kind to an allowed fix; a kind outside routed_kinds parks a routing decision (review), else
+    stops the loop. Stops on no failures.
+  options:
+    policy: {type: selection_policy, configurable: true, required: true}
+    routed_kinds: {type: texts, nullable: true, configurable: true}   # null: every kind the task reports
+  needs: [report]
+  gives: [routing]
+
+augment:
+  kind: enhancer
+  operation: augment
+  summary: "Mining & augmentation: generative augmentations of pool samples chosen from validated root-cause findings."
+  options:
+    pool: {type: role, default: mining_pool}
+  roles: [pool]
+  needs: [report, routing]
+  gives: [selection]
+
+generate:
+  kind: enhancer
+  operation: generate
+  summary: "Data generation: an installed, qualified synthetic-data operation, when the task manifest permits it."
+  needs: [report, routing]
+  gives: [selection]
+
+auto_label:
+  kind: labeler
+  operation: pseudo_label
+  summary: Label the round's new samples (each routing path labels its own output).
+  needs: [selection]
+  gives: [selection]
+
+verify:
+  kind: verifier
+  operation: verify
+  summary: "VLM verification: accept labelled samples under the task criteria; rejects go back to routing (coded retry limits)."
+  needs: [selection]
+  gives: [selection]
+
+check:
+  kind: kpi-checker
+  operation: null
+  summary: "KPI & Config checker after every evaluation: coded target, improvement, round and budget rules pick the next branch (data gear, model gear, stop); the last one is the run's outcome."
+  options:
+    deployment: {type: deployment, configurable: true, nullable: true}
+  needs: [evaluation]
+
+check_pool:
+  kind: checker
+  operation: null
+  summary: Count pool samples not trained on yet; stops the loop when none are left.
+  options:
+    pool: {type: role, default: mining_pool}
+  roles: [pool]
+
+mine:
+  kind: enhancer
+  operation: null
+  summary: Select pool samples near the failures (embedding neighbours), never from held-out roles.
+  options:
+    policy: {type: selection_policy, configurable: true, required: true}
+    pool: {type: role, default: mining_pool}
+    query: {type: role, default: proxy}
+    heldout: {type: roles, default: [benchmark]}
+  roles: [pool, query, heldout]
+  needs: [report, routing]
+  gives: [selection]
+
+train:
+  kind: trainer
+  operation: train
+  summary: Fine-tune from the current checkpoint on mined samples or on a training role, validating on a role.
+  options:
+    data: {type: data_source, default: selection}
+    pool: {type: role, default: mining_pool}
+    validate_on: {type: role, default: proxy}
+    epochs: {type: integer, minimum: 1, nullable: true, configurable: true}
+  roles: [validate_on, "data:training", "pool:selection"]
+  needs: [checkpoint, "selection?"]
+  gives: [candidate]
+
+keep_best:
+  kind: checkpoint-selector
+  operation: null
+  summary: Keep the candidate only if it is better under the KPI than the accepted evaluation.
+  needs: [accepted, evaluation]
+  gives: [checkpoint, accepted]
+
+# ---- model-architecture gear: a student that meets the deployment guards, distilled from the teacher
+check_deployment:
+  gear: model_gear
+  kind: deployment-checker
+  operation: measure
+  summary: Measure a checkpoint on the deployment target (timed on samples of a dataset role); as the gate, ends the run when the guards already hold.
+  options:
+    of: {type: slot, choices: [checkpoint, candidate, students, student], default: checkpoint}
+    role: {type: role, default: proxy}
+    deployment: {type: deployment, configurable: true, required: true}
+  roles: [role]
+  needs: ["{of}"]
+
+fit:
+  gear: model_gear
+  kind: fitter
+  operation: quantize
+  summary: "Fit ladder (decision point next_fit_action): FP16, INT8, mixed precision, QKD, cheapest first; as the gate, ends the run when a rung meets every limit."
+  options:
+    of: {type: slot, choices: [checkpoint, student], default: checkpoint}
+    deployment: {type: deployment, configurable: true, required: true}
+    calibrate_on: {type: role, default: proxy}
+  roles: [calibrate_on]
+  needs: ["{of}"]
+  gives: ["{of}"]
+
+measure_students:
+  gear: model_gear
+  kind: deployment-checker
+  operation: measure
+  summary: Profile every candidate on the deployment target before any training; drops those that cannot meet the limits.
+  options:
+    deployment: {type: deployment, configurable: true, required: true}
+  needs: [students]
+  gives: [students]
+
+search_student:
+  gear: model_gear
+  kind: student-searcher
+  operation: nas
+  summary: "NAS controller: propose student candidates from the search space and the scores so far."
+  options:
+    space: {type: search_space, configurable: true, required: true}
+    candidates: {type: integer, minimum: 1, default: 4, configurable: true}
+    strategy: {type: strategy, default: rule, configurable: true}
+  needs: [checkpoint]
+  gives: [students]
+
+distill:
+  gear: model_gear
+  kind: distiller
+  operation: distill
+  summary: Distill the teacher (the current checkpoint) into students; short per candidate, full on the chosen one; QKD optional.
+  options:
+    of: {type: slot, choices: [students, student], default: students}
+    mode: {type: distill_mode, default: short}
+    qkd: {type: boolean, default: false, configurable: true}
+    epochs: {type: integer, minimum: 1, nullable: true, configurable: true}
+    pool: {type: role, default: mining_pool}
+    validate_on: {type: role, default: proxy}
+  roles: [pool, validate_on]
+  needs: [checkpoint, "{of}"]
+  gives: ["{of}"]
+
+student_eval:
+  gear: model_gear
+  kind: student-evaluator
+  operation: evaluate
+  summary: Score students with the task's shared evaluation and measure them on the deployment target (Pareto inputs).
+  options:
+    of: {type: slot, choices: [students, student], default: students}
+    role: {type: role, default: proxy}
+    deployment: {type: deployment, configurable: true, required: true}
+  roles: [role]
+  needs: ["{of}"]
+  gives: [scores]
+
+keep_pareto:
+  gear: model_gear
+  kind: pareto-selector
+  operation: null
+  summary: Keep the Pareto front of the students that hold the guards and pick the best under the KPI; stops when it stops improving.
+  options:
+    patience: {type: integer, minimum: 1, default: 1, configurable: true}
+  needs: [scores]
+  gives: [student]
+
+quantize:
+  gear: model_gear
+  kind: quantizer
+  operation: quantize
+  summary: Quantize the chosen student (PTQ, calibrated on a role).
+  options:
+    precision: {type: quantized_precision, configurable: true, required: true}
+    calibrate_on: {type: role, default: proxy}
+  roles: [calibrate_on]
+  needs: [student]
+  gives: [student]
+
+compile:
+  gear: model_gear
+  kind: compiler
+  operation: compile
+  summary: Compile the chosen student for the deployment runtime (TensorRT or ONNX Runtime).
+  options:
+    deployment: {type: deployment, configurable: true, required: true}
+  needs: [student]
+  gives: [engine]

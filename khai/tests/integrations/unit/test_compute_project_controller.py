@@ -1,0 +1,629 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Project coordination persists stop/start intents before target effects."""
+
+import asyncio
+from dataclasses import replace
+
+import pytest
+
+from khai.core.contracts.callbacks import ExecutionRef
+from khai.core.contracts.compute_projects import ProjectKey, ProjectSpec, ProjectState, project_handle
+from khai.core.contracts.jobs import (
+    ContainerSpec,
+    JobAdmission,
+    JobAdmissionState,
+    JobKey,
+    JobSpec,
+    JobState,
+    job_handle,
+)
+from khai.core.contracts.scope import AccessScope
+from khai.core.errors import ConflictError, ProviderError, ValidationError
+from khai.integrations.compute.controller import ComputeController
+from khai.integrations.compute.journal import JobJournal, SubmissionState
+from khai.integrations.compute.projects import ProjectJournal
+
+
+class ProjectPlugin:
+    """Target simulation records accepted effects before optionally losing replies."""
+
+    def __init__(self, projects):
+        self.projects = projects
+        self.accepted = {}
+        self.snapshots = {}
+        self.jobs = {}
+        self.calls = []
+        self.starts = 0
+        self.lookup_error = None
+        self.prepare_error = None
+        self.stop_error = None
+
+    async def lookup_project(self, key):
+        self.calls.append("lookup_project")
+        assert self.projects.lookup(key) is not None
+        if self.lookup_error:
+            raise self.lookup_error
+        return self.accepted.get(key)
+
+    async def prepare_project(self, spec):
+        self.calls.append("prepare_project")
+        handle = project_handle(spec)
+        local = self.projects.load(handle)
+        assert local.spec == spec
+        if spec.key not in self.accepted:
+            self.starts += 1
+            self.accepted[spec.key] = handle
+            self.snapshots[handle] = replace(
+                local.snapshot, state=ProjectState.READY, container_id="container", version=1
+            )
+        if self.prepare_error:
+            error, self.prepare_error = self.prepare_error, None
+            raise error
+        return handle
+
+    async def get_project(self, handle):
+        self.calls.append("get_project")
+        return self.snapshots[handle]
+
+    async def _stop(self, handle, kind):
+        self.calls.append(kind)
+        assert self.projects.load(handle).stop_kind == kind
+        prior = self.snapshots[handle]
+        self.snapshots[handle] = replace(
+            prior, state=ProjectState.STOP_REQUESTED, version=prior.version + 1
+        )
+        if self.stop_error:
+            raise self.stop_error
+        return self.snapshots[handle]
+
+    async def close_project(self, handle):
+        return await self._stop(handle, "close")
+
+    async def cancel_project(self, handle):
+        return await self._stop(handle, "cancel")
+
+    async def submit(self, spec):
+        self.calls.append("submit")
+        return job_handle(spec)
+
+    async def lookup(self, key, submission_key):
+        self.calls.append("lookup")
+        return None
+
+    async def get(self, handle):
+        self.calls.append("get")
+        return self.jobs[handle]
+
+    async def admission(self, handle):
+        if handle in self.jobs:
+            return JobAdmission(handle=handle, state=JobAdmissionState.ACCEPTED)
+        return None
+
+    async def result(self, handle):
+        raise AssertionError("Not used by Project controller tests")
+
+    async def cancel(self, handle):
+        raise AssertionError("Individual Job cancellation is unsupported")
+
+    async def logs(self, handle, *, tail=100, max_bytes=65536):
+        raise AssertionError("Not used by Project controller tests")
+
+
+@pytest.fixture
+def setup(tmp_path):
+    spec = ProjectSpec(
+        key=ProjectKey(
+            scope=AccessScope(user_id="user", workspace_id="workspace"),
+            target_id="target",
+            plan_id="plan",
+            project_id="project",
+        ),
+        container=ContainerSpec(image="cv@sha256:" + "a" * 64, argv=("project-host", "--serve")),
+    )
+    journal = JobJournal(tmp_path / "jobs.sqlite")
+    projects = ProjectJournal(tmp_path / "projects.sqlite")
+    plugin = ProjectPlugin(projects)
+    controller = ComputeController(
+        scope=spec.key.scope, plugins={"target": plugin}, journal=journal, projects=projects
+    )
+    return controller, plugin, spec
+
+
+def job_spec(project):
+    return JobSpec(
+        key=JobKey(
+            scope=project.key.scope,
+            target_id=project.key.target_id,
+            execution=ExecutionRef(
+                plan_id=project.key.plan_id,
+                project_id=project.key.project_id,
+                run_id="run",
+                job_id="job",
+            ),
+        ),
+        submission_key="submission",
+        container=replace(project.container, argv=("operation",)),
+    )
+
+
+def test_preparation_persists_identity_before_target_effects_and_reuses_container(setup):
+    controller, plugin, spec = setup
+
+    async def scenario():
+        first = await controller.prepare_project(spec)
+        assert await controller.prepare_project(spec) == first
+        assert await controller.lookup_project(spec.key) == first
+        assert (await controller.get_project(first)).state is ProjectState.READY
+
+    asyncio.run(scenario())
+    assert plugin.starts == 1
+    assert len(controller.projects.entries()) == 1
+
+
+@pytest.mark.parametrize(
+    "failure", [ProviderError("lost_reply", "No acknowledgement"), asyncio.CancelledError()]
+)
+def test_uncertain_preparation_recovers_the_accepted_project_without_new_container(setup, failure):
+    controller, plugin, spec = setup
+    plugin.prepare_error = failure
+
+    async def scenario():
+        with pytest.raises(type(failure)):
+            await controller.prepare_project(spec)
+        assert controller.projects.load(project_handle(spec)).spec == spec
+        return await controller.prepare_project(spec)
+
+    assert asyncio.run(scenario()) == project_handle(spec)
+    assert plugin.starts == 1
+
+
+def test_failed_lookup_does_not_become_absence_or_trigger_preparation(setup):
+    controller, plugin, spec = setup
+    plugin.lookup_error = ProviderError("target_unavailable", "Target unavailable")
+    with pytest.raises(ProviderError):
+        asyncio.run(controller.prepare_project(spec))
+    assert plugin.calls == ["lookup_project"]
+    assert controller.projects.load(project_handle(spec)).snapshot.state is ProjectState.STARTING
+
+
+def test_conflicting_startup_configuration_fails_before_target_call(setup):
+    controller, plugin, spec = setup
+    asyncio.run(controller.prepare_project(spec))
+    calls = list(plugin.calls)
+    with pytest.raises(ConflictError):
+        asyncio.run(
+            controller.prepare_project(
+                replace(spec, container=replace(spec.container, argv=("different-host",)))
+            )
+        )
+    assert plugin.calls == calls
+
+
+def test_scope_target_and_invalid_types_fail_before_journal_or_remote_effects(setup, monkeypatch):
+    controller, plugin, spec = setup
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Validation must precede journal access")
+
+    for name in ("load", "lookup", "reserve", "request_stop"):
+        monkeypatch.setattr(controller.projects, name, forbidden)
+    keys = (
+        replace(spec.key, target_id="missing"),
+        replace(spec.key, scope=replace(spec.key.scope, user_id="other")),
+        replace(spec.key, scope=replace(spec.key.scope, workspace_id="other")),
+    )
+    for key in keys:
+        request = replace(spec, key=key)
+        handle = project_handle(request)
+        for method, argument in (
+            (controller.prepare_project, request),
+            (controller.lookup_project, key),
+            (controller.get_project, handle),
+            (controller.close_project, handle),
+            (controller.cancel_project, handle),
+        ):
+            with pytest.raises(ValidationError):
+                asyncio.run(method(argument))
+    for method in (
+        controller.prepare_project,
+        controller.get_project,
+        controller.close_project,
+        controller.cancel_project,
+    ):
+        with pytest.raises(ValidationError):
+            asyncio.run(method({}))
+    assert plugin.calls == []
+
+
+@pytest.mark.parametrize("state", [JobState.RUNNING, JobState.UNKNOWN])
+def test_graceful_close_rejects_active_or_uncertain_jobs_without_stop_intent(setup, state):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    job = controller.journal.reserve(job_spec(spec))
+    plugin.jobs[job.handle] = replace(job.snapshot, state=state, container_id="container", version=1)
+    with pytest.raises(ConflictError) as error:
+        asyncio.run(controller.close_project(handle))
+    assert error.value.code == "project_has_active_job"
+    assert controller.projects.load(handle).stop_kind is None
+    assert "close" not in plugin.calls
+
+
+def test_graceful_close_accepts_completed_jobs_and_persists_before_remote_stop(setup):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    job = controller.journal.reserve(job_spec(spec))
+    plugin.jobs[job.handle] = replace(job.snapshot, state=JobState.SUCCEEDED, exit_code=0, version=1)
+    snapshot = asyncio.run(controller.close_project(handle))
+    assert snapshot.state is ProjectState.STOP_REQUESTED
+    assert not snapshot.state.terminal
+    assert controller.projects.load(handle).stop_kind == "close"
+
+
+def test_lost_project_cancel_reply_blocks_new_jobs_locally_after_controller_recreation(setup):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    plugin.stop_error = ProviderError("lost_reply", "No acknowledgement")
+    with pytest.raises(ProviderError):
+        asyncio.run(controller.cancel_project(handle))
+    assert controller.projects.load(handle).stop_kind == "cancel"
+    controller = ComputeController(
+        scope=spec.key.scope,
+        plugins={"target": plugin},
+        journal=controller.journal,
+        projects=controller.projects,
+    )
+    calls = list(plugin.calls)
+    with pytest.raises(ConflictError) as error:
+        asyncio.run(controller.submit(job_spec(spec)))
+    assert error.value.code == "project_stopping"
+    assert plugin.calls == calls
+    assert controller.journal.entries() == ()
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_close_after_host_restart_accepts_unsubmitted_or_confirmed_rejected_jobs(
+    setup, monkeypatch, dispatched
+):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    request = job_spec(spec)
+    if dispatched:
+
+        async def reject(request):
+            raise ConflictError(
+                "project_profile_mismatch", "Profile differs", details={"job_admission": "rejected"}
+            )
+
+        monkeypatch.setattr(plugin, "submit", reject)
+        with pytest.raises(ConflictError):
+            asyncio.run(controller.submit(request))
+    else:
+        controller.journal.reserve_submission(request)
+    restored = ComputeController(
+        scope=spec.key.scope,
+        plugins={"target": plugin},
+        journal=JobJournal(controller.journal.path),
+        projects=ProjectJournal(controller.projects.path),
+    )
+    assert asyncio.run(restored.close_project(handle)).state is ProjectState.STOP_REQUESTED
+    assert restored.journal.load(job_handle(request)).submission_state is SubmissionState.REJECTED
+    assert "get" not in plugin.calls
+    assert plugin.jobs == {}
+
+
+def test_close_never_treats_pending_delivery_absence_as_rejection(setup, monkeypatch):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    request = job_spec(spec)
+    controller.journal.reserve_submission(request)
+    controller.journal.begin_submission(job_handle(request), "in-flight")
+    with pytest.raises(ConflictError) as error:
+        asyncio.run(controller.close_project(handle))
+    assert error.value.code == "project_has_active_job"
+    assert controller.projects.load(handle).stop_kind is None
+    assert controller.journal.load(job_handle(request)).submission_state is SubmissionState.ATTEMPTED
+    assert "close" not in plugin.calls
+
+
+def test_close_intent_can_escalate_to_cancel_but_cannot_downgrade(setup):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    asyncio.run(controller.close_project(handle))
+    asyncio.run(controller.cancel_project(handle))
+    assert controller.projects.load(handle).stop_kind == "cancel"
+    asyncio.run(controller.close_project(handle))
+    assert plugin.calls[-1] == "cancel"
+    assert plugin.calls.count("close") == 1
+
+
+def test_close_does_not_downgrade_concurrently_escalated_stop_intent(setup, monkeypatch):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    original = controller.projects.request_stop
+
+    def concurrent_cancel(requested, kind):
+        original(requested, "cancel")
+        return original(requested, kind)
+
+    monkeypatch.setattr(controller.projects, "request_stop", concurrent_cancel)
+    asyncio.run(controller.close_project(handle))
+    assert plugin.calls[-1] == "cancel"
+    assert controller.projects.load(handle).stop_kind == "cancel"
+
+
+def test_project_stop_intent_blocks_prepare_and_get_does_not_repeat_stop_effects(setup):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    asyncio.run(controller.cancel_project(handle))
+    calls = list(plugin.calls)
+    with pytest.raises(ConflictError):
+        asyncio.run(controller.prepare_project(spec))
+    assert plugin.calls == calls
+    asyncio.run(controller.get_project(handle))
+    assert plugin.calls[-1] == "get_project"
+    assert plugin.calls.count("cancel") == 1
+
+
+@pytest.mark.parametrize("method", ["get_project", "close_project", "cancel_project"])
+def test_project_observation_must_match_exact_handle(setup, monkeypatch, method):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+
+    async def wrong_identity(requested):
+        return replace(plugin.snapshots[handle], handle=replace(handle, request_digest="b" * 64))
+
+    monkeypatch.setattr(plugin, method, wrong_identity)
+    with pytest.raises(ConflictError):
+        asyncio.run(getattr(controller, method)(handle))
+    assert controller.projects.load(handle).snapshot.handle == handle
+
+
+@pytest.mark.parametrize("method", ["lookup_project", "prepare_project"])
+def test_preparation_rejects_another_worker_identity(setup, monkeypatch, method):
+    controller, plugin, spec = setup
+    wrong = replace(project_handle(spec), request_digest="b" * 64)
+
+    async def wrong_identity(argument):
+        return wrong
+
+    monkeypatch.setattr(plugin, method, wrong_identity)
+    with pytest.raises(ConflictError):
+        asyncio.run(controller.prepare_project(spec))
+    assert controller.projects.load(project_handle(spec)).snapshot.state is ProjectState.STARTING
+
+
+def test_stale_observation_is_ignored_but_same_version_conflict_is_rejected(setup):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    ready = plugin.snapshots[handle]
+    plugin.snapshots[handle] = replace(ready, state=ProjectState.UNKNOWN, version=0)
+    assert asyncio.run(controller.get_project(handle)) == ready
+    plugin.snapshots[handle] = replace(ready, state=ProjectState.UNKNOWN)
+    with pytest.raises(ConflictError):
+        asyncio.run(controller.get_project(handle))
+    assert controller.projects.load(handle).snapshot == ready
+
+
+@pytest.mark.parametrize("state", [ProjectState.CLOSED, ProjectState.CANCELLED])
+def test_terminal_project_is_cached_without_restarting_or_repeating_stop(setup, state):
+    controller, plugin, spec = setup
+    handle = asyncio.run(controller.prepare_project(spec))
+    terminal = replace(plugin.snapshots[handle], state=state, version=2)
+    plugin.snapshots[handle] = terminal
+    assert asyncio.run(controller.get_project(handle)) == terminal
+    calls = list(plugin.calls)
+    assert asyncio.run(controller.prepare_project(spec)) == handle
+    assert asyncio.run(controller.get_project(handle)) == terminal
+    assert asyncio.run(controller.close_project(handle)) == terminal
+    assert asyncio.run(controller.cancel_project(handle)) == terminal
+    assert plugin.calls == calls
+
+
+def test_constructor_rejects_invalid_project_store_and_nul_target_without_new_database(setup):
+    controller, plugin, spec = setup
+    with pytest.raises(ValidationError):
+        ComputeController(
+            scope=spec.key.scope, plugins={"target": plugin}, journal=controller.journal, projects={}
+        )
+    with pytest.raises(ValidationError):
+        ComputeController(
+            scope=spec.key.scope, plugins={"target\x00suffix": plugin}, journal=controller.journal
+        )
+
+
+def test_lookup_rejects_cross_kind_keys_before_journal_io(setup, monkeypatch):
+    controller, plugin, spec = setup
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Key validation must precede persistence access")
+
+    monkeypatch.setattr(controller.projects, "lookup", forbidden)
+    monkeypatch.setattr(controller.journal, "lookup", forbidden)
+    with pytest.raises(ValidationError):
+        asyncio.run(controller.lookup_project(job_spec(spec).key))
+    with pytest.raises(ValidationError):
+        asyncio.run(controller.lookup(spec.key, "submission"))
+    with pytest.raises(ValidationError):
+        asyncio.run(controller.lookup(job_spec(spec).key, "bad\x00submission"))
+
+
+def test_failed_close_does_not_retire_reservations_before_stop_intent(setup):
+    controller, plugin, spec = setup
+    project = asyncio.run(controller.prepare_project(spec))
+    reserved = controller.journal.reserve_submission(job_spec(spec))
+    active_spec = replace(
+        job_spec(spec),
+        key=replace(
+            job_spec(spec).key, execution=replace(job_spec(spec).key.execution, job_id="active")
+        ),
+        submission_key="active-submission",
+    )
+    active = controller.journal.reserve(active_spec)
+    plugin.jobs[active.handle] = replace(active.snapshot, state=JobState.RUNNING, version=1)
+    with pytest.raises(ConflictError) as caught:
+        asyncio.run(controller.close_project(project))
+    assert caught.value.code == "project_has_active_job"
+    assert controller.projects.load(project).stop_kind is None
+    assert controller.journal.load(reserved.handle) == reserved
+    assert "close" not in plugin.calls
+
+
+def test_project_cancel_retires_only_reserved_jobs_after_persisting_intent(setup, monkeypatch):
+    controller, plugin, spec = setup
+    project = asyncio.run(controller.prepare_project(spec))
+    reserved = controller.journal.reserve_submission(job_spec(spec))
+    attempted_spec = replace(
+        job_spec(spec),
+        key=replace(
+            job_spec(spec).key, execution=replace(job_spec(spec).key.execution, job_id="attempted")
+        ),
+        submission_key="attempted-submission",
+    )
+    attempted = controller.journal.reserve_submission(attempted_spec)
+    controller.journal.begin_submission(attempted.handle, "pending")
+    original = controller.journal.reject_submission
+
+    def assert_persisted_stop(handle, error, **kwargs):
+        assert controller.projects.load(project).stop_kind == "cancel"
+        return original(handle, error, **kwargs)
+
+    monkeypatch.setattr(controller.journal, "reject_submission", assert_persisted_stop)
+    plugin.stop_error = ProviderError("lost_reply", "Cannot confirm stop")
+    with pytest.raises(ProviderError):
+        asyncio.run(controller.cancel_project(project))
+    retired = controller.journal.load(reserved.handle)
+    assert retired.submission_state is SubmissionState.REJECTED
+    assert retired.snapshot.error.code == "job_not_submitted"
+    assert controller.journal.load(attempted.handle).submission_state is SubmissionState.ATTEMPTED
+    assert asyncio.run(controller.get(attempted.handle)).state is JobState.UNKNOWN
+    assert asyncio.run(controller.result(attempted.handle)) is None
+
+
+def test_stopped_project_and_missing_admission_never_invent_a_job_rejection(setup):
+    controller, plugin, spec = setup
+    project = asyncio.run(controller.prepare_project(spec))
+    pending = controller.journal.reserve_submission(job_spec(spec))
+    controller.journal.begin_submission(pending.handle, "pending")
+    asyncio.run(controller.cancel_project(project))
+    stopped = replace(plugin.snapshots[project], state=ProjectState.CANCELLED, version=3)
+    plugin.snapshots[project] = stopped
+    assert asyncio.run(controller.get_project(project)) == stopped
+    assert asyncio.run(controller.get(pending.handle)).state is JobState.UNKNOWN
+    assert controller.journal.load(pending.handle).submission_state is SubmissionState.ATTEMPTED
+
+
+@pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
+def test_controller_rejects_shared_job_project_database_files(setup, tmp_path, alias):
+    controller, plugin, spec = setup
+    path = controller.journal.path
+    if alias != "same":
+        path = tmp_path / f"{alias}.sqlite"
+        if alias == "symlink":
+            path.symlink_to(controller.journal.path)
+        else:
+            path.hardlink_to(controller.journal.path)
+    shared = ProjectJournal(path)
+    with pytest.raises(ValidationError) as caught:
+        ComputeController(
+            scope=spec.key.scope, plugins={"target": plugin}, journal=controller.journal, projects=shared
+        )
+    assert caught.value.code == "shared_compute_journal"
+
+
+def test_stop_committed_before_late_reservation_leaves_no_job(setup, monkeypatch):
+    from threading import Event
+
+    controller, plugin, spec = setup
+    project = asyncio.run(controller.prepare_project(spec))
+    other = ComputeController(
+        scope=spec.key.scope,
+        plugins={"target": plugin},
+        journal=JobJournal(controller.journal.path),
+        projects=ProjectJournal(controller.projects.path),
+    )
+    entered, release = Event(), Event()
+    original = controller.projects.guard_job_admission
+
+    def delayed_guard(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(controller.projects, "guard_job_admission", delayed_guard)
+
+    async def scenario():
+        submitting = asyncio.create_task(controller.submit(job_spec(spec)))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            await other.cancel_project(project)
+            assert controller.journal.entries() == ()
+        finally:
+            release.set()
+        with pytest.raises(ConflictError) as caught:
+            await submitting
+        assert caught.value.code == "project_stopping"
+
+    asyncio.run(scenario())
+    assert controller.journal.entries() == ()
+    assert "submit" not in plugin.calls
+
+
+def test_stop_between_reservation_and_dispatch_is_rechecked_before_fencing(setup, monkeypatch):
+    controller, plugin, spec = setup
+    project = asyncio.run(controller.prepare_project(spec))
+    other = ComputeController(
+        scope=spec.key.scope,
+        plugins={"target": plugin},
+        journal=JobJournal(controller.journal.path),
+        projects=ProjectJournal(controller.projects.path),
+    )
+
+    async def lookup_then_stop(key, submission_key):
+        await other.cancel_project(project)
+        return None
+
+    monkeypatch.setattr(plugin, "lookup", lookup_then_stop)
+    with pytest.raises(ConflictError) as caught:
+        asyncio.run(controller.submit(job_spec(spec)))
+    assert caught.value.code == "project_stopping"
+    entry = controller.journal.load(job_handle(job_spec(spec)))
+    assert entry.submission_state is SubmissionState.REJECTED
+    assert entry.submission_attempt is None
+    assert "submit" not in plugin.calls
+
+
+def test_non_delivery_reset_after_project_stop_retires_the_new_reservation(setup, monkeypatch):
+    from khai.integrations.compute.delivery import RequestNotSentError
+
+    controller, plugin, spec = setup
+    project = asyncio.run(controller.prepare_project(spec))
+    other = ComputeController(
+        scope=spec.key.scope,
+        plugins={"target": plugin},
+        journal=JobJournal(controller.journal.path),
+        projects=ProjectJournal(controller.projects.path),
+    )
+    request = job_spec(spec)
+    failure = RequestNotSentError("not_connected", "Request never entered the channel", retryable=True)
+
+    async def stop_then_prove_not_sent(received):
+        assert (
+            controller.journal.load(job_handle(received)).submission_state is SubmissionState.ATTEMPTED
+        )
+        await other.cancel_project(project)
+        assert (
+            controller.journal.load(job_handle(received)).submission_state is SubmissionState.ATTEMPTED
+        )
+        raise failure
+
+    monkeypatch.setattr(plugin, "submit", stop_then_prove_not_sent)
+    with pytest.raises(RequestNotSentError) as caught:
+        asyncio.run(controller.submit(request))
+    assert caught.value is failure
+    entry = controller.journal.load(job_handle(request))
+    assert entry.submission_state is SubmissionState.REJECTED
+    assert entry.submission_attempt is None
+    assert entry.snapshot.error.code == "job_not_submitted"
+    assert asyncio.run(controller.get(entry.handle)).state is JobState.FAILED

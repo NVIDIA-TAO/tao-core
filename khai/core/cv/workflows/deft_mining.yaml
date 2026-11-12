@@ -1,0 +1,31 @@
+# DEFT on its built path: the data-gear loop with mining as the only fix. It is ``deft`` without the augmentation,
+# generation, auto-labelling and verification steps, whose components are not built yet (a plan naming them fails to
+# compile). The planner's default data-gear workflow until they are (``planner.workflows.data_gear``).
+id: deft_mining
+version: 1
+title: DEFT loop, mining path (data gear)
+description: >-
+  Evaluate on the proxy set and check; then per round: diagnose proxy failures, route them to mining, mine pool
+  samples near the failures, fine-tune, re-evaluate, keep the better checkpoint and check again.
+settings:
+  iterations: {type: integer, minimum: 1, maximum: 20, default: 1, description: "Maximum DEFT rounds"}
+  epochs: {type: integer, minimum: 1, maximum: 100, description: "Training epochs per round; omit to use the model default"}
+  selection_policy: {$type: selection_policy, description: "How mining picks pool samples near the failures"}
+  deployment: {$type: deployment, description: "Where the deployable model runs (the request's deployment block); omit when there is none"}
+  routed_kinds: {$type: texts, description: "Failure kinds routed to mining without a decision; omit for every kind the task reports"}
+required_settings: [selection_policy]
+baseline:
+  - {step: evaluate, id: baseline, role: proxy, stop_at_kpi: false}
+  - {step: check, id: baseline_check, deployment: {$setting: deployment}}
+round:
+  - {step: check_pool, id: reuse, pool: mining_pool}
+  - {step: predict, role: proxy}
+  - {step: analyze, id: gap}
+  - {step: route, policy: {$setting: selection_policy}, routed_kinds: {$setting: routed_kinds}}
+  - {step: mine, id: select, pool: mining_pool, query: proxy, heldout: [benchmark], policy: {$setting: selection_policy}}
+  - {step: train, data: selection, pool: mining_pool, validate_on: proxy, epochs: {$setting: epochs}}
+  - {step: evaluate, of: candidate, role: proxy, stop_at_kpi: false}
+  - {step: keep_best, id: best}
+  - {step: check, deployment: {$setting: deployment}}
+rounds: {$setting: iterations}
+stops: [target_met, max_rounds, no_gain, no_data_left, needs_review]

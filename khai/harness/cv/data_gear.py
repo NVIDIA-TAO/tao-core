@@ -1,0 +1,273 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Data Gear: the DEFT loop for one teacher, as its own session on the workflow runner (``cv/runner``).
+
+The Data Gear is a loop, not a fixed list of steps: each round it evaluates the teacher, diagnoses its
+failures, mines pool samples near them, fine-tunes and keeps the better checkpoint, until the KPI is
+met, the rounds stop improving (``decisions.no_gain_patience`` rounds in a row without a kept
+checkpoint) or its budget runs out. The workflow (``deft_mining`` by default) says
+which steps run; the runner runs them as Jobs and decides inside the loop with the coded rules. The
+fine-tune loop only starts the session, polls it and reads its final outcome.
+
+- ``DataGearSession`` is the stage's single step. Its job is khai.core's session request
+  (``khai.core.cv.schema.gears.DataGearRequest``: the teacher, the unsealed datasets, the KPI, the
+  deployment, the site's mining method (``runner.mining``) with the workflow's selection policy as
+  its params, the epochs, the binding's configuration, the budget)
+  inside the loop's envelope (``SESSION_JOB_SCHEMA``) with what that request does not carry: the plan
+  and revision, the starting checkpoint as an artifact reference, the decision settings (who answers
+  them, the no-gain patience), the workflow settings it has no field for and the sealed roles the
+  mining step holds out.
+- ``DataGearSessions`` is the gear's backend (an ``ExecutionPort``). ``submit`` converts the envelope
+  into the run's job (``job``), records it and starts a driver thread. The driver stages the data
+  (``runner.staging``: snapshots, the disjoint and experiment checks, which pin the mining policy's
+  embedding space for the neighbour selector), builds the revision's run spec and runs it
+  (``runner.run_spec.run_revision``), its Jobs on the session site's ``ExecutionPort``.
+  ``status`` reads the session record; a session no driver of this process advances is resumed by a
+  new one (the run is saved, so it continues where it stopped). ``result`` is a
+  ``khai.core.cv.schema.gears.DataGearResult``.
+
+Who answers a decision the run parks on is the envelope's ``decisions.answerer``: ``policy`` (the
+scripted flow) never parks; ``agent`` parks, the session reports the decision (``pending_decision``)
+and resumes when it is answered (``answer_decision``, by the plan executor through an agent task).
+"""
+
+from collections.abc import Mapping
+from typing import Any
+
+from khai.core.cv.container import JobState
+from khai.core.cv.defaults import method_params
+from khai.core.cv.schema.common import Ref
+from khai.core.cv.schema.gears import DataGearRequest, DataGearResult
+from khai.core.cv.validation import json_schema
+from khai.core.cv.vocab import ErrorCode, Gear, Module
+from khai.harness.cv.errors import fail
+from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
+from khai.harness.cv.recipes import StageInputs, Step, StepOutput, sealed
+from khai.harness.cv.runner.decisions.common.checker import resolve_kpi
+from khai.harness.cv.runner.mining import FROM_POLICY, HYBRID, KNN, has_prompts
+from khai.harness.cv.runner.report import iteration_records
+from khai.harness.cv.runner.results import ResultScope, run_result
+from khai.harness.cv.runner.staging import (
+    CheckInputs,
+    check_experiment,
+    objective,
+)
+from khai.harness.cv.runner.steps import BoundRunner
+from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.cv.schema import TEXT_SCHEMA
+
+PART = "Data Gear"
+
+WORKFLOW = "deft_mining"
+# The selection policy's fields that are the mining method's params (the rest stay workflow settings).
+MINING_PARAMS = ("top_k", "max_samples", "similarity_threshold")
+
+_OBJECT = {"type": "object"}
+SESSION_JOB_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["request", "plan_id", "revision", "checkpoint", "decisions", "settings", "heldout"],
+    "properties": {
+        "request": json_schema(DataGearRequest),
+        "plan_id": TEXT_SCHEMA,
+        "revision": {"type": "integer", "minimum": 1},
+        "checkpoint": json_schema(Ref),  # the starting checkpoint, with its digest
+        "decisions": _OBJECT,  # {answerer, no_gain_patience?}
+        "settings": _OBJECT,  # the workflow settings the request has no field for (iterations, ...)
+        "heldout": _OBJECT,  # the sealed roles by role: the mining step excludes their samples
+    },
+}
+DATA_GEAR_RESULT_SCHEMA = json_schema(DataGearResult)
+
+
+class DataGearSession(Step):
+    """The stage's single step: the session request for the revision's teacher. Its result carries
+    the final metrics and the trained checkpoint, which the Model Gear starts from.
+    """
+
+    name, operation = "data_gear", "data_gear"
+    job_schema = SESSION_JOB_SCHEMA
+    result_schema = DATA_GEAR_RESULT_SCHEMA
+    reports_targets = True
+
+    def artifacts(self, output: StepOutput) -> dict[str, Any]:
+        return {"checkpoint": output.result["checkpoint"]}
+
+    def _job(self, inputs: StageInputs, done: Mapping[str, StepOutput]) -> dict[str, Any]:
+        gears = inputs.gears
+        settings = dict(gears["data_gear"])
+        config = settings.pop("config", {})
+        policy = dict(settings.pop("selection_policy"))
+        method = inputs.mining_method
+        if method == HYBRID:  # the budget and neighbours per query; exploration needs a prompt bank
+            params = {FROM_POLICY[key]: policy.pop(key) for key in FROM_POLICY if key in policy}
+            if not has_prompts(inputs.binding.binding.config):
+                params["exploration_fraction"] = 0.0
+        else:
+            params = {key: policy.pop(key) for key in MINING_PARAMS if key in policy}
+        if policy:  # what the method's params do not hold, such as the embedding space
+            settings["selection_policy"] = policy
+        data_gear: dict[str, Any] = {
+            "methods": {
+                Module.MINING.value: {
+                    "name": method,
+                    "params": method_params(Module.MINING, method, params),
+                }
+            },
+            "config": config,
+        }
+        if "epochs" in settings:
+            data_gear["epochs"] = settings.pop("epochs")
+        model = gears["model"]
+        deployment = gears["model_gear"].get("deployment")
+        if deployment is None:
+            fail(ErrorCode.INVALID_SETTINGS, "A Data Gear session needs the request's deployment")
+        request = {
+            "schema_version": 1,
+            "teacher": {
+                "model_id": model["model_id"],
+                "pack": model["model_id"],  # the site binding: the session resolves its pack
+                "checkpoint": model["checkpoint"]["uri"],
+            },
+            "datasets": {
+                role: data for role, data in gears["datasets"].items() if not _held_out(role, data)
+            },
+            "kpi": gears["kpi"],
+            "deployment": deployment,
+            "data_gear": data_gear,
+            "budget": dict(gears["budget"]),
+            "output": f"{inputs.plan_id}/revision-{inputs.revision}/{Gear.DATA_GEAR.value}",
+        }
+        return {
+            "request": request,
+            "plan_id": inputs.plan_id,
+            "revision": inputs.revision,
+            "checkpoint": model["checkpoint"],
+            "decisions": gears["decisions"],
+            "settings": settings,
+            "heldout": {role: data for role, data in gears["datasets"].items() if _held_out(role, data)},
+        }
+
+
+def _held_out(role: str, data: Any) -> bool:
+    """A sealed role (the benchmark): never in the session request, only held out from mining."""
+    return role == "benchmark" or sealed(data)
+
+
+class DataGearSessions(GearSessions):
+    """The Data Gear backend: DEFT sessions on the workflow runner (see the module docstring)."""
+
+    part = PART
+    request_schema = SESSION_JOB_SCHEMA
+
+    def job(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
+        return run_job(envelope)
+
+    def finished(
+        self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        spec, defaults = record["spec"], self._site.context.defaults
+        scope = ResultScope(
+            spec, bound.binding.profile, resolve_kpi(bound.binding, spec["kpi"]), defaults
+        )
+        results = bound.runner.result(run["id"])
+        summary = run_result(results, bound.runner.runs.get(run["id"]), scope)
+        if summary["status"] != JobState.SUCCEEDED.value:
+            return {**record, "state": SessionState.FAILED, "error": summary["stop_cause"] or "failed"}
+        metrics: dict[str, float] = {}
+        for task_metrics in summary["metrics"].values():
+            metrics.update(task_metrics)
+        best = summary.get("best_checkpoint") or spec["checkpoint"]
+        result = {
+            "status": JobState.SUCCEEDED.value,
+            "metrics": metrics,
+            "checkpoint": bound.runner.artifacts.path(best).as_uri(),
+            "rounds": iteration_records(
+                results, bound.runner.artifacts.read_json, record.get("decisions", [])
+            ),
+            "report": f"{summary['stop_reason']}: {summary['stop_cause']}",
+        }
+        DataGearResult.check(result, "Data Gear result")
+        return {**record, "state": SessionState.SUCCEEDED, "result": result}
+
+    def spec(
+        self,
+        job: Mapping[str, Any],
+        bound: BoundRunner,
+        providers: WorkspaceProviders,
+        control: SessionCancel,
+    ) -> dict[str, Any]:
+        """The revision's run spec: the data staged and checked, the experiment checked (its mining
+        policy's embedding space pinned).
+        """
+        context = self._site.context
+        host = context.host(job["binding"])
+        staging, datasets, snapshots = self.staged(job, bound, providers, control)
+        goal = objective(context, {"task": [host.binding.profile], "kpi": job["kpi"]}, [host])
+        experiment = {
+            "binding": host.id,
+            "checkpoint": job["checkpoint"],
+            "workflow": job["workflow"],
+            "settings": job["settings"],
+        }
+        _, workflow, settings = check_experiment(
+            staging, experiment, CheckInputs(goal, datasets, snapshots)
+        )
+        if job.get("deployment") and "deployment" in workflow.settings:
+            settings = {**settings, "deployment": job["deployment"]}
+        return {
+            "plan_id": job["plan_id"],
+            "revision": job["revision"],
+            "decisions": job["decisions"],
+            "workflow": workflow.id,
+            "workflow_version": workflow.version,
+            "settings": settings,
+            "binding": host.id,
+            "checkpoint": job["checkpoint"],
+            "datasets": datasets,
+            "kpi": job["kpi"],
+            "gear": Gear.DATA_GEAR.value,
+            "budget": job["budget"],
+        }
+
+
+def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
+    """The run's job from a session envelope: khai.core's ``DataGearRequest`` in the runner's terms
+    (the workflow, its settings with the mining params as the selection policy, the binding), with
+    the envelope's plan, revision, checkpoint, decisions and held-out roles.
+    """
+    request = DataGearRequest.check(envelope["request"], "Data Gear request")
+    data_gear = request["data_gear"]
+    mining = data_gear["methods"].get(Module.MINING.value) or {"name": KNN, "params": {}}
+    params = mining["params"]
+    if mining["name"] == KNN:
+        policy = {key: params[key] for key in MINING_PARAMS if key in params}
+    elif mining["name"] == HYBRID:
+        policy = {key: params[name] for key, name in FROM_POLICY.items() if name in params}
+    else:
+        fail(
+            ErrorCode.INVALID_SETTINGS,
+            f"The {WORKFLOW} workflow mines with {KNN} or {HYBRID}, not {mining['name']}",
+        )
+    settings = dict(envelope["settings"])
+    settings["selection_policy"] = {**settings.get("selection_policy", {}), **policy}
+    if data_gear.get("epochs") is not None:
+        settings["epochs"] = data_gear["epochs"]
+    return {
+        "plan_id": envelope["plan_id"],
+        "revision": envelope["revision"],
+        "binding": request["teacher"]["model_id"],
+        "checkpoint": envelope["checkpoint"],
+        "workflow": WORKFLOW,
+        "settings": settings,
+        "config": dict(data_gear.get("config", {})),
+        "data": {**request["datasets"], **envelope["heldout"]},
+        "kpi": request["kpi"],
+        "decisions": envelope["decisions"],
+        "budget": request["budget"],
+        "deployment": request["deployment"],
+    }
+
+
+DATA_GEAR_STEPS: tuple[Step, ...] = (DataGearSession(),)

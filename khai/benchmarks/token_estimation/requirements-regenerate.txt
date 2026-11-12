@@ -1,0 +1,4 @@
+# Test-only; not a production estimator dependency.
+tokenizers==0.22.2
+Jinja2==3.1.6
+tiktoken==0.12.0

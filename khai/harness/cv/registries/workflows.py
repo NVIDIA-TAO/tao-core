@@ -1,0 +1,338 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The workflow registry: workflow configs, loaded and checked as data.
+
+The predefined workflows (deft, deft_mining, train, evaluate, compress) are YAML files in khai.core
+(``khai/core/cv/workflows/``). A user or agent may also bring their own config (``khai.cv.workflow.v1``,
+composed from the step catalog ``khai/core/cv/workflows/data/steps.yaml``): ``resolve_workflow``
+accepts a predefined id or a config, and a config passes the same checks as the predefined ones
+(``khai.core.cv.schema.Workflow.check``). This module reads them without importing runner code, so the
+planner can validate requests and bound budgets from the same files the runner runs (as registries read
+pack manifests; D103 publishes both in the registry release). Adding a workflow is adding one file
+(US-58).
+
+The rules that read a config against the catalog (option defaults, roles, slots, settings) are
+khai.core's (``khai.core.cv.workflows.definitions``); this module adds the runtime view: derived
+dataset roles, model operations, component kinds and the model-operation bound, and the registry with
+aliases and checksum-pinned references.
+"""
+
+import json
+from collections.abc import Iterable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Any
+
+import yaml
+from jsonschema import Draft202012Validator, ValidationError
+
+from khai.core.cv.schema import Workflow as WorkflowConfig
+from khai.core.cv.schema import WorkflowRef
+from khai.core.cv.validation import digest
+from khai.core.cv.vocab import ErrorCode, Part, WorkflowSource
+from khai.core.cv.workflows.definitions import (
+    is_setting,
+    predefined_workflows,
+    resolve,
+    settings_schema,
+)
+from khai.core.cv.workflows.steps import options, step_gives, step_needs, step_roles, step_type
+from khai.core.validation import validate_json
+from khai.harness.cv.errors import fail
+
+__all__ = [
+    "Workflow",
+    "WorkflowRegistry",
+    "default_workflows",
+    "is_setting",
+    "load_workflow",
+    "options",
+    "resolve",
+    "resolve_ref",
+    "resolve_workflow",
+    "step_gives",
+    "step_needs",
+    "step_roles",
+]
+
+
+def _operation_steps(section: Iterable[Mapping[str, Any]]) -> int:
+    """How many steps of a workflow section run a model operation."""
+    return sum(1 for step in section if step_type(step["step"]).operation)
+
+
+def _expected(error: ValidationError) -> str:
+    """What the settings schema expects where ``error`` is."""
+    if error.validator == "required":
+        return f"needs {sorted(set(error.validator_value) - set(error.instance))}"
+    if error.validator == "additionalProperties":
+        accepted = error.schema.get("properties", {})
+        return (
+            f"does not accept {sorted(set(error.instance) - set(accepted))}; "
+            f"it accepts {sorted(accepted)}"
+        )
+    return f"must satisfy {error.validator}: {json.dumps(error.validator_value)}"
+
+
+@dataclass(frozen=True)
+class Workflow:
+    """One workflow config (one run's loop: ``gate``, ``baseline``, ``round`` x ``rounds``,
+    ``final``) with the views the planner and runner derive from it (roles, operations, kinds).
+
+    ``rounds_spec`` is the config's ``rounds`` (a count or a setting reference; ``rounds`` resolves it);
+    ``optional_roles`` are dataset roles the planner accepts but no step reads; ``stops`` the stop
+    reasons it can end with; ``source`` a ``vocab.WorkflowSource``. Derived from the steps:
+    ``dataset_roles`` they read, the model ``operations`` they spend and the ``component_kinds`` they
+    invoke.
+    """
+
+    id: str
+    version: int
+    title: str
+    description: str
+    baseline: tuple
+    round: tuple
+    rounds_spec: object
+    settings: dict  # JSON Schema properties of the request's workflow block
+    required_settings: tuple
+    gate: tuple = ()
+    final: tuple = ()
+    optional_roles: tuple = ()
+    aliases: tuple = ()
+    stops: tuple = ()
+    sha256: str = ""  # digest of the config: the workflow's identity
+    source: str = WorkflowSource.PREDEFINED.value
+    config: dict = field(default_factory=dict, compare=False, repr=False)  # the config as written
+    dataset_roles: tuple = field(default=())  # derived
+    operations: tuple = field(default=())  # derived
+    component_kinds: tuple = field(default=())  # derived
+
+    def steps(self) -> tuple[dict[str, Any], ...]:
+        """Every step entry, in the order the sections run."""
+        return (*self.gate, *self.baseline, *self.round, *self.final)
+
+    def rounds(self, settings: Mapping[str, Any]) -> int:
+        """Maximum rounds for these settings (0 without a round)."""
+        return 0 if not self.round else resolve(self.rounds_spec, settings, self.settings) or 0
+
+    def ref(self) -> dict[str, Any]:
+        """The WorkflowRef a run spec pins (``khai.cv.workflow-ref.v1``)."""
+        return {"id": self.id, "version": self.version, "sha256": self.sha256, "source": self.source}
+
+    def model_operations(self, settings: Mapping[str, Any]) -> int:
+        """Upper bound of model operations one run of this workflow may spend (budget pre-check):
+        the gate, baseline and final steps once, the round's steps once per round.
+        """
+        once = (
+            _operation_steps(self.gate) + _operation_steps(self.baseline) + _operation_steps(self.final)
+        )
+        return once + _operation_steps(self.round) * self.rounds(settings)
+
+    def settings_schema(self) -> dict[str, Any]:
+        """The JSON Schema of the request's workflow block."""
+        return settings_schema(self.config)
+
+    def settings_issues(self, settings: Any, path: list) -> list[dict[str, Any]]:
+        """Every way ``settings`` (at ``path``) breaks the settings schema, each at its own path and
+        saying what the schema expects there: field names and bounds, never the rejected value.
+        """
+        schema = self.settings_schema()
+        try:
+            validate_json(settings, schema)
+            return []
+        except ValueError as error:
+            errors = list(Draft202012Validator(schema).iter_errors(settings))
+            if not errors:
+                return [{"code": ErrorCode.INVALID_SETTINGS, "path": path, "message": str(error)}]
+        issues = {}  # by message: jsonschema reports each missing required field on its own
+        for error in sorted(errors, key=lambda error: error.json_path):
+            where = [*path, *error.absolute_path]
+            message = f"{'.'.join(map(str, where))} {_expected(error)}"
+            issues.setdefault(
+                message, {"code": ErrorCode.INVALID_SETTINGS, "path": where, "message": message}
+            )
+        return list(issues.values())
+
+    def describe(self) -> dict[str, Any]:
+        """The workflow as catalog data: identity, roles, operations, sections, rounds and settings."""
+        return {
+            "id": self.id,
+            "version": self.version,
+            "title": self.title,
+            "description": self.description,
+            "operations": list(self.operations),
+            "dataset_roles": list(self.dataset_roles),
+            "optional_roles": list(self.optional_roles),
+            "component_kinds": list(self.component_kinds),
+            **{part.value: deepcopy(list(getattr(self, part.value))) for part in Part},
+            "rounds": deepcopy(self.rounds_spec),
+            "stops": list(self.stops),
+            "settings": deepcopy(self.settings),
+            "required_settings": list(self.required_settings),
+            "aliases": list(self.aliases),
+        }
+
+
+def load_workflow(
+    source: str | Mapping[str, Any], *, origin: str = WorkflowSource.CUSTOM.value
+) -> Workflow:
+    """A Workflow from a config: YAML text or the parsed mapping. ``origin``: a
+    ``vocab.WorkflowSource``. ``ValueError`` when the config breaks the schema or the catalog rules
+    (``khai.core.cv.schema.Workflow.check``).
+    """
+    raw = deepcopy(source) if isinstance(source, dict) else yaml.safe_load(source)
+    WorkflowConfig.check(raw, f"workflow {raw.get('id') if isinstance(raw, dict) else ''}")
+    steps = [step for part in Part for step in raw.get(part.value, [])]
+    return Workflow(
+        id=raw["id"],
+        version=raw["version"],
+        title=raw["title"],
+        description=raw["description"].strip(),
+        baseline=tuple(raw["baseline"]),
+        round=tuple(raw["round"]),
+        rounds_spec=raw["rounds"],
+        gate=tuple(raw.get("gate", [])),
+        final=tuple(raw.get("final", [])),
+        settings=dict(raw.get("settings") or {}),
+        required_settings=tuple(raw.get("required_settings", [])),
+        optional_roles=tuple(raw.get("optional_roles", [])),
+        aliases=tuple(raw.get("aliases", [])),
+        stops=tuple(raw.get("stops", [])),
+        sha256=digest(raw),
+        source=origin,
+        config=raw,
+        dataset_roles=tuple(sorted(set().union(*(step_roles(s) for s in steps)))),
+        operations=tuple(sorted({step_type(s["step"]).operation for s in steps} - {None})),
+        component_kinds=tuple(sorted({step_type(s["step"]).kind for s in steps})),
+    )
+
+
+class WorkflowRegistry:
+    """Workflows by id, each also reachable by its aliases."""
+
+    def __init__(self, workflows: Iterable[Workflow] = ()):
+        self._workflows, self._aliases = {}, {}
+        for workflow in workflows:
+            self.register(workflow)
+
+    def register(self, workflow: Workflow) -> None:
+        """Add a workflow and its aliases; ``ValueError``, with nothing added, when its id or one of its
+        aliases is already a registered id or alias.
+        """
+        taken = [
+            name
+            for name in (workflow.id, *workflow.aliases)
+            if name in self._workflows or name in self._aliases
+        ]
+        if taken:
+            raise ValueError(f"Workflow {workflow.id}: already registered as an id or alias: {taken}")
+        self._workflows[workflow.id] = workflow
+        for alias in workflow.aliases:
+            self._aliases[alias] = workflow.id
+
+    def get(self, workflow_id: str) -> Workflow:
+        """The workflow ``workflow_id`` (an id or an alias); ``unknown_workflow`` otherwise."""
+        key = self._aliases.get(workflow_id, workflow_id)
+        if key not in self._workflows:
+            fail(
+                ErrorCode.UNKNOWN_WORKFLOW,
+                f"Unknown workflow: {workflow_id}; available: {', '.join(self.ids())}",
+            )
+        return self._workflows[key]
+
+    def ids(self) -> list[str]:
+        """Every registered workflow id, sorted."""
+        return sorted(self._workflows)
+
+    def describe(self, workflow_id: str) -> dict[str, Any]:
+        """One workflow's description."""
+        return self.get(workflow_id).describe()
+
+
+@lru_cache(maxsize=1)
+def _predefined() -> tuple[Workflow, ...]:
+    """The predefined workflows, loaded once per process."""
+    return tuple(
+        load_workflow(config, origin=WorkflowSource.PREDEFINED.value)
+        for config in predefined_workflows().values()
+    )
+
+
+def default_workflows() -> WorkflowRegistry:
+    """A registry of the predefined workflows (``khai/core/cv/workflows/``)."""
+    return WorkflowRegistry(_predefined())
+
+
+def resolve_workflow(
+    reference: str | Mapping[str, Any], workflows: WorkflowRegistry | None = None
+) -> Workflow:
+    """The Workflow a request, experiment or run spec names: a predefined id (or alias), or a custom
+    config.
+
+    A custom config may not reuse a predefined id or alias, so a name always means one thing. Fails with
+    ``unknown_workflow``, ``invalid_workflow`` (a config that does not load) or ``workflow_id_taken``.
+    """
+    workflows = workflows or default_workflows()
+    if isinstance(reference, str):
+        return workflows.get(reference)
+    try:
+        workflow = load_workflow(reference)
+    except ValueError as error:
+        fail(
+            ErrorCode.INVALID_WORKFLOW,
+            str(error),
+            remediation="Compose the workflow from the step catalog: the cv_catalog tool, kind steps",
+        )
+    taken = {
+        *workflows.ids(),
+        *(alias for key in workflows.ids() for alias in workflows.get(key).aliases),
+    }
+    if workflow.id in taken:
+        fail(
+            ErrorCode.WORKFLOW_ID_TAKEN,
+            f"Workflow id {workflow.id} is predefined; give your workflow another id",
+        )
+    return workflow
+
+
+def resolve_ref(
+    ref: Mapping[str, Any],
+    configs: Mapping[str, Any] | None = None,
+    workflows: WorkflowRegistry | None = None,
+    *,
+    defaults: Mapping[str, Any],
+) -> Workflow:
+    """The Workflow a WorkflowRef names, verified by checksum.
+
+    ``configs`` maps sha256 -> config for custom workflows (the plan's request). A
+    predefined workflow whose checksum differs from the pinned one is ``workflow_changed``: the runner's
+    files are not the ones planned. A custom workflow missing from ``configs`` is ``workflow_missing``;
+    one whose config does not match the reference is ``workflow_mismatch``.
+    """
+    WorkflowRef.check(ref, "workflow ref")
+    if ref["source"] == WorkflowSource.PREDEFINED:
+        workflow = (workflows or default_workflows()).get(ref["id"])
+        if (workflow.version, workflow.sha256) != (ref["version"], ref["sha256"]):
+            fail(
+                ErrorCode.WORKFLOW_CHANGED,
+                f"Predefined workflow {ref['id']} differs from the planned one",
+                remediation="Plan again with this release, or run the release the plan pins",
+            )
+        return workflow
+    config = (configs or {}).get(ref["sha256"])
+    if config is None:
+        fail(
+            ErrorCode.WORKFLOW_MISSING,
+            f"Custom workflow {ref['id']} "
+            f"({ref['sha256'][: defaults['display']['digest_chars']]}) is not in the plan",
+            remediation="The plan's request must carry every custom workflow its revisions run",
+        )
+    workflow = resolve_workflow(config, workflows)
+    if (workflow.id, workflow.version, workflow.sha256) != (ref["id"], ref["version"], ref["sha256"]):
+        fail(
+            ErrorCode.WORKFLOW_MISMATCH,
+            f"The plan's config for {ref['id']} does not match its reference",
+        )
+    return workflow

@@ -1,0 +1,347 @@
+# Implementation considerations
+
+Resolve these details against the affected callers and tests when implementing a component:
+
+- Shared schema fields, versioning and synchronous versus async interfaces. Existing CV code expects native helpers and provider APIs; align those contracts before wiring consumers.
+- PlanManager/ProjectSupervisor ordering, concurrency and completion rules, including the distinction between framework projects and native CV experiments.
+- Worker transport, process/container lifecycle, job identity and terminal cancellation confirmation. Separate native local execution from remote/container execution.
+- Atomic state/event persistence, idempotent submission, recovery after interrupted work and conflict detection.
+- Preflight remediation/recheck behavior, configurable transfer byte limits and dataset-role validation.
+- Provider/model/endpoint configuration and capability checks, including optional reasoning effort.
+- Python, operating-system, CPU and GPU compatibility established by actual test evidence.
+
+Record decisions with the implementation and tests. Do not treat a placeholder path or proposed interface name as a completed API. The user directing the work decides which capability to implement.
+
+## Decisions
+
+- **Three threads in the gateway process.** Thread 1 (the main thread, uvicorn's event loop) is
+  the chat: Intake talks with the user, hands its request to the CV agent, which turns it into a
+  plan proposal, creates the plan the user approved, and posts the user's changes and stops of a
+  plan as plan commands.
+  Thread 2, the plan scheduler
+  (`planning/manager.py`), is a plain thread that runs for the gateway's lifetime: it submits
+  plans to the executor and tells the user, through thread 1, when a plan was submitted, when
+  each of its gear stages ended, when its decision is overdue and when it ended. Thread 3, the plan executor (`projects/supervisor.py`, the project supervisor), has its own event loop and drives
+  each submitted plan to its end with the plan supervisor. The threads share no objects: threads 2 and
+  3 reach thread 1 only through `ChatHost` (`start_turn`, `store_agent_run`) scheduled on its
+  loop, and every plan's state is in the shared plan database (`loop.sqlite`), which thread 1
+  also reads through the khai-cv actions. `khai.db` (chat) is written only on thread 1.
+- **The plan database is the truth; queues only wake.** A new plan is `queued`; the scheduler
+  runs the `queue` action on every wake-up and every `KHAI_PLAN_POLL_SECONDS`, so nothing is
+  lost on a restart: started plans nobody drives are submitted again, and the user is told of
+  each start, stage end, overdue decision, end and handled plan command exactly once
+  (`submitted_reported_at`, `stages.progress_reported_at`, `stages.decision_overdue_reported_at`,
+  `ended_reported_at`, `plan_commands.reported_at`). This is a transactional outbox: what the
+  user must be told is written in the same transaction as the change, and the scheduler is its
+  polling publisher. A plan's end is told only once this process's executor is done with the
+  plan (`PlanExecutor.busy`): the plan supervisor's `finish` ends the plan before its final report
+  is stored. One executor drives
+  a plan at a time through a lease (`start`, `status` with `lease`, `LEASE_SECONDS`); after a crash,
+  another executor takes the plan over once the lease runs out. `KHAI_MAX_EXECUTING_PLANS`
+  (default 1) plans execute at once; the others wait queued, oldest first.
+- **The plan supervisor drives a plan; every decision is a revision.** The original PlanSpec is
+  revision 1. When a gear stage ends, the executor wakes the plan supervisor, which judges the stage
+  and runs `propose`, `model-gear` or `finish`; each writes revision n+1: the previous plan with
+  the decision, its judgment and reason, and for `propose` the new teacher's `gears`. All
+  revisions are kept (`plan`). Attempts record what actually ran (one per teacher; the
+  Model Gear is a stage of the same attempt). The plan supervisor's reports are stored with the plan
+  (`agent_runs`, `runs`) and are its memory; its private histories go to the chat
+  database through thread 1. Decisions inside a running gear (routing,
+  the next branch after a check) are not the plan supervisor's: the gear agent or the coded rule
+  answers them (see "Two gear flows").
+- **The plan supervisor is woken; the user's changes and stops are plan commands.** It is woken
+  only when a gear stage ended (`next: decide`) or a plan command is pending (`next: command`),
+  which comes first. A plan command is a command, not an event: an imperative the user gave, for
+  one handler (the plan supervisor), which can refuse it (`loop_finished`, `plan_replaced`).
+  Intake posts it with the `plan-command` action (stored in `plan_commands`, in the plan
+  database, so it survives a restart) and the chat turn wakes the scheduler. An executing plan's
+  plan command is handled by its execution's next round; a queued or ended plan's by a one-off
+  supervisor run (`PlanExecutor.handle_commands`, no execution slot), and a queued plan is not
+  started while it has one. A change is `replan`: a
+  new queued plan from the old task plus the change, linked by `parent_plan_id`; the old plan is
+  stopped and keeps its history (`replaced_by`). A stop is `stop`. The supervisor's report,
+  recorded with the plan command's id, marks it handled, and the scheduler tells the user. The
+  replaced plan's other pending plan commands move to the new plan when that report is recorded,
+  so a second change the user gave before the replan is handled on the new plan.
+- **Intake talks; the CV agent proposes plans; the user approves them.** Intake makes the
+  intent clear (for the DEFT loop: the data, the accuracy KPI and the number of loops; anything
+  else comes from the defaults) and writes the request the CV agent plans from: it is the CV
+  agent's prompt upsampler. It hands the request to the CV agent through its `cv_agent` tool with
+  structured input (`CvTask`: `propose` with the request). The CV agent checks it against the
+  catalog and the defaults, keeps it as the conversation's plan proposal (`plan-propose`) and
+  ends with a report. It never sees the user's conversation and never talks to the user: when
+  the request lacks something that neither it nor the defaults give, the run ends with a report
+  starting `Needs from the user:`; Intake asks the user and hands over a new `propose` task with
+  the completed request. Intake shows the proposal and asks the user to approve it; on approval
+  it creates exactly that plan (`plan-approve`). The CV agent has no tool that creates a plan,
+  and `plan-approve` is refused in the turn the proposal was made (`approval_pending`), so the
+  user has always seen what they approve. Intake's own khai-cv tools (`INTAKE_ROLE`) read plans and post
+  plan commands.
+- **Each agent run is its own invocation.** A CV agent run is stored as its own completed
+  invocation (agent `khai-cv-agent`), a child of the chat turn that handed the task over; a plan
+  supervisor run (agent `khai-plan-supervisor`) is a child of the Intake invocation that handed
+  the plan over. Each has a task exchange and a result or error exchange and stays out of the transcript.
+  The plan state itself always comes from the khai-cv actions.
+- **One tool mechanism.** Every agent tool (each khai-cv action, `cv_agent`) is a binding in one
+  `ToolRegistry`, run by the `ToolDispatcher` through the shared tool loop (`tools/loop.py`); an
+  agent's definition holds its allowlist and limits. The dispatcher turns every outcome into a tool
+  result: a refusal the tool returns is definite (nothing changed); a timeout, an exception or
+  invalid output of a write is marked `outcome: unknown`, and the agent reads the state or retries
+  the identical call with the same `idempotency_key`. The idempotency key stays the model's
+  argument, not one derived per call, because a model's retry is a new call and must not repeat a
+  plan or a gear job.
+- **The plan threads are generic; CV plugs in.** The plan scheduler (`planning/manager.py`) and
+  the project supervisor (`projects/supervisor.py`) know no domain: they reach the plans only
+  through a `PlanBackend` (queue, start, status with lease, runs, record_run, reported) and wake
+  a `PlanAgent` (`supervise`) for a plan's decisions and plan commands (`planning/ports.py`).
+  For CV, `CvPlanBackend` runs each call as one khai-cv action and the plan supervisor is the
+  agent.
+- **One definition per agent; one builder for every request.** Each agent is an immutable
+  `AgentDefinition` (instructions, model, limits, allowed tools, retrieval policy; only the
+  gateway agent gets the conversation), and its fingerprint (the definition and its tool bindings)
+  is recorded with each invocation. The `ContextBuilder` builds every model request from it:
+  instructions, retrieved evidence, Intake's history as whole exchanges, the task, the run's tool
+  exchange. Optional [compaction](context-compaction.md) summarizes complete prefixes only in the model view; original histories remain intact.
+- **The input budget is checked against the tokens the provider reports.** A request may use
+  `max_context_tokens` less the model's output and `context_reserve_tokens` (room for the next
+  round's tool results). No tokenizer is assumed: after each call that asks for tools, a request
+  whose reported input tokens passed the budget stops the run with `context_budget_exceeded`
+  before the next, larger request is sent. With a `TokenCounter` for the served model, the
+  builder also packs each request by that count before the call. Opt-in compaction uses
+  rough model-facing lexical estimates with framing when no counter is supplied; no tokenizer files
+  are required. Estimates are labeled separately from provider usage, are not guaranteed
+  upper bounds, and cannot discover a model's context capacity.
+- **Without compaction, Intake's history window follows the previous turn's usage.** Intake gets the last
+  `history_messages` messages at most, as whole exchanges. When the previous turn's last request
+  used more than 80% of the input budget, the window drops one exchange per tenth over (at least
+  one); below 60%, one exchange comes back. Each turn's window and its content-free context
+  report are stored with its invocation (`chat_state_version` 2), so the next turn starts from it.
+- **Every agent run has a deadline; hand-offs are counted.** A CV agent or plan supervisor run
+  ends after `run_timeout_seconds` (600, its `invocation_timeout_seconds`) with `run_timeout`;
+  Intake's run is the whole chat turn and ends after `turn_timeout_seconds` (1200). Each model
+  call ends after `model_timeout_seconds` (the LLM timeout) with `model_timeout`. One turn starts at most `max_handoffs` (2) CV
+  agent runs; past it the `cv_agent` tool refuses with `handoffs_exhausted`. Each tool call still
+  has its own deadline (`tool_timeout_seconds`).
+- **The CV catalog is knowledge in the structured store.** `cv/knowledge.py` ingests one approved
+  record per catalog model into collection `cv-catalog` through `KnowledgePort`, under a
+  snapshot that is the digest of the whole catalog, so retrieval sees only the current catalog;
+  an unchanged record is stored once. Intake and the CV agent retrieve it (`catalog_policy`) once
+  per run; when the store is unavailable they run without it. The structured store matches the
+  query text inside records (keyword), so the query is the fixed `task profile`, which every
+  record contains. Graph knowledge belongs to another team and plugs in as another
+  `KnowledgePort`. Memory can be retrieved only by the gateway agent; nothing writes memories.
+- **Guarantees live in the service, guidance in the agent instructions.** The service refuses
+  illegal moves; the agent instructions (`agents/instructions/`) only describe good ones.
+- **Agent instructions are package data, not skills.** Each runtime agent's instructions are one
+  Markdown file inside the package, without skill front matter and not named `SKILL.md`, so a
+  developer's coding assistant does not load them as its own skills, and no directory has to be
+  configured.
+- **One registry of actions.** The khai-cv actions are a dispatch table (`cv/loop/actions.py`):
+  each names its parameters and its `CvService` call, and `run_action` runs one by name with its
+  values inside a locked service session (a unit of work). "Action" covers reads and writes;
+  "command" is the user's plan command, "operation" a GPU operation and "tool" an agent tool.
+- **Actions are agent tools.** Each khai-cv action an agent may run is its own tool, with a
+  JSON schema made from the action's parameters, and a call runs the action's `CvService` call
+  in process (`run_action`, on a worker thread); the plan threads call the same `run_action`
+  with the action's name and values (`CvPlanBackend`). No process is started; the loop lock still serializes the
+  calls. The agent instructions name the tools. There is no command-line program: tests and demos call
+  `run_action`.
+- **The agent drives the loop; the service owns its state.** Agent sessions are disposable:
+  every wake-up starts with `status`. Every action that reads a plan's progress or moves it
+  (`status`, `attempt`, `queue`, `start`, the decisions, `replan`, `stop`…) reconciles running
+  stages (moves them toward the plan, like a controller's reconcile loop); the plan executor's
+  `status` call every `KHAI_PLAN_POLL_SECONDS` keeps executing plans moving.
+- **The TaskSpec is the CV request** (`khai.core.cv.schema.Request`, the shared contract): the
+  workflow and its settings, the task profile, the model, the datasets by role, the KPI
+  (objectives and guards), the deployment and the budget. The plan keeps the normalized request
+  as `source_task`. The plans are made against the site (`CvContext`): its model bindings are the
+  teachers, each with its starting checkpoint.
+- **TaskSpec → PlanSpec.** A plan tries one teacher at a time. A revision holds the current
+  teacher's settings in `gears` (`model`: the binding and its checkpoint reference, `workflow`,
+  `datasets`, `kpi`, `data_gear`: the workflow's settings and the binding configuration to
+  override, `model_gear`: the deployment, and the teacher's GPU hours and loop time as
+  `gears.budget`; the top-level `budget` is the plan's total), with `scope.max_teachers` (`model.max_candidates`, else
+  the CV defaults' `planner.selection.k`) and `order: sequential`. Revision 1 has the
+  first teacher's gears (the named binding, else the serving binding with the largest site
+  `priority`, then by binding id); each `propose` writes a revision with the next teacher's gears
+  (the catalog lists teachers in the same order), up to
+  `scope.max_teachers` attempts. Earlier gears stay in earlier revisions; each attempt stores the
+  number of the revision it ran (`attempt`). The KPI and deployment target are fixed for the
+  life of the loop. `PLAN_SPEC_SCHEMA` (`cv/task.py`) defines every revision: revision 1 has no
+  `decision`, every later one has `decision` and `revised_at`, and a replacing plan has
+  `parent_plan_id` and `replan_reason`. The compiler and the service check each revision before
+  it is stored, so a malformed revision is never written.
+- **A plan starts from an approved proposal.** `task-draft`, `plan-propose` and `plan-create`
+  complete a partial TaskSpec from the site's task defaults file named in the
+  khai-cv config, then with the planner's input determination, and list every filled value in
+  `defaults_applied`; a value the intent gives is never replaced.
+  - `data_root` expands into `<data_root>/<role>` for each dataset role.
+  - The task comes from the binding `model.id` names.
+  - The task profile's section, then the general `request` defaults, fill the rest (KPI,
+    workflow and its settings, deployment, budget); a KPI objective takes its metric's direction
+    from the task profile.
+  - A KPI metric the task profile does not report is rejected, because it would never be met.
+  - Each conversation keeps one proposal (the `proposals` table); the next replaces it. The draft
+    shown for approval has the loop: the Data Gear workflow, its steps, its rounds (the DEFT
+    loops, the workflow's `iterations`) and how many teachers the plan may try.
+  - `plan-approve` compiles the proposed TaskSpec with the proposal's digest, so the plan is the
+    one the user saw; if the defaults changed since, it is refused (`unconfirmed_task`) and
+    Intake proposes again.
+- **A revision's gears are one teacher's settings.** The agent drafts only the teacher (a binding
+  id and, optionally, the checkpoint reference to start from), its workflow settings and binding
+  configuration, and its GPU budget. The service copies the workflow, datasets, KPI and deployment
+  from the plan.
+- **Gear gate.** After the Data Gear, the agent judges the teacher on accuracy (the KPI's
+  objectives) and performance (the latency and memory guards):
+  - accuracy not met → next teacher;
+  - accuracy met but performance not → Model Gear;
+  - everything met → done, deploy the teacher.
+
+  After the Model Gear, the student is judged on the same targets.
+- **Two gear flows, one workflow.** A plan's `decisions.answerer` chooses who answers the decision
+  points inside a gear: `policy`, the scripted flow (the coded rules, deterministic), or `agent`
+  (the run parks; the plan executor answers with the gear agent, an agent task whose result schema
+  is the decision's answer schema, or the rule's recommendation when no gear agent is configured
+  or it fails). The same workflow and steps run in both, so the flows can be compared decision by
+  decision (`answered_by` on each answer).
+- **Agent tasks.** When a component needs an agent, it asks for one typed result (an agent task)
+  and keeps control: the request, the JSON Schema of the result and a default. The result is
+  checked in code, never trusted from the prompt, and a default always answers.
+- **The gears measure, the extractor copies, the agent judges.**
+  - A judgment must repeat the extracted values (relative tolerance 1e-6).
+  - Each `met` must agree with the target and its direction (`cv/targets.py` `meets`: value ≥
+    target to maximize, ≤ target to minimize, the bound included). The agent still decides what
+    to do next; it cannot mislabel a measurement.
+  - A missing value is never met.
+  - A candidate must be a succeeded stage judged to meet every target.
+  - The Model Gear starts only after a succeeded Data Gear judged as "accuracy met,
+    performance not".
+- **Budgets.**
+  - **Plan GPU hours:** `budget.gpu_hours`.
+  - **Per-teacher GPU hours:** `gears.budget.gpu_hours` of the revision, which defaults to what
+    the plan has left.
+  - **Teacher cap:** `scope.max_teachers`.
+  - **Wall time:** optional `budget.wall_clock_s`.
+  - **Per-teacher loop time:** `gears.budget.wall_clock_s` of the revision, from the task defaults'
+    `teacher.wall_clock_s` unless the proposal gives one. The run spec carries it as the run's
+    `RunLimits.loop_seconds`: once it is used up, the KPI & Config checker starts no new round (the
+    running round finishes and keep-best holds the best checkpoint) and ends the loop as after its
+    last round, so the plan supervisor can propose the next teacher.
+
+  Running out of GPU hours cancels the running stage and returns the decision to the agent, so
+  an earlier candidate can still be chosen. Running out of the plan's wall time stops the loop.
+- **Iteration settings.** Each DEFT iteration's `route` step first runs `decide.iteration.settings`
+  (`runner/decisions/data_gear/iteration.py`, decision point `iteration_settings`): it settles the
+  iteration's mining params, which the routing rules and the `mine` request carry as `configuration`,
+  and, for a model that accepts an epoch count, the `train` request's `epochs`. The answer schema is
+  cut from the site's mining method's contract (`knn_embedding`: khai.core's `enhancer` request
+  configuration, embedding space pinned; `hybrid_mining`: `HybridMiningParams`, `chunk_size` pinned)
+  and khai.core's `trainer` request.
+  The coded rule keeps the previous iteration's settings (the workflow's in the first iteration);
+  with `decisions.answerer: agent` the gear agent answers from the latest and accepted metrics, the
+  kept flags, the last mined count and the failure shares.
+- **Accumulated training data.** Each DEFT iteration's train step trains on every pool sample
+  mined so far, not only on that iteration's: its `<train step>_accumulate` step
+  (`runner/selections.py`, `select.accumulated`, in-process) joins the previous iteration's joined
+  selection with this iteration's mined one (ids and training manifest rows, earlier iterations
+  first) into one khai.core `Selection` of the same pool, which the train Job checks like a mined
+  one. The mine step excludes every sample mined before, so no sample is selected twice. A rejected
+  iteration's samples stay in the joined selection.
+- **Mining method.** The site's `methods.mining.default` (khai.core's CV defaults with the site's
+  `cv_defaults`; `runner/mining.py`) picks how every mine step mines. `knn_embedding` (khai.core's
+  default) runs the annotated-pool neighbour selector on the embeddings the proxy and pool rows
+  carry in the pinned space (staging checks them). `hybrid_mining` runs the bound model's own
+  `mine.<model>` Job (khai.cv's `MineOp`), seeded by the accepted checkpoint's proxy failures; it
+  returns a khai.core `Selection` and staging needs no embeddings. Its request names the
+  checkpoint, the proxy, the pool, the held-out roles, the iteration's params as `configuration`
+  and every id mined before. Its params are the site's `hybrid_mining` defaults with the
+  workflow's `selection_policy` `max_samples` and `top_k` (as `neighbors_per_query`) on top;
+  without a prompt bank (`mining.prompts` in the binding's configuration) `exploration_fraction`
+  is 0.
+- **No-gain patience.** The KPI & Config checker ends the loop (`no_improvement`) once
+  `decisions.no_gain_patience` iterations in a row kept no candidate (a positive integer, 1 when
+  left out). With 2, an iteration that does not beat the kept checkpoint lets one more iteration run
+  from that checkpoint, whose `iteration_settings` the gear agent can change; a kept iteration
+  starts the count again.
+- **Datasets** are the request's roles (`proxy`, `mining_pool`, `benchmark`). Only `benchmark` is
+  sealed, and it is never passed to a loop job. Operation Jobs read `<uri>/annotations.jsonl` and
+  `<uri>/images`.
+- **Idempotent writes.** Each write action takes an `idempotency_key`. A write runs in one
+  SQLite transaction together with its stored response; a retry with the same key and arguments
+  returns that response, and the same key with other arguments is refused
+  (`idempotency_key_reused`).
+- **Plans have an owner.** Every action acts for an owner (`run_action`'s `owner`). It lists, reads and changes only that owner's plans; another
+  owner's plan is reported as unknown. Idempotency keys are unique per owner, so two callers
+  choosing the same key never collide. The khai.apps gateway passes the chat session id.
+  `reconcile` advances every owner's plans.
+- **KPI metrics come from the task profiles** (khai.core's CV catalog). A KPI objective must name
+  a metric the task profile reports, within its bounds, and takes that metric's direction; the
+  gears report no others.
+- **Execution by deterministic job id** (`<plan>.<attempt>.<gear>.<step>`).
+  - A step is saved as SUBMITTING before the submit call.
+  - An uncertain submit is resolved by `status`: an unknown job is submitted again, a known one
+    is kept.
+  - A cancel request is not a cancellation; the loop stays `stopping` until the backend confirms.
+- **Logs carry ids and facts, never content.** Code binds the ids of the work it does
+  (`session_id`, `request_id`, `agent`, `plan_id`) with `logs.bind`; a context variable carries
+  them into asyncio tasks, `asyncio.to_thread` and `run_coroutine_threadsafe`, so one plan can be
+  followed across the three threads. A plan reaches the executor as data, so the executor binds
+  its ids itself. Each fact is one record whose message is a fixed event name and whose fields
+  are the facts (`log_event`); prompts, tool arguments, tool results and keys are never logged.
+  khai.harness only emits; the application installs the handler, `CorrelationFilter` and a
+  formatter.
+
+## Limitations
+
+- **Each gear is a session on the workflow runner** (`"domain": "production"`): the Data Gear runs
+  the DEFT rounds (`deft_mining`), the Model Gear runs `compress` (the teacher's fit ladder, then
+  the student search, distillation, Pareto pick and the student's fit ladder). The fine-tune loop
+  starts a gear session as the stage's single job, polls it, and reads only its final outcome
+  (metrics and checkpoint, and the deployed student). The scripted gear recipes (`"domain":
+  "scripted"`, the default) run the loop end to end for tests, the demo and the mock setups; there
+  the Model Gear is `UnavailableModelGear` (it fails every request with a reason) unless the
+  scenario scripts it.
+- **Gear Jobs run locally.** The gear sessions run their Jobs as `khai-op` processes on the host
+  (`runner.local`); there is no ExecutionPort to a compute cluster yet, and the site's checkpoints
+  must already be in the session root's artifact cache. A run verifies the artifacts its graph
+  references, each distinct reference once; a file verified before is hashed again only when its
+  size or modification time changed. A session's driver is a thread of the
+  process that polls it; after a restart the next `status` resumes it.
+- **The Model Gear session cannot run `compress` yet.** Its `fit` and `measure_students` steps are
+  not built (`runner/steps/model_gear.py`), and khai.cv's Model Gear methods (quantize, nas, distill,
+  measure, compile) are not implemented; a production Model Gear session fails with the step's
+  reason, and the plan supervisor decides the plan from the Data Gear's outcome.
+- **Not implemented:**
+  - enrichment (canonical metric, default precision);
+  - `adapter`, `install requirements`;
+  - `weight_sharing` and `agentic` search;
+  - plan revisions from run reports.
+- **Iteration settings stop at what the step contracts allow.** khai.core's `vocab.DecisionPoint`
+  has no point for them, so `iteration_settings` is the harness's own. A round chooses the params of
+  the site's mining method, not the method; the training configuration is the binding's, fixed per
+  revision; the `train` result carries no validation metrics. The bound model's `mine` request
+  schema is the harness's (`runner/compose.MINE_REQUEST_SCHEMA`): khai.core's `SelectRequest` is the
+  neighbour selector's.
+- **No compute-cluster execution backend.** The gear sessions run local `khai-op` Jobs; the port is
+  khai.core's `khai.core.cv.container.ExecutionPort`.
+- **The scripted Data Gear recipe's `mine` and `profile` steps are not pack operations.** A site
+  binding permits only `predict`, `evaluate` and `train`; the real Data Gear mines and measures
+  through the workflow runner's modules.
+- **GPU time is charged when a job finishes.** The budget is checked between steps, so one step
+  can overshoot it.
+- **The run bridge is CV-specific.** `runs/bridge.py` (`StageRunner`) works on the CV loop's
+  records and `LoopStore` directly, not through a generic run port.
+- **Request size is known only after a call.** Without a `TokenCounter`, nothing counts tokens
+  before a request is sent: the first request of a run can be rejected by the provider, and an
+  over-budget request is detected from its reported usage after it returned.
+- **Catalog retrieval is not relevance-ranked.** The structured store matches the fixed query
+  `task profile`, so retrieval returns up to five catalog models of the current snapshot whatever
+  the task. No graph knowledge is connected, and no memories are written.
+- **Training uses only the mined rows.** Mining does not exclude samples used by earlier
+  attempts.
+- **No preflight checks.** `preflight/` is a scaffold only; nothing checks that the datasets and
+  checkpoints exist or that transfers are allowed before a gear stage runs.
+- **The rules hold only through the khai-cv actions.** Code with raw access to the SQLite file
+  or the backend state can bypass them; the agents reach the plans only through their tools.
+- **Actions are serialized** by an exclusive lock on `<db>.lock`. Concurrent actions wait for
+  each other.

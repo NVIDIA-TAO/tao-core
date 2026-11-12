@@ -1,0 +1,685 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CLI entry point: session management and plan queries against the KHAI gateway."""
+
+import argparse
+import asyncio
+import os
+import sys
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any, TextIO
+
+from khai.core.errors import KhaiError
+
+from khai.apps.cli import knowledge as knowledge_cli
+from khai.apps.cli.client import GatewayClient, GatewayError
+from khai.apps.cli.render import Renderer, Waiting
+from khai.apps.config.app import AppConfig
+from khai.apps.config.dotenv import apply_dotenv, load_dotenv_file
+from khai.apps.config.server import ServerConfig
+from khai.apps.config.storage import OPTIONAL_S3_FIELDS, REQUIRED_S3_FIELDS
+from khai.apps.host.gpu_smoke import DEFAULT_WAIT_SECONDS
+
+ClientFactory = Callable[[ServerConfig], GatewayClient]
+_LIST_PAGE_SIZE = 200
+_FATAL_CHAT_ERRORS = frozenset(
+    {"gateway_unreachable", "chat_not_configured", "session_not_found"}
+)
+_CLIENT_ENV_FILE_NAMES = frozenset({"KHAI_GATEWAY_HOST", "KHAI_GATEWAY_PORT"})
+_RUNTIME_MODULES = frozenset({"httpx", "fastapi", "uvicorn", "starlette"})
+# The model key's name before KHAI_LLM_API_KEY; only used to point at the rename.
+_PREVIOUS_API_KEY_VARIABLE = "OPENAI_API_KEY"
+_EXIT_INTERRUPTED = 130
+# How often an open chat on a terminal checks the session for messages it did not send (the plan
+# updates the plan scheduler posts, and khai's answers to them). KHAI_CHAT_WATCH_SECONDS overrides
+# it; 0 turns the check off.
+DEFAULT_WATCH_SECONDS = 3.0
+_HELP = """Commands:
+  /help      show this help
+  /history   show the whole conversation again
+  /exit      leave (also /quit or Ctrl-D)
+Plan updates (a plan was submitted, a gear stage ended, a decision is late, the plan ended,
+your change or stop was handled) and khai's answers to them appear on their own while you are
+at the prompt."""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="khai", description="KHAI command line interface"
+    )
+    groups = parser.add_subparsers(dest="group", required=True)
+
+    gateway = groups.add_parser(
+        "gateway", help="run the gateway service"
+    ).add_subparsers(dest="command", required=True)
+    gateway.add_parser(
+        "serve", help="serve the REST gateway on loopback and the worker listener"
+    )
+
+    session = groups.add_parser(
+        "session", help="manage conversation sessions"
+    ).add_subparsers(dest="command", required=True)
+    new = session.add_parser(
+        "new", help="create a session, print its ID and start chatting"
+    )
+    new.add_argument("--no-chat", action="store_true", help="only create the session")
+    session.add_parser("list", help="list sessions, newest activity first")
+    session.add_parser("show", help="show session metadata").add_argument(
+        "session_id", help="ID or unique prefix"
+    )
+    resume = session.add_parser(
+        "resume", help="show a session's history and continue chatting"
+    )
+    resume.add_argument("session_id", help="ID or unique prefix")
+    resume.add_argument("--no-chat", action="store_true", help="only show the history")
+    delete = session.add_parser("delete", help="delete a session")
+    delete.add_argument("session_id", help="ID or unique prefix")
+    delete.add_argument(
+        "--yes", action="store_true", help="skip the confirmation prompt"
+    )
+
+    storage = groups.add_parser(
+        "storage", help="check S3-compatible object storage"
+    ).add_subparsers(dest="command", required=True)
+    _add_s3_arguments(
+        storage.add_parser(
+            "check",
+            help="create the S3 storage, upload and download a dummy file from this machine",
+        )
+    )
+    endpoint = storage.add_parser(
+        "endpoint",
+        help="manage the S3 credentials the gateway signs workers' object URLs with",
+    ).add_subparsers(dest="endpoint_command", required=True)
+    add = endpoint.add_parser(
+        "add", help="add an endpoint's credentials, or replace them"
+    )
+    add.add_argument(
+        "--endpoint",
+        required=True,
+        dest="endpoint_url",
+        help="e.g. http://10.0.0.5:8333",
+    )
+    add.add_argument("--access-key-id", required=True)
+    add.add_argument(
+        "--secret-access-key",
+        required=True,
+        help="visible in shell history and the process list; kept in the gateway's memory only",
+    )
+    add.add_argument("--region", help="default us-east-1")
+    add.add_argument(
+        "--default",
+        action="store_true",
+        help="resolve s3:// object URLs to this endpoint",
+    )
+    endpoint.add_parser("list", help="list the endpoints, without their secrets")
+    endpoint.add_parser("remove", help="forget an endpoint's credentials").add_argument(
+        "--endpoint", required=True, dest="endpoint_url"
+    )
+
+    smoke_test = groups.add_parser(
+        "smoke-test", help="run end-to-end checks through the gateway"
+    ).add_subparsers(dest="command", required=True)
+    gpu = smoke_test.add_parser(
+        "gpu",
+        help="render an image on a registered GPU worker, have the worker upload it to S3 "
+        "and download it on the gateway",
+    )
+    gpu.add_argument(
+        "--worker",
+        dest="worker_id",
+        help="worker ID (default: the first registered worker)",
+    )
+    gpu.add_argument(
+        "--wait-seconds",
+        type=float,
+        default=DEFAULT_WAIT_SECONDS,
+        help=f"how long to wait for the worker to be registered (default {DEFAULT_WAIT_SECONDS:g})",
+    )
+    _add_s3_arguments(gpu)
+
+    plan = groups.add_parser("plan", help="query plans of a session").add_subparsers(
+        dest="command", required=True
+    )
+    plan.add_parser(
+        "list", help="list a session's plans (not implemented yet)"
+    ).add_argument("session_id", help="ID or unique prefix")
+    show = plan.add_parser("show", help="show one plan (not implemented yet)")
+    show.add_argument("session_id", help="ID or unique prefix")
+    show.add_argument("plan_id")
+    knowledge_cli.add_commands(groups)
+    return parser
+
+
+def _add_s3_arguments(parser: argparse.ArgumentParser) -> None:
+    """The S3 target, given per command; nothing is read from the environment or .env."""
+    s3 = parser.add_argument_group("S3 storage")
+    s3.add_argument(
+        "--s3-endpoint", required=True, dest="endpoint_url", help="endpoint URL"
+    )
+    s3.add_argument("--s3-bucket", required=True, dest="bucket")
+    s3.add_argument("--s3-access-key-id", required=True, dest="access_key_id")
+    s3.add_argument(
+        "--s3-secret-access-key",
+        required=True,
+        dest="secret_access_key",
+        help="visible in shell history and the process list; prefer a key limited to this bucket",
+    )
+    s3.add_argument("--s3-region", dest="region", help="default us-east-1")
+    s3.add_argument(
+        "--s3-addressing-style",
+        dest="addressing_style",
+        choices=("path", "virtual", "auto"),
+        help="default path",
+    )
+
+
+def _s3_values(arguments: argparse.Namespace) -> dict[str, str | None]:
+    return {
+        field: getattr(arguments, field)
+        for field in (*REQUIRED_S3_FIELDS, *OPTIONAL_S3_FIELDS)
+    }
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    environment: Mapping[str, str] | None = None,
+    client_factory: ClientFactory | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """Run one command and return a process exit code."""
+    arguments = build_parser().parse_args(argv)
+    environment = os.environ if environment is None else environment
+    out = stdout or sys.stdout
+    err = stderr or sys.stderr
+    try:
+        if arguments.group == "knowledge":
+            return knowledge_cli.run(arguments, environment, out)
+        if (arguments.group, arguments.command) == ("gateway", "serve"):
+            return _serve(environment, err)
+        if (arguments.group, arguments.command) == ("storage", "check"):
+            return _storage_check(arguments, out, err)
+        settings = ServerConfig.from_environment(
+            _with_gateway_address_from_env_file(environment)
+        )
+        client = (client_factory or _default_client)(settings)
+        arguments.environment, arguments.gateway = environment, settings.base_url
+        try:
+            return _COMMANDS[(arguments.group, arguments.command)](
+                client, arguments, out, err
+            )
+        finally:
+            client.close()
+    except (GatewayError, KhaiError) as error:
+        print(f"error [{error.code}]: {error.message}", file=err)
+        return 1
+    except ModuleNotFoundError as error:
+        if error.name not in _RUNTIME_MODULES:
+            raise
+        print(
+            f"error [missing_dependency]: {error.name} is missing; reinstall khai[apps] to restore its dependencies",
+            file=err,
+        )
+        return 1
+
+
+def _with_gateway_address_from_env_file(
+    environment: Mapping[str, str],
+) -> Mapping[str, str]:
+    """Let client commands find the gateway named in the env file, without reading anything else.
+
+    Only the gateway address variables are taken from the file, and variables already in the
+    environment win. The client never needs or loads the model key or other gateway settings.
+    """
+    env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
+    if not env_file.is_file():
+        return environment
+    from_file = {
+        name: value
+        for name, value in load_dotenv_file(env_file).items()
+        if name in _CLIENT_ENV_FILE_NAMES
+    }
+    return {**from_file, **environment}
+
+
+def _watch_seconds(environment: Mapping[str, str]) -> float:
+    """The live-update interval; only an interactive terminal is watched."""
+    text = environment.get("KHAI_CHAT_WATCH_SECONDS")
+    try:
+        seconds = DEFAULT_WATCH_SECONDS if text is None else float(text)
+    except ValueError:
+        raise GatewayError("invalid_config", "KHAI_CHAT_WATCH_SECONDS must be a number of seconds") from None
+    return max(seconds, 0.0) if sys.stdin.isatty() else 0.0
+
+
+def _default_client(settings: ServerConfig) -> GatewayClient:
+    return GatewayClient(settings.base_url)
+
+
+def _serve(environment: Mapping[str, str], err: TextIO) -> int:
+    import uvicorn
+
+    from khai.apps.bootstrap.factory import ApplicationFactory
+    from khai.apps.bootstrap.logs import configure_logging
+    from khai.apps.gateway.app import create_app
+    from khai.apps.gateway.service import SessionService
+
+    # An env file (default ./.env, or KHAI_ENV_FILE) supplies settings; variables already in the
+    # environment win. Only when serving the real process environment are the file's values also
+    # added to it, because the model provider reads its API key from there at call time.
+    env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
+    dotenv = load_dotenv_file(env_file) if env_file.is_file() else {}
+    if dotenv:
+        print(f"info: loaded settings from {env_file}", file=err)
+        if environment is os.environ:
+            apply_dotenv(dotenv)
+    settings = {**dotenv, **environment}
+    config = AppConfig.from_environment(settings)
+    configure_logging(config.logging)
+    if config.llm is not None and not settings.get(config.llm.api_key_env_var):
+        print(
+            f"warning: {config.llm.api_key_env_var} is not set; chat requests will fail until it is",
+            file=err,
+        )
+        if settings.get(_PREVIOUS_API_KEY_VARIABLE):
+            print(
+                f"warning: {_PREVIOUS_API_KEY_VARIABLE} is no longer read; rename it to KHAI_LLM_API_KEY",
+                file=err,
+            )
+    if config.worker_listener is not None:
+        listener = config.worker_listener
+        # Port 0 is resolved by the bind, so only the startup log can name the real one.
+        port = (
+            str(listener.port) if listener.port else "<free port, see the startup log>"
+        )
+        print(
+            f"info: worker listener on {listener.host}:{port} "
+            "accepts any worker without authentication; set KHAI_WORKER_LISTENER_ENABLED=false to disable",
+            file=err,
+        )
+    application = asyncio.run(ApplicationFactory(config).open())
+    try:
+        app = create_app(
+            SessionService(application.sessions),
+            application.chat,
+            application.plans,
+            close_resources=application.close_resources,
+            worker_listener=application.worker_listener,
+            gpu_smoke=application.gpu_smoke,
+            storage_endpoints=application.storage_endpoints,
+        )
+        # uvicorn uses the application logging handlers.
+        uvicorn.run(
+            app,
+            host=config.server.host,
+            port=config.server.port,
+            log_config=None,
+            log_level=None,
+        )
+    finally:
+        asyncio.run(application.close_resources())
+    return 0
+
+
+def _storage_controller():
+    from khai.integrations.storage.s3 import S3StorageController
+
+    return S3StorageController()
+
+
+def _storage_check(arguments: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from khai.apps.config.storage import s3_config
+    from khai.apps.host.storage_check import run_storage_check
+
+    config = s3_config(_s3_values(arguments))
+    print(f"info: checking storage {config.describe()}", file=err)
+    result = asyncio.run(run_storage_check(_storage_controller(), config))
+    print(
+        f"ok: uploaded and downloaded {result.size_bytes} bytes at {result.key}",
+        file=out,
+    )
+    return 0
+
+
+def _resolve_session_id(client: GatewayClient, text: str) -> str:
+    """Accept a full session ID or a unique prefix of one."""
+    matches: list[str] = []
+    cursor = None
+    while True:
+        page = client.list_sessions(limit=_LIST_PAGE_SIZE, cursor=cursor)
+        for item in page["sessions"]:
+            if item["session_id"] == text:
+                return text
+            if item["session_id"].startswith(text):
+                matches.append(item["session_id"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    if not matches:
+        raise GatewayError("session_not_found", f"No session matches '{text}'")
+    if len(matches) > 1:
+        raise GatewayError(
+            "ambiguous_session",
+            f"'{text}' matches {len(matches)} sessions; use more characters",
+        )
+    return matches[0]
+
+
+def _session_new(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    session_id = client.create_session()["session_id"]
+    print(session_id, file=out)
+    if arguments.no_chat:
+        return 0
+    renderer = Renderer.for_streams(out, err, arguments.environment)
+    return _chat_loop(client, session_id, arguments, renderer, [])
+
+
+def _session_list(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    cursor = None
+    while True:
+        page = client.list_sessions(limit=_LIST_PAGE_SIZE, cursor=cursor)
+        for item in page["sessions"]:
+            print(f"{item['session_id']}  updated {item['updated_at']}", file=out)
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return 0
+
+
+def _session_show(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    session = client.get_session(_resolve_session_id(client, arguments.session_id))
+    print(f"session {session['session_id']}  user {session['user_id']}", file=out)
+    print(f"created {session['created_at']}  updated {session['updated_at']}", file=out)
+    print(f"messages: {session['message_count']}", file=out)
+    return 0
+
+
+def _session_resume(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    session_id = _resolve_session_id(client, arguments.session_id)
+    renderer = Renderer.for_streams(out, err, arguments.environment)
+    if arguments.no_chat:
+        print(f"session {session_id}", file=out)  # the chat's banner names it otherwise
+    messages = client.list_messages(session_id)["messages"]
+    renderer.history(messages)
+    return 0 if arguments.no_chat else _chat_loop(client, session_id, arguments, renderer, messages)
+
+
+class ChatView:
+    """What the open chat has shown: every message id it printed.
+
+    A message stored by someone else (the plan scheduler's updates and khai's answers to them) is
+    printed exactly once.
+    """
+
+    def __init__(self, client: GatewayClient, session_id: str, renderer: Renderer, shown: list[Mapping[str, Any]]) -> None:
+        self.client, self.session_id, self.renderer = client, session_id, renderer
+        self.shown = {message["message_id"] for message in shown}
+
+    def fetch(self) -> list[Mapping[str, Any]]:
+        """The session's stored messages, oldest first."""
+        return self.client.list_messages(self.session_id)["messages"]
+
+    def show(self, messages: list[Mapping[str, Any]], until: str | None = None, at_prompt: bool = False) -> None:
+        """Print the ``messages`` not shown yet.
+
+        With ``until``, everything up to that message counts as shown (the user's own turn,
+        printed from its stream). With ``at_prompt`` (the watcher), they are printed above the open
+        prompt, which is shown again; while no prompt is open nothing is printed or marked shown,
+        so the next check prints them.
+        """
+        ids = [message["message_id"] for message in messages]
+        with self.renderer.lock:
+            if at_prompt and not self.renderer.prompt_open:
+                return
+            if until in ids:
+                self.shown.update(ids[: ids.index(until) + 1])
+            new = [message for message in messages if message["message_id"] not in self.shown]
+            if not new:
+                return
+            self.shown.update(message["message_id"] for message in new)
+            if at_prompt:
+                self.renderer.clear_line()
+            self.renderer.history(new)
+            if at_prompt:
+                self.renderer.redraw_prompt()
+
+    def watch(self, seconds: float, stop: threading.Event) -> None:
+        """Print what arrives while the user is at the prompt, every ``seconds``.
+
+        A failed check is skipped (the gateway may be restarting) and tried again.
+        """
+        while not stop.wait(seconds):
+            try:
+                messages = self.fetch()
+            except GatewayError:
+                continue
+            self.show(messages, at_prompt=True)
+
+
+def _chat_loop(
+    client: GatewayClient,
+    session_id: str,
+    arguments: argparse.Namespace,
+    renderer: Renderer,
+    shown: list[Mapping[str, Any]],
+) -> int:
+    """Read messages from the terminal and print each reply as the gateway streams it.
+
+    The plan updates that arrive while the user is at the prompt are printed too.
+    """
+    watch_seconds = _watch_seconds(arguments.environment)
+    view = ChatView(client, session_id, renderer, shown)
+    renderer.banner(session_id, arguments.gateway)
+    stop = threading.Event()
+    if watch_seconds > 0:
+        threading.Thread(target=view.watch, args=(watch_seconds, stop), name="khai-cli-watch", daemon=True).start()
+    try:
+        return _read_and_send(view, renderer)
+    finally:
+        stop.set()
+
+
+def _read_and_send(view: ChatView, renderer: Renderer) -> int:
+    """Read lines until the user leaves (``/exit``, ``/quit``, Ctrl-D or Ctrl-C); answer the chat
+    commands and send anything else as a turn.
+    """
+    while True:
+        try:
+            text = renderer.read_line().strip()
+        except (EOFError, KeyboardInterrupt):
+            print(file=renderer.out)
+            return 0
+        if text in ("/exit", "/quit"):
+            return 0
+        if text == "/help":
+            renderer.info(_HELP)
+        elif text == "/history":
+            renderer.history(view.fetch())
+        elif text:
+            code = _send(view, renderer, text)
+            if code is not None:
+                return code
+
+
+def _send(view: ChatView, renderer: Renderer, text: str) -> int | None:
+    """One turn; a fatal error returns the exit code, anything else lets the chat continue."""
+    last_id = None
+    try:
+        with Waiting(renderer) as waiting:
+            for name, data in view.client.chat_stream(view.session_id, text):
+                if name == "message":
+                    waiting.stop()
+                    renderer.message("assistant", data["content"])
+                elif name == "error":
+                    waiting.stop()
+                    renderer.error(data["error"]["code"], data["error"]["message"])
+                last_id = data.get("message_id", last_id)
+        messages = view.fetch()
+        # What arrived after the reply is printed too; without a reply id, everything so far is
+        # this turn.
+        view.show(messages, until=last_id or (messages[-1]["message_id"] if messages else None))
+    except GatewayError as error:
+        renderer.error(error.code, error.message)
+        if error.code in _FATAL_CHAT_ERRORS:
+            return 1
+    return None
+
+
+def _session_delete(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    session_id = _resolve_session_id(client, arguments.session_id)
+    if not arguments.yes and not _confirmed(f"Delete session {session_id}? [y/N] "):
+        print("cancelled", file=out)
+        return 1
+    client.delete_session(session_id)
+    print(f"deleted {session_id}", file=out)
+    return 0
+
+
+def _confirmed(prompt: str) -> bool:
+    """Ask on the terminal; no terminal means no confirmation (use --yes instead)."""
+    try:
+        return input(prompt).strip().lower() == "y"
+    except EOFError:
+        return False
+
+
+def _smoke_test_gpu(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    """Stream the gateway's GPU smoke test; Ctrl-C closes the stream, which cancels the run."""
+    print(
+        f"info: the gateway keeps the credentials for {arguments.endpoint_url} in memory and signs "
+        "a presigned URL for the worker's upload; the worker never receives them",
+        file=err,
+    )
+    events = client.gpu_smoke_stream(
+        {
+            "worker_id": arguments.worker_id,
+            "wait_seconds": arguments.wait_seconds,
+            "s3": _s3_values(arguments),
+        }
+    )
+    status = None
+    try:
+        for name, data in events:
+            if name == "step":
+                print(data["message"], file=out)
+            elif name == "result":
+                print(
+                    f"passed: {data['object_uri']} ({data['size_bytes']} bytes, SHA-256 "
+                    f"{data['sha256']}) from worker {data['worker_id']}; the gateway saved it at "
+                    f"{data['gateway_path']}",
+                    file=out,
+                )
+            elif name == "error":
+                error = data["error"]
+                print(f"error [{error['code']}]: {error['message']}", file=err)
+            elif name == "done":
+                status = data.get("status")
+    except KeyboardInterrupt:
+        events.close()
+        print("cancelled: the gateway stops the run and cancels its Project", file=err)
+        return _EXIT_INTERRUPTED
+    return 0 if status == "passed" else 1
+
+
+def _storage_endpoint(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    return _ENDPOINT_COMMANDS[arguments.endpoint_command](client, arguments, out, err)
+
+
+def _endpoint_add(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    added = client.put_storage_endpoint(
+        {
+            "endpoint_url": arguments.endpoint_url,
+            "access_key_id": arguments.access_key_id,
+            "secret_access_key": arguments.secret_access_key,
+            "region": arguments.region,
+            "default": arguments.default,
+        }
+    )["endpoint"]
+    print(f"added {_endpoint_line(added)}", file=out)
+    return 0
+
+
+def _endpoint_list(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    endpoints = client.list_storage_endpoints()["endpoints"]
+    if not endpoints:
+        print("no S3 endpoints; add one with `khai storage endpoint add`", file=err)
+    for endpoint in endpoints:
+        print(_endpoint_line(endpoint), file=out)
+    return 0
+
+
+def _endpoint_remove(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    client.remove_storage_endpoint(arguments.endpoint_url)
+    print(f"removed {arguments.endpoint_url}", file=out)
+    return 0
+
+
+def _endpoint_line(endpoint: Mapping[str, Any]) -> str:
+    default = "  default" if endpoint["default"] else ""
+    return f"{endpoint['endpoint_url']}  region {endpoint['region']}  key {endpoint['access_key_id']}{default}"
+
+
+_ENDPOINT_COMMANDS = {
+    "add": _endpoint_add,
+    "list": _endpoint_list,
+    "remove": _endpoint_remove,
+}
+
+
+def _plan_list(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    client.list_plans(_resolve_session_id(client, arguments.session_id))
+    return 0
+
+
+def _plan_show(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    client.get_plan(
+        _resolve_session_id(client, arguments.session_id), arguments.plan_id
+    )
+    return 0
+
+
+_COMMANDS: dict[
+    tuple[str, str], Callable[[GatewayClient, argparse.Namespace, TextIO, TextIO], int]
+] = {
+    ("session", "new"): _session_new,
+    ("session", "list"): _session_list,
+    ("session", "show"): _session_show,
+    ("session", "resume"): _session_resume,
+    ("session", "delete"): _session_delete,
+    ("plan", "list"): _plan_list,
+    ("plan", "show"): _plan_show,
+    ("smoke-test", "gpu"): _smoke_test_gpu,
+    ("storage", "endpoint"): _storage_endpoint,
+}
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

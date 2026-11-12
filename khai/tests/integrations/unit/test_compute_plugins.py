@@ -1,0 +1,491 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Registered-worker plugin identity, lifecycle and safe-failure behavior."""
+
+import asyncio
+from dataclasses import replace
+
+import pytest
+
+from khai.core.contracts.callbacks import ExecutionRef
+from khai.core.contracts.compute_projects import (
+    ProjectSnapshot,
+    ProjectSpec,
+    ProjectState,
+    project_handle,
+    project_key,
+)
+from khai.core.contracts.jobs import (
+    ContainerSpec,
+    JobAdmission,
+    JobAdmissionState,
+    JobKey,
+    JobLogs,
+    JobResult,
+    JobSnapshot,
+    JobSpec,
+    JobState,
+    ObjectTransfer,
+    TransferDirection,
+    job_handle,
+)
+from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.workers import WorkerAction, WorkerReply
+from khai.core.errors import (
+    CapabilityError,
+    ConflictError,
+    ProviderError,
+    ValidationError,
+)
+from khai.core.interfaces.compute import ComputePort
+from khai.integrations.compute.backends._base import TransportComputePlugin
+from khai.integrations.compute.backends.registered import RegisteredComputePlugin
+from khai.integrations.compute.connections import HostWorkerListener, WorkerBinding
+from khai.integrations.compute.delivery import RequestNotSentError
+
+
+@pytest.fixture
+def spec():
+    return JobSpec(
+        key=JobKey(
+            scope=AccessScope(user_id="user", workspace_id="workspace"),
+            target_id="worker",
+            execution=ExecutionRef(plan_id="plan", project_id="project", run_id="run", job_id="job"),
+        ),
+        submission_key="submission",
+        container=ContainerSpec(
+            image="registry.invalid/cv@sha256:" + "a" * 64, argv=("task", "literal")
+        ),
+    )
+
+
+def _snapshot(handle, state=JobState.RUNNING):
+    return JobSnapshot(
+        handle=handle,
+        state=state,
+        version=1,
+        created_at="2026-10-23T00:00:00Z",
+        updated_at="2026-10-23T00:00:00Z",
+    )
+
+
+class ScriptedTransport:
+    def __init__(self, respond):
+        self.respond = respond
+        self.requests = []
+
+    async def call(self, request):
+        self.requests.append(request)
+        return self.respond(request)
+
+
+def test_compute_port_roundtrip_actions(spec):
+    handle = job_handle(spec)
+
+    def respond(request):
+        result = {"request_id": request.request_id, "action": request.action}
+        if request.action in (WorkerAction.SUBMIT, WorkerAction.LOOKUP):
+            result["handle"] = handle
+        elif request.action in (WorkerAction.GET, WorkerAction.CANCEL):
+            result["snapshot"] = _snapshot(handle)
+        elif request.action is WorkerAction.RESULT:
+            result["result"] = JobResult(handle=handle, state=JobState.SUCCEEDED, exit_code=0)
+        elif request.action is WorkerAction.LOGS:
+            result["logs"] = JobLogs(handle=handle, text="line", incomplete=True)
+        return WorkerReply(**result)
+
+    transport = ScriptedTransport(respond)
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+
+    async def run():
+        assert isinstance(plugin, ComputePort)
+        assert await plugin.submit(spec) == handle
+        assert await plugin.lookup(spec.key, spec.submission_key) == handle
+        assert (await plugin.get(handle)).state is JobState.RUNNING
+        assert (await plugin.cancel(handle)).state is JobState.RUNNING
+        assert (await plugin.result(handle)).state is JobState.SUCCEEDED
+        assert (await plugin.logs(handle, tail=2, max_bytes=10)).incomplete
+
+    asyncio.run(run())
+    assert [r.action for r in transport.requests] == [
+        WorkerAction.SUBMIT,
+        WorkerAction.LOOKUP,
+        WorkerAction.GET,
+        WorkerAction.CANCEL,
+        WorkerAction.RESULT,
+        WorkerAction.LOGS,
+    ]
+    assert len({r.request_id for r in transport.requests}) == 6
+
+
+@pytest.mark.parametrize("action", ["submit", "lookup", "get", "result", "cancel", "logs"])
+@pytest.mark.parametrize("binding", ["scope", "target"])
+def test_foreign_binding_rejected_before_transport(spec, action, binding):
+    transport = ScriptedTransport(lambda _: pytest.fail("Must not access remote target"))
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+    changed = replace(
+        spec.key,
+        **(
+            {"scope": replace(spec.key.scope, user_id="other")}
+            if binding == "scope"
+            else {"target_id": "other"}
+        ),
+    )
+    foreign = replace(spec, key=changed)
+    if action == "submit":
+        call = plugin.submit(foreign)
+    elif action == "lookup":
+        call = plugin.lookup(foreign.key, foreign.submission_key)
+    else:
+        call = getattr(plugin, action)(job_handle(foreign))
+    expected_error = RequestNotSentError if action == "submit" else ValidationError
+    with pytest.raises(expected_error, match="binding"):
+        asyncio.run(call)
+    assert not transport.requests
+
+
+@pytest.mark.parametrize("mismatch", ["request", "action", "job", "digest"])
+def test_replies_must_match_full_request(spec, mismatch):
+    handle = job_handle(spec)
+
+    def respond(request):
+        return WorkerReply(
+            request_id="wrong" if mismatch == "request" else request.request_id,
+            action=WorkerAction.LOOKUP if mismatch == "action" else request.action,
+            handle=(
+                replace(handle, request_digest="b" * 64)
+                if mismatch == "digest"
+                else replace(handle, submission_key="wrong")
+                if mismatch == "job"
+                else handle
+            ),
+        )
+
+    plugin = RegisteredComputePlugin(
+        spec.key.scope, spec.key.target_id, transport=ScriptedTransport(respond)
+    )
+    with pytest.raises(ProviderError):
+        asyncio.run(plugin.submit(spec))
+
+
+def test_worker_error_keeps_type_and_is_not_retried(spec):
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(
+            request_id=request.request_id,
+            action=request.action,
+            error=ConflictError("job_conflict", "Request conflicts").info,
+        )
+    )
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+    with pytest.raises(ConflictError) as caught:
+        asyncio.run(plugin.submit(spec))
+    assert caught.value.code == "job_conflict"
+    assert len(transport.requests) == 1
+
+
+def test_absent_lookup_and_pending_result_are_not_transport_errors(spec):
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(request_id=request.request_id, action=request.action)
+    )
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+    assert asyncio.run(plugin.lookup(spec.key, spec.submission_key)) is None
+    assert asyncio.run(plugin.result(job_handle(spec))) is None
+
+
+def test_project_lifecycle_plugin_methods_preserve_identity(spec):
+    project = ProjectSpec(key=project_key(spec.key), container=spec.container)
+    handle = project_handle(project)
+
+    def respond(request):
+        common = {"request_id": request.request_id, "action": request.action}
+        if request.action in (WorkerAction.PREPARE_PROJECT, WorkerAction.LOOKUP_PROJECT):
+            return WorkerReply(**common, project_handle=handle)
+        return WorkerReply(
+            **common,
+            project_snapshot=ProjectSnapshot(
+                handle=handle,
+                state=ProjectState.STOP_REQUESTED,
+                version=2,
+                created_at="2026-10-23T00:00:00Z",
+                updated_at="2026-10-23T00:00:01Z",
+            ),
+        )
+
+    transport = ScriptedTransport(respond)
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+
+    async def run():
+        assert await plugin.prepare_project(project) == handle
+        assert await plugin.lookup_project(project.key) == handle
+        assert (await plugin.get_project(handle)).handle == handle
+        assert (await plugin.close_project(handle)).state is ProjectState.STOP_REQUESTED
+        assert (await plugin.cancel_project(handle)).state is ProjectState.STOP_REQUESTED
+
+    asyncio.run(run())
+    assert [request.action for request in transport.requests] == [
+        WorkerAction.PREPARE_PROJECT,
+        WorkerAction.LOOKUP_PROJECT,
+        WorkerAction.GET_PROJECT,
+        WorkerAction.CLOSE_PROJECT,
+        WorkerAction.CANCEL_PROJECT,
+    ]
+
+
+@pytest.mark.parametrize(
+    "action", ["prepare_project", "lookup_project", "get_project", "close_project", "cancel_project"]
+)
+@pytest.mark.parametrize("binding", ["scope", "target"])
+def test_project_binding_rejected_before_transport(spec, action, binding):
+    transport = ScriptedTransport(lambda _: pytest.fail("Must not access foreign project"))
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+    key = project_key(spec.key)
+    foreign_key = replace(
+        key,
+        **(
+            {"scope": replace(key.scope, workspace_id="other")}
+            if binding == "scope"
+            else {"target_id": "other"}
+        ),
+    )
+    project = ProjectSpec(key=foreign_key, container=spec.container)
+    argument = (
+        project
+        if action == "prepare_project"
+        else (foreign_key if action == "lookup_project" else project_handle(project))
+    )
+    expected_error = RequestNotSentError if action == "submit" else ValidationError
+    with pytest.raises(expected_error, match="binding"):
+        asyncio.run(getattr(plugin, action)(argument))
+    assert not transport.requests
+
+
+@pytest.mark.parametrize("method", ["prepare_project", "lookup_project", "get_project"])
+def test_wrong_project_reply_is_rejected(spec, method):
+    project = ProjectSpec(key=project_key(spec.key), container=spec.container)
+    correct = project_handle(project)
+    wrong = replace(correct, key=replace(correct.key, project_id="other"))
+
+    def respond(request):
+        common = {"request_id": request.request_id, "action": request.action}
+        if request.action in (WorkerAction.PREPARE_PROJECT, WorkerAction.LOOKUP_PROJECT):
+            return WorkerReply(**common, project_handle=wrong)
+        return WorkerReply(
+            **common,
+            project_snapshot=ProjectSnapshot(
+                handle=wrong,
+                state=ProjectState.STARTING,
+                version=1,
+                created_at="2026-10-23T00:00:00Z",
+                updated_at="2026-10-23T00:00:00Z",
+            ),
+        )
+
+    plugin = RegisteredComputePlugin(
+        spec.key.scope, spec.key.target_id, transport=ScriptedTransport(respond)
+    )
+    argument = (
+        project
+        if method == "prepare_project"
+        else (project.key if method == "lookup_project" else correct)
+    )
+    with pytest.raises(ProviderError, match="project identity"):
+        asyncio.run(getattr(plugin, method)(argument))
+
+
+def test_job_cancel_capability_error_never_escalates_to_project_cancel(spec):
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(
+            request_id=request.request_id,
+            action=request.action,
+            error=CapabilityError("job_cancel_unsupported", "Use explicit project cancellation").info,
+        )
+    )
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+    with pytest.raises(CapabilityError):
+        asyncio.run(plugin.cancel(job_handle(spec)))
+    assert [request.action for request in transport.requests] == [WorkerAction.CANCEL]
+
+
+def test_logs_must_respect_requested_byte_limit(spec):
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(
+            request_id=request.request_id,
+            action=request.action,
+            logs=JobLogs(handle=request.handle, text="éé"),
+        )
+    )
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+    with pytest.raises(ProviderError, match="byte limit"):
+        asyncio.run(plugin.logs(job_handle(spec), max_bytes=3))
+
+
+@pytest.mark.parametrize("state", [None, *JobAdmissionState])
+def test_admission_query_returns_only_correlated_durable_receipt(spec, state):
+    handle = job_handle(spec)
+    error = ConflictError("project_busy", "Another Job is active", retryable=True).info
+    receipt = (
+        None
+        if state is None
+        else JobAdmission(
+            handle=handle,
+            state=state,
+            error=error if state is JobAdmissionState.REJECTED else None,
+        )
+    )
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(
+            request_id=request.request_id,
+            action=request.action,
+            admission=receipt,
+        )
+    )
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+    assert asyncio.run(plugin.admission(handle)) == receipt
+    assert transport.requests[0].action is WorkerAction.ADMISSION
+    assert transport.requests[0].handle == handle
+
+
+def test_admission_query_rejects_receipt_for_changed_content(spec):
+    handle = job_handle(spec)
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(
+            request_id=request.request_id,
+            action=request.action,
+            admission=JobAdmission(
+                handle=replace(handle, request_digest="f" * 64), state=JobAdmissionState.ACCEPTED
+            ),
+        )
+    )
+    plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
+    with pytest.raises(ProviderError, match="identity"):
+        asyncio.run(plugin.admission(handle))
+
+
+ROUTABLE_ADDRESS = "192.0.2.10"
+LOOPBACK_ADDRESSES = ["127.0.0.1", "::1"]
+
+
+def _binding(spec, **changes):
+    key = spec.key
+    return WorkerBinding(
+        **{"worker_id": "worker-1", "scope": key.scope, "target_id": key.target_id, **changes}
+    )
+
+
+@pytest.mark.parametrize("address", LOOPBACK_ADDRESSES)
+def test_require_loopback_accepts_loopback_listener(spec, address):
+    listener = HostWorkerListener(address, 0)
+    plugin = RegisteredComputePlugin(
+        spec.key.scope,
+        spec.key.target_id,
+        listener=listener,
+        worker_id="worker-1",
+        require_loopback=True,
+    )
+    assert plugin.listener is listener
+    assert plugin.worker_id == "worker-1"
+
+
+@pytest.mark.parametrize("address", [ROUTABLE_ADDRESS, "0.0.0.0"])
+def test_require_loopback_rejects_routable_listener(spec, address):
+    with pytest.raises(ValidationError) as caught:
+        RegisteredComputePlugin(
+            spec.key.scope,
+            spec.key.target_id,
+            listener=HostWorkerListener(address, 0),
+            worker_id="worker-1",
+            require_loopback=True,
+        )
+    assert caught.value.code == "invalid_local_worker_transport"
+
+
+def test_loopback_is_not_required_by_default(spec):
+    listener = HostWorkerListener(ROUTABLE_ADDRESS, 0)
+    plugin = RegisteredComputePlugin(
+        spec.key.scope, spec.key.target_id, listener=listener, worker_id="worker-1"
+    )
+    assert plugin.listener is listener
+
+
+def test_matching_configured_binding_is_accepted(spec):
+    listener = HostWorkerListener("127.0.0.1", 0, workers=(_binding(spec),))
+    plugin = RegisteredComputePlugin(
+        spec.key.scope, spec.key.target_id, listener=listener, worker_id="worker-1"
+    )
+    assert plugin.listener is listener
+    assert plugin.worker_id == "worker-1"
+
+
+def test_listener_and_transport_together_are_rejected(spec):
+    with pytest.raises(ValidationError) as caught:
+        RegisteredComputePlugin(
+            spec.key.scope,
+            spec.key.target_id,
+            listener=HostWorkerListener("127.0.0.1", 0),
+            worker_id="worker-1",
+            transport=ScriptedTransport(lambda _: pytest.fail("Must not be called")),
+        )
+    assert caught.value.code == "invalid_compute_transport"
+
+
+def test_neither_listener_nor_transport_is_rejected(spec):
+    with pytest.raises(ValidationError) as caught:
+        RegisteredComputePlugin(spec.key.scope, spec.key.target_id)
+    assert caught.value.code == "invalid_compute_transport"
+
+
+def test_worker_id_without_listener_is_rejected(spec):
+    transport = ScriptedTransport(lambda _: pytest.fail("Must not be called"))
+    with pytest.raises(ValidationError) as caught:
+        RegisteredComputePlugin(
+            spec.key.scope, spec.key.target_id, worker_id="worker-1", transport=transport
+        )
+    assert caught.value.code == "invalid_compute_transport"
+    assert not transport.requests
+
+
+@pytest.mark.parametrize("binding", ["scope", "target"])
+def test_configured_binding_must_match_plugin(spec, binding):
+    changes = (
+        {"scope": replace(spec.key.scope, user_id="other")}
+        if binding == "scope"
+        else {"target_id": "other"}
+    )
+    listener = HostWorkerListener("127.0.0.1", 0, workers=(_binding(spec, **changes),))
+    with pytest.raises(ValidationError) as caught:
+        RegisteredComputePlugin(
+            spec.key.scope, spec.key.target_id, listener=listener, worker_id="worker-1"
+        )
+    assert caught.value.code == "compute_binding_mismatch"
+
+
+def test_unconfigured_worker_id_is_rejected_by_closed_listener(spec):
+    listener = HostWorkerListener("127.0.0.1", 0, workers=(_binding(spec),))
+    with pytest.raises(ValidationError) as caught:
+        RegisteredComputePlugin(
+            spec.key.scope, spec.key.target_id, listener=listener, worker_id="unknown"
+        )
+    assert caught.value.code == "unknown_worker"
+
+
+def _transfer_spec(spec):
+    upload = ObjectTransfer(
+        direction=TransferDirection.UPLOAD,
+        url="http://10.0.0.5:8333/khaibucket/out/b.png",
+    )
+    return JobSpec(key=spec.key, submission_key="transfer", post_transfers=(upload,))
+
+
+def test_transfer_jobs_are_sent_as_they_are(spec):
+    """No grant is recorded first: the host signs whatever object a worker asks for."""
+    transfer = _transfer_spec(spec)
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(
+            request_id=request.request_id, action=request.action, handle=job_handle(request.spec)
+        )
+    )
+    plugin = TransportComputePlugin(spec.key.scope, spec.key.target_id, transport)
+
+    assert asyncio.run(plugin.submit(transfer)) == job_handle(transfer)
+    assert [request.spec for request in transport.requests] == [transfer]

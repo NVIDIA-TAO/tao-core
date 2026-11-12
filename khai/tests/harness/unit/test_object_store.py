@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The runner's content-addressed store verifies each object once per process, and again only when
+the file changed; ``verify_tree`` reads a container named many times once."""
+
+import os
+from unittest import mock
+
+import pytest
+
+from khai.harness.cv.runner import cache
+from khai.harness.cv.runner.cache import ObjectStore
+
+
+@pytest.fixture
+def store(tmp_path):
+    return ObjectStore(tmp_path / "objects")
+
+
+def hashed(paths):
+    """A spy on the file hashing ``path`` uses, recording each hashed file."""
+    real = cache.file_sha256
+
+    def spy(path):
+        paths.append(str(path))
+        return real(path)
+
+    return mock.patch.object(cache, "file_sha256", spy)
+
+
+def test_a_verified_file_is_not_hashed_again_until_it_changes(store):
+    reference = store.put_json({"value": 1})  # storing verifies it once
+    calls = []
+    with hashed(calls):
+        first = store.path(reference)
+        store.path(reference)
+        store.path(reference)
+    assert calls == []
+
+    status = first.stat()
+    os.utime(first, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000))  # touched
+    with hashed(calls):
+        store.path(reference)
+    assert calls == [str(first)]
+
+    first.chmod(0o644)
+    first.write_text('{"value": 2}')  # tampered: other bytes, other size
+    with hashed(calls), pytest.raises(ValueError, match="digest mismatch"):
+        store.path(reference)
+
+
+def test_verify_tree_reads_each_container_once_however_often_it_is_named(store):
+    image = store.put_json({"pixels": [1, 2, 3]}, "dataset-file")
+    bundle = store.put_json({"files": {"images/a.jpg": image}}, "khai.dataset.v1")
+    graph = {"steps": [{"input": {"pool": bundle}} for _ in range(50)]}
+    reads = []
+    real = store.read_json
+    with mock.patch.object(store, "read_json", lambda ref: reads.append(ref["sha256"]) or real(ref)):
+        store.verify_tree(graph)
+    assert reads == [bundle["sha256"]]
+    assert [ref["sha256"] for ref in store.references(graph)] == [bundle["sha256"], image["sha256"]]

@@ -1,0 +1,330 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+from harness_support import (
+    BINDINGS,
+    LATENCY_GUARD,
+    MODEL_A,
+    POLICY,
+    TEACHER_A,
+    TEACHER_B,
+    WEAK,
+    checkpoint,
+    site,
+    task,
+    teacher,
+)
+
+from khai.core.cv.schema.gears import DataGearRequest, ModelGearRequest
+from khai.core.errors import KhaiError, ValidationError
+from khai.harness.cv.data_gear import DataGearSession, run_job
+from khai.harness.cv.defaults import SiteDefaults
+from khai.harness.cv.gears import GearsContext, Teachers
+from khai.harness.cv.model_gear import ModelGearSession
+from khai.harness.cv.model_gear import run_job as run_model_gear_job
+from khai.harness.cv.planner.model_catalog import CvModelCatalog
+from khai.harness.cv.recipes import StageInputs
+from khai.harness.cv.task import COMPILER_VERSION, PlanCompiler, PlanHeader
+
+HEADER = PlanHeader(plan_id="plan-1", compiled_at="2026-10-22T00:00:00Z")
+
+
+def _issues(error: pytest.ExceptionInfo) -> list[str]:
+    return list(error.value.detail["issues"])
+
+
+def test_draft_summarizes_what_the_user_confirms(harness):
+    draft = PlanCompiler(harness.context).draft(task())
+
+    assert draft["summary"]["targets"] == {"kpi": "miou >= 0.9", "latency": "latency_ms <= 33.3"}
+    assert draft["summary"]["deployment"] == "jetson-agx-orin (trt, int8)"
+    assert draft["first_gears"]["model"] == {"model_id": TEACHER_A, "checkpoint": checkpoint("a")}
+    assert draft["task"]["kpi"]["objectives"][0]["direction"] == "maximize"
+    assert len(draft["digest"]) == 64
+
+
+def test_a_named_binding_is_the_first_teacher(harness):
+    value = task(model={"id": TEACHER_B})
+
+    assert PlanCompiler(harness.context).draft(value)["first_gears"]["model"]["model_id"] == TEACHER_B
+
+
+def test_the_sites_priority_ranks_the_teachers(harness):
+    """The first teacher and the catalog's order follow each binding's ``priority`` (larger first),
+    then the binding id; without a priority a binding comes after every one that has one."""
+    preferred = [
+        {**binding, "priority": 10} if binding["id"] == TEACHER_B else binding for binding in BINDINGS
+    ]
+    context = site(preferred)
+
+    assert PlanCompiler(context).draft(task())["first_gears"]["model"]["model_id"] == TEACHER_B
+    assert PlanCompiler(harness.context).draft(task())["first_gears"]["model"]["model_id"] == TEACHER_A
+    rows = CvModelCatalog(context).summaries()
+    assert [row["id"] for row in rows][:2] == [TEACHER_B, TEACHER_A]
+    assert (rows[0]["priority"], rows[1]["priority"]) == (10, None)
+
+
+@pytest.mark.parametrize("priority", ["high", float("nan"), True])
+def test_a_binding_priority_must_be_a_finite_number(priority):
+    with pytest.raises(KhaiError) as error:
+        site([{**BINDINGS[0], "priority": priority}])
+
+    assert error.value.code == "invalid_binding"
+
+
+def test_site_defaults_fill_what_the_task_leaves_out_and_report_it(harness):
+    defaults = SiteDefaults(
+        {
+            "request": {
+                "budget": {"gpu_hours": 4},
+                "deft_mining": {"selection_policy": POLICY},
+                "deployment": {"device": "local", "runtime": "trt"},
+            },
+            "profiles": {
+                "segmentation.semantic.v1": {"kpi": {"objectives": [{"metric": "miou", "target": 0.7}]}}
+            },
+        }
+    )
+    partial = {
+        "schema_version": 1,
+        "workflow": "deft_mining",
+        "model": {"id": TEACHER_A},
+        "data_root": "s3://data",
+    }
+
+    draft = PlanCompiler(harness.context, defaults).draft(partial)
+
+    assert draft["task"]["task"] == ["segmentation.semantic.v1"]
+    assert draft["task"]["data"]["mining_pool"] == {"uri": "s3://data/mining_pool"}
+    assert draft["task"]["budget"] == {"gpu_hours": 4}
+    applied = draft["defaults_applied"]
+    assert 'task = "segmentation.semantic.v1" (the task of teacher-a)' in applied
+    assert 'budget = {"gpu_hours": 4} (default)' in applied
+    assert any(line.startswith("kpi = ") and "default for" in line for line in applied)
+    assert any(line.startswith("deployment = ") for line in applied)
+
+
+def test_a_plan_needs_a_deployment_target(harness):
+    value = task()
+    del value["deployment"]
+
+    with pytest.raises(ValidationError) as refused:
+        PlanCompiler(harness.context).draft(value)
+
+    assert any(issue.startswith("deployment:") for issue in _issues(refused))
+
+
+def test_the_data_gear_job_is_a_core_request_and_converts_back_to_the_run_settings(harness, tmp_path):
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    inputs = StageInputs(gears, None, tmp_path, "plan-1", 1)
+
+    envelope = DataGearSession().job(inputs, {})
+    job = run_job(envelope)
+
+    assert DataGearRequest.check(envelope["request"], "request") is envelope["request"]
+    assert "benchmark" not in envelope["request"]["datasets"]
+    assert envelope["heldout"] == {"benchmark": gears["datasets"]["benchmark"]}
+    mining = envelope["request"]["data_gear"]["methods"]["mining"]
+    assert mining["name"] == "knn_embedding"
+    assert {key: mining["params"][key] for key in ("top_k", "max_samples", "similarity_threshold")} == {
+        key: gears["data_gear"]["selection_policy"][key]
+        for key in ("top_k", "max_samples", "similarity_threshold")
+    }
+    assert job["settings"]["selection_policy"] == gears["data_gear"]["selection_policy"]
+    assert (job["binding"], job["checkpoint"]) == (
+        gears["model"]["model_id"],
+        gears["model"]["checkpoint"],
+    )
+    assert job["data"] == gears["datasets"]
+
+
+def test_a_hybrid_site_names_hybrid_mining_with_the_plans_budget(harness, tmp_path):
+    """With the site's ``hybrid_mining``, the request names it with the policy's budget and top_k
+    (exploration off without a prompt bank); the run gets them back as its selection policy."""
+    from types import SimpleNamespace
+
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    policy = gears["data_gear"]["selection_policy"]
+    binding = SimpleNamespace(binding=SimpleNamespace(config={}))
+    inputs = StageInputs(gears, binding, tmp_path, "plan-1", 1, mining_method="hybrid_mining")
+
+    envelope = DataGearSession().job(inputs, {})
+    job = run_job(envelope)
+
+    mining = envelope["request"]["data_gear"]["methods"]["mining"]
+    assert mining["name"] == "hybrid_mining"
+    assert (mining["params"]["max_samples"], mining["params"]["neighbors_per_query"]) == (
+        policy["max_samples"],
+        policy["top_k"],
+    )
+    assert mining["params"]["exploration_fraction"] == 0.0
+    assert job["settings"]["selection_policy"] == policy
+    other = {**mining, "name": "uncertainty"}
+    unknown = {**envelope["request"], "data_gear": {**envelope["request"]["data_gear"]}}
+    unknown["data_gear"]["methods"] = {"mining": other}
+    with pytest.raises(KhaiError):
+        run_job({**envelope, "request": unknown})
+
+
+def test_the_model_gear_job_is_a_core_request_and_converts_back_to_the_run_settings(harness, tmp_path):
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    teacher_uri = (tmp_path / "trained.pth").as_uri()
+    inputs = StageInputs(gears, None, tmp_path, "plan-1", 3, trained_teacher=teacher_uri)
+
+    envelope = ModelGearSession().job(inputs, {})
+    job = run_model_gear_job(envelope)
+
+    assert ModelGearRequest.check(envelope["request"], "request") is envelope["request"]
+    assert "benchmark" not in envelope["request"]["datasets"]
+    assert envelope["request"]["model_gear"]["search"] == [{"method": "catalog"}]
+    assert job["settings"]["deployment"] == gears["model_gear"]["deployment"]
+    assert job["settings"]["search_space"] == {"method": "catalog"}
+    assert (job["teacher"], job["kpi"], job["revision"]) == (teacher_uri, gears["kpi"], 3)
+
+
+def test_a_given_value_is_never_replaced_by_a_default(harness):
+    defaults = SiteDefaults({"request": {"budget": {"gpu_hours": 4, "wall_clock_s": 600}}})
+
+    draft = PlanCompiler(harness.context, defaults).draft(task())
+
+    assert draft["task"]["budget"] == {"gpu_hours": 10, "wall_clock_s": 600}
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"kpi": {"objectives": [{"metric": "accuracy", "target": 0.9}]}}, "has no metric accuracy"),
+        ({"kpi": {"objectives": [{"metric": "miou"}]}}, "at least one objective needs a target"),
+        (
+            {"data": {"proxy": "s3://data/a", "mining_pool": "s3://data/a", "benchmark": "s3://b"}},
+            "different dataset",
+        ),
+        ({"data": {"proxy": "s3://data/proxy"}}, "requires ['mining_pool']"),
+        ({"model": {"id": "ghost"}}, "No site binding serves"),
+        ({"model": {"id": WEAK}}, "does not permit every operation"),
+        ({"budget": {"wall_clock_s": 600}}, "budget/gpu_hours"),
+        ({"deft_mining": {}}, "selection_policy"),
+    ],
+)
+def test_invalid_tasks_list_their_issues(harness, changes, expected):
+    with pytest.raises(ValidationError) as error:
+        PlanCompiler(harness.context).check(task(**changes))
+
+    assert error.value.code == "invalid_task"
+    assert any(expected in issue for issue in _issues(error)), _issues(error)
+
+
+def test_compile_refuses_a_task_that_differs_from_the_confirmed_draft(harness):
+    compiler = PlanCompiler(harness.context)
+    confirmed = compiler.draft(task())["digest"]
+    changed = task(kpi={"objectives": [{"metric": "miou", "target": 0.5}], "guards": [LATENCY_GUARD]})
+
+    with pytest.raises(ValidationError) as error:
+        compiler.compile(changed, confirmed, HEADER)
+
+    assert error.value.code == "unconfirmed_task"
+
+
+def test_a_plan_with_a_per_teacher_loop_time_is_a_valid_plan(harness):
+    compiler = PlanCompiler(harness.context, SiteDefaults({"teacher": {"wall_clock_s": 3600}}))
+    draft = compiler.draft(task())
+
+    plan = compiler.compile(task(), draft["digest"], HEADER)
+
+    assert draft["summary"]["loop"]["teacher_wall_clock_s"] == 3600
+    assert plan["gears"]["budget"] == {"gpu_hours": 10, "wall_clock_s": 3600}
+
+
+def test_the_plan_follows_the_plan_schema(harness):
+    compiler = PlanCompiler(harness.context)
+
+    plan = compiler.compile(task(), compiler.draft(task())["digest"], HEADER)
+
+    assert (plan["plan_id"], plan["revision"], plan["compiler_version"]) == (
+        "plan-1",
+        1,
+        COMPILER_VERSION,
+    )
+    assert plan["scope"] == {"max_teachers": 3, "order": "sequential"}
+    gears = plan["gears"]
+    assert gears["workflow"] == "deft_mining"
+    assert gears["kpi"] == plan["source_task"]["kpi"]
+    assert gears["model_gear"] == {"deployment": task()["deployment"], "settings": {}}
+    assert gears["data_gear"] == {"selection_policy": POLICY, "config": {}}
+    assert gears["budget"] == {"gpu_hours": 10}
+
+
+def _context(harness, hours=10.0) -> GearsContext:
+    return GearsContext(task=PlanCompiler(harness.context).draft(task())["task"], gpu_hours_left=hours)
+
+
+def test_gears_copy_the_plan_fields_the_agent_cannot_change(harness):
+    context = _context(harness)
+    draft = teacher(budget={"gpu_hours": 2}, data_gear={"epochs": 3, "config": {"seed": 7}})
+
+    gears = Teachers(harness.context).compile(draft, context)
+
+    assert gears["datasets"] == context.task["data"]
+    assert gears["kpi"] == context.task["kpi"]
+    assert gears["budget"] == {"gpu_hours": 2}
+    assert gears["data_gear"] == {"selection_policy": POLICY, "epochs": 3, "config": {"seed": 7}}
+    assert gears["model"] == {"model_id": TEACHER_B, "checkpoint": checkpoint("b")}
+
+
+def test_each_teacher_gets_the_sites_loop_time_unless_its_draft_gives_one(harness):
+    context = _context(harness)
+    teachers = Teachers(harness.context, wall_clock_s=3600)
+
+    assert teachers.compile(teacher(), context)["budget"] == {"gpu_hours": 10.0, "wall_clock_s": 3600}
+    own = teacher(budget={"gpu_hours": 2, "wall_clock_s": 600})
+    assert teachers.compile(own, context)["budget"] == {"gpu_hours": 2, "wall_clock_s": 600}
+    assert "wall_clock_s" not in Teachers(harness.context).compile(teacher(), context)["budget"]
+
+
+def test_a_draft_may_start_from_another_checkpoint(harness):
+    own = checkpoint("trained")
+    draft = {"model": {"model_id": TEACHER_A, "checkpoint": own}}
+
+    gears = Teachers(harness.context).compile(draft, _context(harness))
+
+    assert gears["model"]["checkpoint"] == own
+
+
+def test_a_binding_without_a_checkpoint_needs_one_in_the_draft(harness):
+    context = site([{"id": "bare", "model": MODEL_A}])
+    teachers = Teachers(context)
+    gears_context = _context(harness)
+
+    assert any(
+        "no starting checkpoint" in issue
+        for issue in teachers.draft_issues(teacher("bare"), gears_context.task)
+    )
+    with_checkpoint = {"model": {"model_id": "bare", "checkpoint": checkpoint("c")}}
+    assert teachers.draft_issues(with_checkpoint, gears_context.task) == []
+
+
+@pytest.mark.parametrize(
+    ("draft", "hours", "expected"),
+    [
+        (teacher("ghost"), 10.0, "unknown model 'ghost'"),
+        (teacher(WEAK), 10.0, "does not permit every operation"),
+        (teacher(TEACHER_A, data_gear={"config": {"seed": "x"}}), 10.0, "data_gear/config/seed"),
+        (teacher(TEACHER_A, data_gear={"iterations": 0}), 10.0, "data_gear"),
+        (teacher(TEACHER_B, budget={"gpu_hours": 11}), 10.0, "at most 10 GPU hours"),
+        (teacher(TEACHER_B), 0.0, "no GPU hours left"),
+    ],
+)
+def test_gears_drafts_are_checked_against_the_site_and_the_budget(harness, draft, hours, expected):
+    issues = Teachers(harness.context).revision_issues(draft, _context(harness, hours))
+
+    assert any(expected in issue for issue in issues), issues
+
+
+def test_a_default_model_block_never_merges_into_the_one_the_task_gives(harness):
+    defaults = SiteDefaults({"request": {"model": {"candidates": [MODEL_A], "max_candidates": 2}}})
+
+    draft = PlanCompiler(harness.context, defaults).draft(task(model={"id": TEACHER_B}))
+
+    assert draft["task"]["model"] == {"candidates": [TEACHER_B], "max_candidates": 1}
+    assert not any(line.startswith("model") for line in draft["defaults_applied"])

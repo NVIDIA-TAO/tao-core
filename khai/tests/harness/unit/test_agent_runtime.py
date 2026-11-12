@@ -1,0 +1,232 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Agent definitions, the context builder and the tool loop: limits, budgets and context rules."""
+
+import asyncio
+
+import pytest
+
+from khai.core.contracts.agents import AgentRef
+from khai.core.contracts.llm import (
+    AgentModelConfig,
+    FinishReason,
+    LLMTurn,
+    ModelCapabilities,
+    ModelRef,
+    Role,
+    TokenUsage,
+)
+from khai.core.contracts.scope import AccessScope, InvocationKey, SessionKey
+from khai.core.contracts.sessions import ConversationMessage
+from khai.core.contracts.tools import ToolCall, ToolDefinition
+from khai.core.errors import BudgetExceeded, CapabilityError, ProviderError, ValidationError
+from khai.harness.agents.cv_agent import HANDOFFS_EXHAUSTED, CvAgentHandler
+from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
+from khai.harness.agents.retrieval import MemoryRetrieval, RetrievalPolicy, RetrievalQuery
+from khai.harness.context.builder import ContextBuilder, ContextInput, next_window
+from khai.harness.tools.dispatcher import ToolDispatcher
+from khai.harness.tools.loop import run_tool_loop
+from khai.harness.tools.registry import BoundTool, ToolContext, ToolRef, ToolRegistry
+
+MODEL = AgentModelConfig(model=ModelRef(provider="test", name="model"), max_output_tokens=100)
+CAPABILITIES = ModelCapabilities(max_context_tokens=10_000, max_output_tokens=1_000, supports_tools=True)
+ECHO = ToolRef(name="echo", version="1")
+SESSION = SessionKey(scope=AccessScope(user_id="u", workspace_id="w"), session_id="s")
+INVOCATION = InvocationKey(session=SESSION, invocation_id="i")
+
+
+async def _echo(arguments, context):
+    return {"answer": arguments["x"]}
+
+
+def _builder():
+    definition = ToolDefinition(
+        name="echo",
+        version="1",
+        description="Echo",
+        input_schema={"type": "object", "properties": {"x": {"type": "integer"}}},
+    )
+    dispatcher = ToolDispatcher(ToolRegistry((BoundTool(definition=definition, handler=_echo),)))
+    return ContextBuilder(dispatcher, CAPABILITIES)
+
+
+def _definition(gateway=False, history_messages=0, **limits):
+    values = {
+        "max_model_turns": 5,
+        "max_tool_calls": 10,
+        "max_handoffs": 0,
+        "model_timeout_seconds": 5,
+        "tool_timeout_seconds": 1,
+        "invocation_timeout_seconds": 5,
+        "max_context_tokens": 2_000,
+        "context_reserve_tokens": 400,
+        **limits,
+    }
+    return AgentDefinition(
+        ref=AgentRef(name="agent", version="1"),
+        task_name="task",
+        instructions="Be brief.",
+        instruction_role=Role.SYSTEM,
+        model=MODEL,
+        limits=ExecutionLimits(**values),
+        allowed_tools=(ECHO,),
+        gateway=gateway,
+        history_messages=history_messages,
+    )
+
+
+class _Model:
+    """Asks for two ``echo`` calls per turn, reporting ``input_tokens``; or sleeps."""
+
+    def __init__(self, input_tokens=10, sleep=0.0):
+        self.requests, self.input_tokens, self.sleep = [], input_tokens, sleep
+
+    async def generate(self, request):
+        self.requests.append(request)
+        await asyncio.sleep(self.sleep)
+        calls = tuple(
+            ToolCall(call_id=f"c{len(self.requests)}-{index}", name="echo", arguments={"x": index})
+            for index in range(2)
+        )
+        return LLMTurn(
+            text="",
+            finish_reason=FinishReason.TOOL_USE,
+            tool_calls=calls,
+            usage=TokenUsage(input_tokens=self.input_tokens, output_tokens=5),
+        )
+
+
+def _loop(model, definition):
+    context = ContextInput(definition=definition, task={"instruction": "go"})
+    return asyncio.run(run_tool_loop(model, _builder(), context, ToolContext(owner="s")))
+
+
+@pytest.mark.parametrize(
+    "limits,code,requests",
+    [
+        ({"max_model_turns": 5, "max_tool_calls": 3}, "tool_calls_exhausted", 2),
+        ({"max_model_turns": 2, "max_tool_calls": 10}, "tool_rounds_exhausted", 2),
+    ],
+)
+def test_the_tool_loop_stops_at_its_limits(limits, code, requests):
+    model = _Model()
+    with pytest.raises(ProviderError) as error:
+        _loop(model, _definition(**limits))
+    assert error.value.code == code and len(model.requests) == requests
+
+
+def test_a_request_past_the_input_budget_stops_the_run_before_the_next_call():
+    definition = _definition()  # input budget: 2000 - 100 output - 400 reserve = 1500
+    model = _Model(input_tokens=1_501)
+    with pytest.raises(BudgetExceeded) as error:
+        _loop(model, definition)
+    assert error.value.code == "context_budget_exceeded" and len(model.requests) == 1
+    assert error.value.info.details == {"input_tokens": 1_501, "input_budget": 1_500}
+
+
+def test_a_run_past_its_deadline_fails_with_run_timeout():
+    with pytest.raises(BudgetExceeded) as error:
+        _loop(_Model(sleep=1), _definition(invocation_timeout_seconds=0.05))
+    assert error.value.code == "run_timeout"
+
+
+def test_every_request_carries_instructions_task_and_the_whole_exchange():
+    model = _Model()
+    with pytest.raises(ProviderError):
+        _loop(model, _definition(max_model_turns=2))
+    first, second = model.requests
+    assert [m.role for m in first.messages] == [Role.SYSTEM, Role.USER]
+    assert first.messages[1].content == '{"instruction": "go"}'
+    assert [m.role for m in second.messages[2:]] == [Role.ASSISTANT, Role.TOOL, Role.TOOL]
+    assert [tool.name for tool in first.tools] == ["echo"]
+
+
+def _message(role, content, index):
+    source = (
+        {"source_agent": AgentRef(name="intake", version="1"), "source_invocation": INVOCATION}
+        if role is Role.ASSISTANT
+        else {}
+    )
+    return ConversationMessage(
+        message_id=f"m{index}",
+        role=role,
+        content=content,
+        request_id=f"r{index // 2}",
+        task_id="t",
+        **source,
+    )
+
+
+def test_the_gateway_history_is_kept_as_whole_recent_exchanges():
+    history = [
+        _message(Role.USER if index % 2 == 0 else Role.ASSISTANT, f"text {index}", index)
+        for index in range(6)
+    ]
+    definition = _definition(gateway=True, history_messages=3)
+    request = _builder().build(
+        ContextInput(definition=definition, task={"text": "new"}, history=history)
+    )
+    # the last 3 messages start with a reply: the cut moves to the next user message
+    assert [m.content for m in request.messages] == ["Be brief.", "text 4", "text 5", "new"]
+
+
+def test_internal_agents_never_receive_the_conversation_or_user_memory():
+    history = [_message(Role.USER, "hi", 0)]
+    with pytest.raises(CapabilityError) as error:
+        _builder().build(ContextInput(definition=_definition(), task={"x": 1}, history=history))
+    assert error.value.code == "internal_agent_context"
+    with pytest.raises(ValidationError):
+        _definition(history_messages=4)
+
+    memory = RetrievalPolicy(
+        timeout_seconds=1,
+        max_content_chars=1_000,
+        memory=MemoryRetrieval(query=RetrievalQuery(text="preferences")),
+    )
+    internal = AgentDefinition(**{**vars(_definition()), "retrieval": memory})
+    with pytest.raises(CapabilityError):
+        _builder().validate_agent(internal)
+
+
+def test_a_definition_must_leave_room_for_input_and_allow_one_version_per_tool():
+    with pytest.raises(ValidationError) as capacity:
+        _definition(max_context_tokens=500, context_reserve_tokens=400)
+    assert capacity.value.code == "invalid_context_capacity"
+    with pytest.raises(ValidationError):
+        AgentDefinition(
+            **{**vars(_definition()), "allowed_tools": (ECHO, ToolRef(name="echo", version="2"))}
+        )
+
+
+@pytest.mark.parametrize(
+    "input_tokens,window",
+    [
+        (None, 20),  # nothing reported: unchanged
+        (1_000, 20),  # 67% of the 1500 budget: unchanged
+        (1_260, 18),  # 84%: one exchange dropped
+        (1_500, 16),  # 100%: two exchanges dropped
+        (600, 22),  # 40%: one exchange back
+    ],
+)
+def test_the_gateway_window_follows_the_previous_turns_reported_tokens(input_tokens, window):
+    definition = _definition(gateway=True, history_messages=40)
+    assert next_window(definition, 20, input_tokens) == window
+
+
+def test_the_window_never_grows_past_the_definition_or_below_zero():
+    definition = _definition(gateway=True, history_messages=20)
+    assert next_window(definition, 20, 100) == 20
+    assert next_window(definition, 2, 1_500) == 0
+
+
+def test_the_cv_agent_tool_refuses_more_handoffs_than_the_run_allows():
+    class _NeverRuns:
+        async def run(self, task, context):
+            raise AssertionError("no CV agent run past the limit")
+
+    context = ToolContext(owner="s", max_handoffs=0)
+    failure = asyncio.run(
+        CvAgentHandler(_NeverRuns())({"instruction": "propose", "intent": "x"}, context)
+    )
+    assert failure.details == {"code": HANDOFFS_EXHAUSTED}

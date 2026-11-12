@@ -1,0 +1,143 @@
+# khai.integrations
+
+Own concrete LLM, storage, credentials, telemetry, transfer, compute and worker providers. Consume core contracts. Launch a specified CV container/entry point without importing scientific CV logic. WorkerService infrastructure lives here.
+
+
+**Status:** scoped SQLite agent persistence, separate memory/knowledge retrieval, an optional OpenAI-compatible model provider, optional S3-compatible object storage, explicit local tokenizer adapter and Project-based local/remote compute are implemented. Other reserved components remain scaffolds. Importing the package does not open databases, start services or access GPUs.
+
+
+- [SQLite agent stores](sqlite-agent-store.md): conversation, immutable user submissions, private invocation state, internal exchanges and atomic publication/replay.
+- [Document RAG](rag.md): bounded ingestion, CPU/endpoint embeddings, SQLite FTS5 + sqlite-vec retrieval, citations and atomic collection publication. Model dependencies are optional; no extra database server is required.
+- The same SQLite file exposes separate `memory` and `knowledge` ports with
+  explicit sharing/version filters and literal metadata/keyword retrieval.
+  Prepared-record writes do not parse sources or publish snapshots atomically.
+- [OpenAI-compatible provider](openai-provider.md): explicit configuration and capability checks through the optional `openai` extra. SQLite requires only the Python standard library.
+- [S3-compatible object storage](s3-storage.md): `S3StorageController`/`S3Storage` implement core's `StorageController`/`Storage` over boto3 with explicit endpoint, bucket and credentials, through the optional `s3` extra. Transport only: size-checked upload/download/list, no ArtifactRef publication or delete.
+- [Project compute](compute.md): ComputeController, RegisteredComputePlugin, persistent WorkerService and Docker ExecutionWorker. Install workers on their target machines; they connect to the host's plaintext WebSocket listener. A Project retains one container across its Runs and Jobs; cancellation is Project-level.
+- The additive RAG contracts are in khai.core, which is in this source tree and installs with this package as one `khai` distribution.
+
+## Layout
+
+- `khai/integrations/`: framework modules; see [component map](components.md).
+- `tests/integrations/`: provider behavior, real SQLite contract checks and import/layer checks.
+- `docs/integrations/decisions.md`: open contracts and integration decisions.
+- `AGENTS.md`: package and cross-package implementation rules.
+- `khai/core/`: the khai.core package it consumes, in the same source tree and the same `khai` distribution (no submodules). Besides development, it is part of the worker deployment contract: the installer installs `khai[compute]`, khai.core included, from the checkout's `khai/` folder.
+
+## Development
+
+Python >=3.10; setuptools packaging matches the existing CV packages. From the `khai/` folder:
+
+```sh
+python -m venv .venv
+# Activate .venv using your shell (Windows: .venv\Scripts; Linux: .venv/bin).
+python -m pip install -e '.[test,openai,compute,s3]'
+python -m pytest tests/integrations
+git diff --check
+```
+
+Editable install needs the configured package index for dependencies. The `compute` extra supplies the host WebSocket transport and target Docker worker dependencies; the `s3` extra supplies boto3 for S3-compatible storage (`test` also includes it). Tests use temporary SQLite files, real INET WebSocket connections, controlled provisioning/SSH subprocesses and fake Docker/HTTP boundaries; they do not call a live model or require GPUs. They establish provider behavior, not complete DEFT execution, GPU correctness or live SSH/Docker qualification. Transport tests need permission to bind local sockets. Build artifacts with `python -m pip wheel --no-deps .` when packaging changes.
+
+The four packages (khai.core, khai.harness, khai.integrations, khai.apps) are one source tree and install together as one `khai` distribution; extras select the optional dependencies.
+
+## Worker installation
+
+Install a worker by hand on the machine that will run it; nothing is provisioned from the host. The installer fetches nothing and installs the checkout it lives in (its `khai/` folder), so clone the tao-khai repository:
+
+```sh
+git clone <tao-khai url>
+cd tao-khai
+export KHAI_TARGET_ROOT=$HOME/khai-worker
+export KHAI_HOST=<host address> KHAI_HOST_PORT=<host port>
+bash khai/integrations/compute/scripts/setup_worker.sh
+```
+
+Run it as a non-root user on Ubuntu 22.04/24.04 with systemd, passwordless sudo, a running Docker daemon and an active `docker` group membership (log in again after being added). Docker is checked, not installed. The script installs `khai-worker.service`, which runs as that user and connects to the host listener. Diagnostics go to `$KHAI_TARGET_ROOT/setup.log`. To update, pull the checkout and re-run the script. See [components](components.md) and [worker protocol](worker-protocol.md).
+
+## Host-to-worker commands
+
+Every operation the host asks of a worker is one `WorkerRequest`, a versioned contract in `khai.core.contracts.workers` that host and worker code share without importing each other. A request carries a `request_id`, one `WorkerAction` and exactly that action's payload; missing or unrelated fields are rejected. The worker answers with a `WorkerReply` holding the same `request_id` and `action`, plus either the action's result field or an `error`.
+
+`request_id` correlates one RPC attempt; it is not the identity of the work. The transport plugin generates a fresh one for every call, and the worker deduplicates by the Project or Job identity inside the payload, so a retried command never starts the same work twice.
+
+| Action | Payload | Worker effect | Reply field |
+| --- | --- | --- | --- |
+| `prepare_project` | `project_spec` | Create, or attach to, the Project's container | `project_handle` |
+| `lookup_project` | `project_key` | Find an accepted Project | `project_handle`, or none |
+| `get_project` | `project_handle` | Observe the Project | `project_snapshot` |
+| `close_project` | `project_handle` | Stop a Project that has no active Job | `project_snapshot` |
+| `cancel_project` | `project_handle` | Persist stop intent, then stop the container and its Jobs | `project_snapshot` |
+| `submit` | `spec` | Admit a Job once; its container operation runs as an exec inside the Project's container, its transfers move objects in the worker service before and after it (see below) | `handle` |
+| `lookup` | `key`, `submission_key` | Find an already submitted Job | `handle`, or none |
+| `admission` | `handle` | Read the Job's admission receipt | `admission`, or none |
+| `get` | `handle` | Observe the Job | `snapshot` |
+| `result` | `handle` | Read the Job's terminal result | `result`, or none while it runs |
+| `cancel` | `handle` | Refused with `job_cancel_unsupported`: stop a Job by cancelling its Project | error |
+| `logs` | `handle`, `tail`, `max_bytes` | Read bounded Job output | `logs` |
+
+Schema version 2 added object transfers to Jobs and the worker's object URL request below. Every field is always serialized, so version 1 and 2 peers reject each other's messages with `unsupported_schema_version`: upgrade the host and its workers together.
+
+### Transfers and presigned URLs
+
+A `JobSpec` runs up to three phases in order, each optional but at least one: its `pre_transfers`, its container operation, then its `post_transfers`. A phase starts only after the previous one succeeded, so a Job can stage its input, run, and publish its result as one Job, or only move objects. A Job carries up to 256 transfers. Each moves one object, or every object under a prefix, between an object URL (`s3://<bucket>/<key>` on the host's default endpoint, or path-style `http(s)://<endpoint>/<bucket>/<key>`; parsed by `storage/s3_urls.py`) and the worker's data directory. A transfer names only the URL; the worker keeps the file at the path its key names, without the bucket or endpoint: `s3://mybucket/prefix/file.txt` is `<data dir>/prefix/file.txt`, and the prefix `s3://mybucket/prefix/` is the directory `<data dir>/prefix`. So the host never needs to know a worker's directory layout. A whole bucket (`s3://mybucket/`) would be the data directory itself and is refused, as are two downloads of one key from different buckets. A container that asks for it with `ContainerSpec.data_dir_mount` gets the data directory mounted read-write at that path, so the operation reads what the pre transfers downloaded and writes what the post transfers upload. Transfers run in the worker service, outside the container. The Job is its Project's one active Job throughout and stops with the Project. Storage credentials never reach the worker:
+
+1. The plugin sends the Job as it is; the worker refuses it at admission when a URL is not an S3 URL (`invalid_object_url`).
+2. For each object, right before moving it, the worker sends the host `worker.resolve_object_url` with an `ObjectUrlRequest` (`compute/object_url_messages.py`: its Job, the object URL, and `read`, `write` or `list`).
+3. The host's `ObjectUrlSigner` (`compute/object_urls.py`) signs a GET, PUT or LIST URL with the credentials of the endpoint the URL names (`s3://` URLs use the default endpoint at that moment) and answers with an `ObjectUrlReply`. It does not check the object against the Job's transfers: **a registered worker may read, list and write any object the host's credentials reach.** An endpoint without credentials is refused (`storage_endpoint_unknown`, `storage_default_endpoint_missing`), and the transfer fails.
+4. The worker performs the HTTP request itself. A download goes to a private temporary file and replaces its destination once its size, and any expected SHA-256, match. An upload is hashed first and returned as an `ArtifactRef` in the Job's `JobResult`; each phase records its uploads when it ends, so a Job that fails later still reports them.
+
+A failed pre transfer fails the Job before its container operation starts; a nonzero exit fails it before its post transfers. Stopping the Project cancels a running transfer phase, and a Job whose operation succeeded but whose post transfers did not finish is CANCELLED, not SUCCEEDED. Transfers are never resumed or started after a worker restart: a Job interrupted in a transfer phase, or whose operation ends after the restart with post transfers pending, becomes UNKNOWN (`job_transfer_uncertain`). While the host is unreachable, the worker waits up to 120 s for a URL and then fails the Job with `object_url_unavailable`. Presigned URLs travel over the plaintext worker channel and expire after the host's configured lifetime (900 s by default); they are never logged.
+
+### Flow
+
+```
+HOST                                                    WORKER
+ComputeController
+  │ ComputePort call, e.g. submit(spec)
+  ▼
+TransportComputePlugin
+  │ checks the key matches its configured scope and target,
+  │ builds WorkerRequest(request_id=uuid4, action=SUBMIT, spec=…)
+  ▼
+HostWorkerListener
+  │ with a worker allowlist, checks that worker's binding;
+  │ sends JSON-RPC "worker.submit", id=request_id  ───►  WorkerConnection
+  │ and waits for the reply, with a timeout              │ validates method, payload, id and binding
+  │                                                      │ refuses a duplicate or over-limit request
+  │                                                      ▼
+  │                                                    WorkerService.dispatch → ExecutionWorker.submit
+  │                                                      │ writes the journals, drives Docker
+  │ ◄────────── JSON-RPC result carrying the WorkerReply ┘
+  ▼
+HostWorkerListener matches the reply to the pending request_id
+  ▼
+TransportComputePlugin checks request_id and action;
+an error becomes a typed exception, a result is returned to the controller
+```
+
+Each accepted request runs as its own task on the worker, so a slow command does not hold up the others. At most 64 run at once on each connection.
+
+### When a request does not complete
+
+| Where it stops | What the caller gets | What to do |
+| --- | --- | --- |
+| In the plugin: key outside its configured scope or target | `compute_binding_mismatch` | Fix the caller; nothing was sent. |
+| On the host, before sending: worker not connected, oversized message, pending limit, send timeout, request outside an allowlisted worker's binding | `RequestNotSentError` | Retry: the worker never saw it. |
+| After sending, without a reply: timeout or lost connection | `worker_connection_unavailable` with `outcome: unknown` | Reconcile with `lookup`, `admission` or `get`. Never resend `submit` blindly. |
+| Refused by the worker with a JSON-RPC error: unknown method (`-32601`), invalid payload, identity or binding (`-32602`) | `worker_rpc_rejected` with the `rpc_code` and `outcome: unknown` | Fix the request. A rejected `submit` is not admission evidence, so reconcile before resubmitting. |
+| Refused by the worker before dispatch: duplicate of a running request (`worker_request_pending`), in-flight limit (`worker_request_limit`) | `WorkerReply.error` | Retry later. A `submit` refused at the limit is marked `not_dispatched` and raised as `RequestNotAdmittedError`. |
+| Failed inside the worker | `WorkerReply.error` with the operation's code, raised as the matching `KhaiError`; anything unexpected becomes `worker_internal_error` | Act on the code. Raw engine messages never leave the worker. |
+
+If the connection drops mid-request, accepted work keeps running on the worker. Its reply is not sent and the request is never replayed; the host learns the outcome after reconnection through `get`, `admission` or `lookup`.
+
+Message format, JSON-RPC error codes and recovery bounds are in [worker protocol](worker-protocol.md); worker setup, logging and safeguards are in [compute](compute.md).
+
+## CI
+
+Run the same checks locally from `khai/`: `python -m pytest tests/integrations` (`make test` runs every suite). GPU tests require qualified workers and remain separate from these import/layer checks.
+
+MR titles: `[KHAI-<id>][<type>] <title>` with an actual issue ID.
+
+## Implementation guidance
+
+See [AGENTS.md](../../AGENTS.md), the [component map](components.md), and [implementation considerations](decisions.md).

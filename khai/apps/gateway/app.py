@@ -1,0 +1,325 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""FastAPI application exposing the session service over REST; no authentication yet."""
+
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from typing import TYPE_CHECKING, Any
+
+from khai.core.errors import CapabilityError, ErrorCategory, KhaiError
+from khai.harness.planning.coordinator import PlanRuntime
+from khai.harness.runtime.engine import ChatEvent, ChatService
+
+from khai.apps.config.storage import s3_config, s3_endpoint
+from khai.apps.gateway.service import API_VERSION, PLANS_NOT_IMPLEMENTED, SessionService
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+    from khai.integrations.compute.connections import HostWorkerListener
+    from khai.integrations.storage.s3_endpoints import S3Endpoint, S3EndpointRegistry
+
+    from khai.apps.host.gpu_smoke import GpuSmokeRunner, SmokeEvent
+
+# Reuse uvicorn's logger so the listener's address appears with the server's own startup lines.
+_LOGGER = logging.getLogger("uvicorn.error")
+
+_STATUS_BY_CATEGORY = {
+    ErrorCategory.VALIDATION: 422,
+    ErrorCategory.SCHEMA_VERSION: 422,
+    ErrorCategory.NOT_FOUND: 404,
+    ErrorCategory.CONFLICT: 409,
+    ErrorCategory.CAPABILITY: 409,
+    ErrorCategory.PROVIDER: 502,
+}
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _host_name(header: str) -> str:
+    """Return the hostname of a Host header value, without port or IPv6 brackets."""
+    if header.startswith("["):
+        return header[1:].partition("]")[0]
+    return header.partition(":")[0]
+
+
+CHAT_NOT_CONFIGURED = "chat_not_configured"
+WORKER_LISTENER_DISABLED = "worker_listener_disabled"
+STORAGE_ENDPOINTS_UNAVAILABLE = "storage_endpoints_unavailable"
+
+
+def _status_for(error: KhaiError) -> int:
+    if error.code in (PLANS_NOT_IMPLEMENTED, CHAT_NOT_CONFIGURED):
+        return 501
+    return _STATUS_BY_CATEGORY.get(error.category, 500)
+
+
+def _envelope(
+    status: int, code: str, message: str, retryable: bool = False
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "body": {
+            "api_version": API_VERSION,
+            "error": {"code": code, "message": message, "retryable": retryable},
+        },
+    }
+
+
+def _sse(event: ChatEvent) -> str:
+    return f"event: {event.name}\ndata: {json.dumps(event.data)}\n\n"
+
+
+def _smoke_sse(event: "SmokeEvent") -> str:
+    # A comment line keeps the connection visibly alive without being an event the client parses.
+    if event.name == "keepalive":
+        return ": keepalive\n\n"
+    data = {"api_version": API_VERSION, **event.data}
+    return f"event: {event.name}\ndata: {json.dumps(data)}\n\n"
+
+
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+def _endpoint_view(
+    registry: "S3EndpointRegistry", endpoint: "S3Endpoint"
+) -> dict[str, Any]:
+    """An endpoint as the API shows it: never its secret, and only the end of its key ID."""
+    return {
+        **endpoint.describe(),
+        "default": registry.default_endpoint == endpoint.endpoint_url,
+    }
+
+
+def create_app(
+    service: SessionService,
+    chat: ChatService | None = None,
+    plans: PlanRuntime | None = None,
+    *,
+    close_resources: Callable[[], Awaitable[None]] | None = None,
+    worker_listener: "HostWorkerListener | None" = None,
+    gpu_smoke: "GpuSmokeRunner | None" = None,
+    storage_endpoints: "S3EndpointRegistry | None" = None,
+) -> "FastAPI":
+    """Build the gateway app; fastapi is imported here so importing this module stays cheap.
+
+    A ``worker_listener`` is started when the app starts, so a port that cannot be bound stops
+    startup, and closed when it stops. ``gpu_smoke`` runs GPU smoke tests on that listener's
+    workers on request; an active run is cancelled when the app stops, before the listener closes.
+    ``storage_endpoints`` holds the S3 credentials users manage through ``/v1/storage/endpoints``.
+    """
+    from fastapi import FastAPI, Query, Request
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse, Response, StreamingResponse
+    from pydantic import BaseModel
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from khai.apps.host.gpu_smoke import DEFAULT_WAIT_SECONDS, GpuSmokeRequest
+
+    def respond(envelope: dict[str, Any]) -> JSONResponse:
+        return JSONResponse(status_code=envelope["status"], content=envelope["body"])
+
+    class ChatBody(BaseModel):
+        text: str
+
+    class S3Body(BaseModel):
+        endpoint_url: str
+        bucket: str
+        access_key_id: str
+        secret_access_key: str
+        region: str | None = None
+        addressing_style: str | None = None
+
+    class EndpointBody(BaseModel):
+        endpoint_url: str
+        access_key_id: str
+        secret_access_key: str
+        region: str | None = None
+        default: bool = False
+
+    class GpuSmokeBody(BaseModel):
+        s3: S3Body
+        worker_id: str | None = None
+        wait_seconds: float = DEFAULT_WAIT_SECONDS
+
+    @asynccontextmanager
+    async def lifespan(_: Any) -> AsyncIterator[None]:
+        # Register cleanup before starting: startup failures must also release RAG/model resources.
+        # Exit callbacks run in reverse: plans, smoke jobs, listener, chat, then RAG.
+        async with AsyncExitStack() as cleanup:
+            if close_resources is not None:
+                cleanup.push_async_callback(close_resources)
+            if chat is not None:
+                cleanup.push_async_callback(chat.close)
+            if worker_listener is not None:
+                await worker_listener.start()
+                cleanup.push_async_callback(worker_listener.close)
+                _LOGGER.info(
+                    "Worker listener accepting any worker on %s:%s",
+                    worker_listener.bind_host,
+                    worker_listener.bound_port,
+                )
+            if gpu_smoke is not None:
+                cleanup.push_async_callback(gpu_smoke.close)
+            if plans is not None and chat is not None:
+                cleanup.push_async_callback(asyncio.to_thread, plans.stop)
+                plans.start(chat, asyncio.get_running_loop())
+            yield
+
+    app = FastAPI(title="khai gateway", lifespan=lifespan)
+
+    def require_endpoints() -> "S3EndpointRegistry":
+        if storage_endpoints is None:
+            raise CapabilityError(
+                STORAGE_ENDPOINTS_UNAVAILABLE,
+                "This gateway does not hold S3 endpoint credentials",
+            )
+        return storage_endpoints
+
+    def require_chat() -> ChatService:
+        if chat is None:
+            raise CapabilityError(
+                CHAT_NOT_CONFIGURED, "Chat is not configured; set KHAI_LLM_MODEL"
+            )
+        return chat
+
+    @app.middleware("http")
+    async def _loopback_hosts_only(request: Request, call_next: Any) -> Any:
+        # Without authentication, a web page must not reach this service by DNS rebinding.
+        if _host_name(request.headers.get("host", "")) not in _LOOPBACK_HOSTS:
+            return respond(
+                _envelope(400, "invalid_host", "Requests must address a loopback host")
+            )
+        return await call_next(request)
+
+    @app.exception_handler(KhaiError)
+    async def _khai_error(_: Request, error: KhaiError) -> JSONResponse:
+        info = error.info
+        return respond(
+            _envelope(_status_for(error), info.code, info.message, info.retryable)
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(_: Request, error: StarletteHTTPException) -> JSONResponse:
+        return respond(_envelope(error.status_code, "http_error", str(error.detail)))
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid_request(
+        _: Request, error: RequestValidationError
+    ) -> JSONResponse:
+        fields = ", ".join(
+            sorted(
+                {".".join(str(part) for part in item["loc"]) for item in error.errors()}
+            )
+        )
+        return respond(
+            _envelope(422, "invalid_request", f"Invalid request parameters: {fields}")
+        )
+
+    @app.get("/v1/user")
+    async def get_user() -> Any:
+        return service.current_user()
+
+    @app.post("/v1/sessions", status_code=201)
+    async def create_session() -> Any:
+        return await service.create()
+
+    @app.get("/v1/sessions")
+    async def list_sessions(limit: int = Query(50), cursor: str | None = None) -> Any:
+        return await service.list(limit, cursor)
+
+    @app.get("/v1/sessions/{session_id}")
+    async def get_session(session_id: str) -> Any:
+        return await service.get(session_id)
+
+    @app.delete("/v1/sessions/{session_id}", status_code=204)
+    async def delete_session(session_id: str) -> Response:
+        await service.delete(session_id)
+        return Response(status_code=204)
+
+    @app.get("/v1/sessions/{session_id}/messages")
+    async def list_messages(session_id: str) -> Any:
+        return await service.messages(session_id)
+
+    @app.post("/v1/sessions/{session_id}/chat")
+    async def chat_turn(session_id: str, body: ChatBody) -> Any:
+        handle = await require_chat().start_turn(session_id, body.text)
+        return await handle.result()
+
+    @app.post("/v1/sessions/{session_id}/chat/stream")
+    async def chat_turn_stream(session_id: str, body: ChatBody) -> StreamingResponse:
+        # Validation errors surface here as normal HTTP errors, before the stream opens.
+        handle = await require_chat().start_turn(session_id, body.text)
+
+        async def events() -> AsyncIterator[str]:
+            async for event in handle.events():
+                yield _sse(event)
+
+        return StreamingResponse(
+            events(), media_type="text/event-stream", headers=_SSE_HEADERS
+        )
+
+    @app.put("/v1/storage/endpoints")
+    async def put_storage_endpoint(body: EndpointBody) -> Any:
+        registry = require_endpoints()
+        endpoint = s3_endpoint(body.model_dump(exclude={"default"}))
+        registry.put(endpoint)
+        if body.default:
+            registry.make_default(endpoint.endpoint_url)
+        return {
+            "api_version": API_VERSION,
+            "endpoint": _endpoint_view(registry, endpoint),
+        }
+
+    @app.get("/v1/storage/endpoints")
+    async def list_storage_endpoints() -> Any:
+        registry = require_endpoints()
+        views = [
+            _endpoint_view(registry, endpoint) for endpoint in registry.endpoints()
+        ]
+        return {"api_version": API_VERSION, "endpoints": views}
+
+    @app.delete("/v1/storage/endpoints", status_code=204)
+    async def remove_storage_endpoint(endpoint_url: str = Query(...)) -> Response:
+        require_endpoints().remove(endpoint_url)
+        return Response(status_code=204)
+
+    @app.post("/v1/smoke-tests/gpu")
+    async def gpu_smoke_test(body: GpuSmokeBody) -> StreamingResponse:
+        # Validation and a run already in progress surface here, before the stream opens.
+        if gpu_smoke is None:
+            raise CapabilityError(
+                WORKER_LISTENER_DISABLED,
+                "The GPU smoke test needs the worker listener; it is disabled",
+            )
+        run = gpu_smoke.start(
+            GpuSmokeRequest(
+                storage=s3_config(body.s3.model_dump()),
+                worker_id=body.worker_id,
+                wait_seconds=body.wait_seconds,
+            )
+        )
+
+        async def events() -> AsyncIterator[str]:
+            # Closing the run's stream at once, also on disconnect, is what cancels the run.
+            async with aclosing(run.events()) as stream:
+                async for event in stream:
+                    yield _smoke_sse(event)
+
+        return StreamingResponse(
+            events(), media_type="text/event-stream", headers=_SSE_HEADERS
+        )
+
+    @app.get("/v1/sessions/{session_id}/plans")
+    async def list_plans(session_id: str) -> Any:
+        return await service.plans(session_id)
+
+    @app.get("/v1/sessions/{session_id}/plans/{plan_id}")
+    async def get_plan(session_id: str, plan_id: str) -> Any:
+        return await service.plan(session_id, plan_id)
+
+    return app

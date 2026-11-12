@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "workflow": "deft_mining",
+  "deft_mining": {
+    "selection_policy": {
+      "top_k": 5,
+      "max_samples": 200,
+      "similarity_threshold": 0.5
+    }
+  },
+  "task": "segmentation.semantic.v1",
+  "model": {
+    "candidates": [
+      "segformer",
+      "oneformer"
+    ],
+    "max_candidates": 3
+  },
+  "data": {
+    "proxy": "s3://data/proxy",
+    "mining_pool": "s3://data/mining_pool",
+    "benchmark": "s3://data/benchmark"
+  },
+  "kpi": {
+    "objectives": [
+      {
+        "metric": "miou",
+        "target": 0.9
+      }
+    ],
+    "guards": [
+      {
+        "task": "system",
+        "metric": "latency_ms",
+        "max": 33.3
+      }
+    ]
+  },
+  "deployment": {
+    "device": "jetson-agx-orin",
+    "runtime": "trt",
+    "precision": "int8"
+  },
+  "budget": {
+    "gpu_hours": 10
+  }
+}

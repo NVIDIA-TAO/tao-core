@@ -1,0 +1,35 @@
+# DEFT: the data-gear workflow. Improve one candidate model in a loop on the proxy (validation) set; the
+# KPI & Config checker after every evaluation picks the run's outcome (vocab.Branch): stop, another data-gear
+# revision, or a model-gear revision when the KPI holds and a deployment limit does not.
+id: deft
+version: 1
+title: DEFT loop (data gear)
+description: >-
+  Evaluate on the proxy set and check; then per round: diagnose proxy failures, route them over mining,
+  augmentation and generation, auto-label and verify the new samples, fine-tune, re-evaluate, keep the better
+  checkpoint and check again.
+settings:
+  iterations: {type: integer, minimum: 1, maximum: 20, default: 1, description: "Maximum DEFT rounds"}
+  epochs: {type: integer, minimum: 1, maximum: 100, description: "Training epochs per round; omit to use the model default"}
+  selection_policy: {$type: selection_policy, description: "How mining picks pool samples near the failures"}
+  deployment: {$type: deployment, description: "Where the deployable model runs (the request's deployment block); omit when there is none"}
+required_settings: [selection_policy]
+baseline:
+  - {step: evaluate, id: baseline, role: proxy, stop_at_kpi: false}
+  - {step: check, id: baseline_check, deployment: {$setting: deployment}}
+round:
+  - {step: check_pool, id: reuse, pool: mining_pool}
+  - {step: predict, role: proxy}
+  - {step: analyze, id: gap}
+  - {step: route, policy: {$setting: selection_policy}}
+  - {step: mine, id: select, pool: mining_pool, query: proxy, heldout: [benchmark], policy: {$setting: selection_policy}}
+  - {step: augment, pool: mining_pool}
+  - {step: generate}
+  - {step: auto_label}
+  - {step: verify}
+  - {step: train, data: selection, pool: mining_pool, validate_on: proxy, epochs: {$setting: epochs}}
+  - {step: evaluate, of: candidate, role: proxy, stop_at_kpi: false}
+  - {step: keep_best, id: best}
+  - {step: check, deployment: {$setting: deployment}}
+rounds: {$setting: iterations}
+stops: [target_met, max_rounds, no_gain, no_data_left, needs_review]

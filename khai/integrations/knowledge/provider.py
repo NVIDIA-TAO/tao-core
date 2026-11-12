@@ -1,0 +1,286 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""KnowledgePort over complete published SQLite snapshots and an injected embedder."""
+
+import json
+import sqlite3
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from khai.core.contracts.embeddings import EmbeddingPurpose, EmbeddingRequest, EmbeddingResult
+from khai.core.contracts.knowledge import EvidenceChunk, KnowledgeQuery, KnowledgeRecord, KnowledgeRef
+from khai.core.contracts.knowledge_collections import (
+    CollectionKey,
+    SnapshotKey,
+    SnapshotState,
+    SnapshotStatus,
+)
+from khai.core.errors import (
+    CapabilityError,
+    ConflictError,
+    NotFoundError,
+    ProviderError,
+    ValidationError,
+)
+from khai.integrations.knowledge.index import vector_blob
+from khai.integrations.knowledge.store import canonical
+
+if TYPE_CHECKING:
+    from khai.integrations.knowledge.store import SQLiteRAGStore
+
+
+def _record_key(record: KnowledgeRecord) -> SnapshotKey:
+    ref = record.ref
+    return SnapshotKey(
+        collection=CollectionKey(scope=ref.scope, collection=ref.collection), snapshot=ref.snapshot
+    )
+
+
+def _matching(column: str, values: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    """Column identifiers are implementation constants; every value is a SQL parameter."""
+    return f"{column} IN ({','.join('?' for _ in values)})", values
+
+
+class KnowledgeProvider:
+    """Scoped immutable ingestion and published-only hybrid retrieval.
+
+    Ingestion requires an explicit BUILDING snapshot. This provider does not grant
+    authenticated approval from approved_by text; application composition must bind
+    source/approval policy before it supplies prepared records. User memory, session
+    existence, source downloading and tool authorization remain separate boundaries.
+    """
+
+    def __init__(self, store: "SQLiteRAGStore") -> None:
+        self._store = store
+
+    async def ingest(self, record: KnowledgeRecord) -> KnowledgeRef:
+        """Embed and atomically stage one immutable record and its derived index entry."""
+        if not isinstance(record, KnowledgeRecord):
+            raise ValidationError("invalid_knowledge_record", "Expected a prepared knowledge record")
+        self._store.require_scope(record.ref.scope)
+        if len(record.content) > self._store.config.max_record_characters:
+            raise CapabilityError(
+                "knowledge_record_limit", "Prepared knowledge exceeds configured input limit"
+            )
+        key = _record_key(record)
+
+        def check(connection: sqlite3.Connection) -> bool:
+            if self._existing(connection, record):
+                return True
+            self._require_building(connection, key)
+            return False
+
+        if await self._store._call(check, write=False):
+            return record.ref
+        request = EmbeddingRequest(
+            space=self._store.config.embedding_space,
+            purpose=EmbeddingPurpose.DOCUMENT,
+            texts=(record.content,),
+        )
+        result = await self._store.embedding_port.embed(request)
+        if not isinstance(result, EmbeddingResult):
+            raise ValidationError("invalid_embedding_result", "Expected a typed embedding result")
+        result.require_matches(request)
+
+        def save(connection: sqlite3.Connection) -> KnowledgeRef:
+            if self._existing(connection, record):
+                return record.ref
+            state = self._require_building(connection, key)
+            cursor = connection.execute(
+                "INSERT INTO rag_records(ref,snapshot_key,scope,knowledge_id,source_version,"
+                "task,model,stage,content,payload,vector,space) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    canonical(record.ref),
+                    canonical(key),
+                    canonical(record.ref.scope),
+                    record.ref.knowledge_id,
+                    record.provenance.source_version,
+                    record.task,
+                    record.model,
+                    record.stage,
+                    record.content,
+                    canonical(record),
+                    vector_blob(result.vectors[0]),
+                    result.space.fingerprint,
+                ),
+            )
+            self._store.index.put(connection, key, cursor.lastrowid, record.content)
+            self._store.collections._save_snapshot(
+                connection, replace(state, record_count=state.record_count + 1)
+            )
+            return record.ref
+
+        return await self._store._call(save)
+
+    def _existing(self, connection: sqlite3.Connection, record: KnowledgeRecord) -> bool:
+        row = connection.execute(
+            "SELECT payload FROM rag_records WHERE ref=? AND scope=?",
+            (canonical(record.ref), canonical(self._store.config.scope)),
+        ).fetchone()
+        if row is None:
+            return False
+        if row[0] != canonical(record):
+            raise ConflictError("immutable_retrieval_changed", "An immutable retrieval record changed")
+        return True
+
+    def _require_building(self, connection: sqlite3.Connection, key: SnapshotKey) -> SnapshotState:
+        state = self._store.collections._require_snapshot(connection, key)
+        if state.status is not SnapshotStatus.BUILDING:
+            raise ConflictError("knowledge_snapshot_sealed", "Prepared knowledge snapshot is sealed")
+        if state.spec.embedding_space != self._store.config.embedding_space:
+            raise CapabilityError("embedding_space_mismatch", "Snapshot uses another embedding space")
+        if state.record_count >= state.spec.expected_record_count:
+            raise ConflictError(
+                "knowledge_snapshot_full", "Build already contains its declared record count"
+            )
+        return state
+
+    async def retrieve(self, query: KnowledgeQuery) -> tuple[EvidenceChunk, ...]:
+        """Return scoped ranked evidence, preserving pinned-version and failure semantics."""
+        if not isinstance(query, KnowledgeQuery):
+            raise ValidationError("invalid_knowledge_query", "Expected a scoped knowledge query")
+        self._store.require_scope(query.session.scope)
+        self._require_query_limits(query)
+        failure = None
+        try:
+            return await self._retrieve(query)
+        except ProviderError as error:
+            if not error.info.retryable:
+                raise
+            failure = ProviderError(
+                "retrieval_unavailable", "Knowledge retrieval is temporarily unavailable", retryable=True
+            )
+        raise failure
+
+    def _require_query_limits(self, query: KnowledgeQuery) -> None:
+        config = self._store.config
+        if (
+            len(query.text) > config.max_query_characters
+            or len(query.collections) > config.max_collections_per_query
+            or len(query.snapshots) + len(query.source_versions) > 128
+        ):
+            raise CapabilityError("knowledge_query_limit", "Query exceeds configured search limits")
+
+    async def _retrieve(self, query: KnowledgeQuery) -> tuple[EvidenceChunk, ...]:
+        keys = await self._store._call(lambda connection: self._resolve(connection, query), write=False)
+        if not keys:
+            return ()
+        request = EmbeddingRequest(
+            space=self._store.config.embedding_space, purpose=EmbeddingPurpose.QUERY, texts=(query.text,)
+        )
+        result = await self._store.embedding_port.embed(request)
+        if not isinstance(result, EmbeddingResult):
+            raise ValidationError("invalid_embedding_result", "Expected a typed embedding result")
+        result.require_matches(request)
+
+        def retrieve(connection: sqlite3.Connection) -> tuple[EvidenceChunk, ...]:
+            for key in keys:
+                self._require_published(connection, key)
+            where, parameters = self._selection(connection, keys, query)
+            config = self._store.config
+            rows = connection.execute(
+                "SELECT r.id,r.ref,r.vector,r.space FROM rag_records r "
+                f"WHERE {where} ORDER BY r.ref LIMIT ?",
+                (*parameters, config.max_records_per_query + 1),
+            ).fetchall()
+            if len(rows) > config.max_records_per_query:
+                raise CapabilityError(
+                    "knowledge_search_limit", "Eligible corpus exceeds exact-search limit"
+                )
+            for row in rows:
+                if row["space"] != request.space.fingerprint:
+                    raise CapabilityError(
+                        "embedding_space_mismatch", "Stored index uses another embedding space"
+                    )
+            identifiers = self._store.index.rank(
+                connection,
+                rows=rows,
+                snapshots=keys,
+                where=where,
+                parameters=parameters,
+                text=query.text,
+                vector=result.vectors[0],
+                candidate_limit=max(query.limit, config.candidate_limit),
+                minimum_cosine=config.min_cosine_similarity,
+                limit=query.limit,
+            )
+            if not identifiers:
+                return ()
+            selected, values = _matching("id", identifiers)
+            by_id = {
+                row["id"]: row
+                for row in connection.execute(
+                    f"SELECT id,payload FROM rag_records WHERE scope=? AND {selected}",
+                    (canonical(query.session.scope), *values),
+                ).fetchall()
+            }
+            evidence = tuple(
+                EvidenceChunk(record=KnowledgeRecord.from_dict(json.loads(by_id[identifier]["payload"])))
+                for identifier in identifiers
+            )
+            for item in evidence:
+                query.require_matches(item)
+            return evidence
+
+        return await self._store._call(retrieve, write=False)
+
+    def _resolve(self, connection: sqlite3.Connection, query: KnowledgeQuery) -> tuple[SnapshotKey, ...]:
+        keys = []
+        for name in query.collections:
+            collection = CollectionKey(scope=query.session.scope, collection=name)
+            if query.snapshots:
+                for snapshot in query.snapshots:
+                    key = SnapshotKey(collection=collection, snapshot=snapshot)
+                    state = self._store.collections._get_snapshot(connection, key)
+                    if state is not None and state.status is SnapshotStatus.PUBLISHED:
+                        keys.append(key)
+            else:
+                head = self._store.collections._get_head(connection, collection)
+                if head.current_snapshot is not None:
+                    keys.append(SnapshotKey(collection=collection, snapshot=head.current_snapshot))
+        if query.snapshots and set(query.snapshots) - {key.snapshot for key in keys}:
+            raise NotFoundError(
+                "retrieval_version_unavailable", "Pinned knowledge snapshot is unavailable"
+            )
+        if query.source_versions and not keys:
+            raise NotFoundError("retrieval_version_unavailable", "Pinned source version is unavailable")
+        for key in keys:
+            self._require_published(connection, key)
+        return tuple(keys)
+
+    def _require_published(self, connection: sqlite3.Connection, key: SnapshotKey) -> None:
+        state = self._store.collections._get_snapshot(connection, key)
+        if state is None or state.status is not SnapshotStatus.PUBLISHED:
+            raise NotFoundError(
+                "retrieval_version_unavailable", "Selected knowledge snapshot is unavailable"
+            )
+        if state.spec.embedding_space != self._store.config.embedding_space:
+            raise CapabilityError(
+                "embedding_space_mismatch", "Selected snapshot needs another embedding space"
+            )
+
+    def _selection(
+        self, connection: sqlite3.Connection, keys: tuple[SnapshotKey, ...], query: KnowledgeQuery
+    ) -> tuple[str, tuple]:
+        selection, values = _matching("r.snapshot_key", tuple(canonical(key) for key in keys))
+        predicates = ["r.scope=?", selection]
+        parameters: tuple = (canonical(query.session.scope), *values)
+        if query.source_versions:
+            selection, values = _matching("r.source_version", query.source_versions)
+            predicates.append(selection)
+            parameters += values
+            available = connection.execute(
+                f"SELECT DISTINCT r.source_version FROM rag_records r WHERE {' AND '.join(predicates)}",
+                parameters,
+            ).fetchall()
+            if set(query.source_versions) - {row[0] for row in available}:
+                raise NotFoundError(
+                    "retrieval_version_unavailable", "Pinned source version is unavailable"
+                )
+        for name in ("task", "model", "stage"):
+            value = getattr(query, name)
+            if value is not None:
+                predicates.append(f"r.{name}=?")
+                parameters += (value,)
+        return " AND ".join(predicates), parameters

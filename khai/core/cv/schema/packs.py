@@ -1,0 +1,271 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The khai.cv <-> model pack contract (``khai.cv.pack.v1``): what a pack declares and how KHAI runs it.
+
+A model pack is a directory with ``manifest.json`` (``PackManifest``) and an entry class implementing
+``khai.cv.core.ModelPack``. Every operation is one Job: the host writes a
+``khai.core.cv.container.JobRequest`` whose payload is a ``PackJob`` (``payload_type``
+``khai.core.cv.payloads.OPERATION_TYPE``) into the Job's directory and runs ``khai-op run`` in the Project's
+operation container (contract v2). The job names the operation, checkpoint, configuration, input datasets
+(paths inside the staged inputs), the plan's scoring options and the output directory; the worker writes
+``result.json`` (``PackResult``) and the output manifest there. Scoring is shared per task
+(``khai.cv.tasks.<category>.<name>.evaluation``).
+"""
+
+from typing import Literal, Optional
+
+from pydantic import Field, model_validator
+
+from khai.core.cv.schema.common import Document, Object, Text
+from khai.core.cv.vocab import MODULE_GEAR, Device, Name, Operation, PackRole, PackStatus, SearchMethod
+
+CONTRACT_VERSION = 1
+WORKER_PACKAGE = "khai.cv"  # the worker runtime (model code, tasks, gear-module methods)
+WORKER_MODULE = f"{WORKER_PACKAGE}.core.cli"  # ``python -m <WORKER_MODULE> run|selfcheck ...``
+WORKER_ENTRYPOINT = "khai-op"  # the same worker as a console script
+# ``run --job <JOB_FILE>`` writes ``<output>/<RESULT_FILE>``
+JOB_FILE, RESULT_FILE = ("job.json", "result.json")
+SELFCHECK_CONFIG_FILE = "config.json"  # ``selfcheck --config <file>``
+PACK_MANIFEST_FILE = "manifest.json"  # a pack's ``PackManifest``
+PACK_MODULE_PREFIX = "khai_pack_"  # a loaded pack's unique import name: <prefix><id>_<location digest>
+INFERENCE_SCRIPT = "inference"  # ``khai-op inference``: predict without annotations (scripts/inference.py)
+METHODS_ENTRY_POINT = f"{WORKER_PACKAGE}.methods"  # entry-point group external method packages register under
+# Built-in methods, one package per gear
+GEAR_PACKAGES = {gear: f"{WORKER_PACKAGE}.{gear.value}" for gear in sorted(set(MODULE_GEAR.values()))}
+UNVERSIONED_PACKAGE = (
+    "installed"  # a selfcheck's version of an importable module without distribution metadata
+)
+
+# A prepared dataset (``khai.dataset.v1``): ``annotations.jsonl`` rows plus ``images/`` holding every
+# referenced file.
+DATASET_MANIFEST_FILE = "annotations.jsonl"
+IMAGES_DIR = "images"
+LABEL_MAP_FILE = "label_map.json"
+CITYSCAPES_DIRS = ("leftImg8bit", "gtFine")  # the directories a Cityscapes location has
+COCO_KEYS = frozenset({"images", "annotations", "categories"})  # the top-level keys of a COCO annotation file
+
+
+class OutputFile(Name):
+    """Files a worker operation writes into its job's ``output`` directory (beside ``RESULT_FILE``)."""
+
+    MEASUREMENTS = "measurements.json"  # evaluate / analyze: per-sample measurements
+    GAP_REPORT = "gap_report.json"  # analyze
+    EMBEDDINGS = "embeddings.npy"  # embed: one vector per row
+    SAMPLE_IDS = "sample_ids.json"  # embed: the rows' ids, in vector order
+    SELECTED = "selected.jsonl"  # mine: the chosen pool rows
+    SELECTION = "selection.json"  # mine: the policy and the matches
+    LABELED = "labeled.jsonl"  # pseudo_label
+    TRAINING_ROWS = "training.jsonl"  # the runner's round training set
+    TRAINING_LOG = "training.json"  # train: per-epoch losses
+    CHECKPOINT = "model.pth"  # train
+    TRAINING_STATE = "resume.ckpt"  # train: epoch-boundary training state (optimizer, schedule, epoch)
+    TRACKING = "tracking"  # train: the experiment tracker's directory (an offline W&B run)
+    ONNX = "model.onnx"  # export: the exported graph (a model may write several, e.g. per encoder)
+    EXPORT_METADATA = "export.json"  # export: the exported files, their inputs/outputs and opset
+    PREDICTIONS = "predictions.jsonl"  # infer: one prediction per row
+    ENVIRONMENT = "environment.json"  # the worker's environment facts
+    SELFCHECK = "selfcheck.json"  # ``selfcheck --output``
+    NATIVE = "native"  # the directory of a native (in-process) operation's files
+
+
+# What a pack listing shows of its manifest
+SUMMARY_FIELDS = (
+    "id",
+    "title",
+    "description",
+    "tasks",
+    "data_format",
+    "roles",
+    "operations",
+    "requirements",
+    "runtime",
+    "license",
+    "params",
+    "catalog",
+)
+
+
+class WorkerVerb(Name):
+    """The worker's commands (``khai-op <verb>``); run / idle / check / describe are the operation container's
+    verbs (``khai.core.cv.container``).
+    """
+
+    RUN = "run"
+    IDLE = "idle"
+    CHECK = "check"
+    DESCRIBE = "describe"
+    SELFCHECK = "selfcheck"
+    PROBE = "probe"
+    LIST = "list"
+
+
+# The options of each worker command (``khai-op <verb> --<option> ...``); ``worker_command`` and the worker's
+# parser use it.
+WORKER_OPTIONS = {
+    WorkerVerb.RUN: ("job", "inputs", "outputs"),
+    WorkerVerb.IDLE: ("heartbeat",),
+    WorkerVerb.CHECK: (),
+    WorkerVerb.DESCRIBE: (),
+    WorkerVerb.SELFCHECK: ("pack", "model", "config", "output"),
+    WorkerVerb.PROBE: ("requirements",),
+    WorkerVerb.LIST: (),
+}
+
+
+def worker_command(python: str, verb: WorkerVerb, **options: str) -> list[str]:
+    """``<python> -m <WORKER_MODULE> <verb> --<option> <value> ...`` (option names with ``_`` become
+    ``-``).
+    """
+    verb = WorkerVerb(verb)
+    unknown = set(options) - set(WORKER_OPTIONS[verb])
+    if unknown:
+        raise ValueError(f"khai-op {verb.value} has no option {', '.join(sorted(unknown))}")
+    argv = [python, "-m", WORKER_MODULE, verb.value]
+    for name, value in options.items():
+        argv += [f"--{name.replace('_', '-')}", str(value)]
+    return argv
+
+
+# The standard pack layout every built-in pack (and the template) follows.
+LAYOUT = {
+    PACK_MANIFEST_FILE: "identity, operations, requirements, defaults and configuration schema"
+    " (built-in packs: composed from khai/core/cv/catalog/models/ and cv/config/)",
+    "pack.py": "KHAI entry class used by the core flows",
+    "README.md": "model documentation",
+    "dataloader/": "data processing, dataset classes and transforms",
+    "model/": "network code",
+    "utils/": "helpers shared by the dataloader, model and scripts",
+    "scripts/train.py": "training ability and CLI",
+    "scripts/evaluate.py": "evaluation ability and CLI",
+    "scripts/inference.py": "inference ability and CLI",
+    "scripts/analyze.py": "gap analysis ability and CLI",
+    "scripts/enhance.py": "data enhancement ability (embed, mine, pseudo-label) and CLI",
+}
+
+
+class Requirements(Document):
+    """What a pack's worker needs: a device and the Python modules it imports."""
+
+    device: Device
+    modules: list[str]
+
+
+class ModelMetadata(Document):
+    """Selection facts and worker registration, without runtime defaults or configuration schemas."""
+
+    contract_version: Literal[CONTRACT_VERSION]
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")
+    title: Text
+    data_format: Text
+    operations: list[Operation] = Field(min_length=1)
+    # "pkg.module:Class" or "file.py:Class"
+    entry: str = Field(pattern=r"^[A-Za-z0-9_./]+:[A-Za-z_][A-Za-z0-9_]*$")
+    requirements: Requirements
+    tasks: list[Text] = Field(min_length=1)
+    description: Optional[str] = None
+    family: Optional[Text] = None  # model family for diversity-aware selection
+    variants: Optional[list[str]] = None
+    parameter_count: Optional[int] = Field(default=None, ge=1)  # total parameters, when verified
+    params: Optional[Object] = None  # tunable parameter ranges a plan may use
+    searchable: Optional[list[SearchMethod]] = None  # the NAS search methods this model implements
+    runtime: Optional[Object] = None  # e.g. {"env": "vision", "gpus": {"min": 1}}
+    status: Optional[PackStatus] = None
+    catalog: Optional[list[Object]] = None  # published metrics (dataset, metric, value, variant)
+    roles: Optional[list[PackRole]] = None
+    supports_epochs: Optional[bool] = None  # train() honors the job's per-experiment epochs
+    license: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _no_repeats(self):
+        """``tasks``, ``operations``, ``searchable`` and ``roles`` repeat no entry; ``ValueError`` naming the
+        field.
+        """
+        for field in ("tasks", "operations", "searchable", "roles"):
+            items = getattr(self, field) or []
+            if len(items) != len(set(items)):
+                raise ValueError(f"{field} must not repeat an entry")
+        return self
+
+
+class PackManifest(ModelMetadata):
+    """A worker manifest combining catalog metadata with defaults and schema from ``cv/config``.
+
+    External packs may still provide the complete document as ``manifest.json``.
+    ``tasks`` lists every task one forward pass serves, with the primary task first.
+    """
+
+    defaults: Optional[Object] = None
+    config_schema: Optional[Object] = None
+
+
+class JobData(Document):
+    """A prepared dataset in a Job (``khai.dataset.v1``): the paths of its ``annotations.jsonl`` manifest
+    and of its ``images`` directory.
+    """
+
+    manifest: str
+    images: str
+
+
+class PackJob(Document):
+    """A Job's CV payload (``pack-job.v1``): the operation, model, pack, checkpoint, configuration, input
+    datasets and output directory. The host builds it with the decision values its work uses
+    (``khai.core.cv.resolved``); the worker runs it. Relative ``checkpoint`` and dataset paths resolve
+    against the Job's staged inputs, ``output`` against its outputs. The plan's task scoring options
+    (``scoring.options``) win over the binding's own.
+    """
+
+    contract_version: Literal[CONTRACT_VERSION]
+    operation: Operation
+    model: str
+    pack: str
+    checkpoint: str
+    config: Object
+    output: str
+    dataset: Optional[JobData] = None
+    training: Optional[JobData] = None
+    validation: Optional[JobData] = None
+    pool: Optional[JobData] = None  # mine: candidate rows
+    epochs: Optional[int] = Field(None, ge=1)
+    options: Optional[Object] = None  # resolved decision values, gap options, a component Job's request, ...
+    scoring: Optional[Object] = None  # resolved tolerance / coco and the plan's task scoring options
+    op_key: Optional[str] = None  # the Job's idempotency key (JobRequest.idempotency_key)
+    sealed_grant: Optional[bool] = None  # only a final_benchmark Job may read sealed data
+
+
+class JobUsage(Document):
+    """What one Job used: GPU-seconds (wall time x the GPUs visible to it) and wall seconds."""
+
+    gpu_seconds: float = Field(ge=0)
+    wall_seconds: float = Field(ge=0)
+
+
+class PackResult(Document):
+    """``result.json`` of a succeeded operation, written by the worker into the Job's output directory (file
+    fields are relative to it) and read by the host's Job client.
+    """
+
+    contract_version: Literal[CONTRACT_VERSION]
+    operation: Operation
+    model: str
+    task_profile: str
+    status: Literal["succeeded"]
+    measurements: Optional[str] = None  # file (relative to output) with per-sample task measurements
+    metrics: Optional[dict[str, float]] = None
+    checkpoint: Optional[str] = None  # file produced by training
+    report: Optional[str] = None  # analyze / mine: gap report file
+    embeddings: Optional[str] = None  # embed: .npy matrix, rows in sample_ids order
+    sample_ids: Optional[str] = None  # embed: JSON list of sample ids
+    embedding_space: Optional[str] = None
+    selection: Optional[str] = None  # mine: matches and provenance
+    rows: Optional[str] = None  # mine / pseudo_label: JSONL rows for training
+    count: Optional[int] = Field(None, ge=0)
+    predictions: Optional[str] = None  # infer: JSONL file, one prediction per row
+    exported: Optional[list[str]] = None  # export: the exported model files (relative to output)
+    export_metadata: Optional[str] = None  # export: their metadata file (``OutputFile.EXPORT_METADATA``)
+    tracking: Optional[Object] = None  # train: the experiment tracker's run (provider, mode, run id, directory)
+    log: Optional[list] = None
+    container_contract: Optional[int] = Field(None, ge=1)  # the operation container contract that ran the Job
+    usage: Optional[JobUsage] = None
+    image: Optional[str] = None  # the image digest, when the image knows it

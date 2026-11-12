@@ -1,0 +1,99 @@
+# khai.harness.cv
+
+The host-side CV of KHAI: what the CV agent's loop calls to plan and run each teacher. It decides from numbers and metadata; every operation on data or a model is one Job that khai.cv's `khai-op` runs in the GPU operation container. Contracts, vocabulary, predefined workflows and defaults are khai.core's (`khai.core.cv`). The CV agent, its loop and the khai-cv actions are KHAI-243.
+
+## Install and test
+
+```bash
+python -m pip install -e ".[test]"                    # from the khai/ folder; khai.core.cv installs with it
+python -m pytest tests/harness/cv                     # the suites that run real Jobs skip
+KHAI_OP=<khai.cv environment>/bin/khai-op python -m pytest tests/harness/cv   # every suite, Jobs on CPU
+```
+
+The harness never imports khai.cv: the local backend (`runner/local.py`) runs each Job as a `khai-op` child process, so the khai.cv environment only provides that executable. No GPU is needed; the GPU measure test skips without CUDA.
+
+## Use
+
+The loop's ports, over one `CvContext` (the site's bindings; the registries and defaults default to khai.core's):
+
+```python
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.planner.input_determination import RequestInputDetermination
+from khai.harness.cv.planner.model_catalog import CvModelCatalog
+from khai.harness.cv.planner.model_selection import TeacherSelection
+
+context = CvContext(bindings)
+completion = RequestInputDetermination(context).complete(partial_request)  # .request, .applied
+teacher = TeacherSelection(context).first_teacher(completion.request)
+issues = TeacherSelection(context).teacher_issues(teacher, completion.request)
+models = CvModelCatalog(context).summaries(completion.request["task"][0])
+```
+
+A gear session stages the request's data (`runner.staging`: `stage_datasets`, then `check_datasets` and `check_experiment`) and runs one plan revision (`runner.run_spec.run_revision`) with the Jobs going through an `ExecutionPort` and `JobFiles` (`khai.core.cv.container`): `runner.local.local_ports` for development and tests (a local Job that fails reports its exit code and the last lines of its output, secret-looking values masked; a staging Job that crashed is reported as such, not as a layout problem). A deployment measurement taken on another device than the deployment's (`target.estimated`) does not become the run's `system` metrics, so the deployment guards stay unjudged (`runner.results.deployment_measurement`). The unit of work is Plan revision → Run → Job; the compute Project a revision's Jobs run in is one container per revision (`execution_project_id`), plus one for its sealed final benchmark.
+
+A revision runs one of three gears — `data_gear`, `model_gear`, `hpo_gear` (declared, not built yet) — and in-gear decision points (`check`, `route`) are answered by the run's answerer: the spec's `decisions.answerer` is the agent by default (a step's `ask` request parks on a `decision_requested` event and waits, the coded rule's verdict going only as its recommendation); `policy` answers with the rule directly, for tests and offline runs. The router is registered with the routing kind's request plus `ask` (`router_schemas`). An unanswered decision stops the run with `decision_unanswered` at its `decision_deadline` (`runner.engine.decision_timeout_s`); `Runner.pending_decision` is what a gear session reports so the scheduler can wake the gear agent. Between gears the CV agent decides.
+
+## Layout
+
+```text
+context.py      CvContext: the site's bindings, registries and defaults; no Job handle
+registries/     task, model and workflow registries (from the khai.core catalog); catalog.py: the catalog view
+planner/        before a teacher runs; no Jobs. One module per loop port:
+                model_catalog.py  input_determination.py  model_selection.py
+                and what they stand on: requests.py  feasibility.py  selection.py
+task.py  gears.py  targets.py  defaults.py  extract.py
+                the loop's TaskSpec, PlanSpec revisions and their gears, the targets judged, the
+                site's task defaults, the stage outcome
+loop/           the CV service (the khai-cv actions), its store and session
+recipes.py  execution/  the scripted gear recipes and backends
+data_gear.py    the Data Gear session: stages the data and runs the revision on runner/
+model_gear.py   the Model Gear session: runs the compress workflow on runner/
+gear_session.py what both gear sessions share (records, driver, decisions)
+runner/         one gear session (one gear's run of one teacher); every Job through operations.py
+                staging.py               the request's data staged and checked
+                run_spec.py  check.py   a revision's run spec → step graph → run; the image check
+                workflows/  steps/  decisions/  engine/    by role, then by gear
+                operations.py  local.py  the Job client; the local backend
+                selections.py            every iteration's mined samples joined for training
+                mining.py                the site's mining method (neighbour selector or the model's hybrid mine)
+                results.py  workspace.py  cache.py  compose.py
+```
+
+Tests are in `tests/harness/cv` (shared fixtures in `tests/harness/harness_cv_support.py`).
+
+## Loop ports
+
+| CV agent loop port (KHAI-243) | Implemented by |
+|---|---|
+| `ModelCatalog` | `planner/model_catalog.py`: `CvModelCatalog` |
+| `InputDetermination` | `planner/input_determination.py`: `RequestInputDetermination` |
+| `ModelSelection` | `planner/model_selection.py`: `TeacherSelection` |
+| `DataGear` | `data_gear.py`: `DataGearSessions` over `runner/staging.py` and `runner/run_spec.py` |
+| `ModelGear` | `model_gear.py`: `ModelGearSessions` (the `compress` workflow; its `fit` and `measure_students` steps are not built yet) |
+
+The loop's TaskSpec is the core CV request (`khai.core.cv.schema.Request`): `task.py` completes it with the site's task defaults (`defaults.py`) and then `RequestInputDetermination`, and `gears.py` (`Teachers`) checks and compiles each revision's teacher through `TeacherSelection`.
+
+## Rules
+
+- The planner runs no Job, holds no Job handle and never imports the runner.
+- The runner never imports the planner; every Job goes through `runner/operations.py`.
+- The registries and `context.py` import neither.
+- Nothing imports `khai.cv`, numpy, torch, PIL, scipy or OpenCV.
+- Every tunable value is read from the CV defaults (`khai.core.cv.defaults`), and every host default is read somewhere.
+- Comparisons use `khai.core.cv.vocab` members, not string literals.
+
+`tests/harness/cv/test_cv_contracts.py` checks the imports, that every host default is read, and the comparisons on source.
+
+## Extend
+
+| To add | Change |
+|---|---|
+| A task (for example OD) | khai.core: its task profile, model manifests and workflow config. Nothing here. |
+| A step type | khai.core's step catalog, a builder in `runner/steps/<gear>.py`, and a rule in `runner/decisions/<gear>/` if it decides. |
+| A gear (for example HPO) | `runner/steps/<gear>.py`, `runner/decisions/<gear>/`, a workflow config, and its gear session. |
+| A loop port | One module in `planner/` if it decides before a teacher runs; in `runner/` if it runs Jobs. |
+| An execution backend | An `ExecutionPort` and `JobFiles` beside `runner/local.py`, for example on ENG's compute port. |
+
+## CI
+
+Run the suites locally from `khai/` as shown in [Install and test](#install-and-test). The real-Job suites run only where `KHAI_OP` is set to a khai.cv environment's `khai-op`; otherwise they skip. Commit with `git commit -s` (the pre-commit DCO hook).

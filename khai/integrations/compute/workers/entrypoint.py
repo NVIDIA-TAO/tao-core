@@ -1,0 +1,1787 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Target-side Project container and Job executor; no CV implementation is imported."""
+
+import asyncio
+import logging
+import math
+import os
+import stat
+import threading
+import time
+from collections.abc import Callable, Coroutine, Iterator
+from dataclasses import replace
+from functools import wraps
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+
+from khai.core.contracts.artifacts import ArtifactRef
+from khai.core.contracts.compute_projects import (
+    ProjectHandle,
+    ProjectKey,
+    ProjectSnapshot,
+    ProjectSpec,
+    ProjectState,
+    project_key,
+)
+from khai.core.contracts.jobs import (
+    JobAdmission,
+    JobAdmissionState,
+    JobHandle,
+    JobKey,
+    JobLogs,
+    JobResult,
+    JobSnapshot,
+    JobSpec,
+    JobState,
+    ObjectTransfer,
+    job_handle,
+)
+from khai.core.contracts.scope import AccessScope
+from khai.core.errors import (
+    CapabilityError,
+    ConflictError,
+    ErrorCategory,
+    ErrorInfo,
+    KhaiError,
+    ProviderError,
+    ValidationError,
+)
+from khai.integrations.compute.delivery import error_from_info
+from khai.integrations.compute.journal import JobEntry, JobJournal, utc_now
+from khai.integrations.compute.projects import (
+    ContainerExitEvidence,
+    ProjectEntry,
+    ProjectJournal,
+    project_identity,
+)
+from khai.integrations.compute.workers.accounting import WorkerAccounting
+from khai.integrations.compute.workers.policy import LaunchPolicy
+from khai.integrations.compute.workers.runtime import ContainerObservation, ContainerRuntime
+
+if TYPE_CHECKING:
+    from khai.integrations.compute.workers.transfers import WorkerTransfers
+
+_LOGGER = logging.getLogger(__name__)
+# Worker state is shared with its group so any member who re-runs setup can run the
+# service; setgid keeps journals in that group whoever creates them.
+STATE_DIRECTORY_MODE = 0o2770
+STATE_FILE_MODE = 0o660
+# How often a Job's task checks whether its ended container operation has exited.
+_OPERATION_EXIT_POLL_SECONDS = 0.5
+
+
+def _shared_with_this_account(details: os.stat_result) -> bool:
+    """Whether this account may write the entry and no one outside its owner and group can.
+
+    The standard-library-only installer applies the same rule to the target root.
+    """
+    if details.st_mode & stat.S_IWOTH:
+        return False
+    if details.st_uid == os.getuid():
+        return True
+    in_group = details.st_gid in {os.getegid(), *os.getgroups()}
+    return in_group and bool(details.st_mode & stat.S_IWGRP)
+
+
+# States an operator should look at: the outcome failed or is no longer known.
+_ATTENTION_PROJECT_STATES = frozenset({ProjectState.FAILED, ProjectState.UNKNOWN})
+_ATTENTION_JOB_STATES = frozenset({JobState.FAILED, JobState.UNKNOWN})
+# Docker container IDs are logged in their usual short form.
+_SHORT_CONTAINER_ID = 12
+
+
+def _log_project_change(snapshot: ProjectSnapshot, previous: ProjectState) -> None:
+    """Record a Project state change by identifiers and codes only."""
+    key = snapshot.handle.key
+    _LOGGER.log(
+        logging.WARNING if snapshot.state in _ATTENTION_PROJECT_STATES else logging.INFO,
+        "Project %s/%s: %s -> %s (container=%s stop_reason=%s error=%s)",
+        key.plan_id,
+        key.project_id,
+        previous.value,
+        snapshot.state.value,
+        (snapshot.container_id or "-")[:_SHORT_CONTAINER_ID],
+        snapshot.stop_reason or "-",
+        snapshot.error.code if snapshot.error else "-",
+    )
+
+
+def _log_job_change(snapshot: JobSnapshot, previous: JobState) -> None:
+    """Record a Job state change by identifiers, exit code and error code only."""
+    execution = snapshot.handle.key.execution
+    _LOGGER.log(
+        logging.WARNING if snapshot.state in _ATTENTION_JOB_STATES else logging.INFO,
+        "Job %s/%s/%s/%s: %s -> %s (exit_code=%s error=%s)",
+        execution.plan_id,
+        execution.project_id,
+        execution.run_id,
+        execution.job_id,
+        previous.value,
+        snapshot.state.value,
+        "-" if snapshot.exit_code is None else snapshot.exit_code,
+        snapshot.error.code if snapshot.error else "-",
+    )
+
+
+def _error(
+    code: str, message: str, *, retryable: bool = False, details: dict | None = None
+) -> ErrorInfo:
+    return ErrorInfo(
+        code=code,
+        message=message,
+        category=ErrorCategory.PROVIDER,
+        retryable=retryable,
+        details=details or {},
+    )
+
+
+def _engine_unavailable(error: KhaiError) -> bool:
+    """Recognize engine uncertainty without hiding durable-state or validation faults."""
+    return isinstance(error, ProviderError) and error.code in {
+        "docker_transport_error",
+        "docker_outcome_unknown",
+        "docker_unavailable",
+        "docker_cleanup_pending",
+        "project_cleanup_pending",
+        "container_logs_unavailable",
+    }
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def _settle(operation: Coroutine[Any, Any, _T]) -> _T:
+    """Finish accepted effects and persistence before propagating caller cancellation.
+
+    Cancelling an asyncio waiter cannot cancel a running engine/SQLite thread.
+    Keep its owning operation and lifecycle lock alive until the bounded calls
+    finish, so another command cannot stop a container before a late start.
+    """
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task.exception()  # Retrieve failures even when the caller has departed.
+        raise
+
+
+def _accepted(operation: Callable[_P, Coroutine[Any, Any, _T]]) -> Callable[_P, Coroutine[Any, Any, _T]]:
+    @wraps(operation)
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        return await _settle(operation(*args, **kwargs))
+
+    return wrapped
+
+
+class ExecutionWorker:
+    """Reuse one explicit container for all of a Project's Runs and Jobs.
+
+    One Job executes at a time in a Project container. Closing an idle Project
+    or cancelling the Project stops its container; a Job never restarts/stops
+    it. Job-only cancellation is explicitly unsupported. WorkerService exposes
+    these methods through the configured local or remote worker channel.
+
+    A Job runs up to three phases in order: its pre transfers, its container
+    operation, then its post transfers, each phase only after the previous one
+    succeeded. Transfers run through ``transfers`` in this service, outside the
+    container, but within the Project's lifecycle: the Job is the Project's one
+    active Job throughout and stops with the Project. Transfers are never resumed
+    or started after a worker restart: a Job interrupted in a transfer phase, or
+    whose container operation ends after a restart with post transfers pending,
+    becomes UNKNOWN.
+    """
+
+    def __init__(
+        self,
+        *,
+        scope: AccessScope,
+        target_id: str,
+        state_dir: Path,
+        runtime: ContainerRuntime,
+        launch_policy: LaunchPolicy,
+        max_active_projects: int = 1,
+        stop_timeout_seconds: int = 10,
+        host_disconnect_timeout_seconds: float = 900,
+        clock: Callable[[], float] = time.time,
+        transfers: "WorkerTransfers | None" = None,
+    ) -> None:
+        if not isinstance(scope, AccessScope) or not isinstance(target_id, str) or not target_id.strip():
+            raise ValidationError("invalid_worker_identity", "Worker scope and target are required")
+        if not isinstance(launch_policy, LaunchPolicy):
+            raise ValidationError(
+                "invalid_launch_policy", "An explicit worker launch policy is required"
+            )
+        if type(max_active_projects) is not int or max_active_projects < 1:
+            raise ValidationError("invalid_project_capacity", "Worker Project capacity must be positive")
+        if type(stop_timeout_seconds) is not int or not 1 <= stop_timeout_seconds <= 300:
+            raise ValidationError("invalid_stop_timeout", "Project stop timeout must be 1..300 seconds")
+        if (
+            type(host_disconnect_timeout_seconds) not in (int, float)
+            or not math.isfinite(host_disconnect_timeout_seconds)
+            or host_disconnect_timeout_seconds <= 0
+            or not callable(clock)
+        ):
+            raise ValidationError(
+                "invalid_worker_safeguard", "A finite positive host timeout and clock are required"
+            )
+        if not hasattr(os, "getuid"):
+            raise CapabilityError(
+                "unsupported_execution_worker", "Execution worker requires a Unix target"
+            )
+        self.scope, self.target_id = scope, target_id
+        try:
+            self.state_dir = Path(state_dir)
+        except TypeError:
+            raise ValidationError(
+                "invalid_worker_directory", "Worker state requires an explicit directory"
+            ) from None
+        if not self.state_dir.is_absolute() or "\x00" in str(self.state_dir):
+            raise ValidationError(
+                "invalid_worker_directory", "Worker state requires an absolute directory"
+            )
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True, mode=STATE_DIRECTORY_MODE)
+            details = self.state_dir.lstat()
+        except OSError:
+            raise ProviderError(
+                "worker_directory_unavailable", "Cannot prepare worker state directory"
+            ) from None
+        if not stat.S_ISDIR(details.st_mode) or not _shared_with_this_account(details):
+            raise ValidationError(
+                "unsafe_worker_directory", "Worker state must be writable only by its owner and group"
+            )
+        if details.st_uid == os.getuid():
+            os.chmod(self.state_dir, STATE_DIRECTORY_MODE)
+        journals = {
+            name: (self.state_dir / name).exists()
+            for name in ("jobs.sqlite", "projects.sqlite", "accounting.sqlite")
+        }
+        if any(journals.values()) and not (journals["jobs.sqlite"] and journals["projects.sqlite"]):
+            # Missing identity metadata cannot safely authorize container adoption
+            # or cleanup. Preserve surviving files for explicit operator recovery.
+            raise ProviderError(
+                "worker_state_incomplete", "Restore missing worker identity journals before startup"
+            )
+        self.journal = JobJournal(self.state_dir / "jobs.sqlite")
+        self.projects = ProjectJournal(self.state_dir / "projects.sqlite")
+        self._accounting_error: KhaiError | None = None
+        try:
+            self.accounting = WorkerAccounting(
+                self.state_dir / "accounting.sqlite",
+                existing_history=bool(self.journal.entries() or self.projects.entries()),
+            )
+        except KhaiError as error:
+            # Preserve valid Project/Job journals so startup can stop their owned
+            # containers, even when timing evidence is unavailable.
+            self.accounting = None
+            self._accounting_error = error
+        self._share_state_files()
+        self.clock = clock
+        self.host_disconnect_timeout_seconds = host_disconnect_timeout_seconds
+        self._preparing: dict[str, asyncio.Task] = {}
+        self._pull_threads: dict[str, threading.Thread] = {}
+        self._pull_io_lock = threading.Lock()
+        self._live_pulls = 0
+        self._close_runtime_after_pulls = False
+        self._deferred_close_failed = False
+        self.runtime = runtime
+        self.launch_policy = launch_policy
+        self.transfers = transfers
+        self.max_active_projects = max_active_projects
+        self.stop_timeout_seconds = stop_timeout_seconds
+        self._lock = asyncio.Lock()
+        self._contact_lock = asyncio.Lock()
+        self._guard = None
+        self._tasks: dict[str, asyncio.Task] = {}
+        # Jobs whose task runs a transfer phase now; a Project stop cancels that task.
+        self._transferring: set[str] = set()
+        # Jobs whose container operation exited 0 while their task goes on to post transfers.
+        self._succeeded_operations: set[str] = set()
+        self._streams: dict[str, Iterator[bytes]] = {}
+        self._closing = False
+        self._failed_tasks: set[str] = set()
+        self._cleanup_pending: set[str] = set()
+        self._host_contact_lost = False
+
+    def _share_state_files(self) -> None:
+        """Let the state directory's group write the journals this account owns.
+
+        SQLite creates databases group-read-only (0644 before the umask), and its
+        journal and WAL files copy the database's mode.
+        """
+        try:
+            for path in self.state_dir.iterdir():
+                details = path.lstat()
+                if stat.S_ISREG(details.st_mode) and details.st_uid == os.getuid():
+                    os.chmod(path, STATE_FILE_MODE)
+        except OSError:
+            raise ProviderError(
+                "worker_directory_unavailable", "Cannot share worker state with its group"
+            ) from None
+
+    @_accepted
+    async def start(self) -> None:
+        """Acquire exclusive ownership of this worker state and reconcile interrupted Jobs."""
+        async with self._lock:
+            try:
+                await self._start()
+            except BaseException:
+                if self._guard is not None:
+                    self._guard.close()
+                    self._guard = None
+                raise
+
+    async def _start(self) -> None:
+        import fcntl
+
+        if self._closing:
+            raise ProviderError("worker_unavailable", "A closed worker cannot be restarted")
+        if self._guard is not None:
+            return
+        guard = (self.state_dir / "worker.lock").open("a+b")
+        try:
+            fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            guard.close()
+            raise ConflictError(
+                "worker_already_running", "Another service owns this worker state"
+            ) from error
+        self._guard = guard
+        try:
+            for project in await asyncio.to_thread(self.projects.entries):
+                self._scope(project.handle.key)
+            for entry in await asyncio.to_thread(self.journal.entries):
+                self._scope(entry.handle.key)
+                if (
+                    self.accounting is not None
+                    and entry.start_requested
+                    and entry.spec
+                    and entry.spec.container is not None
+                    and entry.spec.container.resources.gpu_devices
+                ):
+                    try:
+                        await asyncio.to_thread(
+                            self.accounting.require_interval, entry.handle.request_digest
+                        )
+                    except KhaiError as error:
+                        self.accounting = None
+                        self._accounting_error = error
+                if not entry.snapshot.state.terminal and entry.start_requested:
+                    await asyncio.to_thread(self.journal.mark_logs_incomplete, entry.handle)
+        except BaseException:
+            guard.close()
+            self._guard = None
+            raise
+        if self._accounting_error is not None:
+            await self._stop_without_accounting()
+        try:
+            await asyncio.to_thread(self.accounting.tick, self.clock(), recover=True)
+        except KhaiError as error:
+            self.accounting = None
+            self._accounting_error = error
+            await self._stop_without_accounting()
+        # Recover actual Docker state before accepting new operations. Nothing is
+        # re-executed merely because its acknowledgement or output was lost.
+        recovery_failure = None
+        for project in await asyncio.to_thread(self.projects.entries):
+            try:
+                if project.snapshot.state.terminal:
+                    await self._cleanup_container(project)
+                elif project.stop_kind:
+                    await self._stop_project(project.handle, project.stop_kind)
+                else:
+                    await self._get_project(project.handle)
+            except KhaiError as error:
+                # Retry only recognized engine uncertainty. Persistence and
+                # identity failures must not become a successfully started worker.
+                if not _engine_unavailable(error) and recovery_failure is None:
+                    recovery_failure = error
+        try:
+            await self._enforce_safeguards()
+        except KhaiError as error:
+            if error.code != "worker_safeguard_retryable" and recovery_failure is None:
+                recovery_failure = error
+        if recovery_failure is not None:
+            raise recovery_failure
+        projects = await asyncio.to_thread(self.projects.entries)
+        jobs = await asyncio.to_thread(self.journal.entries)
+        _LOGGER.info(
+            "Worker state recovered: %d active Projects, %d unfinished Jobs",
+            sum(not entry.snapshot.state.terminal for entry in projects),
+            sum(not entry.snapshot.state.terminal for entry in jobs),
+        )
+
+    async def _stop_without_accounting(self) -> None:
+        """Fence and stop known owned containers before refusing damaged timing state."""
+        _LOGGER.error(
+            "Worker accounting is unavailable (error=%s); stopping every Project",
+            self._accounting_error.code,
+        )
+        entries = await asyncio.to_thread(self.projects.entries)
+        for entry in entries:
+            if not entry.snapshot.state.terminal:
+                await asyncio.to_thread(self.projects.request_stop, entry.handle, "cancel")
+                await self._project_update(
+                    entry.handle,
+                    ProjectState.STOP_REQUESTED,
+                    stop_reason="accounting_unavailable",
+                    accounting_uncertain=True,
+                )
+        for entry in entries:
+            try:
+                if not entry.snapshot.state.terminal:
+                    await self._stop_project(entry.handle, "cancel")
+                current = await asyncio.to_thread(self.projects.load, entry.handle)
+                if current.snapshot.state.terminal:
+                    await self._cleanup_container(current)
+            except ProviderError:
+                continue  # Durable stop intent survives for the next supervised restart.
+        raise self._accounting_error
+
+    def _scope(self, key: JobKey | ProjectKey) -> None:
+        if (
+            not isinstance(key, (JobKey, ProjectKey))
+            or key.scope != self.scope
+            or key.target_id != self.target_id
+        ):
+            raise ValidationError(
+                "worker_scope_mismatch", "Request does not belong to this worker binding"
+            )
+
+    def _ready(self) -> None:
+        if self._guard is None or self._closing or self._accounting_error is not None:
+            raise ProviderError("worker_unavailable", "Worker service is not accepting commands")
+
+    @staticmethod
+    def _labels(handle: ProjectHandle) -> dict[str, str]:
+        return {"khai.project": project_identity(handle.key), "khai.profile": handle.request_digest}
+
+    def _owned(
+        self, handle: ProjectHandle, observation: ContainerObservation, expected_image: str | None = None
+    ) -> None:
+        if not isinstance(observation, ContainerObservation):
+            raise ProviderError(
+                "invalid_container_observation", "Container runtime returned invalid evidence"
+            )
+        if any(observation.labels.get(k) != v for k, v in self._labels(handle).items()):
+            raise ConflictError(
+                "container_identity_conflict", "Container does not belong to this Project"
+            )
+        if expected_image is not None and observation.image_reference != expected_image:
+            raise ConflictError(
+                "container_image_conflict", "Container image differs from the accepted Project"
+            )
+
+    async def _project_update(
+        self, handle: ProjectHandle, state: ProjectState, **fields
+    ) -> ProjectEntry:
+        previous: list[ProjectState] = []
+
+        def update(old: ProjectEntry) -> ProjectEntry:
+            previous.append(old.snapshot.state)
+            if old.snapshot.state.terminal:
+                return old
+            if old.snapshot.state == state and all(
+                getattr(old.snapshot, key) == value for key, value in {"error": None, **fields}.items()
+            ):
+                return old
+            values = {
+                "state": state,
+                "version": old.snapshot.version + 1,
+                "updated_at": max(utc_now(), old.snapshot.updated_at),
+                "error": None,
+                **fields,
+            }
+            snapshot = replace(old.snapshot, **values)
+            return replace(old, snapshot=snapshot)
+
+        entry = await asyncio.to_thread(self.projects.change, handle, update)
+        if previous and entry.snapshot.state is not previous[-1]:
+            _log_project_change(entry.snapshot, previous[-1])
+        return entry
+
+    async def _job_update(self, handle: JobHandle, state: JobState, **fields) -> JobEntry:
+        previous: list[JobState] = []
+
+        def update(old: JobEntry) -> JobEntry:
+            previous.append(old.snapshot.state)
+            if old.snapshot.state.terminal:
+                return old
+            if old.snapshot.state == state and all(
+                getattr(old.snapshot, key) == value for key, value in {"error": None, **fields}.items()
+            ):
+                return old
+            values = {
+                "state": state,
+                "version": old.snapshot.version + 1,
+                "updated_at": max(utc_now(), old.snapshot.updated_at),
+                "error": None,
+                **fields,
+            }
+            return replace(old, snapshot=replace(old.snapshot, **values))
+
+        entry = await asyncio.to_thread(self.journal.change, handle, update)
+        if previous and entry.snapshot.state is not previous[-1]:
+            _log_job_change(entry.snapshot, previous[-1])
+        return entry
+
+    @_accepted
+    async def prepare_project(self, spec: ProjectSpec) -> ProjectHandle:
+        """Prepare the accepted Project profile without replaying uncertain creation."""
+        if not isinstance(spec, ProjectSpec):
+            raise ValidationError("invalid_project_spec", "Expected a validated ProjectSpec")
+        self._scope(spec.key)
+        self._ready()
+        async with self._lock:
+            return await self._prepare_project(spec)
+
+    async def _prepare_project(self, spec: ProjectSpec) -> ProjectHandle:
+        """Prepare with the lifecycle lock held, including completed-pull handoff."""
+        self._ready()
+        await self._enforce_safeguards()
+        await self._require_fresh_contact()
+        existing = await asyncio.to_thread(self.projects.lookup, spec.key)
+        if existing is None:
+            await asyncio.to_thread(self.launch_policy.validate, spec.container)
+            active = [
+                p
+                for p in await asyncio.to_thread(self.projects.entries)
+                if not p.snapshot.state.terminal
+            ]
+            if len(active) >= self.max_active_projects:
+                raise ConflictError(
+                    "worker_project_capacity", "Close a Project before preparing another"
+                )
+        entry = await asyncio.to_thread(self.projects.reserve, spec)
+        if entry.stop_kind:
+            await self._stop_project(entry.handle, entry.stop_kind)
+            return entry.handle
+        if entry.snapshot.state.terminal:
+            return entry.handle
+        if entry.snapshot.error and entry.snapshot.error.code == "docker_configuration_warning":
+            raise ProviderError(
+                "project_configuration_rejected",
+                "Container configuration was rejected; cancel this Project before replacing it",
+            )
+        if entry.handle.request_digest in self._preparing:
+            return entry.handle
+        if entry.snapshot.state in (ProjectState.READY, ProjectState.RUNNING):
+            await self._get_project(entry.handle)
+            return entry.handle
+        name = "khai-project-" + project_identity(spec.key)[:40]
+        await asyncio.to_thread(self.launch_policy.validate, spec.container)
+        observation = await asyncio.to_thread(self.runtime.inspect_container, name)
+        if observation is None:
+            if entry.snapshot.container_id is not None or entry.create_requested:
+                raise ConflictError(
+                    "project_container_missing",
+                    "Prior container creation is uncertain; do not recreate implicitly",
+                )
+            # Deterministic prerequisite failure must not imply that a
+            # container might have been created. The same Project may be
+            # retried after explicit environment remediation.
+            try:
+                await asyncio.to_thread(self.runtime.check_ready, spec.container)
+            except CapabilityError as error:
+                if error.code != "container_image_missing":
+                    raise
+                self._pull_threads = {
+                    key: thread for key, thread in self._pull_threads.items() if thread.is_alive()
+                }
+                if len(set(self._pull_threads) | set(self._preparing)) >= self.max_active_projects:
+                    raise ProviderError(
+                        "image_pull_busy", "Wait for the previous image pull to finish", retryable=True
+                    )
+                await self._project_update(entry.handle, ProjectState.PULLING)
+                task = asyncio.create_task(self._pull_and_prepare(spec, entry.handle))
+                self._preparing[entry.handle.request_digest] = task
+                return entry.handle
+            await self._require_fresh_contact()
+            await asyncio.to_thread(
+                self.projects.change, entry.handle, lambda e: replace(e, create_requested=True)
+            )
+            try:
+                container_id = await asyncio.to_thread(
+                    self.runtime.create_container,
+                    self.launch_policy.mounted(spec.container),
+                    name,
+                    self._labels(entry.handle),
+                )
+            except ProviderError as error:
+                if error.code == "docker_api_rejected":
+                    await self._project_update(
+                        entry.handle,
+                        ProjectState.FAILED,
+                        error=_error("container_create_rejected", "Docker rejected container creation"),
+                    )
+                elif error.code == "docker_configuration_warning":
+                    await self._project_update(
+                        entry.handle,
+                        ProjectState.UNKNOWN,
+                        error=_error(error.code, "Container configuration was rejected"),
+                    )
+                raise
+            await self._project_update(entry.handle, ProjectState.STARTING, container_id=container_id)
+            # Labels describe requested settings, not whether the engine
+            # honored them. Persist positive warning-free creation evidence
+            # before any startup attempt, including after service recovery.
+            await asyncio.to_thread(
+                self.projects.change, entry.handle, lambda e: replace(e, create_verified=True)
+            )
+            observation = await asyncio.to_thread(self.runtime.inspect_container, container_id)
+        if observation is None:
+            raise ProviderError(
+                "project_container_unknown", "Created Project container is not observable"
+            )
+        self._owned(entry.handle, observation, spec.container.image)
+        current = await asyncio.to_thread(self.projects.load, entry.handle)
+        if not current.create_verified:
+            await self._project_update(entry.handle, ProjectState.UNKNOWN)
+            raise ConflictError(
+                "project_configuration_unverified",
+                "Container creation was not confirmed; cancel the Project before replacing it",
+            )
+        if not observation.running:
+            if current.start_requested:
+                await self._project_update(entry.handle, ProjectState.UNKNOWN)
+                raise ConflictError(
+                    "project_start_uncertain",
+                    "Prior startup may have executed; no implicit restart is allowed",
+                )
+            # A recovered, positively created container may never have
+            # started. Recheck before first startup intent as prerequisites
+            # can have changed since creation or service recovery.
+            await asyncio.to_thread(self.runtime.check_ready, spec.container)
+            await self._project_update(
+                entry.handle, ProjectState.STARTING, container_id=observation.container_id
+            )
+            await self._require_fresh_contact()
+            await asyncio.to_thread(
+                self.projects.change, entry.handle, lambda e: replace(e, start_requested=True)
+            )
+            await asyncio.to_thread(self.runtime.start_container, observation.container_id)
+            observation = await asyncio.to_thread(
+                self.runtime.inspect_container, observation.container_id
+            )
+        if observation is None or not observation.running:
+            raise ProviderError(
+                "project_startup_exited",
+                "Configured startup command did not keep the container alive",
+            )
+        self._owned(entry.handle, observation, spec.container.image)
+        await self._project_update(
+            entry.handle, ProjectState.READY, container_id=observation.container_id
+        )
+        await asyncio.to_thread(
+            self.projects.change, entry.handle, lambda e: replace(e, start_requested=True)
+        )
+        return entry.handle
+
+    async def lookup_project(self, key: ProjectKey) -> ProjectHandle | None:
+        """Find the accepted Project handle for the configured worker scope."""
+        self._scope(key)
+        self._ready()
+        return await asyncio.to_thread(self.projects.lookup, key)
+
+    @_accepted
+    async def get_project(self, handle: ProjectHandle) -> ProjectSnapshot:
+        """Reconcile and return a Project snapshot from durable and engine evidence."""
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        async with self._lock:
+            self._ready()
+            return await self._get_project(handle)
+
+    async def _pull_image(self, spec: ProjectSpec, handle: ProjectHandle) -> None:
+        """Own bounded image-only I/O independently of asyncio's shutdown executor.
+
+        SDK pulls cannot promise physical cancellation. A cancelled waiter can
+        leave a daemon download finishing in Docker's cache, but never creates
+        or starts a container. Live threads retain their capacity slot.
+        """
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+
+        def complete(error: Exception | None) -> None:
+            if not done.done():
+                if error is None:
+                    done.set_result(None)
+                else:
+                    done.set_exception(error)
+
+        def pull() -> None:
+            error = None
+            try:
+                self.runtime.pull_image(spec.container)
+            except Exception as failure:
+                error = failure
+            finally:
+                with self._pull_io_lock:
+                    self._live_pulls -= 1
+                    close_runtime = self._live_pulls == 0 and self._close_runtime_after_pulls
+                if close_runtime:
+                    try:
+                        self.runtime.close()
+                    except Exception:
+                        self._deferred_close_failed = True
+                        _LOGGER.warning("Deferred Docker client cleanup failed")
+            try:
+                loop.call_soon_threadsafe(complete, error)
+            except RuntimeError:
+                pass  # Event loop is closed; only the image-cache operation remains.
+
+        thread = threading.Thread(target=pull, name="khai-image-pull", daemon=True)
+        self._pull_threads[handle.request_digest] = thread
+        with self._pull_io_lock:
+            self._live_pulls += 1
+        try:
+            thread.start()
+        except Exception:
+            with self._pull_io_lock:
+                self._live_pulls -= 1
+            raise
+        await done
+
+    async def _pull_and_prepare(self, spec: ProjectSpec, handle: ProjectHandle) -> None:
+        """Download outside the lifecycle lock; handoff and failure recording stay atomic."""
+        pull_failure = None
+        try:
+            try:
+                await self._pull_image(spec, handle)
+            except Exception as failure:
+                pull_failure = failure
+            async with self._lock:
+                self._preparing.pop(handle.request_digest, None)
+                try:
+                    if pull_failure is not None:
+                        raise pull_failure
+                    await self._prepare_project(spec)
+                except Exception as failure:
+                    current = await asyncio.to_thread(self.projects.load, handle)
+                    if not current.stop_kind and not current.snapshot.state.terminal:
+                        uncertain = current.create_requested
+                        cause = failure.code if isinstance(failure, KhaiError) else "unexpected_failure"
+                        retryable = not uncertain and cause not in {
+                            "image_digest_mismatch",
+                            "unsupported_image_os",
+                            "docker_configuration_error",
+                        }
+                        await self._project_update(
+                            handle,
+                            ProjectState.UNKNOWN if uncertain else ProjectState.PULLING,
+                            error=_error(
+                                "project_preparation_uncertain" if uncertain else "image_pull_failed",
+                                "Project preparation requires reconciliation"
+                                if uncertain
+                                else "Project preparation failed before container creation",
+                                retryable=retryable,
+                                details={"cause_code": cause},
+                            ),
+                        )
+        finally:
+            async with self._lock:
+                if self._preparing.get(handle.request_digest) is asyncio.current_task():
+                    self._preparing.pop(handle.request_digest, None)
+
+    async def _get_project(self, handle: ProjectHandle) -> ProjectSnapshot:
+        entry = await asyncio.to_thread(self.projects.load, handle)
+        if entry.snapshot.state.terminal:
+            # Status reads remain available while the periodic cleanup retries.
+            return entry.snapshot
+        if entry.stop_kind:
+            try:
+                return await self._stop_project(handle, entry.stop_kind)
+            except KhaiError as error:
+                if not _engine_unavailable(error):
+                    raise
+                return (await self._stop_pending(handle, error.code)).snapshot
+        if handle.request_digest in self._preparing or (
+            entry.snapshot.state is ProjectState.PULLING and not entry.create_requested
+        ):
+            return entry.snapshot
+        if entry.snapshot.error and entry.snapshot.error.code == "docker_configuration_warning":
+            return entry.snapshot
+        observation = await asyncio.to_thread(
+            self.runtime.inspect_container,
+            entry.snapshot.container_id or "khai-project-" + project_identity(handle.key)[:40],
+        )
+        if observation is not None:
+            self._owned(handle, observation, entry.spec.container.image if entry.spec else None)
+        if entry.start_requested and (observation is None or not observation.running):
+            for job in await self._project_jobs(handle.key):
+                if not job.snapshot.state.terminal:
+                    await self._get_job(job.handle)
+                    await self._finish_accounting(job.handle, uncertain=True)
+            await self._account_project(handle)
+            if observation is not None:
+                await self._capture_exit(entry, observation)
+            failed = await self._project_update(
+                handle,
+                ProjectState.FAILED,
+                stop_reason="container_failed",
+                error=_error(
+                    "project_container_exited",
+                    "Project container exited or disappeared",
+                    details={}
+                    if observation is None
+                    else {
+                        "exit_code": observation.exit_code,
+                        "oom_killed": observation.oom_killed,
+                    },
+                ),
+            )
+            await self._cleanup_container(failed)
+            return failed.snapshot
+        if observation is None or not observation.running or not entry.create_verified:
+            return (await self._project_update(handle, ProjectState.UNKNOWN)).snapshot
+        active = False
+        for job in await self._project_jobs(handle.key):
+            state = (await self._get_job(job.handle)).state
+            active = active or not state.terminal
+        await self._account_project(handle)
+        ready = await self._project_update(
+            handle,
+            ProjectState.RUNNING if active else ProjectState.READY,
+            container_id=observation.container_id,
+        )
+        await asyncio.to_thread(self.projects.change, handle, lambda e: replace(e, start_requested=True))
+        return ready.snapshot
+
+    async def _capture_exit(self, entry: ProjectEntry, observation: ContainerObservation) -> None:
+        """Save bounded protected diagnostics before removing engine evidence."""
+        if entry.exit_evidence is not None or observation.running:
+            return
+        data, collected = b"", False
+        reader = getattr(self.runtime, "container_logs", None)
+        if reader is not None:
+            try:
+                data = await asyncio.to_thread(
+                    reader, observation.container_id, tail=100, max_bytes=65536
+                )
+                if type(data) is not bytes or len(data) > 65536:
+                    raise ProviderError(
+                        "invalid_container_logs", "Container diagnostics exceed their limit"
+                    )
+                collected = True
+            except ProviderError:
+                data = b""  # Preserve exit facts when the log driver is unavailable or invalid.
+        evidence = ContainerExitEvidence(
+            exit_code=observation.exit_code,
+            oom_killed=observation.oom_killed,
+            engine_error=observation.error,
+            log_tail=data,
+            logs_collected=collected,
+        )
+        await asyncio.to_thread(
+            self.projects.change,
+            entry.handle,
+            lambda old: replace(old, exit_evidence=old.exit_evidence or evidence),
+        )
+
+    async def _cleanup_container(self, entry: ProjectEntry) -> None:
+        """Remove only this journal's stopped container, after preserving Job evidence."""
+        self._cleanup_pending.add(entry.handle.request_digest)
+        observation = await asyncio.to_thread(
+            self.runtime.inspect_container,
+            entry.snapshot.container_id or "khai-project-" + project_identity(entry.handle.key)[:40],
+        )
+        if observation is None:
+            self._cleanup_pending.discard(entry.handle.request_digest)
+            return
+        self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
+        if observation.running:
+            # A terminal durable record must never leave a revived orphan running.
+            await asyncio.to_thread(
+                self.runtime.stop_container, observation.container_id, self.stop_timeout_seconds
+            )
+            observation = await asyncio.to_thread(
+                self.runtime.inspect_container, observation.container_id
+            )
+            if observation is None:
+                self._cleanup_pending.discard(entry.handle.request_digest)
+                return
+            self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
+            if observation.running:
+                raise ProviderError("project_cleanup_pending", "Owned stale container has not stopped")
+        await self._capture_exit(entry, observation)
+        await asyncio.to_thread(self.runtime.remove_container, observation.container_id)
+        self._cleanup_pending.discard(entry.handle.request_digest)
+
+    async def _project_jobs(self, key: ProjectKey) -> list[JobEntry]:
+        return [
+            e for e in await asyncio.to_thread(self.journal.entries) if project_key(e.handle.key) == key
+        ]
+
+    @_accepted
+    async def close_project(self, handle: ProjectHandle) -> ProjectSnapshot:
+        """Close an idle Project and preserve its execution evidence."""
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        async with self._lock:
+            self._ready()
+            for entry in await self._project_jobs(handle.key):
+                if not (await self._get_job(entry.handle)).state.terminal:
+                    raise ConflictError(
+                        "project_has_active_job",
+                        "Project has an active or uncertain Job; cancel explicitly",
+                    )
+            await asyncio.to_thread(self.projects.request_stop, handle, "close")
+            return await self._stop_project(handle, "close")
+
+    @_accepted
+    async def cancel_project(self, handle: ProjectHandle) -> ProjectSnapshot:
+        """Persist Project stop intent and stop its owned container."""
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        async with self._lock:
+            self._ready()
+            await asyncio.to_thread(self.projects.request_stop, handle, "cancel")
+            return await self._stop_project(handle, "cancel")
+
+    async def _stop_pending(self, handle: ProjectHandle, cause: str) -> ProjectEntry:
+        """Expose safe stop diagnostics without claiming terminal confirmation."""
+        return await self._project_update(
+            handle,
+            ProjectState.STOP_REQUESTED,
+            error=_error(
+                "stop_confirmation_pending",
+                "Container stop still requires confirmation",
+                retryable=True,
+                details={"cause_code": cause},
+            ),
+        )
+
+    async def _stop_project(self, handle: ProjectHandle, kind: str) -> ProjectSnapshot:
+        entry = await asyncio.to_thread(self.projects.load, handle)
+        if entry.snapshot.state.terminal:
+            await self._cleanup_container(entry)
+            return entry.snapshot
+        kind = entry.stop_kind or kind
+        await self._project_update(handle, ProjectState.STOP_REQUESTED, error=entry.snapshot.error)
+        jobs = await self._project_jobs(handle.key)
+        persistence_failure = None
+        for job in jobs:
+            if not job.snapshot.state.terminal:
+                # Preserve a racing completed outcome before issuing a container stop.
+                try:
+                    await self._get_job(job.handle)
+                except ProviderError as error:
+                    # _get_job already normalizes unavailable exec observations.
+                    # Retain durable failures while still stopping the container.
+                    persistence_failure = persistence_failure or error
+                # Persist which unfinished operations the upcoming stop targets.
+                # A delayed engine stop must retain the same cancellation meaning
+                # when its nonzero completion is observed by a later GET.
+                try:
+                    await asyncio.to_thread(self.journal.request_cancel, job.handle)
+                except ProviderError as error:
+                    persistence_failure = persistence_failure or error
+        observation = await asyncio.to_thread(
+            self.runtime.inspect_container,
+            entry.snapshot.container_id or "khai-project-" + project_identity(handle.key)[:40],
+        )
+        if observation is not None:
+            self._owned(handle, observation, entry.spec.container.image if entry.spec else None)
+            if observation.running:
+                await asyncio.to_thread(
+                    self.runtime.stop_container, observation.container_id, self.stop_timeout_seconds
+                )
+            confirmed = await asyncio.to_thread(self.runtime.inspect_container, observation.container_id)
+            if confirmed is not None:
+                self._owned(handle, confirmed, entry.spec.container.image if entry.spec else None)
+                if confirmed.running:
+                    if persistence_failure is not None:
+                        raise persistence_failure
+                    return (await self._stop_pending(handle, "container_still_running")).snapshot
+        if persistence_failure is not None:
+            # Preserve engine completion evidence for recovery; no fabricated
+            # terminal receipt or cleanup after a failed durable write.
+            raise persistence_failure
+        for job in await self._project_jobs(handle.key):
+            if not job.snapshot.state.terminal:
+                await asyncio.to_thread(self.journal.request_cancel, job.handle)
+                if job.handle.request_digest in self._transferring:
+                    # The transfers run in this service: cancelling their task stops them.
+                    # Objects already stored stay stored.
+                    transfer = self._tasks.get(job.handle.request_digest)
+                    if transfer is not None and transfer is not asyncio.current_task():
+                        transfer.cancel()
+                    await self._job_update(job.handle, JobState.CANCELLED, cancel_requested=True)
+                    continue
+                if job.exec_id and job.start_acknowledged:
+                    try:
+                        final = await asyncio.to_thread(self.runtime.inspect_exec, job.exec_id)
+                    except ProviderError:
+                        final = None
+                    if final is not None and final.container_id != job.snapshot.container_id:
+                        raise ConflictError(
+                            "exec_identity_conflict", "Engine operation belongs to another container"
+                        )
+                    exited = final is not None and not final.running and final.exit_code is not None
+                    # Post transfers that never ran leave a successful operation's Job cancelled.
+                    post_transfers = job.spec is not None and job.spec.post_transfers
+                    if exited and final.exit_code == 0 and not post_transfers:
+                        await self._job_update(job.handle, JobState.SUCCEEDED, exit_code=0)
+                        continue
+                    if exited:
+                        await self._job_update(
+                            job.handle,
+                            JobState.CANCELLED,
+                            cancel_requested=True,
+                            exit_code=final.exit_code,
+                        )
+                        continue
+                if not job.start_requested and job.exec_id is None:
+                    # The lifecycle lock excludes launch and transfer phases; durable state
+                    # proves no operation-start attempt occurred before this stop.
+                    await self._job_update(job.handle, JobState.CANCELLED, cancel_requested=True)
+                else:
+                    # A stopped container proves no further work is running,
+                    # not how an unobserved operation actually finished.
+                    await self._job_update(
+                        job.handle,
+                        JobState.UNKNOWN,
+                        cancel_requested=True,
+                        error=_error("job_completion_unknown", "Job completion evidence is unavailable"),
+                    )
+        for job in await self._project_jobs(handle.key):
+            await self._finish_accounting(job.handle, uncertain=not job.snapshot.state.terminal)
+        await self._account_project(handle)
+        terminal = ProjectState.CANCELLED if kind == "cancel" else ProjectState.CLOSED
+        completed = await self._project_update(handle, terminal)
+        task = self._preparing.get(handle.request_digest)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        await self._cleanup_container(completed)
+        return completed.snapshot
+
+    @_accepted
+    async def submit(self, spec: JobSpec) -> JobHandle:
+        """Admit a Job once after validating Project readiness and launch policy."""
+        if not isinstance(spec, JobSpec):
+            raise ValidationError("invalid_job_spec", "Expected a validated JobSpec")
+        self._scope(spec.key)
+        self._ready()
+        async with self._lock:
+            self._ready()
+            known = await asyncio.to_thread(self.journal.worker_admission, job_handle(spec))
+            if known is not None:
+                return self._admitted_handle(known)
+            try:
+                owner = await self._validate_submission(spec)
+            except KhaiError as error:
+                permanent = error.code in {
+                    "project_profile_mismatch",
+                    "project_stopping",
+                    "image_not_allowed",
+                    "unsafe_mount_source",
+                    "mount_source_not_allowed",
+                    "unsupported_docker_option",
+                    "invalid_docker_option",
+                    "invalid_container_request",
+                    "transfers_unsupported",
+                    "data_dir_not_configured",
+                    "worker_path_not_allowed",
+                    "duplicate_transfer_destination",
+                    "invalid_object_url",
+                }
+                if not permanent:
+                    # Validation failed before reservation/launch. Unrelated
+                    # storage, engine and readiness faults cannot tombstone a Job.
+                    raise error_from_info(
+                        replace(
+                            error.info,
+                            details={"request_admission": "not_dispatched"},
+                            retryable=True,
+                        )
+                    ) from None
+                decision = await self._reject_submission(spec, error.info)
+                return self._admitted_handle(decision)
+            entry = await asyncio.to_thread(self.journal.reserve, spec)
+            execution = spec.key.execution
+            _LOGGER.info(
+                "Job %s/%s/%s/%s: accepted",
+                execution.plan_id,
+                execution.project_id,
+                execution.run_id,
+                execution.job_id,
+            )
+            task = asyncio.create_task(self._run(entry.handle, owner, spec))
+            self._tasks[entry.handle.request_digest] = task
+            task.add_done_callback(
+                lambda completed: self._task_done(entry.handle.request_digest, completed)
+            )
+            return entry.handle
+
+    @staticmethod
+    def _admitted_handle(decision: JobAdmission) -> JobHandle:
+        if decision.state is JobAdmissionState.REJECTED:
+            raise error_from_info(decision.error)
+        return decision.handle
+
+    async def _validate_submission(self, spec: JobSpec) -> ProjectHandle:
+        """Check admission under the lifecycle lock before reserving the Job."""
+        owner = await asyncio.to_thread(self.projects.lookup, project_key(spec.key))
+        if owner is None:
+            raise ConflictError("project_not_prepared", "Prepare the Project before submitting Jobs")
+        project = await asyncio.to_thread(self.projects.load, owner)
+        if project.stop_kind or project.snapshot.state.terminal:
+            raise ConflictError("project_stopping", "Project no longer accepts Jobs")
+        await self._enforce_safeguards()
+        current = await self._get_project(owner)
+        if current.state is ProjectState.RUNNING:
+            raise ConflictError("project_job_busy", "Only one active Job is permitted per Project")
+        if current.state is not ProjectState.READY:
+            raise ConflictError("project_not_ready", "Project container is not running")
+        if spec.container is not None:
+            self._check_profile(spec, project.spec)
+        if spec.transfers:
+            self._check_transfers(spec)
+        for prior in await self._project_jobs(owner.key):
+            if not (await self._get_job(prior.handle)).state.terminal:
+                raise ConflictError("project_job_busy", "Only one active Job is permitted per Project")
+        if spec.container is not None:
+            await asyncio.to_thread(self.launch_policy.validate, spec.container)
+        await self._require_fresh_contact()
+        return owner
+
+    def _check_transfers(self, spec: JobSpec) -> None:
+        if self.transfers is None:
+            raise CapabilityError("transfers_unsupported", "This worker cannot run transfer Jobs")
+        self.transfers.check(spec)
+
+    @staticmethod
+    def _check_profile(spec: JobSpec, project: ProjectSpec) -> None:
+        profile = project.container
+        if (
+            spec.container.image,
+            spec.container.mounts,
+            spec.container.data_dir_mount,
+            spec.container.resources,
+            spec.container.docker_options,
+        ) != (
+            profile.image,
+            profile.mounts,
+            profile.data_dir_mount,
+            profile.resources,
+            profile.docker_options,
+        ):
+            raise ConflictError(
+                "project_profile_mismatch",
+                "Job image, mounts, resources and Docker options must match its Project",
+            )
+
+    async def _reject_submission(self, spec: JobSpec, error: ErrorInfo) -> JobAdmission:
+        """Persist a rejection while this worker still owns the lifecycle lock."""
+        self._ready()
+        decision = await asyncio.to_thread(
+            self.journal.reject_worker_submission,
+            spec,
+            replace(error, details={**error.details, "job_admission": "rejected"}),
+        )
+        if decision.state is JobAdmissionState.REJECTED:
+            execution = spec.key.execution
+            _LOGGER.warning(
+                "Job %s/%s/%s/%s: refused (error=%s)",
+                execution.plan_id,
+                execution.project_id,
+                execution.run_id,
+                execution.job_id,
+                decision.error.code,
+            )
+        return decision
+
+    @_accepted
+    async def reject_submission(self, spec: JobSpec, error: ErrorInfo) -> JobAdmission:
+        """Durably refuse a transport admission, preserving any prior acceptance."""
+        if not isinstance(spec, JobSpec) or not isinstance(error, ErrorInfo):
+            raise ValidationError(
+                "invalid_job_rejection", "A validated JobSpec and ErrorInfo are required"
+            )
+        self._scope(spec.key)
+        self._ready()
+        async with self._lock:
+            return await self._reject_submission(spec, error)
+
+    @_accepted
+    async def admission(self, handle: JobHandle) -> JobAdmission | None:
+        """Read exact accepted/rejected evidence; missing state does not reject in-flight work."""
+        if not isinstance(handle, JobHandle):
+            raise ValidationError("invalid_job_handle", "Expected a validated JobHandle")
+        self._scope(handle.key)
+        self._ready()
+        async with self._lock:
+            self._ready()
+            return await asyncio.to_thread(self.journal.worker_admission, handle)
+
+    def _task_done(self, digest: str, task: asyncio.Task) -> None:
+        self._tasks.pop(digest, None)
+        self._transferring.discard(digest)
+        self._succeeded_operations.discard(digest)
+        if not task.cancelled() and task.exception() is not None:
+            self._failed_tasks.add(digest)
+
+    async def _launch(self, handle: JobHandle, owner: ProjectHandle) -> Iterator[bytes] | None:
+        async with self._lock:
+            entry = await asyncio.to_thread(self.journal.load, handle)
+            project = await asyncio.to_thread(self.projects.load, owner)
+            if entry.snapshot.state.terminal or project.stop_kind or self._closing:
+                return None
+            if project.snapshot.state.terminal:
+                await self._job_update(
+                    handle,
+                    JobState.FAILED,
+                    error=_error("project_terminal", "Project ended before Job launch"),
+                )
+                return None
+            try:
+                await asyncio.to_thread(self.launch_policy.validate, entry.spec.container)
+            except ValidationError as error:
+                # Admission is already durable; a newly disallowed launch fails
+                # this accepted Job without creating an exec or changing its receipt.
+                await self._job_update(handle, JobState.FAILED, error=error.info)
+                return None
+            container_id = project.snapshot.container_id
+            # A Job that ran pre transfers is RUNNING already; it never goes back to STARTING.
+            launching = (
+                JobState.RUNNING if entry.snapshot.state is JobState.RUNNING else JobState.STARTING
+            )
+            await self._job_update(handle, launching, container_id=container_id)
+            exec_id = await asyncio.to_thread(
+                self.runtime.create_exec, container_id, entry.spec.container
+            )
+            if entry.spec.container.resources.gpu_devices:
+                now, _, _ = await asyncio.to_thread(self.accounting.tick, self.clock())
+                await asyncio.to_thread(
+                    self.accounting.begin, handle.request_digest, project_identity(owner.key), now
+                )
+            await asyncio.to_thread(
+                self.journal.change,
+                handle,
+                lambda e: replace(e, exec_id=exec_id, start_requested=True),
+            )
+            stream = await asyncio.to_thread(self.runtime.start_exec, exec_id)
+            self._streams[handle.request_digest] = stream
+            await asyncio.to_thread(
+                self.journal.change, handle, lambda e: replace(e, start_acknowledged=True)
+            )
+            await self._job_update(handle, JobState.RUNNING)
+            await self._project_update(owner, ProjectState.RUNNING)
+        return stream
+
+    async def _execute(self, handle: JobHandle, owner: ProjectHandle) -> None:
+        try:
+            stream = await _settle(self._launch(handle, owner))
+            if stream is None:
+                return
+            await _settle(asyncio.to_thread(self._consume, handle, stream))
+            async with self._lock:
+                await self._get_job(handle)
+                await self._get_project(owner)
+        except asyncio.CancelledError:
+            await asyncio.to_thread(self.journal.mark_logs_incomplete, handle)
+            raise
+        except Exception:
+            # Raw engine errors and command output are never diagnostics. Even
+            # unexpected failure may follow an external effect; retain uncertainty.
+            await asyncio.to_thread(self.journal.mark_logs_incomplete, handle)
+            async with self._lock:
+                entry = await asyncio.to_thread(self.journal.load, handle)
+                if not entry.snapshot.state.terminal:
+                    await self._job_update(
+                        handle,
+                        JobState.UNKNOWN,
+                        error=_error("job_execution_uncertain", "Job execution requires reconciliation"),
+                    )
+        finally:
+            stream = self._streams.pop(handle.request_digest, None)
+            if stream is not None and hasattr(stream, "close"):
+                await asyncio.to_thread(stream.close)
+
+    async def _run(self, handle: JobHandle, owner: ProjectHandle, spec: JobSpec) -> None:
+        """Run a Job's phases in order: pre transfers, its container operation, post transfers.
+
+        A phase starts only after the previous one succeeded. The container operation ends the
+        Job itself (see ``_get_job``) unless post transfers follow it; otherwise the last
+        transfer phase records the Job's success.
+        """
+        if spec.pre_transfers and not await self._transfer(handle, owner, spec.pre_transfers):
+            return
+        if spec.container is not None:
+            await self._execute(handle, owner)
+            if not spec.post_transfers or not await self._operation_succeeded(handle):
+                return
+        if spec.post_transfers and not await self._transfer(handle, owner, spec.post_transfers):
+            return
+        await _settle(self._succeed(handle, owner))
+
+    async def _operation_succeeded(self, handle: JobHandle) -> bool:
+        """Whether the Job's container operation exited 0, waiting while it still runs."""
+        try:
+            while True:
+                async with self._lock:
+                    snapshot = await self._get_job(handle)
+                    launched = (await asyncio.to_thread(self.journal.load, handle)).exec_id is not None
+                if handle.request_digest in self._succeeded_operations:
+                    return True
+                if not launched or self._closing or snapshot.state is not JobState.RUNNING:
+                    return False
+                await asyncio.sleep(_OPERATION_EXIT_POLL_SECONDS)
+        except Exception:
+            async with self._lock:
+                entry = await asyncio.to_thread(self.journal.load, handle)
+                if not entry.snapshot.state.terminal:
+                    await self._job_update(
+                        handle,
+                        JobState.UNKNOWN,
+                        error=_error("job_execution_uncertain", "Job execution requires reconciliation"),
+                    )
+            return False
+
+    async def _transfer(
+        self, handle: JobHandle, owner: ProjectHandle, transfers: tuple[ObjectTransfer, ...]
+    ) -> bool:
+        """Run one transfer phase of a Job; whether every transfer of it succeeded.
+
+        A failed transfer fails the Job. Cancellation (a Project stop or worker shutdown)
+        propagates: the stop has recorded the outcome already, and one left unrecorded becomes
+        UNKNOWN on restart.
+        """
+        try:
+            if not await _settle(self._begin_transfers(handle, owner)):
+                return False
+            try:
+                artifacts = await self.transfers.run(handle, transfers)
+            except KhaiError as error:
+                await _settle(self._transfers_failed(handle, owner, error.info))
+                return False
+            finally:
+                self._transferring.discard(handle.request_digest)
+            await _settle(self._record_artifacts(handle, artifacts))
+            return True
+        except Exception:
+            _LOGGER.exception("Job transfers failed unexpectedly")
+            async with self._lock:
+                await self._job_update(
+                    handle,
+                    JobState.UNKNOWN,
+                    error=_error("job_transfer_uncertain", "Transfer outcome requires reconciliation"),
+                )
+            return False
+
+    async def _begin_transfers(self, handle: JobHandle, owner: ProjectHandle) -> bool:
+        async with self._lock:
+            entry = await asyncio.to_thread(self.journal.load, handle)
+            project = await asyncio.to_thread(self.projects.load, owner)
+            if entry.snapshot.state.terminal or project.stop_kind or self._closing:
+                return False
+            if project.snapshot.state.terminal:
+                await self._job_update(
+                    handle,
+                    JobState.FAILED,
+                    error=_error("project_terminal", "Project ended before Job launch"),
+                )
+                return False
+            await self._job_update(handle, JobState.RUNNING)
+            await self._project_update(owner, ProjectState.RUNNING)
+            self._transferring.add(handle.request_digest)
+            return True
+
+    async def _record_artifacts(self, handle: JobHandle, artifacts: tuple[ArtifactRef, ...]) -> None:
+        """Keep the objects a transfer phase uploaded with its unfinished Job."""
+        if not artifacts:
+            return
+
+        def add(entry: JobEntry) -> JobEntry:
+            if entry.snapshot.state.terminal:
+                return entry
+            return replace(entry, artifacts=entry.artifacts + artifacts)
+
+        async with self._lock:
+            await asyncio.to_thread(self.journal.change, handle, add)
+
+    async def _succeed(self, handle: JobHandle, owner: ProjectHandle) -> None:
+        async with self._lock:
+            await self._job_update(handle, JobState.SUCCEEDED, exit_code=0)
+            await self._get_project(owner)
+
+    async def _transfers_failed(self, handle: JobHandle, owner: ProjectHandle, error: ErrorInfo) -> None:
+        async with self._lock:
+            await self._job_update(handle, JobState.FAILED, error=error)
+            await self._get_project(owner)
+
+    def _consume(self, handle: JobHandle, stream: Iterator[bytes]) -> None:
+        for chunk in stream:
+            self.journal.append_logs(handle, chunk)
+
+    async def _finish_accounting(self, handle: JobHandle, *, uncertain: bool = False) -> None:
+        if self.accounting is None:
+            return
+        now, _, _ = await asyncio.to_thread(self.accounting.tick, self.clock())
+        await asyncio.to_thread(self.accounting.finish, handle.request_digest, now, uncertain=uncertain)
+
+    async def _account_project(self, handle: ProjectHandle) -> ProjectEntry:
+        if self.accounting is None:
+            entry = await asyncio.to_thread(self.projects.load, handle)
+            return await self._project_update(handle, entry.snapshot.state, accounting_uncertain=True)
+        try:
+            now, _, _ = await asyncio.to_thread(self.accounting.tick, self.clock())
+            elapsed, uncertain = await asyncio.to_thread(
+                self.accounting.totals, project_identity(handle.key), now
+            )
+        except KhaiError as error:
+            self.accounting = None
+            self._accounting_error = error
+            await self._stop_without_accounting()
+        entry = await asyncio.to_thread(self.projects.load, handle)
+        if entry.snapshot.state.terminal:
+            return entry
+        return await self._project_update(
+            handle,
+            entry.snapshot.state,
+            execution_seconds=elapsed,
+            accounting_uncertain=uncertain,
+            error=entry.snapshot.error,
+        )
+
+    async def _require_fresh_contact(self) -> None:
+        """Recheck admission after any slow readiness or container operation."""
+        now, contact, expired = await asyncio.to_thread(self.accounting.tick, self.clock())
+        if expired or now - contact >= self.host_disconnect_timeout_seconds:
+            await asyncio.to_thread(self.accounting.expire)
+            raise ConflictError("host_contact_expired", "Reconnect the host before accepting work")
+
+    async def _enforce_safeguards(self) -> None:
+        try:
+            now, contact, expired = await asyncio.to_thread(self.accounting.tick, self.clock())
+        except KhaiError as error:
+            self.accounting = None
+            self._accounting_error = error
+            await self._stop_without_accounting()
+        expired = expired or now - contact >= self.host_disconnect_timeout_seconds
+        if expired and not self._host_contact_lost:
+            # Expiry also latches on a clock rollback, where the gap can be negative.
+            _LOGGER.warning(
+                "Host contact expired (last contact %.0fs ago, limit %.0fs); "
+                "stopping every active Project",
+                max(0.0, now - contact),
+                self.host_disconnect_timeout_seconds,
+            )
+        elif not expired and self._host_contact_lost:
+            _LOGGER.info("Host contact restored; new Projects may be prepared")
+        self._host_contact_lost = expired
+        if expired:
+            await asyncio.to_thread(self.accounting.expire)
+        entries = await asyncio.to_thread(self.projects.entries)
+        # Fence EVERY Project before potentially slow/failing Docker operations.
+        # A reconnect must not resurrect Projects skipped after one failed stop.
+        for entry in entries:
+            if expired and not entry.snapshot.state.terminal and not entry.stop_kind:
+                await asyncio.to_thread(self.projects.request_stop, entry.handle, "cancel")
+                await self._project_update(
+                    entry.handle, ProjectState.STOP_REQUESTED, stop_reason="host_contact_expired"
+                )
+        if expired:
+            # Stop intents for every affected Project are durable before a fresh
+            # contact can admit future Projects. No engine call gates renewal.
+            await asyncio.to_thread(
+                self.accounting.acknowledge_expiry,
+                contact,
+                now,
+                self.host_disconnect_timeout_seconds,
+            )
+        durable_failure = None
+        for entry in entries:
+            if entry.snapshot.state.terminal:
+                continue
+            for job in await self._project_jobs(entry.handle.key):
+                if not job.snapshot.state.terminal:
+                    try:
+                        await self._get_job(job.handle)
+                    except ProviderError as error:
+                        # Missing engine observations are normalized by _get_job;
+                        # its remaining failures must stay fatal after stop fences.
+                        durable_failure = durable_failure or error
+            entry = await self._account_project(entry.handle)
+            budget = entry.spec.execution_budget_seconds if entry.spec else None
+            if budget is not None and entry.snapshot.execution_seconds >= budget and not entry.stop_kind:
+                key = entry.handle.key
+                _LOGGER.warning(
+                    "Project %s/%s used its execution budget (%.0fs of %.0fs); stopping it",
+                    key.plan_id,
+                    key.project_id,
+                    entry.snapshot.execution_seconds,
+                    budget,
+                )
+                await asyncio.to_thread(self.projects.request_stop, entry.handle, "cancel")
+                await self._project_update(
+                    entry.handle, ProjectState.STOP_REQUESTED, stop_reason="budget_exhausted"
+                )
+        failure = None
+        for entry in await asyncio.to_thread(self.projects.entries):
+            if entry.stop_kind and not entry.snapshot.state.terminal:
+                try:
+                    await self._stop_project(entry.handle, entry.stop_kind)
+                except KhaiError as error:
+                    if _engine_unavailable(error):
+                        failure = error
+                        try:
+                            current = await asyncio.to_thread(self.projects.load, entry.handle)
+                            if not current.snapshot.state.terminal:
+                                await self._stop_pending(entry.handle, error.code)
+                        except KhaiError as persistence_error:
+                            durable_failure = durable_failure or persistence_error
+                    else:
+                        durable_failure = durable_failure or error
+                    # Keep enforcing other Projects, even if one engine call fails.
+        if durable_failure is not None:
+            raise durable_failure
+        if failure is not None:
+            raise ProviderError(
+                "worker_safeguard_retryable",
+                "Docker safeguard observation will be retried",
+                retryable=True,
+            ) from None
+
+    @_accepted
+    async def enforce_safeguards(self) -> None:
+        """Worker-owned periodic budget/host-contact enforcement, including while disconnected."""
+        self._ready()
+        async with self._lock:
+            self._ready()
+            await self._enforce_safeguards()
+            engine_unavailable = False
+            durable_failure = None
+            for entry in await asyncio.to_thread(self.projects.entries):
+                if entry.snapshot.state.terminal:
+                    if entry.handle.request_digest not in self._cleanup_pending:
+                        continue
+                try:
+                    if entry.snapshot.state.terminal:
+                        await self._cleanup_container(entry)
+                    else:
+                        await self._get_project(entry.handle)
+                except KhaiError as error:
+                    if _engine_unavailable(error):
+                        engine_unavailable = True
+                    else:
+                        durable_failure = durable_failure or error
+            if durable_failure is not None:
+                raise durable_failure
+            if engine_unavailable:
+                raise ProviderError(
+                    "worker_safeguard_retryable",
+                    "Docker safeguard observation will be retried",
+                    retryable=True,
+                )
+
+    @_accepted
+    async def record_host_contact(self, observed_at: float | None = None) -> None:
+        """Persist ordered pong observations independently of slow container work.
+
+        A true gap remains latched until the safeguard pass fences all Projects.
+        Only its successful fence pass can clear that latch for future Projects.
+        """
+        self._ready()
+        observed_at = self.clock() if observed_at is None else observed_at
+        async with self._contact_lock:
+            self._ready()
+            await asyncio.to_thread(
+                self.accounting.contact, observed_at, self.host_disconnect_timeout_seconds
+            )
+
+    async def lookup(self, key: JobKey, submission_key: str) -> JobHandle | None:
+        """Find accepted Job execution identity without inferring unknown delivery."""
+        self._scope(key)
+        self._ready()
+        handle = await asyncio.to_thread(self.journal.lookup, key, submission_key)
+        if handle is not None:
+            decision = await asyncio.to_thread(self.journal.worker_admission, handle)
+            if decision is not None and decision.state is JobAdmissionState.REJECTED:
+                return None
+        return handle
+
+    @_accepted
+    async def get(self, handle: JobHandle) -> JobSnapshot:
+        """Reconcile and return the observed Job execution state."""
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        async with self._lock:
+            self._ready()
+            return await self._get_job(handle)
+
+    async def _get_job(self, handle: JobHandle) -> JobSnapshot:
+        entry = await asyncio.to_thread(self.journal.load, handle)
+        if entry.snapshot.state.terminal:
+            return entry.snapshot
+        if handle.request_digest in self._failed_tasks:
+            raise ProviderError(
+                "job_persistence_uncertain", "Job execution evidence could not be persisted"
+            )
+        if handle.request_digest in self._succeeded_operations:
+            # The Job's task runs its post transfers and records the outcome.
+            return entry.snapshot
+        if entry.exec_id is None:
+            if handle.request_digest in self._tasks:
+                return entry.snapshot
+            interrupted = (
+                _error("job_transfer_uncertain", "Interrupted transfers are never resumed")
+                if entry.spec is not None and (entry.spec.pre_transfers or entry.spec.container is None)
+                else _error(
+                    "job_start_uncertain", "Interrupted Job admission requires Project cancellation"
+                )
+            )
+            return (await self._job_update(handle, JobState.UNKNOWN, error=interrupted)).snapshot
+        try:
+            observed = await asyncio.to_thread(self.runtime.inspect_exec, entry.exec_id)
+        except ProviderError:
+            return (
+                await self._job_update(
+                    handle,
+                    JobState.UNKNOWN,
+                    error=_error("job_completion_unknown", "Job completion evidence is unavailable"),
+                )
+            ).snapshot
+        if observed.container_id != entry.snapshot.container_id:
+            raise ConflictError(
+                "exec_identity_conflict", "Engine operation belongs to another container"
+            )
+        if observed.running:
+            await asyncio.to_thread(
+                self.journal.change, handle, lambda e: replace(e, start_acknowledged=True)
+            )
+            return (await self._job_update(handle, JobState.RUNNING)).snapshot
+        if not entry.start_acknowledged or observed.exit_code is None:
+            return (
+                await self._job_update(
+                    handle,
+                    JobState.UNKNOWN,
+                    error=_error(
+                        "job_start_uncertain",
+                        "Missing start acknowledgement cannot prove Job completion",
+                    ),
+                )
+            ).snapshot
+        await self._finish_accounting(handle)
+        if observed.exit_code == 0:
+            return await self._operation_exited_zero(handle, entry)
+        if entry.cancel_intent:
+            return (
+                await self._job_update(
+                    handle, JobState.CANCELLED, exit_code=observed.exit_code, cancel_requested=True
+                )
+            ).snapshot
+        return (
+            await self._job_update(
+                handle,
+                JobState.FAILED,
+                exit_code=observed.exit_code,
+                error=_error("operation_failed", "Container operation returned a nonzero exit code"),
+            )
+        ).snapshot
+
+    async def _operation_exited_zero(self, handle: JobHandle, entry: JobEntry) -> JobSnapshot:
+        """End the Job with its container operation, unless its post transfers still follow."""
+        if entry.spec is None or not entry.spec.post_transfers:
+            return (await self._job_update(handle, JobState.SUCCEEDED, exit_code=0)).snapshot
+        if handle.request_digest in self._tasks:
+            self._succeeded_operations.add(handle.request_digest)
+            return entry.snapshot
+        # The task ended first, by a worker restart or an execution failure.
+        interrupted = _error(
+            "job_transfer_uncertain", "Post transfers never start once the Job's task ended"
+        )
+        return (await self._job_update(handle, JobState.UNKNOWN, error=interrupted)).snapshot
+
+    async def result(self, handle: JobHandle) -> JobResult | None:
+        """Return a terminal generic Job result without inventing CV artifacts."""
+        snapshot = await self.get(handle)
+        if not snapshot.state.terminal:
+            return None
+        # A Job reports as artifacts only the objects its transfers uploaded. No CV-specific
+        # output schema or Storage Controller is fabricated here.
+        entry = await asyncio.to_thread(self.journal.load, handle)
+        return JobResult(
+            handle=handle,
+            state=snapshot.state,
+            exit_code=snapshot.exit_code,
+            error=snapshot.error,
+            artifacts=entry.artifacts,
+        )
+
+    async def cancel(self, handle: JobHandle) -> JobSnapshot:
+        """Reject unsupported Job-only cancellation without stopping its Project."""
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        await asyncio.to_thread(self.journal.load, handle)
+        raise CapabilityError(
+            "job_cancel_unsupported", "Cancel the Project; job-only cancellation is unsupported"
+        )
+
+    async def logs(self, handle: JobHandle, *, tail: int = 100, max_bytes: int = 65536) -> JobLogs:
+        """Read bounded protected Job output from the worker journal."""
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        return await asyncio.to_thread(self.journal.logs, handle, tail=tail, max_bytes=max_bytes)
+
+    def _close_runtime(self) -> None:
+        """Defer SDK close until image-only I/O stops using its client."""
+        with self._pull_io_lock:
+            if self._live_pulls:
+                self._close_runtime_after_pulls = True
+                return
+        self.runtime.close()
+
+    @_accepted
+    async def shutdown(self) -> None:
+        """Disconnect log readers without stopping Project containers or claiming cancellation."""
+        if self._closing and self._guard is None:
+            return
+        async with self._lock:
+            # All accepted engine mutations finish and persist before the
+            # ownership lock or runtime connection can be released.
+            self._closing = True
+        failed = False
+        try:
+            if self._preparing:
+                preparing = tuple(self._preparing.values())
+                for task in preparing:
+                    task.cancel()
+                await asyncio.gather(*preparing, return_exceptions=True)
+            for digest, stream in tuple(self._streams.items()):
+                try:
+                    for entry in await asyncio.to_thread(self.journal.entries):
+                        if entry.handle.request_digest == digest:
+                            await asyncio.to_thread(self.journal.mark_logs_incomplete, entry.handle)
+                    if hasattr(stream, "close"):
+                        await asyncio.to_thread(stream.close)
+                except Exception:
+                    failed = True
+            if self._tasks:
+                _, pending = await asyncio.wait(tuple(self._tasks.values()), timeout=5)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                await asyncio.to_thread(self._close_runtime)
+            except Exception:
+                failed = True
+        finally:
+            if self._guard is not None:
+                self._guard.close()
+                self._guard = None
+        if failed:
+            raise ProviderError(
+                "worker_shutdown_incomplete", "Worker disconnected with incomplete cleanup evidence"
+            )

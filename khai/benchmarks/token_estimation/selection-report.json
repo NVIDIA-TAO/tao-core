@@ -1,0 +1,122 @@
+{
+  "dev": {
+    "methodology": "11 development passages \u00d73 lengths \u00d73 pinned public tokenizer+chat-template families. Reference:render tokenizer_config chat_template using system/user messages and tool definitions; count rendered text with tokenizer.json add_special_tokens=False. add_generation_prompt=True; enable_thinking=False supplied (Nemotron template may independently govern thinking). No coefficient fitting. This verifies local template counts, NOT deployed endpoints or full real-world language coverage. Figures now include actual model-specific tool/schema framing for these message shapes.",
+    "overall": {
+      "dev": {
+        "framework_utf8_div3": {
+          "n": 99,
+          "mape_percent": 174.88,
+          "signed_mean_percent": 159.26,
+          "underestimate_percent": 18.18,
+          "p95_absolute_percent": 629.41,
+          "max_underestimate_percent": 62.49,
+          "weighted_absolute_percent": 60.97
+        },
+        "projection_utf8_div3": {
+          "n": 99,
+          "mape_percent": 44.49,
+          "signed_mean_percent": 11.0,
+          "underestimate_percent": 44.44,
+          "p95_absolute_percent": 102.04,
+          "max_underestimate_percent": 66.15,
+          "weighted_absolute_percent": 52.13
+        },
+        "projection_utf8_div4": {
+          "n": 99,
+          "mape_percent": 36.18,
+          "signed_mean_percent": -14.79,
+          "underestimate_percent": 62.63,
+          "p95_absolute_percent": 73.24,
+          "max_underestimate_percent": 74.57,
+          "weighted_absolute_percent": 57.29
+        },
+        "projection_lexical_candidate": {
+          "n": 99,
+          "mape_percent": 38.69,
+          "signed_mean_percent": 8.8,
+          "underestimate_percent": 42.42,
+          "p95_absolute_percent": 96.88,
+          "max_underestimate_percent": 62.26,
+          "weighted_absolute_percent": 45.32
+        },
+        "projection_lexical_v2": {
+          "n": 99,
+          "mape_percent": 26.58,
+          "signed_mean_percent": 10.94,
+          "underestimate_percent": 30.3,
+          "p95_absolute_percent": 60.8,
+          "max_underestimate_percent": 60.8,
+          "weighted_absolute_percent": 19.28
+        }
+      }
+    },
+    "limitations": [
+      "Synthetic fixtures, not representative production traffic or an external standard benchmark.",
+      "Each split contains 11 base texts repeated at lengths 1, 5 and 20; the 33 cases are correlated, not 33 independent passages.",
+      "Three tokenizer families and their pinned local chat templates only; arbitrary endpoints may use different templates/tokenizers.",
+      "Tool definition wrappers are rendered by the public templates; active tool calls/results and structured response schemas are not covered by this count benchmark.",
+      "No coefficients were fitted with optimization; candidate selection used development comparisons. A separate freshly authored verification set was evaluated once with frozen coefficients.",
+      "MAPE weights short requests equally and is inflated by short-request overhead; WAPE is dominated by long numeric/high-entropy stress cases. Report both."
+    ]
+  },
+  "verification": {
+    "methodology": "11 fresh verification passages \u00d73 lengths authored after initial comparison but before candidate results; coefficients frozen before running this set \u00d73 pinned public tokenizer+chat-template families. Reference:render tokenizer_config chat_template using system/user messages and tool definitions; count rendered text with tokenizer.json add_special_tokens=False. add_generation_prompt=True; enable_thinking=False supplied (Nemotron template may independently govern thinking). No coefficient fitting. This verifies local template counts, NOT deployed endpoints or full real-world language coverage. Figures now include actual model-specific tool/schema framing for these message shapes.",
+    "overall": {
+      "verification": {
+        "framework_utf8_div3": {
+          "n": 99,
+          "mape_percent": 155.25,
+          "signed_mean_percent": 135.38,
+          "underestimate_percent": 23.23,
+          "p95_absolute_percent": 533.33,
+          "max_underestimate_percent": 64.99,
+          "weighted_absolute_percent": 61.56
+        },
+        "projection_utf8_div3": {
+          "n": 99,
+          "mape_percent": 48.55,
+          "signed_mean_percent": 15.69,
+          "underestimate_percent": 40.4,
+          "p95_absolute_percent": 116.06,
+          "max_underestimate_percent": 66.46,
+          "weighted_absolute_percent": 54.94
+        },
+        "projection_utf8_div4": {
+          "n": 99,
+          "mape_percent": 38.68,
+          "signed_mean_percent": -11.73,
+          "underestimate_percent": 62.63,
+          "p95_absolute_percent": 74.81,
+          "max_underestimate_percent": 74.83,
+          "weighted_absolute_percent": 59.47
+        },
+        "projection_lexical_candidate": {
+          "n": 99,
+          "mape_percent": 42.46,
+          "signed_mean_percent": 12.66,
+          "underestimate_percent": 38.38,
+          "p95_absolute_percent": 117.11,
+          "max_underestimate_percent": 62.82,
+          "weighted_absolute_percent": 49.34
+        },
+        "projection_lexical_v2": {
+          "n": 99,
+          "mape_percent": 31.07,
+          "signed_mean_percent": 14.18,
+          "underestimate_percent": 30.3,
+          "p95_absolute_percent": 73.06,
+          "max_underestimate_percent": 61.55,
+          "weighted_absolute_percent": 18.87
+        }
+      }
+    },
+    "limitations": [
+      "Synthetic fixtures, not representative production traffic or an external standard benchmark.",
+      "Each split contains 11 base texts repeated at lengths 1, 5 and 20; the 33 cases are correlated, not 33 independent passages.",
+      "Three tokenizer families and their pinned local chat templates only; arbitrary endpoints may use different templates/tokenizers.",
+      "Tool definition wrappers are rendered by the public templates; active tool calls/results and structured response schemas are not covered by this count benchmark.",
+      "No coefficients were fitted with optimization; candidate selection used development comparisons. A separate freshly authored verification set was evaluated once with frozen coefficients.",
+      "MAPE weights short requests equally and is inflated by short-request overhead; WAPE is dominated by long numeric/high-entropy stress cases. Report both."
+    ]
+  }
+}

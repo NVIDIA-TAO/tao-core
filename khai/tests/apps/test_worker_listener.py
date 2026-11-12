@@ -1,0 +1,406 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Worker listener: configuration, composition, app lifecycle and `gateway serve` wiring."""
+
+import asyncio
+import dataclasses
+import io
+import socket
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.errors import ProviderError, ValidationError
+from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
+
+from khai.apps.bootstrap.factory import ApplicationFactory
+from khai.apps.cli.main import main
+from khai.apps.config.app import AppConfig
+from khai.apps.config.worker_listener import WorkerListenerConfig
+from khai.apps.gateway.app import create_app
+from khai.apps.gateway.service import SessionService
+from apps_support import TemporaryDirectoryMixin, make_config
+
+AGENT = {"KHAI_GATEWAY_AGENT_NAME": "intake", "KHAI_GATEWAY_AGENT_VERSION": "1"}
+LOOPBACK_ANY_PORT = WorkerListenerConfig(host="127.0.0.1", port=0)
+WILDCARD_ANY_PORT = WorkerListenerConfig(host="0.0.0.0", port=0)
+
+
+def routable_ipv4_address() -> str | None:
+    """An IPv4 address of this host that is not loopback, or None when it has none.
+
+    A remote worker reaches the listener through such an address, so it is what the wildcard
+    bind has to accept. No packet is sent: a datagram socket only resolves the local route.
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))  # TEST-NET-1, reserved and never routed.
+        address = probe.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        probe.close()
+    return None if address.startswith("127.") else address
+
+
+class WorkerListenerConfigTests(unittest.TestCase):
+    def test_defaults_listen_on_every_interface_at_port_2333(self):
+        self.assertEqual(WorkerListenerConfig(), WorkerListenerConfig(host="0.0.0.0", port=2333))
+        self.assertEqual(WorkerListenerConfig.from_environment({}), WorkerListenerConfig())
+
+    def test_environment_overrides_address_and_port(self):
+        config = WorkerListenerConfig.from_environment(
+            {"KHAI_WORKER_LISTENER_ADDRESS": "10.1.2.3", "KHAI_WORKER_LISTENER_PORT": "9000"}
+        )
+        self.assertEqual((config.host, config.port), ("10.1.2.3", 9000))
+        self.assertEqual(
+            WorkerListenerConfig.from_environment({"KHAI_WORKER_LISTENER_ADDRESS": "::"}).host, "::"
+        )
+
+    def test_the_listener_can_be_disabled(self):
+        for value in ("false", "FALSE", " 0 ", "no", "off"):
+            with self.subTest(value=value):
+                self.assertIsNone(
+                    WorkerListenerConfig.from_environment({"KHAI_WORKER_LISTENER_ENABLED": value})
+                )
+        for value in ("true", "1", "yes", "on"):
+            with self.subTest(value=value):
+                self.assertIsNotNone(
+                    WorkerListenerConfig.from_environment({"KHAI_WORKER_LISTENER_ENABLED": value})
+                )
+
+    def test_invalid_settings_are_rejected_before_anything_starts(self):
+        for name, value in (
+            ("KHAI_WORKER_LISTENER_ENABLED", "maybe"),
+            ("KHAI_WORKER_LISTENER_ADDRESS", "example.com"),
+            ("KHAI_WORKER_LISTENER_ADDRESS", "localhost"),
+            ("KHAI_WORKER_LISTENER_ADDRESS", "224.0.0.1"),
+            ("KHAI_WORKER_LISTENER_ADDRESS", ""),
+            ("KHAI_WORKER_LISTENER_PORT", "abc"),
+            ("KHAI_WORKER_LISTENER_PORT", "-1"),
+            ("KHAI_WORKER_LISTENER_PORT", "65536"),
+        ):
+            with self.subTest(name=name, value=value), self.assertRaises(ValidationError) as caught:
+                WorkerListenerConfig.from_environment({name: value})
+            self.assertEqual(caught.exception.code, "invalid_config")
+
+    def test_app_config_enables_the_listener_only_through_the_environment(self):
+        self.assertEqual(AppConfig.from_environment(AGENT).worker_listener, WorkerListenerConfig())
+        disabled = {**AGENT, "KHAI_WORKER_LISTENER_ENABLED": "false"}
+        self.assertIsNone(AppConfig.from_environment(disabled).worker_listener)
+        self.assertIsNone(make_config(Path("/unused")).worker_listener)
+
+    def test_app_config_rejects_an_untyped_listener(self):
+        base = AppConfig.from_environment(AGENT)
+        with self.assertRaises(ValidationError):
+            AppConfig(scope=base.scope, gateway_agent=base.gateway_agent, worker_listener="0.0.0.0:2333")
+
+
+class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase):
+    def compose(self, listener_config):
+        config = dataclasses.replace(make_config(self.directory), worker_listener=listener_config)
+        return asyncio.run(ApplicationFactory(config).open())
+
+    def test_the_listener_is_built_with_open_enrollment_but_not_started(self):
+        listener = self.compose(WorkerListenerConfig(host="0.0.0.0", port=2333)).worker_listener
+        self.assertIsInstance(listener, HostWorkerListener)
+        self.assertTrue(listener.open_enrollment)
+        self.assertEqual((listener.bind_host, listener.port), ("0.0.0.0", 2333))
+        self.assertFalse(listener.is_listening)
+        self.assertIsNone(listener.bound_port)
+
+    def test_no_listener_is_built_when_it_is_not_configured(self):
+        self.assertIsNone(self.compose(None).worker_listener)
+
+
+class FakeListener:
+    """Records lifecycle calls; start and close can each be made to fail."""
+
+    bind_host, bound_port = "127.0.0.1", 1
+
+    def __init__(self, close_failure=None, start_failure=None):
+        self.events, self.close_failure, self.start_failure = [], close_failure, start_failure
+
+    async def start(self):
+        self.events.append("start")
+        if self.start_failure is not None:
+            raise self.start_failure
+
+    async def close(self):
+        self.events.append("close")
+        if self.close_failure is not None:
+            raise self.close_failure
+
+
+class FakeChat:
+    def __init__(self, events):
+        self.events = events
+
+    async def close(self):
+        self.events.append("chat.close")
+
+
+class FakePlans:
+    def __init__(self, events):
+        self.events = events
+
+    def start(self, host, chat_loop):
+        self.events.append("plans.start")
+
+    def stop(self):
+        self.events.append("plans.stop")
+
+
+class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase):
+    async def compose(self, listener_config):
+        config = dataclasses.replace(make_config(self.directory), worker_listener=listener_config)
+        return await ApplicationFactory(config).open()
+
+    async def test_any_worker_registers_while_the_app_runs_and_the_port_closes_afterwards(self):
+        application = await self.compose(LOOPBACK_ANY_PORT)
+        listener = application.worker_listener
+        app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
+        registration = WorkerRegistration(
+            worker_id="never-configured-worker",
+            instance_id="process-1",
+            scope=AccessScope(user_id="someone", workspace_id="elsewhere"),
+            target_id="any-target",
+        )
+
+        # self.fail() here would be swallowed by the worker's own task, so commands are recorded
+        # and asserted on the test's thread of control instead.
+        dispatched = []
+
+        async def dispatch(command):
+            dispatched.append(command)
+            raise AssertionError("Registration alone must not send work to the worker")
+
+        stop = asyncio.Event()
+        async with app.router.lifespan_context(app):
+            self.assertTrue(listener.is_listening)
+            connection = WorkerConnection(
+                registration, "127.0.0.1", listener.bound_port, dispatch=dispatch
+            )
+            running = asyncio.create_task(connection.run(stop))
+            try:
+                registered = await listener.wait_for_worker(registration.worker_id, timeout_seconds=5)
+                self.assertEqual(registered, registration)
+            finally:
+                stop.set()
+                await running
+        self.assertEqual(dispatched, [])
+        self.assertFalse(listener.is_listening)
+        self.assertIsNone(listener.bound_port)
+
+    async def test_a_wildcard_bind_accepts_a_worker_over_a_routable_interface(self):
+        """The stated goal: a remote worker reaches the wildcard listener off loopback."""
+        address = routable_ipv4_address()
+        if address is None:
+            self.skipTest("this host has no non-loopback IPv4 address to dial")
+        application = await self.compose(WILDCARD_ANY_PORT)
+        listener = application.worker_listener
+        app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
+        remote = WorkerRegistration(
+            worker_id="remote-worker",
+            instance_id="process-1",
+            scope=AccessScope(user_id="unconfigured", workspace_id="elsewhere"),
+            target_id="remote-target",
+        )
+        local = dataclasses.replace(remote, worker_id="local-worker", target_id="local-target")
+        stop = asyncio.Event()
+        async with app.router.lifespan_context(app):
+            running = [
+                asyncio.create_task(
+                    WorkerConnection(
+                        registration, host, listener.bound_port, dispatch=self.fail
+                    ).run(stop)
+                )
+                for registration, host in ((remote, address), (local, "127.0.0.1"))
+            ]
+            try:
+                for registration in (remote, local):
+                    found = await listener.wait_for_worker(
+                        registration.worker_id, timeout_seconds=10
+                    )
+                    self.assertEqual(found, registration)
+                # Neither connection displaced the other: one listener serves both at once.
+                self.assertTrue(listener.is_connected(remote.worker_id))
+                self.assertTrue(listener.is_connected(local.worker_id))
+            finally:
+                stop.set()
+                await asyncio.gather(*running)
+
+    async def test_a_port_that_cannot_be_bound_stops_startup(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            application = await self.compose(
+                WorkerListenerConfig(host="127.0.0.1", port=occupied.getsockname()[1])
+            )
+            app = create_app(
+                SessionService(application.sessions),
+                application.chat,
+                worker_listener=application.worker_listener,
+            )
+            with self.assertRaises(ProviderError) as caught:
+                async with app.router.lifespan_context(app):
+                    self.fail("The app must not start without its worker listener")
+        self.assertEqual(caught.exception.code, "worker_listener_unavailable")
+
+    async def test_chat_is_still_closed_when_the_listener_fails_to_close(self):
+        listener = FakeListener(close_failure=RuntimeError("close failed"))
+        application = await self.compose(None)
+        app = create_app(
+            SessionService(application.sessions), FakeChat(listener.events), worker_listener=listener
+        )
+        with self.assertRaises(RuntimeError):
+            async with app.router.lifespan_context(app):
+                listener.events.append("serving")
+        self.assertEqual(listener.events, ["start", "serving", "close", "chat.close"])
+
+    async def test_chat_is_closed_when_the_listener_never_starts(self):
+        listener = FakeListener(start_failure=ProviderError("worker_listener_unavailable", "no port"))
+        application = await self.compose(None)
+        app = create_app(
+            SessionService(application.sessions), FakeChat(listener.events), worker_listener=listener
+        )
+        with self.assertRaises(ProviderError):
+            async with app.router.lifespan_context(app):
+                self.fail("The app must not start without its worker listener")
+        # A listener that never bound owns nothing to close, but the chat client must not leak.
+        self.assertEqual(listener.events, ["start", "chat.close"])
+
+    async def test_resources_are_closed_even_when_serving_fails(self):
+        listener = FakeListener()
+        application = await self.compose(None)
+        app = create_app(
+            SessionService(application.sessions), FakeChat(listener.events), worker_listener=listener
+        )
+        with self.assertRaises(KeyError):
+            async with app.router.lifespan_context(app):
+                raise KeyError("serving failed")
+        self.assertEqual(listener.events, ["start", "close", "chat.close"])
+
+    async def test_the_plan_runtime_runs_inside_the_listener_and_stops_before_chat_closes(self):
+        listener = FakeListener()
+        plans = FakePlans(listener.events)
+        application = await self.compose(None)
+        app = create_app(
+            SessionService(application.sessions),
+            FakeChat(listener.events),
+            plans,
+            worker_listener=listener,
+        )
+        async with app.router.lifespan_context(app):
+            listener.events.append("serving")
+        self.assertEqual(
+            listener.events, ["start", "plans.start", "serving", "plans.stop", "close", "chat.close"]
+        )
+
+    async def test_the_plan_runtime_never_starts_without_its_worker_listener(self):
+        listener = FakeListener(start_failure=ProviderError("worker_listener_unavailable", "no port"))
+        plans = FakePlans(listener.events)
+        application = await self.compose(None)
+        app = create_app(
+            SessionService(application.sessions),
+            FakeChat(listener.events),
+            plans,
+            worker_listener=listener,
+        )
+        with self.assertRaises(ProviderError):
+            async with app.router.lifespan_context(app):
+                self.fail("The app must not start without its worker listener")
+        self.assertEqual(listener.events, ["start", "chat.close"])
+
+
+class RealServerTests(TemporaryDirectoryMixin, unittest.TestCase):
+    """A real uvicorn server on loopback starts and stops the worker listener with the app."""
+
+    def test_a_worker_registers_with_the_running_server_and_the_port_closes_on_shutdown(self):
+        from websockets.asyncio.client import connect
+
+        from khai.integrations.compute.channel import WorkerChannel, rpc_request
+        from test_cli import serve
+
+        application = asyncio.run(
+            ApplicationFactory(
+                dataclasses.replace(make_config(self.directory), worker_listener=LOOPBACK_ANY_PORT)
+            ).open()
+        )
+        listener = application.worker_listener
+        registration = WorkerRegistration(
+            worker_id="worker-1",
+            instance_id="process-1",
+            scope=AccessScope(user_id="unconfigured", workspace_id="scope"),
+            target_id="target-1",
+        )
+
+        async def register(port):
+            websocket = await connect(f"ws://127.0.0.1:{port}", proxy=None)
+            channel = WorkerChannel(websocket, timeout_seconds=5)
+            try:
+                await channel.send(rpc_request("worker.register", registration.to_dict(), "register"))
+                return (await channel.read()).value["result"]["registration"]
+            finally:
+                await channel.close()
+
+        app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
+        with serve(app):
+            self.assertTrue(listener.is_listening)
+            self.assertEqual(asyncio.run(register(listener.bound_port)), registration.to_dict())
+        self.assertFalse(listener.is_listening)
+
+
+class GatewayServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
+    def serve(self, extra=None):
+        env_file = self.directory / ".env"
+        env_file.write_text("", encoding="utf-8")
+        environment = {
+            **AGENT,
+            "KHAI_ENV_FILE": str(env_file),
+            "KHAI_DATABASE_PATH": str(self.directory / "data" / "khai.db"),
+            **(extra or {}),
+        }
+        err = io.StringIO()
+        with mock.patch("uvicorn.run") as run, mock.patch(
+            "khai.apps.gateway.app.create_app", wraps=create_app
+        ) as built:
+            code = main(["gateway", "serve"], environment=environment, stdout=io.StringIO(), stderr=err)
+        return code, err.getvalue(), run, built
+
+    def test_serving_hands_the_listener_to_the_app_and_announces_its_address(self):
+        code, err, run, built = self.serve()
+        self.assertEqual(code, 0)
+        self.assertIn("info: worker listener on 0.0.0.0:2333 accepts any worker", err)
+        self.assertNotIn("warning", err)
+        listener = built.call_args.kwargs["worker_listener"]
+        self.assertTrue(listener.open_enrollment)
+        self.assertEqual((listener.bind_host, listener.port), ("0.0.0.0", 2333))
+        self.assertFalse(listener.is_listening)  # uvicorn is mocked, so the app never started
+        self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")  # the REST gateway stays on loopback
+
+    def test_serving_without_a_listener_when_it_is_disabled(self):
+        code, err, _, built = self.serve({"KHAI_WORKER_LISTENER_ENABLED": "false"})
+        self.assertEqual(code, 0)
+        self.assertNotIn("worker listener", err)
+        self.assertIsNone(built.call_args.kwargs["worker_listener"])
+
+    def test_listener_settings_come_from_the_environment(self):
+        _, err, _, built = self.serve(
+            {"KHAI_WORKER_LISTENER_ADDRESS": "127.0.0.1", "KHAI_WORKER_LISTENER_PORT": "2444"}
+        )
+        self.assertIn("127.0.0.1:2444", err)
+        self.assertEqual(built.call_args.kwargs["worker_listener"].port, 2444)
+
+    def test_an_unresolved_port_is_not_announced_as_port_zero(self):
+        _, err, _, built = self.serve({"KHAI_WORKER_LISTENER_PORT": "0"})
+        self.assertNotIn("0.0.0.0:0", err)
+        self.assertIn("0.0.0.0:<free port, see the startup log>", err)
+        self.assertEqual(built.call_args.kwargs["worker_listener"].port, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

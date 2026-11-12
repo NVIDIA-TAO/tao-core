@@ -1,0 +1,47 @@
+# Vision encoder evaluated by retrieval: the task contract (schema: khai.core.cv.schema.tasks.TaskProfile). Scoring: khai/cv/tasks/embedding/retrieval/
+id: embedding.retrieval.v1
+category: embedding
+title: Vision encoder evaluated by retrieval
+description: Embed images so that images of the same identity are nearest neighbours.
+annotation:
+  data_format: retrieval.identities
+  description: 'One row per image with a stable sample_id, an identity label (relevance = same identity) and an optional role:
+    query, gallery or both (default). Self matches are excluded.'
+  prediction: '{"embedding": float vector (same dimension for every image)}'
+  row_schema:
+    type: object
+    required: [sample_id, file_name, identity]
+    properties:
+      sample_id: {type: string, minLength: 1}
+      file_name: {type: string}
+      identity: {type: [string, integer]}
+      role: {enum: [query, gallery, both]}
+metrics:
+- id: retrieval_map
+  description: Mean over queries of average precision of the cosine ranking.
+  direction: maximize
+  unit: fraction
+  aggregation: mean over evaluable queries
+  bounds: [0, 1]
+- id: recall_at_1
+  description: Queries whose nearest gallery item is relevant.
+  direction: maximize
+  unit: fraction
+  aggregation: mean over evaluable queries
+  bounds: [0, 1]
+- id: recall_at_5
+  description: Queries with a relevant item in the top 5.
+  direction: maximize
+  unit: fraction
+  aggregation: mean over evaluable queries
+  bounds: [0, 1]
+protocol: khai-retrieval-cosine-map.v1
+protocol_params: {default_role: both, gallery_roles: [gallery, both], recall_depth: 5}
+gap_analysis:
+  failure_kinds: [retrieval.miss_at_1, retrieval.low_ap]
+  version: 1.1.0
+  options: {minimum_ap: 0.5}
+reference_models:
+- {name: Metric Learning Recognition, source: 'tao-pytorch: cv/ml_recog'}
+- {name: ReIdentificationNet, source: 'tao-pytorch: cv/re_identification'}
+- {name: C-RADIO / DINOv2 / DINOv3 encoders, source: 'tao-pytorch: cv/backbone_v2, ssl'}

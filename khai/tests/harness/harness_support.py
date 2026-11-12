@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Shared fixtures: a site (bindings over built-in catalog models), a TaskSpec (a CV request), a
+scenario and a controllable clock."""
+
+import copy
+import itertools
+import json
+from pathlib import Path
+from typing import Any
+
+from khai.core.cv.defaults import load as load_cv_defaults
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
+from khai.harness.cv.loop.service import CvService, ServicePorts
+from khai.harness.cv.loop.store import LoopStore
+from khai.harness.cv.registries.bindings import BindingCatalog
+from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
+from khai.harness.cv.schema import digest
+
+PROFILE = "segmentation.semantic.v1"
+EXECUTOR = "executor-1"
+TEACHER_A = "teacher-a"
+TEACHER_B = "teacher-b"
+WEAK = "weak-x"
+MODEL_A = "segformer"
+MODEL_B = "oneformer"
+STUDENT = "student-s"
+START = 1_000_000.0
+GPU_SECONDS_PER_JOB = 600
+LATENCY_BUDGET_MS = 33.3
+
+
+def checkpoint(name: str) -> dict[str, str]:
+    """An artifact reference to a starting checkpoint."""
+    return {"uri": f"s3://ckpt/{name}.pt", "sha256": digest(name), "schema": "model-checkpoint"}
+
+
+BINDINGS = [
+    {"id": TEACHER_A, "model": MODEL_A, "checkpoint": checkpoint("a")},
+    {"id": TEACHER_B, "model": MODEL_B, "checkpoint": checkpoint("b")},
+    # Cannot be trained, so it cannot run the Data Gear.
+    {"id": WEAK, "model": MODEL_A, "operations": ["evaluate", "predict"], "checkpoint": checkpoint("w")},
+]
+POLICY = {"top_k": 5, "max_samples": 200, "similarity_threshold": 0.5}
+LATENCY_GUARD = {"task": "system", "metric": "latency_ms", "max": LATENCY_BUDGET_MS}
+
+TASK = {
+    "schema_version": 1,
+    "workflow": "deft_mining",
+    "deft_mining": {"selection_policy": POLICY},
+    "task": PROFILE,
+    "model": {"candidates": [MODEL_A, MODEL_B], "max_candidates": 3},
+    "data": {role: f"s3://data/{role}" for role in ("proxy", "mining_pool", "benchmark")},
+    "kpi": {"objectives": [{"metric": "miou", "target": 0.9}], "guards": [LATENCY_GUARD]},
+    "deployment": {"device": "jetson-agx-orin", "runtime": "trt", "precision": "int8"},
+    "budget": {"gpu_hours": 10},
+}
+
+# The diagram: teacher A misses accuracy; teacher B meets accuracy but not latency; the Model
+# Gear distills B into a student that meets both.
+SCENARIO = {
+    "polls_to_finish": 1,
+    "gpu_seconds_per_job": GPU_SECONDS_PER_JOB,
+    "models": {
+        MODEL_A: {
+            "baseline": {"metrics": {"miou": 0.80}},
+            "evaluate": {"metrics": {"miou": 0.85}},
+            "latency": {"metrics": {"latency_ms": 20.0}},
+        },
+        MODEL_B: {
+            "baseline": {"metrics": {"miou": 0.82}},
+            "evaluate": {"metrics": {"miou": 0.93}},
+            "latency": {"metrics": {"latency_ms": 83.0}},
+        },
+    },
+    "model_gear": {TEACHER_B: {"student": STUDENT, "metrics": {"miou": 0.91, "latency_ms": 24.0}}},
+}
+TASK_PROFILES = {MODEL_A: PROFILE, MODEL_B: PROFILE}
+
+
+def task(**changes: Any) -> dict[str, Any]:
+    value = copy.deepcopy(TASK)
+    value.update(changes)
+    return value
+
+
+def scenario(**changes: Any) -> dict[str, Any]:
+    value = copy.deepcopy(SCENARIO)
+    value.update(changes)
+    return value
+
+
+def write_site(path: Path) -> Path:
+    """The fixture site as a khai.cv config's ``site`` file."""
+    path.write_text(json.dumps({"bindings": BINDINGS}))
+    return path
+
+
+def site(bindings: list[dict[str, Any]] | None = None) -> CvContext:
+    """The fixture site: ``bindings`` (``BINDINGS`` by default) over the built-in catalog models."""
+    defaults = load_cv_defaults()
+    models = ModelRegistry(catalog_specs(), defaults=defaults)
+    catalog = BindingCatalog(models, copy.deepcopy(bindings or BINDINGS), defaults=defaults)
+    return CvContext(catalog, defaults=defaults)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = START
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Harness:
+    """A service over a real SQLite file, the fixture site and scripted backends."""
+
+    def __init__(self, root: Path, script: dict[str, Any] | None = None) -> None:
+        self.root = root
+        self.context = site()
+        self.clock = Clock()
+        self.script = script or SCENARIO
+        self.model_gear = ScriptedModelGear(self.script)
+        self._plan_numbers = itertools.count(1)  # plan-1, plan-2, ... across reopens
+        self.reopen(ScriptedExecution(self.script, TASK_PROFILES))
+
+    def reopen(self, execution: Any, model_gear: Any = None) -> CvService:
+        """A new service on the same database, as after a process restart."""
+        self.execution = execution
+        self.model_gear = model_gear or self.model_gear
+        ports = ServicePorts(
+            store=LoopStore(self.root / "loop.sqlite"),
+            execution=execution,
+            model_gear=self.model_gear,
+            context=self.context,
+            clock=self.clock,
+            new_plan_id=lambda: f"plan-{next(self._plan_numbers)}",
+        )
+        self.service = CvService(ports, self.root / "work")
+        return self.service
+
+    def create_queued(self, value: dict[str, Any] | None = None) -> str:
+        value = value or task()
+        draft = self.service.draft_task(value)
+        return self.service.create_plan("create-1", value, draft["digest"])["plan_id"]
+
+    def create(self, value: dict[str, Any] | None = None) -> str:
+        """Create a plan and start it, as the plan executor does."""
+        plan_id = self.create_queued(value)
+        self.service.start("start-1", plan_id, EXECUTOR)
+        return plan_id
+
+    def reconcile_until_decision(self, plan_id: str) -> dict[str, Any]:
+        for _ in range(30):
+            self.service.reconcile()
+            status = self.service.status(plan_id)
+            if status["next"] != "wait":
+                return status
+        raise AssertionError("the loop never needed a decision")
+
+
+def judgment(status: dict[str, Any]) -> dict[str, Any]:
+    """The judgment of the latest stage, copying extracted values as the instructions say."""
+    latest = status["attempts"][-1]["stages"][-1]
+    stage_targets = status["targets"]
+    judged = {}
+    for name, target in stage_targets.items():
+        value = latest["values"][name]
+        met = value is not None and (
+            value >= target["target"] if target["direction"] == "maximize" else value <= target["target"]
+        )
+        judged[name] = {"value": value, "met": met}
+    return {"attempt": status["attempts"][-1]["attempt"], "stage": latest["stage"], "targets": judged}
+
+
+def teacher(model_id: str = TEACHER_B, **changes: Any) -> dict[str, Any]:
+    return {"model": {"model_id": model_id}, **changes}
