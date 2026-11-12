@@ -13,7 +13,6 @@ from khai.core.cv.container import Stage
 from khai.harness.cv.runner.operations import (
     Job,
     OperationClient,
-    OperationPorts,
     OperationScope,
     Submission,
     job_id,
@@ -48,7 +47,7 @@ class JobRequestTests(unittest.TestCase):
 
     def request(self, revision, stage):
         providers = WorkspaceProviders(Path(self.directory.name), defaults=local_defaults())
-        client = OperationClient(OperationPorts(None, None), providers, local_defaults())
+        client = OperationClient(None, providers, local_defaults())
         scope = OperationScope("plan_ops", revision, "run_ops", stage)
         request, _ = client.request(Submission(scope, "step"), Job(SLEEPER_PAYLOAD))
         return request

@@ -9,12 +9,22 @@ provisions a target, reaches a target or starts a process: by the time a plugin
 exists the worker has already registered over its own WebSocket connection.
 """
 
+import asyncio
+import concurrent.futures
 import ipaddress
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from khai.core.contracts.scope import AccessScope
-from khai.core.errors import ValidationError
+from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.compute.backends._base import TransportComputePlugin
 from khai.integrations.compute.connections import HostWorkerListener
+from khai.integrations.compute.controller import ComputeController
+from khai.integrations.compute.journal import JobJournal
+from khai.integrations.compute.projects import ProjectJournal
 from khai.integrations.compute.transport import WorkerTransport
 
 
@@ -61,3 +71,118 @@ class RegisteredComputePlugin(TransportComputePlugin):
                     )
             transport = listener.transport(worker_id)
         super().__init__(scope, target_id, transport)
+
+
+def registered_controller(
+    listener: HostWorkerListener, registration: WorkerRegistration, journals: Path
+) -> ComputeController:
+    """A ComputeController for one worker registered with ``listener``: its plugin, and the Job and
+    Project journals in ``journals`` (``jobs.sqlite``, ``projects.sqlite``; the folder is created).
+    Blocking file I/O: call it off the event loop."""
+    plugin = RegisteredComputePlugin(
+        registration.scope, registration.target_id, listener=listener, worker_id=registration.worker_id
+    )
+    journals.mkdir(parents=True, exist_ok=True)
+    return ComputeController(
+        scope=registration.scope,
+        plugins={registration.target_id: plugin},
+        journal=JobJournal(journals / "jobs.sqlite"),
+        projects=ProjectJournal(journals / "projects.sqlite"),
+    )
+
+
+CALL_SECONDS = 120.0  # one controller call
+
+
+@dataclass(frozen=True)
+class ComputeTimings:
+    """How often to poll the worker and how long to wait for each stage."""
+
+    poll_seconds: float = 2.0
+    project_ready_seconds: float = 1800.0  # the first pull of an operation image can take many minutes
+    worker_wait_seconds: float = 60.0
+    submit_seconds: float = 3600.0  # how long a submit is retried while the worker is busy
+
+
+class RegisteredCompute:
+    """A registered worker's ComputeController for callers on other threads (the gear sessions).
+
+    ``connect`` returns the controller and is awaited once, on first use (``on_listener``: the given
+    worker, else the first to register). ``start`` binds the event loop every ``call`` runs on.
+    ``timings`` are the callers' waits (Job starts) and the worker wait.
+    """
+
+    def __init__(
+        self, connect: Callable[[], Awaitable[ComputeController]], timings: ComputeTimings = ComputeTimings()
+    ) -> None:
+        self.timings, self._connect = timings, connect
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._controller: ComputeController | None = None
+        self._connecting: asyncio.Lock | None = None
+
+    @classmethod
+    def on_listener(
+        cls,
+        listener: HostWorkerListener,
+        journals: Path,
+        worker_id: str | None = None,
+        timings: ComputeTimings = ComputeTimings(),
+    ) -> "RegisteredCompute":
+        """The controller of ``worker_id`` (any worker when None) once it registers with ``listener``
+        within ``timings.worker_wait_seconds``; its journals in ``journals``."""
+
+        async def connect() -> ComputeController:
+            wait = timings.worker_wait_seconds
+            try:
+                if worker_id is None:
+                    registration = await listener.wait_for_any_worker(timeout_seconds=wait)
+                else:
+                    registration = await listener.wait_for_worker(worker_id, timeout_seconds=wait)
+            except ProviderError:
+                worker = f"worker {worker_id}" if worker_id else "a worker"
+                raise ProviderError(
+                    "compute_worker_unavailable", f"No {worker} registered within {wait:g} s", retryable=True
+                ) from None
+            return await asyncio.to_thread(registered_controller, listener, registration, journals)
+
+        return cls(connect, timings)
+
+    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    async def controller(self) -> ComputeController:
+        """The worker's ComputeController, connected once."""
+        if self._connecting is None:
+            self._connecting = asyncio.Lock()
+        async with self._connecting:
+            if self._controller is None:
+                self._controller = await self._connect()
+            return self._controller
+
+    def call(self, work: Callable[[Any], Awaitable[Any]], timeout_seconds: float = CALL_SECONDS) -> Any:
+        """``work(controller)`` run on the bound loop; its result. ``compute_not_started`` before
+        ``start``, ``compute_call_timeout`` (cancelled) past the timeout; refused on the loop's own
+        thread, which it would block."""
+        loop = self._loop
+        try:
+            on_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            raise RuntimeError("A compute call would block the event loop it runs on")
+        if loop is None or loop.is_closed():
+            raise ProviderError(
+                "compute_not_started", "The compute backend runs only while the gateway is running"
+            )
+
+        async def run() -> Any:
+            return await work(await self.controller())
+
+        future = asyncio.run_coroutine_threadsafe(run(), loop)
+        try:
+            return future.result(timeout_seconds)
+        except (TimeoutError, concurrent.futures.TimeoutError):  # one class only from Python 3.11
+            future.cancel()
+            raise ProviderError(
+                "compute_call_timeout", "The compute call did not finish in time", retryable=True
+            ) from None

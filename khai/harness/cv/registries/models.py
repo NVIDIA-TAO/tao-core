@@ -89,6 +89,7 @@ class ModelSpec:
     reports first (with the task's protocol); ``metrics`` lists all of them; ``failure_kinds`` is the
     task's gap-analysis vocabulary; ``analyzer`` is the component id of the model's task analyzer;
     ``supports_epochs``: ``train`` honors a per-experiment epoch count.
+    ``sources``: where the model's files are downloaded from (kept out of ``manifest``).
     """
 
     id: str
@@ -102,6 +103,7 @@ class ModelSpec:
     analyzer: str
     supports_epochs: bool
     manifest: dict = field(compare=False, repr=False)
+    sources: dict = field(default_factory=dict, compare=False, repr=False)
 
     @classmethod
     def from_manifest(cls, manifest: Mapping[str, Any], tasks: TaskRegistry) -> "ModelSpec":
@@ -132,7 +134,8 @@ class ModelSpec:
             tuple(profile["gap_analyzer"]["failure_kinds"]),
             analyzer_component(manifest["id"], profile["id"].split(".")[1]),
             bool(manifest.get("supports_epochs")),
-            deepcopy(dict(manifest)),
+            deepcopy({key: value for key, value in manifest.items() if key != "sources"}),
+            deepcopy(dict(manifest.get("sources") or {})),
         )
 
     def configure(self, config: Mapping[str, Any]) -> dict[str, Any]:
@@ -199,7 +202,8 @@ class ModelBinding:
 
     @property
     def fingerprint(self) -> str:
-        """The binding's component identity: a digest of its model, pack and configuration."""
+        """The binding's component identity: a digest of its model, pack and configuration (not the
+        spec's ``sources``: a run's files are pinned by their own digests)."""
         return digest(
             {
                 "model": self.model,

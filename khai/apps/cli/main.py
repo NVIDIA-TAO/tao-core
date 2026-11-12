@@ -312,6 +312,7 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
             worker_listener=application.worker_listener,
             gpu_smoke=application.gpu_smoke,
             storage_endpoints=application.storage_endpoints,
+            cv_compute=application.cv_compute,
         )
         # uvicorn uses the application logging handlers.
         uvicorn.run(

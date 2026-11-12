@@ -15,18 +15,21 @@ The config is a JSON file; relative paths in it are resolved against the file's 
 
 ``bindings`` are the site's model bindings (``registries.bindings.BindingCatalog``; a binding's
 ``pack`` may name a research pack folder with its own manifest, relative to the site file);
-``cv_defaults`` (optional) override the CV defaults (``khai.core.cv.defaults``).
+``cv_defaults`` (optional) override the CV defaults (``khai.core.cv.defaults``); ``stores`` (optional)
+are the site's dataset and model stores and model sources (``cv/stores.py``).
 ``defaults`` is optional: the site's task defaults that complete partial TaskSpecs
 (``cv/defaults.py``). ``domain`` is optional: ``scripted`` (default) runs the gear recipes on the
 scripted backends; ``production`` runs the Data Gear and the Model Gear as sessions on the workflow
 runner (``DataGearSessions``, ``ModelGearSessions``). Production needs ``data_gear``::
 
-    "data_gear": {"root": "gears", "khai_op": ["/opt/khai.op/.venv/bin/khai-op"], "gpus": 1}
+    "data_gear": {"root": "gears", "gpus": 1,
+                  "execution": {"images": {...}, "default_image": ...}}
 
 ``root`` holds both gears' sessions, the runner workspace (its artifact cache holds the site's
-checkpoints and every model the gears produce) and the local Jobs; ``khai_op`` is the command the
-Jobs run; ``gpus`` (optional) is how many GPUs the Jobs can use: a teacher whose training asks
-for more (``train.num_gpus`` or a ``train.gpu_ids`` entry) is refused before any Job runs.
+checkpoints and every model the gears produce); ``execution`` names the images the Jobs run in, on a
+worker through ComputeController (``GearExecution``); ``gpus`` (optional) is how many GPUs
+the Jobs can use: a teacher whose training asks for more (``train.num_gpus`` or a ``train.gpu_ids``
+entry) is refused before any Job runs.
 
 ``decision_overdue_seconds`` (optional, default ``DECISION_OVERDUE_SECONDS``) is how long a plan
 may wait for the plan supervisor's decision after a gear stage ended before the user is told.
@@ -39,12 +42,13 @@ placeholder that fails every request.
 import fcntl
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from khai.core.cv.container import ExecutionPort
 from khai.core.cv.defaults import load as load_cv_defaults
+from khai.core.cv.vocab import Operation
 from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DATA_GEAR_STEPS, DataGearSessions
@@ -59,13 +63,92 @@ from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import STAGES
 from khai.harness.cv.registries.bindings import BindingCatalog, register_external_packs
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
+from khai.harness.cv.runner.operations import ComputeSite
 from khai.harness.cv.schema import read_json, require_schema
+from khai.harness.cv.stores import STORES_SCHEMA, ContainerPaths, Stores
 from khai.harness.cv.targets import Gear
 
 SCRIPTED_BACKEND = "scripted"
 SCRIPTED_DOMAIN = "scripted"
 PRODUCTION_DOMAIN = "production"
 PRODUCTION_STAGES = {Gear.DATA: DATA_GEAR_STEPS, Gear.MODEL: MODEL_GEAR_STEPS}
+
+# ``data_gear.execution``: how the gear Jobs run on a worker through ComputeController: the images and
+# which one each operation uses, the worker (None: the first to register) and the containers' user and
+# /dev/shm size. Job folders and the controller's journals are under ``<data_gear.root>/compute``.
+COMPUTE_FOLDER = "compute"
+IMAGE_KEY = {"type": "string", "pattern": r"^[a-z][a-z0-9_]{0,63}$"}
+PINNED_IMAGE = {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$"}
+
+EXECUTION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["images", "default_image"],
+    "properties": {
+        "images": {
+            "type": "object",
+            "minProperties": 1,
+            "propertyNames": {"pattern": IMAGE_KEY["pattern"]},
+            "additionalProperties": PINNED_IMAGE,
+        },
+        "default_image": IMAGE_KEY,
+        "operation_images": {
+            "type": "object",
+            "propertyNames": {"enum": list(Operation.values())},
+            "additionalProperties": IMAGE_KEY,
+        },
+        "worker_id": {"type": "string", "minLength": 1},
+        "container_user": {"type": "string", "pattern": r"^[\w][\w.-]*(:[\w][\w.-]*)?$"},  # user[:group]
+        "shm_size": {"type": "string", "pattern": r"^[1-9][0-9]*[bkmgBKMG]?$"},
+    },
+}
+
+
+@dataclass(frozen=True)
+class GearExecution:
+    """The gear Jobs' ``images`` by key, the ``default_image`` and per-operation overrides, the
+    ``worker_id`` (None: the first to register), the containers' ``container_user`` and ``shm_size``
+    (None: the image's, Docker's), and the ``root`` folder of the Job folders and journals."""
+
+    images: Mapping[str, str]
+    default_image: str
+    operation_images: Mapping[str, str] = field(default_factory=dict)
+    worker_id: str | None = None
+    container_user: str | None = None
+    shm_size: str | None = None
+    root: Path = Path(COMPUTE_FOLDER)
+
+    def key_for(self, operation: str) -> str:
+        """The image key of ``operation``: its override, else the default."""
+        return self.operation_images.get(operation, self.default_image)
+
+    def docker_options(self) -> dict[str, Any]:
+        """The Docker options of the operation containers (``ContainerSpec.docker_options``)."""
+        options = {"init": True, "user": self.container_user, "shm_size": self.shm_size}
+        return {name: value for name, value in options.items() if value is not None}
+
+
+def gear_execution(section: Mapping[str, Any], root: Path = Path(COMPUTE_FOLDER)) -> GearExecution:
+    """A schema-valid ``data_gear.execution`` section, its Job folders and journals under ``root``;
+    ``invalid_config`` when it names an image key not in ``images``."""
+    images, overrides = section["images"], section.get("operation_images", {})
+    unknown = sorted({section["default_image"], *overrides.values()} - set(images))
+    if unknown:
+        raise ValidationError(
+            "invalid_config",
+            f"data_gear.execution names images not in 'images': {', '.join(unknown)}",
+            {"unknown_images": unknown, "images": sorted(images)},
+        )
+    return GearExecution(
+        images,
+        section["default_image"],
+        overrides,
+        section.get("worker_id"),
+        section.get("container_user"),
+        section.get("shm_size"),
+        root,
+    )
+
 
 CONFIG_SCHEMA = {
     "type": "object",
@@ -81,10 +164,10 @@ CONFIG_SCHEMA = {
         "data_gear": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["root", "khai_op"],
+            "required": ["root", "execution"],
             "properties": {
                 "root": {"type": "string"},
-                "khai_op": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "execution": EXECUTION_SCHEMA,
                 "gpus": {"type": "integer", "minimum": 0},
             },
         },
@@ -109,6 +192,7 @@ SITE_SCHEMA = {
     "properties": {
         "bindings": {"type": "array", "items": {"type": "object"}},
         "cv_defaults": {"type": "object"},
+        "stores": STORES_SCHEMA,
     },
 }
 
@@ -123,7 +207,7 @@ class SessionConfig:
     defaults: Path | None = None
     domain: str = SCRIPTED_DOMAIN
     data_gear_root: Path | None = None
-    khai_op: tuple[str, ...] = ()
+    gear_execution: GearExecution | None = None
     gpus: int | None = None
     decision_overdue_seconds: float = DECISION_OVERDUE_SECONDS
 
@@ -135,6 +219,7 @@ class SessionConfig:
         require_schema(CONFIG_SCHEMA, raw, "invalid_config", "The khai.op config is invalid")
         root = path.parent
         execution = raw["execution"]
+        gear = raw.get("data_gear")
         return cls(
             db=root / raw["db"],
             workspace=root / raw["workspace"],
@@ -143,23 +228,31 @@ class SessionConfig:
             backend_state=root / execution["state"],
             defaults=root / raw["defaults"] if "defaults" in raw else None,
             domain=raw.get("domain", SCRIPTED_DOMAIN),
-            data_gear_root=root / raw["data_gear"]["root"] if "data_gear" in raw else None,
-            khai_op=tuple(raw["data_gear"]["khai_op"]) if "data_gear" in raw else (),
+            data_gear_root=root / gear["root"] if gear else None,
+            gear_execution=(
+                gear_execution(gear["execution"], root / gear["root"] / COMPUTE_FOLDER) if gear else None
+            ),
             gpus=raw.get("data_gear", {}).get("gpus"),
             decision_overdue_seconds=raw.get("decision_overdue_seconds", DECISION_OVERDUE_SECONDS),
         )
 
 
 @contextmanager
-def service_session(config: SessionConfig, owner: str) -> Iterator[CvService]:
-    """``owner``'s service over the configured store and backends, under an exclusive file lock."""
+def service_session(
+    config: SessionConfig,
+    owner: str,
+    compute: Any = None,
+    model_store: Any = None,
+) -> Iterator[CvService]:
+    """``owner``'s service over the configured store and backends, under an exclusive file lock
+    (``compute`` and ``model_store``: the composition root's injected providers)."""
     config.db.parent.mkdir(parents=True, exist_ok=True)
     with open(f"{config.db}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         store = LoopStore(config.db)
         try:
             context = load_site(config.site)
-            execution, model_gear = _backends(config, context)
+            execution, model_gear = _backends(config, context, compute, model_store)
             ports = ServicePorts(
                 store=store,
                 execution=execution,
@@ -185,7 +278,8 @@ def load_site(path: Path) -> CvContext:
     defaults = load_cv_defaults(raw.get("cv_defaults"))
     models = ModelRegistry(catalog_specs(), defaults=defaults)
     register_external_packs(models, bindings)
-    return CvContext(BindingCatalog(models, bindings, defaults=defaults), defaults=defaults)
+    stores = Stores.load(raw["stores"], path.parent) if "stores" in raw else None
+    return CvContext(BindingCatalog(models, bindings, defaults=defaults), defaults=defaults, stores=stores)
 
 
 def _resolved_pack(binding: Mapping[str, Any], root: Path) -> dict[str, Any]:
@@ -201,14 +295,36 @@ def model_catalog(config_path: Path) -> CvModelCatalog:
     return CvModelCatalog(load_site(SessionConfig.load(config_path).site))
 
 
-def _backends(config: SessionConfig, context: CvContext) -> tuple[ExecutionPort, ExecutionPort]:
+def _backends(
+    config: SessionConfig,
+    context: CvContext,
+    compute: Any,
+    model_store: Any = None,
+) -> tuple[ExecutionPort, ExecutionPort]:
     """Data Gear and Model Gear backends: the gear sessions in production, else scripted."""
     if config.domain == PRODUCTION_DOMAIN:
-        if config.data_gear_root is None:
+        if config.data_gear_root is None or config.gear_execution is None:
             raise ValidationError(
                 "invalid_config", "The production domain needs the data_gear section", {}
             )
-        site = GearSite(context, config.data_gear_root, config.khai_op, config.gpus)
+        paths = store = None
+        if context.stores is not None:
+            packs = tuple(context.host(key).binding.pack for key in context.bindings)
+            paths = ContainerPaths.of(context.stores, context.defaults["packs"]["container"]["roots"], packs)
+            store = model_store(context.stores.models, context.stores.sources) if model_store else None
+        if compute is None:
+            raise ValidationError(
+                "compute_backend_unavailable",
+                "Gear Jobs run only through ComputeController: run the plans in the gateway with its"
+                " worker listener enabled",
+            )
+        if paths is None:
+            raise ValidationError(
+                "compute_mounts_need_stores",
+                "Gear Jobs mount the site's stores: declare stores in the khai-cv site file",
+            )
+        jobs = ComputeSite(compute, config.gear_execution, paths)
+        site = GearSite(context, config.data_gear_root, jobs, config.gpus, store)
         return DataGearSessions(site), ModelGearSessions(site)
     scenario: Mapping[str, Any] = read_json(config.scenario, "scenario")
     config.backend_state.mkdir(parents=True, exist_ok=True)

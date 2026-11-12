@@ -17,6 +17,7 @@ from khai.harness.cv.registries.bindings import BindingCatalog, HostBinding
 from khai.harness.cv.registries.models import ModelRegistry
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks
 from khai.harness.cv.registries.workflows import WorkflowRegistry, default_workflows
+from khai.harness.cv.stores import Stores
 
 
 @dataclass
@@ -26,13 +27,15 @@ class CvContext:
     ``bindings``: the site's bindings (``registries.bindings.BindingCatalog``; its model registry is
     ``models``). ``tasks`` and ``workflows``: the registries, by default the catalog's task profiles and
     the predefined workflows. ``defaults``: a loaded defaults document
-    (``khai.core.cv.defaults.load(overrides)``); the shipped one if omitted.
+    (``khai.core.cv.defaults.load(overrides)``); the shipped one if omitted. ``stores``: where the site
+    keeps its datasets and model files (``stores.Stores``); None when the site declares none.
     """
 
     bindings: BindingCatalog
     tasks: TaskRegistry = field(default_factory=default_tasks)
     workflows: WorkflowRegistry = field(default_factory=default_workflows)
     defaults: dict[str, Any] = field(default_factory=load_defaults)
+    stores: Stores | None = None
 
     @property
     def models(self) -> ModelRegistry:

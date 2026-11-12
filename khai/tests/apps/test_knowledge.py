@@ -552,7 +552,8 @@ def test_gateway_rag_and_worker_resources_close_together_even_on_failure(failure
         ]
 
 
-def test_factory_closes_chat_and_rag_when_worker_composition_fails(tmp_path):
+def test_factory_closes_rag_when_worker_composition_fails_before_chat(tmp_path):
+    # The worker listener is composed before the agents, whose khai-cv tools may run on its workers.
     from khai.apps.config.worker_listener import WorkerListenerConfig
 
     async def exercise():
@@ -588,7 +589,7 @@ def test_factory_closes_chat_and_rag_when_worker_composition_fails(tmp_path):
             pytest.raises(RuntimeError, match="worker failed"),
         ):
             await ApplicationFactory(config).open()
-        chat.close.assert_awaited_once()
+        chat.close.assert_not_awaited()
         resources.close.assert_awaited_once()
 
     asyncio.run(exercise())
@@ -602,6 +603,7 @@ def test_gateway_construction_failure_closes_rag_resources(tmp_path):
         worker_listener=None,
         gpu_smoke=None,
         storage_endpoints=None,
+        cv_compute=None,
         close_resources=AsyncMock(),
     )
     with (

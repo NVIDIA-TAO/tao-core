@@ -300,8 +300,17 @@ ACTIONS: dict[str, Action] = {
 }
 
 
-def run_action(config_path: Path, owner: str, name: str, values: Mapping[str, Any]) -> Any:
-    """Run the action ``name`` for ``owner`` with its parameter values, in this thread.
+def run_action(
+    config_path: Path,
+    owner: str,
+    name: str,
+    values: Mapping[str, Any],
+    *,
+    compute: Any = None,
+    model_store: Any = None,
+) -> Any:
+    """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
+    ``model_store``: the composition root's injected providers).
 
     Blocks while another action holds the loop lock. Returns the action's result; raises its
     error (``KhaiError``), ``unknown_action`` for a name that is not an action. Each run is logged
@@ -319,7 +328,7 @@ def run_action(config_path: Path, owner: str, name: str, values: Mapping[str, An
     }
     started = time.monotonic()
     try:
-        result = _run(action, config_path, owner, values)
+        result = _run(action, config_path, owner, values, compute=compute, model_store=model_store)
     except KhaiError as error:
         log_event(
             _LOGGER,
@@ -335,8 +344,8 @@ def run_action(config_path: Path, owner: str, name: str, values: Mapping[str, An
     return result
 
 
-def _run(action: Action, config_path: Path, owner: str, values: Mapping[str, Any]) -> Any:
-    with service_session(SessionConfig.load(config_path), owner) as service:
+def _run(action: Action, config_path: Path, owner: str, values: Mapping[str, Any], **providers: Any) -> Any:
+    with service_session(SessionConfig.load(config_path), owner, **providers) as service:
         if action.reconciles:
             service.reconcile()
         result = action.handler(service, values)

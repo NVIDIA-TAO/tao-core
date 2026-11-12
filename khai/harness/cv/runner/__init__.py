@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CV runner: runs one gear session (one gear's run of one teacher) on the harness host. It stages the
 request's data, lays out the workflow's steps, runs them through components and decides from numbers;
-every step that touches data or a model is one Job through the ExecutionPort (``operations``), run by
+every step that touches data or a model is one Job through ComputeController (``operations``), run by
 khai.op in the operation container (the harness decides, khai.op computes).
 
 One role per folder:
@@ -14,16 +14,16 @@ One role per folder:
                    (routing), ``model_gear`` (fit ladder, NAS controller)
 * ``engine/``      ``Runner``: runs a graph through registered components, with receipts, recovery and
                    control
-* ``operations``   the one place work becomes a Job: submit, reconcile, poll, cancel, collect; ``local``
-                   runs Jobs as ``khai-op`` processes for development and tests
+* ``operations``   the one place work becomes a Job: submit, reconcile, poll, cancel, collect; its
+                   ``ComputeSite`` runs each Job on the worker through ComputeController
 * ``compose``      the composition root: every component a graph can name (Jobs + the runner's decisions)
 * entry points     ``staging``: the request's data staged and checked before the first Job;
                    ``run_spec``: a revision's run spec into its graph and run; ``check``: the image check
 * records          ``results`` (the RunResult), ``workspace`` (file-backed stores),
                    ``cache`` (artifacts)
 
-The ExecutionPort and its ``JobFiles`` (``khai.core.cv.container``) arrive injected; the runner
-never imports the planner, the apps or the integrations, and never numpy or torch.
+The gateway's ``Compute`` (the worker's ComputeController) arrives injected; the runner never
+imports the planner, the apps or the integrations, and never numpy or torch.
 """
 
 from khai.harness.cv.errors import DecisionAsk, DecisionRequired

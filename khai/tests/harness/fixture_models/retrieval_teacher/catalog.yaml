@@ -1,0 +1,41 @@
+# Selection metadata for the retrieval-teacher fixture, with the catalog sources a site prepares
+# into its models store (the PAS teacher's shape: Hugging Face weights per variant, an NGC checkpoint).
+contract_version: 1
+id: retrieval-teacher
+title: Retrieval teacher fixture
+description: Tiny test model for the retrieval task whose files come from catalog sources.
+tasks:
+- embedding.retrieval.v1
+data_format: retrieval.identities
+roles:
+- model
+- embedder
+operations:
+- predict
+- evaluate
+- train
+- analyze
+- embed
+- mine
+- infer
+entry: pack:RetrievalTeacherPack
+requirements:
+  device: cpu
+  modules:
+  - numpy
+supports_epochs: true
+variants:
+- fixture-so400m-256
+- fixture-base-224
+- fixture-g-384
+parameter_count: null
+catalog: []
+sources:
+  weights:
+    config: model.snapshot
+    variant: model.variant
+    variants:
+      fixture-so400m-256: hf://google/fixture-so400m-256@main
+      fixture-base-224: hf://google/fixture-base-224@main
+  checkpoint:
+    source: ngc://nvidia/tao/fixture_teacher:trainable_v1

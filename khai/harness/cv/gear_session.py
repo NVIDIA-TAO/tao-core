@@ -6,13 +6,15 @@ sessions share.
 A gear's stage has one step whose job is the session request. ``GearSessions`` is the gear's
 backend (an ``ExecutionPort``): ``submit`` records the request and starts a driver thread; the
 driver builds the revision's run spec (the gear's ``spec``: staging its data first) and runs it
-(``runner.run_spec.run_revision``), its Jobs on the session site's ``ExecutionPort`` (local
-``khai-op`` processes). ``status`` reads the session record; a session no driver of this process
-advances is resumed by a new one (the run is saved, so it continues where it stopped). ``result``
-is the gear's result document (``finished``).
+(``runner.run_spec.run_revision``), its Jobs on the session site's ``ComputeSite``
+(``runner.operations``). ``status``
+reads the session record; a session no driver of this process advances is resumed by a new one (the
+run is saved, so it continues where it stopped). ``result`` is the gear's result document
+(``finished``).
 A driver error fails the session with its message (an unexpected one is also logged), so the stage
 never waits on a dead driver. ``cancel`` during staging cancels the staging Job that runs
-(``SessionCancel``); during the run, the run stops at its next safe point.
+(``SessionCancel``); during the run, the run stops at its next safe point. An ended session releases
+its plan's execution resources (``GearSite.release``).
 
 Who answers a decision the run parks on is the request's ``decisions.answerer``: ``policy`` (the
 scripted flow) never parks; ``agent`` parks, the session reports the decision
@@ -23,26 +25,27 @@ through an agent task).
 import fcntl
 import json
 import logging
-import os
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from khai.core.cv.container import JobState, JobStatus, Stage
+from khai.core.cv.validation import atomic_json
 from khai.core.cv.vocab import ErrorCode, Operation, RunState, StepState, StopCause, operation_component
 from khai.core.errors import ConflictError, KhaiError, NotFoundError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import RunCancelled, fail
+from khai.harness.cv.gear_models import prepare_models
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.runner.compose import default_registry, register_model
 from khai.harness.cv.runner.engine import Runner, RunnerOptions
 from khai.harness.cv.runner.gears import BoundRunner
-from khai.harness.cv.runner.local import local_ports
 from khai.harness.cv.runner.operations import (
+    ComputeSite,
     DatasetOperations,
     OperationClient,
     OperationScope,
@@ -59,7 +62,6 @@ from khai.harness.logs import log_event
 _LOGGER = logging.getLogger(__name__)
 SESSIONS_DIR = "sessions"
 RUNNER_DIR = "runner"  # the runner's workspace: the artifact cache, runs, work
-EXECUTION_DIR = "execution"  # the local Jobs
 
 
 class SessionState:
@@ -82,22 +84,31 @@ _JOB_STATE = {
 class GearSite:
     """Where gear sessions run: the CV ``context`` (the teachers' bindings), the ``root`` folder
     (``sessions/``, the runner workspace whose artifact cache holds the site's checkpoints and every
-    model the gears produce, and the local Jobs), the ``khai_op`` command the Jobs run (a khai.op
-    environment's ``khai-op``) and the GPUs the Jobs can use (``gpus``; None: not configured).
+    model the gears produce, and the local Jobs), the ``compute`` the Jobs run on, the GPUs the Jobs
+    can use (``gpus``; None: not configured) and the site's injected models ``model_store``.
     """
 
     context: CvContext
     root: Path
-    khai_op: Sequence[str]
+    compute: ComputeSite
     gpus: int | None = None
+    model_store: Any = None
 
     @property
     def providers(self) -> WorkspaceProviders:
         return WorkspaceProviders(self.root / RUNNER_DIR, defaults=self.context.defaults)
 
     def client(self, providers: WorkspaceProviders) -> OperationClient:
-        ports = local_ports(self.root / EXECUTION_DIR, list(self.khai_op))
-        return OperationClient(ports, providers, self.context.defaults)
+        return OperationClient(self.compute, providers, self.context.defaults)
+
+    def release(self, plan_id: str, session_state: str) -> None:
+        """Close the plan's resources after a success, else stop them (a Job may still run)."""
+        succeeded = session_state == SessionState.SUCCEEDED
+        try:
+            stop = "close_plan" if succeeded else "cancel_plan"
+            self.compute.compute.call(lambda controller: getattr(controller, stop)(plan_id))
+        except Exception:  # the session already ended: a provider error must not crash the driver
+            _LOGGER.warning("could not release the execution resources of plan %s", plan_id, exc_info=True)
 
 
 _DRIVERS: dict[str, threading.Thread] = {}
@@ -152,7 +163,7 @@ class GearSessions:
         progress: dict[str, Any] = {"state": record["state"]}
         spec = record.get("spec")
         if spec is None:
-            progress["phase"] = "staging the data"
+            progress["phase"] = _preparation_phase(record)
             return progress
         providers = self._site.providers
         run = self._run_of(record)
@@ -202,7 +213,8 @@ class GearSessions:
         record = self._load(job_id)
         if record is None or record["state"] in _JOB_STATE:
             return
-        self._save(job_id, {**record, "cancel": True})
+        self._sessions.mkdir(parents=True, exist_ok=True)
+        self._cancel_marker(job_id).touch()
         run = self._run_of(record)
         if run is not None:  # a live run stops at its next safe point, its running Job cancelled
             self._runner(record["job"])[0].runner.cancel(run["id"])
@@ -277,15 +289,18 @@ class GearSessions:
                 record = {**self._load(job_id), "state": SessionState.FAILED, "error": message}
             self._save(job_id, record)
             log_event(_LOGGER, "gear.session", gear=self.part, job_id=job_id, state=record["state"])
+            if record["state"] in _JOB_STATE:
+                self._site.release(record["job"]["plan_id"], record["state"])
 
     def _run(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
-        job = record["job"]
-        bound, providers = self._runner(job)
         control = self._cancel_control(job_id)
         try:  # a cancel before the run re-attaches the staging Job that runs, and cancels it
+            record = self._prepared(job_id, record, control)
+            job = record["job"]
+            bound, providers = self._runner(job)
             spec = record.get("spec") or self.spec(job, bound, providers, control)
         except RunCancelled as stopped:
-            return {**record, "state": SessionState.CANCELLED, "error": stopped.message}
+            return {**self._load(job_id), "state": SessionState.CANCELLED, "error": stopped.message}
         if not record.get("run_id") and control.requested():
             return {**record, "state": SessionState.CANCELLED, "error": "cancel requested"}
         record = {**record, "state": SessionState.RUNNING, "spec": spec}
@@ -302,6 +317,24 @@ class GearSessions:
         if run["status"] == RunState.CANCELLED:
             return {**record, "state": SessionState.CANCELLED, "error": run.get("reason")}
         return self.finished(record, bound, run)
+
+    def _prepared(self, job_id: str, record: dict[str, Any], control: "SessionCancel") -> dict[str, Any]:
+        """The record with its job's model files prepared once (``gear_models``), saving ``preparing``."""
+        if "prepared" in record:
+            return record
+        report = _prepare_report(
+            lambda value: self._save(job_id, {**(self._load(job_id) or {}), "preparing": value}), control
+        )
+        job, prepared = prepare_models(
+            self._site.context, self._site.model_store, self._site.providers, record["job"], report
+        )
+        record = {**self._load(job_id), "job": job, "prepared": prepared}
+        record.pop("preparing", None)
+        self._save(job_id, record)
+        if prepared:
+            models = sorted(prepared["models"])
+            log_event(_LOGGER, "gear.models_prepared", gear=self.part, job_id=job_id, models=models)
+        return record
 
     def job(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """The run's job from the submitted session request (as it is, unless a gear converts it)."""
@@ -380,18 +413,20 @@ class GearSessions:
         return self._sessions / f"{job_id}.json"
 
     def _cancel_control(self, job_id: str) -> "SessionCancel":
-        return SessionCancel(lambda: bool((self._load(job_id) or {}).get("cancel")))
+        """A cancel is the ``<job id>.cancel`` marker file, which record saves never overwrite (or an older
+        record's ``cancel`` field)."""
+        marker = self._cancel_marker(job_id)
+        return SessionCancel(lambda: marker.is_file() or bool((self._load(job_id) or {}).get("cancel")))
+
+    def _cancel_marker(self, job_id: str) -> Path:
+        return self._sessions / f"{job_id}.cancel"
 
     def _load(self, job_id: str) -> dict[str, Any] | None:
         path = self._path(job_id)
         return json.loads(path.read_text()) if path.is_file() else None
 
     def _save(self, job_id: str, record: Mapping[str, Any]) -> None:
-        self._sessions.mkdir(parents=True, exist_ok=True)
-        path = self._path(job_id)
-        temporary = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        temporary.write_text(json.dumps(record, sort_keys=True))
-        temporary.replace(path)
+        atomic_json(self._path(job_id), record)
 
     @contextmanager
     def _exclusive(self, job_id: str) -> Iterator[bool]:
@@ -404,6 +439,37 @@ class GearSessions:
                 yield False
                 return
             yield True
+
+
+PREPARE_REPORT_SECONDS = 2.0  # how often a download's progress is saved to the session record
+GIGABYTE = 1e9
+
+
+def _prepare_report(save: Callable[[dict[str, Any]], None], control: "SessionCancel") -> Callable[..., None]:
+    """A download's progress callback: every ``PREPARE_REPORT_SECONDS``, check cancel and save progress."""
+    saved_at = [0.0]
+
+    def report(uri: str, done: int, total: int | None) -> None:
+        now = time.monotonic()
+        if now - saved_at[0] >= PREPARE_REPORT_SECONDS or (total is not None and done >= total):
+            control.check_cancelled()
+            saved_at[0] = now
+            save({"uri": uri, "bytes": done, "total": total})
+
+    return report
+
+
+def _preparation_phase(record: Mapping[str, Any]) -> str:
+    """What a session does before its run spec exists: downloading model files, else staging data."""
+    if "prepared" in record:
+        return "staging the data"
+    preparing = record.get("preparing")
+    if not preparing:
+        return "preparing the model files"
+    total = preparing.get("total")
+    done = f"{preparing['bytes'] / GIGABYTE:.1f}"
+    size = f" / {total / GIGABYTE:.1f} GB" if total else " GB"
+    return f"downloading {preparing['uri']} ({done}{size})"
 
 
 @dataclass(frozen=True)

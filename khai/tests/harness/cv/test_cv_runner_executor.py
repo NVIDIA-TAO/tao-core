@@ -3,9 +3,6 @@
 """Runner graph execution: validation, receipts, recovery, control, review and the wall-time budget."""
 
 import json
-import os
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -14,6 +11,7 @@ from pathlib import Path
 from threading import Thread
 from unittest.mock import patch
 
+from compute_jobs import CV_IMAGE, NO_CV_IMAGE, ComputeJobs, sleeping
 from harness_cv_support import SIMPLE, deft_runner, local_defaults, revision_operations
 
 from khai.core.cv.container import JobState, JobStatus
@@ -30,8 +28,7 @@ from khai.harness.cv.runner import (
 )
 from khai.harness.cv.runner.engine import RunLimits, RunnerOptions
 from khai.harness.cv.runner.gears import BoundRunner
-from khai.harness.cv.runner.local import LOG_TAIL_LINES, LocalOperations, local_ports
-from khai.harness.cv.runner.operations import OPERATIONS_DIR, Job, OperationClient, OperationPorts
+from khai.harness.cv.runner.operations import OPERATIONS_DIR, Job, OperationClient, job_id
 from khai.harness.cv.runner.run_spec import no_gain_patience, run_revision
 from khai.harness.cv.runner.workspace import (
     WorkspaceProviders,
@@ -43,7 +40,8 @@ from khai.harness.cv.runner.workspace import (
     WorkspaceRunStore as SQLiteRunStore,
 )
 
-# A Job that only records its process id and sleeps: what a long GPU operation looks like to the runner.
+# A Job that sleeps on the worker (``compute_jobs.sleeping``): what a long GPU operation looks like to the
+# runner.
 SLEEPER_PAYLOAD = {
     "contract_version": 1,
     "operation": "probe",
@@ -56,14 +54,9 @@ SLEEPER_PAYLOAD = {
 }
 
 
-def sleeper(marker):
-    """A ``khai-op`` stand-in whose Job writes its process id to ``marker`` and sleeps (it never reads
-    its cancel file, so only the backend's hard stop ends it)."""
-    code = (
-        f"import os,time; from pathlib import Path; Path({str(marker)!r}).write_text(str(os.getpid())); "
-        "time.sleep(30)"
-    )
-    return [sys.executable, "-c", code]
+def started(compute):
+    """Whether a sleeping Job of ``compute`` runs on the worker."""
+    return any((folder / "started").exists() for folder in compute.job_folders())
 
 
 class RunnerTests(unittest.TestCase):
@@ -75,8 +68,7 @@ class RunnerTests(unittest.TestCase):
         self.registry.register_function(
             ComponentDescriptor(id="increment", version="1", kind="checker"),
             lambda request: (
-                self.calls.append(request["value"])
-                or {"schema_version": 1, "value": request["value"] + 1}
+                self.calls.append(request["value"]) or {"schema_version": 1, "value": request["value"] + 1}
             ),
             ComponentSchemas(SIMPLE, SIMPLE),
         )
@@ -126,9 +118,7 @@ class RunnerTests(unittest.TestCase):
             ("lte", 1, "succeeded"),
         ):
             graph = deepcopy(self.graph)
-            graph["steps"][0]["stop_if"] = [
-                {"path": ["value"], "op": op, "value": value, "reason": "target"}
-            ]
+            graph["steps"][0]["stop_if"] = [{"path": ["value"], "op": op, "value": value, "reason": "target"}]
             self.assertEqual(self.runner.run(graph)["status"], expected, (op, value))
         graph["steps"][0]["stop_if"][0]["value"] = "2"
         with self.assertRaisesRegex(ValueError, "numeric stop threshold"):
@@ -273,8 +263,9 @@ class RuntimeControlTests(unittest.TestCase):
         self.assertIsNone(second.status(key)["control"]["owner_pid"])
         self.assertGreaterEqual(second.status(key)["steps"]["first"]["duration_seconds"], 0)
 
+    @unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)
     def test_cancel_stops_the_active_job_and_waits_for_its_confirmation(self):
-        marker = self.root / "child.pid"
+        compute = ComputeJobs(self.root, argv=sleeping())
 
         class Worker:
             descriptor = ComponentDescriptor(id="worker", version="1", kind="checker")
@@ -285,9 +276,7 @@ class RuntimeControlTests(unittest.TestCase):
 
         self.registry.register(Worker(), ComponentSchemas(SIMPLE, SIMPLE))
         providers = LocalProviders(self.root, defaults=local_defaults())
-        operations = revision_operations(
-            providers, local_ports(self.root / "sleeper", sleeper(marker)), ("plan_t", 7)
-        )
+        operations = revision_operations(providers, compute.site, ("plan_t", 7))
         self.runner = Runner(self.registry, providers, RunnerOptions(operations=operations))
         graph = deepcopy(self.graph)
         graph["steps"][0]["component"] = "worker"
@@ -303,18 +292,18 @@ class RuntimeControlTests(unittest.TestCase):
         thread = Thread(target=advance)
         thread.start()
         try:
-            deadline = time.monotonic() + 5
-            while not marker.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(marker.exists(), errors)
-            deft_runner(self.registry, self.root).cancel(key)
-            thread.join(5)
+            deadline = time.monotonic() + 300  # the first Job prepares its Project
+            while not started(compute) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            self.assertTrue(started(compute), errors)
+            # Another process's runner over the same folders asks for the cancel
+            Runner(self.registry, providers, RunnerOptions(operations=operations)).cancel(key)
+            thread.join(60)
             self.assertFalse(thread.is_alive())
             self.assertFalse(errors)
             self.assertEqual(outcome[0]["status"], "cancelled")
             self.assertEqual(outcome[0]["steps"]["first"]["status"], "cancelled")
-            with self.assertRaises(ProcessLookupError):
-                os.kill(int(marker.read_text()), 0)
+            self.assertEqual(compute.open_projects("plan_t"), [])  # its container stopped
             self.assertFalse(self.calls)
         finally:
             self.runner.runs.control(key, "cancel")
@@ -384,9 +373,7 @@ class RuntimeControlTests(unittest.TestCase):
 
         def create():
             ids.append(
-                deft_runner(self.registry, self.root).create(
-                    self.graph, idempotency_key="one-experiment"
-                )
+                deft_runner(self.registry, self.root).create(self.graph, idempotency_key="one-experiment")
             )
 
         threads = [Thread(target=create) for _ in range(4)]
@@ -536,26 +523,23 @@ class RetrySubmissionTests(RuntimeControlTests):
 
     def test_a_retried_step_submits_a_new_job(self):
         submitted = []
+        root = self.root
 
-        class Execution:
-            def submit(self, job_id, job):
-                submitted.append(job_id)
+        class Jobs:
+            def submit(self, request):
+                submitted.append(job_id(request))
 
-            def status(self, job_id):
-                return JobStatus(JobState.FAILED, "boom") if job_id in submitted else None
+            def status(self, request):
+                return JobStatus(JobState.FAILED, "boom") if job_id(request) in submitted else None
 
-            def result(self, job_id):
-                return {}
-
-            def cancel(self, job_id):
+            def cancel(self, request):
                 pass
 
-        class Files:
-            def stage(self, job_id, files):
+            def stage(self, request, files):
                 pass
 
-            def outputs(self, job_id):
-                return self.root
+            def outputs(self, request):
+                return root
 
         class Worker:
             descriptor = ComponentDescriptor(id="job_worker", version="1", kind="checker")
@@ -566,7 +550,7 @@ class RetrySubmissionTests(RuntimeControlTests):
 
         self.registry.register(Worker(), ComponentSchemas(SIMPLE, SIMPLE))
         providers = WorkspaceProviders(self.root, defaults=local_defaults())
-        operations = revision_operations(providers, OperationPorts(Execution(), Files()), ("plan_t", 7))
+        operations = revision_operations(providers, Jobs(), ("plan_t", 7))
         runner = Runner(self.registry, providers, RunnerOptions(operations=operations))
         graph = deepcopy(self.graph)
         graph["steps"] = [graph["steps"][0] | {"component": "job_worker"}]
@@ -588,30 +572,27 @@ class AbandonedCancelTests(RuntimeControlTests):
     def _abandoned(self, status):
         """A run whose first step is RUNNING with one live Job ``job-1`` on the fake backend."""
         jobs = {"job-1": status}
+        root = self.root
 
-        class Execution:
-            def submit(self, job_id, job):
-                jobs.setdefault(job_id, JobStatus(JobState.RUNNING))
+        class Jobs:
+            def submit(self, request):
+                jobs.setdefault(request["job"], JobStatus(JobState.RUNNING))
 
-            def status(self, job_id):
-                return jobs.get(job_id)
+            def status(self, request):
+                return jobs.get(request["job"])
 
-            def result(self, job_id):
-                return {}
-
-            def cancel(self, job_id):
+            def cancel(self, request):
                 if jobs.get("cancel_fast"):
-                    jobs[job_id] = JobStatus(JobState.CANCELLED)
+                    jobs[request["job"]] = JobStatus(JobState.CANCELLED)
 
-        class Files:
-            def stage(self, job_id, files):
+            def stage(self, request, files):
                 pass
 
-            def outputs(self, job_id):
-                return self.root
+            def outputs(self, request):
+                return root
 
         providers = WorkspaceProviders(self.root, defaults=local_defaults())
-        operations = revision_operations(providers, OperationPorts(Execution(), Files()), ("plan_t", 7))
+        operations = revision_operations(providers, Jobs(), ("plan_t", 7))
         runner = Runner(self.registry, providers, RunnerOptions(operations=operations))
         key = runner.create(self.graph)
         run = runner.runs.get(key)
@@ -625,7 +606,7 @@ class AbandonedCancelTests(RuntimeControlTests):
                     "job_id": "job-1",
                     "idempotency_key": "k",
                     "submitted_at": 0,
-                    "request": {"run_id": key, "step_id": "first"},
+                    "request": {"run_id": key, "step_id": "first", "job": "job-1"},
                 }
             )
         )
@@ -647,93 +628,25 @@ class AbandonedCancelTests(RuntimeControlTests):
         self.assertEqual(jobs["job-1"].state, JobState.CANCELLED)  # the Job's stop was confirmed
 
 
-class LocalBackendHardeningTests(unittest.TestCase):
-    """The local backend kills a Job's whole process group and a re-attached Job times out from its
-    submission, not its wait.
-    """
-
-    @unittest.skipUnless(hasattr(os, "killpg"), "POSIX only")
-    def test_stop_kills_the_jobs_child_processes(self):
-        with tempfile.TemporaryDirectory() as root:
-            local = LocalOperations(root)
-            folder = local.folder("j1")
-            folder.mkdir(parents=True)
-            child = Path(root) / "child.pid"
-            parent = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    "import subprocess,sys,time;"
-                    "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
-                    "open(sys.argv[1],'w').write(str(c.pid));"
-                    "time.sleep(60)",
-                    str(child),
-                ],
-                start_new_session=True,
-            )
-            for _ in range(300):
-                if child.is_file():
-                    break
-                time.sleep(0.01)
-            pid = int(child.read_text())
-            local._stop("j1", parent)
-            time.sleep(0.1)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
-
-    def test_a_failed_process_reports_its_last_output_with_secrets_masked(self):
-        script = (
-            "import sys;"
-            "[print('noise', n, flush=True) for n in range(40)];"
-            "print('WANDB_API_KEY=abc123 token: xyz Bearer s3cr3t', flush=True);"
-            "print('AttributeError: type object has no attribute EXPORT_METADATA', file=sys.stderr);"
-            "sys.exit(1)"
-        )
-        with tempfile.TemporaryDirectory() as root:
-            local = LocalOperations(root, command=(sys.executable, "-c", script))
-            local.submit("j1", {"operation": "probe"})
-            for _ in range(500):
-                status = local.status("j1")
-                if status.state is not JobState.RUNNING:
-                    break
-                time.sleep(0.01)
-
-        self.assertEqual(status.state, JobState.FAILED)
-        self.assertTrue(status.error.startswith("khai-op exited 1; its last output: "))
-        self.assertTrue(status.error.endswith("no attribute EXPORT_METADATA"))
-        self.assertNotIn("noise 0", status.error)  # only the last lines
-        self.assertEqual(status.error.count("|"), LOG_TAIL_LINES - 1)
-        for secret in ("abc123", "xyz", "s3cr3t"):
-            self.assertNotIn(secret, status.error)
+class OperationTimeoutTests(unittest.TestCase):
+    """A re-attached Job times out from its submission, not its wait."""
 
     def test_a_reattached_job_times_out_from_its_submission(self):
         cancelled = []
+        request = {"plan_id": "p", "project_id": "r1", "idempotency_key": "a" * 64}
 
-        class Execution:
-            def submit(self, job_id, job):
-                pass
-
-            def status(self, job_id):
+        class Jobs:
+            def status(self, request):
                 return JobStatus(JobState.CANCELLED) if cancelled else JobStatus(JobState.RUNNING)
 
-            def result(self, job_id):
-                return {}
-
-            def cancel(self, job_id):
-                cancelled.append(job_id)
-
-        class Files:
-            def stage(self, job_id, files):
-                pass
-
-            def outputs(self, job_id):
-                return Path(root)
+            def cancel(self, request):
+                cancelled.append(request["idempotency_key"])
 
         with tempfile.TemporaryDirectory() as root:
             providers = WorkspaceProviders(root, defaults=local_defaults())
             defaults = local_defaults()
-            client = OperationClient(OperationPorts(Execution(), Files()), providers, defaults)
+            client = OperationClient(Jobs(), providers, defaults)
             timeout = defaults["execution"]["timeout_s"]
             with self.assertRaisesRegex(Exception, "exceeded its timeout"):
-                client._wait("j1", None, None, time.time() - timeout - 10)
-            self.assertEqual(cancelled, ["j1"])  # timed out from submission, not a fresh window
+                client._wait(request, None, None, time.time() - timeout - 10)
+            self.assertEqual(cancelled, ["a" * 64])  # timed out from submission, not a fresh window

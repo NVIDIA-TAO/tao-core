@@ -5,6 +5,7 @@
 
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from khai.harness.agents.agent_tasks import DefaultAnswers
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
@@ -24,6 +25,18 @@ class PlanWiringTests(unittest.TestCase):
         runtime = _plan_runtime(self.cv, agents, PlanRuntimeSettings(poll_seconds=5))
 
         self.assertIs(runtime.executor._tasks, gear)
+
+    def test_the_plans_actions_run_on_the_injected_compute_backend_and_model_store(self):
+        compute, store = object(), object()
+        cv = KhaiCvToolSettings(config_path=Path("khai-cv.json"), compute=compute, model_store=store)
+        agents = _Agents(intake=object(), supervisor=object())
+        calls = []
+
+        with mock.patch("khai.apps.bootstrap.factory.run_action", lambda *args, **kw: calls.append(kw)):
+            runtime = _plan_runtime(cv, agents, PlanRuntimeSettings(poll_seconds=5))
+            runtime.scheduler._backend.queue()
+
+        self.assertEqual(calls, [{"compute": compute, "model_store": store}])
 
     def test_no_plan_runtime_without_a_plan_supervisor_or_when_it_is_off(self):
         self.assertIsNone(_plan_runtime(self.cv, _Agents(intake=object()), PlanRuntimeSettings()))

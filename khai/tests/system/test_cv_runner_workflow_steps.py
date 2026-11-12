@@ -11,8 +11,8 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
+from compute_jobs import job_folders
 from cv_support import (
-    EXECUTION_DIR,
     MINING_DEFT,
     deft_runner,
     mgd_fixture,
@@ -126,9 +126,9 @@ class DeftStepsTests(unittest.TestCase):
         self.assertEqual(
             result["i1_gap"]["provenance"]["component_id"], f"analyze.{self.binding.model}.referring"
         )
-        jobs = sorted((self.root / "state" / EXECUTION_DIR).iterdir())
+        jobs = job_folders(self.root)
         deft_runner(self.runner.registry, self.root / "state").resume(saved["id"])
-        self.assertEqual(sorted((self.root / "state" / EXECUTION_DIR).iterdir()), jobs)  # no replay
+        self.assertEqual(job_folders(self.root), jobs)  # no replay
         environment = self.runner.artifacts.read_json(result["baseline"]["provenance"]["environment"])
         self.assertEqual(environment["binding_digest"], self.binding.fingerprint)
 
@@ -144,7 +144,7 @@ class DeftStepsTests(unittest.TestCase):
 
     def test_invalid_settings_are_rejected_before_any_model_job(self):
         # The fixture's dataset snapshot Jobs
-        jobs = sorted((self.root / "state" / EXECUTION_DIR).iterdir())
+        jobs = job_folders(self.root)
         for change in (
             {"iterations": 0},
             {"iterations": True},
@@ -167,7 +167,7 @@ class DeftStepsTests(unittest.TestCase):
             }
             with self.subTest(change=change, kpi=kpi), self.assertRaises((ValueError, KhaiError)):
                 deft(BoundRunner(self.runner, self.binding), inputs, kpi=kpi, **change)
-        self.assertEqual(sorted((self.root / "state" / EXECUTION_DIR).iterdir()), jobs)
+        self.assertEqual(job_folders(self.root), jobs)
 
     def test_requested_epochs_reach_every_train_step_when_the_model_supports_them(self):
         def trains(graph):

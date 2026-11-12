@@ -21,7 +21,7 @@ fine-tune loop only starts the session, polls it and reads its final outcome.
   into the run's job (``job``), records it and starts a driver thread. The driver stages the data
   (``runner.staging``: snapshots, the disjoint and experiment checks, which pin the mining policy's
   embedding space for the neighbour selector), builds the revision's run spec and runs it
-  (``runner.run_spec.run_revision``), its Jobs on the session site's ``ExecutionPort``.
+  (``runner.run_spec.run_revision``), its Jobs on the session site's ``ComputeSite``.
   ``status`` reads the session record; a session no driver of this process advances is resumed by a
   new one (the run is saved, so it continues where it stopped). ``result`` is a
   ``khai.core.cv.schema.gears.DataGearResult``.
@@ -38,6 +38,7 @@ from khai.core.cv.container import JobState
 from khai.core.cv.defaults import method_params
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult
+from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import ErrorCode, Gear, Module
 from khai.harness.cv.errors import fail
@@ -71,7 +72,7 @@ SESSION_JOB_SCHEMA = {
         "request": json_schema(DataGearRequest),
         "plan_id": TEXT_SCHEMA,
         "revision": {"type": "integer", "minimum": 1},
-        "checkpoint": json_schema(Ref),  # the starting checkpoint, with its digest
+        "checkpoint": {"oneOf": [json_schema(Ref), json_schema(CheckpointSource)]},  # a Ref, or a source
         "decisions": _OBJECT,  # {answerer, no_gain_patience?}
         "settings": _OBJECT,  # the workflow settings the request has no field for (iterations, ...)
         "heldout": _OBJECT,  # the sealed roles by role: the mining step excludes their samples
@@ -127,7 +128,7 @@ class DataGearSession(Step):
             "teacher": {
                 "model_id": model["model_id"],
                 "pack": model["model_id"],  # the site binding: the session resolves its pack
-                "checkpoint": model["checkpoint"]["uri"],
+                "checkpoint": model["checkpoint"].get("uri") or model["checkpoint"]["source"],
             },
             "datasets": {
                 role: data for role, data in gears["datasets"].items() if not _held_out(role, data)

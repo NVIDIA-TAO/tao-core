@@ -21,6 +21,7 @@ from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.planner.model_selection import TeacherSelection
+from khai.harness.cv.registries.bindings import starting_checkpoint
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.schema import TEXT_SCHEMA, merged, schema_issues
 
@@ -171,7 +172,7 @@ class Teachers:
         return {
             "model": {
                 "model_id": host.id,
-                "checkpoint": dict(draft["model"].get("checkpoint") or host.checkpoint),
+                "checkpoint": dict(draft["model"].get("checkpoint") or starting_checkpoint(host)),
             },
             "workflow": workflow,
             "datasets": task["data"],

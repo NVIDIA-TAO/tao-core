@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""A gear session's model files (``cv/gear_models.py``): the catalog's sources prepared before staging."""
+
+import hashlib
+import json
+from dataclasses import replace
+
+import pytest
+
+from khai.core.errors import ValidationError
+from khai.harness.cv.data_gear import DataGearSessions
+from khai.harness.cv.gear_models import prepare_models
+from khai.harness.cv.gear_session import GearSite, _preparation_phase
+from khai.harness.cv.loop.session import load_site
+from khai.harness.cv.planner.feasibility import teacher_issues
+from khai.harness.cv.registries.bindings import starting_checkpoint
+from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.integrations.model_sources.base import Release, ReleaseFile
+from khai.integrations.model_sources.store import ModelFiles
+
+VARIANT = "fixture-so400m-256"
+WEIGHTS = f"hf://google/{VARIANT}@main"
+CHECKPOINT = "ngc://nvidia/tao/fixture_teacher:trainable_v1"
+CHECKPOINT_BYTES = b"pas teacher weights"
+STORE_ROOTS = {"data": "datasets", "models": "models"}
+STORED = {"binding": "pas", "config": {}, "checkpoint": {"sha256": "a" * 64}}
+
+
+class Source:
+    """In-memory releases by URI."""
+
+    def __init__(self, releases):
+        self.releases, self.fetched = releases, []
+
+    def resolve(self, uri):
+        files = self.releases[uri]
+        return Release(uri, "pinned", tuple(ReleaseFile(name, len(data)) for name, data in files.items()))
+
+    def fetch(self, release, file, destination, progress):
+        self.fetched.append((release.uri, file.path))
+        destination.write_bytes(self.releases[release.uri][file.path])
+        progress(destination.stat().st_size)
+
+
+def site(tmp_path, variant=VARIANT, stores=True, snapshot=None):
+    model = {"variant": variant, **({"snapshot": snapshot} if snapshot else {})}
+    raw = {"bindings": [{"id": "pas", "model": "retrieval-teacher", "config": {"model": model}}]}
+    if stores:
+        raw["stores"] = {name: {"backend": "local", "root": root} for name, root in STORE_ROOTS.items()}
+    (tmp_path / "site.json").write_text(json.dumps(raw))
+    return load_site(tmp_path / "site.json")
+
+
+def store(context, sources):
+    """The site's models store over in-memory ``sources`` by scheme."""
+    return ModelFiles(context.stores.models, sources)
+
+
+def teacher_codes(context):
+    request = {"task": [context.host("pas").binding.profile], "workflow": "deft_mining"}
+    return [issue["code"] for issue in teacher_issues(context, "pas", request)]
+
+
+def quiet(*args):
+    pass
+
+
+def test_the_catalog_gives_the_teacher_its_starting_checkpoint_source(tmp_path):
+    context = site(tmp_path)
+    assert starting_checkpoint(context.host("pas")) == {"source": CHECKPOINT}
+    assert "invalid_checkpoint" not in teacher_codes(context)
+
+
+def test_a_variant_without_a_weight_source_is_refused_at_draft_time(tmp_path):
+    assert "model_source_missing" in teacher_codes(site(tmp_path, variant="fixture-g-384"))
+
+
+def test_preparing_downloads_the_weights_and_copies_the_checkpoint_into_the_artifact_store(tmp_path):
+    context = site(tmp_path)
+    providers = WorkspaceProviders(tmp_path / "runner", defaults=context.defaults)
+    source = Source(
+        {
+            WEIGHTS: {"config.json": b"{}", "model.safetensors": b"w" * 8},
+            CHECKPOINT: {"model.pth": CHECKPOINT_BYTES},
+        }
+    )
+    by_scheme = {"hf": source, "ngc": source}
+    job = {"binding": "pas", "config": {"train": {"num_gpus": 1}}, "checkpoint": {"source": CHECKPOINT}}
+    seen = []
+
+    prepared_job, prepared = prepare_models(
+        context, store(context, by_scheme), providers, job, lambda uri, done, total: seen.append(uri)
+    )
+
+    weights = tmp_path / "models" / "hf" / "google" / VARIANT / "pinned"
+    assert prepared_job["config"] == {"train": {"num_gpus": 1}, "model": {"snapshot": str(weights)}}
+    checkpoint = prepared_job["checkpoint"]
+    assert checkpoint["sha256"] == hashlib.sha256(CHECKPOINT_BYTES).hexdigest()
+    assert checkpoint["schema"] == "model-checkpoint"
+    assert providers.artifacts.path(checkpoint).read_bytes() == CHECKPOINT_BYTES
+    assert prepared["checkpoint"] == checkpoint
+    assert sorted(prepared["models"]) == sorted([CHECKPOINT, WEIGHTS])
+    assert set(seen) == {WEIGHTS, CHECKPOINT}
+
+    prepare_models(context, store(context, by_scheme), providers, job, quiet)
+    assert len(source.fetched) == 3  # the second preparation found every release in the store
+
+
+def test_a_job_that_needs_model_files_fails_without_stores_or_providers(tmp_path):
+    context = site(tmp_path, stores=False)
+    providers = WorkspaceProviders(tmp_path / "runner", defaults=context.defaults)
+    job = {"binding": "pas", "config": {}, "checkpoint": {"source": CHECKPOINT}}
+    with pytest.raises(ValidationError) as raised:
+        prepare_models(context, None, providers, job, quiet)
+    assert raised.value.code == "model_source_missing"
+
+
+def test_the_session_reports_the_download_before_staging():
+    assert _preparation_phase({}) == "preparing the model files"
+    preparing = {"preparing": {"uri": CHECKPOINT, "bytes": 2_100_000_000, "total": 4_900_000_000}}
+    assert _preparation_phase(preparing) == f"downloading {CHECKPOINT} (2.1 / 4.9 GB)"
+    assert _preparation_phase({**preparing, "prepared": {}}) == "staging the data"
+
+
+def test_the_variant_the_session_runs_is_the_one_downloaded(tmp_path):
+    context = site(tmp_path)
+    providers = WorkspaceProviders(tmp_path / "runner", defaults=context.defaults)
+    other = "fixture-base-224"
+    source = Source({f"hf://google/{other}@main": {"config.json": b"{}"}})
+    job = {"binding": "pas", "config": {"model": {"variant": other}}, "checkpoint": {"sha256": "a" * 64}}
+    prepared_job, prepared = prepare_models(context, store(context, {"hf": source}), providers, job, quiet)
+    assert list(prepared["models"]) == [f"hf://google/{other}@main"]
+    assert prepared_job["config"]["model"]["variant"] == other
+
+
+def test_a_snapshot_the_site_already_names_is_kept_and_nothing_downloaded(tmp_path):
+    context = site(tmp_path, snapshot="/srv/stores/models/own-teacher")
+    assert prepare_models(context, store(context, {}), None, STORED, quiet) == (STORED, {})
+
+
+def test_a_site_without_stores_downloads_no_weights_and_refuses_a_checkpoint_source(tmp_path):
+    context = site(tmp_path, stores=False)
+    assert prepare_models(context, None, None, STORED, quiet) == (STORED, {})
+    assert teacher_codes(context) == ["model_source_missing"]
+
+
+def test_a_cancel_survives_the_drivers_record_saves(tmp_path):
+    sessions = DataGearSessions(GearSite(site(tmp_path), tmp_path / "gears", compute=None))
+    sessions._save("j1", {"job": {}, "state": "running"})
+    sessions.cancel("j1")  # the user's cancel, from another thread
+    sessions._save("j1", {"job": {}, "state": "running", "preparing": {"uri": WEIGHTS}})  # the driver
+    assert sessions._cancel_control("j1").requested()
+
+
+def test_changing_a_catalog_source_keeps_the_binding_identity(tmp_path):
+    binding = site(tmp_path).host("pas").binding
+    sources = {**binding.spec.sources, "checkpoint": {"source": "ngc://org/m:v9"}}
+    assert replace(binding, spec=replace(binding.spec, sources=sources)).fingerprint == binding.fingerprint
+    renamed = {**binding.spec.manifest, "title": "another model"}
+    assert replace(binding, spec=replace(binding.spec, manifest=renamed)).fingerprint != binding.fingerprint

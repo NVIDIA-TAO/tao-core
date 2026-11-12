@@ -140,11 +140,9 @@ class RoundFailureTests(unittest.TestCase):
         runner = deft_runner(registry, self.root)
         run_id = runner.create(graph())
         running = SimpleNamespace(state=SimpleNamespace(terminal=False))
+        runner.operations.client.compute = SimpleNamespace(status=lambda request: running)
         with (
-            patch.object(type(runner.operations.client), "jobs", return_value=["job-1"]),
-            patch.object(
-                type(runner.operations.client.ports.execution), "status", return_value=running
-            ),
+            patch.object(type(runner.operations.client), "jobs", return_value=[{"job": "job-1"}]),
             self.assertRaises(ValueError),
         ):
             runner.resume(run_id)

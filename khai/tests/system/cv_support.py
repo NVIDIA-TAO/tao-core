@@ -2,24 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared CPU fixtures for the CV planner and runner suites (``khai.harness.cv``).
 
-Jobs run through the local backend (``runner.local``): ``khai-op run`` from the khai.op environment,
-named by the ``KHAI_OP`` environment variable (for example ``<khai.op checkout>/.venv/bin/khai-op``).
-This process never imports the operation package; suites that need real Jobs skip when ``KHAI_OP`` is
-unset.
+Jobs run through ComputeController, as in production (``compute_jobs``): a worker on this machine runs
+``khai-op run`` in a compute Project of ``KHAI_TEST_CV_IMAGE``, with the fixture folder as the data
+store. This process never imports the operation package and never starts a process for a Job; suites
+that need real Jobs skip when ``KHAI_TEST_CV_IMAGE`` is unset.
 
 The fake Mask Grounding DINO pack keeps the real manifest (from khai.core's catalog), the khai-op runner
 and the referring task (data format, scoring, gap analysis); only the network is a CPU double, run inside
-the khai-op process. A checkpoint is JSON: ``generation`` 0 predicts a single pixel (IoU 0 on every
+the Job's container. A checkpoint is JSON: ``generation`` 0 predicts a single pixel (IoU 0 on every
 fixture annotation); each training run bumps the generation, and a trained checkpoint predicts the
 annotation exactly (IoU 1) unless ``learns`` is false. Dataset snapshots are Jobs too
 (``DatasetOperations.snapshot``).
 """
 
 import json
-import os
-import subprocess
-import unittest
 from pathlib import Path
+
+from compute_jobs import compute_site, require_compute
 
 from khai.core.cv.container import Stage
 from khai.core.cv.defaults import load as load_defaults
@@ -33,18 +32,13 @@ from khai.harness.cv.registries.workflows import (
 )
 from khai.harness.cv.runner import Runner, default_registry, register_model
 from khai.harness.cv.runner.engine import RunnerOptions
-from khai.harness.cv.runner.local import local_ports
 from khai.harness.cv.runner.operations import (
     DatasetOperations,
     OperationClient,
-    OperationPorts,
     OperationScope,
     RevisionOperations,
 )
 from khai.harness.cv.runner.workspace import WorkspaceProviders
-
-KHAI_OP = os.environ.get("KHAI_OP", "")
-NO_KHAI_OP = "set KHAI_OP to the khai.op environment's khai-op to run real Jobs"
 
 SIMPLE = {
     "type": "object",
@@ -55,7 +49,6 @@ SIMPLE = {
 POLICY = {"embedding_space": "fixture-v1", "top_k": 2, "max_samples": 1, "similarity_threshold": 0.9}
 # A 2x2 annotation whose uncompressed RLE (column-major) excludes pixel (0, 0).
 REGION = {"mask": {"size": [2, 2], "counts": [1, 3]}}
-EXECUTION_DIR = "execution"  # <root>/execution: the local Jobs of a fixture
 TEST_PLAN, TEST_REVISION = "plan_test", 1
 PLANNER_PLAN, PLANNER_REVISION = "planner", 1  # planning Jobs made before a plan exists
 # Local Jobs answer in milliseconds: poll often.
@@ -139,43 +132,38 @@ def local_defaults():
     return load_defaults(LOCAL_OVERRIDES)
 
 
-def revision_operations(providers: WorkspaceProviders, ports: OperationPorts, identity):
+def revision_operations(providers: WorkspaceProviders, compute, identity):
     """The runner's Jobs for one plan revision ``identity`` (``(plan_id, revision)``) over
     ``providers``' cache."""
-    return RevisionOperations(OperationClient(ports, providers, local_defaults()), *identity)
+    return RevisionOperations(OperationClient(compute, providers, local_defaults()), *identity)
 
 
-def planner_datasets(providers: WorkspaceProviders, ports: OperationPorts):
+def planner_datasets(providers: WorkspaceProviders, compute):
     """The planner's dataset services (stage ``planning``) over ``providers``' cache."""
     defaults = local_defaults()
     scope = OperationScope(
         PLANNER_PLAN, PLANNER_REVISION, defaults["runner"]["default_run_id"], Stage.PLANNING
     )
-    return DatasetOperations(OperationClient(ports, providers, defaults), scope)
+    return DatasetOperations(OperationClient(compute, providers, defaults), scope)
 
 
 def deft_runner(registry, root):
-    """A Runner on local providers under ``root`` whose Jobs run as local khai-op processes
-    (``<root>/execution``)."""
+    """A Runner on local providers under ``root`` whose Jobs run through ComputeController, the fixture
+    folder (``root``'s parent) as the data store."""
     providers = WorkspaceProviders(root, defaults=local_defaults())
-    ports = local_ports(Path(root) / EXECUTION_DIR, [KHAI_OP])
+    compute = compute_site(Path(root).parent)
     return Runner(
         registry,
         providers,
-        RunnerOptions(operations=revision_operations(providers, ports, (TEST_PLAN, TEST_REVISION))),
+        RunnerOptions(operations=revision_operations(providers, compute, (TEST_PLAN, TEST_REVISION))),
     )
 
 
-def require_khai_op():
-    """Skip the calling test unless real Jobs can run (``KHAI_OP``)."""
-    if not KHAI_OP:
-        raise unittest.SkipTest(NO_KHAI_OP)
-
-
 def datasets_of(providers):
-    """The dataset services (stage ``planning``) over ``providers``' cache, on local khai-op Jobs."""
-    require_khai_op()
-    return planner_datasets(providers, local_ports(providers.root / EXECUTION_DIR, [KHAI_OP]))
+    """The dataset services (stage ``planning``) over ``providers``' cache, on Jobs through
+    ComputeController (the fixture folder, ``providers.root``'s parent, as the data store)."""
+    require_compute()
+    return planner_datasets(providers, compute_site(providers.root.parent))
 
 
 FAKE_MGD_PACK = """import json
@@ -338,17 +326,3 @@ def recorded_referring_analysis():
     """The failure report the Mask Grounding DINO analyzer answers for the five referring expressions
     of khai.op's ``tests/support.referring_request`` (recorded from the khai.op environment)."""
     return json.loads((FIXTURES / "referring_analysis.json").read_text())
-
-
-def worker_python():
-    """The khai.op environment's interpreter, beside ``KHAI_OP``."""
-    return str(Path(KHAI_OP).with_name("python")) if KHAI_OP else ""
-
-
-def in_worker(code):
-    """Run ``code`` in the khai.op environment (never in this process); its stripped stdout, or "" on
-    failure."""
-    if not KHAI_OP:
-        return ""
-    completed = subprocess.run([worker_python(), "-c", code], capture_output=True, text=True)
-    return completed.stdout.strip() if completed.returncode == 0 else ""

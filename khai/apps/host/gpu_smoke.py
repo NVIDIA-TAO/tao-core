@@ -30,7 +30,6 @@ from khai.core.contracts.compute_projects import (
     ProjectHandle,
     ProjectKey,
     ProjectSpec,
-    ProjectState,
     project_handle,
 )
 from khai.core.contracts.jobs import (
@@ -475,28 +474,9 @@ class _Workflow:
     @classmethod
     def start(cls, listener: "HostWorkerListener", run: _Run) -> "_Workflow":
         """Bind a plugin and a journaled controller to the registered worker."""
-        from khai.integrations.compute.backends.registered import (
-            RegisteredComputePlugin,
-        )
-        from khai.integrations.compute.controller import ComputeController
-        from khai.integrations.compute.journal import JobJournal
-        from khai.integrations.compute.projects import ProjectJournal
+        from khai.integrations.compute.backends.registered import registered_controller
 
-        registration = run.registration
-        plugin = RegisteredComputePlugin(
-            registration.scope,
-            registration.target_id,
-            listener=listener,
-            worker_id=registration.worker_id,
-        )
-        run.state_dir.mkdir(parents=True, exist_ok=True)
-        controller = ComputeController(
-            scope=registration.scope,
-            plugins={registration.target_id: plugin},
-            journal=JobJournal(run.state_dir / "jobs.sqlite"),
-            projects=ProjectJournal(run.state_dir / "projects.sqlite"),
-        )
-        return cls(run, controller)
+        return cls(run, registered_controller(listener, run.registration, run.state_dir))
 
     async def run(self, storage_controller: StorageController) -> GpuSmokeResult:
         run = self.run_
@@ -532,27 +512,21 @@ class _Workflow:
             await self._stop(project, succeeded)
 
     async def _wait_until_ready(self, project: ProjectHandle) -> None:
-        deadline = asyncio.get_running_loop().time() + self.run_.timings.project_ready_seconds
-        reported = None
-        while True:
-            snapshot = await self.controller.get_project(project)
-            if snapshot.state is not reported:
-                reported = snapshot.state
-                self.run_.report(f"Project is {snapshot.state.value}")
-            if snapshot.state in (ProjectState.READY, ProjectState.RUNNING):
-                return
-            if snapshot.state not in (ProjectState.STARTING, ProjectState.PULLING):
+        try:
+            await self.controller.wait_project_ready(
+                project,
+                timeout_seconds=self.run_.timings.project_ready_seconds,
+                poll_seconds=self.run_.timings.poll_seconds,
+                on_state=lambda state: self.run_.report(f"Project is {state.value}"),
+            )
+        except ProviderError as error:
+            if error.code == "project_not_ready":
                 raise ProviderError(
-                    "gpu_smoke_project_failed",
-                    "The GPU Project did not become ready",
-                    details={
-                        "state": snapshot.state.value,
-                        "error": snapshot.error.code if snapshot.error else "-",
-                    },
-                )
-            if asyncio.get_running_loop().time() >= deadline:
-                raise ProviderError("gpu_smoke_timeout", "The GPU Project did not become ready in time")
-            await asyncio.sleep(self.run_.timings.poll_seconds)
+                    "gpu_smoke_project_failed", "The GPU Project did not become ready", error.info.details
+                ) from None
+            if error.code == "project_ready_timeout":
+                raise ProviderError("gpu_smoke_timeout", "The GPU Project did not become ready in time") from None
+            raise
 
     async def _render(self) -> JobResult:
         handle = await self.controller.submit(self.run_.render_job())

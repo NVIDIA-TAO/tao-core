@@ -62,8 +62,8 @@ A supplied model-qualified counter remains optional; context capacity is configu
 Document retrieval requires the merged khai.core retrieval contracts, which are in this
 source tree; khai.core installs with this package as one `khai` distribution, as shown
 below. Scripted framework and CV tests need no concrete knowledge provider. Tests that
-execute real CV Jobs additionally require `KHAI_OP` to point to the operation
-environment's `khai-op` executable.
+run real CV Jobs do so through ComputeController, on a worker the test starts on this machine; they
+additionally require `KHAI_TEST_CV_IMAGE` (a pinned khai-cv operation image) and Docker.
 
 Python >=3.10; setuptools packaging matches the existing CV packages. From the `khai/` folder:
 
@@ -86,8 +86,10 @@ The four packages (khai.core, khai.harness, khai.integrations, khai.apps) are on
 [`examples/demo`](../../examples/demo/README.md) runs the CV loop with a two-binding site and scripted
 backends through the khai-cv actions (`run_action`), as a test or step by step from Python. For
 the production Data Gear, a config sets `"domain": "production"` and a `data_gear` section (`root`:
-the gear sessions' folder, `khai_op`: the khai.cv environment's `khai-op` command, optional `gpus`:
-the GPUs the Jobs can use, checked against each teacher's `train.num_gpus`). An optional
+the gear sessions' folder, `execution`: `{"images": {...}, "default_image": ..., "worker_id"?, "container_user"?, "shm_size"?,
+"operation_images": {...}}`, the images the Jobs run in; every Job runs in a compute Project on a GPU
+worker through ComputeController, and the application injects that backend), optional `gpus`: the GPUs the Jobs can use, checked against each
+teacher's `train.num_gpus`; see `cv/loop/session.py`). An optional
 `decision_overdue_seconds` (default 600) is how long a plan may wait for the plan supervisor's
 decision after a gear stage ended before the user is told; see `cv/loop/session.py`.
 

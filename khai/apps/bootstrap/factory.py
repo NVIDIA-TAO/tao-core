@@ -6,7 +6,9 @@
 import asyncio
 import logging
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
@@ -33,6 +35,7 @@ from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.context.retrieval import RetrievalPorts
 from khai.harness.cv.knowledge import catalog_policy, ingest_catalog
+from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.backend import CvPlanBackend
 from khai.harness.cv.loop.session import model_catalog
 from khai.harness.planning.coordinator import PlanRuntime
@@ -61,6 +64,7 @@ from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
 if TYPE_CHECKING:
+    from khai.integrations.compute.backends.registered import RegisteredCompute
     from khai.integrations.compute.connections import HostWorkerListener
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +83,9 @@ class Application:
     built but not started: whoever runs the application starts it inside its event loop and
     closes it on shutdown. It signs the object URLs of its workers' transfer Jobs. ``gpu_smoke``
     runs smoke tests on that listener's workers and exists exactly when the listener does.
+    ``cv_compute`` runs the gear sessions' Jobs on those workers when the khai-cv config has a
+    ``data_gear.execution`` section; it is
+    started on the event loop too.
     """
 
     config: AppConfig
@@ -88,6 +95,7 @@ class Application:
     chat: ChatService | None = None
     worker_listener: "HostWorkerListener | None" = None
     gpu_smoke: GpuSmokeRunner | None = None
+    cv_compute: "RegisteredCompute | None" = None
     plans: PlanRuntime | None = None
     knowledge: KnowledgeResources | None = None
 
@@ -141,6 +149,24 @@ class ApplicationFactory:
                 resources = await open_knowledge(config.knowledge, config.scope)
             chat = None
             plans = None
+            worker_listener = gpu_smoke = cv_compute = None
+            if config.worker_listener is not None:
+                worker_listener = _build_worker_listener(config.worker_listener, storage_endpoints)
+                gpu_smoke = GpuSmokeRunner(
+                    worker_listener, storage_endpoints, config.gpu_smoke, storage_controllers=_s3_controller
+                )
+            if config.cv is not None:  # the site's model files come from its catalog sources
+                from khai.integrations.model_sources import model_store
+
+                config = replace(config, cv=replace(config.cv, model_store=model_store))
+            execution = _gear_execution(config.cv) if worker_listener is not None else None
+            if execution is not None:
+                from khai.integrations.compute.backends.registered import RegisteredCompute
+
+                cv_compute = RegisteredCompute.on_listener(
+                    worker_listener, execution.root / "journal", execution.worker_id
+                )
+                config = replace(config, cv=replace(config.cv, compute=cv_compute))
             if config.llm is not None:
                 catalog = None
                 if config.cv is not None and config.cv_knowledge:
@@ -181,17 +207,6 @@ class ApplicationFactory:
                     agents.intake,
                     on_plans_changed=plans.wake if plans is not None else None,
                 )
-            worker_listener = gpu_smoke = None
-            if config.worker_listener is not None:
-                worker_listener = _build_worker_listener(
-                    config.worker_listener, storage_endpoints
-                )
-                gpu_smoke = GpuSmokeRunner(
-                    worker_listener,
-                    storage_endpoints,
-                    config.gpu_smoke,
-                    storage_controllers=_s3_controller,
-                )
             return Application(
                 config=config,
                 store=store,
@@ -199,6 +214,7 @@ class ApplicationFactory:
                 storage_endpoints=storage_endpoints,
                 worker_listener=worker_listener,
                 gpu_smoke=gpu_smoke,
+                cv_compute=cv_compute,
                 chat=chat,
                 plans=plans,
                 knowledge=resources,
@@ -254,7 +270,7 @@ def _plan_runtime(
     if cv is None or agents.supervisor is None or not settings.enabled:
         return None
     return PlanRuntime(
-        CvPlanBackend(cv.config_path),
+        CvPlanBackend(cv.config_path, partial(run_action, compute=cv.compute, model_store=cv.model_store)),
         agents.supervisor,
         settings.poll_seconds,
         settings.max_executing_plans,
@@ -383,3 +399,12 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     intake = IntakeAgent(definitions.resolve(settings.gateway), provider, builder)
     gear = gear_agent_tasks(provider, agent_model, llm.turn_timeout_seconds)
     return _Agents(intake=intake, supervisor=supervisor, gear=gear)
+
+
+def _gear_execution(cv: Any) -> Any:
+    """The khai-cv config's ``data_gear.execution`` (``GearExecution``); None without one."""
+    if cv is None or not Path(cv.config_path).is_file():
+        return None
+    from khai.harness.cv.loop.session import SessionConfig
+
+    return SessionConfig.load(Path(cv.config_path)).gear_execution

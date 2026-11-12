@@ -9,11 +9,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from compute_jobs import CV_IMAGE, NO_CV_IMAGE
 from cv_support import (
-    KHAI_OP,
     MEASURED_EVAL,
     MINING_DEFT,
-    NO_KHAI_OP,
     SIMPLE,
     deft_runner,
     local_defaults,
@@ -563,7 +562,7 @@ class DataGearDecisionTests(unittest.TestCase):
 
 
 
-@unittest.skipUnless(KHAI_OP, NO_KHAI_OP)
+@unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)
 class RunOutcomeOnTheFixtureTests(unittest.TestCase):
     """A data-gear run on the fixture ends with the checker's branch as its outcome
     (``RunResult.outcome``)."""

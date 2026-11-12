@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Data Gear session (``khai.harness.cv.data_gear``) on the workflow runner, with real local Jobs:
-the scripted flow (the policy answers every decision) and the agent flow (the run parks, the decision
-is answered, the session resumes). The site binds the fake Mask Grounding DINO pack, whose trained
-checkpoint predicts every annotation exactly."""
+
+"""The Data Gear session (``khai.harness.cv.data_gear``) on the workflow runner, with real Jobs
+through ComputeController (``compute_jobs``): the scripted flow (the policy answers every decision) and
+the agent flow (the run parks, the decision is answered, the session resumes). The site binds the fake
+Mask Grounding DINO pack, whose trained checkpoint predicts every annotation exactly."""
 
 import json
 import tempfile
@@ -12,9 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from compute_jobs import CV_IMAGE, NO_CV_IMAGE, ComputeJobs
 from cv_support import (
-    KHAI_OP,
-    NO_KHAI_OP,
     PAS_POLICY,
     local_defaults,
     mgd_fixture_pack,
@@ -35,9 +35,10 @@ BINDING = "pas-cpu"
 WAIT_SECONDS = 300
 POLL_SECONDS = 0.2
 JOB_ID = "plan-dg.1.data.data_gear"
+EXECUTION = {"images": {"khai_cv": CV_IMAGE}, "default_image": "khai_cv"}
 
 
-@unittest.skipUnless(KHAI_OP, NO_KHAI_OP)
+@unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)
 class DataGearSessionTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -58,10 +59,9 @@ class DataGearSessionTests(unittest.TestCase):
             "requirements": {"device": "cpu", "modules": ["numpy"]},
             "checkpoint": self.checkpoint,
         }
-        context = CvContext(
-            BindingCatalog(default_models(), [binding], defaults=defaults), defaults=defaults
-        )
-        self.sessions = DataGearSessions(GearSite(context, site_root, [KHAI_OP]))
+        context = CvContext(BindingCatalog(default_models(), [binding], defaults=defaults), defaults=defaults)
+        site = ComputeJobs(root).site
+        self.sessions = DataGearSessions(GearSite(context, site_root, site))
 
     def tearDown(self):
         self.directory.cleanup()
@@ -118,9 +118,7 @@ class DataGearSessionTests(unittest.TestCase):
             decision = self.sessions.pending_decision(job_id)
             if decision is not None:
                 self.assertTrue(answer, f"the scripted flow parked on {decision['point']}")
-                self.sessions.answer_decision(
-                    job_id, decision["step"], decision["recommendation"], "default"
-                )
+                self.sessions.answer_decision(job_id, decision["step"], decision["recommendation"], "default")
                 answered.append(decision["point"])
             time.sleep(POLL_SECONDS)
         self.fail("the session did not end")
@@ -203,9 +201,7 @@ class DataGearSessionTests(unittest.TestCase):
 
         self.assertEqual(progress["state"], "awaiting_decision")
         self.assertEqual(progress["running"], [decision["step"]])
-        expected_round = (
-            int(decision["step"][1:].split("_")[0]) if decision["step"].startswith("i") else 0
-        )
+        expected_round = int(decision["step"][1:].split("_")[0]) if decision["step"].startswith("i") else 0
         self.assertEqual(progress["round"], expected_round)
         self.assertGreater(progress["steps_done"], 0)
         self.sessions.cancel(JOB_ID)
@@ -217,7 +213,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@unittest.skipUnless(KHAI_OP, NO_KHAI_OP)
+@unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)
 class PlanOnTheRunnerTests(unittest.TestCase):
     """A plan whose Data Gear runs on the workflow runner, through the khai.op actions."""
 
@@ -239,7 +235,10 @@ class PlanOnTheRunnerTests(unittest.TestCase):
             "checkpoint": checkpoint,
         }
         overrides = {"execution": {"poll_s": 0.02}, "runner": {"engine": {"process_poll_s": 0.02}}}
-        (root / "site.json").write_text(json.dumps({"bindings": [binding], "cv_defaults": overrides}))
+        stores = {"data": {"backend": "local", "root": "."}, "models": {"backend": "local", "root": "models"}}
+        (root / "site.json").write_text(
+            json.dumps({"bindings": [binding], "cv_defaults": overrides, "stores": stores})
+        )
         (root / "scenario.json").write_text("{}")
         self.config = root / "khai.op.json"
         self.config.write_text(
@@ -249,7 +248,7 @@ class PlanOnTheRunnerTests(unittest.TestCase):
                     "workspace": "state/work",
                     "site": "site.json",
                     "domain": "production",
-                    "data_gear": {"root": "gears", "khai_op": [KHAI_OP], "gpus": 1},
+                    "data_gear": {"root": "gears", "execution": EXECUTION, "gpus": 1},
                     "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "jobs"},
                 }
             )
@@ -270,7 +269,9 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         self.directory.cleanup()
 
     def run_action(self, action, **values):
-        return run_action(self.config, "owner", action, values)
+        """The action with the gateway's compute backend, on this test's worker."""
+        compute = ComputeJobs.shared(self.config.parent).compute
+        return run_action(self.config, "owner", action, values, compute=compute)
 
     def started(self, answerer):
         task = {**self.task, "decisions": {"answerer": answerer}}
