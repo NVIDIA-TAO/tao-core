@@ -9,7 +9,7 @@ import pytest
 
 from khai.core.contracts.jobs import BindMount, ContainerSpec, ResourceRequirements
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
-from khai.integrations.compute.workers.docker import DockerRuntime
+from khai.integrations.compute.workers.docker import DockerRuntime, image_registry
 
 IMAGE = "registry.example.invalid/team/cv@sha256:" + "a" * 64
 IMAGE_ID = "sha256:" + "b" * 64
@@ -114,6 +114,13 @@ class Engine:
     def exec_inspect(self, identity):
         self._call("exec_inspect", identity)
         return self.execution
+
+    def reload_config(self):
+        self._call("reload_config")
+
+    def inspect_distribution(self, image):
+        self._call("inspect_distribution", image)
+        return {"Descriptor": {"digest": "sha256:" + "a" * 64}}
 
     def close(self):
         self._call("close")
@@ -702,3 +709,120 @@ def test_container_exit_observation_and_bounded_diagnostic_tail():
     assert observation.error == "engine note"
     assert adapter.container_logs("container-1", max_bytes=8) == b"aaaatail"
     assert output.closed
+
+
+def _api_error(status, explanation=None):
+    """An engine API error as the SDK raises it, with the daemon's own wording when it has one."""
+    error = FakeAPIError(status)
+    error.explanation = explanation
+    return error
+
+
+def _missing_image_engine():
+    """An engine that does not hold the pinned image: it would have to pull it."""
+    engine = Engine()
+    engine.failures["inspect_image"] = FakeAPIError(404)
+    return engine
+
+
+def _pull_access_error(engine, image=IMAGE):
+    with pytest.raises((CapabilityError, ProviderError)) as raised:
+        runtime(engine).check_pull_access(replace(profile(), image=image))
+    return raised.value
+
+
+def test_an_image_already_here_needs_no_registry_login():
+    """Nothing is pulled, so nothing is asked of the registry: a worker without a login still runs it."""
+    engine = Engine()
+    engine.failures["inspect_distribution"] = _api_error(403)
+    runtime(engine).check_pull_access(profile())
+    assert [call[0] for call in engine.calls if call[0] != "info"] == ["inspect_image"]
+
+
+def test_a_held_image_that_does_not_match_its_pin_keeps_its_own_error():
+    engine = Engine()
+    engine.image = {**engine.image, "RepoDigests": ["registry.example.invalid/team/cv@sha256:" + "c" * 64]}
+    assert _pull_access_error(engine).code == "image_digest_mismatch"
+    assert "inspect_distribution" not in [call[0] for call in engine.calls]
+
+
+def test_pull_access_of_a_missing_image_reads_the_login_again_then_asks_the_registry_without_pulling():
+    """A login made after the worker started counts: the SDK keeps logins in memory until reloaded."""
+    engine = _missing_image_engine()
+    runtime(engine).check_pull_access(profile())
+    asked = [call[0] for call in engine.calls if call[0] != "info"]
+    assert asked == ["inspect_image", "reload_config", "inspect_distribution"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _api_error(401, 'Head "https://registry.example.invalid/v2/team/cv/manifests/x": unauthorized'),
+        _api_error(403, "errors:\ndenied: requested access to the resource is denied"),
+        _api_error(500, "unauthorized: authentication required"),
+    ],
+    ids=["bad-login", "no-login", "refusal-as-daemon-error"],
+)
+def test_a_refused_registry_login_asks_the_user_to_log_in_on_the_worker_themselves(failure):
+    engine = _missing_image_engine()
+    engine.failures["inspect_distribution"] = failure
+    error = _pull_access_error(engine)
+    assert error.code == "registry_login_required"
+    message = error.info.message
+    assert "docker login registry.example.invalid" in message
+    assert "KHAI never logs in for you" in message
+    assert "$oauthtoken" not in message  # only NGC's login takes an API key
+    assert "unauthorized" not in message and "unredacted" not in message  # Docker's text is not passed on
+    assert error.info.details["registry"] == "registry.example.invalid"
+
+
+def test_an_ngc_login_names_its_api_key():
+    engine = _missing_image_engine()
+    engine.failures["inspect_distribution"] = _api_error(403)
+    image = "nvcr.io/nvstaging/khai/khai-data-services:0.1.0.dev0@sha256:" + "a" * 64
+    message = _pull_access_error(engine, image).info.message
+    assert "docker login nvcr.io (user $oauthtoken, your NGC API key as the password)" in message
+
+
+@pytest.mark.parametrize(
+    "failure", [_api_error(404, "manifest unknown"), _api_error(500, "manifest unknown: manifest unknown")]
+)
+def test_an_image_the_registry_lacks_is_named(failure):
+    engine = _missing_image_engine()
+    engine.failures["inspect_distribution"] = failure
+    error = _pull_access_error(engine)
+    assert error.code == "image_not_in_registry"
+    assert IMAGE in error.info.message
+
+
+def test_a_registry_docker_cannot_reach_is_retryable_and_not_a_login_problem():
+    engine = _missing_image_engine()
+    engine.failures["inspect_distribution"] = _api_error(500, "dial tcp: lookup registry: no such host")
+    error = _pull_access_error(engine)
+    assert (error.code, error.info.retryable) == ("registry_unreachable", True)
+
+
+def test_an_unreadable_login_file_and_a_lost_engine_are_reported():
+    engine = _missing_image_engine()
+    engine.failures["reload_config"] = FakeSDKError("invalid config file")
+    error = _pull_access_error(engine)
+    assert error.code == "docker_login_unreadable"
+    assert "docker login registry.example.invalid" in error.info.message
+    engine = _missing_image_engine()
+    engine.failures["inspect_distribution"] = OSError("socket closed")
+    assert _pull_access_error(engine).code == "docker_transport_error"
+
+
+@pytest.mark.parametrize(
+    ("image", "registry"),
+    [
+        ("nvcr.io/nvstaging/khai/khai-data-services:0.1.0.dev0", "nvcr.io"),
+        ("localhost:5000/team/cv:1", "localhost:5000"),
+        ("localhost/cv:1", "localhost"),
+        ("registry:5000/cv", "registry:5000"),
+        ("library/ubuntu:24.04", "docker.io"),
+        ("ubuntu@sha256:" + "a" * 64, "docker.io"),
+    ],
+)
+def test_the_registry_of_an_image_is_resolved_as_docker_does(image, registry):
+    assert image_registry(image) == registry

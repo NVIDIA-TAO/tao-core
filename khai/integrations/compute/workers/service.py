@@ -43,6 +43,11 @@ class WorkerExecutor(ComputePort, Protocol):
         source."""
         ...
 
+    async def check_readiness(self, spec: ProjectSpec) -> tuple[dict[str, str], int]:
+        """Check the Project's container could run now: each failed readiness check's reason, and
+        the bytes free on the disk holding the worker's state."""
+        ...
+
 
 class WorkerService:
     """Own the outbound connection and delegate registered commands to a worker."""
@@ -156,6 +161,9 @@ class WorkerService:
             elif action is WorkerAction.CHECK_MOUNTS:
                 tokens, errors = await self.worker.check_mounts(request.project_spec)
                 response.update(mount_tokens=tokens, mount_errors=errors)
+            elif action is WorkerAction.CHECK_READINESS:
+                errors, free_bytes = await self.worker.check_readiness(request.project_spec)
+                response.update(readiness_errors=errors, free_bytes=free_bytes)
             return WorkerReply(**response)
         except KhaiError as error:
             return WorkerReply(request_id=request.request_id, action=request.action, error=error.info)

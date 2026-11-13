@@ -49,6 +49,7 @@ from khai.harness.context.builder import next_window
 from khai.harness.context.checkpoints import LoopCheckpoint
 from khai.harness.context.summaries import ContextSummary, SummaryKind
 from khai.harness.logs import bind, elapsed_ms, log_event
+from khai.harness.planning.manager import without_raw_error
 from khai.harness.planning.ports import PlanAgent
 from khai.harness.sessions.lifecycle import SessionLifecycle, require_gateway_message
 from khai.harness.tools.loop import ToolLoopResult
@@ -141,6 +142,14 @@ class TurnHandle:
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _as_agent_reads(message: ConversationMessage) -> ConversationMessage:
+    """A transcript message as the gateway agent reads it in a later turn: an automatic message without
+    its raw error (``without_raw_error``), which only the user and the turn it started see; the stored
+    transcript keeps it."""
+    content = without_raw_error(message.content)
+    return message if content == message.content else replace(message, content=content)
 
 
 def _report_plan_id(state: InvocationState) -> str | None:
@@ -499,7 +508,7 @@ class ChatService:
         # The harness validates the submission and prepares the user's transcript entry.
         prepared = await self._sessions.prepare_accept(request)
         user_message = prepared.transcript[-1]
-        history = prepared.transcript[:-1]
+        history = tuple(_as_agent_reads(message) for message in prepared.transcript[:-1])
         invocation_key = InvocationKey(session=key, invocation_id=uuid.uuid4().hex)
         invocation = InvocationState(
             key=invocation_key,

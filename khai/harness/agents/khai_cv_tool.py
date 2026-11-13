@@ -4,7 +4,8 @@
 """The khai.cv actions as agent tools: one tool per action, limited to the agent's role.
 
 Roles: the CV agent proposes plans; Intake creates the proposed plan once the user approves it,
-reads a plan's state and posts the user's commands about a plan (plan commands); the plan
+resumes a plan its worker's preflight check failed once the user fixed the worker, reads a plan's
+state and posts the user's commands about a plan (plan commands); the plan
 supervisor judges each gear stage of an executing plan, decides the next step, and replaces or
 stops a plan when the user commands it.
 
@@ -75,6 +76,7 @@ class KhaiCvRole:
 PLAN_CREATING_ACTIONS = frozenset({"plan-create", "plan-approve", "replan"})
 PLAN_COMMAND_ACTION = "plan-command"
 APPROVE_ACTION = "plan-approve"
+RESUME_ACTION = "plan-resume"
 PROPOSAL_ACTION = "plan-proposal"
 READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
 APPROVAL_PENDING = "approval_pending"
@@ -91,10 +93,11 @@ PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     | {"replan", "stop"},
     instructions=PLAN_SUPERVISOR,
 )
-# Intake: creates the proposed plan the user approved, reads a plan's state and posts the user's
-# commands about a plan; never changes a plan.
+# Intake: creates the proposed plan the user approved, resumes a plan that failed its worker's
+# preflight check once the user fixed the worker, reads a plan's state and posts the user's commands
+# about a plan; never changes a plan.
 INTAKE_ROLE = KhaiCvRole(
-    actions=READ_ACTIONS | {PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION},
+    actions=READ_ACTIONS | {PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION, RESUME_ACTION},
     rules=(
         "- `plan_proposal` shows the plan proposal waiting for the user's approval. Only when the"
         " user approved it, call `plan_approve` with a new `idempotency_key`: it creates exactly"
@@ -108,6 +111,10 @@ INTAKE_ROLE = KhaiCvRole(
         "- You never change a plan yourself. When the user wants to change or stop one, post it"
         " for the plan supervisor with `plan_command`: the `plan_id`, `kind` (`change` or `stop`),"
         " the `text` in your words and a new `idempotency_key`.\n"
+        "- A plan whose status is `failed` (its worker did not pass the preflight check) resumes,"
+        " unchanged: only when the user says the worker is fixed and asks to run it again, call"
+        " `plan_resume` with the `plan_id` and a new `idempotency_key`. The same plan continues"
+        " where it stopped, its worker checked again first.\n"
     ),
 )
 
@@ -216,9 +223,10 @@ class KhaiCvActionHandler:
     waits for the loop lock), with the configured config and the context's owner (so each
     conversation sees only its own plans and idempotency keys). An action's refusal is returned as
     a definite failure carrying the error, so the model can correct itself. A plan the action
-    creates is recorded as ``context.created_plan_id``; a posted plan command sets
-    ``context.posted_command``. ``plan-approve`` is refused (``approval_pending``) in a turn that
-    ran the CV agent: the proposal it made has not been shown to the user yet.
+    creates is recorded as ``context.created_plan_id``; a posted plan command or a resumed plan sets
+    ``context.posted_command`` (both wake the plan scheduler). ``plan-approve`` is refused
+    (``approval_pending``) in a turn that ran the CV agent: the proposal it made has not been shown
+    to the user yet.
     """
 
     def __init__(self, settings: KhaiCvToolSettings, action: str) -> None:
@@ -245,7 +253,7 @@ class KhaiCvActionHandler:
             )
         if self._action in PLAN_CREATING_ACTIONS:
             context.created_plan_id = output["plan_id"]
-        if self._action == PLAN_COMMAND_ACTION:
+        if self._action in (PLAN_COMMAND_ACTION, RESUME_ACTION):
             context.posted_command = True
         return {"result": output}
 

@@ -2,11 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
 from khai.core.errors import NotFoundError, SchemaVersionError
-from khai.harness.cv.loop.records import Attempt, CommandKind, LoopStatus, Plan, Stage, StageStatus
+from khai.harness.cv.loop.records import (
+    Attempt,
+    CommandKind,
+    LoopStatus,
+    Plan,
+    Stage,
+    StageStatus,
+    StepStatus,
+)
 from khai.harness.cv.loop.store import SCHEMA_VERSION, LoopStore, Proposal
 from khai.harness.cv.targets import Gear
 
@@ -61,11 +70,20 @@ def test_a_newer_store_schema_is_rejected(tmp_path):
         LoopStore(path)
 
 
-# A schema 8 store, made from a current one: no plan proposals.
-_AS_SCHEMA_8 = """
+# A schema 9 store, made from a current one: steps without their error code.
+_AS_SCHEMA_9 = """
+ALTER TABLE steps DROP COLUMN error_code;
+PRAGMA user_version = 9;
+"""
+
+# A schema 8 store, made from a schema 9 one: no plan proposals.
+_AS_SCHEMA_8 = (
+    _AS_SCHEMA_9
+    + """
 DROP TABLE proposals;
 PRAGMA user_version = 8;
 """
+)
 
 # A schema 7 store, made from a schema 8 one: stages without their end and report times.
 _AS_SCHEMA_7 = (
@@ -128,7 +146,7 @@ def test_a_schema_6_store_gets_plan_commands_idempotency_keys_and_decision_actio
     assert store.stored_response("o", "key-1").action == "start"
     assert store.revision("p", 2)["decision"] == {"action": "propose", "attempt": 2}
     version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
-    assert version == SCHEMA_VERSION == 9
+    assert version == SCHEMA_VERSION == 10
 
 
 def test_a_schema_7_store_counts_its_ended_stages_as_reported(tmp_path):
@@ -182,6 +200,45 @@ def test_a_schema_8_store_gains_the_proposals_table(tmp_path):
     store = LoopStore(path)
 
     assert store.proposal("o") is None
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def _stage_with_steps(store):
+    with store.transaction():
+        store.add_plan(PLAN)
+        store.add_attempt(Attempt(plan_id="p", number=1, revision=1, gears={}, reason="r"))
+        store.add_stage(Stage(plan_id="p", attempt=1, gear=Gear.DATA, status=StageStatus.RUNNING), ("gear",))
+    return store.stages("p")[0]
+
+
+def test_a_failed_steps_error_code_is_kept(tmp_path):
+    store = LoopStore(tmp_path / "loop.sqlite")
+    stage = _stage_with_steps(store)
+    (step,) = store.steps(stage)
+    failed = replace(
+        step, status=StepStatus.FAILED, error="Worker w failed", error_code="worker_preflight_failed"
+    )
+    with store.transaction():
+        store.update_step(failed)
+    assert store.steps(stage) == [failed]
+
+
+def test_a_schema_9_store_gains_the_steps_error_code_none_for_its_failed_steps(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    store = LoopStore(path)
+    stage = _stage_with_steps(store)
+    (step,) = store.steps(stage)
+    with store.transaction():
+        store.update_step(replace(step, status=StepStatus.FAILED, error="boom"))
+    store.close()
+    connection = sqlite3.connect(path)
+    connection.executescript(_AS_SCHEMA_9)
+    connection.close()
+
+    store = LoopStore(path)
+
+    (step,) = store.steps(stage)
+    assert (step.status, step.error, step.error_code) == (StepStatus.FAILED, "boom", None)
     assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 

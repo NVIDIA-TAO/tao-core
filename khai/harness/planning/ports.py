@@ -21,8 +21,9 @@ class PlanBackend(Protocol):
 
     def queue(self) -> Mapping[str, Any]:
         """Every owner's plans: ``queued``, ``executing``, ``commands`` and ``to_report`` (items
-        with ``owner``, ``plan_id``, ``event``, an optional ``ref`` and the ``text`` the user is
-        told)."""
+        with ``owner``, ``plan_id``, ``event``, an optional ``ref``, the ``text`` the user is told
+        and an optional ``raw_error``, shown to the user as it is but kept out of the gateway agent's
+        later turns)."""
         ...
 
     def start(self, owner: str, plan_id: str, executor: str) -> Mapping[str, Any]:

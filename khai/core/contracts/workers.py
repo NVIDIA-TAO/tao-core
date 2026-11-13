@@ -9,9 +9,12 @@ lifecycle evidence, never scientific CV payload schemas.
 
 Schema version 2 added object transfers to Jobs (``JobSpec.pre_transfers`` and
 ``JobSpec.post_transfers``). Schema version 3 added the mount check (``CHECK_MOUNTS``): the host
-asks whether the worker sees the folders a Project would mount as the host does. Every field is
-always serialized, so peers of different versions reject each other's messages; upgrade the host and
-its workers together.
+asks whether the worker sees the folders a Project would mount as the host does. Schema version 4
+added the readiness check (``CHECK_READINESS``): whether the worker could run a Project's container
+now (its Docker holds the image, or can pull it with the registry login it has; the NVIDIA driver,
+the GPUs the container asks for and the NVIDIA Container Toolkit), and the free space of the disk
+holding its state. Every field is always serialized, so peers of different versions reject each
+other's messages; upgrade the host and its workers together.
 """
 
 from collections.abc import Mapping
@@ -33,12 +36,20 @@ from khai.core.contracts.jobs import (
 from khai.core.errors import ErrorInfo, ValidationError
 from khai.core.validation import require_non_empty
 
-WORKER_MESSAGE_VERSION = 3
+WORKER_MESSAGE_VERSION = 4
 MAX_REQUEST_ID_CHARS = 256
 # The mount check: the host writes a random token into this file of each folder it would mount, and
 # the worker returns what it reads there (at most MAX_MOUNT_TOKEN_CHARS characters).
 MOUNT_CHECK_FILE = ".khai-mount-check"
 MAX_MOUNT_TOKEN_CHARS = 256
+# The readiness check's checks: the worker's Docker holds the container's pinned image, or can pull it
+# with the registry login it has (READINESS_IMAGE); the NVIDIA driver, the GPUs the container asks for
+# and the NVIDIA Container Toolkit with Docker's nvidia runtime (READINESS_GPU). A failed check's
+# reason is at most MAX_READINESS_ERROR_CHARS characters.
+READINESS_IMAGE = "image"
+READINESS_GPU = "gpu"
+READINESS_CHECKS = (READINESS_IMAGE, READINESS_GPU)
+MAX_READINESS_ERROR_CHARS = 2048
 
 
 def require_request_id(value: str, code: str) -> None:
@@ -64,6 +75,7 @@ class WorkerAction(str, Enum):
     CANCEL = "cancel"
     LOGS = "logs"
     CHECK_MOUNTS = "check_mounts"
+    CHECK_READINESS = "check_readiness"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -76,7 +88,9 @@ class WorkerRequest(WireRecord):
 
     ``CHECK_MOUNTS`` names, in ``project_spec``, a Project whose mounts the worker checks as it
     would admit them; the Project is neither prepared nor needs to exist. It never carries a token:
-    the worker reads each mount source's ``MOUNT_CHECK_FILE`` itself.
+    the worker reads each mount source's ``MOUNT_CHECK_FILE`` itself. ``CHECK_READINESS`` names, in
+    ``project_spec``, a Project whose container the worker checks it could run now; nothing is
+    prepared, pulled or changed.
     """
 
     WIRE_VERSION: ClassVar[int] = WORKER_MESSAGE_VERSION
@@ -115,7 +129,11 @@ class WorkerRequest(WireRecord):
             expected = {"spec"}
         elif self.action is WorkerAction.LOOKUP:
             expected = {"key", "submission_key"}
-        elif self.action in (WorkerAction.PREPARE_PROJECT, WorkerAction.CHECK_MOUNTS):
+        elif self.action in (
+            WorkerAction.PREPARE_PROJECT,
+            WorkerAction.CHECK_MOUNTS,
+            WorkerAction.CHECK_READINESS,
+        ):
             expected = {"project_spec"}
         elif self.action is WorkerAction.LOOKUP_PROJECT:
             expected = {"project_key"}
@@ -147,6 +165,10 @@ class WorkerReply(WireRecord):
     A successful CHECK_MOUNTS answers each mount source in exactly one of ``mount_tokens`` (the
     text of its ``MOUNT_CHECK_FILE``) and ``mount_errors`` (why it cannot be mounted or read: an
     error code).
+
+    A successful CHECK_READINESS gives ``readiness_errors``, why each failed check of
+    ``READINESS_CHECKS`` fails (empty when every check passed), and ``free_bytes``, the bytes free
+    on the disk holding the worker's state, which the host compares with the space it requires.
     """
 
     WIRE_VERSION: ClassVar[int] = WORKER_MESSAGE_VERSION
@@ -163,6 +185,8 @@ class WorkerReply(WireRecord):
     project_snapshot: ProjectSnapshot | None = None
     mount_tokens: Mapping[str, str] | None = None
     mount_errors: Mapping[str, str] | None = None
+    readiness_errors: Mapping[str, str] | None = None
+    free_bytes: int | None = None
 
     def _validate(self) -> None:
         require_request_id(self.request_id, "invalid_worker_reply")
@@ -178,6 +202,8 @@ class WorkerReply(WireRecord):
                 "project_snapshot",
                 "mount_tokens",
                 "mount_errors",
+                "readiness_errors",
+                "free_bytes",
             )
             if getattr(self, name) is not None
         }
@@ -201,10 +227,13 @@ class WorkerReply(WireRecord):
             WorkerAction.CANCEL: {"snapshot"},
             WorkerAction.LOGS: {"logs"},
             WorkerAction.CHECK_MOUNTS: {"mount_tokens", "mount_errors"},
+            WorkerAction.CHECK_READINESS: {"readiness_errors", "free_bytes"},
         }[self.action]
         if supplied == expected:
             if self.action is WorkerAction.CHECK_MOUNTS:
                 self._validate_mount_check()
+            elif self.action is WorkerAction.CHECK_READINESS:
+                self._validate_readiness_check()
             return
         if not supplied and self.action in (
             WorkerAction.LOOKUP,
@@ -223,4 +252,19 @@ class WorkerReply(WireRecord):
         ):
             raise ValidationError(
                 "invalid_worker_reply", "A mount check answers each source once with bounded text"
+            )
+
+    def _validate_readiness_check(self) -> None:
+        """Known checks only, each failure with nonempty bounded text, and a byte count."""
+        if (
+            not set(self.readiness_errors) <= set(READINESS_CHECKS)
+            or any(
+                not text.strip() or len(text) > MAX_READINESS_ERROR_CHARS or "\x00" in text
+                for text in self.readiness_errors.values()
+            )
+            or self.free_bytes < 0
+        ):
+            raise ValidationError(
+                "invalid_worker_reply",
+                "A readiness check answers known checks with bounded reasons and the free bytes",
             )

@@ -10,6 +10,8 @@ keepalive command, retries mutations,
 or treats a lost response as proof of failure/cancellation.
 """
 
+import os
+import pwd
 import re
 from collections.abc import Callable, Iterator, Mapping
 from types import MappingProxyType
@@ -17,12 +19,18 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from khai.core.contracts.jobs import ContainerSpec, ResourceRequirements
-from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.workers.runtime import ContainerObservation, ExecObservation
 from khai.integrations.preflight.probes import require_gpu_prerequisites, run_gpu_probe
 
 _CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _CHUNK_BYTES = 65536
+DOCKER_HUB = "docker.io"  # the registry of an image reference that names no registry host
+NGC_REGISTRY = "nvcr.io"  # its logins use the user $oauthtoken and an NGC API key as the password
+# How Docker words a registry's refusal of its login, and a registry's answer for an image it lacks
+# (read only to tell the two apart: Docker's own text is never passed on).
+_LOGIN_REFUSED = ("unauthorized", "denied", "authentication required", "no basic auth credentials")
+_NOT_IN_REGISTRY = ("manifest unknown", "name unknown")
 
 
 def _invalid_response() -> ProviderError:
@@ -175,6 +183,50 @@ class DockerRuntime:
             raise ValidationError("invalid_container_spec", "Expected a validated container profile")
         self.check_prerequisites(profile.resources.gpu_devices)
         self._require_image(profile)
+
+    def check_pull_access(self, profile: ContainerSpec) -> None:
+        """Confirm this engine has the profile's pinned image, or could pull it now, without pulling
+        it. An image it already holds (its pinned digest) needs no pull, so no registry login: the
+        registry is not asked. Otherwise the image's registry must serve its manifest to the registry
+        login this account has; the account's Docker login file is read again first, so a login made
+        since the worker started counts (and later pulls use it).
+
+        ``registry_login_required`` when the registry refuses that login (none, expired, or one
+        without access to the image): only the operator logs in, on the worker, as this account;
+        the worker never does. ``image_not_in_registry`` when the registry has no such image;
+        ``registry_unreachable`` when Docker cannot ask the registry; ``docker_login_unreadable``
+        when the login file cannot be read; a held image that does not match its pin keeps its own
+        error (``image_digest_mismatch``, ``unsupported_image_os``).
+        """
+        if not isinstance(profile, ContainerSpec):
+            raise ValidationError("invalid_container_spec", "Expected a validated container profile")
+        try:
+            self._require_image(profile)
+            return
+        except CapabilityError as error:
+            if error.code != "container_image_missing":
+                raise
+        registry = image_registry(profile.image)
+        try:
+            self._client.reload_config()
+        except (*self._sdk_errors, OSError, ValueError):
+            raise ProviderError(
+                "docker_login_unreadable",
+                f"The Docker login file of account {_account()} cannot be read; fix it, or log in"
+                f" again on the worker (docker login {registry})",
+                {"registry": registry},
+            ) from None
+        try:
+            self._client.inspect_distribution(profile.image)
+        except self._api_errors as error:
+            raise _pull_access_error(error, profile.image, registry) from None
+        except (*self._transport_errors, *self._sdk_errors):
+            raise ProviderError(
+                "docker_transport_error",
+                f"Docker did not answer whether it can pull the image from {registry}",
+                {"registry": registry},
+                retryable=True,
+            ) from None
 
     def pull_image(self, profile: ContainerSpec) -> None:
         """Pull the exact approved digest through the SDK, then verify local content."""
@@ -528,6 +580,53 @@ class DockerRuntime:
     def close(self) -> None:
         """Release the SDK client; this never stops containers or operations."""
         self._call("close")
+
+
+def image_registry(image: str) -> str:
+    """The registry host of an image reference, as Docker resolves it: the reference's first path
+    component when that names a host (it has a dot or a port, or is ``localhost``), else Docker Hub."""
+    first, separator, _ = image.partition("/")
+    if separator and ("." in first or ":" in first or first == "localhost"):
+        return first
+    return DOCKER_HUB
+
+
+def _account() -> str:
+    """This process's account: the one whose Docker login file the engine client reads."""
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return f"uid {os.geteuid()}"
+
+
+def _pull_access_error(error: Exception, image: str, registry: str) -> KhaiError:
+    """Why the registry would not serve ``image`` (``check_pull_access``), from the engine's API error:
+    its status code and, for a registry error Docker reports as its own failure, its wording."""
+    status = getattr(error, "status_code", None)
+    wording = str(getattr(error, "explanation", None) or "").lower()
+    details = {"registry": registry, "status_code": status}
+    if status in (401, 403) or any(phrase in wording for phrase in _LOGIN_REFUSED):
+        how = " (user $oauthtoken, your NGC API key as the password)" if registry == NGC_REGISTRY else ""
+        return CapabilityError(
+            "registry_login_required",
+            f"Docker on this worker cannot pull the image: {registry} refuses the registry login of"
+            f" account {_account()} (it has none, it expired, or it has no access to the image)."
+            f" Log in on the worker yourself, as {_account()}: docker login {registry}{how}."
+            " KHAI never logs in for you.",
+            details,
+        )
+    if status == 404 or any(phrase in wording for phrase in _NOT_IN_REGISTRY):
+        return CapabilityError(
+            "image_not_in_registry",
+            f"{registry} has no image {image}: check the image reference in data_gear.execution.images",
+            details,
+        )
+    return ProviderError(
+        "registry_unreachable",
+        f"Docker on this worker cannot reach {registry} to check the image (status {status})",
+        details,
+        retryable=True,
+    )
 
 
 def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, Any]]:

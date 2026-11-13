@@ -14,6 +14,7 @@ from khai.core.errors import ConflictError, NotFoundError, ProviderError, Valida
 
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.harness.runtime.engine import MAX_USER_TEXT_CHARS
+from khai.harness.planning.manager import automatic_message
 from apps_support import (
     ScriptedLLM,
     TemporaryDirectoryMixin,
@@ -101,6 +102,25 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         )
         _, session = await self.stored()
         self.assertEqual(session.next_event_sequence, 3)
+
+    async def test_a_later_turn_reads_an_automatic_message_without_its_raw_error(self):
+        """The user sees a failed plan's raw error and Intake explains it in the turn it starts; later
+        turns keep only Intake's summary, not the raw error."""
+        llm = ScriptedLLM()
+        service = make_chat_service(self.application, llm)
+        raw = "Worker w failed the preflight check (1 check failed):\n- disk: 12.0 GB free"
+        update = automatic_message({"text": "Plan p1 has failed.", "raw_error": raw})
+        await self.turn(service, update)
+        await self.turn(service, "why did it fail?")
+
+        self.assertEqual(llm.requests[0].messages[-1].content, update)
+        earlier = llm.requests[1].messages[1]
+        self.assertEqual(
+            (earlier.role, earlier.content),
+            (Role.USER, "[automatic] Plan p1 has failed.\n\n(The raw error was shown to the user and is left out here.)"),
+        )
+        _, session = await self.stored()
+        self.assertEqual(session.transcript[0].content, update)  # the stored transcript keeps it
 
     async def test_history_window_keeps_whole_recent_exchanges_only(self):
         llm = ScriptedLLM()

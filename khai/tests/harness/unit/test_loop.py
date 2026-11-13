@@ -22,6 +22,7 @@ from harness_support import (
     teacher,
 )
 
+from khai.core.cv.container import JobState, JobStatus
 from khai.core.errors import (
     BudgetExceeded,
     ConflictError,
@@ -456,6 +457,141 @@ def test_a_stage_with_a_failed_step_reports_what_failed(tmp_path):
         f"Progress on plan {plan_id}: attempt 1 data gear ({TEACHER_A}) failed; miou not measured"
         " (target 0.9), latency_ms not measured (target 33.3); train failed: CUDA out of memory."
     )
+
+
+REPORT = (
+    "Worker gpu-1 failed the preflight check, so plan plan-1 did not start its gear (1 check failed):\n"
+    "- disk: 12.0 GB free on the disk of the worker's root folder; a plan needs at least 200 GB free there"
+)
+
+
+class _PreflightFails(ScriptedExecution):
+    """A gear backend whose worker fails its preflight check until it is ``fixed``: a Job submitted
+    meanwhile fails with that code. As a gear session does, a Job its check failed resumes when it is
+    submitted again (its plan was resumed): checked again, it fails again or runs as scripted."""
+
+    def __init__(self, code="worker_preflight_failed"):
+        super().__init__(SCENARIO, TASK_PROFILES)
+        self.code, self.fixed = code, False
+        self.failed, self.resumed = set(), []
+
+    def submit(self, job_id, job):
+        if job_id in self.failed:
+            self.resumed.append(job_id)
+            if self.fixed:
+                self.failed.discard(job_id)
+            return
+        super().submit(job_id, job)
+        if not self.fixed:
+            self.failed.add(job_id)
+
+    def status(self, job_id):
+        if job_id in self.failed:
+            return JobStatus(JobState.FAILED, REPORT, 0.0, self.code)
+        return super().status(job_id)
+
+
+def _failed_plan(tmp_path, code="worker_preflight_failed"):
+    harness = Harness(tmp_path)
+    harness.reopen(_PreflightFails(code))
+    plan_id = harness.create()
+    harness.service.reported(plan_id, "submitted")
+    return harness, plan_id, harness.reconcile_until_decision(plan_id)
+
+
+def test_a_worker_failing_its_preflight_check_fails_the_plan_without_a_decision(tmp_path):
+    harness, plan_id, status = _failed_plan(tmp_path)
+    assert (status["status"], status["next"], status["reason"]) == ("failed", "done", REPORT)
+    assert _stage(status, 1, "data")["status"] == "failed"
+    (step, *_) = harness.service.attempt_result(plan_id, 1)["stages"][0]["steps"]
+    assert (step["status"], step["error"]) == ("failed", REPORT)
+    assert step["error_code"] == "worker_preflight_failed"
+    assert harness.service.queue()["executing"] == []  # nothing more runs
+    harness.service.reconcile()
+    assert harness.execution.submitted == ["plan-1.1.data.baseline"]
+    with pytest.raises(ConflictError) as stopped:
+        harness.service.stop("stop-1", plan_id, "too late")
+    assert stopped.value.code == "loop_finished"
+
+
+def test_a_failed_plan_tells_the_user_once_with_the_raw_error(tmp_path):
+    harness, plan_id, _ = _failed_plan(tmp_path)
+    (ended,) = harness.service.queue()["to_report"]
+    assert (ended["event"], ended["status"], ended["raw_error"]) == ("ended", "failed", REPORT)
+    assert ended["text"] == (
+        f"Plan {plan_id} has failed: its worker did not pass the preflight check, so the plan stopped"
+        " and nothing more runs. The raw error says what to fix on the worker; once it is fixed, the"
+        " user can resume the plan, which continues where it stopped."
+    )
+    harness.service.reported(plan_id, "ended")
+    assert harness.service.queue()["to_report"] == []
+
+
+def test_a_failed_plan_resumes_where_it_stopped_once_its_worker_is_fixed(tmp_path):
+    harness, plan_id, _ = _failed_plan(tmp_path)
+    harness.service.reported(plan_id, "ended")
+    harness.execution.fixed = True
+    harness.clock.now += 3600  # the user fixed the worker an hour later
+
+    resumed = harness.service.resume_plan("resume-1", plan_id)
+
+    expected = {"plan_id": plan_id, "status": "running", "attempt": 1, "stage": "data", "revision": 1}
+    assert resumed == expected
+    assert harness.service.resume_plan("resume-1", plan_id) == expected  # a retry gets the first answer
+    plan = harness.service.status(plan_id)
+    assert (plan["status"], plan["next"], len(plan["attempts"])) == ("running", "wait", 1)
+    (executing,) = harness.service.queue()["executing"]
+    assert (executing["plan_id"], executing["leased"]) == (plan_id, False)  # for the plan executor
+    status = harness.reconcile_until_decision(plan_id)
+    assert (status["status"], _stage(status, 1, "data")["status"]) == ("awaiting_decision", "succeeded")
+    assert harness.execution.resumed == ["plan-1.1.data.baseline"]  # the same Job, not a new one
+    assert harness.execution.submitted.count("plan-1.1.data.baseline") == 1
+    assert [item["event"] for item in harness.service.queue()["to_report"]] == ["progress"]
+
+
+def test_the_time_a_plan_spent_failed_does_not_count_against_its_wall_clock(tmp_path):
+    harness = Harness(tmp_path)
+    harness.reopen(_PreflightFails())
+    plan_id = harness.create(task(budget={"gpu_hours": 10, "wall_clock_s": 3600}))
+    harness.reconcile_until_decision(plan_id)
+    harness.clock.now += 3000
+    harness.execution.fixed = True
+    harness.service.resume_plan("resume-1", plan_id)
+    harness.clock.now += 3000  # 6000 s since the start, 3000 s of them running
+    harness.service.reconcile()
+    assert harness.service.status(plan_id)["status"] in ("running", "awaiting_decision")
+    assert harness.service.status(plan_id)["budget"]["seconds_left"] == 600
+
+
+def test_a_worker_still_failing_its_check_fails_the_resumed_plan_again(tmp_path):
+    harness, plan_id, _ = _failed_plan(tmp_path)
+    harness.service.reported(plan_id, "ended")
+    harness.service.resume_plan("resume-1", plan_id)
+    status = harness.reconcile_until_decision(plan_id)
+    assert (status["status"], status["reason"]) == ("failed", REPORT)
+    assert harness.execution.resumed == ["plan-1.1.data.baseline"]
+    (ended,) = harness.service.queue()["to_report"]  # the user is told again
+    assert (ended["event"], ended["raw_error"]) == ("ended", REPORT)
+    assert harness.service.resume_plan("resume-2", plan_id)["status"] == "running"  # and may resume again
+
+
+def test_only_a_failed_plan_resumes(tmp_path):
+    harness, plan_id, _ = _failed_plan(tmp_path)
+    harness.service.replan("replan-1", plan_id, {"budget": {"gpu_hours": 5}}, "more GPU")
+    with pytest.raises(ConflictError) as replaced:
+        harness.service.resume_plan("resume-1", plan_id)
+    assert replaced.value.code == "plan_replaced"
+    (tmp_path / "other").mkdir()
+    other = Harness(tmp_path / "other")
+    running = other.create()
+    with pytest.raises(ConflictError) as refused:
+        other.service.resume_plan("resume-1", running)
+    assert (refused.value.code, refused.value.info.details["status"]) == ("plan_not_failed", "running")
+
+
+def test_a_job_failing_with_another_code_waits_for_the_plan_supervisor(tmp_path):
+    _, _, status = _failed_plan(tmp_path, code="op_failed")
+    assert (status["status"], status["next"]) == ("awaiting_decision", "decide")
 
 
 def test_an_ended_plan_reports_its_end_not_its_stages(harness):

@@ -36,6 +36,7 @@ from khai.core.contracts.workers import WorkerAction, WorkerReply
 from khai.core.errors import (
     CapabilityError,
     ConflictError,
+    KhaiError,
     ProviderError,
     ValidationError,
 )
@@ -548,3 +549,48 @@ def test_mount_check_of_a_foreign_target_is_rejected_before_transport(spec):
     with pytest.raises(ValidationError, match="binding"):
         asyncio.run(plugin.check_mounts(foreign))
     assert not transport.requests
+
+
+def test_readiness_check_sends_the_project_alone_and_returns_the_failed_checks_and_free_space(spec):
+    """The worker checks the named Project's container; nothing is prepared, so the reply is the answer."""
+    project = ProjectSpec(key=project_key(spec.key), container=spec.container)
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(
+            request_id=request.request_id,
+            action=request.action,
+            readiness_errors={"gpu": "nvidia_toolkit_missing: Install the required NVIDIA prerequisite"},
+            free_bytes=12 * 10**9,
+        )
+    )
+    plugin = TransportComputePlugin(spec.key.scope, spec.key.target_id, transport)
+
+    errors, free_bytes = asyncio.run(plugin.check_readiness(project))
+
+    assert (dict(errors), free_bytes) == (
+        {"gpu": "nvidia_toolkit_missing: Install the required NVIDIA prerequisite"},
+        12 * 10**9,
+    )
+    (request,) = transport.requests
+    assert (request.action, request.project_spec) == (WorkerAction.CHECK_READINESS, project)
+
+
+def test_readiness_check_of_a_foreign_target_is_rejected_before_transport(spec):
+    transport = ScriptedTransport(lambda _: pytest.fail("Must not ask about a foreign target"))
+    plugin = TransportComputePlugin(spec.key.scope, spec.key.target_id, transport)
+    project = ProjectSpec(key=project_key(spec.key), container=spec.container)
+    foreign = replace(project, key=replace(project.key, target_id="other"))
+    with pytest.raises(ValidationError, match="binding"):
+        asyncio.run(plugin.check_readiness(foreign))
+    assert not transport.requests
+
+
+def test_a_worker_that_cannot_check_its_readiness_raises_its_error(spec):
+    project = ProjectSpec(key=project_key(spec.key), container=spec.container)
+    error = ProviderError("worker_disk_unreadable", "Cannot read the free space of the worker's disk")
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(request_id=request.request_id, action=request.action, error=error.info)
+    )
+    plugin = TransportComputePlugin(spec.key.scope, spec.key.target_id, transport)
+    with pytest.raises(KhaiError) as raised:
+        asyncio.run(plugin.check_readiness(project))
+    assert raised.value.code == "worker_disk_unreadable"

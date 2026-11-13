@@ -74,9 +74,11 @@ PRODUCTION_STAGES = {Gear.DATA: DATA_GEAR_STEPS, Gear.MODEL: MODEL_GEAR_STEPS}
 
 # ``data_gear.execution``: how the gear Jobs run on a worker through ComputeController: the images and
 # which one each operation uses, the worker (None: the first to register), the containers' user and
-# /dev/shm size, and the S3 location a worker that shares no folders with the gateway is checked
-# against. Job folders and the controller's journals are under ``<data_gear.root>/compute``.
+# /dev/shm size, the S3 location a worker that shares no folders with the gateway is checked against,
+# and the free space the worker's disk needs before a plan Project starts there (``min_free_gb``, in
+# GB of 10^9 bytes). Job folders and the controller's journals are under ``<data_gear.root>/compute``.
 COMPUTE_FOLDER = "compute"
+DEFAULT_MIN_FREE_GB = 200.0
 IMAGE_KEY = {"type": "string", "pattern": r"^[a-z][a-z0-9_]{0,63}$"}
 PINNED_IMAGE = {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$"}
 OBJECT_PREFIX = {"type": "string", "pattern": r"^(s3|https?)://[^\s?#@]+/$"}  # an object URL prefix
@@ -102,6 +104,7 @@ EXECUTION_SCHEMA = {
         "container_user": {"type": "string", "pattern": r"^[\w][\w.-]*(:[\w][\w.-]*)?$"},  # user[:group]
         "shm_size": {"type": "string", "pattern": r"^[1-9][0-9]*[bkmgBKMG]?$"},
         "transfers_url": OBJECT_PREFIX,
+        "min_free_gb": {"type": "number", "minimum": 0},
     },
 }
 
@@ -110,9 +113,11 @@ EXECUTION_SCHEMA = {
 class GearExecution:
     """The gear Jobs' ``images`` by key, the ``default_image`` and per-operation overrides, the
     ``worker_id`` (None: the first to register), the containers' ``container_user`` and ``shm_size``
-    (None: the image's, Docker's), the ``root`` folder of the Job folders and journals, and the
+    (None: the image's, Docker's), the ``root`` folder of the Job folders and journals, the
     ``transfers_url`` (an object URL prefix, ``s3://<bucket>/<prefix>/``) a worker that shares no
-    folders with the gateway is checked against (None: no such check)."""
+    folders with the gateway is checked against (None: no such check), and ``min_free_gb``, the GB
+    (10^9 bytes) the disk of the worker's root folder must have free when a plan Project starts there
+    (the worker's preflight check)."""
 
     images: Mapping[str, str]
     default_image: str
@@ -122,6 +127,7 @@ class GearExecution:
     shm_size: str | None = None
     root: Path = Path(COMPUTE_FOLDER)
     transfers_url: str | None = None
+    min_free_gb: float = DEFAULT_MIN_FREE_GB
 
     def key_for(self, operation: str) -> str:
         """The image key of ``operation``: its override, else the default."""
@@ -153,6 +159,7 @@ def gear_execution(section: Mapping[str, Any], root: Path = Path(COMPUTE_FOLDER)
         section.get("shm_size"),
         root,
         section.get("transfers_url"),
+        float(section.get("min_free_gb", DEFAULT_MIN_FREE_GB)),
     )
 
 

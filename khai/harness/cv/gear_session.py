@@ -5,10 +5,14 @@ sessions share.
 
 A gear's stage has one step whose job is the session request. ``GearSessions`` is the gear's
 backend (an ``ExecutionPort``): ``submit`` records the request and starts a driver thread; the
-driver opens the containers of the request's plan Project on the worker (``GearSite.open``), prepares
-the model files, builds the revision's run spec (the gear's ``spec``: staging its data first) and runs
-it (``runner.run_spec.run_revision``), its Jobs on the session's ``GearSite`` through ComputeController:
-on the folders the worker shares with the gateway, or through S3 when it shares none.
+driver checks the worker (``GearSite.preflight``, each time it starts or resumes: each image's
+registry login, the GPUs, the disk's free space, how it gets the files; a failure fails the session
+with ``worker_preflight_failed``, which fails the plan), opens the containers of the request's plan
+Project on the worker (``GearSite.open``), prepares the model files, builds the revision's run spec
+(the gear's ``spec``: staging its data first) and runs it (``runner.run_spec.run_revision``), its Jobs
+on the session's ``GearSite`` through ComputeController: on the folders the worker shares with the
+gateway, or through S3 when it shares none. A session the failed check ended resumes when its plan
+is resumed (``submit`` again).
 ``status`` reads the session record; a session no driver of this process advances is resumed by a new
 one (the run is saved, so it continues where it stopped). ``result`` is the gear's result document
 (``finished``).
@@ -58,7 +62,7 @@ from khai.core.contracts.jobs import (
 )
 from khai.core.contracts.jobs import JobState as ComputeState
 from khai.core.contracts.worker_channels import WorkerRegistration
-from khai.core.contracts.workers import MOUNT_CHECK_FILE
+from khai.core.contracts.workers import MOUNT_CHECK_FILE, READINESS_GPU, READINESS_IMAGE
 from khai.core.cv.container import (
     ENTRYPOINT,
     IMAGE_DIGEST_ENV,
@@ -154,6 +158,13 @@ rm -rf "$archive"
 mkdir -p "$archive"
 tar -C "$outputs" -chf - . | gzip -1 | split -b "$part" -d -a 5 - "$archive/part-"
 """
+# The checks of a worker's preflight check (``GearSite.preflight``), as its report names them: the worker
+# answers at all, each image's registry login, the GPUs, the disk's free space, how it gets the files.
+PREFLIGHT_WORKER, PREFLIGHT_IMAGE, PREFLIGHT_GPU = "worker", "image", "GPU"
+PREFLIGHT_DISK, PREFLIGHT_FILES = "disk", "files"
+PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value
+# What a session's driver is doing while it saves ``opening``: checking the worker, opening the containers.
+OPENING_WORKER, OPENING_CONTAINERS = "worker", "containers"
 UNSHARED_REASONS = {  # why a folder is not shared, by the worker's or the gateway's error code
     "mount_source_unavailable": "missing on the worker",
     "mount_source_not_allowed": "outside the worker's allowed mount roots",
@@ -212,6 +223,9 @@ class GearSite:
     Jobs can use (None: not configured); ``model_store``: the site's injected models store;
     ``sharing``: how the worker gets the site's files (``open`` decides).
 
+    Each time a session starts or resumes its plan Project on the worker, ``preflight`` checks the
+    worker afresh (each image's registry login, the GPUs, the free space of its disk, how it gets the
+    site's files).
     A session ``open``s the containers of its plan Project (``r<revision>``) before its first Job: one
     compute Project per image, ``<project_id>.<image key>``, a container of the pinned image running
     ``khai-op idle`` with every GPU. Each Job then runs in its operation's image (``submit``: ``khai-op
@@ -366,6 +380,143 @@ class GearSite:
         )
         return site
 
+    def preflight(self, plan_id: str, project_id: str) -> dict[str, Any]:
+        """The worker's preflight check, run each time a gear session starts or resumes the plan
+        Project ``project_id`` there, before its containers open. Every check runs again: nothing an
+        earlier check found is trusted, since the worker machine can change. Returns what passed, as
+        the session records it (the worker and its instance, when, the GB free on its disk, how it
+        gets the site's files).
+
+        The checks, as the report names them; the worker answers the first two (its
+        ``check_readiness``, once per image):
+
+        - ``image``, for each image of ``execution.images``: the worker's Docker holds it (no login
+          needed), or can pull it with the registry login of the account the worker runs as. Only the
+          user logs in, on the worker; KHAI never does;
+        - ``GPU``: the NVIDIA driver and GPUs, and the NVIDIA Container Toolkit with Docker's nvidia
+          runtime, so the containers get every GPU;
+        - ``disk``: the disk of the worker's root folder has ``execution.min_free_gb`` GB free;
+        - ``files``: the worker gets the site's files (``_sharing``, checked afresh: the mount check,
+          else the S3 transfers check), checked once the others passed (the transfers check runs a
+          container of the default image).
+
+        ``worker_preflight_failed`` when a check fails or the worker cannot be checked: its message
+        is the raw report (each failed check's reason, what passed, what was not checked), its
+        details each check's outcome.
+        """
+        try:
+            worker = self._worker()
+        except KhaiError as error:
+            raise ProviderError(
+                PREFLIGHT_FAILED,
+                f"No worker could be checked for plan {plan_id}: {error.code}: {error.message}",
+                {"plan_id": plan_id, "project_id": project_id, "worker": error.code},
+            ) from None
+        plan_project = ProjectKey(
+            scope=worker.scope, target_id=worker.target_id, plan_id=plan_id, project_id=project_id
+        )
+        failed, passed, free_bytes = self._readiness(worker, plan_project)
+        min_free, skipped = self.execution.min_free_gb * GIGABYTE, []
+        if free_bytes is None:  # the worker could not be asked
+            skipped += [PREFLIGHT_GPU, PREFLIGHT_DISK]
+        elif free_bytes < min_free:
+            failed[PREFLIGHT_DISK] = (
+                f"{free_bytes / GIGABYTE:.1f} GB free on the disk of the worker's root folder; a plan"
+                f" needs at least {self.execution.min_free_gb:g} GB free there"
+                " (data_gear.execution.min_free_gb). Free some space on the worker"
+            )
+        else:
+            passed.append(
+                f"{PREFLIGHT_DISK} ({free_bytes / GIGABYTE:.1f} GB free,"
+                f" at least {self.execution.min_free_gb:g} GB needed)"
+            )
+        sharing = None
+        if failed:
+            skipped.append(PREFLIGHT_FILES)
+        else:
+            try:
+                sharing, unshared, failure = self._sharing(worker, plan_id, project_id, fresh=True)
+            except KhaiError as error:
+                reason = f"{error.code}: {error.message}"
+                failed[PREFLIGHT_FILES] = f"Worker {worker.worker_id} could not be checked: {reason}"
+            else:
+                if sharing:
+                    passed.append(f"{PREFLIGHT_FILES} ({sharing})")
+                else:
+                    outcome = _transfers_outcome(self.execution.transfers_url, failure)
+                    failed[PREFLIGHT_FILES] = _unshared_message(worker.worker_id, unshared, outcome)
+        log_event(
+            _LOGGER,
+            "gear.preflight",
+            plan_id=plan_id,
+            project_id=project_id,
+            worker_id=worker.worker_id,
+            failed=sorted(failed),
+            free_bytes=free_bytes,
+            sharing=sharing,
+        )
+        if failed:
+            raise ProviderError(
+                PREFLIGHT_FAILED,
+                _preflight_report(worker.worker_id, plan_id, failed, passed, skipped),
+                {
+                    "plan_id": plan_id,
+                    "project_id": project_id,
+                    "worker_id": worker.worker_id,
+                    "failed": dict(failed),
+                    "passed": passed,
+                    "not_checked": skipped,
+                    "free_bytes": free_bytes,
+                    "min_free_bytes": min_free,
+                },
+            )
+        return {
+            "worker_id": worker.worker_id,
+            "instance_id": worker.instance_id,
+            "checked_at": _iso(time.time()),
+            "free_gb": round(free_bytes / GIGABYTE, 1),
+            "sharing": sharing,
+        }
+
+    def _readiness(
+        self, worker: WorkerRegistration, plan_project: ProjectKey
+    ) -> tuple[dict[str, str], list[str], int | None]:
+        """The worker's readiness check of each image's container (``check_readiness``): the failed
+        checks with their reasons, the passed ones, and the bytes free on its disk (None when the worker
+        could not be asked)."""
+        failed: dict[str, str] = {}
+        passed: list[str] = []
+        gpu, free_bytes = None, None
+        for image_key in sorted(self.execution.images):
+            image = self.execution.images[image_key]
+            label = f"{PREFLIGHT_IMAGE} {image_key} ({image.rsplit('@', 1)[0]})"
+            project = ProjectSpec(
+                key=replace(plan_project, project_id=f"{plan_project.project_id}.{image_key}"),
+                container=replace(self._container(image_key, IDLE_ARGV), mounts=(), data_dir_mount=None),
+            )
+            try:
+                errors, free = self.compute.call(
+                    lambda controller: controller.plugins[worker.target_id].check_readiness(project)
+                )
+            except KhaiError as error:
+                reason = f"{error.code}: {error.message}"
+                failed[PREFLIGHT_WORKER] = f"Worker {worker.worker_id} could not be checked: {reason}"
+                return failed, passed, None
+            if READINESS_IMAGE in errors:
+                failed[label] = errors[READINESS_IMAGE]
+            else:
+                passed.append(label)
+            gpu = gpu or errors.get(READINESS_GPU)
+            free_bytes = free if free_bytes is None else min(free_bytes, free)
+        if gpu is not None:
+            failed[PREFLIGHT_GPU] = (
+                f"{gpu} (the containers need the NVIDIA driver, the NVIDIA Container Toolkit and Docker's"
+                " nvidia runtime to use the GPUs)"
+            )
+        else:
+            passed.append(PREFLIGHT_GPU)
+        return failed, passed, free_bytes
+
     def check_transfers(self, project: ProjectSpec, url: str) -> str | None:
         """None when the worker downloads an object the gateway put under the object URL prefix
         ``url``, else why not (an error code).
@@ -413,7 +564,7 @@ class GearSite:
         )
 
     def _sharing(
-        self, worker: WorkerRegistration, plan_id: str, project_id: str
+        self, worker: WorkerRegistration, plan_id: str, project_id: str, fresh: bool = False
     ) -> tuple[str, dict[str, str], str | None]:
         """How ``worker`` gets the site's files, the folders it does not see (each with its reason),
         and why the transfers check failed (None: it passed or did not run).
@@ -421,15 +572,16 @@ class GearSite:
         ``mounts`` when it sees every folder of ``mounts`` as the gateway does (``_unshared_mounts``);
         else ``transfers`` when it moves objects at ``execution.transfers_url`` (the transfers check in
         a container of the default image without mounts, cancelled after); else "". One check runs at
-        a time; a decided mode is kept for the worker's instance (``_SHARING_MODES``), "" is checked
-        again next time.
+        a time; a decided mode is kept for the worker's instance (``_SHARING_MODES``) for the Jobs that
+        follow, "" is checked again next time. ``fresh`` (the preflight check) checks again even when
+        a mode is kept, and keeps what it finds.
         """
         url = self.execution.transfers_url
         kept = (worker.worker_id, worker.instance_id, self.mounts, url)
-        if kept in _SHARING_MODES:  # without the lock: a check for another worker may be running
+        if not fresh and kept in _SHARING_MODES:  # without the lock: another worker's check may run
             return _SHARING_MODES[kept], {}, None
         with _SHARING_LOCK:
-            if kept in _SHARING_MODES:
+            if not fresh and kept in _SHARING_MODES:
                 return _SHARING_MODES[kept], {}, None
             self.jobs.mkdir(parents=True, exist_ok=True)  # the gateway's own folder, checked like the others
             plan_project = ProjectKey(
@@ -445,6 +597,8 @@ class GearSite:
                 mode = SHARE_BY_TRANSFERS if failure is None else ""
             if mode:
                 _SHARING_MODES[kept] = mode
+            else:
+                _SHARING_MODES.pop(kept, None)  # a fresh check found no way: no Job uses an older one
         log_event(
             _LOGGER,
             "gear.file_sharing",
@@ -1152,6 +1306,24 @@ def _forget(record: dict[str, Any], worker: WorkerRegistration, transfers: Itera
         held.pop(transfer.url, None)
 
 
+def _preflight_report(
+    worker_id: str, plan_id: str, failed: Mapping[str, str], passed: list[str], skipped: list[str]
+) -> str:
+    """The raw report of a failed preflight check: each failed check with its reason, then what passed
+    and what was not checked."""
+    count = "1 check" if len(failed) == 1 else f"{len(failed)} checks"
+    lines = [
+        f"Worker {worker_id} failed the preflight check, so plan {plan_id}'s gear cannot run there"
+        f" ({count} failed):",
+        *(f"- {check}: {reason}" for check, reason in failed.items()),
+    ]
+    if passed:
+        lines.append(f"Passed: {'; '.join(passed)}.")
+    if skipped:
+        lines.append(f"Not checked until the checks above pass: {', '.join(skipped)}.")
+    return "\n".join(lines)
+
+
 def _unshared_message(worker_id: str, unshared: Mapping[str, str], transfers: str) -> str:
     """Why worker ``worker_id`` cannot run the site's Jobs: each folder's reason and the transfers'."""
     folders = "; ".join(
@@ -1185,9 +1357,10 @@ _DRIVERS_LOCK = threading.Lock()
 
 class GearSessions:
     """A gear's backend: one session per job id on the workflow runner (see the module docstring).
-    ``submit`` of a known job id is a no-op, so a retried submit never starts a second session. A gear
-    gives its request schema (``request_schema``), its run spec (``spec``) and its result
-    (``finished``).
+    ``submit`` of a known job id is a no-op, so a retried submit never starts a second session, but
+    for a session its worker's failed preflight check ended: that session resumes (``_resume``; the
+    stage runner submits it again only when its plan was resumed). A gear gives its request schema
+    (``request_schema``), its run spec (``spec``) and its result (``finished``).
     """
 
     part: str
@@ -1198,12 +1371,26 @@ class GearSessions:
         self._sessions = site.root / SESSIONS_DIR / self.part.lower().replace(" ", "_")
 
     def submit(self, job_id: str, job: Mapping[str, Any]) -> None:
-        if self._path(job_id).is_file():
+        record = self._load(job_id)
+        if record is not None:
+            if record["state"] == SessionState.FAILED and record.get("error_code") == PREFLIGHT_FAILED:
+                self._resume(job_id, record)
             return
         issues = schema_issues(self.request_schema, job)
         if issues:
             fail(ErrorCode.INVALID_ARGUMENTS, f"Invalid {self.part} session request: {issues[0]}")
         self._save(job_id, {"job": self.job(job), "state": SessionState.SUBMITTED})
+        self._drive(job_id)
+
+    def _resume(self, job_id: str, record: Mapping[str, Any]) -> None:
+        """Resume a session its worker's failed preflight check ended (submitted again: its plan was
+        resumed): as it was before the check (running once its run spec exists, else submitted), its
+        error dropped, and driven again, so it checks the worker again and continues where it
+        stopped (its prepared model files, its staged data, its saved run)."""
+        state = SessionState.RUNNING if record.get("spec") is not None else SessionState.SUBMITTED
+        kept = {key: value for key, value in record.items() if key not in ("error", "error_code")}
+        self._save(job_id, {**kept, "state": state})
+        log_event(_LOGGER, "gear.session_resumed", gear=self.part, job_id=job_id, state=state)
         self._drive(job_id)
 
     def status(self, job_id: str) -> JobStatus | None:
@@ -1212,7 +1399,12 @@ class GearSessions:
             return None
         state = record["state"]
         if state in _JOB_STATE:
-            return JobStatus(_JOB_STATE[state], record.get("error"), record.get("gpu_seconds", 0.0))
+            return JobStatus(
+                _JOB_STATE[state],
+                record.get("error"),
+                record.get("gpu_seconds", 0.0),
+                record.get("error_code"),
+            )
         if state != SessionState.AWAITING_DECISION or _past_deadline(record["decision"]):
             self._drive(job_id)  # resume a session no driver of this process advances
         return JobStatus(JobState.RUNNING)
@@ -1351,6 +1543,8 @@ class GearSessions:
                     _LOGGER.warning("gear session %s failed", job_id, exc_info=True)
                 message = getattr(error, "message", None) or str(error)
                 record = {**self._load(job_id), "state": SessionState.FAILED, "error": message}
+                if isinstance(error, KhaiError):
+                    record["error_code"] = error.code
             except Exception as error:  # a defect: the session fails visibly instead of hanging
                 _LOGGER.exception("gear session %s failed unexpectedly", job_id)
                 message = f"{type(error).__name__}: {error}"
@@ -1389,15 +1583,25 @@ class GearSessions:
         return self.finished(record, bound, run)
 
     def _opened(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
-        """The record once the containers of its job's plan Project are open (``GearSite.open``, again
-        on every resume: an open container is kept), saving ``opening`` meanwhile."""
+        """The record once its worker passed the preflight check and the containers of its job's plan
+        Project are open, saving ``opening`` meanwhile (``OPENING_WORKER`` during the check, then
+        ``OPENING_CONTAINERS``).
+
+        Both run each time the session's driver starts: its start and every resume (a gateway
+        restart, an answered decision, a resumed plan). The worker is checked again each time
+        (``GearSite.preflight``: nothing an earlier check found is kept) and the record keeps the last
+        check that passed (``preflight``); a failed check raises ``worker_preflight_failed`` and no
+        container opens. An open container is kept (``GearSite.open``)."""
         job = record["job"]
-        self._save(job_id, {**record, "opening": True})
+        plan_id, project_id = job["plan_id"], execution_project_id(job["revision"], Stage.RUN)
+        self._save(job_id, {**record, "opening": OPENING_WORKER})
         try:
-            self._site.open(job["plan_id"], execution_project_id(job["revision"], Stage.RUN))
+            checked = self._site.preflight(plan_id, project_id)
+            self._save(job_id, {**self._load(job_id), "preflight": checked, "opening": OPENING_CONTAINERS})
+            self._site.open(plan_id, project_id)
         finally:
             record = self._load(job_id)
-            del record["opening"]
+            record.pop("opening", None)
             self._save(job_id, record)
         return record
 
@@ -1543,8 +1747,10 @@ def _prepare_report(save: Callable[[dict[str, Any]], None], control: "SessionCan
 
 
 def _preparation_phase(record: Mapping[str, Any]) -> str:
-    """What a session does before its run spec exists: opening the containers, downloading model files,
-    else staging data."""
+    """What a session does before its run spec exists: checking the worker (its preflight check),
+    opening the containers, downloading model files, else staging data."""
+    if record.get("opening") == OPENING_WORKER:
+        return "checking the worker (its preflight check: registry login, GPUs, disk space, files)"
     if record.get("opening"):
         return "opening the gear containers (the worker pulls their images)"
     if "prepared" in record:

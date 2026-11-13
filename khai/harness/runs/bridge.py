@@ -9,7 +9,8 @@ id up: a job the backend never received is submitted again, a known one is not. 
 keeps the step SUBMITTING with the error recorded on it (the outcome is uncertain); it is
 reconciled on the next advance, never retried in a loop, so the plan's wall-time and GPU budgets
 bound the retries. The GPU time a
-backend charges for a finished job is recorded on its step.
+backend charges for a finished job is recorded on its step, and a failed job's error with its code
+(``error_code``) when the backend gives one.
 
 A gear session backend may park its job on a decision (``DecidingPort``): the stage reports it
 (``pending_decision``) and passes the answer on (``answer_decision``); the job then continues. It
@@ -80,7 +81,10 @@ class StageRunner:
                 try:
                     record = self._submit(record, step.job(inputs, done))
                 except KhaiError as error:
-                    record = self._save(replace(record, status=StepStatus.FAILED, error=error.message))
+                    failed = replace(
+                        record, status=StepStatus.FAILED, error=error.message, error_code=error.code
+                    )
+                    record = self._save(failed)
             if record.status is StepStatus.SUBMITTING:
                 record = self._reconcile(record)
             if record.status is StepStatus.SUBMITTED:
@@ -213,6 +217,7 @@ class StageRunner:
                 record,
                 status=_FINAL_STEP_STATUS[status.state],
                 error=status.error,
+                error_code=status.error_code,
                 gpu_seconds=status.gpu_seconds,
             )
         )

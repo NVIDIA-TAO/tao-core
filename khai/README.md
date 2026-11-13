@@ -174,10 +174,38 @@ Every gear-session Job runs in a compute Project on a registered worker, through
 the harness never starts a process for a Job. The khai-cv config's `data_gear.execution` names the
 images and which one each operation uses (khai.harness `cv/loop/session.py`). It may also name
 the worker (`worker_id`; default: the first to register; set it once you have more than one worker),
-the operation containers' `container_user` (`user[:group]`, able to write the Job folders), `shm_size`
-and `transfers_url` (below). The gateway runs the gear sessions' Jobs through its worker listener when
-that section is present (khai.harness `cv/gear_session.py`, `GearSite`):
+the operation containers' `container_user` (`user[:group]`, able to write the Job folders), `shm_size`,
+`transfers_url` (below) and `min_free_gb`, the free space the worker's disk needs (default 200). The
+gateway runs the gear sessions' Jobs through its worker listener when that section is present
+(khai.harness `cv/gear_session.py`, `GearSite`):
 
+- Each time a gear session starts or resumes its plan Project on the worker (its start, a gateway
+  restart, an answered decision, a resumed plan), the gateway runs the worker's preflight check
+  (`GearSite.preflight`). Every check runs again each time: the worker machine can change, so
+  nothing an earlier check found is kept.
+  - **Registry login**, for each image the worker does not hold yet (an image it holds, by its pinned
+    digest, needs no pull and no login): the worker's Docker can pull it with the registry login of
+    the account the worker runs as (`worker.check_readiness` asks the image's registry for its
+    manifest, reading the login file again, without pulling). Log in on the worker yourself, as that
+    account, for example `docker login nvcr.io` with the user `$oauthtoken` and your NGC API key as
+    the password: KHAI never logs in for you.
+  - **GPU access**: the NVIDIA driver and the GPUs, and the NVIDIA Container Toolkit with Docker's
+    nvidia runtime, so the containers get every GPU.
+  - **Disk space**: at least `min_free_gb` GB (10^9 bytes) free on the disk of the worker's root folder
+    (the file system of its state directory).
+  - **Files**: once the checks above pass, how the worker gets the gear's files (the mount check, else
+    the transfers check, both below).
+
+  A failed check fails the plan (status `failed`, code `worker_preflight_failed`) before any container
+  opens, without a plan supervisor's decision, and the plan's containers are stopped. The user gets the
+  raw report (each failed check with its reason, what passed and what was not checked) as a plan update,
+  and Intake explains it. Intake's later turns keep only its explanation, not the raw report. Once the
+  worker is fixed, ask Intake to resume the plan (`plan-resume`): the same plan (the proposal you
+  approved) continues where it stopped. Its failed gear stage runs again from its gear session's saved
+  state (its model files, its staged data, its run), the worker checked again first; the time it spent
+  failed does not count against its wall-clock budget. A worker that still fails fails it again, and
+  it can be resumed again. A run that a gateway restart interrupted inside a step still needs that
+  step retried first, as before.
 - A gear session starts by opening one container of each configured image: one Project (a long-lived
   container of one pinned image, started with `khai-op idle`) per plan Project and image, all prepared
   at once and awaited until ready; the worker pulls the images it lacks. Each step then runs as a
@@ -224,8 +252,10 @@ that section is present (khai.harness `cv/gear_session.py`, `GearSite`):
   on the worker, or unwritable by the gateway) and the transfers check's outcome, for example "Worker
   gpu-2 does not share the gear's folders with the gateway (...); it cannot move objects at
   s3://bucket/khai/ (storage_endpoint_unknown)".
-- One check runs at a time. The way a worker gets the files is not checked again until it restarts (it
-  then registers with a new `instance_id`); a refused worker is checked again by the next session.
+- One check runs at a time. The preflight check finds again how a worker gets the files each time a
+  gear session starts or resumes; the Jobs in between use what it found, until the worker restarts (it
+  then registers with a new `instance_id` and is checked again). Over S3 that means a transfers check
+  (one probe container) at each start and resume, an answered decision included.
 - Limits of transfers mode:
   - A dataset crosses the bucket more than once: to the worker for its snapshot, back to the gateway in
     the snapshot's archive, then to the worker as Job inputs, once per worker instance. A changed folder
@@ -314,7 +344,7 @@ The command prints `passed: ...` and exits 0, or prints `error [<code>]: ...` an
 
 Limits:
 - **The secret stays on the gateway.** The S3 access key and secret travel in the request to the gateway (loopback) and stay in its memory; the worker only gets a presigned URL for the probe object, over the plaintext worker channel. The secret is visible in the CLI's shell history and process list, so prefer a key limited to the test bucket.
-- **Host and workers upgrade together.** The mount check needs worker messages at schema version 3; a worker running an earlier version rejects every request.
+- **Host and workers upgrade together.** Worker messages are at schema version 4 (the preflight check's readiness check); a worker running an earlier version rejects every request.
 - **Files stay.** Each run leaves its PNG in the Job folders, the model in the models store, a `.khai-mount-check` file in each gear folder and its probe object under `khai-gpu-smoke/` in the bucket (in transfers mode also the model and the PNG under `transfers_url` and in the worker's data directory); nothing deletes them.
 
 ### GPU smoke test in an OpenShell sandbox

@@ -215,6 +215,13 @@ ACTIONS: dict[str, Action] = {
         ),
         False,
     ),
+    "plan-resume": Action(
+        "Resume a plan that failed because its worker failed the preflight check, once the user"
+        " fixed the worker: the same plan continues where it stopped, its worker checked again first.",
+        (PLAN, IDEMPOTENCY_KEY),
+        lambda service, v: service.resume_plan(v["idempotency_key"], v["plan_id"]),
+        True,
+    ),
     "decision-answer": Action(
         "Answer the decision a running gear stage is parked on (status next 'gear_decision'; for the"
         " plan executor).",

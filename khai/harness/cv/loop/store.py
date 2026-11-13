@@ -30,7 +30,7 @@ from khai.harness.cv.loop.records import (
 )
 from khai.harness.cv.targets import Gear
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 _REVISIONS_TABLE = """
 CREATE TABLE plan_revisions (
@@ -77,7 +77,7 @@ CREATE TABLE stages (
 CREATE TABLE steps (
     plan_id TEXT NOT NULL, attempt INTEGER NOT NULL, gear TEXT NOT NULL, idx INTEGER NOT NULL,
     name TEXT NOT NULL, status TEXT NOT NULL, job TEXT, result TEXT, error TEXT,
-    gpu_seconds REAL NOT NULL DEFAULT 0,
+    gpu_seconds REAL NOT NULL DEFAULT 0, error_code TEXT,
     PRIMARY KEY (plan_id, attempt, gear, idx),
     FOREIGN KEY (plan_id, attempt, gear) REFERENCES stages(plan_id, attempt, gear));
 CREATE TABLE idempotency_keys (
@@ -205,8 +205,16 @@ UPDATE stages SET progress_reported_at = 0, decision_overdue_reported_at = 0
 # Version 9 keeps the plan proposal each owner has not approved yet.
 _FROM_V8 = _PROPOSALS_TABLE
 
+# Version 10 records a failed step's error code (``error_code``): a step whose worker failed its
+# preflight check fails the plan. Earlier failed steps have none.
+_FROM_V9 = """
+ALTER TABLE steps ADD COLUMN error_code TEXT;
+"""
+
 # The migration from each version to the next, from version 1.
-_MIGRATIONS = (_FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8)
+_MIGRATIONS = (
+    _FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8, _FROM_V9
+)
 
 
 @dataclass(frozen=True)
@@ -524,7 +532,7 @@ class LoopStore:
 
     def steps(self, stage: Stage) -> list[StepRecord]:
         rows = self._connection.execute(
-            "SELECT idx, name, status, job, result, error, gpu_seconds FROM steps"
+            "SELECT idx, name, status, job, result, error, gpu_seconds, error_code FROM steps"
             " WHERE plan_id = ? AND attempt = ? AND gear = ? ORDER BY idx",
             (stage.plan_id, stage.attempt, stage.gear.value),
         ).fetchall()
@@ -540,20 +548,22 @@ class LoopStore:
                 result=_load(row[4]),
                 error=row[5],
                 gpu_seconds=row[6],
+                error_code=row[7],
             )
             for row in rows
         ]
 
     def update_step(self, step: StepRecord) -> None:
         self._connection.execute(
-            "UPDATE steps SET status = ?, job = ?, result = ?, error = ?, gpu_seconds = ?"
-            " WHERE plan_id = ? AND attempt = ? AND gear = ? AND idx = ?",
+            "UPDATE steps SET status = ?, job = ?, result = ?, error = ?, gpu_seconds = ?,"
+            " error_code = ? WHERE plan_id = ? AND attempt = ? AND gear = ? AND idx = ?",
             (
                 step.status.value,
                 _dump(step.job),
                 _dump(step.result),
                 step.error,
                 step.gpu_seconds,
+                step.error_code,
                 step.plan_id,
                 step.attempt,
                 step.gear.value,

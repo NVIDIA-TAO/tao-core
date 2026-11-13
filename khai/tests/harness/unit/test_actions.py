@@ -19,6 +19,7 @@ from khai.harness.agents.instructions import (
 from khai.harness.agents.khai_cv_tool import (
     CV_AGENT_ROLE,
     INTAKE_ROLE,
+    PLAN_SUPERVISOR_ROLE,
     KhaiCvToolSettings,
     khai_cv_bindings,
     khai_cv_instructions,
@@ -329,11 +330,30 @@ def test_the_intake_plan_command_tool_posts_a_plan_command(config):
         "plan_approve",
         "plan_command",
         "plan_proposal",
+        "plan_resume",
         "runs",
         "status",
     ]
     assert posted.ok and context.posted_command
     assert run_action(config, "s1", "status", {"plan_id": plan_id})["next"] == "command"
+
+
+def test_the_intake_plan_resume_tool_resumes_only_a_failed_plan(config):
+    """The service resumes a plan its worker's preflight check failed (``test_loop``); here the tool
+    refuses one that did not fail, and the other roles have no such tool."""
+    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})[
+        "plan_id"
+    ]
+    context = ToolContext(owner="s1")
+    arguments = {"plan_id": plan_id, "idempotency_key": "r1"}
+
+    refused = _dispatch(_settings(config), INTAKE_ROLE, _call("plan_resume", arguments), context)
+
+    assert not refused.ok and refused.failure.kind is ToolFailureKind.TOOL_ERROR
+    assert refused.failure.details["error"]["code"] == "plan_not_failed"
+    assert not context.posted_command
+    for role in (CV_AGENT_ROLE, PLAN_SUPERVISOR_ROLE):
+        assert "plan_resume" not in [ref.name for ref in khai_cv_tool_refs(role)]
 
 
 def test_a_site_binding_may_name_a_research_pack_folder_beside_the_site(tmp_path):

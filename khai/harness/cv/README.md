@@ -92,7 +92,7 @@ The loop's TaskSpec is the core CV request (`khai.core.cv.schema.Request`): `tas
 | A step type | khai.core's step catalog, a builder in `runner/gears/<gear>/steps.py`, and a rule in `runner/gears/<gear>/decisions/` if it decides. |
 | A gear (for example HPO) | `runner/gears/<gear>/` (its `steps.py` and `decisions/`), a workflow config, and its gear session. |
 | A loop port | One module in `planner/` if it decides before a teacher runs; in `runner/` if it runs Jobs. |
-| Where Jobs run | The gateway's khai.integrations `RegisteredCompute` (the worker's ComputeController), injected by the composition root; `GearSite` (`gear_session.py`) opens a container of each image when a session starts (after checking how the worker gets the site's files: the folders it shares, else through S3 at `transfers_url`, the files each Job reads uploaded and delivered before it and its outputs downloaded after) and runs a site's Jobs in them, and the controller's `close_plan`/`cancel_plan` end a plan's compute Projects. |
+| Where Jobs run | The gateway's khai.integrations `RegisteredCompute` (the worker's ComputeController), injected by the composition root; `GearSite` (`gear_session.py`) checks the worker each time a session starts or resumes its plan Project (`preflight`: each image's registry login, the GPUs, the disk's free space; a failure fails the plan, resumed with `plan-resume`), then opens a container of each image (after checking how the worker gets the site's files: the folders it shares, else through S3 at `transfers_url`, the files each Job reads uploaded and delivered before it and its outputs downloaded after) and runs a site's Jobs in them, and the controller's `close_plan`/`cancel_plan` end a plan's compute Projects. |
 
 ## CI
 

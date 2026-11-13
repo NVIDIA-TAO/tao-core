@@ -77,6 +77,14 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   and `plan-approve` is refused in the turn the proposal was made (`approval_pending`), so the
   user has always seen what they approve. Intake's own khai-cv tools (`INTAKE_ROLE`) read plans and post
   plan commands.
+- **Intake resumes a failed plan itself.** A plan fails (`failed`) only when its worker fails the
+  gear session's preflight check, which the user, not an agent, must fix on the worker. Resuming it
+  changes nothing in the plan: the same revision runs again from where it stopped. So, like
+  approving a proposal, it is the user's own decision that Intake carries out (`plan-resume`, only
+  for a `failed` plan), not a plan command for the plan supervisor: an LLM has nothing to decide.
+  The action only resets the stored state (the stage running, its failed step pending, the lease
+  released); the next reconcile submits the step again, and the gear session resumes its saved
+  state, checking the worker again first.
 - **Each agent run is its own invocation.** A CV agent run is stored as its own completed
   invocation (agent `khai-cv-agent`), a child of the chat turn that handed the task over; a plan
   supervisor run (agent `khai-plan-supervisor`) is a child of the Intake invocation that handed
