@@ -5,11 +5,12 @@ sessions share.
 
 A gear's stage has one step whose job is the session request. ``GearSessions`` is the gear's
 backend (an ``ExecutionPort``): ``submit`` records the request and starts a driver thread; the
-driver builds the revision's run spec (the gear's ``spec``: staging its data first) and runs it
-(``runner.run_spec.run_revision``), its Jobs on the session site's ``ComputeSite``
-(``runner.operations``). ``status``
-reads the session record; a session no driver of this process advances is resumed by a new one (the
-run is saved, so it continues where it stopped). ``result`` is the gear's result document
+driver opens the containers of the request's plan Project on the worker (``GearSite.open``), prepares
+the model files, builds the revision's run spec (the gear's ``spec``: staging its data first) and runs
+it (``runner.run_spec.run_revision``), its Jobs on the session's ``GearSite`` through ComputeController:
+on the folders the worker shares with the gateway, or through S3 when it shares none.
+``status`` reads the session record; a session no driver of this process advances is resumed by a new
+one (the run is saved, so it continues where it stopped). ``result`` is the gear's result document
 (``finished``).
 A driver error fails the session with its message (an unexpected one is also logged), so the stage
 never waits on a dead driver. ``cancel`` during staging cancels the staging Job that runs
@@ -22,21 +23,68 @@ scripted flow) never parks; ``agent`` parks, the session reports the decision
 through an agent task).
 """
 
+import asyncio
 import fcntl
+import hashlib
 import json
 import logging
+import os
+import re
+import secrets
+import shutil
+import tarfile
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+import uuid
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
-from khai.core.cv.container import JobState, JobStatus, Stage
-from khai.core.cv.validation import atomic_json
+from khai.core.contracts.callbacks import ExecutionRef
+from khai.core.contracts.compute_projects import ProjectKey, ProjectSpec, project_key
+from khai.core.contracts.jobs import (
+    MAX_JOB_TRANSFERS,
+    BindMount,
+    ContainerSpec,
+    JobKey,
+    JobSpec,
+    ObjectTransfer,
+    ResourceRequirements,
+    TransferDirection,
+)
+from khai.core.contracts.jobs import JobState as ComputeState
+from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.workers import MOUNT_CHECK_FILE
+from khai.core.cv.container import (
+    ENTRYPOINT,
+    IMAGE_DIGEST_ENV,
+    INPUTS_DIR,
+    JOB_FILE,
+    MANIFEST_FILE,
+    OUTPUTS_DIR,
+    RESULT_FILE,
+    Exit,
+    JobState,
+    JobStatus,
+    Root,
+    Stage,
+    execution_project_id,
+)
+from khai.core.cv.validation import atomic_json, file_sha256
 from khai.core.cv.vocab import ErrorCode, Operation, RunState, StepState, StopCause, operation_component
-from khai.core.errors import ConflictError, KhaiError, NotFoundError
+from khai.core.errors import (
+    CapabilityError,
+    ConflictError,
+    KhaiError,
+    NotFoundError,
+    ProviderError,
+    SchemaVersionError,
+    ValidationError,
+)
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.gear_models import prepare_models
@@ -45,23 +93,76 @@ from khai.harness.cv.runner.compose import default_registry, register_model
 from khai.harness.cv.runner.engine import Runner, RunnerOptions
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.operations import (
-    ComputeSite,
     DatasetOperations,
     OperationClient,
     OperationScope,
     RevisionOperations,
+    job_id,
     job_usage,
+    masked_tail,
 )
 from khai.harness.cv.runner.run_spec import run_key, run_revision
 from khai.harness.cv.runner.staging import StagingContext, check_datasets, stage_datasets
 from khai.harness.cv.runner.workflows import round_of
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import merged, schema_issues
+from khai.harness.cv.stores import ContainerPaths
 from khai.harness.logs import log_event
+
+if TYPE_CHECKING:
+    from khai.harness.cv.loop.session import GearExecution
 
 _LOGGER = logging.getLogger(__name__)
 SESSIONS_DIR = "sessions"
 RUNNER_DIR = "runner"  # the runner's workspace: the artifact cache, runs, work
+JOBS_DIR = "jobs"  # <execution.root>/jobs/<job id>: the Job folders, mounted at the jobs root
+IDLE_ARGV = (ENTRYPOINT, "idle")  # a gear container waits for its Jobs
+LOG_LINES, LOG_BYTES = 40, 16384  # the log read back for a failed Job
+CALL_SECONDS = 120.0  # one controller call, beyond a Job start's own waits
+UNCERTAIN = "uncertain"  # the controller cannot say whether it accepted a Job
+
+# How a worker gets the site's files (``GearSite.open``): the same folders mounted into its containers,
+# or objects moved through the S3 location ``data_gear.execution.transfers_url``.
+SHARE_BY_MOUNTS, SHARE_BY_TRANSFERS = "mounts", "transfers"
+MOUNT_TOKEN_BYTES = 32  # a mount check token: 64 hex characters
+MOUNT_TOKEN_MODE = 0o644  # used once and secret to no one: any account of the worker reads it
+MOUNT_CHECK_UNWRITABLE = "mount_check_unwritable"  # the gateway cannot write the token there
+MOUNT_TOKEN_MISMATCH = "mount_token_mismatch"  # the worker reads another token: another folder
+PROBE_PROJECT = "transfers-probe"  # <project_id>.transfers-probe: the transfers check's container
+PROBE_FOLDER = "khai-probe"  # <transfers URL>khai-probe/<id>: the transfers check's probe objects
+PROBE_BYTES = 32
+PROBE_SECONDS = 120.0  # how long the probe Job, or a failed Job's report upload, may take once submitted
+TRANSFERS_RUN = "transfers"  # the run id of the transfers-only Jobs: the probe, deliveries, reports
+OBJECTS_FILE = "objects.json"  # <execution.root>/objects.json: what the bucket and each worker hold
+TRANSFERS_FILE = "transfers.json"  # in a Job folder over S3: where the Job's outputs come back from
+RECORDS_VERSION = 1  # the schema of OBJECTS_FILE and TRANSFERS_FILE
+TREES_DIR = "trees"  # <transfers_url>trees/<digest>/: a store folder a Job names, by its content
+UNTRANSFERABLE = frozenset("%?#\\")  # what an object URL's key cannot hold
+ARCHIVE_DIR = "archive"  # <Job folder>/archive/part-NNNNN over S3: the Job's packed outputs
+PART_BYTES = 1 << 30  # an archive part: one upload of the worker (it puts at most 5 GiB at once)
+# Over S3 a Job runs as ``bash -c PACK_SCRIPT khai-pack <outputs> <archive> <part bytes> khai-op run ...``:
+# khai-op, then, once it succeeded, its outputs folder packed into one gzip'd tar (links followed) cut into
+# numbered parts in <archive>, which the worker uploads: a few objects however many files the outputs hold
+# and however large they are. khai-op's own exit code is kept (its cancelled one included).
+PACK_SCRIPT = """\
+set -uo pipefail
+outputs=$1 archive=$2 part=$3
+shift 3
+"$@" || exit
+set -e
+rm -rf "$archive"
+mkdir -p "$archive"
+tar -C "$outputs" -chf - . | gzip -1 | split -b "$part" -d -a 5 - "$archive/part-"
+"""
+UNSHARED_REASONS = {  # why a folder is not shared, by the worker's or the gateway's error code
+    "mount_source_unavailable": "missing on the worker",
+    "mount_source_not_allowed": "outside the worker's allowed mount roots",
+    "unsafe_mount_source": "unsafe to mount",
+    "mount_token_missing": "not shared (the worker sees another folder there)",
+    "mount_token_mismatch": "not shared (the worker sees another folder there)",
+    "mount_token_unreadable": "unreadable by the worker",
+    "mount_check_unwritable": "the gateway cannot write its check file there",
+}
 
 
 class SessionState:
@@ -79,36 +180,1003 @@ _JOB_STATE = {
     SessionState.CANCELLED: JobState.CANCELLED,
 }
 
+_COMPUTE_STATES = {
+    ComputeState.SUBMITTED: JobState.QUEUED,
+    ComputeState.STARTING: JobState.QUEUED,
+    ComputeState.RUNNING: JobState.RUNNING,
+    ComputeState.UNKNOWN: JobState.RUNNING,  # uncertain: not terminal, the client keeps waiting
+    ComputeState.SUCCEEDED: JobState.SUCCEEDED,
+    ComputeState.FAILED: JobState.FAILED,
+    ComputeState.CANCELLED: JobState.CANCELLED,
+}
+
+# How each worker instance gets a site's files, by (worker id, instance id, mounts, transfers URL): a
+# restarted worker registers with a new instance id and is checked again; a worker that gets them by no
+# means is not kept. One check runs at a time: two would overwrite each other's tokens.
+_SHARING_MODES: dict[tuple, str] = {}
+_SHARING_LOCK = threading.Lock()
+_OBJECTS_LOCK = threading.Lock()  # one change of a site's ``OBJECTS_FILE`` at a time in this process
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
 
 @dataclass(frozen=True)
 class GearSite:
-    """Where gear sessions run: the CV ``context`` (the teachers' bindings), the ``root`` folder
-    (``sessions/``, the runner workspace whose artifact cache holds the site's checkpoints and every
-    model the gears produce, and the local Jobs), the ``compute`` the Jobs run on, the GPUs the Jobs
-    can use (``gpus``; None: not configured) and the site's injected models ``model_store``.
+    """Where gear sessions run, and how their Jobs reach the worker.
+
+    ``context``: the CV context (the teachers' bindings, the CV defaults); ``root``: ``sessions/`` and
+    the runner workspace, whose artifact cache holds the site's checkpoints and every model the gears
+    produce; ``compute``: the gateway's khai.integrations ``RegisteredCompute`` (the worker's
+    ComputeController, called from the driver threads); ``execution``: the ``GearExecution`` (the
+    images, which one each operation uses, the Job folders and journals under its ``root``);
+    ``paths``: the stores' container mounts and host-to-container rewrite; ``gpus``: the GPUs the
+    Jobs can use (None: not configured); ``model_store``: the site's injected models store;
+    ``sharing``: how the worker gets the site's files (``open`` decides).
+
+    A session ``open``s the containers of its plan Project (``r<revision>``) before its first Job: one
+    compute Project per image, ``<project_id>.<image key>``, a container of the pinned image running
+    ``khai-op idle`` with every GPU. Each Job then runs in its operation's image (``submit``: ``khai-op
+    run`` as a ``docker exec`` in the open container), its inputs staged into its folder (hard links,
+    or copies across filesystems) and its ``job.json`` given container paths.
+
+    On a worker that shares the site's folders (``mounts``), the containers mount the Job folders
+    (``<execution.root>/jobs``) read-write at the ``jobs`` root and the stores read-only (``mounts``).
+    On one that shares none but moves objects at ``execution.transfers_url`` (``transfers``), they
+    mount only the worker's data directory, at the data root, where the worker saves each object at its
+    key: the container path ``/khai/<rest>`` of mounts mode is ``<data root>/<URL key><rest>`` there,
+    the object ``<transfers_url><rest>``. Before a Job, the gateway uploads what the bucket lacks and
+    transfers-only Jobs give the worker what its instance lacks (``deliver``: the Job's inputs, by
+    content under ``inputs/``, and the store files its request names, each named folder as its content
+    tree under ``trees/``; ``OBJECTS_FILE`` records both). The Job downloads its ``job.json`` before it
+    runs and, once khai-op succeeded, packs its outputs into a few archive parts the worker uploads
+    (``PACK_SCRIPT``), which the gateway downloads and extracts; a failed op's ``result.json`` comes
+    back too.
+
+    The controller's journals are the only record: a Job's submission key is its id, and a Job the
+    controller accepted, or cannot say, is never submitted again. ``cancel`` cancels the Job's
+    Project (no Job-only cancel).
     """
 
     context: CvContext
     root: Path
-    compute: ComputeSite
+    compute: Any = None
+    execution: "GearExecution | None" = None
+    paths: ContainerPaths | None = None
     gpus: int | None = None
     model_store: Any = None
+    sharing: str = SHARE_BY_MOUNTS
 
     @property
     def providers(self) -> WorkspaceProviders:
         return WorkspaceProviders(self.root / RUNNER_DIR, defaults=self.context.defaults)
 
     def client(self, providers: WorkspaceProviders) -> OperationClient:
-        return OperationClient(self.compute, providers, self.context.defaults)
+        return OperationClient(self, providers, self.context.defaults)
 
     def release(self, plan_id: str, session_state: str) -> None:
         """Close the plan's resources after a success, else stop them (a Job may still run)."""
         succeeded = session_state == SessionState.SUCCEEDED
         try:
             stop = "close_plan" if succeeded else "cancel_plan"
-            self.compute.compute.call(lambda controller: getattr(controller, stop)(plan_id))
+            self.compute.call(lambda controller: getattr(controller, stop)(plan_id))
         except Exception:  # the session already ended: a provider error must not crash the driver
             _LOGGER.warning("could not release the execution resources of plan %s", plan_id, exc_info=True)
+
+    # --- the containers and how the worker gets the site's files
+
+    @property
+    def jobs(self) -> Path:
+        """The Job folders on this host: ``<execution.root>/jobs``."""
+        return self.execution.root / JOBS_DIR
+
+    @property
+    def jobs_root(self) -> PurePosixPath:
+        """Where the Job folders are in a container of this site."""
+        return self._inside(PurePosixPath(self._roots[Root.JOBS.value]))
+
+    @property
+    def mounts(self) -> tuple[BindMount, ...]:
+        """A container's mounts on a worker that shares the site's folders: the Job folders
+        read-write, the stores (and the research pack folders) read-only."""
+        jobs = BindMount(source=str(self.jobs), target=self._roots[Root.JOBS.value], read_only=False)
+        return (jobs, *self.paths.mounts)
+
+    @property
+    def _roots(self) -> Mapping[str, str]:
+        """The containers' roots (``packs.container.roots`` of the CV defaults)."""
+        return self.context.defaults["packs"]["container"]["roots"]
+
+    @property
+    def _roots_folder(self) -> PurePosixPath:
+        """The folder of the containers' roots (``/khai``)."""
+        return PurePosixPath(self._roots[Root.JOBS.value]).parent
+
+    def translate(self, value: Any) -> Any:
+        """A Job request with each host path of the stores and pack folders rewritten to where this
+        site's containers see it (``ContainerPaths.translate``: ``path_outside_stores`` for another)."""
+        rebased = tuple(
+            replace(mount, target=str(self._inside(PurePosixPath(mount.target))))
+            for mount in self.paths.mounts
+        )
+        return ContainerPaths(rebased).translate(value)
+
+    def url_of(self, path: Path | str) -> str:
+        """The object URL, under ``execution.transfers_url``, of a file of this site (in its Job
+        folders, a store or a pack folder)."""
+        return self._object_url(PurePosixPath(ContainerPaths(self.mounts).translate(str(path))))
+
+    def _inside(self, path: PurePosixPath) -> PurePosixPath:
+        """Where a container of this site sees what mounts mode puts at the container path ``path``:
+        there; over S3, in the worker's data directory (mounted at the data root), at the object's key."""
+        if self.sharing == SHARE_BY_MOUNTS:
+            return path
+        key = _object_key(self.execution.transfers_url)
+        return PurePosixPath(self._roots[Root.DATA.value], key, path.relative_to(self._roots_folder))
+
+    def _object_url(self, path: PurePosixPath) -> str:
+        """The object URL, under ``execution.transfers_url``, of what mounts mode puts at the container
+        path ``path``."""
+        return self.execution.transfers_url + path.relative_to(self._roots_folder).as_posix()
+
+    def open(self, plan_id: str, project_id: str) -> "GearSite":
+        """Open the containers of a plan Project before its first Job, once it is known how the worker
+        gets the site's files (``_decided``): one Project per image, all prepared at once and awaited
+        until ready (an open one is kept). Returns the site as opened (its ``sharing``).
+
+        ``worker_files_unshared`` when the worker gets the files by no means this site runs (each
+        folder's reason and the transfers check's outcome are in the message);
+        ``worker_project_capacity`` when it has no room for a container of each image.
+        """
+        worker = self._worker()
+        site = replace(self, sharing=self._decided(worker, plan_id, project_id))
+        timings = self.compute.timings
+
+        async def open_all(controller: Any) -> None:
+            plan_project = _plan_project(controller, plan_id, project_id)
+            await _together(
+                controller.open_project(
+                    site.project(plan_project, image_key),
+                    ready_seconds=timings.project_ready_seconds,
+                    poll_seconds=timings.poll_seconds,
+                )
+                for image_key in self.execution.images
+            )
+
+        try:
+            self.compute.call(open_all, timings.project_ready_seconds + CALL_SECONDS)
+        except KhaiError as error:
+            if error.code != "worker_project_capacity":
+                raise
+            images = len(self.execution.images)
+            raise ConflictError(
+                "worker_project_capacity",
+                f"Worker {worker.worker_id} has no room for a container of each of the gear's {images}"
+                " images: KHAI_MAX_ACTIVE_PROJECTS where it is installed bounds every open container,"
+                f" other plans' and tests' included; raise it to at least {images} more than what else"
+                " runs there and run its setup again",
+                {"worker_id": worker.worker_id, "images": images},
+            ) from None
+        log_event(
+            _LOGGER,
+            "gear.containers_opened",
+            plan_id=plan_id,
+            project_id=project_id,
+            worker_id=worker.worker_id,
+            images=sorted(self.execution.images),
+            sharing=site.sharing,
+        )
+        return site
+
+    def check_transfers(self, project: ProjectSpec, url: str) -> str | None:
+        """None when the worker downloads an object the gateway put under the object URL prefix
+        ``url``, else why not (an error code).
+
+        The probe is a new random object under ``<url>khai-probe/``, uploaded with the gateway's
+        credentials (the compute's ``uploads``; ``transfers_unsupported`` without them), then
+        downloaded by a transfers-only Job in ``project`` (opened when needed, left open) with a
+        presigned URL the gateway signs, its size and SHA-256 checked.
+        """
+        try:
+            download = self._put_probe(url)
+        except KhaiError as error:
+            return error.code
+        job = _transfers_job_spec(project.key, download.url.rsplit("/", 1)[1], (download,))
+        return self._transfers_job(self._starting(project, job), PROBE_SECONDS)
+
+    def deliver(self, project: ProjectSpec, paths: Iterable[str]) -> None:
+        """Over S3, give the worker the store files under ``paths`` (files or folders) before a Job in
+        ``project`` reads them (``_deliver``); nothing on a worker that shares the folders."""
+        if self.sharing == SHARE_BY_TRANSFERS:
+            self._deliver(project, self._store_files(paths))
+
+    def _worker(self) -> WorkerRegistration:
+        """The worker the compute drives, as registered now (a restarted worker has a new
+        ``instance_id``), waited for up to the compute's worker wait."""
+        wait = self.compute.timings.worker_wait_seconds
+
+        async def registration(controller: Any) -> WorkerRegistration:
+            plugin = next(iter(controller.plugins.values()))
+            return await plugin.listener.wait_for_worker(plugin.worker_id, timeout_seconds=wait)
+
+        return self.compute.call(registration, wait + CALL_SECONDS)
+
+    def _decided(self, worker: WorkerRegistration, plan_id: str, project_id: str) -> str:
+        """How ``worker`` gets the site's files (``_sharing``); ``worker_files_unshared`` when by no
+        means this site runs (each folder's reason and the transfers check's outcome in the message)."""
+        mode, unshared, failure = self._sharing(worker, plan_id, project_id)
+        if mode:
+            return mode
+        outcome = _transfers_outcome(self.execution.transfers_url, failure)
+        raise ProviderError(
+            "worker_files_unshared",
+            _unshared_message(worker.worker_id, unshared, outcome),
+            {"worker_id": worker.worker_id, "unshared": unshared, "transfers": failure},
+        )
+
+    def _sharing(
+        self, worker: WorkerRegistration, plan_id: str, project_id: str
+    ) -> tuple[str, dict[str, str], str | None]:
+        """How ``worker`` gets the site's files, the folders it does not see (each with its reason),
+        and why the transfers check failed (None: it passed or did not run).
+
+        ``mounts`` when it sees every folder of ``mounts`` as the gateway does (``_unshared_mounts``);
+        else ``transfers`` when it moves objects at ``execution.transfers_url`` (the transfers check in
+        a container of the default image without mounts, cancelled after); else "". One check runs at
+        a time; a decided mode is kept for the worker's instance (``_SHARING_MODES``), "" is checked
+        again next time.
+        """
+        url = self.execution.transfers_url
+        kept = (worker.worker_id, worker.instance_id, self.mounts, url)
+        if kept in _SHARING_MODES:  # without the lock: a check for another worker may be running
+            return _SHARING_MODES[kept], {}, None
+        with _SHARING_LOCK:
+            if kept in _SHARING_MODES:
+                return _SHARING_MODES[kept], {}, None
+            self.jobs.mkdir(parents=True, exist_ok=True)  # the gateway's own folder, checked like the others
+            plan_project = ProjectKey(
+                scope=worker.scope, target_id=worker.target_id, plan_id=plan_id, project_id=project_id
+            )
+            mounted = replace(self, sharing=SHARE_BY_MOUNTS)  # its containers mount the folders checked
+            unshared = self._unshared_mounts(mounted.project(plan_project, self.execution.default_image))
+            mode, failure = SHARE_BY_MOUNTS, None
+            if unshared and url is None:
+                mode = ""
+            elif unshared:
+                failure = mounted._check_transfers_in_probe(plan_project, url)
+                mode = SHARE_BY_TRANSFERS if failure is None else ""
+            if mode:
+                _SHARING_MODES[kept] = mode
+        log_event(
+            _LOGGER,
+            "gear.file_sharing",
+            worker_id=worker.worker_id,
+            mode=mode or "none",
+            unshared=unshared,
+            transfers=failure,
+        )
+        return mode, unshared, failure
+
+    def _unshared_mounts(self, project: ProjectSpec) -> dict[str, str]:
+        """The folders ``project`` mounts that the worker does not see as the gateway does, each with
+        the reason (an error code); empty when it sees every one.
+
+        The gateway writes a new random token into each folder's ``MOUNT_CHECK_FILE``; the worker reads
+        it back where its launch policy would mount the folder (the plugin's ``check_mounts``, which
+        names only the Project). A peer that does not see the gateway's files cannot answer the token.
+        """
+        mounts = project.container.mounts
+        tokens = {mount.source: _written_token(Path(mount.source)) for mount in mounts}
+        unshared = {source: MOUNT_CHECK_UNWRITABLE for source, token in tokens.items() if token is None}
+        written = tuple(mount for mount in mounts if tokens[mount.source] is not None)
+        if written:
+            checked = replace(project, container=replace(project.container, mounts=written))
+            read, errors = self.compute.call(
+                lambda controller: controller.plugins[project.key.target_id].check_mounts(checked)
+            )
+            unshared.update(errors)
+            unshared.update(
+                {source: MOUNT_TOKEN_MISMATCH for source, token in read.items() if token != tokens[source]}
+            )
+        return unshared
+
+    def _check_transfers_in_probe(self, plan_project: ProjectKey, url: str) -> str | None:
+        """``check_transfers`` in a container of the default image without mounts (the worker's own
+        transfers need none), cancelled after."""
+        probe = ProjectSpec(
+            key=replace(plan_project, project_id=f"{plan_project.project_id}.{PROBE_PROJECT}"),
+            container=replace(self._container(self.execution.default_image, IDLE_ARGV), mounts=()),
+        )
+        try:
+            return self.check_transfers(probe, url)
+        finally:
+            try:
+                self.compute.call(lambda controller: controller.cancel_generations(probe.key))
+            except KhaiError:  # the check's outcome stands; the worker's safeguards stop the container
+                _LOGGER.warning("could not cancel the transfers check's container %s", probe.key.project_id)
+
+    def _put_probe(self, url: str) -> ObjectTransfer:
+        """A new random probe object put under ``<url>khai-probe/`` with the gateway's credentials, as
+        the download that must find it (its size and SHA-256)."""
+        name, content = uuid.uuid4().hex, secrets.token_bytes(PROBE_BYTES)
+        probe_url = f"{url}{PROBE_FOLDER}/{name}"
+        with tempfile.TemporaryDirectory(prefix="khai-probe-") as folder:
+            path = Path(folder) / name
+            path.write_bytes(content)
+            self._moved(self.compute.uploads, {probe_url: path}, CALL_SECONDS)
+        return ObjectTransfer(
+            direction=TransferDirection.DOWNLOAD,
+            url=probe_url,
+            sha256=hashlib.sha256(content).hexdigest(),
+            size_bytes=len(content),
+        )
+
+    def project(self, plan_project: ProjectKey, image_key: str) -> ProjectSpec:
+        """The compute Project of an image's container in the plan Project ``plan_project``:
+        ``<project_id>.<image key>``, running ``khai-op idle``."""
+        key = replace(plan_project, project_id=f"{plan_project.project_id}.{image_key}")
+        return ProjectSpec(key=key, container=self._container(image_key, IDLE_ARGV))
+
+    # --- over S3: what the worker gets before a Job
+
+    def _with_trees(self, values: Iterable[str], control: Any = None) -> "GearSite":
+        """The site with each store or pack folder among ``values`` (host paths) as its content tree:
+        delivered under ``trees/<digest>/``, the digest of its files' paths and SHA-256, so the worker
+        sees exactly the files the folder has now (a changed folder is a new tree). The trees are
+        translation-only mounts, ahead of the stores' and the deepest first; ``control``: a run's
+        cancel, checked before each folder."""
+        trees = {}
+        for value in values:
+            mount = _mount_of(self.paths.mounts, value)
+            if mount is None or not Path(value).is_dir():
+                continue
+            if control is not None:
+                control.check_cancelled()
+            files = self._files(value, mount).items()
+            listing = sorted((path.relative_to(value).as_posix(), sha256) for path, (sha256, _) in files)
+            tree = hashlib.sha256(json.dumps(listing).encode()).hexdigest()
+            trees[value] = BindMount(source=value, target=str(self._roots_folder / TREES_DIR / tree))
+        deepest = sorted(trees.values(), key=lambda tree: len(PurePosixPath(tree.source).parts), reverse=True)
+        return replace(self, paths=ContainerPaths((*deepest, *self.paths.mounts)))
+
+    def _store_files(self, values: Iterable[str]) -> dict[ObjectTransfer, Path]:
+        """The files of the stores and pack folders under the host paths among ``values`` (``_files``),
+        each as the download that gives it to the worker: its object URL, SHA-256 and size."""
+        found = {}
+        for value in values:
+            mount = _mount_of(self.paths.mounts, value)
+            if mount is None:
+                continue
+            for path, (sha256, size) in self._files(value, mount).items():
+                url = self.url_of(path)
+                download = ObjectTransfer(
+                    direction=TransferDirection.DOWNLOAD, url=url, sha256=sha256, size_bytes=size
+                )
+                found[download] = path
+        return found
+
+    def _files(self, value: str, mount: BindMount) -> dict[Path, tuple[str, int]]:
+        """The files under the host path ``value`` of ``mount`` (itself, or every file under the
+        folder, links followed within the mount) with their SHA-256 and size: the recorded ones while
+        a file's size and mtime are those it had when it was hashed, else hashed now and recorded.
+        ``path_outside_stores`` for a link out of the mount; ``untransferable_store_file`` for a name an
+        object URL cannot hold."""
+        cached = self._objects()["files"]
+        root, files, fresh = Path(mount.source).resolve(), {}, {}
+        for path in _files_under(Path(value)):
+            if not path.resolve().is_relative_to(root):
+                raise ValidationError(
+                    ErrorCode.PATH_OUTSIDE_STORES.value,
+                    f"{path} links outside its store or pack folder {mount.source}",
+                    {"path": str(path), "store": mount.source},
+                )
+            if set(str(path.relative_to(mount.source))) & UNTRANSFERABLE:
+                characters = "".join(sorted(UNTRANSFERABLE))
+                raise ValidationError(
+                    "untransferable_store_file",
+                    f"{path} cannot go through S3: an object name cannot hold any of {characters}",
+                    {"path": str(path)},
+                )
+            stat, known = path.stat(), cached.get(str(path), {})
+            if (known.get("size"), known.get("mtime_ns")) != (stat.st_size, stat.st_mtime_ns):
+                known = fresh[str(path)] = {
+                    "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": file_sha256(path)
+                }
+            files[path] = (known["sha256"], known["size"])
+        if fresh:
+            self._record(lambda kept: kept["files"].update(fresh))
+        return files
+
+    def _deliver(
+        self, project: ProjectSpec, objects: Mapping[ObjectTransfer, Path], control: Any = None
+    ) -> None:
+        """Give the worker ``objects`` (each download and the local file behind it), in batches of at
+        most ``MAX_JOB_TRANSFERS``: uploaded with the gateway's credentials where the bucket lacks them,
+        then downloaded where the worker's instance lacks them by transfers-only Jobs in ``project``
+        (``OBJECTS_FILE`` records each batch). A batch the worker cannot download is uploaded again and
+        tried once more (the bucket may have lost it); then ``worker_delivery_failed`` with the reason,
+        the batch forgotten. ``control``: a run's cancel, checked before each batch.
+        """
+        worker, record = self._worker(), self._objects()
+        uploaded = record["uploaded"]
+        uploads = [transfer for transfer in objects if uploaded.get(transfer.url) != transfer.sha256]
+        for batch in _batches(uploads, MAX_JOB_TRANSFERS):
+            if control is not None:
+                control.check_cancelled()
+            self._upload(batch, objects)
+        held = _held(self._objects(), worker)
+        missing = [transfer for transfer in objects if held.get(transfer.url) != transfer.sha256]
+        for batch in _batches(missing, MAX_JOB_TRANSFERS):
+            reason = self._delivered(project, batch, control)
+            if reason is not None:
+                self._upload(batch, objects)
+                reason = self._delivered(project, batch, control)
+            if reason is not None:
+                self._record(lambda kept: _forget(kept, worker, batch))
+                raise ProviderError(
+                    "worker_delivery_failed",
+                    f"Worker {worker.worker_id} could not download the files a Job reads from"
+                    f" {self.execution.transfers_url} ({reason})",
+                    {"worker_id": worker.worker_id, "reason": reason},
+                    retryable=True,
+                )
+            self._record(lambda kept: _held(kept, worker).update({t.url: t.sha256 for t in batch}))
+        if uploads or missing:
+            log_event(
+                _LOGGER,
+                "gear.files_delivered",
+                worker_id=worker.worker_id,
+                uploaded=len(uploads),
+                delivered=len(missing),
+            )
+
+    def _upload(self, batch: tuple[ObjectTransfer, ...], objects: Mapping[ObjectTransfer, Path]) -> None:
+        """Upload ``batch`` from the files behind it (``objects``) and record it uploaded."""
+        self._moved(self.compute.uploads, {transfer.url: objects[transfer] for transfer in batch})
+        self._record(lambda kept: kept["uploaded"].update({t.url: t.sha256 for t in batch}))
+
+    def _delivered(self, project: ProjectSpec, batch: tuple[ObjectTransfer, ...], control: Any) -> str | None:
+        """None once a transfers-only Job in ``project`` downloaded ``batch`` on the worker, else why not."""
+        job = _transfers_job_spec(project.key, f"deliver-{uuid.uuid4().hex[:16]}", batch)
+        return self._transfers_job(self._starting(project, job), self._transfer_seconds, control)
+
+    def _inputs(self, folder: Path) -> dict[ObjectTransfer, Path]:
+        """The inputs staged in a Job folder (``inputs/<sha256>``), each as the download that gives it
+        to the worker, by content, in the inputs every Job shares there."""
+        return {
+            ObjectTransfer(
+                direction=TransferDirection.DOWNLOAD,
+                url=self._object_url(self._roots_folder / INPUTS_DIR / path.name),
+                sha256=path.name,
+                size_bytes=path.stat().st_size,
+            ): path
+            for path in sorted((folder / INPUTS_DIR).iterdir())
+            if _SHA256.fullmatch(path.name)
+        }
+
+    def _starting(self, project: ProjectSpec, job: JobSpec) -> Callable[[Any], Awaitable[Any]]:
+        """How ``job`` starts in ``project``: in its open generation, opened when needed."""
+        timings = self.compute.timings
+        return lambda controller: controller.start_job(
+            project,
+            job,
+            ready_seconds=timings.project_ready_seconds,
+            submit_seconds=timings.submit_seconds,
+            poll_seconds=timings.poll_seconds,
+        )
+
+    def _transfers_job(
+        self, start: Callable[[Any], Awaitable[Any]], seconds: float, control: Any = None
+    ) -> str | None:
+        """Run a transfers-only Job (``start(controller)`` submits it) until it ends, waited at most
+        ``seconds`` once submitted (``control``: a run's cancel, checked meanwhile); None once it
+        succeeded, else why not (an error code)."""
+        timings = self.compute.timings
+        try:
+            handle = self.compute.call(
+                start, timings.project_ready_seconds + timings.submit_seconds + CALL_SECONDS
+            )
+            deadline = time.monotonic() + seconds
+
+            async def observed(controller: Any) -> Any:
+                return await controller.get(handle)
+
+            while not (snapshot := self.compute.call(observed)).state.terminal:
+                if control is not None:
+                    control.check_cancelled()
+                if time.monotonic() > deadline:
+                    return "transfers_timeout"
+                time.sleep(timings.poll_seconds)
+        except RunCancelled:
+            raise
+        except KhaiError as error:
+            return error.code
+        if snapshot.state is ComputeState.SUCCEEDED:
+            return None
+        return snapshot.error.code if snapshot.error is not None else snapshot.state.value
+
+    def _moved(self, move: Any, files: Mapping[str, Path], seconds: float | None = None) -> None:
+        """``move`` (the compute's ``uploads`` or ``downloads``: the gateway's own credentials) of
+        ``files`` (object URL -> local file), on the compute's loop, waited at most ``seconds`` (None:
+        as long as a Job's files may take); ``transfers_unsupported`` without it."""
+        if not files:
+            return
+        if move is None:
+            raise CapabilityError("transfers_unsupported", "The gateway cannot move objects to or from S3")
+        self.compute.call(lambda _controller: move(files), seconds or self._transfer_seconds)
+
+    @property
+    def _transfer_seconds(self) -> float:
+        """How long the files of one Job may take to move: a Job's timeout (``execution.timeout_s``)."""
+        return float(self.context.defaults["execution"]["timeout_s"])
+
+    def _objects(self) -> dict[str, Any]:
+        """The site's ``OBJECTS_FILE``: the SHA-256 of its files (``files``: host path -> size and mtime
+        when hashed, SHA-256), what the gateway uploaded (``uploaded``: object URL -> SHA-256) and what
+        each worker instance holds (``workers``: worker id -> its ``instance_id`` and ``held`` object
+        URL -> SHA-256)."""
+        path = self.execution.root / OBJECTS_FILE
+        if not path.is_file():
+            return {"schema_version": RECORDS_VERSION, "files": {}, "uploaded": {}, "workers": {}}
+        return _versioned(json.loads(path.read_text()), path)
+
+    def _record(self, change: Callable[[dict[str, Any]], Any]) -> None:
+        """Save the site's ``OBJECTS_FILE`` with ``change`` applied, one change at a time in this
+        process."""
+        with _OBJECTS_LOCK:
+            record = self._objects()
+            change(record)
+            atomic_json(self.execution.root / OBJECTS_FILE, record)
+
+    # --- the Jobs, each known by its request (``job.json``)
+
+    def folder(self, request: Mapping[str, Any]) -> Path:
+        return self.jobs / job_id(request)
+
+    def outputs(self, request: Mapping[str, Any]) -> Path:
+        """The Job's ``outputs/`` on this host (empty when the Job wrote none)."""
+        return self.folder(request) / OUTPUTS_DIR
+
+    def command(self, inside: PurePosixPath) -> tuple[str, ...]:
+        """The Job's ``khai-op run`` argv; ``inside``: its folder in the container. Over S3 every Job
+        reads its inputs from the folder they share there, by content, and its outputs are packed for
+        the worker to upload (``PACK_SCRIPT``)."""
+        over_s3 = self.sharing == SHARE_BY_TRANSFERS
+        inputs = self._inside(self._roots_folder / INPUTS_DIR) if over_s3 else inside / INPUTS_DIR
+        files = (("--job", inside / JOB_FILE), ("--inputs", inputs), ("--outputs", inside / OUTPUTS_DIR))
+        run = (ENTRYPOINT, "run", *(arg for flag, path in files for arg in (flag, str(path))))
+        if not over_s3:
+            return run
+        packing = (str(inside / OUTPUTS_DIR), str(inside / ARCHIVE_DIR), str(PART_BYTES))
+        return ("bash", "-c", PACK_SCRIPT, "khai-pack", *packing, *run)
+
+    def stage(self, request: Mapping[str, Any], files: Mapping[str, Path]) -> None:
+        """Each ``sha256 -> file`` as the Job's ``inputs/<sha256>``: a hard link, or a copy across
+        filesystems."""
+        inputs = self.folder(request) / INPUTS_DIR
+        inputs.mkdir(parents=True, exist_ok=True)
+        for sha256, source in files.items():
+            target = inputs / sha256
+            if target.exists():
+                continue
+            try:
+                os.link(source, target)
+            except OSError:
+                temporary = target.with_name(f"{sha256}.tmp")
+                shutil.copyfile(source, temporary)
+                temporary.replace(target)
+
+    def submit(self, request: Mapping[str, Any], control: Any = None) -> None:
+        """Start the Job in its image's container; a Job the controller already has, or cannot say, is
+        left alone. Over S3, the worker first gets the files the Job reads (``_over_s3``; ``control``:
+        the run's cancel, checked meanwhile)."""
+        if self.compute.call(lambda controller: self._find(controller, request)) is not None:
+            return
+        site = replace(self, sharing=self._decided(self._worker(), request["plan_id"], request["project_id"]))
+        folder = site.folder(request)
+        (folder / OUTPUTS_DIR).mkdir(parents=True, exist_ok=True)
+        (folder / INPUTS_DIR).mkdir(exist_ok=True)
+        (folder / TRANSFERS_FILE).unlink(missing_ok=True)  # an earlier attempt's, over S3
+        if site.sharing == SHARE_BY_TRANSFERS:
+            pre, post = site._over_s3(request, control)
+        else:
+            atomic_json(folder / JOB_FILE, site.translate(dict(request)))
+            pre, post = (), ()
+        argv, timings = site.command(site.jobs_root / folder.name), self.compute.timings
+
+        def start(controller: Any) -> Awaitable[Any]:
+            project, job = site._specs(controller, request, argv)
+            return controller.start_job(
+                project,
+                replace(job, pre_transfers=pre, post_transfers=post),
+                ready_seconds=timings.project_ready_seconds,
+                submit_seconds=timings.submit_seconds,
+                poll_seconds=timings.poll_seconds,
+            )
+
+        self.compute.call(start, timings.project_ready_seconds + timings.submit_seconds + CALL_SECONDS)
+
+    def status(self, request: Mapping[str, Any]) -> JobStatus | None:
+        """The Job's state; ``None`` when the controller never accepted it."""
+
+        async def snapshot(controller: Any) -> Any:
+            handle = await self._find(controller, request)
+            return handle if handle in (None, UNCERTAIN) else (handle, await controller.get(handle))
+
+        found = self.compute.call(snapshot)
+        if found is None:
+            return None
+        if found == UNCERTAIN:
+            return JobStatus(JobState.RUNNING)  # reconcile, never resubmit
+        handle, snapshot_ = found
+        if snapshot_.state is ComputeState.FAILED and snapshot_.exit_code == Exit.CANCELLED:
+            state = JobState.CANCELLED  # khai-op's cancelled exit
+        else:
+            state = _COMPUTE_STATES[snapshot_.state]
+        if state is JobState.SUCCEEDED:
+            self._submitted_as(request)._download_outputs(request, handle)
+            return JobStatus(state, None, self._gpu_seconds(request))
+        if state is JobState.FAILED:
+            self._submitted_as(request)._download_report(request, handle)
+            return JobStatus(state, self._failure(handle, snapshot_))
+        return JobStatus(state, "cancelled" if state is JobState.CANCELLED else None)
+
+    def cancel(self, request: Mapping[str, Any]) -> None:
+        """Cancel the Job's Project (no single-Job cancel); confirmed only by ``status``."""
+        self.compute.call(
+            lambda controller: controller.cancel_generations(
+                self._specs(controller, request, IDLE_ARGV)[0].key
+            )
+        )
+
+    def _over_s3(
+        self, request: Mapping[str, Any], control: Any
+    ) -> tuple[tuple[ObjectTransfer, ...], tuple[ObjectTransfer, ...]]:
+        """The Job's own transfers over S3, once the worker holds every file it reads (``_deliver``: its
+        inputs and the store files its request names, each named folder as its content tree,
+        ``_with_trees``): its ``job.json`` downloaded before it runs (by SHA-256 and size), its packed
+        outputs uploaded after (``PACK_SCRIPT``), where its folder's ``TRANSFERS_FILE`` says."""
+        folder = self.folder(request)
+        site = self._with_trees(_strings(request), control)
+        atomic_json(folder / JOB_FILE, site.translate(dict(request)))
+        reads = {**site._inputs(folder), **site._store_files(_strings(request))}
+        site._deliver(site._project_of(request), reads, control)
+        job_file = site.url_of(folder / JOB_FILE)
+        site._moved(site.compute.uploads, {job_file: folder / JOB_FILE}, CALL_SECONDS)
+        outputs, archive = (site.url_of(folder / name) + "/" for name in (OUTPUTS_DIR, ARCHIVE_DIR))
+        atomic_json(
+            folder / TRANSFERS_FILE,
+            {"schema_version": RECORDS_VERSION, "outputs": outputs, "archive": archive},
+        )
+        download = ObjectTransfer(
+            direction=TransferDirection.DOWNLOAD,
+            url=job_file,
+            sha256=file_sha256(folder / JOB_FILE),
+            size_bytes=(folder / JOB_FILE).stat().st_size,
+        )
+        return (download,), (ObjectTransfer(direction=TransferDirection.UPLOAD, url=archive),)
+
+    def _project_of(self, request: Mapping[str, Any]) -> ProjectSpec:
+        """The Job's base Project (its image's container)."""
+
+        async def project(controller: Any) -> ProjectSpec:
+            return self._specs(controller, request, IDLE_ARGV)[0]
+
+        return self.compute.call(project)
+
+    def _submitted_as(self, request: Mapping[str, Any]) -> "GearSite":
+        """The site as it submitted the Job: over S3 when its folder says where its outputs come back
+        from (``TRANSFERS_FILE``)."""
+        if (self.folder(request) / TRANSFERS_FILE).is_file():
+            return replace(self, sharing=SHARE_BY_TRANSFERS)
+        return self
+
+    def _transfers(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """The Job folder's ``TRANSFERS_FILE``: where its outputs come back from over S3 (``archive``:
+        its packed outputs; ``outputs``: the folder, for a failed op's report)."""
+        path = self.folder(request) / TRANSFERS_FILE
+        return _versioned(json.loads(path.read_text()), path)
+
+    def _download_outputs(self, request: Mapping[str, Any], handle: Any) -> None:
+        """Over S3, a succeeded Job's outputs brought back into its folder once: the archive parts the
+        worker uploaded (its result's artifacts) downloaded, checked by size and SHA-256, joined and
+        extracted (``_unpack``). ``worker_output_invalid`` for a part outside the Job's archive or not
+        matching; ``worker_outputs_missing`` without any."""
+        outputs = self.outputs(request)
+        if self.sharing == SHARE_BY_MOUNTS or (outputs / MANIFEST_FILE).is_file():
+            return
+        name, prefix = job_id(request), self._transfers(request)["archive"]
+        result = self.compute.call(lambda controller: controller.result(handle))
+        parts = sorted(result.artifacts if result is not None else (), key=lambda part: part.uri)
+        if not parts:
+            raise ProviderError("worker_outputs_missing", f"Job {name} uploaded no outputs")
+        folder = self.folder(request) / ARCHIVE_DIR
+        folder.mkdir(exist_ok=True)
+        files = {}
+        for part in parts:
+            part_name = part.uri.removeprefix(prefix)
+            if not part.uri.startswith(prefix) or not part_name or "/" in part_name:
+                raise ProviderError(
+                    "worker_output_invalid", f"Job {name} uploaded {part.uri} outside its outputs"
+                )
+            files[part.uri] = folder / part_name
+        self._moved(self.compute.downloads, files)
+        packed = folder / "outputs.tar.gz"
+        with packed.open("wb") as sink:
+            for part in parts:
+                path = files[part.uri]
+                if (path.stat().st_size, file_sha256(path)) != (part.size_bytes, part.sha256):
+                    raise ProviderError(
+                        "worker_output_invalid",
+                        f"{part.uri} is not the part of Job {name}'s outputs the worker uploaded",
+                    )
+                with path.open("rb") as source:
+                    shutil.copyfileobj(source, sink)
+                path.unlink()
+        extracted = _unpack(packed, outputs)
+        shutil.rmtree(folder)
+        log_event(_LOGGER, "gear.outputs_downloaded", job_id=name, parts=len(parts), files=extracted)
+
+    def _download_report(self, request: Mapping[str, Any], handle: Any) -> None:
+        """Over S3, a failed Job's ``result.json`` (the op's own error) brought back once: a
+        transfers-only Job in the failed Job's own container uploads it from the worker (none when that
+        container ended), then the gateway downloads it. Without one, the Job's failure is the worker's
+        error and its log."""
+        if self.sharing == SHARE_BY_MOUNTS:
+            return
+        transfers = self._transfers(request)
+        if transfers.get("reported"):
+            return
+        url = transfers["outputs"] + RESULT_FILE
+        upload = ObjectTransfer(direction=TransferDirection.UPLOAD, url=url)
+        job = _transfers_job_spec(project_key(handle.key), f"{job_id(request)}.report", (upload,))
+        timings = self.compute.timings
+        reason = self._transfers_job(
+            lambda controller: controller.submit_when_dispatched(
+                job, timeout_seconds=timings.submit_seconds, poll_seconds=timings.poll_seconds
+            ),
+            PROBE_SECONDS,
+        )
+        try:
+            if reason is None:
+                self._moved(self.compute.downloads, {url: self.outputs(request) / RESULT_FILE}, CALL_SECONDS)
+        except KhaiError as error:
+            reason = error.code
+        if reason is not None:
+            _LOGGER.info("failed Job %s left no report to download (%s)", job_id(request), reason)
+        atomic_json(self.folder(request) / TRANSFERS_FILE, {**transfers, "reported": True})
+
+    async def _find(self, controller: Any, request: Mapping[str, Any]) -> Any:
+        """The accepted Job's handle, ``UNCERTAIN``, or None when the controller never accepted it."""
+        job = self._specs(controller, request, IDLE_ARGV)[1]
+        try:
+            return await controller.find_job(job.key, job.submission_key)
+        except ConflictError as error:
+            if error.code != "job_submission_unknown":
+                raise
+            return UNCERTAIN
+
+    def _specs(
+        self, controller: Any, request: Mapping[str, Any], argv: tuple[str, ...]
+    ) -> tuple[ProjectSpec, JobSpec]:
+        """The Job's base Project (its image's container) and the Job running ``argv`` in it."""
+        plan_project = _plan_project(controller, request["plan_id"], request["project_id"])
+        project = self.project(plan_project, self.execution.key_for(request["operation"]))
+        name = job_id(request)
+        execution = ExecutionRef(
+            plan_id=request["plan_id"],
+            project_id=project.key.project_id,
+            run_id=request["run_id"],
+            job_id=name,
+        )
+        job = JobSpec(
+            key=JobKey(scope=project.key.scope, target_id=project.key.target_id, execution=execution),
+            submission_key=name,
+            container=replace(project.container, argv=argv),
+        )
+        return project, job
+
+    def _container(self, image_key: str, argv: tuple[str, ...]) -> ContainerSpec:
+        """The image's pinned reference with the mounts (over S3, the worker's data directory at the
+        data root instead), every GPU and the configured Docker options."""
+        image = self.execution.images[image_key]
+        over_s3 = self.sharing == SHARE_BY_TRANSFERS
+        return ContainerSpec(
+            image=image,
+            argv=argv,
+            environment={IMAGE_DIGEST_ENV: image.rsplit("@", 1)[1]},
+            mounts=() if over_s3 else self.mounts,
+            data_dir_mount=self._roots[Root.DATA.value] if over_s3 else None,
+            resources=ResourceRequirements(gpu_devices=("all",)),
+            docker_options=self.execution.docker_options(),
+        )
+
+    def _failure(self, handle: Any, snapshot: Any) -> str:
+        """The controller's error and the last lines of the Job's log, secret-looking values masked."""
+        error = snapshot.error
+        reason = f"{error.code}: {error.message}" if error is not None else "no error reported"
+        exit_code = "" if snapshot.exit_code is None else f" (exit code {snapshot.exit_code})"
+        try:
+            logs = self.compute.call(
+                lambda controller: controller.logs(handle, tail=LOG_LINES, max_bytes=LOG_BYTES)
+            )
+            tail = masked_tail(logs.text)
+        except KhaiError as unread:
+            tail = f"its log could not be read ({unread.code})"
+        return f"{reason}{exit_code}" + (f"; its last output: {tail}" if tail else "")
+
+    def _gpu_seconds(self, request: Mapping[str, Any]) -> float:
+        """``usage.gpu_seconds`` of ``result.json``; 0 when it reports none."""
+        path = self.outputs(request) / RESULT_FILE
+        result = json.loads(path.read_text()) if path.is_file() else {}
+        return float((result.get("usage") or {}).get("gpu_seconds") or 0.0)
+
+
+def _plan_project(controller: Any, plan_id: str, project_id: str) -> ProjectKey:
+    """The key of a plan Project on ``controller``'s worker (its scope and only target)."""
+    target = next(iter(controller.plugins))
+    return ProjectKey(scope=controller.scope, target_id=target, plan_id=plan_id, project_id=project_id)
+
+
+async def _together(awaitables: Iterable[Awaitable[Any]]) -> None:
+    """Await ``awaitables`` at once; the first failure cancels the others and is raised."""
+    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def _transfers_outcome(url: str | None, failure: str | None) -> str:
+    """What the transfers check found, for a refusal: why S3 cannot stand in for the shared folders."""
+    if url is None:
+        return "no S3 location is configured for transfers (data_gear.execution.transfers_url)"
+    return f"it cannot move objects at {url} ({failure})"
+
+
+def _object_key(url: str) -> str:
+    """The key an object URL names (``s3://<bucket>/<key>``, or path style
+    ``http(s)://<host>/<bucket>/<key>``), as a worker's transfers read it: where the object is in its
+    data directory."""
+    parts = urlsplit(url)
+    path = parts.path.lstrip("/")
+    return path if parts.scheme == "s3" else path.partition("/")[2]
+
+
+def _transfers_job_spec(project: ProjectKey, name: str, transfers: tuple[ObjectTransfer, ...]) -> JobSpec:
+    """The transfers-only Job ``name`` in the Project ``project``, its ``transfers`` run in order."""
+    execution = ExecutionRef(
+        plan_id=project.plan_id, project_id=project.project_id, run_id=TRANSFERS_RUN, job_id=name
+    )
+    return JobSpec(
+        key=JobKey(scope=project.scope, target_id=project.target_id, execution=execution),
+        submission_key=name,
+        pre_transfers=transfers,
+    )
+
+
+def _batches(items: list[Any], size: int) -> list[tuple[Any, ...]]:
+    """``items`` in order, ``size`` at a time."""
+    return [tuple(items[start : start + size]) for start in range(0, len(items), size)]
+
+
+def _versioned(record: dict[str, Any], path: Path) -> dict[str, Any]:
+    """``record``, read from ``path``, when this gateway reads its schema (``RECORDS_VERSION``);
+    ``unsupported_schema_version`` for a newer one."""
+    version = record.get("schema_version", RECORDS_VERSION)
+    if version != RECORDS_VERSION:
+        raise SchemaVersionError(
+            "unsupported_schema_version",
+            f"{path} has schema version {version}; this gateway reads version {RECORDS_VERSION}",
+            {"path": str(path), "schema_version": version},
+        )
+    return record
+
+
+def _unpack(archive: Path, folder: Path) -> int:
+    """Extract the gzip'd tar ``archive`` (``PACK_SCRIPT``'s) into ``folder``: its regular files and
+    folders, each inside ``folder``, ``manifest.json`` last (a folder with one holds every file);
+    ``worker_output_invalid`` for any other member. Returns the number of files."""
+    files, pending = 0, folder / f".{MANIFEST_FILE}"
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            relative = PurePosixPath(member.name)
+            if relative.is_absolute() or ".." in relative.parts or not (member.isfile() or member.isdir()):
+                raise ProviderError(
+                    "worker_output_invalid",
+                    f"The outputs archive holds {member.name!r}, not a file or folder inside the outputs",
+                )
+            target = pending if relative == PurePosixPath(MANIFEST_FILE) else folder.joinpath(*relative.parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as source, target.open("wb") as sink:
+                shutil.copyfileobj(source, sink)
+            files += 1
+    if pending.is_file():
+        pending.replace(folder / MANIFEST_FILE)
+    return files
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string of a Job request, artifact references (mappings with a ``sha256``) left out, as
+    ``ContainerPaths.translate`` reads it."""
+    if isinstance(value, Mapping):
+        if "sha256" not in value:
+            for item in value.values():
+                yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, str):
+        yield value
+
+
+def _mount_of(mounts: Iterable[BindMount], value: str) -> BindMount | None:
+    """The mount whose source holds the absolute host path ``value``, or None."""
+    if not value.startswith("/"):
+        return None
+    path = PurePosixPath(value)
+    return next((mount for mount in mounts if path.is_relative_to(PurePosixPath(mount.source))), None)
+
+
+def _files_under(path: Path, ancestors: frozenset[str] = frozenset()) -> Iterator[Path]:
+    """``path`` when it is a file, else every file under the folder in order, links followed (a folder
+    never into itself); nothing for a missing path."""
+    if path.is_file():
+        yield path
+        return
+    real = os.path.realpath(path)
+    if not path.is_dir() or real in ancestors:
+        return
+    for child in sorted(path.iterdir()):
+        yield from _files_under(child, ancestors | {real})
+
+
+def _held(record: dict[str, Any], worker: WorkerRegistration) -> dict[str, str]:
+    """What ``worker``'s instance holds in its data directory (object URL -> SHA-256), as ``record`` (an
+    ``OBJECTS_FILE``) says: nothing known for an instance it has not seen."""
+    entry = record["workers"].get(worker.worker_id)
+    if entry is None or entry["instance_id"] != worker.instance_id:
+        entry = record["workers"][worker.worker_id] = {"instance_id": worker.instance_id, "held": {}}
+    return entry["held"]
+
+
+def _forget(record: dict[str, Any], worker: WorkerRegistration, transfers: Iterable[ObjectTransfer]) -> None:
+    """``record`` without the uploads of ``transfers`` nor ``worker``'s copies of them."""
+    held = _held(record, worker)
+    for transfer in transfers:
+        record["uploaded"].pop(transfer.url, None)
+        held.pop(transfer.url, None)
+
+
+def _unshared_message(worker_id: str, unshared: Mapping[str, str], transfers: str) -> str:
+    """Why worker ``worker_id`` cannot run the site's Jobs: each folder's reason and the transfers'."""
+    folders = "; ".join(
+        f"{folder}: {UNSHARED_REASONS.get(code, code)}" for folder, code in sorted(unshared.items())
+    )
+    return f"Worker {worker_id} does not share the gear's folders with the gateway ({folders}); {transfers}"
+
+
+def _written_token(folder: Path) -> str | None:
+    """A new random token, written atomically to ``folder``'s ``MOUNT_CHECK_FILE``; None when the
+    gateway cannot write it there."""
+    token = secrets.token_hex(MOUNT_TOKEN_BYTES)
+    try:
+        descriptor, temporary = tempfile.mkstemp(prefix=".khai-mount-", dir=folder)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(token)
+        os.chmod(temporary, MOUNT_TOKEN_MODE)
+        os.replace(temporary, folder / MOUNT_CHECK_FILE)
+    except OSError:
+        Path(temporary).unlink(missing_ok=True)
+        return None
+    return token
 
 
 _DRIVERS: dict[str, threading.Thread] = {}
@@ -295,6 +1363,8 @@ class GearSessions:
     def _run(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
         control = self._cancel_control(job_id)
         try:  # a cancel before the run re-attaches the staging Job that runs, and cancels it
+            if not control.requested():  # a cancelled session opens no container
+                record = self._opened(job_id, record)
             record = self._prepared(job_id, record, control)
             job = record["job"]
             bound, providers = self._runner(job)
@@ -317,6 +1387,19 @@ class GearSessions:
         if run["status"] == RunState.CANCELLED:
             return {**record, "state": SessionState.CANCELLED, "error": run.get("reason")}
         return self.finished(record, bound, run)
+
+    def _opened(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
+        """The record once the containers of its job's plan Project are open (``GearSite.open``, again
+        on every resume: an open container is kept), saving ``opening`` meanwhile."""
+        job = record["job"]
+        self._save(job_id, {**record, "opening": True})
+        try:
+            self._site.open(job["plan_id"], execution_project_id(job["revision"], Stage.RUN))
+        finally:
+            record = self._load(job_id)
+            del record["opening"]
+            self._save(job_id, record)
+        return record
 
     def _prepared(self, job_id: str, record: dict[str, Any], control: "SessionCancel") -> dict[str, Any]:
         """The record with its job's model files prepared once (``gear_models``), saving ``preparing``."""
@@ -460,7 +1543,10 @@ def _prepare_report(save: Callable[[dict[str, Any]], None], control: "SessionCan
 
 
 def _preparation_phase(record: Mapping[str, Any]) -> str:
-    """What a session does before its run spec exists: downloading model files, else staging data."""
+    """What a session does before its run spec exists: opening the containers, downloading model files,
+    else staging data."""
+    if record.get("opening"):
+        return "opening the gear containers (the worker pulls their images)"
     if "prepared" in record:
         return "staging the data"
     preparing = record.get("preparing")

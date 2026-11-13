@@ -32,7 +32,14 @@ from khai.core.contracts.jobs import (
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError, ValidationError
+from khai.core.errors import (
+    CapabilityError,
+    ConflictError,
+    KhaiError,
+    NotFoundError,
+    ProviderError,
+    ValidationError,
+)
 from khai.core.interfaces.compute import ComputePort
 from khai.integrations.compute.delivery import (
     RequestNotAdmittedError,
@@ -40,7 +47,7 @@ from khai.integrations.compute.delivery import (
     RequestNotSentError,
     error_from_info,
 )
-from khai.integrations.compute.journal import JobEntry, JobJournal, SubmissionState
+from khai.integrations.compute.journal import JobEntry, JobJournal, SubmissionState, utc_now
 from khai.integrations.compute.projects import ProjectEntry, ProjectJournal
 
 _PROJECT_READY = (ProjectState.READY, ProjectState.RUNNING)
@@ -176,17 +183,54 @@ class ComputeController:
         return await asyncio.to_thread(self.projects.lookup, key)
 
     async def get_project(self, handle: ProjectHandle) -> ProjectSnapshot:
+        """The Project's snapshot, observed on the worker unless it ended. A reservation the worker
+        never confirmed (version 0) and does not hold ends FAILED (``_never_prepared``)."""
         if not isinstance(handle, ProjectHandle):
             raise ValidationError("invalid_project_handle", "Expected a validated ProjectHandle")
         plugin = self._plugin(handle.key)
         entry = await asyncio.to_thread(self.projects.load, handle)
         if entry.snapshot.state.terminal:
             return entry.snapshot
-        return await self._project_observe(handle, await plugin.get_project(handle))
+        try:
+            observed = await plugin.get_project(handle)
+        except NotFoundError as absent:
+            if absent.code != "project_not_found" or entry.snapshot.version != 0:
+                raise
+            return await self._never_prepared(handle)
+        return await self._project_observe(handle, observed)
+
+    async def _never_prepared(self, handle: ProjectHandle) -> ProjectSnapshot:
+        """End a reservation the worker never held (it refused the preparation, as a worker without
+        room does before recording anything, or never received it) as FAILED: no container exists,
+        so a plan's close or cancel passes it by and its key's next Job opens the next generation."""
+
+        def failed(old: ProjectEntry) -> ProjectEntry:
+            if old.snapshot.state.terminal or old.snapshot.version != 0:
+                return old
+            error = ProviderError("project_not_prepared", "The worker never prepared this Project")
+            snapshot = replace(
+                old.snapshot, state=ProjectState.FAILED, updated_at=utc_now(), error=error.info
+            )
+            return replace(old, snapshot=snapshot)
+
+        return (await asyncio.to_thread(self.projects.change, handle, failed)).snapshot
 
     # --- Project generations: a closed Project never reopens, so a key whose Project ended runs its
     # later Jobs in the next generation, ``<project_id>.<n>``; a Job in generation n > 1 has the
     # submission key ``<submission key>.g<n>``.
+
+    async def open_project(
+        self, project: ProjectSpec, *, ready_seconds: float, poll_seconds: float
+    ) -> ProjectHandle:
+        """The open generation of ``project`` (the next one when the latest ended), prepared and
+        awaited until ready (``wait_project_ready``)."""
+        generations = await self._generations(project.key)
+        number = len(generations) or 1
+        if generations and (await self.get_project(generations[-1])).state.terminal:
+            number += 1
+        handle = await self.prepare_project(replace(project, key=_generation(project.key, number)))
+        await self.wait_project_ready(handle, timeout_seconds=ready_seconds, poll_seconds=poll_seconds)
+        return handle
 
     async def start_job(
         self,
@@ -197,15 +241,10 @@ class ComputeController:
         submit_seconds: float,
         poll_seconds: float,
     ) -> JobHandle:
-        """Run ``job`` in the open generation of ``project`` (the next one when the latest ended):
-        prepared, awaited until ready (``wait_project_ready``) and submitted while the worker is busy
-        (``submit_when_dispatched``). ``job``'s key names ``project``'s base Project id."""
-        generations = await self._generations(project.key)
-        number = len(generations) or 1
-        if generations and (await self.get_project(generations[-1])).state.terminal:
-            number += 1
-        handle = await self.prepare_project(replace(project, key=_generation(project.key, number)))
-        await self.wait_project_ready(handle, timeout_seconds=ready_seconds, poll_seconds=poll_seconds)
+        """Run ``job`` in the open generation of ``project`` (``open_project``), submitted while the
+        worker is busy (``submit_when_dispatched``). ``job``'s key names ``project``'s base Project id."""
+        await self.open_project(project, ready_seconds=ready_seconds, poll_seconds=poll_seconds)
+        number = len(await self._generations(project.key))
         key, submission_key = _in_generation(job.key, job.submission_key, number)
         return await self.submit_when_dispatched(
             replace(job, key=key, submission_key=submission_key),

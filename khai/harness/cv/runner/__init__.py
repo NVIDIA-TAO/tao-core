@@ -14,15 +14,16 @@ One role per folder:
                    (routing), ``model_gear`` (fit ladder, NAS controller)
 * ``engine/``      ``Runner``: runs a graph through registered components, with receipts, recovery and
                    control
-* ``operations``   the one place work becomes a Job: submit, reconcile, poll, cancel, collect; its
-                   ``ComputeSite`` runs each Job on the worker through ComputeController
+* ``operations``   the one place work becomes a Job: submit, reconcile, poll, cancel, collect; the
+                   gear site (``cv/gear_session.py``) runs each Job on the worker through
+                   ComputeController
 * ``compose``      the composition root: every component a graph can name (Jobs + the runner's decisions)
 * entry points     ``staging``: the request's data staged and checked before the first Job;
                    ``run_spec``: a revision's run spec into its graph and run; ``check``: the image check
 * records          ``results`` (the RunResult), ``workspace`` (file-backed stores),
                    ``cache`` (artifacts)
 
-The gateway's ``Compute`` (the worker's ComputeController) arrives injected; the runner never
+The gateway's compute (the worker's ComputeController) arrives injected; the runner never
 imports the planner, the apps or the integrations, and never numpy or torch.
 """
 

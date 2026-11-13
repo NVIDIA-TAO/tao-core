@@ -21,7 +21,7 @@ from khai.apps.config.app import AppConfig
 from khai.apps.config.dotenv import apply_dotenv, load_dotenv_file
 from khai.apps.config.server import ServerConfig
 from khai.apps.config.storage import OPTIONAL_S3_FIELDS, REQUIRED_S3_FIELDS
-from khai.apps.host.gpu_smoke import DEFAULT_WAIT_SECONDS
+from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS
 
 ClientFactory = Callable[[ServerConfig], GatewayClient]
 _LIST_PAGE_SIZE = 200
@@ -32,7 +32,10 @@ _CLIENT_ENV_FILE_NAMES = frozenset({"KHAI_GATEWAY_HOST", "KHAI_GATEWAY_PORT"})
 _RUNTIME_MODULES = frozenset({"httpx", "fastapi", "uvicorn", "starlette"})
 # The model key's name before KHAI_LLM_API_KEY; only used to point at the rename.
 _PREVIOUS_API_KEY_VARIABLE = "OPENAI_API_KEY"
+_EXIT_USAGE = 2
 _EXIT_INTERRUPTED = 130
+# How a passed GPU smoke test says the worker got the gear's files, by its mode.
+_SMOKE_SHARING = {"mounts": "shares the gear's folders", "transfers": "gets the gear's files through S3"}
 # How often an open chat on a terminal checks the session for messages it did not send (the plan
 # updates the plan scheduler posts, and khai's answers to them). KHAI_CHAT_WATCH_SECONDS overrides
 # it; 0 turns the check off.
@@ -88,7 +91,8 @@ def build_parser() -> argparse.ArgumentParser:
         storage.add_parser(
             "check",
             help="create the S3 storage, upload and download a dummy file from this machine",
-        )
+        ),
+        required=True,
     )
     endpoint = storage.add_parser(
         "endpoint",
@@ -125,8 +129,13 @@ def build_parser() -> argparse.ArgumentParser:
     ).add_subparsers(dest="command", required=True)
     gpu = smoke_test.add_parser(
         "gpu",
-        help="render an image on a registered GPU worker, have the worker upload it to S3 "
-        "and download it on the gateway",
+        help="open the gear containers on a registered GPU worker, check that each sees a model file "
+        "the gateway downloads from NGC, and render an image on the GPU into the shared Job folders",
+    )
+    gpu.add_argument(
+        "--model-uri",
+        default=DEFAULT_MODEL_URI,
+        help=f"the model the gateway downloads into the gear site's models store (default {DEFAULT_MODEL_URI})",
     )
     gpu.add_argument(
         "--worker",
@@ -139,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_WAIT_SECONDS,
         help=f"how long to wait for the worker to be registered (default {DEFAULT_WAIT_SECONDS:g})",
     )
-    _add_s3_arguments(gpu)
+    _add_s3_arguments(gpu, required=False)
 
     plan = groups.add_parser("plan", help="query plans of a session").add_subparsers(
         dest="command", required=True
@@ -154,17 +163,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _add_s3_arguments(parser: argparse.ArgumentParser) -> None:
-    """The S3 target, given per command; nothing is read from the environment or .env."""
+def _add_s3_arguments(parser: argparse.ArgumentParser, *, required: bool) -> None:
+    """The S3 target, given per command; nothing is read from the environment or .env. ``required``
+    as argparse's: whether the command needs one (an optional one is given whole or not at all)."""
     s3 = parser.add_argument_group("S3 storage")
     s3.add_argument(
-        "--s3-endpoint", required=True, dest="endpoint_url", help="endpoint URL"
+        "--s3-endpoint", required=required, dest="endpoint_url", help="endpoint URL"
     )
-    s3.add_argument("--s3-bucket", required=True, dest="bucket")
-    s3.add_argument("--s3-access-key-id", required=True, dest="access_key_id")
+    s3.add_argument("--s3-bucket", required=required, dest="bucket")
+    s3.add_argument("--s3-access-key-id", required=required, dest="access_key_id")
     s3.add_argument(
         "--s3-secret-access-key",
-        required=True,
+        required=required,
         dest="secret_access_key",
         help="visible in shell history and the process list; prefer a key limited to this bucket",
     )
@@ -562,16 +572,23 @@ def _smoke_test_gpu(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
     """Stream the gateway's GPU smoke test; Ctrl-C closes the stream, which cancels the run."""
-    print(
-        f"info: the gateway keeps the credentials for {arguments.endpoint_url} in memory and signs "
-        "a presigned URL for the worker's upload; the worker never receives them",
-        file=err,
-    )
+    s3 = _s3_values(arguments)
+    given = [field for field in REQUIRED_S3_FIELDS if s3[field]]
+    if given and len(given) < len(REQUIRED_S3_FIELDS):
+        print("error: give --s3-endpoint, --s3-bucket and both --s3-* keys together, or none", file=err)
+        return _EXIT_USAGE
+    if given:
+        print(
+            f"info: the gateway keeps the credentials for {arguments.endpoint_url} in memory and signs "
+            "a presigned URL for the worker's download; the worker never receives them",
+            file=err,
+        )
     events = client.gpu_smoke_stream(
         {
+            "model_uri": arguments.model_uri,
             "worker_id": arguments.worker_id,
             "wait_seconds": arguments.wait_seconds,
-            "s3": _s3_values(arguments),
+            "s3": s3 if given else None,
         }
     )
     status = None
@@ -580,10 +597,13 @@ def _smoke_test_gpu(
             if name == "step":
                 print(data["message"], file=out)
             elif name == "result":
+                transfers = f"; it moves objects at {data['transfers_url']}" if data["transfers_url"] else ""
+                sharing = _SMOKE_SHARING.get(data["sharing"], "gets the gear's files")
                 print(
-                    f"passed: {data['object_uri']} ({data['size_bytes']} bytes, SHA-256 "
-                    f"{data['sha256']}) from worker {data['worker_id']}; the gateway saved it at "
-                    f"{data['gateway_path']}",
+                    f"passed: worker {data['worker_id']} {sharing} ({data['sharing']}); "
+                    f"the containers of {', '.join(data['images'])} see {', '.join(data['model_files'])}; "
+                    f"the GPU image is at {data['fractal_path']} ({data['fractal_bytes']} bytes, SHA-256 "
+                    f"{data['fractal_sha256']}){transfers}",
                     file=out,
                 )
             elif name == "error":
@@ -593,7 +613,7 @@ def _smoke_test_gpu(
                 status = data.get("status")
     except KeyboardInterrupt:
         events.close()
-        print("cancelled: the gateway stops the run and cancels its Project", file=err)
+        print("cancelled: the gateway stops the run and cancels its containers", file=err)
         return _EXIT_INTERRUPTED
     return 0 if status == "passed" else 1
 

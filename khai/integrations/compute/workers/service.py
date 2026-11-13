@@ -12,6 +12,7 @@ import logging
 from time import monotonic
 from typing import TYPE_CHECKING, Protocol
 
+from khai.core.contracts.compute_projects import ProjectSpec
 from khai.core.contracts.jobs import JobAdmission, JobAdmissionState, JobSpec
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import ConflictError, ErrorInfo, KhaiError, ProviderError
@@ -35,6 +36,11 @@ class WorkerExecutor(ComputePort, Protocol):
 
     async def enforce_safeguards(self) -> None:
         """Enforce durable safety deadlines and report retryable engine failures."""
+        ...
+
+    async def check_mounts(self, spec: ProjectSpec) -> tuple[dict[str, str], dict[str, str]]:
+        """Read the check file of each mount source the Project names: tokens and error codes by
+        source."""
         ...
 
 
@@ -147,6 +153,9 @@ class WorkerService:
                 response["logs"] = await self.worker.logs(
                     request.handle, tail=request.tail, max_bytes=request.max_bytes
                 )
+            elif action is WorkerAction.CHECK_MOUNTS:
+                tokens, errors = await self.worker.check_mounts(request.project_spec)
+                response.update(mount_tokens=tokens, mount_errors=errors)
             return WorkerReply(**response)
         except KhaiError as error:
             return WorkerReply(request_id=request.request_id, action=request.action, error=error.info)

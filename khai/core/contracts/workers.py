@@ -8,22 +8,37 @@ initiative, remain in integrations. These envelopes carry generic operation requ
 lifecycle evidence, never scientific CV payload schemas.
 
 Schema version 2 added object transfers to Jobs (``JobSpec.pre_transfers`` and
-``JobSpec.post_transfers``). Every field is always serialized, so version 1 and version 2
-peers reject each other's messages; upgrade the host and its workers together.
+``JobSpec.post_transfers``). Schema version 3 added the mount check (``CHECK_MOUNTS``): the host
+asks whether the worker sees the folders a Project would mount as the host does. Every field is
+always serialized, so peers of different versions reject each other's messages; upgrade the host and
+its workers together.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import ClassVar
 
 from khai.core.contracts._wire import WireRecord
 from khai.core.contracts.compute_projects import ProjectHandle, ProjectKey, ProjectSnapshot, ProjectSpec
-from khai.core.contracts.jobs import JobAdmission, JobHandle, JobKey, JobLogs, JobResult, JobSnapshot, JobSpec
+from khai.core.contracts.jobs import (
+    JobAdmission,
+    JobHandle,
+    JobKey,
+    JobLogs,
+    JobResult,
+    JobSnapshot,
+    JobSpec,
+)
 from khai.core.errors import ErrorInfo, ValidationError
 from khai.core.validation import require_non_empty
 
-WORKER_MESSAGE_VERSION = 2
+WORKER_MESSAGE_VERSION = 3
 MAX_REQUEST_ID_CHARS = 256
+# The mount check: the host writes a random token into this file of each folder it would mount, and
+# the worker returns what it reads there (at most MAX_MOUNT_TOKEN_CHARS characters).
+MOUNT_CHECK_FILE = ".khai-mount-check"
+MAX_MOUNT_TOKEN_CHARS = 256
 
 
 def require_request_id(value: str, code: str) -> None:
@@ -48,6 +63,7 @@ class WorkerAction(str, Enum):
     RESULT = "result"
     CANCEL = "cancel"
     LOGS = "logs"
+    CHECK_MOUNTS = "check_mounts"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -57,6 +73,10 @@ class WorkerRequest(WireRecord):
     request_id correlates an RPC attempt. Project or Job/submission identity
     supplies idempotency across attempts; a new request_id creates no new
     authorization and must not launch duplicate work.
+
+    ``CHECK_MOUNTS`` names, in ``project_spec``, a Project whose mounts the worker checks as it
+    would admit them; the Project is neither prepared nor needs to exist. It never carries a token:
+    the worker reads each mount source's ``MOUNT_CHECK_FILE`` itself.
     """
 
     WIRE_VERSION: ClassVar[int] = WORKER_MESSAGE_VERSION
@@ -95,7 +115,7 @@ class WorkerRequest(WireRecord):
             expected = {"spec"}
         elif self.action is WorkerAction.LOOKUP:
             expected = {"key", "submission_key"}
-        elif self.action is WorkerAction.PREPARE_PROJECT:
+        elif self.action in (WorkerAction.PREPARE_PROJECT, WorkerAction.CHECK_MOUNTS):
             expected = {"project_spec"}
         elif self.action is WorkerAction.LOOKUP_PROJECT:
             expected = {"project_key"}
@@ -123,6 +143,10 @@ class WorkerReply(WireRecord):
     may have no terminal result yet; ADMISSION may have no recorded receipt.
     Transport errors must never become those null successes. Other successful
     actions require their explicit response record.
+
+    A successful CHECK_MOUNTS answers each mount source in exactly one of ``mount_tokens`` (the
+    text of its ``MOUNT_CHECK_FILE``) and ``mount_errors`` (why it cannot be mounted or read: an
+    error code).
     """
 
     WIRE_VERSION: ClassVar[int] = WORKER_MESSAGE_VERSION
@@ -137,6 +161,8 @@ class WorkerReply(WireRecord):
     error: ErrorInfo | None = None
     project_handle: ProjectHandle | None = None
     project_snapshot: ProjectSnapshot | None = None
+    mount_tokens: Mapping[str, str] | None = None
+    mount_errors: Mapping[str, str] | None = None
 
     def _validate(self) -> None:
         require_request_id(self.request_id, "invalid_worker_reply")
@@ -150,6 +176,8 @@ class WorkerReply(WireRecord):
                 "logs",
                 "project_handle",
                 "project_snapshot",
+                "mount_tokens",
+                "mount_errors",
             )
             if getattr(self, name) is not None
         }
@@ -160,20 +188,23 @@ class WorkerReply(WireRecord):
                 )
             return
         expected = {
-            WorkerAction.PREPARE_PROJECT: "project_handle",
-            WorkerAction.LOOKUP_PROJECT: "project_handle",
-            WorkerAction.GET_PROJECT: "project_snapshot",
-            WorkerAction.CLOSE_PROJECT: "project_snapshot",
-            WorkerAction.CANCEL_PROJECT: "project_snapshot",
-            WorkerAction.SUBMIT: "handle",
-            WorkerAction.ADMISSION: "admission",
-            WorkerAction.LOOKUP: "handle",
-            WorkerAction.GET: "snapshot",
-            WorkerAction.RESULT: "result",
-            WorkerAction.CANCEL: "snapshot",
-            WorkerAction.LOGS: "logs",
+            WorkerAction.PREPARE_PROJECT: {"project_handle"},
+            WorkerAction.LOOKUP_PROJECT: {"project_handle"},
+            WorkerAction.GET_PROJECT: {"project_snapshot"},
+            WorkerAction.CLOSE_PROJECT: {"project_snapshot"},
+            WorkerAction.CANCEL_PROJECT: {"project_snapshot"},
+            WorkerAction.SUBMIT: {"handle"},
+            WorkerAction.ADMISSION: {"admission"},
+            WorkerAction.LOOKUP: {"handle"},
+            WorkerAction.GET: {"snapshot"},
+            WorkerAction.RESULT: {"result"},
+            WorkerAction.CANCEL: {"snapshot"},
+            WorkerAction.LOGS: {"logs"},
+            WorkerAction.CHECK_MOUNTS: {"mount_tokens", "mount_errors"},
         }[self.action]
-        if supplied == {expected}:
+        if supplied == expected:
+            if self.action is WorkerAction.CHECK_MOUNTS:
+                self._validate_mount_check()
             return
         if not supplied and self.action in (
             WorkerAction.LOOKUP,
@@ -183,3 +214,13 @@ class WorkerReply(WireRecord):
         ):
             return
         raise ValidationError("invalid_worker_reply", "Worker action has missing or unrelated reply payload")
+
+    def _validate_mount_check(self) -> None:
+        """Each source answered once, with bounded text."""
+        answers = {**self.mount_tokens, **self.mount_errors}
+        if len(answers) != len(self.mount_tokens) + len(self.mount_errors) or any(
+            len(text) > MAX_MOUNT_TOKEN_CHARS or "\x00" in text for text in answers.values()
+        ):
+            raise ValidationError(
+                "invalid_worker_reply", "A mount check answers each source once with bounded text"
+            )

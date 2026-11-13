@@ -12,7 +12,7 @@ exists the worker has already registered over its own WebSocket connection.
 import asyncio
 import concurrent.futures
 import ipaddress
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -93,6 +93,10 @@ def registered_controller(
 
 CALL_SECONDS = 120.0  # one controller call
 
+# Moves objects between this host's files and object URLs ({object URL: local file}) with this host's own
+# credentials: an upload puts each file at its URL, a download writes each object to its file.
+ObjectMoves = Callable[[Mapping[str, Path]], Awaitable[Any]]
+
 
 @dataclass(frozen=True)
 class ComputeTimings:
@@ -109,13 +113,19 @@ class RegisteredCompute:
 
     ``connect`` returns the controller and is awaited once, on first use (``on_listener``: the given
     worker, else the first to register). ``start`` binds the event loop every ``call`` runs on.
-    ``timings`` are the callers' waits (Job starts) and the worker wait.
+    ``timings`` are the callers' waits (Job starts) and the worker wait. ``uploads`` and ``downloads``
+    (None: none) move objects between local files and object URLs with this host's credentials, for
+    callers that check the worker's transfers or run its Jobs over S3.
     """
 
     def __init__(
-        self, connect: Callable[[], Awaitable[ComputeController]], timings: ComputeTimings = ComputeTimings()
+        self,
+        connect: Callable[[], Awaitable[ComputeController]],
+        timings: ComputeTimings = ComputeTimings(),
+        uploads: ObjectMoves | None = None,
+        downloads: ObjectMoves | None = None,
     ) -> None:
-        self.timings, self._connect = timings, connect
+        self.timings, self.uploads, self.downloads, self._connect = timings, uploads, downloads, connect
         self._loop: asyncio.AbstractEventLoop | None = None
         self._controller: ComputeController | None = None
         self._connecting: asyncio.Lock | None = None
@@ -127,6 +137,8 @@ class RegisteredCompute:
         journals: Path,
         worker_id: str | None = None,
         timings: ComputeTimings = ComputeTimings(),
+        uploads: ObjectMoves | None = None,
+        downloads: ObjectMoves | None = None,
     ) -> "RegisteredCompute":
         """The controller of ``worker_id`` (any worker when None) once it registers with ``listener``
         within ``timings.worker_wait_seconds``; its journals in ``journals``."""
@@ -145,7 +157,7 @@ class RegisteredCompute:
                 ) from None
             return await asyncio.to_thread(registered_controller, listener, registration, journals)
 
-        return cls(connect, timings)
+        return cls(connect, timings, uploads, downloads)
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop

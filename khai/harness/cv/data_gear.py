@@ -18,10 +18,10 @@ fine-tune loop only starts the session, polls it and reads its final outcome.
   them, the no-gain patience), the workflow settings it has no field for and the sealed roles the
   mining step holds out.
 - ``DataGearSessions`` is the gear's backend (an ``ExecutionPort``). ``submit`` converts the envelope
-  into the run's job (``job``), records it and starts a driver thread. The driver stages the data
-  (``runner.staging``: snapshots, the disjoint and experiment checks, which pin the mining policy's
-  embedding space for the neighbour selector), builds the revision's run spec and runs it
-  (``runner.run_spec.run_revision``), its Jobs on the session site's ``ComputeSite``.
+  into the run's job (``job``), records it and starts a driver thread. The driver opens the gear's
+  containers (``GearSite.open``), stages the data (``runner.staging``: snapshots, the disjoint and
+  experiment checks, which pin the mining policy's embedding space for the neighbour selector), builds
+  the revision's run spec and runs it (``runner.run_spec.run_revision``), its Jobs in those containers.
   ``status`` reads the session record; a session no driver of this process advances is resumed by a
   new one (the run is saved, so it continues where it stopped). ``result`` is a
   ``khai.core.cv.schema.gears.DataGearResult``.

@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from khai.integrations.compute.workers import settings as worker_settings
+from khai.integrations.compute.workers.bootstrap import WorkerConfiguration
 
 REPO_ROOT = Path(__file__).resolve().parents[3]  # khai/: the project root and the `khai` package
 PACKAGE_DIR = REPO_ROOT / "integrations"
@@ -546,8 +547,14 @@ def test_interpreter_path_systemd_cannot_execute_is_never_installed(machine, cap
 # ---- configuration-derived values ---------------------------------------------------------------
 
 
-def test_stop_timeout_defaults_to_the_minimum(installer):
-    assert installer["stop_timeout_seconds"]({}) == 90
+def test_stop_timeout_covers_the_default_projects_and_never_goes_below_the_minimum(installer):
+    assert installer["stop_timeout_seconds"]({}) == 10 * 100 + 30
+    assert installer["stop_timeout_seconds"]({"max_active_projects": 1}) == 90
+
+
+def test_the_installer_applies_the_workers_own_defaults(installer):
+    assert installer["DEFAULT_MAX_ACTIVE_PROJECTS"] == WorkerConfiguration.max_active_projects == 100
+    assert installer["DEFAULT_STOP_TIMEOUT_SECONDS"] == WorkerConfiguration.stop_timeout_seconds
 
 
 def test_stop_timeout_covers_every_projects_container_stop_budget(installer):
@@ -1022,7 +1029,7 @@ def test_install_registers_the_fixed_service_running_as_the_installing_account(m
         f'ExecStart="{root}/venv/bin/python" -m khai.integrations.compute.workers.bootstrap'
         f' --config "{root}/worker.json"\n'
     ) in unit
-    assert "TimeoutStopSec=90\n" in unit
+    assert "TimeoutStopSec=1030\n" in unit  # 10 s for each of the 100 containers it may hold, + 30
     assert machine.system.commands_named("sudo", "-n", "install") == [
         [
             *("sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644"),

@@ -1,31 +1,58 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A site's Jobs (``khai.harness.cv.runner.operations``: ``Compute``, ``ComputeSite``) over a fake
-ComputeController whose worker runs each Job on the mounted folders (the controller's own wait and
-dispatch retry, its Project generations and plan close / cancel), and the Job client on them."""
+"""A gear site's Jobs (``khai.harness.cv.gear_session.GearSite``) over a fake ComputeController whose
+worker runs each Job on the mounted folders, or with its transfers through a fake S3 bucket into its
+data directory (the controller's own wait and dispatch retry, its Project generations and plan close /
+cancel): the containers a session opens once it is known how the worker gets the site's files, and the
+Job client on them."""
 
 import asyncio
 import hashlib
+import io
 import json
+import subprocess
+import tarfile
 import tempfile
 import threading
+import time
 import unittest
+import uuid
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest import mock
 
 from khai.core.contracts.compute_projects import ProjectState, project_handle, project_key
 from khai.core.contracts.jobs import JobState as ComputeState
-from khai.core.contracts.jobs import job_handle
+from khai.core.contracts.jobs import TransferDirection, job_handle
 from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.workers import MOUNT_CHECK_FILE
 from khai.core.cv.container import JobState, Stage
 from khai.core.cv.defaults import load as load_cv_defaults
-from khai.core.errors import ConflictError, ErrorCategory, ErrorInfo, ProviderError, ValidationError
+from khai.core.errors import (
+    ConflictError,
+    ErrorCategory,
+    ErrorInfo,
+    NotFoundError,
+    ProviderError,
+    SchemaVersionError,
+    ValidationError,
+)
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.errors import RunCancelled
+from khai.harness.cv.gear_session import (
+    _SHARING_LOCK,
+    PACK_SCRIPT,
+    GearSite,
+    SessionCancel,
+    _object_key,
+    _plan_project,
+    _unpack,
+)
 from khai.harness.cv.loop.session import GearExecution
 from khai.harness.cv.runner.operations import (
-    ComputeSite,
     Job,
     OperationClient,
     OperationFailed,
@@ -37,6 +64,8 @@ from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.stores import ContainerPaths, Stores
 from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
 from khai.integrations.compute.controller import ComputeController
+from khai.integrations.compute.workers.transfers import WorkerTransfers
+from khai.integrations.storage.s3_urls import parse_object_url
 
 PYTORCH = "registry.example/tao-pytorch@sha256:" + "a" * 64
 DATA_SERVICES = "registry.example/tao-data-services@sha256:" + "b" * 64
@@ -52,11 +81,49 @@ def sha256(data: bytes) -> str:
 
 
 @dataclass
+class FakeWorker:
+    """The worker's plugin as the gear site reaches it: its registration and its mount check, which reads
+    each source's check file on this machine unless ``answers`` says what it reads there (another
+    machine's folder) or why it cannot mount it (an error code)."""
+
+    instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    answers: dict = field(default_factory=dict)
+    asked: list = field(default_factory=list)
+    delay: float = 0.0  # seconds between being asked and reading the check files
+    worker_id: str = TARGET
+
+    @property
+    def listener(self):
+        return self
+
+    async def wait_for_worker(self, worker_id, timeout_seconds):
+        return WorkerRegistration(
+            worker_id=worker_id, instance_id=self.instance_id, scope=SCOPE, target_id=TARGET
+        )
+
+    async def check_mounts(self, spec):
+        mounts = spec.container.mounts
+        self.asked.append(mounts)
+        await asyncio.sleep(self.delay)
+        tokens, errors = {}, {}
+        for mount in mounts:
+            answer = self.answers.get(mount.source)
+            if answer is None:
+                tokens[mount.source] = (Path(mount.source) / MOUNT_CHECK_FILE).read_text()
+            elif answer.startswith("mount_"):
+                errors[mount.source] = answer
+            else:
+                tokens[mount.source] = answer
+        return tokens, errors
+
+
+@dataclass
 class FakeJob:
     spec: object
     state: ComputeState = ComputeState.RUNNING
     exit_code: int | None = None
     error: ErrorInfo | None = None
+    artifacts: list = field(default_factory=list)  # the objects its transfers uploaded, as its result says
 
 
 @dataclass
@@ -66,14 +133,25 @@ class FakeProject:
     error: ErrorInfo | None = None
 
 
+def failed(code, exit_code=1):
+    """A Job's end as the worker reports a failure: its state, exit code and error."""
+    return ComputeState.FAILED, exit_code, ErrorInfo(code=code, message=code, category=ErrorCategory.PROVIDER)
+
+
 @dataclass
 class FakeController:
-    """A ComputeController whose worker runs each Job at once on the mounted Job folder, ending as
-    ``outcome`` says (``succeed`` writes the Job's outputs)."""
+    """A ComputeController whose worker runs each Job at once: its transfers between ``bucket`` (object
+    URL -> content) and its ``data_dir`` (at each URL's key), its container on the mounted Job folder or
+    in the data directory, ending as ``outcome`` says (``succeed`` writes the Job's outputs, ``op_error``
+    a failed op's ``result.json``)."""
 
+    bucket: dict = field(default_factory=dict)
+    data_dir: Path | None = None
+    extra_outputs: int = 0  # more output objects a Job writes
     scope: object = SCOPE
-    plugins: dict = field(default_factory=lambda: {TARGET: None})
+    plugins: dict = field(default_factory=lambda: {TARGET: FakeWorker()})
     outcome: str = "succeed"
+    capacity: int | None = None  # the worker's open Projects at most
     busy: int = 0  # submits refused as not dispatched before one is accepted
     uncertain: bool = False
     hold: bool = False  # container Jobs stay running
@@ -87,6 +165,9 @@ class FakeController:
     async def prepare_project(self, spec):
         self.calls.append(("prepare_project", spec.key.project_id))
         handle = project_handle(spec)
+        open_projects = sum(not project.state.terminal for project in self.projects.values())
+        if handle not in self.projects and self.capacity is not None and open_projects >= self.capacity:
+            raise ConflictError("worker_project_capacity", "Close a Project before preparing another")
         self.projects.setdefault(handle, FakeProject(spec))
         return handle
 
@@ -127,7 +208,8 @@ class FakeController:
             raise ProviderError("job_rejected", "rejected")
         self.calls.append(("submit", spec.key.execution.job_id))
         project = next(p for h, p in self.projects.items() if h.key == project_key(spec.key))
-        assert project.state is ProjectState.READY, "submitted to a Project that is not ready"
+        if project.state is not ProjectState.READY:
+            raise ConflictError("project_not_ready", "Project container is not running")
         self.jobs[handle] = job = FakeJob(spec)
         if not self.hold:
             self._run(job)
@@ -142,6 +224,7 @@ class FakeController:
 
     # the real controller's methods over this fake's Projects and Jobs
     wait_project_ready = ComputeController.wait_project_ready
+    open_project = ComputeController.open_project
     submit_when_dispatched = ComputeController.submit_when_dispatched
     start_job = ComputeController.start_job
     find_job = ComputeController.find_job
@@ -158,6 +241,9 @@ class FakeController:
     async def get(self, handle):
         return self.jobs[handle]
 
+    async def result(self, handle):
+        return SimpleNamespace(artifacts=tuple(self.jobs[handle].artifacts))
+
     async def logs(self, handle, *, tail, max_bytes):
         return SimpleNamespace(text="loading model\nTraceback: boom\napi_key=sk-secretsecret12345\n")
 
@@ -165,20 +251,64 @@ class FakeController:
         return [job for job in self.jobs.values() if project_key(job.spec.key) == handle.key]
 
     def _run(self, job):
-        """Read the Job's request in the mounted Job folder; end as ``outcome`` says."""
-        container = job.spec.container
-        jobs = next(mount for mount in container.mounts if not mount.read_only)
-        host = lambda path: Path(jobs.source) / Path(path).relative_to(jobs.target)  # noqa: E731
-        argv = dict(zip(container.argv[2::2], container.argv[3::2]))
+        """Run the Job's phases in order, as the worker does, the first failure ending it: its pre
+        transfers, its container, its post transfers."""
+        spec = job.spec
+        ended = (
+            self._transfer(spec.pre_transfers, job.artifacts)
+            or self._container(spec.container)
+            or self._transfer(spec.post_transfers, job.artifacts)
+        )
+        job.state, job.exit_code, job.error = ended or (ComputeState.SUCCEEDED, 0, None)
+
+    def _transfer(self, transfers, uploaded):
+        """Move each object between ``bucket`` and ``data_dir``, at its URL's key, each upload added to
+        ``uploaded``; the failure that ends the Job, or None."""
+        for transfer in transfers:
+            local = self.data_dir / parse_object_url(transfer.url).key
+            if transfer.direction is TransferDirection.DOWNLOAD:
+                content = self.bucket.get(transfer.url)
+                if content is None or transfer.sha256 not in (None, sha256(content)):
+                    return failed("transfer_failed")
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(content)
+                continue
+            if transfer.is_prefix and local.is_dir():
+                files = {transfer.url + path.relative_to(local).as_posix(): path for path in local.rglob("*")}
+            elif local.is_file():
+                files = {transfer.url: local}
+            else:
+                return failed("worker_path_unavailable")
+            for url, path in files.items():
+                if path.is_file():
+                    self.bucket[url] = content = path.read_bytes()
+                    uploaded.append(SimpleNamespace(uri=url, sha256=sha256(content), size_bytes=len(content)))
+        return None
+
+    def _container(self, container):
+        """Read the Job's request where the container sees its folder, check its inputs are there and
+        end as ``outcome`` says; the failure that ends the Job, or None."""
+        if container is None:
+            return None
+        host = self._host(container)
+        packed = container.argv[:3] == ("bash", "-c", PACK_SCRIPT)  # over S3: khai-op, then outputs packed
+        command = container.argv[7:] if packed else container.argv
+        argv = dict(zip(command[2::2], command[3::2]))
         request = json.loads(host(argv["--job"]).read_text())
         self.mounted_requests.append(request)
+        if any(not (host(argv["--inputs"]) / ref["sha256"]).is_file() for ref in request.get("inputs", [])):
+            return failed("input_missing")
         if self.outcome in ("fail", "cancelled"):
             code = 20 if self.outcome == "fail" else 10
-            job.state, job.exit_code = ComputeState.FAILED, code
-            job.error = ErrorInfo(
+            return ComputeState.FAILED, code, ErrorInfo(
                 code="container_exit", message=f"exited {code}", category=ErrorCategory.PROVIDER
             )
-            return
+        outputs = host(argv["--outputs"])
+        outputs.mkdir(parents=True, exist_ok=True)
+        if self.outcome == "op_error":
+            error = {"code": "dataset", "message": "no images", "category": "validation", "retryable": False}
+            (outputs / "result.json").write_text(json.dumps({"status": "failed", "error": error}))
+            return failed("container_exit", 2)
         report = json.dumps({"reachable": True}).encode()
         usage = {"gpu_seconds": 12.5, "wall_seconds": 12.5}
         result = {"contract_version": 1, "operation": request["operation"], "model": "", "task_profile": ""}
@@ -186,13 +316,27 @@ class FakeController:
             {**result, "status": "succeeded", "report": "report.json", "usage": usage}
         ).encode()
         files = {"report.json": report, "result.json": result}
+        files |= {f"objects/{n:04d}": f"object {n}".encode() for n in range(self.extra_outputs)}
         entries = [
             {"path": n, "sha256": sha256(d), "schema": "json", "size": len(d)} for n, d in files.items()
         ]
         files["manifest.json"] = json.dumps({"files": entries}).encode()
         for name, data in files.items():
-            (host(argv["--outputs"]) / name).write_bytes(data)
-        job.state, job.exit_code = ComputeState.SUCCEEDED, 0
+            (outputs / name).parent.mkdir(parents=True, exist_ok=True)
+            (outputs / name).write_bytes(data)
+        if packed:  # the real script, khai-op standing in as `true`
+            folders = [str(host(path)) for path in container.argv[4:6]]
+            packing = ["bash", "-c", PACK_SCRIPT, "khai-pack", *folders, container.argv[6], "true"]
+            subprocess.run(packing, check=True)
+        return None
+
+    def _host(self, container):
+        """The host path of a container path: in ``data_dir`` where the container mounts it
+        (``data_dir_mount``), else through its read-write mount (the Job folders)."""
+        if container.data_dir_mount is not None:
+            return lambda path: self.data_dir / PurePosixPath(path).relative_to(container.data_dir_mount)
+        jobs = next(mount for mount in container.mounts if not mount.read_only)
+        return lambda path: Path(jobs.source) / PurePosixPath(path).relative_to(jobs.target)
 
 
 class LoopThread:
@@ -235,25 +379,62 @@ def result_of(site, job):
 
 
 class ComputeBackendTestCase(unittest.TestCase):
+    TRANSFERS = "s3://bucket/khai/"
+
     def setUp(self):
         super().setUp()
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         self.directory = Path(holder.name)
-        self.controller = FakeController()
+        self.bucket = {}  # the S3 bucket: object URL -> content
+        self.uploaded = []  # every object URL the gateway uploaded, in order
+        self.controller = FakeController(bucket=self.bucket, data_dir=self.directory / "worker")
         self.loop = LoopThread()
         self.addCleanup(self.loop.stop)
         self.compute = self.make_compute()
         self.execution = replace(IMAGES, root=self.directory / "compute")
-        self.site = ComputeSite(self.compute, self.execution, self.make_paths())
+        self.site = self.make_site(self.compute)
 
-    def make_compute(self):
+    async def uploads(self, files):
+        """The gateway's uploads into the bucket."""
+        for url, path in files.items():
+            self.bucket[url] = path.read_bytes()
+            self.uploaded.append(url)
+
+    async def downloads(self, files):
+        """The gateway's downloads from the bucket."""
+        for url, path in files.items():
+            if url not in self.bucket:
+                raise NotFoundError("storage_object_not_found", "The object does not exist")
+            path.write_bytes(self.bucket[url])
+
+    def make_compute(self, uploads=None, downloads=None):
         async def connect():
             return self.controller
 
-        compute = RegisteredCompute(connect, FAST)
+        compute = RegisteredCompute(connect, FAST, uploads, downloads)
         compute.start(self.loop.loop)
         return compute
+
+    def make_site(self, compute, execution=None):
+        execution = execution or self.execution
+        return GearSite(CvContext(None), self.directory, compute, execution, self.make_paths())
+
+    def transfers_site(self, uploads=None):
+        """A site with the S3 location ``TRANSFERS``, its objects moved by ``uploads`` (default: into the
+        bucket) and the gateway's downloads."""
+        execution = replace(self.execution, transfers_url=self.TRANSFERS)
+        return self.make_site(self.make_compute(uploads or self.uploads, self.downloads), execution)
+
+    def worker(self):
+        return self.controller.plugins[TARGET]
+
+    def folders(self):
+        return [self.directory / "compute" / "jobs", self.data, self.models]
+
+    def unshare(self):
+        """The worker sees none of the site's folders: it runs on another machine."""
+        self.worker().answers = {str(folder): "mount_source_not_allowed" for folder in self.folders()}
 
     def make_paths(self):
         self.data, self.models = self.directory / "datasets", self.directory / "models"
@@ -337,7 +518,7 @@ class SubmissionTests(ComputeBackendTestCase):
         with mock.patch.object(FakeController, "submit", side_effect=lost), self.assertRaises(ProviderError):
             self.site.submit(request())
         self.assertTrue((self.directory / f"compute/jobs/{JOB}/job.json").is_file())
-        site = ComputeSite(compute_after_restart, self.execution, self.make_paths())
+        site = self.make_site(compute_after_restart)
         self.assertIsNone(site.status(request()))
         site.submit(request())
         self.assertEqual(site.status(request()).state, JobState.SUCCEEDED)
@@ -438,6 +619,464 @@ class ProjectLifecycleTests(ComputeBackendTestCase):
         # a new process, whatever images it configures
         self.make_compute().call(lambda controller: controller.close_plan("plan-a"))
         self.assertEqual(self.submitted("close_project"), ["r1.data_services.1"])
+
+
+class OpenTests(ComputeBackendTestCase):
+    """The containers a session opens, once it is known how the worker gets the site's files."""
+
+    def test_a_session_opens_a_container_of_every_image_at_once_once_its_folders_are_shared(self):
+        self.assertFalse(self.folders()[0].exists())  # the gateway's Job folders exist before their check
+        self.site.open("plan-a", "r1")
+        projects = sorted(project.spec.key.project_id for project in self.controller.projects.values())
+        self.assertEqual(projects, ["r1.data_services.1", "r1.pytorch.1"])
+        (asked,) = self.worker().asked
+        self.assertEqual([mount.source for mount in asked], [str(folder) for folder in self.folders()])
+        for folder in self.folders():
+            token = folder / MOUNT_CHECK_FILE
+            self.assertEqual((len(token.read_text()), token.stat().st_mode & 0o777), (64, 0o644))
+        self.site.submit(request())
+        self.assertEqual(len(self.controller.projects), 2)  # the Job ran in an open container
+
+    def test_opening_again_keeps_the_containers_and_the_decided_mode_until_the_worker_restarts(self):
+        self.site.open("plan-a", "r1")
+        self.site.open("plan-a", "r1")
+        self.assertEqual((len(self.controller.projects), len(self.worker().asked)), (2, 1))
+        self.worker().instance_id = "restarted"
+        self.site.open("plan-a", "r1")
+        self.assertEqual(len(self.worker().asked), 2)
+
+    def test_a_job_of_a_decided_worker_waits_for_no_check_running_for_another(self):
+        self.site.open("plan-a", "r1")
+        submitted = threading.Event()
+
+        def submit():
+            self.site.submit(request())
+            submitted.set()
+
+        with _SHARING_LOCK:  # another worker's check runs
+            threading.Thread(target=submit, daemon=True).start()
+            self.assertTrue(submitted.wait(5))
+
+    def test_two_sessions_opening_at_once_check_one_after_the_other(self):
+        """Each check writes new tokens: two at once would overwrite each other's and both fail."""
+        self.worker().delay = 0.05
+        outcomes = []
+
+        def open_plan(plan_id):
+            try:
+                self.site.open(plan_id, "r1")
+                outcomes.append("opened")
+            except ProviderError as error:
+                outcomes.append(error.code)
+
+        threads = [threading.Thread(target=open_plan, args=(plan,)) for plan in ("plan-a", "plan-b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((outcomes, len(self.worker().asked)), (["opened", "opened"], 1))
+
+    def test_a_worker_seeing_other_folders_is_refused_with_each_folders_reason(self):
+        self.worker().answers = {str(self.data): "mount_source_not_allowed", str(self.models): "f" * 64}
+        with self.assertRaises(ProviderError) as raised:
+            self.site.open("plan-a", "r1")
+        error = raised.exception
+        self.assertEqual(error.code, "worker_files_unshared")
+        self.assertIn(f"{self.data}: outside the worker's allowed mount roots", error.info.message)
+        self.assertIn(f"{self.models}: not shared (the worker sees another folder there)", error.info.message)
+        self.assertIn("no S3 location is configured", error.info.message)
+        self.assertEqual(self.controller.projects, {})
+        self.worker().answers = {}  # a refusal is not kept: once the worker sees the folders, it opens
+        self.site.open("plan-a", "r1")
+        self.assertEqual(len(self.controller.projects), 2)
+
+    def test_a_folder_the_gateway_cannot_write_is_unshared_without_asking_the_worker_about_it(self):
+        self.models.chmod(0o555)
+        self.addCleanup(self.models.chmod, 0o755)
+        with self.assertRaises(ProviderError) as raised:
+            self.site.open("plan-a", "r1")
+        message = raised.exception.info.message
+        self.assertIn(f"{self.models}: the gateway cannot write its check file there", message)
+        (asked,) = self.worker().asked
+        self.assertNotIn(str(self.models), [mount.source for mount in asked])
+        self.assertEqual([path.name for path in self.models.iterdir()], [])  # no temporary file left
+
+    def test_a_worker_sharing_no_folder_but_moving_objects_gets_containers_over_s3_until_it_restarts(self):
+        """A worker on another machine: the mount check fails, the S3 check passes."""
+        self.unshare()
+        site = self.transfers_site()
+        self.assertEqual(site.open("plan-a", "r1").sharing, "transfers")
+        site.open("plan-a", "r2")
+        (probe,) = self.bucket
+        self.assertTrue(probe.startswith(f"{self.TRANSFERS}khai-probe/"))
+        self.assertEqual(len(self.worker().asked), 1)  # the second session uses the kept mode
+        projects = {project.spec.key.project_id: project for project in self.controller.projects.values()}
+        self.assertEqual(
+            sorted(projects),
+            ["r1.data_services.1", "r1.pytorch.1", "r1.transfers-probe.1"]
+            + ["r2.data_services.1", "r2.pytorch.1"],
+        )
+        checked = projects["r1.transfers-probe.1"]
+        self.assertEqual((checked.spec.container.mounts, checked.state), ((), ProjectState.CANCELLED))
+        for name in ("r1.pytorch.1", "r2.data_services.1"):
+            container = projects[name].spec.container
+            self.assertEqual((container.mounts, container.data_dir_mount), ((), "/khai/data"))
+        self.worker().instance_id = "restarted"
+        site.open("plan-a", "r3")
+        self.assertEqual(len(self.worker().asked), 2)
+
+    def test_the_transfers_check_downloads_a_new_probe_object_by_its_size_and_sha256(self):
+        site = self.transfers_site()
+        project = site.project(_plan_project(self.controller, "plan-a", "r1"), "data_services")
+        self.assertIsNone(site.check_transfers(project, self.TRANSFERS))
+        ((url, content),) = self.bucket.items()
+        self.assertTrue(url.startswith(f"{self.TRANSFERS}khai-probe/"))
+        (job,) = [job.spec for job in self.controller.jobs.values()]
+        (download,) = job.pre_transfers
+        self.assertEqual((job.container, job.post_transfers, download.url), (None, (), url))
+        self.assertEqual((download.sha256, download.size_bytes), (sha256(content), len(content)))
+
+    def test_a_probe_job_that_does_not_end_in_time_is_a_failed_check(self):
+        self.controller.hold = True
+        site = self.transfers_site()
+        project = site.project(_plan_project(self.controller, "plan-a", "r1"), "data_services")
+        with mock.patch("khai.harness.cv.gear_session.PROBE_SECONDS", 0.05):
+            self.assertEqual(site.check_transfers(project, self.TRANSFERS), "transfers_timeout")
+
+    def test_a_failed_transfers_check_names_why_the_worker_cannot_move_objects_each_time(self):
+        async def refused(files):
+            raise ProviderError("storage_endpoint_unknown", "no credentials for that endpoint")
+
+        site = self.transfers_site(refused)
+        self.worker().answers = {str(self.data): "mount_token_missing"}
+        for plan_project in ("r1", "r2"):  # a refusal is not kept: the second session checks again
+            with self.assertRaises(ProviderError) as raised:
+                site.open("plan-a", plan_project)
+            message = raised.exception.info.message
+            self.assertIn(f"{self.data}: not shared (the worker sees another folder there)", message)
+            self.assertIn(f"it cannot move objects at {self.TRANSFERS} (storage_endpoint_unknown)", message)
+        self.assertEqual(len(self.worker().asked), 2)
+        self.assertEqual(self.controller.jobs, {})  # nothing was uploaded, so no probe Job ran
+        execution = replace(self.execution, transfers_url=self.TRANSFERS)
+        no_uploads = self.make_site(self.make_compute(), execution)
+        project = no_uploads.project(_plan_project(self.controller, "plan-a", "r1"), "data_services")
+        self.assertEqual(no_uploads.check_transfers(project, self.TRANSFERS), "transfers_unsupported")
+
+    def test_a_worker_short_of_containers_is_told_the_setting_to_raise(self):
+        self.controller.capacity = 1
+        with self.assertRaises(ConflictError) as raised:
+            self.site.open("plan-a", "r1")
+        self.assertEqual(raised.exception.code, "worker_project_capacity")
+        self.assertIn("raise it to at least 2", raised.exception.info.message)
+        self.assertIn("KHAI_MAX_ACTIVE_PROJECTS", raised.exception.info.message)
+
+
+class TransfersTests(ComputeBackendTestCase):
+    """Jobs on a worker that shares none of the site's folders but moves objects at its S3 location."""
+
+    def setUp(self):
+        super().setUp()
+        self.unshare()
+        self.site = self.transfers_site()
+        self.weights = self.directory / "weights"
+        self.weights.write_bytes(b"weights")
+        self.dataset = self.data / "pas" / "proxy"
+        (self.dataset / "images").mkdir(parents=True)
+        (self.dataset / "images" / "a.jpg").write_bytes(b"a")
+        (self.dataset / "labels.json").write_text("{}")
+
+    def snapshot(self, key="k" * 64, site=None):
+        """Submit a snapshot of the dataset that reads the weights."""
+        site = site or self.site
+        job = request("snapshot", key=key, location=str(self.dataset))
+        site.stage(job, {sha256(b"weights"): self.weights})
+        site.submit(job)
+        return job
+
+    def deliveries(self):
+        """What each Job that gave the worker files downloaded, by object URL."""
+        return [
+            sorted(transfer.url for transfer in job.spec.pre_transfers)
+            for job in self.controller.jobs.values()
+            if job.spec.key.execution.job_id.startswith("deliver-")
+        ]
+
+    def reports(self):
+        """The Jobs that brought a failed op's report back."""
+        jobs = self.controller.jobs.values()
+        return [job for job in jobs if job.spec.key.execution.job_id.endswith(".report")]
+
+    def tree(self):
+        """The content tree the last Job read the dataset from (its digest)."""
+        return self.controller.mounted_requests[-1]["payload"]["options"]["location"].rsplit("/", 1)[1]
+
+    def worker_files(self, tree):
+        """The files of a content tree in the worker's data directory."""
+        folder = self.directory / "worker" / "khai" / "trees" / tree
+        return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file())
+
+    def test_a_job_gets_its_files_runs_in_the_workers_data_directory_and_its_outputs_come_back(self):
+        job = self.snapshot()
+
+        status = self.site.status(job)
+        self.assertEqual((status.state, status.gpu_seconds), (JobState.SUCCEEDED, 12.5))
+        self.assertEqual(result_of(self.site, job)["report"], "report.json")
+        listing = [["images/a.jpg", sha256(b"a")], ["labels.json", sha256(b"{}")]]
+        tree = hashlib.sha256(json.dumps(listing).encode()).hexdigest()  # the folder by its content
+        weights, base = sha256(b"weights"), self.TRANSFERS
+        dataset = [f"{base}trees/{tree}/images/a.jpg", f"{base}trees/{tree}/labels.json"]
+        self.assertEqual(self.deliveries(), [[f"{base}inputs/{weights}", *dataset]])
+        self.assertEqual((self.directory / "worker" / "khai" / "inputs" / weights).read_bytes(), b"weights")
+        self.assertEqual(self.worker_files(tree), ["images/a.jpg", "labels.json"])
+        (sent,) = self.controller.mounted_requests
+        self.assertEqual(sent["payload"]["options"]["location"], f"/khai/data/khai/trees/{tree}")
+        (spec,) = [job.spec for job in self.controller.jobs.values() if job.spec.container is not None]
+        inside = f"/khai/data/khai/jobs/{JOB}"
+        run = ("khai-op", "run", "--job", f"{inside}/job.json", "--inputs", "/khai/data/khai/inputs")
+        packing = (f"{inside}/outputs", f"{inside}/archive", str(1 << 30))
+        argv = ("bash", "-c", PACK_SCRIPT, "khai-pack", *packing, *run, "--outputs", f"{inside}/outputs")
+        self.assertEqual(spec.container.argv, argv)
+        self.assertEqual((spec.container.mounts, spec.container.data_dir_mount), ((), "/khai/data"))
+        (download,) = spec.pre_transfers
+        local_request = (self.directory / "compute" / "jobs" / JOB / "job.json").read_bytes()
+        job_file = f"{base}jobs/{JOB}/job.json"
+        self.assertEqual((download.url, download.sha256), (job_file, sha256(local_request)))
+        (upload,) = spec.post_transfers
+        archive = f"{base}jobs/{JOB}/archive/"
+        self.assertEqual((upload.direction, upload.url), (TransferDirection.UPLOAD, archive))
+        self.assertEqual([url for url in self.bucket if url.startswith(archive)], [f"{archive}part-00000"])
+        self.assertFalse((self.directory / "compute" / "jobs" / JOB / "archive").exists())
+
+    def test_outputs_of_any_number_of_files_come_back_packed_in_parts(self):
+        self.controller.extra_outputs = 40
+        with mock.patch("khai.harness.cv.gear_session.PART_BYTES", 128):
+            job = self.snapshot()
+        self.assertEqual(self.site.status(job).state, JobState.SUCCEEDED)
+        archive = f"{self.TRANSFERS}jobs/{JOB}/archive/"
+        parts = sorted(url for url in self.bucket if url.startswith(archive))
+        self.assertEqual(parts[:2], [f"{archive}part-00000", f"{archive}part-00001"])
+        outputs = self.site.outputs(job)
+        entries = json.loads((outputs / "manifest.json").read_text())["files"]
+        self.assertEqual(len(entries), 42)
+        for entry in entries:
+            self.assertEqual(sha256((outputs / entry["path"]).read_bytes()), entry["sha256"])
+
+    def test_the_pack_script_keeps_the_ops_exit_code_and_packs_only_after_it_succeeded(self):
+        outputs, archive = self.directory / "outputs", self.directory / "archive"
+        outputs.mkdir()
+        (outputs / "result.json").write_text("{}")
+        for command, code in ((("sh", "-c", "exit 10"), 10), (("true",), 0)):
+            with self.subTest(command=command):
+                run = ["bash", "-c", PACK_SCRIPT, "khai-pack", str(outputs), str(archive), "64", *command]
+                self.assertEqual(subprocess.run(run).returncode, code)
+                self.assertEqual(archive.is_dir(), code == 0)
+
+    def test_an_archive_part_other_than_the_one_the_worker_uploaded_is_refused(self):
+        job = self.snapshot()
+        self.bucket[f"{self.TRANSFERS}jobs/{JOB}/archive/part-00000"] = b"tampered"
+        with self.assertRaises(ProviderError) as raised:
+            self.site.status(job)
+        self.assertEqual(raised.exception.code, "worker_output_invalid")
+        self.assertFalse((self.site.outputs(job) / "manifest.json").exists())
+
+    def test_an_archive_holding_more_than_files_and_folders_inside_the_outputs_is_refused(self):
+        for name in ("../outside", "/absolute", "link"):
+            with self.subTest(member=name):
+                archive = self.directory / "outputs.tar.gz"
+                with tarfile.open(archive, "w:gz") as tar:
+                    member = tarfile.TarInfo(name)
+                    if name == "link":
+                        member.type, member.linkname = tarfile.SYMTYPE, "/etc/passwd"
+                        tar.addfile(member)
+                    else:
+                        member.size = 1
+                        tar.addfile(member, io.BytesIO(b"x"))
+                with self.assertRaises(ProviderError) as raised:
+                    _unpack(archive, self.directory / "unpacked")
+                self.assertEqual(raised.exception.code, "worker_output_invalid")
+        self.assertFalse((self.directory / "outside").exists())
+
+    def test_a_job_reads_exactly_the_files_its_folder_has_now(self):
+        self.snapshot("1" * 64)
+        first = self.tree()
+        (self.dataset / "images" / "a.jpg").unlink()
+        (self.dataset / "images" / "z.jpg").write_bytes(b"z")
+        self.snapshot("2" * 64)
+        self.assertNotEqual(self.tree(), first)
+        self.assertEqual(self.worker_files(self.tree()), ["images/z.jpg", "labels.json"])
+
+    def test_files_the_bucket_and_the_worker_hold_move_again_only_when_changed_or_the_worker_restarts(self):
+        self.snapshot("1" * 64)
+        stored = len(self.uploaded)
+        self.snapshot("2" * 64)
+        second = job_id(request("snapshot", key="2" * 64))
+        self.assertEqual(self.uploaded[stored:], [f"{self.TRANSFERS}jobs/{second}/job.json"])
+        self.assertEqual(len(self.deliveries()), 1)  # the worker holds the files the second Job reads
+
+        (self.dataset / "labels.json").write_text('{"changed": true}')
+        self.snapshot("3" * 64)
+        tree = f"{self.TRANSFERS}trees/{self.tree()}/"
+        self.assertEqual(self.deliveries()[-1], [f"{tree}images/a.jpg", f"{tree}labels.json"])
+
+        self.worker().instance_id = "restarted"
+        moved = len(self.uploaded)
+        self.snapshot("4" * 64)
+        self.assertEqual(len(self.deliveries()[-1]), 3)  # a new instance gets every file again
+        self.assertFalse(any("/trees/" in url or "/inputs/" in url for url in self.uploaded[moved:]))
+
+    def test_files_the_bucket_lost_are_uploaded_again_and_tried_once_more(self):
+        self.snapshot("1" * 64)
+        for url in [url for url in self.bucket if "/trees/" in url or "/inputs/" in url]:
+            del self.bucket[url]  # expired by a lifecycle rule
+        self.worker().instance_id = "restarted"
+        job = self.snapshot("2" * 64)
+        self.assertEqual(self.site.status(job).state, JobState.SUCCEEDED)
+        self.assertEqual(len(self.deliveries()), 3)  # the first Job's, then a failed one and its retry
+
+    def test_more_files_than_one_job_carries_go_in_several_deliveries(self):
+        with mock.patch("khai.harness.cv.gear_session.MAX_JOB_TRANSFERS", 2):
+            job = self.snapshot()
+        self.assertEqual([len(delivery) for delivery in self.deliveries()], [2, 1])
+        self.assertEqual(self.site.status(job).state, JobState.SUCCEEDED)
+
+    def test_links_in_a_store_are_delivered_as_the_files_they_name_one_out_of_it_is_refused(self):
+        (self.dataset / "images" / "b.jpg").symlink_to("a.jpg")
+        self.snapshot("1" * 64)
+        tree = self.directory / "worker" / "khai" / "trees" / self.tree()
+        self.assertEqual((tree / "images" / "b.jpg").read_bytes(), b"a")
+
+        outside = self.directory / "elsewhere.jpg"
+        outside.write_bytes(b"x")
+        (self.dataset / "images" / "c.jpg").symlink_to(outside)
+        with self.assertRaises(ValidationError) as raised:
+            self.snapshot("2" * 64)
+        self.assertEqual(raised.exception.code, "path_outside_stores")
+        self.assertFalse(any(url.endswith("c.jpg") for url in self.bucket))
+
+    def test_a_store_file_an_object_url_cannot_name_is_refused_with_its_path(self):
+        (self.dataset / "images" / "a#b.jpg").write_bytes(b"x")
+        with self.assertRaises(ValidationError) as raised:
+            self.snapshot()
+        self.assertEqual(raised.exception.code, "untransferable_store_file")
+        self.assertIn(str(self.dataset / "images" / "a#b.jpg"), raised.exception.info.message)
+
+    def test_records_of_a_newer_schema_are_refused(self):
+        self.site.open("plan-a", "r1")
+        (self.directory / "compute" / "objects.json").write_text(json.dumps({"schema_version": 2}))
+        with self.assertRaises(SchemaVersionError) as raised:
+            self.snapshot()
+        self.assertEqual(raised.exception.code, "unsupported_schema_version")
+
+    def test_a_path_style_location_works_like_an_s3_one_and_maps_as_the_worker_does(self):
+        execution = replace(self.execution, transfers_url="http://s3.local:9000/bucket/khai/")
+        site = self.make_site(self.make_compute(self.uploads, self.downloads), execution)
+        job = self.snapshot("p" * 64, site)
+        self.assertEqual(site.status(job).state, JobState.SUCCEEDED)
+        self.assertIn(f"http://s3.local:9000/bucket/khai/inputs/{sha256(b'weights')}", self.bucket)
+        worker = WorkerTransfers(self.directory / "data-dir")
+        for url in ("s3://bucket/khai/x/y", "s3://bucket/z", "http://s3.local:9000/bucket/a/b", "https://h/bucket/c"):
+            with self.subTest(url=url):
+                where = worker._local_path(parse_object_url(url))
+                self.assertEqual(where, self.directory / "data-dir" / _object_key(url))
+
+    def test_a_delivery_the_worker_cannot_download_fails_the_submit_and_is_uploaded_again_next_time(self):
+        async def losing_the_image(files):
+            await self.uploads({url: path for url, path in files.items() if not url.endswith("a.jpg")})
+
+        with self.assertRaises(ProviderError) as raised:
+            self.snapshot(site=self.transfers_site(losing_the_image))
+        self.assertEqual(raised.exception.code, "worker_delivery_failed")
+        self.assertIn(f"from {self.TRANSFERS} (transfer_failed)", raised.exception.info.message)
+        self.assertNotIn(JOB, self.submitted())
+        job = self.snapshot()
+        self.assertTrue(any(url.endswith("images/a.jpg") for url in self.bucket))
+        self.assertEqual(self.site.status(job).state, JobState.SUCCEEDED)
+
+    def test_a_failed_op_brings_its_own_error_back_from_the_worker_once(self):
+        self.controller.outcome = "op_error"
+        job = self.snapshot()
+        self.assertEqual(self.site.status(job).state, JobState.FAILED)
+        self.assertEqual(result_of(self.site, job)["error"]["code"], "dataset")
+        self.site.status(job)
+        self.assertEqual(len(self.reports()), 1)
+
+    def test_a_job_that_left_no_report_fails_with_the_workers_error_and_log(self):
+        self.controller.outcome = "fail"
+        job = self.snapshot()
+        status = self.site.status(job)
+        self.assertEqual(status.state, JobState.FAILED)
+        self.assertIn("container_exit: exited 20 (exit code 20)", status.error)
+        self.assertFalse((self.site.outputs(job) / "result.json").exists())
+
+    def test_a_job_never_accepted_over_s3_then_submitted_on_shared_folders_forgets_its_transfers(self):
+        start_job = FakeController.start_job
+
+        async def losing_the_job(controller, project, job, **waits):
+            if job.container is not None:
+                raise ProviderError("lost", "The submission was lost")
+            return await start_job(controller, project, job, **waits)
+
+        with mock.patch.object(FakeController, "start_job", losing_the_job), self.assertRaises(ProviderError):
+            self.snapshot()
+        folder = self.directory / "compute" / "jobs" / JOB
+        self.assertTrue((folder / "transfers.json").is_file())
+        self.worker().answers, self.worker().instance_id = {}, "restarted"  # now it shares the folders
+        self.controller.outcome = "fail"
+        job = request("snapshot", location=str(self.dataset))
+        self.site.submit(job)
+        self.assertEqual(self.site.status(job).state, JobState.FAILED)
+        self.assertFalse((folder / "transfers.json").exists())
+        self.assertEqual(self.reports(), [])
+
+    def test_a_run_cancelled_while_the_worker_gets_the_files_submits_no_job(self):
+        self.site.open("plan-a", "r1")
+        self.controller.hold = True  # the delivery never ends
+        cancelled = SessionCancel(lambda: bool(self.deliveries()))  # once the worker is getting the files
+        with self.assertRaises(RunCancelled):
+            self.site.submit(request("snapshot", location=str(self.dataset)), cancelled)
+        self.assertEqual(len(self.deliveries()), 1)
+        self.assertNotIn(JOB, self.submitted())
+
+    def test_a_run_cancelled_while_the_gateway_uploads_keeps_what_it_uploaded(self):
+        self.site.open("plan-a", "r1")
+        checks = iter((False, False, True))  # the folder, the first upload, then cancelled
+        cancel = SessionCancel(lambda: next(checks))
+        with mock.patch("khai.harness.cv.gear_session.MAX_JOB_TRANSFERS", 1), self.assertRaises(RunCancelled):
+            self.site.submit(request("snapshot", location=str(self.dataset)), cancel)
+        record = json.loads((self.directory / "compute" / "objects.json").read_text())
+        self.assertEqual((len(record["uploaded"]), self.deliveries()), (1, []))
+
+    def test_the_report_of_a_job_whose_container_ended_opens_no_new_one(self):
+        self.controller.outcome = "op_error"
+        job = self.snapshot()
+        self.compute.call(lambda controller: controller.cancel_plan("plan-a"))
+        prepared = self.submitted("prepare_project")
+        status = self.site.status(job)
+        self.assertEqual(status.state, JobState.FAILED)
+        self.assertIn("container_exit", status.error)
+        self.assertEqual(self.submitted("prepare_project"), prepared)
+        self.assertFalse((self.site.outputs(job) / "result.json").exists())
+
+    def test_the_job_client_collects_the_outputs_of_a_job_over_s3_and_times_it_from_its_start(self):
+        defaults = load_cv_defaults()
+        defaults["execution"]["poll_s"] = 0.01
+        workspace = WorkspaceProviders(self.directory / "runner", defaults=defaults)
+        client = OperationClient(self.site, workspace, defaults)
+        submission = Submission(OperationScope("plan-a", 1, "default", Stage.PLANNING), "planning.probe")
+        bundle = workspace.artifacts.put_json({"rows": 3})
+        deliver = GearSite._deliver
+
+        def slowly(site, *args, **kwargs):
+            time.sleep(0.2)
+            return deliver(site, *args, **kwargs)
+
+        started = time.time()
+        with mock.patch.object(GearSite, "_deliver", slowly):
+            outcome = client.run(submission, Job(PAYLOAD, (bundle,)))
+        self.assertEqual(outcome.document(workspace.artifacts), {"reachable": True})
+        self.assertIn(f"{self.TRANSFERS}inputs/{bundle['sha256']}", self.bucket)
+        (intent,) = [json.loads(path.read_text()) for path in Path(workspace.work).rglob("*.json")]
+        self.assertGreaterEqual(intent["submitted_at"], started + 0.2)  # the files' time is not the Job's
 
 
 class OperationClientTests(ComputeBackendTestCase):

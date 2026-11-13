@@ -163,7 +163,7 @@ A Job can move objects before and after its container operation, or only move th
 - The channel is plaintext and unauthenticated. Anything that can reach the port can register as any worker, take a worker name away from a legitimate worker, or fill the connection limit. Expose it only on a trusted network.
 - A port that cannot be bound stops startup rather than running without the listener.
 - Worker side: a person prepares each worker machine by cloning the tao-khai repository onto it and running, from inside that checkout, `bash khai/integrations/compute/scripts/setup_worker.sh` with `KHAI_TARGET_ROOT`, `KHAI_HOST` and `KHAI_HOST_PORT` exported. The script installs the worker service on that machine from the checkout; this application does not provision workers remotely. **`KHAI_HOST` and `KHAI_HOST_PORT` on the worker must equal the address this application is reachable at and `KHAI_WORKER_LISTENER_PORT`.** This is the most common misconfiguration and nothing validates it at install time: a mismatched worker installs successfully and then reconnects in a loop without registering. See `.env.example` for the commands and the khai.integrations documentation for the installer's prerequisites.
-- Registering a worker does not start any work. Only the GPU smoke test below, run on request, sends execution requests to a registered worker.
+- Registering a worker does not start any work. Gear sessions and the GPU smoke test below, run on request, send execution requests to a registered worker.
 - The listener needs `websockets`, so `pyproject.toml` now requires `khai[compute]` (in the `apps` extra) and `uv.lock` carries it. Verified by building a fresh environment with `uv sync --locked --no-dev --extra apps` and starting `khai gateway serve` in it. In an environment that predates this change, reinstall or set `KHAI_WORKER_LISTENER_ENABLED=false`; otherwise startup fails with `missing_compute_dependency`.
 - Deployment: under OpenShell, `scripts/sandbox.sh` forwards `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (default `0.0.0.0:2333`) into the sandbox, so workers on this machine dial `127.0.0.1:2333` and workers on other machines dial `<this host's address>:2333`; the gateway forward stays on loopback. With Docker, `scripts/container.sh` uses the host network, so the listener binds that address on this machine directly. Open enrollment has no worker authentication, so restrict the port to trusted networks with a firewall.
 - The gateway installs no GPU operation code or dependencies: GPU operations run in the worker image and the host reads only the shared contracts in `khai.core`.
@@ -173,20 +173,71 @@ A Job can move objects before and after its container operation, or only move th
 Every gear-session Job runs in a compute Project on a registered worker, through ComputeController;
 the harness never starts a process for a Job. The khai-cv config's `data_gear.execution` names the
 images and which one each operation uses (khai.harness `cv/loop/session.py`). It may also name
-the worker (`worker_id`; default: the first to register) and the operation containers' `container_user`
-(`user[:group]`, able to write the Job folders) and `shm_size`. The gateway runs the gear sessions' Jobs
-through its worker listener when that section is present:
+the worker (`worker_id`; default: the first to register; set it once you have more than one worker),
+the operation containers' `container_user` (`user[:group]`, able to write the Job folders), `shm_size`
+and `transfers_url` (below). The gateway runs the gear sessions' Jobs through its worker listener when
+that section is present (khai.harness `cv/gear_session.py`, `GearSite`):
 
-- One Project (a long-lived container of one pinned image, started with `khai-op idle`) per plan
-  Project and image, prepared on its first Job, closed when the gear stage ends and cancelled when
-  the plan is stopped.
-- The worker runs on this machine: every Project mounts `<data_gear.root>/compute/jobs` read-write at
-  `/khai/jobs` and the site's data and models stores read-only at `/khai/data` and `/khai/models`;
-  inputs are hard-linked into the Job's folder and outputs are read where the Job wrote them. The
-  worker's `allowed_mount_roots` must cover those folders.
-- A remote worker (files through an S3 bucket) is not supported yet.
+- A gear session starts by opening one container of each configured image: one Project (a long-lived
+  container of one pinned image, started with `khai-op idle`) per plan Project and image, all prepared
+  at once and awaited until ready; the worker pulls the images it lacks. Each step then runs as a
+  `docker exec` in the container of its operation's image. The containers are closed when the gear
+  stage ends and cancelled when the plan is stopped. A worker keeps at most `KHAI_MAX_ACTIVE_PROJECTS`
+  containers open at once, every plan's and test's together (100 unless set when it is installed);
+  past that, a session fails with `worker_project_capacity`.
+- On a worker that shares the gateway's folders (mounts mode), every container mounts the same folders:
+  `<data_gear.root>/compute/jobs` read-write at `/khai/jobs` and the site's data and models stores
+  read-only at `/khai/data` and `/khai/models` (and research pack folders); inputs are hard-linked into
+  the Job's folder and outputs are read where the Job wrote them. The worker's `allowed_mount_roots`
+  (`KHAI_ALLOWED_MOUNT_ROOTS`, default `<KHAI_TARGET_ROOT>/data`) must cover those folders, so keep them
+  under the worker's target root.
+- Before it opens the containers, the gateway checks that the worker sees those folders as it does
+  (the mount check): it writes a new random token into a hidden `.khai-mount-check` file in each folder
+  and sends the worker only the paths (`worker.check_mounts`); the worker checks each path with its
+  launch policy, the check that admits Projects, and returns what it reads there. Every folder must be
+  writable by the gateway for this. When every token matches, the containers mount the folders as they
+  are. Otherwise, with `transfers_url` set (an object URL prefix such as `s3://<bucket>/<prefix>/`, on an
+  endpoint added with `khai storage endpoint add`, `--default` for `s3://` URLs), the gateway checks
+  that the worker can move objects there (the transfers check: a transfers-only Job downloads a probe
+  object the gateway uploaded; the object stays under `<transfers_url>khai-probe/`, a copy in the
+  worker's data directory, and a missing bucket is created).
+- A worker that passes the transfers check instead, such as one on another machine, gets the gear's
+  files through S3 (transfers mode). Its containers mount only the worker's data directory, at
+  `/khai/data`, where the worker saves each object at its key: `<transfers_url><path>` is
+  `/khai/data/<key of transfers_url><path>` in the containers. Before each Job:
+  - the gateway uploads the files the Job reads that the bucket lacks: its inputs by SHA-256 under
+    `inputs/`; each store or pack folder its request names under `trees/<digest>/`, by content, so the
+    Job sees exactly the files the folder has now; a single store file under `data/` or `models/`;
+  - transfers-only Jobs in the Job's container download those the worker lacks, at most 256 per Job;
+    a batch the worker cannot download is uploaded again and tried once more;
+  - `<data_gear.root>/compute/objects.json` records the files' SHA-256 and what the bucket and each
+    worker instance hold, so a file moves again only once it changed or the worker restarted.
 
-See the limits in khai.harness `cv/runner/operations.py` (`ComputeSite`) and [components](docs/components.md).
+  The Job downloads its `job.json` (`jobs/<job id>/`) before it runs. Once `khai-op` succeeded, the
+  same container packs the outputs folder into one gzip'd tar cut into parts of at most 1 GiB, which
+  the worker uploads (`jobs/<job id>/archive/`): a few objects however many files the outputs hold. The
+  gateway downloads the parts, checks each against what the worker reported uploading, and extracts
+  them. A failed op's `result.json` (its own error) comes back through one more transfers-only Job.
+  The gear images need `bash`, `tar`, `gzip` and GNU `split`.
+- A worker that gets the files neither way is refused: the session fails with `worker_files_unshared`
+  and a reason per folder (not shared, outside the worker's allowed mount roots, missing or unreadable
+  on the worker, or unwritable by the gateway) and the transfers check's outcome, for example "Worker
+  gpu-2 does not share the gear's folders with the gateway (...); it cannot move objects at
+  s3://bucket/khai/ (storage_endpoint_unknown)".
+- One check runs at a time. The way a worker gets the files is not checked again until it restarts (it
+  then registers with a new `instance_id`); a refused worker is checked again by the next session.
+- Limits of transfers mode:
+  - A dataset crosses the bucket more than once: to the worker for its snapshot, back to the gateway in
+    the snapshot's archive, then to the worker as Job inputs, once per worker instance. A changed folder
+    moves whole again, as a new tree.
+  - An archive takes its size in disk on the worker and on the gateway while it moves.
+  - Nothing is deleted from the bucket (use a lifecycle rule) or the worker's data directory.
+  - Every container mounts the worker's data directory read-write, so a Job could change files later
+    Jobs read; mounts mode mounts the stores read-only.
+  - The gateway keeps S3 endpoints in memory only: add the endpoint again after each gateway start.
+
+See [components](docs/harness/components.md) and the khai.integrations
+[worker commands](docs/integrations/README.md#how-a-worker-shares-files-with-the-host).
 
 ### Gear-session Jobs under OpenShell
 
@@ -218,7 +269,10 @@ machine and a PAS plan run from the sandboxed gateway:
    mount host folders.
 2. In `.env`, set `KHAI_SANDBOX_MOUNTS` to the folders the CV config, the site's stores and
    the gear sessions' folder (`data_gear.root`) live in (comma-separated absolute paths, `:ro` for read-only);
-   `scripts/sandbox.sh create` mounts each at its own path.
+   `scripts/sandbox.sh create` mounts each at its own path. Mount the stores, `data_gear.root` and
+   any research pack folder read-write: the gateway writes the mount check's file into each folder a
+   gear container mounts.
+   Keep them inside the worker's allowed mount roots, for example under `<KHAI_TARGET_ROOT>/data`.
 3. Use a copy of the sandbox policy that allows those folders (`filesystem_policy.read_write` or
    `read_only`) and runs the gateway as a user that can write them (`process.run_as_user` and
    `run_as_group`, numeric IDs allowed), and point `KHAI_SANDBOX_POLICY_FILE` at it.
@@ -228,51 +282,52 @@ machine and a PAS plan run from the sandboxed gateway:
 
 ## GPU smoke test
 
-A check of the whole host→worker path on real hardware, run on request through the gateway:
+A check of the gear sessions' path to a worker on real hardware, run on request through the gateway with
+the gear sessions' own code (khai.harness `GearSite`) and the khai-cv config's `data_gear.execution` and
+site stores (`KHAI_CV_CONFIG`; without one the test is refused with `gpu_smoke_needs_gear_site`):
 
 ```sh
-khai smoke-test gpu \
-  --s3-endpoint https://s3.example.com --s3-bucket my-bucket \
-  --s3-access-key-id <id> --s3-secret-access-key <secret> \
-  [--worker <worker id>] [--wait-seconds 60] [--s3-region ...] [--s3-addressing-style ...]
+khai smoke-test gpu [--model-uri ngc://<org>/[<team>/]<model>:<version>] \
+  [--worker <worker id>] [--wait-seconds 60] \
+  [--s3-endpoint https://s3.example.com --s3-bucket my-bucket \
+   --s3-access-key-id <id> --s3-secret-access-key <secret> [--s3-region ...] [--s3-addressing-style ...]]
 ```
 
 The CLI sends `POST /v1/smoke-tests/gpu` and prints each step as the gateway streams it. The gateway:
 
 1. Waits up to `--wait-seconds` (default 60, at most 3600) for the worker named by `--worker` to be registered, or for any worker without it (the first registered one is used).
-2. Prepares a GPU Project on that worker from `pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime`, pinned by digest (CUDA 12.8 also covers Blackwell GPUs). The worker pulls the image, about 4.5 GB the first time, and starts the container with every GPU and its own data directory mounted at `/khai/data` (`ContainerSpec.data_dir_mount`).
-3. Submits a Job that renders a 1536x1024 Mandelbrot PNG with PyTorch on CUDA into `/khai/data/khai-gpu-smoke/<run>/fractal.png`, and reports its state, exit code and output.
-4. Submits a transfer Job that uploads the PNG to `<endpoint>/<bucket>/khai-gpu-smoke/<run>/fractal.png`. The transfer names only that URL: the worker reads the file at the path its object key names in its data directory, which is where step 3 wrote it. The worker service, outside the container, computes the file's SHA-256, asks the gateway for a presigned PUT URL, uploads, and returns the SHA-256 and size in the Job result.
-5. Downloads the object with the gateway's own S3 client to `<KHAI_GPU_SMOKE_DIR>/downloads/<run>/fractal.png` and checks that its SHA-256 and size match what the worker uploaded.
-6. Closes the Project, or cancels it if any step failed or the run was cancelled.
+2. Downloads the model release `--model-uri` names into the site's models store, with the site's model sources (`stores.sources.ngc.api_key_env`, for example `NGC_API_KEY`). The default, `ngc://nvidia/tao/pretrained_classification:mobilenet_v2`, is one public 5 MB file.
+3. Checks how the worker gets the gear's files, as a gear session does (see [gear-session Jobs](#gear-session-jobs-on-a-worker)): the mount check, and on a worker that shares none of the folders the transfers check of `transfers_url`. It reports the mode, or each folder that is not shared.
+4. Opens a container of every gear image on that worker, as a gear session does; the worker pulls the images it lacks, which can take many minutes the first time.
+5. With `--s3-*`, checks the worker's transfers: the gateway uploads a probe object under `<endpoint>/<bucket>/khai-gpu-smoke/<run>/` with its own credentials, and a transfers-only Job in one of the containers downloads it with a presigned URL the gateway signs. The command first adds (or replaces) that endpoint's credentials in the gateway's endpoint map, so a `transfers_url` on that endpoint in its path-style form (`<endpoint>/<bucket>/<prefix>/`) needs no other endpoint.
+6. Runs `sha256sum` in each container on the downloaded file where the models store is mounted (`/khai/models/...`), or in transfers mode once the worker downloaded it (`/khai/data/<key of transfers_url>models/...`), and compares the result with the gateway's SHA-256.
+7. Writes six tiny PNG images into the data store (`<data store>/gpu-smoke/<run>/images/`) and has `khai-op` probe them as one gear Job of the image that runs `probe`, through the gear sessions' own Job client: its request, inputs and outputs move as a gear session's do (in transfers mode the folder goes to the worker as its content tree and `khai-op`'s outputs come back packed). The test checks that the probe found the six images.
+8. Renders a 1536x1024 Mandelbrot PNG with PyTorch on CUDA in the container of the image that trains (`operation_images.train`, else the default image) into the Job folders (`/khai/jobs/gpu-smoke/<run>/fractal.png`), and reads it there on the gateway (`<data_gear.root>/compute/jobs/gpu-smoke/<run>/fractal.png`). In transfers mode the worker uploads it to `<transfers_url>jobs/gpu-smoke/<run>/fractal.png` after the Job and the gateway downloads it.
+9. Closes the containers, or cancels them if any step failed or the run was cancelled. The probe Job runs in its own plan Project, one more container than the gear has images.
 
-Before step 1 the command adds (or replaces) the `--s3-*` endpoint's credentials in the gateway's endpoint map, so `khai storage endpoint add` is not needed for it.
+The command prints `passed: ...` and exits 0, or prints `error [<code>]: ...` and exits 1. Ctrl-C closes the stream, and the gateway then cancels the run and its containers (exit 130). The gateway logs every step with the prefix `GPU smoke test <run>:`. Nothing is retried.
 
-The command prints `passed: ...` and exits 0, or prints `error [<code>]: ...` and exits 1. Ctrl-C closes the stream, and the gateway then cancels the run and its Project (exit 130). The gateway logs every step with the prefix `GPU smoke test <run>:`. Nothing is retried.
-
-- The gateway needs no path on the worker. Each worker has its own data directory (`data_dir` in its `worker.json`; setup sets it to `<KHAI_TARGET_ROOT>/data` by default, or `KHAI_DATA_DIR`). A worker whose `worker.json` predates `data_dir` refuses the test until it is added or setup is re-run. The `--worker-data-root` flag and the request's `worker_data_root` field are gone.
 - One test runs at a time; another request gets 409 `smoke_test_in_progress`. Without the worker listener the route answers 409 `worker_listener_disabled`.
-- `KHAI_GPU_SMOKE_DIR` (gateway setting) is where the gateway keeps the Job and Project journals and downloaded images; default `~/.khai/gpu-smoke`, and `/var/lib/khai/gpu-smoke` in the image.
+- `KHAI_GPU_SMOKE_DIR` (gateway setting) is where the gateway keeps the test's Job and Project journals; default `~/.khai/gpu-smoke`, and `/var/lib/khai/gpu-smoke` in the image.
 - The stream sends a `: keepalive` comment every 15 s, so a long image pull does not trip the CLI's read timeout.
 - `KHAI_GPU_SMOKE_TEST` and `KHAI_GPU_SMOKE_WORKER_DATA_ROOT` are gone; the gateway refuses to start with them set (`retired_setting`).
 
 Limits:
-- **The secret stays on the gateway.** The S3 access key and secret travel in the request to the gateway (loopback) and stay in its memory; the worker only gets a presigned URL for the one object, over the plaintext worker channel. The secret is visible in the CLI's shell history and process list, so prefer a key limited to the test bucket.
-- **Host and workers upgrade together.** Transfer Jobs and object URL requests need worker messages at schema version 2; a worker running the previous version rejects every request. Transfers that named a worker path are no longer accepted, so a worker or gateway journal written before this change must be cleared. Workers no longer need the `s3` extra.
-- **Images stay on the worker.** Each run leaves its PNG under the worker's data directory and its object under `khai-gpu-smoke/` in the bucket; nothing deletes them.
+- **The secret stays on the gateway.** The S3 access key and secret travel in the request to the gateway (loopback) and stay in its memory; the worker only gets a presigned URL for the probe object, over the plaintext worker channel. The secret is visible in the CLI's shell history and process list, so prefer a key limited to the test bucket.
+- **Host and workers upgrade together.** The mount check needs worker messages at schema version 3; a worker running an earlier version rejects every request.
+- **Files stay.** Each run leaves its PNG in the Job folders, the model in the models store, a `.khai-mount-check` file in each gear folder and its probe object under `khai-gpu-smoke/` in the bucket (in transfers mode also the model and the PNG under `transfers_url` and in the worker's data directory); nothing deletes them.
 
 ### GPU smoke test in an OpenShell sandbox
 
-The previous, startup-flag version of this test was verified on OpenShell 0.1.6 (Docker driver, Linux) with the gateway in the sandbox and the worker running natively on the same machine. The on-demand version has not been run against a real sandbox or worker yet.
-
 1. Install OpenShell: `./onboarding.sh` offers it, or run `scripts/install_openshell.sh`. It pins the release and the SHA-256 of its installer, checks Docker, and on Linux pins the Docker compute driver in `~/.config/openshell/gateway.env`. The OpenShell gateway runs as a systemd **user** service: if your user manager started before your account joined the `docker` group (likely with lingering enabled), the service cannot reach Docker and the script tells you to run `sudo systemctl restart user@$(id -u).service`. `openshell status` must report `Connected`.
-2. The gateway downloads the image from S3 in step 5, so the sandbox policy must allow the endpoint you pass with `--s3-endpoint`. Uncomment the `s3_endpoint` rule in `deploy/openshell/policy.yaml` (or your `KHAI_SANDBOX_POLICY_FILE`), set `host`, `port` and `allowed_ips`, and apply it to the running sandbox with `openshell policy set --policy <file> <sandbox name>`. OpenShell refuses private (RFC 1918) addresses unless `allowed_ips` covers them. A blocked download fails the test with `gpu_smoke_storage_unavailable`.
-3. Stop any gateway running natively (it would hold the worker listener port), then run `./onboarding.sh` and choose OpenShell, or `scripts/sandbox.sh create` with an existing `.env`. Workers on this machine keep `KHAI_HOST=127.0.0.1`, `KHAI_HOST_PORT=2333`.
-4. Run `khai smoke-test gpu ...` on this machine.
+2. Set up the sandbox for [gear-session Jobs under OpenShell](#gear-session-jobs-under-openshell): the gear folders bind-mounted read-write at their own paths, `KHAI_CV_CONFIG`, `NGC_API_KEY`.
+3. With `--s3-*`, the gateway uploads the probe object from the sandbox, so the sandbox policy must allow that endpoint: uncomment the `s3_endpoint` rule in `deploy/openshell/policy.yaml` (or your `KHAI_SANDBOX_POLICY_FILE`), set `host`, `port` and `allowed_ips`, and apply it to the running sandbox with `openshell policy set --policy <file> <sandbox name>`. OpenShell refuses private (RFC 1918) addresses unless `allowed_ips` covers them.
+4. Stop any gateway running natively (it would hold the worker listener port), then run `./onboarding.sh` and choose OpenShell, or `scripts/sandbox.sh create` with an existing `.env`. Workers on this machine keep `KHAI_HOST=127.0.0.1`, `KHAI_HOST_PORT=2333`.
+5. Run `khai smoke-test gpu` on this machine.
 
 Observing it:
-- The CLI prints every step. `openshell sandbox connect <sandbox name>` also attaches to the gateway's console; detach with Ctrl-P Ctrl-Q. `openshell logs <sandbox name>` shows only OpenShell's own records, including the allowed S3 requests, not the gateway's output.
-- The downloaded image is at `/var/lib/khai/gpu-smoke/downloads/<run>/fractal.png` inside the sandbox. `openshell sandbox download` reads only the workspace, so copy it there first: `openshell sandbox exec <sandbox name> -- cp <that path> /sandbox/` and then `openshell sandbox download <sandbox name> /sandbox/fractal.png .`.
+- The CLI prints every step. `openshell sandbox connect <sandbox name>` also attaches to the gateway's console; detach with Ctrl-P Ctrl-Q. `openshell logs <sandbox name>` shows only OpenShell's own records, including the allowed requests, not the gateway's output.
+- The rendered image is in the gear's Job folders, a host folder the sandbox mounts at the same path.
 - `scripts/sandbox.sh` passes every gateway setting with `--env`, which OpenShell intends for non-secret values; the model key ends up in the sandbox definition. Moving it to an OpenShell provider is not done yet.
 
 ## Optional document knowledge

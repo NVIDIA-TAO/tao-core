@@ -27,9 +27,9 @@ runner (``DataGearSessions``, ``ModelGearSessions``). Production needs ``data_ge
 
 ``root`` holds both gears' sessions, the runner workspace (its artifact cache holds the site's
 checkpoints and every model the gears produce); ``execution`` names the images the Jobs run in, on a
-worker through ComputeController (``GearExecution``); ``gpus`` (optional) is how many GPUs
-the Jobs can use: a teacher whose training asks for more (``train.num_gpus`` or a ``train.gpu_ids``
-entry) is refused before any Job runs.
+worker through ComputeController (``GearExecution``: a gear session opens a container of each); ``gpus``
+(optional) is how many GPUs the Jobs can use: a teacher whose training asks for more (``train.num_gpus``
+or a ``train.gpu_ids`` entry) is refused before any Job runs.
 
 ``decision_overdue_seconds`` (optional, default ``DECISION_OVERDUE_SECONDS``) is how long a plan
 may wait for the plan supervisor's decision after a gear stage ended before the user is told.
@@ -63,7 +63,6 @@ from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import STAGES
 from khai.harness.cv.registries.bindings import BindingCatalog, register_external_packs
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
-from khai.harness.cv.runner.operations import ComputeSite
 from khai.harness.cv.schema import read_json, require_schema
 from khai.harness.cv.stores import STORES_SCHEMA, ContainerPaths, Stores
 from khai.harness.cv.targets import Gear
@@ -74,11 +73,13 @@ PRODUCTION_DOMAIN = "production"
 PRODUCTION_STAGES = {Gear.DATA: DATA_GEAR_STEPS, Gear.MODEL: MODEL_GEAR_STEPS}
 
 # ``data_gear.execution``: how the gear Jobs run on a worker through ComputeController: the images and
-# which one each operation uses, the worker (None: the first to register) and the containers' user and
-# /dev/shm size. Job folders and the controller's journals are under ``<data_gear.root>/compute``.
+# which one each operation uses, the worker (None: the first to register), the containers' user and
+# /dev/shm size, and the S3 location a worker that shares no folders with the gateway is checked
+# against. Job folders and the controller's journals are under ``<data_gear.root>/compute``.
 COMPUTE_FOLDER = "compute"
 IMAGE_KEY = {"type": "string", "pattern": r"^[a-z][a-z0-9_]{0,63}$"}
 PINNED_IMAGE = {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$"}
+OBJECT_PREFIX = {"type": "string", "pattern": r"^(s3|https?)://[^\s?#@]+/$"}  # an object URL prefix
 
 EXECUTION_SCHEMA = {
     "type": "object",
@@ -100,6 +101,7 @@ EXECUTION_SCHEMA = {
         "worker_id": {"type": "string", "minLength": 1},
         "container_user": {"type": "string", "pattern": r"^[\w][\w.-]*(:[\w][\w.-]*)?$"},  # user[:group]
         "shm_size": {"type": "string", "pattern": r"^[1-9][0-9]*[bkmgBKMG]?$"},
+        "transfers_url": OBJECT_PREFIX,
     },
 }
 
@@ -108,7 +110,9 @@ EXECUTION_SCHEMA = {
 class GearExecution:
     """The gear Jobs' ``images`` by key, the ``default_image`` and per-operation overrides, the
     ``worker_id`` (None: the first to register), the containers' ``container_user`` and ``shm_size``
-    (None: the image's, Docker's), and the ``root`` folder of the Job folders and journals."""
+    (None: the image's, Docker's), the ``root`` folder of the Job folders and journals, and the
+    ``transfers_url`` (an object URL prefix, ``s3://<bucket>/<prefix>/``) a worker that shares no
+    folders with the gateway is checked against (None: no such check)."""
 
     images: Mapping[str, str]
     default_image: str
@@ -117,6 +121,7 @@ class GearExecution:
     container_user: str | None = None
     shm_size: str | None = None
     root: Path = Path(COMPUTE_FOLDER)
+    transfers_url: str | None = None
 
     def key_for(self, operation: str) -> str:
         """The image key of ``operation``: its override, else the default."""
@@ -147,6 +152,7 @@ def gear_execution(section: Mapping[str, Any], root: Path = Path(COMPUTE_FOLDER)
         section.get("container_user"),
         section.get("shm_size"),
         root,
+        section.get("transfers_url"),
     )
 
 
@@ -295,6 +301,39 @@ def model_catalog(config_path: Path) -> CvModelCatalog:
     return CvModelCatalog(load_site(SessionConfig.load(config_path).site))
 
 
+def gear_site(config: SessionConfig, context: CvContext, compute: Any, model_store: Any = None) -> GearSite:
+    """The site the gear sessions of ``config`` run on: its Jobs on ``compute`` (the composition root's
+    ``RegisteredCompute``), mounting the site's stores; ``model_store``: the composition root's models
+    store factory. ``invalid_config`` without the ``data_gear`` section, ``compute_backend_unavailable``
+    without ``compute``, ``compute_mounts_need_stores`` when the site declares no stores.
+    """
+    if config.data_gear_root is None or config.gear_execution is None:
+        raise ValidationError("invalid_config", "The production domain needs the data_gear section", {})
+    if compute is None:
+        raise ValidationError(
+            "compute_backend_unavailable",
+            "Gear Jobs run only through ComputeController: run the plans in the gateway with its"
+            " worker listener enabled",
+        )
+    if context.stores is None:
+        raise ValidationError(
+            "compute_mounts_need_stores",
+            "Gear Jobs mount the site's stores: declare stores in the khai-cv site file",
+        )
+    packs = tuple(context.host(key).binding.pack for key in context.bindings)
+    paths = ContainerPaths.of(context.stores, context.defaults["packs"]["container"]["roots"], packs)
+    store = model_store(context.stores.models, context.stores.sources) if model_store else None
+    return GearSite(
+        context,
+        config.data_gear_root,
+        compute=compute,
+        execution=config.gear_execution,
+        paths=paths,
+        gpus=config.gpus,
+        model_store=store,
+    )
+
+
 def _backends(
     config: SessionConfig,
     context: CvContext,
@@ -303,28 +342,7 @@ def _backends(
 ) -> tuple[ExecutionPort, ExecutionPort]:
     """Data Gear and Model Gear backends: the gear sessions in production, else scripted."""
     if config.domain == PRODUCTION_DOMAIN:
-        if config.data_gear_root is None or config.gear_execution is None:
-            raise ValidationError(
-                "invalid_config", "The production domain needs the data_gear section", {}
-            )
-        paths = store = None
-        if context.stores is not None:
-            packs = tuple(context.host(key).binding.pack for key in context.bindings)
-            paths = ContainerPaths.of(context.stores, context.defaults["packs"]["container"]["roots"], packs)
-            store = model_store(context.stores.models, context.stores.sources) if model_store else None
-        if compute is None:
-            raise ValidationError(
-                "compute_backend_unavailable",
-                "Gear Jobs run only through ComputeController: run the plans in the gateway with its"
-                " worker listener enabled",
-            )
-        if paths is None:
-            raise ValidationError(
-                "compute_mounts_need_stores",
-                "Gear Jobs mount the site's stores: declare stores in the khai-cv site file",
-            )
-        jobs = ComputeSite(compute, config.gear_execution, paths)
-        site = GearSite(context, config.data_gear_root, jobs, config.gpus, store)
+        site = gear_site(config, context, compute, model_store)
         return DataGearSessions(site), ModelGearSessions(site)
     scenario: Mapping[str, Any] = read_json(config.scenario, "scenario")
     config.backend_state.mkdir(parents=True, exist_ok=True)

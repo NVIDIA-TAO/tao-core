@@ -29,6 +29,7 @@ from khai.core.contracts.jobs import (
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.workers import MOUNT_CHECK_FILE
 from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.projects import project_identity
 from khai.integrations.compute.workers.entrypoint import ExecutionWorker
@@ -638,8 +639,8 @@ def test_foreign_scope_target_and_container_are_rejected_before_side_effects(tmp
 
 def test_capacity_and_exclusive_worker_lock_are_explicit(tmp_path, project):
     runtime = FakeRuntime()
-    first = worker(tmp_path, project, runtime)
-    second = worker(tmp_path, project, runtime)
+    first = worker(tmp_path, project, runtime, max_active_projects=1)
+    second = worker(tmp_path, project, runtime, max_active_projects=1)
 
     async def scenario():
         await first.start()
@@ -1883,7 +1884,7 @@ def test_cancelled_pull_retains_capacity_and_shutdown_never_waits_for_registry(t
             self.finished.set()
 
     runtime = BlockedPull()
-    executor = worker(tmp_path, project, runtime)
+    executor = worker(tmp_path, project, runtime, max_active_projects=1)
 
     async def scenario():
         await executor.start()
@@ -2986,3 +2987,84 @@ def test_post_transfers_never_start_after_a_worker_restart(tmp_path, project):
     assert running.state is JobState.RUNNING
     assert (final.state, final.error.code) == (JobState.UNKNOWN, "job_transfer_uncertain")
     assert (len(first.phases), second.phases) == (1, [])
+
+
+def test_mount_check_reads_each_token_where_a_project_could_mount_it(tmp_path, project):
+    """A token is read only from a source the launch policy admits; nothing else is touched."""
+    runtime = FakeRuntime()
+    executor = worker(tmp_path, project, runtime)
+    shared, empty, linked = (tmp_path / name for name in ("shared", "empty", "linked"))
+    for folder in (shared, empty, linked):
+        folder.mkdir()
+    (shared / MOUNT_CHECK_FILE).write_text("a" * 64)
+    (tmp_path / "token-elsewhere").write_text("b" * 64)
+    (linked / MOUNT_CHECK_FILE).symlink_to(tmp_path / "token-elsewhere")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    (outside / MOUNT_CHECK_FILE).write_text("c" * 64)
+    sources = {
+        "shared": shared,
+        "empty": empty,
+        "linked": linked,
+        "outside": outside,
+        "missing": tmp_path / "missing",
+    }
+    mounts = tuple(BindMount(source=str(path), target=f"/khai/{name}") for name, path in sources.items())
+    checked = replace(project, container=replace(project.container, mounts=mounts))
+
+    async def scenario():
+        await executor.start()
+        try:
+            return await executor.check_mounts(checked)
+        finally:
+            await executor.shutdown()
+
+    tokens, errors = asyncio.run(scenario())
+    assert tokens == {str(shared): "a" * 64}
+    assert errors == {
+        str(empty): "mount_token_missing",
+        str(linked): "mount_token_unreadable",
+        str(outside): "mount_source_not_allowed",
+        str(tmp_path / "missing"): "mount_source_unavailable",
+    }
+    assert runtime.calls == [("close", None)]  # the shutdown's only: no container was touched
+    assert not executor.projects.entries()
+
+
+def test_mount_check_belongs_to_the_worker_binding_and_a_started_worker(tmp_path, project):
+    executor = worker(tmp_path, project, FakeRuntime())
+    mounts = (BindMount(source=str(tmp_path), target="/khai/jobs"),)
+    checked = replace(project, container=replace(project.container, mounts=mounts))
+
+    async def scenario():
+        with pytest.raises(ProviderError) as unavailable:
+            await executor.check_mounts(checked)
+        assert unavailable.value.code == "worker_unavailable"
+        await executor.start()
+        try:
+            with pytest.raises(ValidationError) as foreign:
+                await executor.check_mounts(replace(checked, key=replace(project.key, target_id="other")))
+            assert foreign.value.code == "worker_scope_mismatch"
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_mount_check_never_waits_on_a_fifo_planted_as_the_check_file(tmp_path, project):
+    """A container may plant a FIFO in a folder it mounts read-write; the worker must not block on it."""
+    folder = tmp_path / "jobs"
+    folder.mkdir()
+    os.mkfifo(folder / MOUNT_CHECK_FILE)
+    executor = worker(tmp_path, project, FakeRuntime())
+    mounts = (BindMount(source=str(folder), target="/khai/jobs", read_only=False),)
+    checked = replace(project, container=replace(project.container, mounts=mounts))
+
+    async def scenario():
+        await executor.start()
+        try:
+            return await asyncio.wait_for(executor.check_mounts(checked), 5)
+        finally:
+            await executor.shutdown()
+
+    assert asyncio.run(scenario()) == ({}, {str(folder): "mount_token_unreadable"})

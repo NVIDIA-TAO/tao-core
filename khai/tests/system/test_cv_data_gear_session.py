@@ -24,7 +24,7 @@ from cv_support import (
 from khai.core.cv.container import JobState
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions
-from khai.harness.cv.gear_session import RUNNER_DIR, SESSIONS_DIR, GearSite
+from khai.harness.cv.gear_session import RUNNER_DIR, SESSIONS_DIR
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.runner import default_models
@@ -60,8 +60,7 @@ class DataGearSessionTests(unittest.TestCase):
             "checkpoint": self.checkpoint,
         }
         context = CvContext(BindingCatalog(default_models(), [binding], defaults=defaults), defaults=defaults)
-        site = ComputeJobs(root).site
-        self.sessions = DataGearSessions(GearSite(context, site_root, site))
+        self.sessions = DataGearSessions(ComputeJobs(root).new_site(context, site_root))
 
     def tearDown(self):
         self.directory.cleanup()

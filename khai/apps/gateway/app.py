@@ -122,7 +122,7 @@ def create_app(
     from pydantic import BaseModel
     from starlette.exceptions import HTTPException as StarletteHTTPException
 
-    from khai.apps.host.gpu_smoke import DEFAULT_WAIT_SECONDS, GpuSmokeRequest
+    from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS, GpuSmokeRequest
 
     def respond(envelope: dict[str, Any]) -> JSONResponse:
         return JSONResponse(status_code=envelope["status"], content=envelope["body"])
@@ -146,7 +146,8 @@ def create_app(
         default: bool = False
 
     class GpuSmokeBody(BaseModel):
-        s3: S3Body
+        s3: S3Body | None = None
+        model_uri: str = DEFAULT_MODEL_URI
         worker_id: str | None = None
         wait_seconds: float = DEFAULT_WAIT_SECONDS
 
@@ -304,7 +305,8 @@ def create_app(
             )
         run = gpu_smoke.start(
             GpuSmokeRequest(
-                storage=s3_config(body.s3.model_dump()),
+                model_uri=body.model_uri,
+                storage=s3_config(body.s3.model_dump()) if body.s3 is not None else None,
                 worker_id=body.worker_id,
                 wait_seconds=body.wait_seconds,
             )

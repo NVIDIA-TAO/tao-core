@@ -526,7 +526,7 @@ class RetrySubmissionTests(RuntimeControlTests):
         root = self.root
 
         class Jobs:
-            def submit(self, request):
+            def submit(self, request, control=None):
                 submitted.append(job_id(request))
 
             def status(self, request):
@@ -575,7 +575,7 @@ class AbandonedCancelTests(RuntimeControlTests):
         root = self.root
 
         class Jobs:
-            def submit(self, request):
+            def submit(self, request, control=None):
                 jobs.setdefault(request["job"], JobStatus(JobState.RUNNING))
 
             def status(self, request):

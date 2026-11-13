@@ -810,6 +810,21 @@ def test_a_data_directory_outside_the_mount_roots_is_refused(data_dir):
     assert "KHAI_DATA_DIR" in error.value.info.message
 
 
+def test_the_project_capacity_reaches_the_worker_and_keeps_its_default_when_unset(tmp_path):
+    """A gear session opens one Project per image, so its worker needs more than one."""
+    assert "max_active_projects" not in worker_document(ENV, hostname="h")
+    document = worker_document({**ENV, "KHAI_MAX_ACTIVE_PROJECTS": " 4 "}, hostname="h")
+    assert document["max_active_projects"] == 4
+    assert load_configuration(write(tmp_path / "worker.json", document)).max_active_projects == 4
+
+
+@pytest.mark.parametrize("capacity", ["0", "1001", "two", "1.5"])
+def test_an_unusable_project_capacity_is_refused_by_name(capacity):
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, "KHAI_MAX_ACTIVE_PROJECTS": capacity}, hostname="h")
+    assert "KHAI_MAX_ACTIVE_PROJECTS" in error.value.info.message
+
+
 @pytest.mark.parametrize("root", ["/opt/khai-worker", "/opt"])
 def test_a_mount_root_may_not_contain_the_workers_own_install_tree(root):
     """Otherwise an agent-requested container could rewrite the worker's venv and configuration."""

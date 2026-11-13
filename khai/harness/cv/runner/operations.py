@@ -31,61 +31,42 @@ model operations, the model gear's pack-backed work); ``DatasetOperations`` are 
 data through. Each Job carries the decision values its work uses, resolved here from the
 client's defaults (``khai.core.cv.resolved``): the worker decides nothing from its own.
 
-Every Job runs on a GPU worker through ComputeController (``ComputeSite``, over the gateway's injected
-compute, khai.integrations ``RegisteredCompute``): the client never starts a process.
+Every Job runs on a GPU worker through ComputeController, in a container of the gear site
+(``gear_session.GearSite``, over the gateway's injected khai.integrations ``RegisteredCompute``): the
+client never starts a process.
 """
 
 import hashlib
 import json
-import os
 import re
-import shutil
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from khai.core.contracts.callbacks import ExecutionRef
-from khai.core.contracts.compute_projects import ProjectKey, ProjectSpec
-from khai.core.contracts.jobs import BindMount, ContainerSpec, JobKey, JobSpec, ResourceRequirements
-from khai.core.contracts.jobs import JobState as ComputeState
 from khai.core.cv.container import (
-    ENTRYPOINT,
-    IMAGE_DIGEST_ENV,
-    INPUTS_DIR,
-    JOB_FILE,
     MANIFEST_FILE,
-    OUTPUTS_DIR,
     RESULT_FILE,
-    Exit,
     JobRequest,
     JobState,
     JobStatus,
-    Root,
     Stage,
     execution_project_id,
 )
-from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.payloads import OPERATION_TYPE
 from khai.core.cv.resolved import DATASETS, Uses, resolve, with_values
 from khai.core.cv.schema import CONTRACT_VERSION
 from khai.core.cv.schema.packs import IMAGES_DIR, LABEL_MAP_FILE, PackJob, PackResult
 from khai.core.cv.validation import atomic_json, canonical_json, digest
 from khai.core.cv.vocab import ErrorCode, IdPrefix, Operation, StopCause
-from khai.core.errors import ConflictError, ErrorCategory, ErrorInfo, KhaiError
+from khai.core.errors import ErrorCategory, ErrorInfo, KhaiError
 from khai.harness.cv.errors import RunCancelled
 from khai.harness.cv.ids import new_id
-from khai.harness.cv.stores import ContainerPaths
 
 OPERATIONS_DIR = "operations"  # work/<run_id>/operations/<sha256(key)>.json: submission intents
 COMPONENT_OPTION, REQUEST_OPTION = "component", "request"  # PackJob.options of a component Job
 JOB_ID_DIGITS = 32  # hex digits of the key that name a Job
-JOBS_DIR = "jobs"  # <compute state_dir>/jobs/<job id>: the Job folders, mounted at the jobs root
-IDLE_ARGV = (ENTRYPOINT, "idle")  # a compute Project's container waits for its Jobs
-LOG_LINES, LOG_BYTES = 40, 16384  # the log read back for a failed Job
-CALL_SECONDS = 120.0  # one controller call, beyond a Job start's own waits
-UNCERTAIN = "uncertain"  # the controller cannot say whether it accepted a Job
 
 # A failed Job's error ends with the last lines of its output (its traceback), bounded.
 LOG_TAIL_LINES = 12
@@ -209,197 +190,15 @@ def _category(value: Any) -> ErrorCategory:
         return ErrorCategory.INTERNAL
 
 
-_COMPUTE_STATES = {
-    ComputeState.SUBMITTED: JobState.QUEUED,
-    ComputeState.STARTING: JobState.QUEUED,
-    ComputeState.RUNNING: JobState.RUNNING,
-    ComputeState.UNKNOWN: JobState.RUNNING,  # uncertain: not terminal, the client keeps waiting
-    ComputeState.SUCCEEDED: JobState.SUCCEEDED,
-    ComputeState.FAILED: JobState.FAILED,
-    ComputeState.CANCELLED: JobState.CANCELLED,
-}
-
-
-class ComputeSite:
-    """One site's Jobs on the worker, each known by its request (``job.json``).
-
-    The Jobs of one plan Project (``r<revision>`` or its final benchmark) using one image share the
-    compute Project ``<project_id>.<image key>`` (a container running ``khai-op idle``; ComputeController
-    runs them in its open generation). The controller's journals are the only record: a Job's
-    submission key is its id, and a Job the controller accepted, or cannot say, is never submitted
-    again. The worker runs on this machine: ``<data_gear.root>/compute/jobs`` is mounted read-write at
-    the ``jobs`` root and the stores read-only (``paths``); inputs are hard-linked (copied across
-    filesystems) and ``job.json`` gets container paths. ``cancel`` cancels the Job's Project (no
-    Job-only cancel).
-    """
-
-    def __init__(self, compute: Any, execution: Any, paths: ContainerPaths) -> None:
-        self.compute, self.execution, self.paths = compute, execution, paths
-        self.jobs = execution.root / JOBS_DIR
-        self.jobs.mkdir(parents=True, exist_ok=True)
-        roots = load_cv_defaults()["packs"]["container"]["roots"]
-        self.jobs_root = PurePosixPath(roots[Root.JOBS.value])
-        self.mounts = (
-            BindMount(source=str(self.jobs), target=str(self.jobs_root), read_only=False),
-            *paths.mounts,
-        )
-
-    def folder(self, request: Mapping[str, Any]) -> Path:
-        return self.jobs / job_id(request)
-
-    def outputs(self, request: Mapping[str, Any]) -> Path:
-        """The Job's ``outputs/`` on this host (empty when the Job wrote none)."""
-        return self.folder(request) / OUTPUTS_DIR
-
-    def command(self, inside: PurePosixPath) -> tuple[str, ...]:
-        """The Job's ``khai-op run`` argv; ``inside``: its folder in the container."""
-        files = (("--job", JOB_FILE), ("--inputs", INPUTS_DIR), ("--outputs", OUTPUTS_DIR))
-        return (ENTRYPOINT, "run", *(arg for flag, name in files for arg in (flag, str(inside / name))))
-
-    def stage(self, request: Mapping[str, Any], files: Mapping[str, Path]) -> None:
-        """Each ``sha256 -> file`` as the Job's ``inputs/<sha256>``: a hard link, or a copy across
-        filesystems."""
-        inputs = self.folder(request) / INPUTS_DIR
-        inputs.mkdir(parents=True, exist_ok=True)
-        for sha256, source in files.items():
-            target = inputs / sha256
-            if target.exists():
-                continue
-            try:
-                os.link(source, target)
-            except OSError:
-                temporary = target.with_name(f"{sha256}.tmp")
-                shutil.copyfile(source, temporary)
-                temporary.replace(target)
-
-    def submit(self, request: Mapping[str, Any]) -> None:
-        """Start the Job in its image's Project; a Job the controller already has, or cannot say, is
-        left alone."""
-        if self.compute.call(lambda controller: self._find(controller, request)) is not None:
-            return
-        folder = self.folder(request)
-        (folder / OUTPUTS_DIR).mkdir(parents=True, exist_ok=True)
-        (folder / INPUTS_DIR).mkdir(exist_ok=True)
-        atomic_json(folder / JOB_FILE, self.paths.translate(dict(request)))
-        argv, timings = self.command(self.jobs_root / folder.name), self.compute.timings
-
-        def start(controller: Any) -> Awaitable[Any]:
-            project, job = self._specs(controller, request, argv)
-            return controller.start_job(
-                project,
-                job,
-                ready_seconds=timings.project_ready_seconds,
-                submit_seconds=timings.submit_seconds,
-                poll_seconds=timings.poll_seconds,
-            )
-
-        self.compute.call(start, timings.project_ready_seconds + timings.submit_seconds + CALL_SECONDS)
-
-    def status(self, request: Mapping[str, Any]) -> JobStatus | None:
-        """The Job's state; ``None`` when the controller never accepted it."""
-
-        async def snapshot(controller: Any) -> Any:
-            handle = await self._find(controller, request)
-            return handle if handle in (None, UNCERTAIN) else (handle, await controller.get(handle))
-
-        found = self.compute.call(snapshot)
-        if found is None:
-            return None
-        if found == UNCERTAIN:
-            return JobStatus(JobState.RUNNING)  # reconcile, never resubmit
-        handle, snapshot_ = found
-        if snapshot_.state is ComputeState.FAILED and snapshot_.exit_code == Exit.CANCELLED:
-            state = JobState.CANCELLED  # khai-op's cancelled exit
-        else:
-            state = _COMPUTE_STATES[snapshot_.state]
-        if state is JobState.SUCCEEDED:
-            return JobStatus(state, None, self._gpu_seconds(request))
-        if state is JobState.FAILED:
-            return JobStatus(state, self._failure(handle, snapshot_))
-        return JobStatus(state, "cancelled" if state is JobState.CANCELLED else None)
-
-    def cancel(self, request: Mapping[str, Any]) -> None:
-        """Cancel the Job's Project (no single-Job cancel); confirmed only by ``status``."""
-        self.compute.call(
-            lambda controller: controller.cancel_generations(
-                self._specs(controller, request, IDLE_ARGV)[0].key
-            )
-        )
-
-    async def _find(self, controller: Any, request: Mapping[str, Any]) -> Any:
-        """The accepted Job's handle, ``UNCERTAIN``, or None when the controller never accepted it."""
-        job = self._specs(controller, request, IDLE_ARGV)[1]
-        try:
-            return await controller.find_job(job.key, job.submission_key)
-        except ConflictError as error:
-            if error.code != "job_submission_unknown":
-                raise
-            return UNCERTAIN
-
-    def _specs(
-        self, controller: Any, request: Mapping[str, Any], argv: tuple[str, ...]
-    ) -> tuple[ProjectSpec, JobSpec]:
-        """The Job's base Project (its image's, running ``khai-op idle``) and the Job running ``argv``."""
-        image_key = self.execution.key_for(request["operation"])
-        image = self.execution.images[image_key]
-        scope, target = controller.scope, next(iter(controller.plugins))
-        project_id = f"{request['project_id']}.{image_key}"
-        project = ProjectSpec(
-            key=ProjectKey(scope=scope, target_id=target, plan_id=request["plan_id"], project_id=project_id),
-            container=self._container(image, IDLE_ARGV),
-        )
-        name = job_id(request)
-        execution = ExecutionRef(
-            plan_id=request["plan_id"], project_id=project_id, run_id=request["run_id"], job_id=name
-        )
-        job = JobSpec(
-            key=JobKey(scope=scope, target_id=target, execution=execution),
-            submission_key=name,
-            container=self._container(image, argv),
-        )
-        return project, job
-
-    def _container(self, image: str, argv: tuple[str, ...]) -> ContainerSpec:
-        """The pinned image with the mounts, every GPU and the configured Docker options."""
-        return ContainerSpec(
-            image=image,
-            argv=argv,
-            environment={IMAGE_DIGEST_ENV: image.rsplit("@", 1)[1]},
-            mounts=self.mounts,
-            resources=ResourceRequirements(gpu_devices=("all",)),
-            docker_options=self.execution.docker_options(),
-        )
-
-    def _failure(self, handle: Any, snapshot: Any) -> str:
-        """The controller's error and the last lines of the Job's log, secret-looking values masked."""
-        error = snapshot.error
-        reason = f"{error.code}: {error.message}" if error is not None else "no error reported"
-        exit_code = "" if snapshot.exit_code is None else f" (exit code {snapshot.exit_code})"
-        try:
-            logs = self.compute.call(
-                lambda controller: controller.logs(handle, tail=LOG_LINES, max_bytes=LOG_BYTES)
-            )
-            tail = masked_tail(logs.text)
-        except KhaiError as unread:
-            tail = f"its log could not be read ({unread.code})"
-        return f"{reason}{exit_code}" + (f"; its last output: {tail}" if tail else "")
-
-    def _gpu_seconds(self, request: Mapping[str, Any]) -> float:
-        """``usage.gpu_seconds`` of ``result.json``; 0 when it reports none."""
-        path = self.outputs(request) / RESULT_FILE
-        result = json.loads(path.read_text()) if path.is_file() else {}
-        return float((result.get("usage") or {}).get("gpu_seconds") or 0.0)
-
-
 class OperationClient:
-    """Runs Jobs on ``compute`` (a ``ComputeSite``) for the runner and staging, over the runner's
-    ``workspace`` (``runner.workspace.WorkspaceProviders``): its ``artifacts`` cache (inputs are read
-    from it, outputs copied into it) and its ``work`` directory (submission intents). ``defaults``: the
-    CV defaults the composition root loaded (``execution.poll_s`` / ``timeout_s``, ``runner.engine``
-    cancel grace); the shipped ones if omitted.
+    """Runs Jobs on ``compute`` (the gear site, ``gear_session.GearSite``: it stages, submits, observes
+    and cancels each Job on the worker) for the runner and staging, over the runner's ``workspace``
+    (``runner.workspace.WorkspaceProviders``): its ``artifacts`` cache (inputs are read from it, outputs
+    copied into it) and its ``work`` directory (submission intents). ``defaults``: the CV defaults the
+    composition root loaded (``execution.poll_s`` / ``timeout_s``, ``runner.engine`` cancel grace).
     """
 
-    def __init__(self, compute: ComputeSite | None, workspace: Any, defaults: Mapping[str, Any]) -> None:
+    def __init__(self, compute: Any, workspace: Any, defaults: Mapping[str, Any]) -> None:
         self.compute, self.cache, self.work = compute, workspace.artifacts, Path(workspace.work).resolve()
         self.defaults = defaults
 
@@ -408,7 +207,7 @@ class OperationClient:
         request, staged = self._attempt(submission, job)
         if submission.control is not None and not _key_file(self.work, request).is_file():
             submission.control.check_cancelled()  # a cancelled run submits no new Job
-        self._handle(request, staged)
+        self._handle(request, staged, submission.control)
         record = json.loads(_key_file(self.work, request).read_text())
         status = self._wait(request, submission.control, job.timeout_s, record.get("submitted_at"))
         self._record_usage(request, status)
@@ -496,10 +295,10 @@ class OperationClient:
             },
         )
 
-    def _handle(self, request: Mapping[str, Any], staged: Mapping[str, Path]) -> None:
+    def _handle(self, request: Mapping[str, Any], staged: Mapping[str, Path], control: Any = None) -> None:
         """The Job of ``request``: re-attached when a submission was intended before and the
         controller knows it, else submitted after the intent is persisted and its inputs staged (a
-        repeated Job id is the same Job).
+        repeated Job id is the same Job; ``control``: the run's cancel, which a long submission checks).
         """
         path = _key_file(self.work, request)
         if path.is_file() and self.compute.status(request) is not None:
@@ -514,7 +313,9 @@ class OperationClient:
             },
         )
         self.compute.stage(request, staged)
-        self.compute.submit(request)
+        self.compute.submit(request, control)
+        # The Job's timeout counts from here, not from the files a worker got for it before it ran.
+        atomic_json(path, {**json.loads(path.read_text()), "submitted_at": time.time()})
 
     def jobs(self, run_id: str, step_id: str) -> list[dict[str, Any]]:
         """The requests the step's submission records hold (every attempt's Job)."""
@@ -916,7 +717,6 @@ __all__ = [
     "OperationClient",
     "OperationComponent",
     "OperationFailed",
-    "ComputeSite",
     "OperationScope",
     "Outcome",
     "RevisionOperations",

@@ -906,6 +906,11 @@ compute = [
     { name = "requests" },
     { name = "websockets" },
 ]
+op = [
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
 openai = [
     { name = "httpx" },
 ]
@@ -940,6 +945,9 @@ test = [
     { name = "boto3" },
     { name = "httpx" },
     { name = "jinja2" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pydantic" },
     { name = "pypdf" },
     { name = "pytest" },
@@ -977,6 +985,8 @@ requires-dist = [
     { name = "khai", extras = ["rag-index"], marker = "extra == 'rag-endpoint'" },
     { name = "khai", extras = ["rag-index"], marker = "extra == 'rag-local'" },
     { name = "khai", extras = ["s3"], marker = "extra == 'rag-storage'" },
+    { name = "numpy", marker = "extra == 'op'", specifier = ">=1.26,<3" },
+    { name = "numpy", marker = "extra == 'test'", specifier = ">=1.26,<3" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pydantic", marker = "extra == 'compute'", specifier = ">=2.11,<3" },
     { name = "pydantic", marker = "extra == 'test'", specifier = ">=2.11,<3" },
@@ -998,7 +1008,7 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'compute'", specifier = ">=16,<17" },
     { name = "websockets", marker = "extra == 'test'", specifier = ">=16,<17" },
 ]
-provides-extras = ["compute", "openai", "s3", "tokenizer", "rag-index", "rag", "rag-local", "rag-endpoint", "rag-pdf", "rag-storage", "apps", "test"]
+provides-extras = ["compute", "openai", "s3", "tokenizer", "rag-index", "rag", "rag-local", "rag-endpoint", "rag-pdf", "rag-storage", "op", "apps", "test"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "khai", extras = ["apps", "test"] }]

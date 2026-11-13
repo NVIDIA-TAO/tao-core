@@ -16,6 +16,7 @@ from khai.core.contracts.compute_projects import (
     project_key,
 )
 from khai.core.contracts.jobs import (
+    BindMount,
     ContainerSpec,
     JobAdmission,
     JobAdmissionState,
@@ -28,8 +29,16 @@ from khai.core.contracts.jobs import (
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
+from khai.core.contracts.workers import (
+    MAX_MOUNT_TOKEN_CHARS,
+    WorkerAction,
+    WorkerReply,
+    WorkerRequest,
+)
 from khai.core.errors import ErrorCategory, ErrorInfo, SchemaVersionError, ValidationError
+
+JOBS_MOUNT = BindMount(source="/srv/khai/jobs", target="/khai/jobs", read_only=False)
+DATA_MOUNT = BindMount(source="/srv/khai/data", target="/khai/data")
 
 
 @pytest.fixture
@@ -68,6 +77,10 @@ def _request(spec, action):
         payload = {"project_key": project_key(spec.key)}
     elif action in (WorkerAction.GET_PROJECT, WorkerAction.CLOSE_PROJECT, WorkerAction.CANCEL_PROJECT):
         payload = {"project_handle": project_handle(_project(spec))}
+    elif action is WorkerAction.CHECK_MOUNTS:
+        project = _project(spec)
+        mounted = replace(project.container, mounts=(JOBS_MOUNT, DATA_MOUNT))
+        payload = {"project_spec": replace(project, container=mounted)}
     return WorkerRequest(request_id="request", action=action, **payload)
 
 
@@ -105,18 +118,22 @@ def _reply(spec, action):
             "result": JobResult(handle=snapshot.handle, state=JobState.SUCCEEDED, exit_code=0)
         },
         WorkerAction.LOGS: {"logs": JobLogs(handle=snapshot.handle, text="output")},
+        WorkerAction.CHECK_MOUNTS: {
+            "mount_tokens": {JOBS_MOUNT.source: "a" * 64},
+            "mount_errors": {DATA_MOUNT.source: "mount_source_not_allowed"},
+        },
     }
     return WorkerReply(request_id="request", action=action, **fields[action])
 
 
 @pytest.mark.parametrize("action", list(WorkerAction))
-def test_all_actions_round_trip_in_schema_two(spec, action):
+def test_all_actions_round_trip_in_schema_three(spec, action):
     for record in (_request(spec, action), _reply(spec, action)):
         payload = record.to_dict()
-        assert payload["schema_version"] == 2
+        assert payload["schema_version"] == 3
         assert type(record).from_dict(payload) == record
-        # A version 1 peer and a future version are both refused explicitly.
-        for version in (1, 3):
+        # An older peer (version 2 has no mount check) and a future version are both refused.
+        for version in (2, 4):
             with pytest.raises(SchemaVersionError):
                 type(record).from_dict({**payload, "schema_version": version})
         with pytest.raises(ValidationError):
@@ -263,6 +280,39 @@ def test_rpc_identity_bound_keeps_correlated_errors_small(spec):
         error=ValidationError("worker_reply_too_large", "Reply exceeds its byte limit").info,
     )
     assert WorkerRequest.from_dict(request.to_dict()) == request
+    assert WorkerReply.from_dict(reply.to_dict()) == reply
+
+
+def test_a_mount_check_names_the_project_whose_mounts_are_checked_and_nothing_else(spec):
+    request = _request(spec, WorkerAction.CHECK_MOUNTS)
+    assert request.project_spec.container.mounts == (JOBS_MOUNT, DATA_MOUNT)
+    for foreign in ({"project_key": project_key(spec.key)}, {"handle": job_handle(spec)}):
+        with pytest.raises(ValidationError):
+            replace(request, **foreign)
+    with pytest.raises(ValidationError):
+        replace(_reply(spec, WorkerAction.GET_PROJECT), mount_tokens={JOBS_MOUNT.source: "a"})
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {
+            "mount_tokens": {JOBS_MOUNT.source: "a"},
+            "mount_errors": {JOBS_MOUNT.source: "unsafe_mount_source"},
+        },
+        {"mount_tokens": {JOBS_MOUNT.source: "a" * (MAX_MOUNT_TOKEN_CHARS + 1)}, "mount_errors": {}},
+        {"mount_tokens": {JOBS_MOUNT.source: "a\x00b"}, "mount_errors": {}},
+        {"mount_tokens": {JOBS_MOUNT.source: "a"}, "mount_errors": None},
+    ],
+    ids=["answered-twice", "long-token", "nul-token", "errors-missing"],
+)
+def test_a_mount_check_reply_answers_each_source_once_with_bounded_text(spec, answers):
+    with pytest.raises(ValidationError):
+        replace(_reply(spec, WorkerAction.CHECK_MOUNTS), **answers)
+
+
+def test_a_mount_check_reply_may_answer_with_errors_only(spec):
+    reply = replace(_reply(spec, WorkerAction.CHECK_MOUNTS), mount_tokens={})
     assert WorkerReply.from_dict(reply.to_dict()) == reply
 
 

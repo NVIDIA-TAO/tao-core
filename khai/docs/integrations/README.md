@@ -74,8 +74,17 @@ Every operation the host asks of a worker is one `WorkerRequest`, a versioned co
 | `result` | `handle` | Read the Job's terminal result | `result`, or none while it runs |
 | `cancel` | `handle` | Refused with `job_cancel_unsupported`: stop a Job by cancelling its Project | error |
 | `logs` | `handle`, `tail`, `max_bytes` | Read bounded Job output | `logs` |
+| `check_mounts` | `project_spec` | Read the `.khai-mount-check` file (`MOUNT_CHECK_FILE`) of each mount source the Project names, where the worker's launch policy would mount it (`LaunchPolicy.check_source`, the check a Project's mounts pass), as a regular file without following a symlink or waiting on a FIFO; the Project is not prepared and need not exist, nothing is created, and its data directory mount (the worker's own folder) is not checked | `mount_tokens` (source -> text read) and `mount_errors` (source -> code: `mount_root_unavailable`, `invalid_mount_root`, `mount_source_unavailable`, `unsafe_mount_source`, `mount_source_not_allowed`, `mount_token_missing`, `mount_token_unreadable`) |
 
-Schema version 2 added object transfers to Jobs and the worker's object URL request below. Every field is always serialized, so version 1 and 2 peers reject each other's messages with `unsupported_schema_version`: upgrade the host and its workers together.
+Schema version 2 added object transfers to Jobs and the worker's object URL request below; version 3 added `check_mounts`. Every field is always serialized, so peers of different versions reject each other's messages with `unsupported_schema_version`: upgrade the host and its workers together.
+
+### How a worker shares files with the host
+
+The gear sessions (khai.harness `GearSite`) check how a worker shares files with the host by calling the worker's plugin and the controller directly:
+
+- The mount check: the host writes a new random token (`secrets.token_hex(32)`, mode 0644: used once and secret to no one) into each folder a Project would mount and sends the worker only that Project (`check_mounts`); a folder is shared when the worker reads back the same token. A peer that does not see the host's files cannot answer it.
+- The transfers check: the host uploads a new random probe object under an object URL prefix with its own credentials, then runs a transfers-only Job that downloads it, its size and SHA-256 checked; the worker gets a presigned URL as for any transfer. The upload goes through `RegisteredCompute.uploads`, which the composition root injects with `downloads` (`apps/bootstrap/factory.py`: the gateway's endpoint map and one `S3StorageController` of its own per endpoint and bucket of each batch, up to 8 objects at a time; it creates a missing bucket, like every `create_storage`).
+- A worker that passes the transfers check but not the mount check gets a gear session's files through that prefix: its containers ask for the data directory (`ContainerSpec.data_dir_mount`), transfers-only Jobs download what each Job reads, and each Job downloads its request and uploads its outputs (see khai.harness `GearSite`). No worker command is added for it.
 
 ### Transfers and presigned URLs
 

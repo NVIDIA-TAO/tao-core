@@ -3,6 +3,7 @@
 
 """Shared identity enforcement for transport-backed compute plugins."""
 
+from collections.abc import Mapping
 from uuid import uuid4
 
 from khai.core.contracts.compute_projects import (
@@ -221,3 +222,14 @@ class TransportComputePlugin:
         if len(reply.logs.text.encode("utf-8")) > max_bytes:
             raise ProviderError("worker_logs_too_large", "Worker logs exceed the requested byte limit")
         return reply.logs
+
+    async def check_mounts(self, spec: ProjectSpec) -> tuple[Mapping[str, str], Mapping[str, str]]:
+        """What the worker reads in the check file of each mount source ``spec`` names, and the error
+        code of every source it cannot mount or read, both by source; the Project is not prepared."""
+        self._check_project(spec.key)
+        reply = await self._call(
+            WorkerRequest(request_id=uuid4().hex, action=WorkerAction.CHECK_MOUNTS, project_spec=spec)
+        )
+        if {*reply.mount_tokens, *reply.mount_errors} != {mount.source for mount in spec.container.mounts}:
+            raise ProviderError("worker_reply_mismatch", "Worker answered other mounts than asked")
+        return reply.mount_tokens, reply.mount_errors

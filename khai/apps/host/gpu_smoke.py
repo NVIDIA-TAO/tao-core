@@ -1,74 +1,85 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""On-demand GPU smoke test the gateway runs against one registered worker.
+"""On-demand GPU smoke test of the gear containers, run by the gateway against one registered worker.
 
-It exercises the host→worker path end to end: register the requested S3 credentials with the
-gateway, prepare a GPU Project from a pinned PyTorch image, run a Job that renders a fractal on
-the GPU into the worker's data directory, then a transfer Job in which the worker hashes the
-image, asks the gateway for a presigned PUT URL and uploads it. The gateway names no worker path:
-the worker mounts its own data directory into the container, and keeps the image at the path
-its object key names. Finally the gateway downloads the
-object with its own credentials and checks the SHA-256 the worker reported. The credentials
-never leave the gateway. Each step is reported to the caller and logged to the gateway output;
-nothing is retried.
+It takes the path a gear session takes, with the gear session's own code (khai.harness ``GearSite``)
+over the khai-cv config's gear execution (``data_gear.execution``) and site stores:
+
+1. download one NGC model file into the site's models store;
+2. check how the worker gets the site's files: the mount check, and on a worker that shares none of
+   the folders the transfers check of the gear's S3 location (``transfers_url``); with an S3 bucket in
+   the request, also that the worker moves objects through it (the gateway signs the worker's URLs,
+   so the credentials never leave the gateway);
+3. open a container of every gear image (the worker pulls the images it lacks);
+4. have each container hash the downloaded file where it sees the models store (over S3, once the
+   worker downloaded it);
+5. probe a small image dataset the gateway writes into the data store with khai-op, as one gear Job
+   through the gear sessions' Job client (over S3: the folder delivered as its content tree, khai-op's
+   outputs packed, uploaded and extracted on the gateway);
+6. render a fractal on the GPU in the image that trains, into the Job folders, where the gateway reads
+   it (over S3, once the worker uploaded it and the gateway downloaded it).
+
+Each step is reported to the caller and logged to the gateway output; nothing is retried. The
+containers are closed at the end, or cancelled after a failure or cancellation.
 """
 
 import asyncio
 import hashlib
 import logging
 import math
+import struct
 import uuid
+import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from khai.core.contracts.artifacts import ArtifactRef
 from khai.core.contracts.callbacks import ExecutionRef
-from khai.core.contracts.compute_projects import (
-    ProjectHandle,
-    ProjectKey,
-    ProjectSpec,
-    project_handle,
-)
+from khai.core.contracts.compute_projects import ProjectKey
 from khai.core.contracts.jobs import (
-    ContainerSpec,
     JobHandle,
     JobKey,
+    JobLogs,
     JobResult,
     JobSpec,
     JobState,
     ObjectTransfer,
-    ResourceRequirements,
     TransferDirection,
 )
 from khai.core.contracts.worker_channels import WorkerRegistration
-from khai.core.errors import ConflictError, KhaiError, ProviderError, ValidationError
-from khai.core.interfaces.storage import StorageController
+from khai.core.cv.container import Stage
+from khai.core.cv.vocab import Operation
+from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError, ValidationError
+from khai.harness.cv.gear_session import SHARE_BY_MOUNTS, SHARE_BY_TRANSFERS, GearSite, SessionState
+from khai.harness.cv.runner.operations import DatasetOperations, OperationScope
 
 from khai.apps.config.gpu_smoke import GpuSmokeConfig
 
 if TYPE_CHECKING:
+    from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+    from khai.integrations.compute.backends.registered import ObjectMoves
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.storage.s3_config import S3StorageConfig
     from khai.integrations.storage.s3_endpoints import S3EndpointRegistry
 
-# pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime for linux/amd64. CUDA 12.8 and PyTorch 2.9
-# support Blackwell GPUs (compute capability 12.0) as well as earlier generations.
-IMAGE = "pytorch/pytorch@sha256:7b324d212a4450795b49edba9949b7cdc72429148a64e974334bfe5774d51385"
-CONTAINER_DATA = "/khai/data"
 PLAN_ID = "gpu-smoke"
-# Bounds the GPU time this Project may use across its Jobs.
-EXECUTION_BUDGET_SECONDS = 900.0
+# A small public NGC model with one file (5 MB): what the gateway downloads and every container hashes.
+DEFAULT_MODEL_URI = "ngc://nvidia/tao/pretrained_classification:mobilenet_v2"
+SMOKE_FOLDER = "gpu-smoke"  # <Job folders>/gpu-smoke/<run>/fractal.png: the rendered image
+SMOKE_IMAGES = 6  # <data store>/gpu-smoke/<run>/images/: the dataset khai-op probes
+SMOKE_REVISION = 1  # the plan revision of that probe Job: its container is the plan Project r1's
 _OUTPUT_LINES = 20
 _OUTPUT_BYTES = 4096
+_LINE_BYTES = 512  # a Job's output is read up to this per line it may print
+MAX_LOG_BYTES = 262144  # the most a controller reads of a Job's log
 
 # Reuse uvicorn's logger so the workflow appears in the gateway's own output.
 _LOGGER = logging.getLogger("uvicorn.error")
 
 # Runs inside the container as `python -c FRACTAL_SCRIPT <output path>`. umask 002 keeps the
-# PNG readable by the worker service, which runs as a non-root user outside the container.
+# PNG readable by the gateway and the worker service, which run as other accounts of its group.
 FRACTAL_SCRIPT = """\
 import os
 import sys
@@ -129,16 +140,21 @@ DEFAULT_TIMINGS = SmokeTimings()
 class GpuSmokeRequest:
     """One requested run.
 
-    ``storage`` names the S3 bucket; its credentials stay with the gateway, which signs the
-    worker's upload. Without ``worker_id`` the first registered worker runs the test.
-    ``wait_seconds`` bounds the wait for that worker to be registered.
+    ``model_uri`` names the model release the gateway downloads (``ngc://<org>/[<team>/]<model>:<version>``,
+    or ``hf://``). ``storage``, when given, names an S3 bucket the worker's transfers are checked
+    against; its credentials stay with the gateway, which signs the worker's URL. Without ``worker_id``
+    the first registered worker runs the test. ``wait_seconds`` bounds the wait for that worker to be
+    registered.
     """
 
-    storage: "S3StorageConfig"
+    model_uri: str = DEFAULT_MODEL_URI
+    storage: "S3StorageConfig | None" = None
     worker_id: str | None = None
     wait_seconds: float = DEFAULT_WAIT_SECONDS
 
     def __post_init__(self) -> None:
+        if type(self.model_uri) is not str or "://" not in self.model_uri:
+            raise ValidationError("invalid_smoke_request", "model_uri must be a model source URI")
         worker_id = self.worker_id
         if worker_id is not None and (type(worker_id) is not str or not worker_id.strip()):
             raise ValidationError("invalid_smoke_request", "worker_id must be non-empty text")
@@ -155,13 +171,19 @@ class GpuSmokeRequest:
 
 @dataclass(frozen=True)
 class GpuSmokeResult:
-    """Where the rendered image ended up, and its SHA-256 as the worker and the gateway saw it."""
+    """What the run found: the worker and how it gets the gear's files (``mounts`` or ``transfers``),
+    the downloaded model files every gear container hashed alike (by gateway path), the containers'
+    image keys, the rendered image as the gateway read it from the Job folders, and the S3 location of
+    the request's transfers check (None: none)."""
 
     worker_id: str
-    object_uri: str
-    local_path: Path
-    size_bytes: int
-    sha256: str
+    sharing: str
+    model_files: dict[str, str]
+    images: tuple[str, ...]
+    fractal: Path
+    fractal_bytes: int
+    fractal_sha256: str
+    transfers_url: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -174,92 +196,25 @@ class SmokeEvent:
 
 @dataclass(frozen=True, kw_only=True)
 class _Run:
-    """One workflow run: identities and paths derived from a random run ID, timings and reporting."""
+    """One workflow run: its random ID, the worker, the request, the S3 location of its transfers check
+    (None: none), timings and reporting."""
 
     run_id: str
     registration: WorkerRegistration
     request: GpuSmokeRequest
-    state_dir: Path
+    transfers_url: str | None
     timings: SmokeTimings
     report: "_StepReport"
 
     @property
-    def object_key(self) -> str:
-        """The image's object key, and its path in the worker's data directory."""
-        return f"khai-gpu-smoke/{self.run_id}/fractal.png"
-
-    @property
-    def object_url(self) -> str:
-        """The path-style URL of the uploaded image on the requested endpoint."""
-        from khai.integrations.storage.s3_urls import normalize_endpoint_url
-
-        storage = self.request.storage
-        return f"{normalize_endpoint_url(storage.endpoint_url)}/{storage.bucket}/{self.object_key}"
-
-    @property
-    def local_image(self) -> Path:
-        return self.state_dir / "downloads" / self.run_id / "fractal.png"
-
-    def container(self, argv: tuple[str, ...]) -> ContainerSpec:
-        """The shared Project profile: pinned image, the worker's data directory and every GPU."""
-        return ContainerSpec(
-            image=IMAGE,
-            argv=argv,
-            data_dir_mount=CONTAINER_DATA,
-            resources=ResourceRequirements(gpu_devices=("all",)),
-        )
-
-    def project(self) -> ProjectSpec:
-        return ProjectSpec(
-            key=ProjectKey(
-                scope=self.registration.scope,
-                target_id=self.registration.target_id,
-                plan_id=PLAN_ID,
-                project_id=self.run_id,
-            ),
-            container=self.container(("sleep", "infinity")),
-            execution_budget_seconds=EXECUTION_BUDGET_SECONDS,
-        )
-
-    def render_job(self) -> JobSpec:
-        return JobSpec(
-            key=JobKey(
-                scope=self.registration.scope,
-                target_id=self.registration.target_id,
-                execution=ExecutionRef(
-                    plan_id=PLAN_ID,
-                    project_id=self.run_id,
-                    run_id="render",
-                    job_id="fractal",
-                ),
-            ),
-            submission_key=f"gpu-smoke-{self.run_id}",
-            container=self.container(
-                (
-                    "python",
-                    "-c",
-                    FRACTAL_SCRIPT,
-                    f"{CONTAINER_DATA}/{self.object_key}",
-                )
-            ),
-        )
-
-    def upload_job(self) -> JobSpec:
-        """The transfer Job that uploads the rendered image from the worker's data directory."""
-        upload = ObjectTransfer(direction=TransferDirection.UPLOAD, url=self.object_url)
-        return JobSpec(
-            key=JobKey(
-                scope=self.registration.scope,
-                target_id=self.registration.target_id,
-                execution=ExecutionRef(
-                    plan_id=PLAN_ID,
-                    project_id=self.run_id,
-                    run_id="upload",
-                    job_id="fractal",
-                ),
-            ),
-            submission_key=f"gpu-smoke-{self.run_id}-upload",
-            post_transfers=(upload,),
+    def plan_project(self) -> ProjectKey:
+        """The plan Project of the run's containers (one per gear image)."""
+        registration = self.registration
+        return ProjectKey(
+            scope=registration.scope,
+            target_id=registration.target_id,
+            plan_id=PLAN_ID,
+            project_id=self.run_id,
         )
 
 
@@ -276,13 +231,22 @@ def _registered_endpoint(storage: "S3StorageConfig"):
     )
 
 
+def _transfers_url(storage: "S3StorageConfig", run_id: str) -> str:
+    """The path-style object URL prefix of a run's transfers check in the requested bucket."""
+    from khai.integrations.storage.s3_urls import normalize_endpoint_url
+
+    return f"{normalize_endpoint_url(storage.endpoint_url)}/{storage.bucket}/khai-gpu-smoke/{run_id}/"
+
+
 class GpuSmokeRunner:
     """Run GPU smoke tests against workers registered with ``listener``, one at a time.
 
-    Each run adds (or replaces) its storage's credentials in ``endpoints``, which the listener
-    signs workers' object URLs with. ``storage_controllers`` makes a fresh host storage
-    controller for each run's download; the run closes it. ``state_dir`` from ``config`` holds
-    the journals and downloaded images.
+    ``cv``: the khai-cv tool settings, whose config names the gear execution and the site stores the
+    test uses, and whose models store factory downloads the model; ``uploads`` and ``downloads`` move
+    objects between files and object URLs with the gateway's credentials (the transfers checks, the
+    files of a worker that shares no folders). A run with an S3 bucket adds (or replaces) its
+    storage's credentials in ``endpoints``, which the listener signs workers' object URLs with.
+    ``state_dir`` from ``config`` holds the journals of the runs' ComputeController.
     """
 
     def __init__(
@@ -291,36 +255,46 @@ class GpuSmokeRunner:
         endpoints: "S3EndpointRegistry",
         config: GpuSmokeConfig,
         *,
-        storage_controllers: Callable[[], StorageController],
+        cv: "KhaiCvToolSettings | None" = None,
+        uploads: "ObjectMoves | None" = None,
+        downloads: "ObjectMoves | None" = None,
         timings: SmokeTimings = DEFAULT_TIMINGS,
     ) -> None:
         self._listener = listener
         self._endpoints = endpoints
         self._state_dir = config.state_dir
-        self._storage_controllers = storage_controllers
+        self._cv = cv
+        self._uploads = uploads
+        self._downloads = downloads
         self._timings = timings
         self._current: GpuSmokeRun | None = None
 
     async def run(self, request: GpuSmokeRequest, report: ProgressReport) -> GpuSmokeResult:
         """Run the workflow on the requested worker, reporting each step.
 
-        Raises a ``KhaiError`` naming the failed step. The Project is closed after success and
-        cancelled after a failure or cancellation, so the worker's container never outlives it.
+        Raises a ``KhaiError`` naming the failed step. The containers are closed after success and
+        cancelled after a failure or cancellation, so none outlives the run.
         """
         run_id = uuid.uuid4().hex[:12]
         step = _StepReport(run_id, report)
-        endpoint = _registered_endpoint(request.storage)
-        self._endpoints.put(endpoint)
-        step(f"registered the credentials of {endpoint.endpoint_url} with the gateway")
+        transfers_url = None
+        if request.storage is not None:
+            endpoint = _registered_endpoint(request.storage)
+            self._endpoints.put(endpoint)
+            transfers_url = _transfers_url(request.storage, run_id)
+            step(f"registered the credentials of {endpoint.endpoint_url} with the gateway")
+        registration = await self._registered_worker(request, step)
+        loop = asyncio.get_running_loop()
+        site = await asyncio.to_thread(self._gear_site, registration, request.wait_seconds, loop)
         run = _Run(
             run_id=run_id,
-            registration=await self._registered_worker(request, step),
+            registration=registration,
             request=request,
-            state_dir=self._state_dir,
+            transfers_url=transfers_url,
             timings=self._timings,
             report=step,
         )
-        return await _Workflow.start(self._listener, run).run(self._storage_controllers())
+        return await _Workflow(run, site).run()
 
     def start(self, request: GpuSmokeRequest) -> "GpuSmokeRun":
         """Start a run in its own task; a second run while one is still active is refused."""
@@ -332,9 +306,41 @@ class GpuSmokeRunner:
         return self._current
 
     async def close(self) -> None:
-        """Cancel an active run and wait until its Project is stopped."""
+        """Cancel an active run; its containers are cancelled, those it was still opening once open."""
         if self._current is not None:
             await self._current.stop()
+
+    def _gear_site(
+        self, registration: WorkerRegistration, wait_seconds: float, loop: asyncio.AbstractEventLoop
+    ) -> GearSite:
+        """The gear site of the khai-cv config, over a ComputeController of the registered worker on
+        ``loop``, whose journals are in ``state_dir``. Blocking file I/O: run it in a thread."""
+        from khai.harness.cv.loop.session import SessionConfig, gear_site, load_site
+        from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
+
+        if self._cv is None or not Path(self._cv.config_path).is_file():
+            raise CapabilityError(
+                "gpu_smoke_needs_gear_site",
+                "The GPU smoke test opens the gear containers: set KHAI_CV_CONFIG to a khai-cv config"
+                " with a data_gear.execution section and site stores",
+            )
+        config = SessionConfig.load(Path(self._cv.config_path))
+        timings = ComputeTimings(
+            poll_seconds=self._timings.poll_seconds,
+            project_ready_seconds=self._timings.project_ready_seconds,
+            worker_wait_seconds=wait_seconds,
+            submit_seconds=self._timings.job_seconds,
+        )
+        compute = RegisteredCompute.on_listener(
+            self._listener,
+            self._state_dir / "journal",
+            registration.worker_id,
+            timings,
+            self._uploads,
+            self._downloads,
+        )
+        compute.start(loop)
+        return gear_site(config, load_site(config.site), compute, self._cv.model_store)
 
     async def _registered_worker(
         self, request: GpuSmokeRequest, report: ProgressReport
@@ -344,12 +350,15 @@ class GpuSmokeRunner:
         report(f"waiting up to {wait:g} s for {worker} to be registered")
         try:
             if request.worker_id is None:
-                return await self._listener.wait_for_any_worker(timeout_seconds=wait)
-            return await self._listener.wait_for_worker(request.worker_id, timeout_seconds=wait)
+                registration = await self._listener.wait_for_any_worker(timeout_seconds=wait)
+            else:
+                registration = await self._listener.wait_for_worker(request.worker_id, timeout_seconds=wait)
         except ProviderError:
             raise ProviderError(
                 "gpu_smoke_no_worker", f"{worker.capitalize()} was not registered within {wait:g} s"
             ) from None
+        report(f"worker {registration.worker_id} (target {registration.target_id}) is registered")
+        return registration
 
 
 class _StepReport:
@@ -428,19 +437,22 @@ class GpuSmokeRun:
             self._fail("gpu_smoke_crashed", "The GPU smoke test crashed; see the gateway log", False)
             return
         _LOGGER.info(
-            "GPU smoke test passed: %s from worker %s is at %s",
-            result.object_uri,
+            "GPU smoke test passed: worker %s (%s), containers %s",
             result.worker_id,
-            result.local_path,
+            result.sharing,
+            ", ".join(result.images),
         )
         self._emit(
             "result",
             {
                 "worker_id": result.worker_id,
-                "object_uri": result.object_uri,
-                "gateway_path": str(result.local_path),
-                "size_bytes": result.size_bytes,
-                "sha256": result.sha256,
+                "sharing": result.sharing,
+                "model_files": result.model_files,
+                "images": list(result.images),
+                "fractal_path": str(result.fractal),
+                "fractal_bytes": result.fractal_bytes,
+                "fractal_sha256": result.fractal_sha256,
+                "transfers_url": result.transfers_url,
             },
         )
         self._emit("done", {"status": "passed"})
@@ -464,145 +476,256 @@ class _LocalCopy:
         return cls(path.stat().st_size, digest.hexdigest())
 
 
+def _write_images(folder: Path, count: int) -> None:
+    """``count`` 1x1 PNG images in ``folder``, each its own color."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for number in range(count):
+        (folder / f"{number:02d}.png").write_bytes(_png((40 * number % 256, 255 - 40 * number % 256, 128)))
+
+
+def _png(rgb: tuple[int, int, int]) -> bytes:
+    """A 1x1 PNG of the color ``rgb``."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)  # width, height, 8-bit RGB
+    pixels = zlib.compress(b"\x00" + bytes(rgb))  # one row, no filter
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+
+
+def _sha256sums(text: str) -> dict[str, str]:
+    """``sha256sum`` output (``<digest>  <path>`` lines) as path -> digest."""
+    sums = {}
+    for line in text.splitlines():
+        digest, _, path = line.partition(" ")
+        if path:
+            sums[path.strip().lstrip("*")] = digest
+    return sums
+
+
 class _Workflow:
-    """One run against one worker: its identities and its journaled compute controller."""
+    """One run against one worker, on the gear site over its own ComputeController."""
 
-    def __init__(self, run: _Run, controller) -> None:
+    def __init__(self, run: _Run, site: GearSite) -> None:
         self.run_ = run
-        self.controller = controller
+        self.site = site
+        self._opening: asyncio.Future | None = None  # the thread opening the containers
+        self._late_release: asyncio.Future | None = None
 
-    @classmethod
-    def start(cls, listener: "HostWorkerListener", run: _Run) -> "_Workflow":
-        """Bind a plugin and a journaled controller to the registered worker."""
-        from khai.integrations.compute.backends.registered import registered_controller
-
-        return cls(run, registered_controller(listener, run.registration, run.state_dir))
-
-    async def run(self, storage_controller: StorageController) -> GpuSmokeResult:
-        run = self.run_
-        report = run.report
-        registration = run.registration
-        report(f"worker {registration.worker_id} (target {registration.target_id}) is registered")
-        report(f"preparing a GPU Project from {IMAGE}")
-        spec = run.project()
-        # The handle follows from the spec, so a run cancelled while the worker is still
-        # preparing can stop the Project the controller has already reserved.
-        project = project_handle(spec)
+    async def run(self) -> GpuSmokeResult:
+        run, site = self.run_, self.site
         succeeded = False
         try:
-            await self.controller.prepare_project(spec)
-            await self._wait_until_ready(project)
-            await self._render()
-            uploaded = await self._upload()
-            downloaded = await self._download(storage_controller)
-            if (downloaded.size_bytes, downloaded.sha256) != (uploaded.size_bytes, uploaded.sha256):
-                raise ProviderError(
-                    "gpu_smoke_checksum_mismatch",
-                    "The downloaded image differs from what the worker uploaded",
-                )
-            report(
-                f"downloaded {uploaded.uri} to {run.local_image}: {downloaded.size_bytes} bytes,"
-                " SHA-256 matches the worker's"
-            )
+            model_files = await self._download()
+            await self._open()
+            controller = await site.compute.controller()
+            if run.transfers_url is not None:
+                await self._check_transfers()
+            for image_key in site.execution.images:
+                await self._check_model_files(controller, image_key, model_files)
+            await self._probe_dataset()
+            fractal, copy = await self._render(controller)
             succeeded = True
             return GpuSmokeResult(
-                registration.worker_id, uploaded.uri, run.local_image, uploaded.size_bytes, uploaded.sha256
+                worker_id=run.registration.worker_id,
+                sharing=self.site.sharing,
+                model_files={str(path): sha256 for path, sha256 in model_files.items()},
+                images=tuple(site.execution.images),
+                fractal=fractal,
+                fractal_bytes=copy.size_bytes,
+                fractal_sha256=copy.sha256,
+                transfers_url=run.transfers_url,
             )
         finally:
-            await self._stop(project, succeeded)
+            if self._opening is not None and not self._opening.done():
+                # Cancelled while the containers open: those opened after this release are stopped too.
+                self._opening.add_done_callback(self._release_once_opened)
+            await self._release(succeeded)
 
-    async def _wait_until_ready(self, project: ProjectHandle) -> None:
-        try:
-            await self.controller.wait_project_ready(
-                project,
-                timeout_seconds=self.run_.timings.project_ready_seconds,
-                poll_seconds=self.run_.timings.poll_seconds,
-                on_state=lambda state: self.run_.report(f"Project is {state.value}"),
+    async def _download(self) -> dict[Path, str]:
+        """The model release's files on this host (in the site's models store), with their SHA-256."""
+        uri, report = self.run_.request.model_uri, self.run_.report
+        if self.site.model_store is None:
+            raise CapabilityError(
+                "gpu_smoke_no_model_store", "The gateway has no models store to download into"
             )
-        except ProviderError as error:
-            if error.code == "project_not_ready":
-                raise ProviderError(
-                    "gpu_smoke_project_failed", "The GPU Project did not become ready", error.info.details
-                ) from None
-            if error.code == "project_ready_timeout":
-                raise ProviderError("gpu_smoke_timeout", "The GPU Project did not become ready in time") from None
-            raise
+        report(f"downloading {uri} into the models store")
+        release = await asyncio.to_thread(self.site.model_store.ensure, uri, lambda *_: None)
+        files = {release.folder / entry["path"]: entry["sha256"] for entry in release.files}
+        for path, sha256 in files.items():
+            report(f"the gateway holds {path} (SHA-256 {sha256})")
+        return files
 
-    async def _render(self) -> JobResult:
-        handle = await self.controller.submit(self.run_.render_job())
-        self.run_.report("submitted the fractal Job")
-        result = await self._wait_for_result(handle)
-        logs = await self.controller.logs(handle, tail=_OUTPUT_LINES, max_bytes=_OUTPUT_BYTES)
+    async def _open(self) -> None:
+        """The gear site opens a container of each image once it knows how the worker gets its files
+        (the mount check, then the transfers check of the gear's S3 location; ``worker_files_unshared``
+        with each folder's reason otherwise); the workflow goes on with the site as opened."""
+        run, site = self.run_, self.site
+        folders = ", ".join(mount.source for mount in site.mounts)
+        images = ", ".join(f"{key} ({image})" for key, image in site.execution.images.items())
+        run.report(f"checking that worker {run.registration.worker_id} sees the gear's folders: {folders}")
+        run.report(f"opening a container of each gear image (the worker pulls those it lacks): {images}")
+        self._opening = asyncio.ensure_future(asyncio.to_thread(site.open, PLAN_ID, run.run_id))
+        self.site = await asyncio.shield(self._opening)
+        if self.site.sharing == SHARE_BY_MOUNTS:
+            run.report("the worker shares every gear folder with the gateway: the containers mount them as they are")
+        else:
+            url = site.execution.transfers_url
+            run.report(f"the worker shares none of the gear's folders but moves objects at {url}: the files go there")
+        run.report(f"the {len(site.execution.images)} containers are ready")
+
+    async def _check_transfers(self) -> None:
+        """The worker downloads a probe object the gateway put in the requested bucket."""
+        run, site = self.run_, self.site
+        url = run.transfers_url
+        run.report(f"checking the worker's S3 transfers: it downloads a probe object put under {url}")
+        project = site.project(run.plan_project, site.execution.default_image)
+        reason = await asyncio.to_thread(site.check_transfers, project, url)
+        if reason is not None:
+            raise ProviderError(
+                "gpu_smoke_transfers_failed",
+                f"The worker did not download the probe object from {url} ({reason})",
+            )
+        run.report("the worker downloaded the probe object; its size and SHA-256 match")
+
+    async def _check_model_files(self, controller: Any, image_key: str, files: dict[Path, str]) -> None:
+        """The container of ``image_key`` hashes every model file where it sees the models store (over
+        S3, once the worker downloaded them: ``GearSite.deliver``)."""
+        site = self.site
+        project = site.project(self.run_.plan_project, image_key)
+        await asyncio.to_thread(site.deliver, project, [str(path) for path in files])
+        paths = {site.translate(str(path)): sha256 for path, sha256 in files.items()}
+        argv = ("sha256sum", *paths)
+        result, logs = await self._command(
+            controller, image_key, f"model-{image_key}", argv, lines=len(paths) + _OUTPUT_LINES
+        )
+        seen = _sha256sums(logs.text) if result.state is JobState.SUCCEEDED else {}
+        for inside, sha256 in paths.items():
+            if inside not in seen:
+                raise ProviderError(
+                    "gpu_smoke_file_unseen",
+                    f"The {image_key} container could not read {inside}",
+                    {"image": image_key, "output": logs.text[-_OUTPUT_BYTES:]},
+                )
+            if seen[inside] != sha256:
+                raise ProviderError(
+                    "gpu_smoke_checksum_mismatch",
+                    f"The {image_key} container reads {inside} with another SHA-256 than the gateway's",
+                )
+        self.run_.report(f"the {image_key} container sees {', '.join(paths)}: SHA-256 matches the gateway's")
+
+    async def _probe_dataset(self) -> None:
+        """khai-op probes a small image dataset the gateway writes into the data store, as one gear Job
+        through the gear sessions' Job client: its request, inputs and outputs move as a gear session's
+        do (over S3 the folder goes as its content tree and khai-op's outputs come back packed)."""
+        run, site = self.run_, self.site
+        folder = site.context.stores.data / SMOKE_FOLDER / run.run_id
+        await asyncio.to_thread(_write_images, folder / "images", SMOKE_IMAGES)
+        image_key = site.execution.key_for(Operation.PROBE.value)
+        run.report(f"probing the {SMOKE_IMAGES} images of {folder} with khai-op in a {image_key} container")
+        scope = OperationScope(PLAN_ID, SMOKE_REVISION, run.run_id, Stage.PLANNING)
+        report = await asyncio.to_thread(DatasetOperations(site.client(site.providers), scope).probe, str(folder))
+        seen = report.get("image_count")
+        if not report.get("reachable") or seen != SMOKE_IMAGES:
+            raise ProviderError(
+                "gpu_smoke_probe_mismatch",
+                f"khai-op saw {seen} of the {SMOKE_IMAGES} images the gateway wrote to {folder}",
+                {"report": report},
+            )
+        run.report(f"khai-op found the {seen} images ({report.get('format')}); its report reached the gateway")
+
+    async def _render(self, controller: Any) -> tuple[Path, _LocalCopy]:
+        """The fractal rendered on the GPU by the image that trains, read by the gateway from the Job
+        folders where the container wrote it (over S3, uploaded by the worker after the Job and
+        downloaded by the gateway)."""
+        run, site = self.run_, self.site
+        image_key = site.execution.key_for(Operation.TRAIN.value)
+        folder = PurePosixPath(SMOKE_FOLDER) / run.run_id / "fractal.png"
+        inside, outside = site.jobs_root / folder, site.jobs / folder
+        url = site.url_of(outside) if site.sharing == SHARE_BY_TRANSFERS else None
+        uploads = () if url is None else (ObjectTransfer(direction=TransferDirection.UPLOAD, url=url),)
+        argv = ("python", "-c", FRACTAL_SCRIPT, str(inside))
+        run.report(f"rendering a fractal on the GPU in the {image_key} container")
+        result, logs = await self._command(controller, image_key, "fractal", argv, post_transfers=uploads)
         exit_code = "-" if result.exit_code is None else result.exit_code
-        self.run_.report(f"fractal Job {result.state.value} (exit code {exit_code})")
+        run.report(f"fractal Job {result.state.value} (exit code {exit_code})")
         for line in logs.text.splitlines():
             # Container output is untrusted text: !r keeps it on one escaped line.
-            self.run_.report(f"Job output {line!r}")
+            run.report(f"Job output {line!r}")
         if result.state is not JobState.SUCCEEDED:
             raise ProviderError(
                 "gpu_smoke_job_failed",
                 "The fractal Job did not succeed",
                 details={"state": result.state.value, "exit_code": result.exit_code},
             )
-        return result
-
-    async def _upload(self) -> ArtifactRef:
-        """Have the worker upload the image through a transfer Job; return what it reported."""
-        handle = await self.controller.submit(self.run_.upload_job())
-        self.run_.report("submitted the upload Job; the worker asks the gateway for a presigned URL")
-        result = await self._wait_for_result(handle)
-        if result.state is not JobState.SUCCEEDED:
+        if url is not None:
+            outside.parent.mkdir(parents=True, exist_ok=True)
+            await site.compute.downloads({url: outside})
+            run.report(f"the worker uploaded the image to {url}; the gateway downloaded it")
+        try:
+            copy = await asyncio.to_thread(_LocalCopy.of, outside)
+        except OSError:
             raise ProviderError(
-                "gpu_smoke_upload_failed",
-                "The upload Job did not succeed",
-                details={"state": result.state.value, "error": result.error.code if result.error else "-"},
-            )
-        if len(result.artifacts) != 1:
-            raise ProviderError("gpu_smoke_upload_unreported", "The upload Job did not report the image")
-        (uploaded,) = result.artifacts
-        self.run_.report(
-            f"worker uploaded {uploaded.uri} ({uploaded.size_bytes} bytes, SHA-256 {uploaded.sha256})"
-        )
-        return uploaded
+                "gpu_smoke_render_unshared", f"The gateway cannot read the rendered image at {outside}"
+            ) from None
+        run.report(f"the gateway reads {outside}: {copy.size_bytes} bytes, SHA-256 {copy.sha256}")
+        return outside, copy
 
-    async def _wait_for_result(self, handle: JobHandle) -> JobResult:
-        deadline = asyncio.get_running_loop().time() + self.run_.timings.job_seconds
+    async def _command(
+        self,
+        controller: Any,
+        image_key: str,
+        name: str,
+        argv: tuple[str, ...],
+        *,
+        lines: int = _OUTPUT_LINES,
+        post_transfers: tuple[ObjectTransfer, ...] = (),
+    ) -> tuple[JobResult, JobLogs]:
+        """Run ``argv`` as a Job in the open container of ``image_key``, then its ``post_transfers``;
+        its result and the last ``lines`` of its output."""
+        run, timings = self.run_, self.run_.timings
+        project = self.site.project(run.plan_project, image_key)
+        execution = ExecutionRef(
+            plan_id=PLAN_ID, project_id=project.key.project_id, run_id="smoke", job_id=name
+        )
+        job = JobSpec(
+            key=JobKey(scope=project.key.scope, target_id=project.key.target_id, execution=execution),
+            submission_key=f"gpu-smoke-{run.run_id}-{name}",
+            container=replace(project.container, argv=argv),
+            post_transfers=post_transfers,
+        )
+        handle = await controller.start_job(
+            project,
+            job,
+            ready_seconds=timings.project_ready_seconds,
+            submit_seconds=timings.job_seconds,
+            poll_seconds=timings.poll_seconds,
+        )
+        result = await self._wait_for_result(controller, handle)
+        max_bytes = min(MAX_LOG_BYTES, lines * _LINE_BYTES)
+        return result, await controller.logs(handle, tail=lines, max_bytes=max_bytes)
+
+    async def _wait_for_result(self, controller: Any, handle: JobHandle) -> JobResult:
+        timings = self.run_.timings
+        deadline = asyncio.get_running_loop().time() + timings.job_seconds
         while True:
-            if (await self.controller.get(handle)).state.terminal:
-                result = await self.controller.result(handle)
+            if (await controller.get(handle)).state.terminal:
+                result = await controller.result(handle)
                 if result is not None:
                     return result
             if asyncio.get_running_loop().time() >= deadline:
                 raise ProviderError("gpu_smoke_timeout", "The Job did not finish in time")
-            await asyncio.sleep(self.run_.timings.poll_seconds)
+            await asyncio.sleep(timings.poll_seconds)
 
-    async def _download(self, storage_controller: StorageController) -> "_LocalCopy":
-        """Download the object with the gateway's own credentials and hash the local copy."""
-        run = self.run_
-        try:
-            storage = await storage_controller.create_storage(run.request.storage)
-            if storage is None:
-                raise ProviderError(
-                    "gpu_smoke_storage_unavailable",
-                    "The gateway could not open the S3 storage; see the gateway log"
-                    " (under OpenShell, the sandbox policy must allow the S3 endpoint)",
-                )
-            run.local_image.parent.mkdir(parents=True, exist_ok=True)
-            await storage.download(run.object_key, run.local_image)
-        finally:
-            await storage_controller.close()
-        return await asyncio.to_thread(_LocalCopy.of, run.local_image)
+    async def _release(self, succeeded: bool) -> None:
+        """Close the run's containers, or cancel them after a failure (a Job may still run)."""
+        state = SessionState.SUCCEEDED if succeeded else SessionState.FAILED
+        self.run_.report("closing the containers" if succeeded else "cancelling the containers")
+        await asyncio.to_thread(self.site.release, PLAN_ID, state)
 
-    async def _stop(self, project: ProjectHandle, succeeded: bool) -> None:
-        # Closing needs an idle Project; after a failure a Job may still run, so cancel instead.
-        stop = self.controller.close_project if succeeded else self.controller.cancel_project
-        try:
-            snapshot = await stop(project)
-        except KhaiError as error:
-            _LOGGER.warning(
-                "GPU smoke test %s: could not stop the Project (%s); the worker's safeguards will stop it",
-                self.run_.run_id,
-                error.code,
-            )
-            return
-        self.run_.report(f"Project {snapshot.state.value}")
+    def _release_once_opened(self, _opening: asyncio.Future) -> None:
+        """Cancel the containers a cancelled run's opening thread left open."""
+        self._late_release = asyncio.ensure_future(
+            asyncio.to_thread(self.site.release, PLAN_ID, SessionState.CANCELLED)
+        )
