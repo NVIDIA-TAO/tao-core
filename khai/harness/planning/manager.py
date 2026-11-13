@@ -7,10 +7,12 @@ A plain thread that runs for the gateway's lifetime. Each round (``step``) it re
 owner's plans (``PlanBackend.queue``), then:
 
 1. tells the user what they were not told yet, as an automatic chat turn on the chat thread
-   (``[automatic]`` and the item's ``text``, which the backend writes): for CV, that a plan was
-   submitted for execution, that a gear stage of a running plan ended, that a plan waits for the
-   plan agent's decision longer than expected, that a plan ended (with the plan agent's last
-   report), and what the plan agent did about the user's plan command; a plan's end waits until
+   (``[automatic]`` and the item's ``text``, which the backend writes, then its ``raw_error`` if it
+   has one, which the gateway agent's later turns do not read: ``automatic_message``): for CV, that
+   a plan was submitted for execution, that a gear stage of a running plan ended, that a plan waits
+   for the plan agent's decision longer than expected, that a plan ended (with the plan agent's last
+   report, or the raw error of a plan that failed), and what the plan agent did about the user's plan
+   command; a plan's end waits until
    the executor is done with the plan, so the message carries the plan agent's final report; a
    session that is busy is tried again next round, and each message is recorded as sent
    (``PlanBackend.reported``), so a restart neither loses nor repeats it (``to_report`` is a
@@ -44,6 +46,35 @@ CHAT_CALL_SECONDS = 30.0
 # Marks a chat turn the plan scheduler started, not the user (the chat CLI shows these turns as
 # plan updates: khai.apps ``cli/render.py`` ``AUTOMATIC_PREFIX``).
 AUTOMATIC_PREFIX = "[automatic]"
+# An item's raw error (``to_report`` ``raw_error``, such as why a plan failed) ends its automatic
+# message, after this line: the user sees it as it is and Intake reads it in that turn to explain it,
+# but the gateway agent's later turns get the message without it (``without_raw_error``), so its
+# context keeps only Intake's own summary.
+RAW_ERROR_HEADER = "Raw error:"
+RAW_ERROR_LEFT_OUT = "(The raw error was shown to the user and is left out here.)"
+RAW_ERROR_MAX_CHARS = 16_000  # longer is cut, so the message stays within a chat turn's limit
+
+
+def automatic_message(item: Mapping[str, Any]) -> str:
+    """The automatic chat turn telling the user about a ``to_report`` item: ``AUTOMATIC_PREFIX``, its
+    ``text``, then its ``raw_error`` (if any; at most ``RAW_ERROR_MAX_CHARS``) under
+    ``RAW_ERROR_HEADER``."""
+    text = f"{AUTOMATIC_PREFIX} {item['text']}"
+    raw = item.get("raw_error")
+    if not raw:
+        return text
+    if len(raw) > RAW_ERROR_MAX_CHARS:
+        raw = f"{raw[:RAW_ERROR_MAX_CHARS]}\n[... cut: {len(raw) - RAW_ERROR_MAX_CHARS} more characters]"
+    return f"{text}\n\n{RAW_ERROR_HEADER}\n{raw}"
+
+
+def without_raw_error(content: str) -> str:
+    """A message as the gateway agent's later turns read it: an automatic message's raw error (all
+    after ``RAW_ERROR_HEADER``) replaced by ``RAW_ERROR_LEFT_OUT``; any other message unchanged."""
+    if not content.startswith(AUTOMATIC_PREFIX):
+        return content
+    text, header, _ = content.partition(f"\n\n{RAW_ERROR_HEADER}\n")
+    return f"{text}\n\n{RAW_ERROR_LEFT_OUT}" if header else content
 
 
 class PlanScheduler:
@@ -124,7 +155,7 @@ class PlanScheduler:
 
     def _tell(self, item: Mapping[str, Any]) -> None:
         try:
-            self._on_chat_thread(item["owner"], f"{AUTOMATIC_PREFIX} {item['text']}")
+            self._on_chat_thread(item["owner"], automatic_message(item))
         except ConflictError:
             log_event(_LOGGER, "plan.report_deferred", level=logging.DEBUG, report=item["event"])
             return

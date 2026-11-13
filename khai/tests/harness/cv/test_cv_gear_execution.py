@@ -17,7 +17,7 @@ from khai.core.cv.container import JobState
 from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, run_action_async
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.gear_session import GearSessions, GearSite, SessionState
+from khai.harness.cv.gear_session import GearSessions, GearSite, SessionState, _preparation_phase
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.session import GearExecution, SessionConfig
 
@@ -157,6 +157,17 @@ def test_the_actions_hand_the_injected_compute_the_configured_images(tmp_path):
     assert site["execution"].transfers_url is None
 
 
+def test_the_free_space_a_workers_disk_needs_is_200_gb_unless_the_execution_says(tmp_path):
+    execution = SessionConfig.load(write_config(tmp_path, {"execution": COMPUTE})).gear_execution
+    assert execution.min_free_gb == 200
+    section = {**COMPUTE, "min_free_gb": 50.5}
+    execution = SessionConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
+    assert execution.min_free_gb == 50.5
+    for value in (-1, "200"):
+        error = load_error(tmp_path, {"execution": {**COMPUTE, "min_free_gb": value}})
+        assert any("min_free_gb" in issue for issue in error.info.details["issues"]), value
+
+
 def test_the_execution_may_name_an_s3_location_for_the_transfers_check(tmp_path):
     section = {**COMPUTE, "transfers_url": "s3://khai-bucket/transfers/"}
     execution = SessionConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
@@ -223,11 +234,16 @@ def test_a_failed_release_is_logged_and_the_session_keeps_its_outcome(tmp_path, 
 
 
 class UnsharedSite:
-    """A gear site whose worker shares none of its folders: ``open`` refuses."""
+    """A gear site whose worker passes its preflight check (``preflight``: ``checked``) but shares none
+    of its folders: ``open`` refuses."""
 
     def __init__(self, root: Path) -> None:
-        self.root, self.opened, self.released = root, [], []
+        self.root, self.opened, self.released, self.checked = root, [], [], []
         self.context, self.model_store, self.providers = CvContext(None), None, None
+
+    def preflight(self, plan_id: str, project_id: str) -> dict:
+        self.checked.append((plan_id, project_id))
+        return {"worker_id": "gpu-2", "sharing": "mounts"}
 
     def open(self, plan_id: str, project_id: str) -> None:
         self.opened.append((plan_id, project_id))
@@ -252,9 +268,104 @@ def test_a_session_opens_its_containers_first_and_a_refusal_fails_it_with_the_re
         time.sleep(0.01)
     status = sessions.status("plan-a.3.data")
     assert (status.state, status.error) == (JobState.FAILED, "Worker gpu-2 does not share the gear's folders")
-    assert site.opened == [("plan-a", "r3")]
+    assert site.checked == site.opened == [("plan-a", "r3")]
     assert site.released == [("plan-a", SessionState.FAILED)]
     assert sessions.progress("plan-a.3.data")["phase"] == "preparing the model files"  # no longer opening
+
+
+class FailingPreflightSite(UnsharedSite):
+    """A gear site whose worker fails its preflight check."""
+
+    REPORT = "Worker gpu-2 failed the preflight check, so plan plan-a did not start its gear (1 check failed)"
+
+    def preflight(self, plan_id: str, project_id: str) -> dict:
+        self.checked.append((plan_id, project_id))
+        raise ProviderError("worker_preflight_failed", self.REPORT)
+
+
+def wait_ended(sessions: GearSessions, job_id: str):
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not sessions.status(job_id).state.terminal:
+        assert time.monotonic() < deadline, "the session did not end"
+        time.sleep(0.01)
+    return sessions.status(job_id)
+
+
+def test_a_failed_preflight_check_fails_the_session_with_its_code_and_opens_no_container(tmp_path):
+    site = FailingPreflightSite(tmp_path)
+    sessions = OpeningGear(site)
+    sessions.submit("plan-a.3.data", {"plan_id": "plan-a", "revision": 3})
+    status = wait_ended(sessions, "plan-a.3.data")
+    assert (status.state, status.error, status.error_code) == (
+        JobState.FAILED,
+        FailingPreflightSite.REPORT,
+        "worker_preflight_failed",
+    )
+    assert (site.checked, site.opened) == ([("plan-a", "r3")], [])
+    assert site.released == [("plan-a", SessionState.FAILED)]
+
+
+def test_the_preflight_check_runs_each_time_the_session_starts_or_resumes(tmp_path):
+    """A resume (a gateway restart, an answered decision, a resumed plan) checks the worker again."""
+
+    class SharedSite(UnsharedSite):
+        def open(self, plan_id: str, project_id: str) -> None:
+            self.opened.append((plan_id, project_id))
+
+    site = SharedSite(tmp_path)
+    sessions = OpeningGear(site)
+    record = {"job": {"plan_id": "plan-a", "revision": 3}, "state": SessionState.SUBMITTED}
+    sessions._save("plan-a.3.data", record)
+    record = sessions._opened("plan-a.3.data", record)
+    assert record["preflight"] == {"worker_id": "gpu-2", "sharing": "mounts"}
+    assert "opening" not in record
+    sessions._opened("plan-a.3.data", record)  # resumed
+    assert site.checked == site.opened == [("plan-a", "r3")] * 2
+
+
+def test_a_session_checking_its_worker_says_so():
+    checking = _preparation_phase({"opening": "worker"})
+    assert checking.startswith("checking the worker (its preflight check")
+    opening = "opening the gear containers (the worker pulls their images)"
+    assert _preparation_phase({"opening": "containers"}) == _preparation_phase({"opening": True}) == opening
+
+
+class FlakyWorkerSite(UnsharedSite):
+    """A gear site whose worker fails its preflight check until ``fixed``; it then shares no folders."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.fixed = False
+
+    def preflight(self, plan_id: str, project_id: str) -> dict:
+        self.checked.append((plan_id, project_id))
+        if not self.fixed:
+            raise ProviderError("worker_preflight_failed", FailingPreflightSite.REPORT)
+        return {"worker_id": "gpu-2", "sharing": "mounts"}
+
+
+def test_a_session_its_failed_preflight_check_ended_resumes_when_submitted_again(tmp_path):
+    """Its plan was resumed: the session goes on from where it stopped, checking the worker again."""
+    site = FlakyWorkerSite(tmp_path)
+    sessions = OpeningGear(site)
+    request = {"plan_id": "plan-a", "revision": 3}
+    sessions.submit("plan-a.3.data", request)
+    assert wait_ended(sessions, "plan-a.3.data").error_code == "worker_preflight_failed"
+    sessions.submit("plan-a.3.data", request)  # the worker still fails: it fails again
+    assert wait_ended(sessions, "plan-a.3.data").error_code == "worker_preflight_failed"
+    assert len(site.checked) == 2
+
+    site.fixed = True
+    sessions.submit("plan-a.3.data", request)
+    status = wait_ended(sessions, "plan-a.3.data")
+    assert (status.error, status.error_code) == (
+        "Worker gpu-2 does not share the gear's folders",
+        "worker_files_unshared",
+    )  # the check passed, so it went on to open the containers
+    assert (len(site.checked), site.opened) == (3, [("plan-a", "r3")])
+    sessions.submit("plan-a.3.data", request)  # a session that failed for another reason is left alone
+    time.sleep(0.05)
+    assert len(site.checked) == 3
 
 
 class StagingGear(GearSessions):

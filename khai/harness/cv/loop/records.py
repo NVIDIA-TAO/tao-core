@@ -5,7 +5,8 @@
 A plan waits in the queue (``queued``) until the plan executor starts it, then runs attempts one
 at a time. An attempt is one teacher run with the gears of one plan
 revision. It has a Data Gear stage and, when the agent asks for it, a Model Gear stage. Each
-stage runs steps.
+stage runs steps. A plan fails (``failed``) when the worker fails its preflight check as a stage
+starts there.
 """
 
 from collections.abc import Mapping
@@ -26,10 +27,16 @@ class LoopStatus(str, Enum):
     CANDIDATE_FOUND = "candidate_found"
     EXHAUSTED = "exhausted"
     STOPPED = "stopped"
+    FAILED = "failed"  # the plan cannot run: its worker failed the preflight check (``reason``: why)
 
     @property
     def terminal(self) -> bool:
-        return self in (LoopStatus.CANDIDATE_FOUND, LoopStatus.EXHAUSTED, LoopStatus.STOPPED)
+        return self in (
+            LoopStatus.CANDIDATE_FOUND,
+            LoopStatus.EXHAUSTED,
+            LoopStatus.STOPPED,
+            LoopStatus.FAILED,
+        )
 
 
 class StageStatus(str, Enum):
@@ -180,6 +187,7 @@ class StepRecord:
     result: Mapping[str, Any] | None = None
     error: str | None = None
     gpu_seconds: float = 0.0
+    error_code: str | None = None  # a failed job's error code, when its backend gave one
 
     @property
     def job_id(self) -> str:

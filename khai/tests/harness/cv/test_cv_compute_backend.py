@@ -82,24 +82,38 @@ def sha256(data: bytes) -> str:
 
 @dataclass
 class FakeWorker:
-    """The worker's plugin as the gear site reaches it: its registration and its mount check, which reads
+    """The worker's plugin as the gear site reaches it: its registration, its mount check, which reads
     each source's check file on this machine unless ``answers`` says what it reads there (another
-    machine's folder) or why it cannot mount it (an error code)."""
+    machine's folder) or why it cannot mount it (an error code), and its readiness check, which answers
+    ``readiness`` (image -> failed check -> reason) and ``free_bytes`` (or raises ``readiness_error``)."""
 
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     answers: dict = field(default_factory=dict)
     asked: list = field(default_factory=list)
     delay: float = 0.0  # seconds between being asked and reading the check files
     worker_id: str = TARGET
+    readiness: dict = field(default_factory=dict)
+    free_bytes: int = 500 * 10**9
+    readiness_error: Exception | None = None
+    readiness_asked: list = field(default_factory=list)
+    registered: bool = True
 
     @property
     def listener(self):
         return self
 
     async def wait_for_worker(self, worker_id, timeout_seconds):
+        if not self.registered:
+            raise ProviderError("worker_connection_unavailable", "The worker is not connected")
         return WorkerRegistration(
             worker_id=worker_id, instance_id=self.instance_id, scope=SCOPE, target_id=TARGET
         )
+
+    async def check_readiness(self, spec):
+        self.readiness_asked.append(spec)
+        if self.readiness_error is not None:
+            raise self.readiness_error
+        return dict(self.readiness.get(spec.container.image, {})), self.free_bytes
 
     async def check_mounts(self, spec):
         mounts = spec.container.mounts
@@ -769,6 +783,116 @@ class OpenTests(ComputeBackendTestCase):
         self.assertEqual(raised.exception.code, "worker_project_capacity")
         self.assertIn("raise it to at least 2", raised.exception.info.message)
         self.assertIn("KHAI_MAX_ACTIVE_PROJECTS", raised.exception.info.message)
+
+
+class PreflightTests(ComputeBackendTestCase):
+    """The worker's preflight check when a plan Project starts there: every check again, each time."""
+
+    LOGIN = "registry_login_required: registry.example refuses the registry login of account khai"
+
+    def preflight_error(self, site=None, project_id="r1"):
+        with self.assertRaises(ProviderError) as raised:
+            (site or self.site).preflight("plan-a", project_id)
+        self.assertEqual(raised.exception.code, "worker_preflight_failed")
+        return raised.exception
+
+    def test_a_worker_passing_every_check_is_recorded_and_no_container_opens(self):
+        checked = self.site.preflight("plan-a", "r1")
+        self.assertEqual(
+            {key: checked[key] for key in ("worker_id", "free_gb", "sharing")},
+            {"worker_id": TARGET, "free_gb": 500.0, "sharing": "mounts"},
+        )
+        self.assertEqual(checked["instance_id"], self.worker().instance_id)
+        asked = {spec.key.project_id: spec.container for spec in self.worker().readiness_asked}
+        self.assertEqual(sorted(asked), ["r1.data_services", "r1.pytorch"])
+        self.assertEqual(asked["r1.pytorch"].image, PYTORCH)
+        for container in asked.values():  # the containers as they would run, their files checked apart
+            self.assertEqual((container.mounts, container.resources.gpu_devices), ((), ("all",)))
+        self.assertEqual(len(self.worker().asked), 1)  # the mount check
+        self.assertEqual(self.controller.projects, {})
+
+    def test_every_check_runs_again_each_time_a_plan_project_starts(self):
+        """Nothing an earlier check found is trusted: the worker machine can change."""
+        self.site.open("plan-a", "r1")  # decides the worker's mode and keeps it for the Jobs
+        self.site.preflight("plan-a", "r2")
+        self.site.preflight("plan-a", "r3")
+        self.assertEqual(len(self.worker().asked), 3)
+        self.assertEqual(len(self.worker().readiness_asked), 4)
+
+    def test_failed_checks_are_reported_each_with_its_reason_and_what_passed(self):
+        self.worker().readiness = {PYTORCH: {"image": self.LOGIN}}
+        self.worker().free_bytes = 150 * 10**9
+        error = self.preflight_error()
+        message = error.info.message
+        self.assertTrue(
+            message.startswith(
+                f"Worker {TARGET} failed the preflight check, so plan plan-a's gear cannot run there"
+                " (2 checks failed):\n"
+            )
+        )
+        self.assertIn(f"\n- image pytorch (registry.example/tao-pytorch): {self.LOGIN}\n", message)
+        self.assertIn(
+            "\n- disk: 150.0 GB free on the disk of the worker's root folder; a plan needs at least 200 GB"
+            " free there (data_gear.execution.min_free_gb)",
+            message,
+        )
+        self.assertIn("\nPassed: image data_services (registry.example/tao-data-services); GPU.", message)
+        self.assertTrue(message.endswith("\nNot checked until the checks above pass: files."))
+        self.assertEqual(self.worker().asked, [])  # the files are checked once the rest passed
+        self.assertEqual(self.controller.projects, {})
+        details = error.info.details
+        self.assertEqual((details["free_bytes"], details["min_free_bytes"]), (150 * 10**9, 200 * 10**9))
+        self.assertEqual(sorted(details["failed"]), ["disk", "image pytorch (registry.example/tao-pytorch)"])
+
+    def test_a_gpu_the_containers_cannot_use_is_reported_once(self):
+        reason = "nvidia_runtime_not_configured: Configure the NVIDIA runtime for Docker and recheck"
+        self.worker().readiness = {image: {"gpu": reason} for image in (PYTORCH, DATA_SERVICES)}
+        message = self.preflight_error().info.message
+        self.assertIn("(1 check failed)", message)
+        needs = "(the containers need the NVIDIA driver, the NVIDIA Container"
+        self.assertIn(f"\n- GPU: {reason} {needs}", message)
+
+    def test_unshared_files_fail_the_check_and_no_job_uses_the_mode_kept_before(self):
+        self.site.open("plan-a", "r1")
+        self.worker().answers = {str(self.data): "mount_source_not_allowed"}
+        message = self.preflight_error(project_id="r2").info.message
+        self.assertIn(
+            f"\n- files: Worker {TARGET} does not share the gear's folders with the gateway"
+            f" ({self.data}: outside the worker's allowed mount roots); no S3 location is configured",
+            message,
+        )
+        self.assertIn("Passed: image data_services", message)
+        with self.assertRaises(ProviderError) as raised:  # the kept mode is gone: the next open checks
+            self.site.open("plan-a", "r2")
+        self.assertEqual(raised.exception.code, "worker_files_unshared")
+
+    def test_a_worker_sharing_no_folder_passes_over_s3(self):
+        self.unshare()
+        site = self.transfers_site()
+        self.assertEqual(site.preflight("plan-a", "r1")["sharing"], "transfers")
+        projects = self.controller.projects.values()
+        probe = next(p for p in projects if "transfers-probe" in p.spec.key.project_id)
+        self.assertIs(probe.state, ProjectState.CANCELLED)
+
+    def test_a_worker_that_cannot_be_checked_fails_the_check(self):
+        self.worker().readiness_error = ProviderError("worker_disk_unreadable", "Cannot read the disk")
+        message = self.preflight_error().info.message
+        self.assertIn(
+            f"\n- worker: Worker {TARGET} could not be checked: worker_disk_unreadable: Cannot read the disk",
+            message,
+        )
+        self.assertTrue(message.endswith("\nNot checked until the checks above pass: GPU, disk, files."))
+
+    def test_no_worker_to_check_fails_the_check(self):
+        self.worker().registered = False
+        message = self.preflight_error().info.message
+        self.assertTrue(message.startswith("No worker could be checked for plan plan-a:"))
+        self.assertIn("worker_connection_unavailable", message)
+
+    def test_the_free_space_a_plan_needs_is_the_sites_setting(self):
+        self.worker().free_bytes = 150 * 10**9
+        site = self.make_site(self.compute, replace(self.execution, min_free_gb=100))
+        self.assertEqual(site.preflight("plan-a", "r1")["free_gb"], 150.0)
 
 
 class TransfersTests(ComputeBackendTestCase):

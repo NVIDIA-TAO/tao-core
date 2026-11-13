@@ -7,9 +7,11 @@ import asyncio
 import logging
 import os
 import queue
+import shutil
 import stat
 import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,7 +31,7 @@ from khai.core.contracts.jobs import (
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.workers import MOUNT_CHECK_FILE
+from khai.core.contracts.workers import MAX_READINESS_ERROR_CHARS, MOUNT_CHECK_FILE
 from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.projects import project_identity
 from khai.integrations.compute.workers.entrypoint import ExecutionWorker
@@ -72,6 +74,7 @@ class FakeRuntime:
         self.fail_inspect_exec = False
         self.startup_exits = False
         self.stop_confirms = True
+        self.readiness_failures = {}  # a readiness method's name -> the error it raises
 
     def inspect_container(self, identity):
         self.calls.append(("inspect_container", identity))
@@ -79,6 +82,16 @@ class FakeRuntime:
 
     def check_ready(self, profile):
         pass
+
+    def check_pull_access(self, profile):
+        self.calls.append(("check_pull_access", profile.image))
+        if "check_pull_access" in self.readiness_failures:
+            raise self.readiness_failures["check_pull_access"]
+
+    def check_prerequisites(self, gpu_devices=()):
+        self.calls.append(("check_prerequisites", gpu_devices))
+        if "check_prerequisites" in self.readiness_failures:
+            raise self.readiness_failures["check_prerequisites"]
 
     def pull_image(self, profile):
         self.calls.append(("pull_image", profile.image))
@@ -3068,3 +3081,89 @@ def test_mount_check_never_waits_on_a_fifo_planted_as_the_check_file(tmp_path, p
             await executor.shutdown()
 
     assert asyncio.run(scenario()) == ({}, {str(folder): "mount_token_unreadable"})
+
+
+def _gpu_project(project):
+    """``project`` with a container that asks for every GPU, as a gear container does."""
+    gpus = ResourceRequirements(gpu_devices=("all",))
+    return replace(project, container=replace(project.container, resources=gpus))
+
+
+def _checked(executor, spec, times=1):
+    async def scenario():
+        await executor.start()
+        try:
+            return [await executor.check_readiness(spec) for _ in range(times)]
+        finally:
+            await executor.shutdown()
+
+    return asyncio.run(scenario())
+
+
+def test_readiness_check_reports_each_failed_check_and_the_free_space_and_changes_nothing(
+    tmp_path, project, monkeypatch
+):
+    """The image's registry login and the GPU prerequisites are asked of the engine; the free space is
+    the state directory's disk. No container, pull or Project comes of it."""
+    runtime = FakeRuntime()
+    runtime.readiness_failures = {
+        "check_pull_access": CapabilityError("registry_login_required", "nvcr.io refuses the login"),
+        "check_prerequisites": CapabilityError("nvidia_toolkit_missing", "Install the toolkit"),
+    }
+    executor = worker(tmp_path, project, runtime)
+    disks = []
+
+    def disk_usage(path):
+        disks.append(path)
+        return SimpleNamespace(total=10**12, used=9 * 10**11, free=150 * 10**9)
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    ((errors, free_bytes),) = _checked(executor, _gpu_project(project))
+    assert errors == {
+        "image": "registry_login_required: nvcr.io refuses the login",
+        "gpu": "nvidia_toolkit_missing: Install the toolkit",
+    }
+    assert (free_bytes, disks) == (150 * 10**9, [executor.state_dir])
+    assert runtime.calls == [
+        ("check_pull_access", project.container.image),
+        ("check_prerequisites", ("all",)),
+        ("close", None),
+    ]
+    assert not executor.projects.entries()
+
+
+def test_readiness_check_passes_with_no_reasons_and_checks_again_each_time(tmp_path, project):
+    """Nothing is kept: the worker machine can change between two checks."""
+    runtime = FakeRuntime()
+    executor = worker(tmp_path, project, runtime)
+    first, second = _checked(executor, _gpu_project(project), times=2)
+    assert first[0] == second[0] == {}
+    assert first[1] > 0
+    asked = [call for call in runtime.calls if call[0] in ("check_pull_access", "check_prerequisites")]
+    assert len(asked) == 4
+
+
+def test_a_readiness_reason_is_bounded(tmp_path, project):
+    runtime = FakeRuntime()
+    runtime.readiness_failures = {"check_pull_access": ProviderError("registry_unreachable", "x" * 5000)}
+    ((errors, _),) = _checked(worker(tmp_path, project, runtime), project)
+    assert len(errors["image"]) == MAX_READINESS_ERROR_CHARS
+    assert errors["image"].startswith("registry_unreachable: xxx")
+
+
+def test_readiness_check_belongs_to_the_worker_binding_and_a_started_worker(tmp_path, project):
+    executor = worker(tmp_path, project, FakeRuntime())
+
+    async def scenario():
+        with pytest.raises(ProviderError) as unavailable:
+            await executor.check_readiness(project)
+        assert unavailable.value.code == "worker_unavailable"
+        await executor.start()
+        try:
+            with pytest.raises(ValidationError) as foreign:
+                await executor.check_readiness(replace(project, key=replace(project.key, target_id="other")))
+            assert foreign.value.code == "worker_scope_mismatch"
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())

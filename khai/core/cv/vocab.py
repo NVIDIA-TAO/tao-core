@@ -605,6 +605,7 @@ class ErrorCode(Name):
     UNSUPPORTED_SPACE = "unsupported_space"
     UNSUPPORTED_TASK = "unsupported_task"
     USER_STAGING_REQUIRED = "user_staging_required"
+    WORKER_PREFLIGHT_FAILED = "worker_preflight_failed"  # a worker cannot run a plan Project: the plan fails
     WORKFLOW_CHANGED = "workflow_changed"
     WORKFLOW_ID_TAKEN = "workflow_id_taken"
     WORKFLOW_MISMATCH = "workflow_mismatch"

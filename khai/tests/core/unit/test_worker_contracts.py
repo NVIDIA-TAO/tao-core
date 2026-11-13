@@ -31,6 +31,9 @@ from khai.core.contracts.jobs import (
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import (
     MAX_MOUNT_TOKEN_CHARS,
+    MAX_READINESS_ERROR_CHARS,
+    READINESS_GPU,
+    READINESS_IMAGE,
     WorkerAction,
     WorkerReply,
     WorkerRequest,
@@ -81,6 +84,8 @@ def _request(spec, action):
         project = _project(spec)
         mounted = replace(project.container, mounts=(JOBS_MOUNT, DATA_MOUNT))
         payload = {"project_spec": replace(project, container=mounted)}
+    elif action is WorkerAction.CHECK_READINESS:
+        payload = {"project_spec": _project(spec)}
     return WorkerRequest(request_id="request", action=action, **payload)
 
 
@@ -122,18 +127,22 @@ def _reply(spec, action):
             "mount_tokens": {JOBS_MOUNT.source: "a" * 64},
             "mount_errors": {DATA_MOUNT.source: "mount_source_not_allowed"},
         },
+        WorkerAction.CHECK_READINESS: {
+            "readiness_errors": {READINESS_IMAGE: "registry_login_required: log in on the worker"},
+            "free_bytes": 250 * 10**9,
+        },
     }
     return WorkerReply(request_id="request", action=action, **fields[action])
 
 
 @pytest.mark.parametrize("action", list(WorkerAction))
-def test_all_actions_round_trip_in_schema_three(spec, action):
+def test_all_actions_round_trip_in_schema_four(spec, action):
     for record in (_request(spec, action), _reply(spec, action)):
         payload = record.to_dict()
-        assert payload["schema_version"] == 3
+        assert payload["schema_version"] == 4
         assert type(record).from_dict(payload) == record
-        # An older peer (version 2 has no mount check) and a future version are both refused.
-        for version in (2, 4):
+        # An older peer (version 3 has no readiness check) and a future version are both refused.
+        for version in (3, 5):
             with pytest.raises(SchemaVersionError):
                 type(record).from_dict({**payload, "schema_version": version})
         with pytest.raises(ValidationError):
@@ -314,6 +323,42 @@ def test_a_mount_check_reply_answers_each_source_once_with_bounded_text(spec, an
 def test_a_mount_check_reply_may_answer_with_errors_only(spec):
     reply = replace(_reply(spec, WorkerAction.CHECK_MOUNTS), mount_tokens={})
     assert WorkerReply.from_dict(reply.to_dict()) == reply
+
+
+def test_a_readiness_check_names_the_project_whose_container_is_checked_and_nothing_else(spec):
+    request = _request(spec, WorkerAction.CHECK_READINESS)
+    assert request.project_spec.container.image == spec.container.image
+    for foreign in ({"project_key": project_key(spec.key)}, {"handle": job_handle(spec)}):
+        with pytest.raises(ValidationError):
+            replace(request, **foreign)
+    with pytest.raises(ValidationError):  # its answers belong to its own action only
+        replace(_reply(spec, WorkerAction.CHECK_MOUNTS), readiness_errors={}, free_bytes=1)
+
+
+def test_a_readiness_reply_with_every_check_passed_has_no_reasons_but_the_free_bytes(spec):
+    reply = replace(_reply(spec, WorkerAction.CHECK_READINESS), readiness_errors={}, free_bytes=0)
+    assert WorkerReply.from_dict(reply.to_dict()) == reply
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {"readiness_errors": {"disk": "full"}},
+        {"readiness_errors": {READINESS_GPU: "x" * (MAX_READINESS_ERROR_CHARS + 1)}},
+        {"readiness_errors": {READINESS_GPU: "  "}},
+        {"readiness_errors": {READINESS_GPU: "a\x00b"}},
+        {"free_bytes": -1},
+        {"free_bytes": None},
+        {"readiness_errors": None},
+    ],
+    ids=[
+        "unknown-check", "long-reason", "blank-reason", "nul-reason", "negative-space", "no-space",
+        "no-reasons",
+    ],
+)
+def test_a_readiness_reply_answers_known_checks_with_bounded_reasons_and_the_free_space(spec, answers):
+    with pytest.raises(ValidationError):
+        replace(_reply(spec, WorkerAction.CHECK_READINESS), **answers)
 
 
 def test_storage_payloads_are_gone_from_worker_commands(spec):

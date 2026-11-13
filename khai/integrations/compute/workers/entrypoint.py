@@ -7,6 +7,7 @@ import asyncio
 import logging
 import math
 import os
+import shutil
 import stat
 import threading
 import time
@@ -40,7 +41,13 @@ from khai.core.contracts.jobs import (
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.workers import MAX_MOUNT_TOKEN_CHARS, MOUNT_CHECK_FILE
+from khai.core.contracts.workers import (
+    MAX_MOUNT_TOKEN_CHARS,
+    MAX_READINESS_ERROR_CHARS,
+    MOUNT_CHECK_FILE,
+    READINESS_GPU,
+    READINESS_IMAGE,
+)
 from khai.core.errors import (
     CapabilityError,
     ConflictError,
@@ -749,6 +756,44 @@ class ExecutionWorker:
             except KhaiError as error:
                 errors[mount.source] = error.code
         return tokens, errors
+
+    async def check_readiness(self, spec: ProjectSpec) -> tuple[dict[str, str], int]:
+        """Whether this worker could run ``spec``'s container now, by readiness check
+        (``READINESS_CHECKS``): its Docker holds the container's pinned image, or can pull it with the
+        registry login this account has (``check_pull_access``), and the NVIDIA driver, the GPUs the
+        container asks for and the NVIDIA Container Toolkit are ready (``check_prerequisites``).
+
+        Returns each failed check's reason (its error code and message) and the bytes free on the disk
+        holding this worker's state directory. Nothing is prepared, pulled or changed, and nothing is
+        kept: every call checks again.
+        """
+        self._scope(spec.key)
+        self._ready()
+        container = spec.container
+        checks = {
+            READINESS_IMAGE: lambda: self.runtime.check_pull_access(container),
+            READINESS_GPU: lambda: self.runtime.check_prerequisites(container.resources.gpu_devices),
+        }
+        errors = {}
+        for name, check in checks.items():
+            try:
+                await asyncio.to_thread(check)
+            except KhaiError as error:
+                errors[name] = f"{error.code}: {error.message}"[:MAX_READINESS_ERROR_CHARS]
+        try:
+            free_bytes = (await asyncio.to_thread(shutil.disk_usage, self.state_dir)).free
+        except OSError:
+            raise ProviderError(
+                "worker_disk_unreadable", "Cannot read the free space of the worker's disk"
+            ) from None
+        _LOGGER.info(
+            "Readiness check for %s/%s: free_bytes=%d, failed %s",
+            spec.key.plan_id,
+            spec.key.project_id,
+            free_bytes,
+            sorted(error.split(":", 1)[0] for error in errors.values()) or "none",
+        )
+        return errors, free_bytes
 
     @_accepted
     async def get_project(self, handle: ProjectHandle) -> ProjectSnapshot:

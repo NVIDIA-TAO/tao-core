@@ -46,6 +46,15 @@ class ContainerRuntime(Protocol):
         """Validate engine prerequisites and image availability without mutation."""
         ...
 
+    def check_prerequisites(self, gpu_devices: tuple[str, ...] = ()) -> None:
+        """Validate engine and GPU prerequisites for ``gpu_devices`` without mutation."""
+        ...
+
+    def check_pull_access(self, profile: ContainerSpec) -> None:
+        """Confirm the engine holds the profile's pinned image, or could pull it with its registry
+        login, without pulling it."""
+        ...
+
     def pull_image(self, profile: ContainerSpec) -> None:
         """Fetch the explicitly pinned image into the target engine cache."""
         ...

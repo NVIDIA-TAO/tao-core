@@ -155,11 +155,14 @@ class JobState(Name):
 
 @dataclass(frozen=True)
 class JobStatus:
-    """A Job's state; ``gpu_seconds`` is the GPU time the backend charged once the Job is terminal."""
+    """A Job's state; ``gpu_seconds`` is the GPU time the backend charged once the Job is terminal;
+    ``error_code``: the stable code of a failed Job's ``error``, when the backend knows it (for a gear
+    session, ``ErrorCode.WORKER_PREFLIGHT_FAILED`` when its worker failed the preflight check)."""
 
     state: JobState
     error: Optional[str] = None
     gpu_seconds: float = 0.0
+    error_code: Optional[str] = None
 
 
 class ExecutionPort(Protocol):

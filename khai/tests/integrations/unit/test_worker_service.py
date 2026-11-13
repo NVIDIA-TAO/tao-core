@@ -163,6 +163,11 @@ class FakeWorker:
         first, *others = spec.container.mounts
         return {first.source: "token"}, {mount.source: "mount_source_not_allowed" for mount in others}
 
+    async def check_readiness(self, spec):
+        self._check(spec.key)
+        self.calls.append("check_readiness")
+        return {"image": "registry_login_required: log in on the worker"}, 7 * 10**9
+
 
 def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
     worker = FakeWorker(spec)
@@ -195,6 +200,10 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
             {"/srv/jobs": "token"},
             {"/srv/data": "mount_source_not_allowed"},
         )
+        assert await plugin.check_readiness(worker.project_spec) == (
+            {"image": "registry_login_required: log in on the worker"},
+            7 * 10**9,
+        )
 
     asyncio.run(scenario())
     assert worker.calls == [
@@ -211,6 +220,7 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
         "close_project",
         "cancel_project",
         "check_mounts",
+        "check_readiness",
     ]
 
 

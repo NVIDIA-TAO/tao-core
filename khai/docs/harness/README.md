@@ -87,9 +87,12 @@ The four packages (khai.core, khai.harness, khai.integrations, khai.apps) are on
 backends through the khai-cv actions (`run_action`), as a test or step by step from Python. For
 the production Data Gear, a config sets `"domain": "production"` and a `data_gear` section (`root`:
 the gear sessions' folder, `execution`: `{"images": {...}, "default_image": ..., "worker_id"?, "container_user"?, "shm_size"?,
-"operation_images": {...}, "transfers_url"?}`, the images the Jobs run in; a gear session opens a container
-of each image on a GPU worker through ComputeController, once it is known how the worker gets the site's
-files: the folders it shares, else through S3 at `transfers_url`; the application injects that backend), optional `gpus`: the GPUs the Jobs can use, checked against each
+"operation_images": {...}, "transfers_url"?, "min_free_gb"?}`, the images the Jobs run in; a gear session
+checks the worker each time it starts or resumes (its preflight check: each image's registry login, the GPUs,
+at least `min_free_gb` (default 200) GB free on its disk, then how it gets the site's files; a failure fails
+the plan, which Intake resumes once the user fixed the worker), then opens
+a container of each image on a GPU worker through ComputeController, once it is known how the worker gets
+the site's files: the folders it shares, else through S3 at `transfers_url`; the application injects that backend), optional `gpus`: the GPUs the Jobs can use, checked against each
 teacher's `train.num_gpus`; see `cv/loop/session.py`). An optional
 `decision_overdue_seconds` (default 600) is how long a plan may wait for the plan supervisor's
 decision after a gear stage ended before the user is told; see `cv/loop/session.py`.

@@ -37,6 +37,12 @@ The user is told (``queue``'s ``to_report``, recorded by ``reported``) when a pl
 ``ServicePorts.decision_overdue_seconds`` after a stage ended (``decision_overdue``, once per
 stage), when a plan command was handled (``handled``) and when the plan ends (``ended``).
 
+A gear stage checks its worker each time its gear session starts or resumes (the gear session's
+preflight check). When the check fails, the plan fails (``failed``) with the check's report as its
+reason, without a decision of the plan supervisor: its ``ended`` item carries that report as
+``raw_error``, which the user sees as it is. Once the user fixed the worker, ``resume_plan`` runs
+the same plan again from where it stopped.
+
 One plan executor drives a started plan at a time: ``start`` and ``status`` with ``lease`` take or renew
 its lease (``LEASE_SECONDS``), and a plan leased to another executor is refused with
 ``plan_leased``.
@@ -59,6 +65,7 @@ from urllib.parse import urlparse
 from khai.core.cv.container import ExecutionPort
 from khai.core.cv.schema import workflow_id
 from khai.core.cv.validation import inline_refs
+from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
@@ -76,6 +83,8 @@ from khai.harness.cv.loop.records import (
     PlanCommand,
     Stage,
     StageStatus,
+    StepRecord,
+    StepStatus,
 )
 from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
@@ -120,11 +129,18 @@ REPORT_TEXTS = {
         " stop or change it."
     ),
     "ended": "Plan {plan_id} has ended ({status}). The plan supervisor's final report:\n\n{report}",
+    # The end of a failed plan: its item carries the raw error (``raw_error``), shown to the user as is.
+    "failed": (
+        "Plan {plan_id} has failed: its worker did not pass the preflight check, so the plan stopped"
+        " and nothing more runs. The raw error says what to fix on the worker; once it is fixed, the"
+        " user can resume the plan, which continues where it stopped."
+    ),
     "handled": (
         "The plan supervisor handled the user's command to {kind} plan {plan_id}. Its"
         " report:\n\n{report}"
     ),
 }
+PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value  # a step's error code that fails its plan
 # How long a plan may wait for the plan supervisor's decision after a stage ended before the user is
 # told (once per stage).
 DECISION_OVERDUE_SECONDS = 600.0
@@ -380,7 +396,8 @@ class CvService:
         started, with no pending plan command), ``executing`` (started and not ended, with their
         lease), ``commands`` (queued or ended plans with a pending plan command, which no
         execution handles) and ``to_report`` (a start, a stage's end, an overdue decision, an
-        end or a handled plan command the user has not been told about)."""
+        end or a handled plan command the user has not been told about; a failed plan's end with
+        its ``raw_error``)."""
         plans = self._store.plans()
         now = self._ports.clock()
         with_commands = {command.plan_id for command in self._store.pending_commands()}
@@ -567,6 +584,17 @@ class CvService:
         call = WriteCall(idempotency_key, "answer_decision", {"plan_id": plan_id, "decision": decision})
         return self._once(call, lambda: self._answer_decision(plan_id, decision))
 
+    def resume_plan(self, idempotency_key: str, plan_id: str) -> dict[str, Any]:
+        """Resume a plan that failed because its worker failed the preflight check, once the user fixed
+        the worker: the same plan (its revision, the proposal the user approved) runs again from where
+        it stopped. Its failed stage runs again, and its step is submitted again by the next reconcile:
+        the gear session continues its saved state, checking the worker again first. The plan's lease
+        is released for the plan executor, and the time it spent failed is not counted against its
+        wall-clock budget. ``plan_not_failed`` for a plan that did not fail, ``plan_replaced`` for one
+        that was replaced."""
+        call = WriteCall(idempotency_key, "resume_plan", {"plan_id": plan_id})
+        return self._once(call, lambda: self._resume_plan(self._owned_plan(plan_id)))
+
     def stop(self, idempotency_key: str, plan_id: str, reason: str) -> dict[str, Any]:
         """Stop the loop; a running stage is cancelled by the next reconciles."""
         call = WriteCall(idempotency_key, "stop", {"plan_id": plan_id, "reason": reason})
@@ -728,10 +756,12 @@ class CvService:
     def _entry(self, plan: Plan) -> dict[str, Any]:
         return {"plan_id": plan.plan_id, "owner": plan.owner, "revision": plan.revision}
 
-    def _report(self, plan: Plan, event: str, ref: str | None = None, **fields: Any) -> dict[str, Any]:
+    def _report(
+        self, plan: Plan, event: str, ref: str | None = None, text: str | None = None, **fields: Any
+    ) -> dict[str, Any]:
         """A ``to_report`` item: whose plan, the event, its ``ref`` (what ``reported`` names) and the
-        ``text`` the user is told (``REPORT_TEXTS``, filled from ``fields``)."""
-        text = REPORT_TEXTS[event].format(plan_id=plan.plan_id, status=plan.status.value, **fields)
+        ``text`` the user is told (``REPORT_TEXTS[text or event]``, filled from ``fields``)."""
+        text = REPORT_TEXTS[text or event].format(plan_id=plan.plan_id, status=plan.status.value, **fields)
         return {
             **self._entry(plan),
             "event": event,
@@ -744,7 +774,8 @@ class CvService:
         """What the user has not been told about the plan yet: its start, its stages' ends and an
         overdue decision while it runs, then its end. A plan that never started, or that was
         replaced, is not reported (the user asked for that); an ended plan's report covers its
-        stages."""
+        stages. A failed plan's end carries the raw error (``raw_error``: its worker's preflight
+        report), which the user sees as it is."""
         if plan.started_at is None:
             return []
         items = []
@@ -753,6 +784,9 @@ class CvService:
         if not plan.status.terminal:
             items.extend(self._unreported_stages(plan))
         elif plan.ended_reported_at is None and self._store.replaced_by(plan.plan_id) is None:
+            if plan.status is LoopStatus.FAILED:
+                items.append({**self._report(plan, "ended", text="failed"), "raw_error": plan.reason})
+                return items
             runs = self._store.agent_runs(plan.plan_id, 1)
             report = (runs[0].report if runs else None) or plan.reason or "no report"
             items.append(self._report(plan, "ended", report=report))
@@ -1054,6 +1088,67 @@ class CvService:
         ]
         return "\n".join(lines)
 
+    def _resume_plan(self, plan: Plan) -> dict[str, Any]:
+        if plan.status is not LoopStatus.FAILED:
+            raise ConflictError(
+                "plan_not_failed",
+                f"Plan {plan.plan_id} is {plan.status.value}: only a failed plan resumes",
+                {"status": plan.status.value},
+            )
+        replaced_by = self._store.replaced_by(plan.plan_id)
+        if replaced_by is not None:
+            raise ConflictError(
+                "plan_replaced",
+                f"Plan {plan.plan_id} was replaced by {replaced_by}; it does not resume",
+                {"replaced_by": replaced_by},
+            )
+        now = self._ports.clock()
+        stage = self._store.stages(plan.plan_id)[-1]
+        for step in self._store.steps(stage):
+            if step.status is StepStatus.FAILED and step.error_code == PREFLIGHT_FAILED:
+                self._store.update_step(
+                    replace(step, status=StepStatus.PENDING, error=None, error_code=None)
+                )
+        self._store.update_stage(
+            replace(
+                stage,
+                status=StageStatus.RUNNING,
+                outcome=None,
+                judgment=None,
+                ended_at=None,
+                progress_reported_at=None,
+                decision_overdue_reported_at=None,
+            )
+        )
+        failed_for = now - (stage.ended_at if stage.ended_at is not None else now)
+        reason = f"resumed: attempt {stage.attempt} {stage.gear.value} gear checks its worker again"
+        plan = replace(
+            plan,
+            status=LoopStatus.RUNNING,
+            reason=reason,
+            started_at=(plan.started_at if plan.started_at is not None else now) + failed_for,
+            executor_id=None,
+            lease_until=None,
+            ended_reported_at=None,
+        )
+        self._store.update_plan(plan)
+        log_event(
+            _LOGGER,
+            "plan.resumed",
+            plan_id=plan.plan_id,
+            revision=plan.revision,
+            attempt=stage.attempt,
+            gear=stage.gear.value,
+            failed_for_s=round(failed_for, 1),
+        )
+        return {
+            "plan_id": plan.plan_id,
+            "status": plan.status.value,
+            "attempt": stage.attempt,
+            "stage": stage.gear.value,
+            "revision": plan.revision,
+        }
+
     def _stop(self, plan: Plan, reason: str) -> dict[str, Any]:
         if plan.status.terminal:
             raise ConflictError(
@@ -1090,6 +1185,9 @@ class CvService:
             self._end_stage(plan, replace(stage, status=status), budget_reason)
 
     def _end_stage(self, plan: Plan, stage: Stage, budget_reason: str | None) -> None:
+        """Record the ended stage's outcome; the plan then waits for the plan supervisor's decision,
+        unless it was stopping (``stopped``) or the stage's worker failed its preflight check
+        (``failed``, the check's report as its reason: nothing is decided, the plan cannot run)."""
         attempt = self._attempt(plan.plan_id, stage.attempt)
         outcome = extract(
             self._runner.reports(stage), targets(attempt.gears), self._context.defaults["limits"]
@@ -1097,10 +1195,13 @@ class CvService:
         outcome["gpu_hours_used"] = (
             self._store.gpu_seconds(plan.plan_id, attempt.number) / SECONDS_PER_HOUR
         )
+        preflight = _preflight_failure(self._store.steps(stage))
         with self._store.transaction():
             self._store.update_stage(replace(stage, outcome=outcome, ended_at=self._ports.clock()))
             if plan.status is LoopStatus.STOPPING:
                 self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
+            elif preflight is not None:
+                self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=preflight))
             else:
                 reason = budget_reason or _stage_ended_reason(stage)
                 self._store.update_plan(
@@ -1115,6 +1216,7 @@ class CvService:
             gear=stage.gear.value,
             stage_status=stage.status.value,
             budget_reason=budget_reason,
+            preflight_failed=preflight is not None,
         )
 
     def _gpu_exhausted(self, plan: Plan, stage: Stage) -> str | None:
@@ -1332,6 +1434,7 @@ class CvService:
                 "step": step.name,
                 "status": step.status.value,
                 "error": step.error,
+                "error_code": step.error_code,
                 "output": step.job.get("output") if step.job else None,
                 "gpu_seconds": step.gpu_seconds,
             }
@@ -1445,6 +1548,15 @@ def _next_action(status: LoopStatus) -> str:
 def _stage_ended_reason(stage: Stage) -> str:
     """Why a plan waits after a stage ended without running out of a budget."""
     return f"attempt {stage.attempt} {stage.gear.value} gear {stage.status.value}"
+
+
+def _preflight_failure(steps: list[StepRecord]) -> str | None:
+    """The report of the worker's failed preflight check (the error of a step failed with
+    ``worker_preflight_failed``), or None."""
+    for step in steps:
+        if step.status is StepStatus.FAILED and step.error_code == PREFLIGHT_FAILED:
+            return step.error or "the worker failed its preflight check"
+    return None
 
 
 def _progress_summary(stage: Stage, model_id: str) -> str:

@@ -12,7 +12,12 @@ from khai.core.errors import ConflictError
 from khai.harness.agents.agent_tasks import AgentTaskResult, AnsweredBy
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR, PlanSupervisor
 from khai.harness.cv.loop.backend import CvPlanBackend
-from khai.harness.planning.manager import PlanScheduler
+from khai.harness.planning.manager import (
+    RAW_ERROR_MAX_CHARS,
+    PlanScheduler,
+    automatic_message,
+    without_raw_error,
+)
 from khai.harness.projects.supervisor import PlanExecutor
 
 OWNER = "session-1"
@@ -262,6 +267,47 @@ def test_the_user_is_told_once_and_a_busy_session_is_tried_again(tmp_path, chat_
     assert session_id == OWNER
     assert text == "[automatic] Plan p1 has ended (candidate_found). Its report: deploy student-s"
     assert actions.calls[-1][1:] == ("reported", {"plan_id": "p1", "event": "ended"})
+
+
+RAW = "Worker gpu-1 failed the preflight check (1 check failed):\n- GPU: nvidia_toolkit_missing: Install it"
+
+
+def test_a_failed_plans_raw_error_follows_its_text_for_the_user(tmp_path, chat_loop):
+    failed = {
+        "plan_id": "p1",
+        "owner": OWNER,
+        "event": "ended",
+        "status": "failed",
+        "text": "Plan p1 has failed: its worker did not pass the preflight check.",
+        "raw_error": RAW,
+    }
+    host = FakeHost()
+    actions = Actions({"queue": _queue(to_report=[failed]), "reported": {}})
+    _scheduler(tmp_path, actions, FakeExecutor(), host, chat_loop).step()
+    ((_, text),) = host.turns
+    assert text == (
+        "[automatic] Plan p1 has failed: its worker did not pass the preflight check.\n\n"
+        f"Raw error:\n{RAW}"
+    )
+    assert actions.calls[-1][1:] == ("reported", {"plan_id": "p1", "event": "ended"})
+
+
+def test_later_turns_read_an_automatic_message_without_its_raw_error():
+    message = automatic_message({"text": "Plan p1 has failed.", "raw_error": RAW})
+    assert without_raw_error(message) == (
+        "[automatic] Plan p1 has failed.\n\n(The raw error was shown to the user and is left out here.)"
+    )
+    plain = automatic_message({"text": "Plan p1 has ended."})
+    assert plain == "[automatic] Plan p1 has ended."
+    for unchanged in (plain, f"my own words\n\nRaw error:\n{RAW}"):  # the user's messages are theirs
+        assert without_raw_error(unchanged) == unchanged
+
+
+def test_a_raw_error_too_long_for_a_chat_turn_is_cut():
+    raw = "x" * (RAW_ERROR_MAX_CHARS + 10)
+    message = automatic_message({"text": "Plan p1 has failed.", "raw_error": raw})
+    assert message.endswith("x\n[... cut: 10 more characters]")
+    assert len(message) < RAW_ERROR_MAX_CHARS + 100
 
 
 def test_a_plan_end_is_told_only_after_the_executor_is_done_with_the_plan(tmp_path, chat_loop):
