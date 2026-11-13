@@ -48,6 +48,9 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
   the run; a baseline / round stop ends the rounds and the final steps still run.
   `defaults.planner.workflows` names the workflow of each of the three gears (``hpo_gear`` is
   declared, its workflow still ``None``); budget splits are per gear that names a workflow.
+  `quantize` stops the Model Gear at ONNX: no deployment, the fit ladder gates on accuracy only
+  (largest drop `max_drop` against the baseline) and the kept rung is exported with `export.json`
+  (`schema/export.py`, `khai.export.v1`); `compress` still fits against a deployment.
 - **Payload types.** Every CV `payload_type` is a constant in `payloads.py`; a type with a published schema is
   `khai.cv.<SCHEMAS key>`. The CV run result carries the checker's last branch as a typed `outcome`
   (`vocab.Branch`); a succeeded run, and only one, has it.

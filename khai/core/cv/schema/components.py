@@ -19,7 +19,18 @@ from typing import Annotated, Any, Literal, Optional, Protocol
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
 from khai.core.cv.kpi import Kpi
-from khai.core.cv.schema.common import Document, Fraction, Object, OpenDocument, Ref, Sha256, Text, Versioned
+from khai.core.cv.schema.common import (
+    Document,
+    Fraction,
+    NonNegativeFloat,
+    Object,
+    OpenDocument,
+    Ref,
+    Sha256,
+    Text,
+    Versioned,
+)
+from khai.core.cv.schema.export import CALIBRATED_PRECISIONS, Calibration
 from khai.core.cv.schema.workflow import HyperparameterSpace, SelectionPolicy
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import (
@@ -28,6 +39,8 @@ from khai.core.cv.vocab import (
     Disposition,
     FitAction,
     HpoMethod,
+    Method,
+    QuantizedPrecision,
     Role,
     RoutingReason,
     RoutingStatus,
@@ -421,10 +434,68 @@ class ParetoChoice(OpenDocument):
     guards_hold: Optional[bool] = None
 
 
-class Quantized(OpenDocument):
-    """The ``quantizer`` result: the quantized student."""
+class QuantizeRequest(Versioned):
+    """The ``quantizer`` request: quantize ``checkpoint`` of the bound model (``model``, ``pack`` and its
+    ``config``, so the worker can load it) to ``precision`` with the resolved quantize method (the Job's
+    options), calibrating INT8 / FP8 on ``calibration`` (a dataset of role ``calibration_role``).
+    """
 
-    student: Ref
+    model: Text
+    pack: str  # the pack directory, or "" for the image's built-in pack of ``model``
+    config: Object = {}
+    checkpoint: Ref
+    precision: QuantizedPrecision
+    calibration: Optional[Ref] = None
+    calibration_role: Optional[Role] = None
+
+    @model_validator(mode="after")
+    def _calibration(self) -> "QuantizeRequest":
+        """INT8 / FP8 name their calibration dataset and its role; FP16 names neither."""
+        calibrated = self.precision in CALIBRATED_PRECISIONS
+        given = self.calibration is not None and self.calibration_role is not None
+        if calibrated and not given:
+            raise ValueError(f"{self.precision} quantization needs calibration and calibration_role")
+        if not calibrated and (self.calibration is not None or self.calibration_role is not None):
+            raise ValueError(f"{self.precision} quantization is not calibrated")
+        return self
+
+
+class Quantized(Versioned):
+    """The ``quantizer`` result: the quantized checkpoint (weights with the quantizer state,
+    ``ArtifactSchema.QUANTIZED_CHECKPOINT``), how it was quantized and the modules left unquantized.
+    """
+
+    checkpoint: Ref
+    precision: QuantizedPrecision
+    method: Method
+    excluded: list[Text] = []  # module-name patterns left unquantized
+    calibration: Optional[Calibration] = None
+    provenance: Object
+
+    @model_validator(mode="after")
+    def _calibrated(self) -> "Quantized":
+        """INT8 / FP8 report their calibration; FP16 has none."""
+        if (self.precision in CALIBRATED_PRECISIONS) != (self.calibration is not None):
+            raise ValueError("calibration is reported exactly for int8 / fp8")
+        return self
+
+
+class ExportRequest(Versioned):
+    """The ``exporter`` request (a binding's ``export.<model>``): export ``checkpoint`` (quantized or not) as
+    ONNX graphs with ``export.json`` (``khai.export.v1``).
+    """
+
+    checkpoint: Ref
+
+
+class Exported(Versioned):
+    """The ``exporter`` result: ``export.json`` (``ArtifactSchema.EXPORT_METADATA``) and every file it lists
+    (graphs, external data, sidecars).
+    """
+
+    metadata: Ref
+    files: list[Ref] = Field(min_length=1)
+    provenance: Object
 
 
 class Compiled(OpenDocument):
@@ -433,12 +504,41 @@ class Compiled(OpenDocument):
     engine: Ref
 
 
-class Fitted(OpenDocument):
-    """The ``fitter`` result: the fit ladder's rung reached and whether it meets every deployment limit."""
+class FitRung(Document):
+    """One rung the fit ladder tried: the action, the quantized checkpoint, its metrics, the drop of every
+    gated metric against the baseline (baseline minus rung, in the metric's own units, for metrics where
+    higher is better), the deployment measurements when a target measured it, and whether it held.
+    """
+
+    action: FitAction
+    precision: Optional[QuantizedPrecision] = None
+    checkpoint: Optional[Ref] = None
+    metrics: dict[str, float] = {}
+    drop: dict[str, float] = {}
+    measured: Optional[Object] = None
+    holds: bool
+    reason: Optional[Text] = None
+
+
+class Fitted(Versioned):
+    """The ``fitter`` result: the rung kept (``action``; ``stop`` when none held), whether it meets every
+    limit, the kept model, the baseline metrics the drops compare against, the largest drop allowed and every
+    rung tried in order.
+    """
 
     action: FitAction
     holds: bool
     model: Optional[Ref] = None
+    baseline: dict[str, float] = {}
+    max_drop: Optional[NonNegativeFloat] = None
+    rungs: list[FitRung] = []
+
+    @model_validator(mode="after")
+    def _kept_model(self) -> "Fitted":
+        """A rung that holds keeps a model."""
+        if self.holds and self.model is None:
+            raise ValueError("a fit that holds names its model")
+        return self
 
 
 # ---- HPO gear -----------------------------------------------------------------------------------------
@@ -510,7 +610,8 @@ KINDS = {
     ComponentKind.DISTILLER: (GearRequest, Distilled),
     ComponentKind.STUDENT_EVALUATOR: (GearRequest, StudentScores),
     ComponentKind.PARETO_SELECTOR: (GearRequest, ParetoChoice),
-    ComponentKind.QUANTIZER: (GearRequest, Quantized),
+    ComponentKind.QUANTIZER: (QuantizeRequest, Quantized),
+    ComponentKind.EXPORTER: (ExportRequest, Exported),
     ComponentKind.COMPILER: (GearRequest, Compiled),
     ComponentKind.FITTER: (GearRequest, Fitted),
     ComponentKind.LABELER: (GearRequest, Enriched),

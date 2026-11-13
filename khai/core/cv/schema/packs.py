@@ -59,7 +59,9 @@ class OutputFile(Name):
     TRAINING_STATE = "resume.ckpt"  # train: epoch-boundary training state (optimizer, schedule, epoch)
     TRACKING = "tracking"  # train: the experiment tracker's directory (an offline W&B run)
     ONNX = "model.onnx"  # export: the exported graph (a model may write several, e.g. per encoder)
-    EXPORT_METADATA = "export.json"  # export: the exported files, their inputs/outputs and opset
+    EXPORT_METADATA = "export.json"  # export: the exported files, how to feed them (``schema.export``)
+    QUANTIZED_CHECKPOINT = "model.quantized.pth"  # quantize: weights with the quantizer state (ModelOpt)
+    QUANTIZATION = "quantization.json"  # quantize: how it was quantized (``components.Quantized`` fields)
     PREDICTIONS = "predictions.jsonl"  # infer: one prediction per row
     ENVIRONMENT = "environment.json"  # the worker's environment facts
     SELFCHECK = "selfcheck.json"  # ``selfcheck --output``
@@ -256,6 +258,7 @@ class PackJob(Document):
     training: Optional[JobData] = None
     validation: Optional[JobData] = None
     pool: Optional[JobData] = None  # mine: candidate rows
+    calibration: Optional[JobData] = None  # quantize: calibration samples (INT8 / FP8)
     epochs: Optional[int] = Field(None, ge=1)
     options: Optional[Object] = None  # resolved decision values, gap options, a component Job's request, ...
     scoring: Optional[Object] = None  # resolved tolerance / coco and the plan's task scoring options
@@ -293,6 +296,7 @@ class PackResult(Document):
     predictions: Optional[str] = None  # infer: JSONL file, one prediction per row
     exported: Optional[list[str]] = None  # export: the exported model files (relative to output)
     export_metadata: Optional[str] = None  # export: their metadata file (``OutputFile.EXPORT_METADATA``)
+    quantization: Optional[str] = None  # quantize: ``OutputFile.QUANTIZATION``; the model is ``checkpoint``
     tracking: Optional[Object] = None  # train: the experiment tracker's run (provider, mode, run id)
     log: Optional[list] = None
     container_contract: Optional[int] = Field(None, ge=1)  # the operation container contract that ran the Job

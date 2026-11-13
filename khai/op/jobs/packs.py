@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 from khai.core.cv.schema import CONTRACT_VERSION, RESULT_FILE, PackResult
 from khai.core.cv.schema.packs import IMAGES_DIR
-from khai.core.cv.vocab import DEFT_OPERATIONS, REQUIRED_PACK_OPERATIONS, ErrorCode, Module, Operation
+from khai.core.cv.vocab import BINDING_OPERATIONS, REQUIRED_PACK_OPERATIONS, ErrorCode, Module, Operation
 from khai.core.errors import ValidationError
 from khai.op import tasks
 from khai.op.context import ScoringContext
@@ -45,8 +45,9 @@ class PackModelSpec(ModelSpec):
         missing = set(REQUIRED_PACK_OPERATIONS) - set(manifest["operations"])
         if missing:
             raise ValueError(f"Pack {manifest['id']} must implement {', '.join(sorted(missing))}")
-        # Packs without "train" (e.g. frozen encoders) join evaluation workflows but cannot be DEFT-trained.
-        self.operations = tuple(op for op in DEFT_OPERATIONS if op in manifest["operations"])
+        # Packs without "train" (e.g. frozen encoders) join evaluation workflows but cannot be DEFT-trained; packs
+        # without "export" cannot leave the model gear as ONNX.
+        self.operations = tuple(op for op in BINDING_OPERATIONS if op in manifest["operations"])
         self.manifest, self.task = manifest, task
         self.id, self.title = manifest["id"], manifest["title"]
         self.task_profile, self.data_format = task.profile, task.data_format
@@ -67,10 +68,12 @@ class PackModelSpec(ModelSpec):
         return job
 
     def _job_data(self, operation: str, io: OperationIO) -> dict[str, Any]:
-        """The job's data fields: ``training`` (+ ``validation``, ``epochs``) to train, ``dataset`` and ``pool`` to
-        mine, else ``dataset``.
+        """The job's data fields: none to export, ``training`` (+ ``validation``, ``epochs``) to train, ``dataset``
+        and ``pool`` to mine, else ``dataset``.
         """
         layout = self.data_format.manifest
+        if operation == Operation.EXPORT:
+            return {}
         if operation == Operation.MINE:
             return {"dataset": _data_paths(io.dataset, layout), "pool": _data_paths(io.mining, layout)}
         if operation != Operation.TRAIN:
@@ -90,6 +93,10 @@ class PackModelSpec(ModelSpec):
         if (result["operation"], result["model"]) != (operation, self.id):
             raise ValueError("Pack result does not match the requested operation")
         return result
+
+    def export_metadata(self, output: Path) -> Path:
+        """The ``export.json`` the pack's ``export`` result names in ``output``."""
+        return output / self._result(Operation.EXPORT, output)["export_metadata"]
 
     def trained_checkpoint(self, binding: PackBinding, output: Path) -> Path:
         """The checkpoint file the pack's ``train`` result names in ``output``."""

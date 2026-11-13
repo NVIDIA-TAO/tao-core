@@ -17,7 +17,7 @@ from khai.core.cv.catalog import reader
 from khai.core.cv.config import spec
 from khai.core.cv.config.spec import ConfigSpec
 from khai.core.errors import KhaiError
-from khai.harness.cv.registries.models import BindingRequest
+from khai.harness.cv.registries.models import BindingRequest, ModelSpec
 from khai.harness.cv.registries.packaged import task_profiles
 from khai.harness.cv.runner import (
     ComponentDescriptor,
@@ -25,6 +25,7 @@ from khai.harness.cv.runner import (
     ModelRegistry,
     TaskRegistry,
     default_models,
+    default_tasks,
     register_operations,
 )
 from khai.harness.cv.runner.gears.common.decisions import rootcause
@@ -105,6 +106,27 @@ class ModelRegistryTests(unittest.TestCase):
             self.assertEqual(
                 metrics["properties"]["mean_expression_iou"],
                 {"type": "number", "minimum": 0, "maximum": 1},
+            )
+
+
+    def test_a_pack_that_exports_registers_its_exporter_with_the_export_contract(self):
+        spec = default_models().get("mask-grounding-dino")
+        self.assertNotIn("export", spec.operations)  # its manifest declares no export
+        manifest = {**spec.manifest, "operations": [*spec.manifest["operations"], "export"]}
+        self.assertIn("export", ModelSpec.from_manifest(manifest, default_tasks()).operations)
+        with tempfile.TemporaryDirectory() as directory:
+            registry = ComponentRegistry()
+            binding = default_models().bind(
+                BindingRequest("mask-grounding-dino", mgd_fixture_pack(Path(directory)))
+            )
+            register_operations(registry, binding, ("export",))
+            [exporter] = registry.list()
+            self.assertEqual(
+                (exporter["id"], exporter["kind"]), ("export.mask-grounding-dino", "exporter")
+            )
+            self.assertEqual(exporter["input_schema"]["required"], ["schema_version", "checkpoint"])
+            self.assertLessEqual(
+                {"metadata", "files", "provenance"}, set(exporter["output_schema"]["properties"])
             )
 
 

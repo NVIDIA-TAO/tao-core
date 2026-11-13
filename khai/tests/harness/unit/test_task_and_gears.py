@@ -67,6 +67,14 @@ def test_the_sites_priority_ranks_the_teachers(harness):
     assert (rows[0]["priority"], rows[1]["priority"]) == (10, None)
 
 
+def test_a_binding_may_permit_export_but_no_operation_a_binding_cannot_register():
+    exporting = {**BINDINGS[0], "operations": ["evaluate", "export", "predict", "train"]}
+    assert site([exporting]).host(BINDINGS[0]["id"]).operations == ("evaluate", "export", "predict", "train")
+    with pytest.raises(KhaiError) as error:
+        site([{**BINDINGS[0], "operations": ["evaluate", "quantize"]}])
+    assert error.value.code == "invalid_binding"
+
+
 @pytest.mark.parametrize("priority", ["high", float("nan"), True])
 def test_a_binding_priority_must_be_a_finite_number(priority):
     with pytest.raises(KhaiError) as error:

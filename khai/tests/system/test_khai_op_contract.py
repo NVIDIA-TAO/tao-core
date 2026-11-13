@@ -120,7 +120,7 @@ class KhaiOpContractTests(unittest.TestCase):
 
     def test_the_worker_decides_with_the_jobs_values_and_fails_typed_without_them(self):
         values = job_values({"planner": {"plan": {"reuse_identity": "image_id"}},
-                             "methods": {"quantize": {"default": "ptq_fp16"}}})
+                             "methods": {"quantize": {"default": "qkd"}}})
         pool = {"schema_version": 1, "pool": self.datasets["mining_pool"], "exclude": []}
         code, result, outputs = self.component_job(ComponentId.POOL_CHECKER, pool, values)
         self.assertEqual(code, Exit.SUCCEEDED, result)
@@ -129,7 +129,7 @@ class KhaiOpContractTests(unittest.TestCase):
         code, result, _ = self.component_job(ComponentId.QUANTIZER, {}, values)
         self.assertEqual((code, result["error"]["code"]), (Exit.NOT_IMPLEMENTED, "not_implemented"))
         # the Job's method, not the image default:
-        self.assertIn("ptq_fp16", result["error"]["message"])
+        self.assertIn("qkd", result["error"]["message"])
         for component, request in ((ComponentId.POOL_CHECKER, pool), (ComponentId.QUANTIZER, {})):
             with self.subTest(component=component):
                 # no decision values: no fallback

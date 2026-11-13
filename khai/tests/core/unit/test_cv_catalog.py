@@ -81,7 +81,7 @@ def test_steps_name_known_kinds_and_valid_option_schemas():
 
 def test_predefined_workflows_are_the_gear_workflows_at_version_1():
     workflows = predefined_workflows()
-    assert sorted(workflows) == ["compress", "deft", "deft_mining", "evaluate", "hpo", "train"]
+    assert sorted(workflows) == ["compress", "deft", "deft_mining", "evaluate", "hpo", "quantize", "train"]
     assert {workflow["version"] for workflow in workflows.values()} == {1}
     assert all("stages" not in workflow for workflow in workflows.values())
     assert workflow_names()["evaluation"] == "evaluate"

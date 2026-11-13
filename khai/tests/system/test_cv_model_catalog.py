@@ -35,7 +35,7 @@ class ModelRegistryTests(unittest.TestCase):
             for key in models.ids()
         }
         self.assertEqual(described["segformer"], (["predict", "evaluate", "train"], "miou"))
-        self.assertEqual(described["siglip2"], (["predict", "evaluate", "train"], "retrieval_map"))
+        self.assertEqual(described["siglip2"], (["predict", "evaluate", "train", "export"], "retrieval_map"))
         mgd = models.describe("mask-grounding-dino")
         self.assertEqual(
             (mgd["data_format"], mgd["analyzer"]),

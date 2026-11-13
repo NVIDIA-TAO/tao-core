@@ -62,7 +62,9 @@ class ResolveTests(unittest.TestCase):
         options, scoring = values["options"], values["scoring"]
         self.assertEqual(options["methods"]["mining"]["params"]["top_k"], 7)  # an override
         # Another default method
-        self.assertEqual(options["methods"]["quantize"], {"name": "ptq_fp16", "params": {}})
+        self.assertEqual(
+            options["methods"]["quantize"], {"name": "ptq_fp16", "params": {"keep_fp32": []}}
+        )
         self.assertEqual(options["pool"], {"identity_policy": "image_id"})
         self.assertEqual(scoring["coco"]["recall_points"], 11)
         self.assertEqual(set(options), {"methods", "pool"})  # only what the Job uses
@@ -72,7 +74,15 @@ class ResolveTests(unittest.TestCase):
         request = {"method": {"name": "ptq_int8", "params": {"calibration_samples": 64}}}
         self.assertEqual(
             method_choice(load(), Module.QUANTIZE, request),
-            {"name": "ptq_int8", "params": {"calibration_samples": 64}},
+            {
+                "name": "ptq_int8",
+                "params": {
+                    "calibration_samples": 64,
+                    "algorithm": "max",
+                    "exclude": [],
+                    "per_channel_weights": True,
+                },
+            },
         )
         policy = {"configuration": {"top_k": 2, "embedding_space": "x"}}  # a routed selection policy
         self.assertEqual(method_choice(load(OVERRIDES), Module.MINING, policy)["params"]["top_k"], 2)

@@ -21,7 +21,7 @@ class WorkflowPresetTests(unittest.TestCase):
     def test_presets_are_data_with_roles_settings_and_operation_bounds(self):
         workflows = default_workflows()
         self.assertEqual(
-            workflows.ids(), ["compress", "deft", "deft_mining", "evaluate", "hpo", "train"]
+            workflows.ids(), ["compress", "deft", "deft_mining", "evaluate", "hpo", "quantize", "train"]
         )
         self.assertEqual(workflows.get("evaluation").id, "evaluate")
         # Derived from its steps
@@ -44,7 +44,10 @@ class WorkflowPresetTests(unittest.TestCase):
         self.assertEqual(canonical_role("proxy_kpi"), "proxy")
         self.assertEqual(canonical_role("test"), "benchmark")
         self.assertEqual(canonical_role("mining"), "mining_pool")
-        self.assertTrue(set(ROLE_ALIASES.values()) <= {"proxy", "mining_pool", "benchmark", "training"})
+        self.assertEqual(canonical_role("calib"), "calibration")
+        self.assertTrue(
+            set(ROLE_ALIASES.values()) <= {"proxy", "mining_pool", "benchmark", "training", "calibration"}
+        )
         with self.assertRaises(ValueError):
             canonical_role("holdout")
 

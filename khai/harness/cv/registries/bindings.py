@@ -25,7 +25,7 @@ from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.packs import PACK_MANIFEST_FILE, Requirements
 from khai.core.cv.schema.plan import Experiment
 from khai.core.cv.validation import digest, json_schema
-from khai.core.cv.vocab import DEFT_OPERATIONS, ErrorCode, Operation
+from khai.core.cv.vocab import BINDING_OPERATIONS, DEFT_OPERATIONS, ErrorCode, Operation
 from khai.harness.cv.errors import fail
 from khai.harness.cv.registries.models import (
     BindingRequest,
@@ -125,7 +125,8 @@ def _binding_id(value: dict[str, Any], taken: Mapping[str, HostBinding]) -> str:
 
 def _operations(value: dict[str, Any], models: ModelRegistry) -> tuple[str, ...]:
     """Pop the binding's permitted operations; by default what the model implements (frozen encoders
-    have no train). ``invalid_binding`` for an empty, duplicate or non-DEFT list.
+    have no train). ``invalid_binding`` for an empty or duplicate list, or one naming an operation a
+    binding cannot register (``BINDING_OPERATIONS``).
     """
     operations = value.pop("operations", None)
     if operations is None:
@@ -134,7 +135,7 @@ def _operations(value: dict[str, Any], models: ModelRegistry) -> tuple[str, ...]
     if (
         not isinstance(operations, list)
         or not operations
-        or set(operations) - set(DEFT_OPERATIONS)
+        or set(operations) - set(BINDING_OPERATIONS)
         or len(set(operations)) != len(operations)
     ):
         fail(ErrorCode.INVALID_BINDING, "Unsupported or duplicate operations")
