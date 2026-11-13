@@ -90,6 +90,7 @@ OPERATION_USES = {
     Operation.PREDICT: Uses(values=(SCORING,)),
     Operation.EVALUATE: Uses(values=(SCORING,)),
     Operation.TRAIN: Uses(),
+    Operation.EXPORT: Uses(),
     # the native mine flow analyzes the proxy first (its gap analysis and scoring), then mines
     Operation.MINE: Uses((Module.MINING, Module.GAP_ANALYSIS), (SCORING,)),
 }
@@ -101,6 +102,7 @@ OPERATION_KINDS = {
     Operation.PREDICT: ComponentKind.INFERENCER,
     Operation.EVALUATE: ComponentKind.EVALUATOR,
     Operation.TRAIN: ComponentKind.TRAINER,
+    Operation.EXPORT: ComponentKind.EXPORTER,
     Operation.MINE: ComponentKind.ENHANCER,
 }
 _REF = json_schema(Ref)
@@ -205,8 +207,8 @@ def operation_schemas(operation: str, spec: ModelSpec) -> ComponentSchemas:
 def register_operations(
     registry: ComponentRegistry, binding: ModelBinding, operations: Iterable[str] = DEFT_OPERATIONS
 ) -> None:
-    """Register the bound model's operations (predict, evaluate, train, mine), each one a Job on its
-    binding.
+    """Register the bound model's operations (predict, evaluate, train, export, mine), each one a Job on
+    its binding.
     """
     for operation in operations:
         descriptor = ComponentDescriptor(

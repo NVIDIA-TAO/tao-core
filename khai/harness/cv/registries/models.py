@@ -21,7 +21,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from khai.core.cv.validation import digest
-from khai.core.cv.vocab import DEFT_OPERATIONS, ErrorCode, analyzer_component
+from khai.core.cv.vocab import BINDING_OPERATIONS, ErrorCode, analyzer_component
 from khai.harness.cv.errors import fail
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks, manifest_tasks
@@ -122,7 +122,7 @@ class ModelSpec:
             manifest["title"],
             profile["id"],
             manifest["data_format"],
-            tuple(op for op in DEFT_OPERATIONS if op in manifest["operations"]),
+            tuple(op for op in BINDING_OPERATIONS if op in manifest["operations"]),
             {
                 "id": primary["id"],
                 "direction": primary["direction"],

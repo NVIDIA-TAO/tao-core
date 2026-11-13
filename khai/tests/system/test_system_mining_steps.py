@@ -39,7 +39,7 @@ class WorkflowCatalogTests(unittest.TestCase):
         workflows = default_workflows()
         # One loop each; no stages
         self.assertEqual(
-            workflows.ids(), ["compress", "deft", "deft_mining", "evaluate", "hpo", "train"]
+            workflows.ids(), ["compress", "deft", "deft_mining", "evaluate", "hpo", "quantize", "train"]
         )
         self.assertEqual(
             sorted(

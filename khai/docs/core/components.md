@@ -69,8 +69,17 @@ Additional implemented modules:
 - `cv/schema/mining.py`: portable identities, exclusions, evidence and versioned staged-image
   request/result; `cv/schema/methods/mining.py` validates KNN/hybrid params and uncertainty weights.
   Algorithms and array buffers stay in khai.cv; transport uses existing component envelopes.
+- `cv/schema/export.py`: `export.json` (`khai.export.v1`): typed graph inputs/outputs, file digests,
+  external data and sidecars, preprocessing (uint8 images normalized in the graph, tokenized text),
+  embedding space, quantization and producer. The long-lived contract between the PyTorch stack's `export`
+  operation (tao-pytorch) and whatever runs the ONNX graphs later.
+- `cv/schema/components.py` quantizer / exporter / fitter: typed `QuantizeRequest`/`Quantized`,
+  `ExportRequest`/`Exported` and `Fitted` with its `FitRung` history; `cv/schema/methods/quantize.py`
+  holds the PTQ params (calibration algorithm, exclusions, mixed-precision layers).
 - `cv/workflows/`: workflow YAML, `data/steps.yaml`, step types and workflow validation;
-  no orchestration or model-selection metadata.
+  no orchestration or model-selection metadata. `model_gear/quantize.yaml` is the Model Gear up to ONNX without a
+  deployment target: baseline, accuracy-only fit ladder (`actions`, `max_drop`, `gate_metrics`,
+  calibration role), `export`.
 - `cv/config/`: `common/` holds shared Python settings, `models/` holds model sections
   and YAML recipes plus their configuration loader, and `tasks/` is a placeholder.
   See [configuration layout](cv-configuration.md).

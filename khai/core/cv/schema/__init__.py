@@ -25,6 +25,7 @@ from khai.core.cv.schema.decisions import (
     StudentsDecision,
 )
 from khai.core.cv.schema.events import EVENT_PAYLOADS, RunEvent
+from khai.core.cv.schema.export import ExportMetadata, parse_export_metadata
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult, ModelGearRequest, ModelGearResult
 from khai.core.cv.schema.graph import Condition, GraphStep, Link, StepGraph, StopRule
 from khai.core.cv.schema.memory import ExperienceRecord, MemoryHit, MemoryQuery
@@ -93,6 +94,7 @@ SCHEMAS = {
     "experience-record.v1": ExperienceRecord,
     "memory-query.v1": MemoryQuery,
     "memory-hit.v1": MemoryHit,
+    "export-metadata.v1": ExportMetadata,
 }
 
 
@@ -136,6 +138,8 @@ __all__ = [
     "StudentsDecision",
     "EVENT_PAYLOADS",
     "RunEvent",
+    "ExportMetadata",
+    "parse_export_metadata",
     "DataGearRequest",
     "DataGearResult",
     "ModelGearRequest",

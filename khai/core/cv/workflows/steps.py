@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, Union
 
 import yaml
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import AfterValidator, Field, TypeAdapter, ValidationError
 
 from khai.core.cv.schema.common import (
     Deployment,
@@ -25,6 +25,7 @@ from khai.core.cv.schema.common import (
 )
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import (
+    FIT_RUNGS,
     ComponentKind,
     DistillMode,
     Gear,
@@ -50,6 +51,21 @@ _DATA_OPTION = "data"  # the option ``roles`` conditions (``data:training``) and
 
 STEP_KEYS = frozenset({"step", "id"})  # the keys of a step entry that are not options
 
+
+def _unique(items: list) -> list:
+    """``items`` when none repeats; ``ValueError`` otherwise."""
+    if len(items) != len(set(items)):
+        raise ValueError("items must be unique")
+    return items
+
+
+# The fit ladder's rungs to try, in order (option ``actions`` of ``fit``).
+FitActions = Annotated[
+    list[Literal[tuple(rung.value for rung in FIT_RUNGS)]],
+    Field(min_length=1, json_schema_extra={"uniqueItems": True}),
+    AfterValidator(_unique),
+]
+
 TYPES = {
     "boolean": bool,
     "integer": int,
@@ -64,6 +80,7 @@ TYPES = {
     "distill_mode": DistillMode,
     "strategy": Strategy,
     "quantized_precision": QuantizedPrecision,
+    "fit_actions": FitActions,
     "deployment": Deployment,
     "search_space": SearchSpace,
     "selection_policy": SelectionPolicy,

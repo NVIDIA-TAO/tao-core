@@ -34,6 +34,7 @@ class Role(Name):
     MINING_POOL = "mining_pool"  # candidates to mine from (real and / or synthetic)
     BENCHMARK = "benchmark"  # the test set, sealed: the final report only
     TRAINING = "training"  # a ready training set (the ``train`` workflow)
+    CALIBRATION = "calibration"  # quantization calibration samples, apart from proxy / benchmark
 
 
 # Names other documents (the CV agent's plan schema, ...) use for the same roles; accepted at every boundary.
@@ -45,6 +46,7 @@ ROLE_ALIASES = {
     "mining": Role.MINING_POOL,
     "pool": Role.MINING_POOL,
     "train": Role.TRAINING,
+    "calib": Role.CALIBRATION,
 }
 
 
@@ -83,6 +85,9 @@ class ArtifactSchema(Name):
     ONNX_MODEL = "model-onnx"  # export: an ONNX graph
     ONNX_DATA = "model-onnx-data"  # export: an ONNX graph's external tensor data
     TRACKING = "experiment-tracking"  # train: experiment tracker files (e.g. an offline W&B run)
+    QUANTIZED_CHECKPOINT = "model-checkpoint-quantized"  # quantize: weights + quantizer state
+    EXPORT_METADATA = "model-export-metadata"  # export: export.json (``schema.export``)
+    EXPORT_SIDECAR = "model-export-sidecar"  # export: a file beside the graphs (e.g. a tokenizer)
 
 
 # ---- workflows ---------------------------------------------------------------------------------------------
@@ -105,6 +110,7 @@ class Slot(Name):
     SCORES = "scores"
     ENGINE = "engine"
     HYPERPARAMETERS = "hyperparameters"  # a trial's proposed config values (flat dot path -> value)
+    EXPORTED = "exported"  # the exported graphs and their export.json
 
 
 class Part(Name):
@@ -301,6 +307,16 @@ class HpoMethod(Name):
     GRID = "grid"
 
 
+class CalibrationAlgorithm(Name):
+    """How INT8 / FP8 calibration picks activation ranges (``ptq_int8`` param ``algorithm``)."""
+
+    MAX = "max"  # absolute max of the calibration activations
+    ENTROPY = "entropy"  # histogram, KL-divergence minimizing range
+    PERCENTILE = "percentile"  # histogram, the ``percentile`` of absolute activations
+    MSE = "mse"  # histogram, mean-squared-error minimizing range
+    SMOOTHQUANT = "smoothquant"  # migrate activation outliers into the weights before max calibration
+
+
 class SearchMethod(Name):
     """How the NAS controller finds student candidates (SDD Model Gear); a pack enables the ones it
     implements.
@@ -324,6 +340,10 @@ class FitAction(Name):
     QKD = "qkd"
     STUDENT = "student"  # search a student (INT8 still misses latency or memory)
     STOP = "stop"
+
+
+# The fit ladder's rungs that produce a quantized model (``fit`` option ``actions``).
+FIT_RUNGS = (FitAction.FP16, FitAction.INT8, FitAction.MIXED_PRECISION, FitAction.QKD)
 
 
 class Branch(Name):
@@ -434,6 +454,9 @@ OPERATION_MODULE = {
 # encoders without ``train`` still join evaluation workflows).
 DEFT_OPERATIONS = (Operation.PREDICT, Operation.EVALUATE, Operation.TRAIN)
 REQUIRED_PACK_OPERATIONS = (Operation.PREDICT, Operation.EVALUATE)
+# Every model operation a binding may register: DEFT's, and ``export`` (the model gear's ONNX export) for the
+# packs that implement it.
+BINDING_OPERATIONS = (*DEFT_OPERATIONS, Operation.EXPORT)
 
 
 class ComponentKind(Name):
@@ -461,6 +484,7 @@ class ComponentKind(Name):
     VERIFIER = "verifier"
     FITTER = "fitter"
     TRIAL_PROPOSER = "trial-proposer"
+    EXPORTER = "exporter"
 
 
 class ComponentId(Name):
@@ -731,6 +755,7 @@ class StopCause(Name):
     ROUTING_REQUIRES_REVIEW = "routing_requires_review"
     DEPLOYMENT_MET = "deployment_met"  # the teacher already meets the deployment guards
     PARETO_CONVERGED = "pareto_converged"  # the student search stopped improving
+    ACCURACY_DROP_EXCEEDED = "accuracy_drop_exceeded"  # no allowed fit rung kept the accuracy within max_drop
     BUDGET_EXHAUSTED = "budget_exhausted"
     WALL_CLOCK_EXHAUSTED = "wall_time_budget_exhausted"
     DECISION_UNANSWERED = "decision_unanswered"  # no answer before a parked decision's deadline
@@ -747,6 +772,7 @@ STOP_REASON = {
     StopCause.ROUTING_REQUIRES_REVIEW: StopReason.NEEDS_REVIEW,
     StopCause.DEPLOYMENT_MET: StopReason.TARGET_MET,
     StopCause.PARETO_CONVERGED: StopReason.NO_GAIN,
+    StopCause.ACCURACY_DROP_EXCEEDED: StopReason.NO_GAIN,
     StopCause.BUDGET_EXHAUSTED: StopReason.BUDGET,
     StopCause.WALL_CLOCK_EXHAUSTED: StopReason.WALL_CLOCK,
     StopCause.DECISION_UNANSWERED: StopReason.NEEDS_REVIEW,

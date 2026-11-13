@@ -114,9 +114,13 @@ class ModelOperation:
 
     def provenance(self, call: Invocation, coverage: Coverage) -> dict[str, Any]:
         """The binding, checkpoint, dataset and stored environment / log of one run."""
+        return {**self.run_provenance(call), "dataset": coverage.dataset, "dataset_role": coverage.role,
+                "sample_count": coverage.sample_count}
+
+    def run_provenance(self, call: Invocation) -> dict[str, Any]:
+        """The binding, checkpoint and stored environment / log of one run (an operation without a dataset)."""
         artifacts = call.artifacts
         return {"binding_digest": self.binding.fingerprint, "checkpoint": call.request["checkpoint"],
-                "dataset": coverage.dataset, "dataset_role": coverage.role, "sample_count": coverage.sample_count,
                 "environment": artifacts.put_file(call.workspace / OutputFile.ENVIRONMENT.value, ArtifactSchema.ENVIRONMENT),
                 "log": artifacts.put_file(call.workspace / LOG_FILE, ArtifactSchema.OPERATION_LOG)}
 

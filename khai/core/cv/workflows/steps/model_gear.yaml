@@ -6,9 +6,9 @@
 #   operation   the model operation it spends, counted in the plan's budget bound (vocab.Operation), or null
 #   summary     what it does (shown in the step's catalog entry, StepType.describe)
 #   options     name -> {type, default?, choices?, minimum?, maximum?, nullable?, configurable?, required?}
-#                 type: a named type of khai.core.cv.workflows.steps.TYPES (role, roles, slot, boolean, integer, texts, object,
-#                       deployment, search_space, selection_policy, strategy, quantized_precision, data_source,
-#                       distill_mode, hyperparameter_space, hpo_method)
+#                 type: a named type of khai.core.cv.workflows.steps.TYPES (role, roles, slot, boolean, integer, number,
+#                       texts, object, deployment, search_space, selection_policy, strategy, quantized_precision,
+#                       fit_actions, data_source, distill_mode, hyperparameter_space, hpo_method)
 #                 configurable: the value may be {$setting: name}, bound to a workflow setting
 #   roles       options that name dataset roles ("data:training" = the training role when option data is training)
 #   needs/gives slots (vocab.Slot); "{name}" = the slot the option ``name`` names (omitted when it is null);
@@ -31,11 +31,18 @@ check_deployment:
 fit:
   kind: fitter
   operation: quantize
-  summary: "Fit ladder (decision point next_fit_action): FP16, INT8, mixed precision, QKD, cheapest first; as the gate, ends the run when a rung meets every limit."
+  summary: >-
+    Fit ladder (decision point next_fit_action). With a deployment: FP16, INT8, mixed precision, QKD, cheapest first;
+    as the gate, ends the run when a rung meets every limit. Without one (accuracy only): the rungs in actions, in
+    order; the first whose drop on every gated metric against the accepted evaluation stays within max_drop is kept,
+    and the run stops (accuracy_drop_exceeded) when none does.
   options:
     of: {type: slot, choices: [checkpoint, student], default: checkpoint}
-    deployment: {type: deployment, configurable: true, required: true}
+    deployment: {type: deployment, configurable: true, nullable: true}   # null: accuracy only, no target measured
     calibrate_on: {type: role, default: proxy}
+    actions: {type: fit_actions, configurable: true, nullable: true}     # null: the ladder's own order
+    max_drop: {type: number, minimum: 0, configurable: true, nullable: true}   # largest drop of a gated metric
+    gate_metrics: {type: texts, configurable: true, nullable: true}     # null: every metric the KPI names
   roles: [calibrate_on]
   needs: ["{of}"]
   gives: ["{of}"]
@@ -106,6 +113,17 @@ quantize:
   roles: [calibrate_on]
   needs: [student]
   gives: [student]
+
+export:
+  kind: exporter
+  operation: export
+  summary: >-
+    Export a checkpoint (quantized: Q/DQ for INT8 / FP8) as ONNX graphs with export.json (khai.export.v1); every graph
+    passes onnx.checker.
+  options:
+    of: {type: slot, choices: [checkpoint, student], default: checkpoint}
+  needs: ["{of}"]
+  gives: [exported]
 
 compile:
   kind: compiler

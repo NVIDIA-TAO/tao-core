@@ -9,6 +9,7 @@ import pytest
 from khai.core.cv.__main__ import main
 from khai.core.cv.defaults import load
 from khai.core.cv.resolved import POOL, SCORING, Uses, job_values, method_choice, resolve, with_values
+from khai.core.cv.schema.methods import PARAMS, params_model
 from khai.core.cv.vocab import Method, Module
 from khai.core.errors import ValidationError
 
@@ -23,7 +24,7 @@ def test_values_are_resolved_from_the_given_defaults():
     values = resolve(load(OVERRIDES), Uses((Module.MINING, Module.QUANTIZE), (POOL, SCORING)))
     options, scoring = values["options"], values["scoring"]
     assert options["methods"]["mining"]["params"]["top_k"] == 7
-    assert options["methods"]["quantize"] == {"name": "ptq_fp16", "params": {}}
+    assert options["methods"]["quantize"] == {"name": "ptq_fp16", "params": {"keep_fp32": []}}
     assert options["pool"] == {"identity_policy": "image_id"}
     assert scoring["coco"]["recall_points"] == 11
     assert set(options) == {"methods", "pool"}
@@ -34,10 +35,22 @@ def test_a_requests_method_and_configuration_win_over_the_defaults():
     request = {"method": {"name": "ptq_int8", "params": {"calibration_samples": 64}}}
     assert method_choice(load(), Module.QUANTIZE, request) == {
         "name": "ptq_int8",
-        "params": {"calibration_samples": 64},
+        "params": {"calibration_samples": 64, "algorithm": "max", "exclude": [], "per_channel_weights": True},
     }
     policy = {"configuration": {"top_k": 2, "embedding_space": "x"}}
     assert method_choice(load(OVERRIDES), Module.MINING, policy)["params"]["top_k"] == 2
+
+
+def test_every_methods_shipped_defaults_name_every_param_it_reads():
+    """A worker fills nothing in (``khai.op.resolved.checked_params``): a param whose model default is not
+    None reaches the method only when the shipped defaults name it."""
+    methods = load()["methods"]
+    for module, names in PARAMS.items():
+        for name in names:
+            fields = params_model(module, name).model_fields
+            required = {key for key, field in fields.items() if field.default is not None}
+            unnamed = required - set(methods[module.value][name])
+            assert not unnamed, (module.value, name, unnamed)
 
 
 @pytest.mark.parametrize(

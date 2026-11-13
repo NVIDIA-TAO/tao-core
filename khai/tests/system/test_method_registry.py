@@ -16,7 +16,8 @@ from khai.op import registry
 
 # the methods with a real ``run``:
 BUILT = {(Module.MINING, Method.KNN_EMBEDDING), (Module.MINING, Method.HYBRID_MINING),
-         (Module.MEASURE, Method.LOCAL_GPU)}
+         (Module.MEASURE, Method.LOCAL_GPU), (Module.QUANTIZE, Method.PTQ_FP16),
+         (Module.QUANTIZE, Method.PTQ_INT8), (Module.QUANTIZE, Method.MIXED_PRECISION)}
 EXPERIMENTAL = {(Module.NAS, Method.WEIGHT_SHARING), (Module.NAS, Method.AGENTIC_EDIT)}
 
 
