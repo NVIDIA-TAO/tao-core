@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
 from khai.core.contracts.scope import AccessScope
-from khai.core.errors import KhaiError
+from khai.core.errors import KhaiError, ProviderError
 from khai.core.interfaces.knowledge import KnowledgePort
 from khai.harness.agents.agent_tasks import AgentTasks, gear_agent_tasks
 from khai.harness.agents.cv_agent import (
@@ -72,6 +73,7 @@ _LOGGER = logging.getLogger(__name__)
 PROVIDER_NAME = "openai-compatible"
 
 PRIVATE_DIRECTORY_MODE = 0o700
+OBJECTS_AT_ONCE = 8  # the objects one batch of the gateway's uploads or downloads moves at the same time
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -144,6 +146,8 @@ class ApplicationFactory:
         resources = None
         chat = None
         storage_endpoints = S3EndpointRegistry()
+        uploads = partial(_move_objects, storage_endpoints, _put_object)
+        downloads = partial(_move_objects, storage_endpoints, _get_object)
         try:
             if config.knowledge is not None:
                 resources = await open_knowledge(config.knowledge, config.scope)
@@ -152,9 +156,6 @@ class ApplicationFactory:
             worker_listener = gpu_smoke = cv_compute = None
             if config.worker_listener is not None:
                 worker_listener = _build_worker_listener(config.worker_listener, storage_endpoints)
-                gpu_smoke = GpuSmokeRunner(
-                    worker_listener, storage_endpoints, config.gpu_smoke, storage_controllers=_s3_controller
-                )
             if config.cv is not None:  # the site's model files come from its catalog sources
                 from khai.integrations.model_sources import model_store
 
@@ -164,9 +165,22 @@ class ApplicationFactory:
                 from khai.integrations.compute.backends.registered import RegisteredCompute
 
                 cv_compute = RegisteredCompute.on_listener(
-                    worker_listener, execution.root / "journal", execution.worker_id
+                    worker_listener,
+                    execution.root / "journal",
+                    execution.worker_id,
+                    uploads=uploads,
+                    downloads=downloads,
                 )
                 config = replace(config, cv=replace(config.cv, compute=cv_compute))
+            if worker_listener is not None:
+                gpu_smoke = GpuSmokeRunner(
+                    worker_listener,
+                    storage_endpoints,
+                    config.gpu_smoke,
+                    cv=config.cv,
+                    uploads=uploads,
+                    downloads=downloads,
+                )
             if config.llm is not None:
                 catalog = None
                 if config.cv is not None and config.cv_knowledge:
@@ -248,11 +262,57 @@ def _build_worker_listener(
     return HostWorkerListener(settings.host, settings.port, object_urls=signer)
 
 
-def _s3_controller():
-    """A new S3 storage controller; each smoke-test run downloads through its own and closes it."""
+async def _move_objects(
+    endpoints: S3EndpointRegistry,
+    move: Callable[[Any, str, Path], Awaitable[Any]],
+    files: Mapping[str, Path],
+) -> None:
+    """``move(storage, key, local file)`` for each object URL of ``files``, with the gateway's own
+    credentials for the endpoint it names (``s3://`` URLs: the default endpoint), through one storage
+    controller per endpoint and bucket and ``OBJECTS_AT_ONCE`` objects at a time; the first failure
+    stops the others. ``storage_unavailable`` when a storage cannot be opened (its log line has the
+    reason)."""
     from khai.integrations.storage.s3 import S3StorageController
+    from khai.integrations.storage.s3_urls import parse_object_url
 
-    return S3StorageController()
+    buckets: dict[tuple[str, str], list[tuple[str, Path]]] = {}
+    for url, path in files.items():
+        target = parse_object_url(url)
+        buckets.setdefault((endpoints.endpoint_for(target), target.bucket), []).append((target.key, path))
+    slots = asyncio.Semaphore(OBJECTS_AT_ONCE)
+
+    async def one(storage: Any, key: str, path: Path) -> None:
+        async with slots:
+            await move(storage, key, path)
+
+    for (endpoint_url, bucket), objects in buckets.items():
+        controller = S3StorageController()
+        try:
+            storage = await controller.create_storage(endpoints.endpoint(endpoint_url).storage_config(bucket))
+            if storage is None:
+                raise ProviderError(
+                    "storage_unavailable", "The gateway could not open the S3 storage; see its log", retryable=True
+                )
+            tasks = [asyncio.ensure_future(one(storage, key, path)) for key, path in objects]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+        finally:
+            await controller.close()
+
+
+async def _put_object(storage: Any, key: str, path: Path) -> None:
+    """Upload the local file ``path`` to ``key`` of ``storage``."""
+    await storage.upload(path, key)
+
+
+async def _get_object(storage: Any, key: str, path: Path) -> None:
+    """Download ``key`` of ``storage`` to the local file ``path`` (its folder exists)."""
+    await storage.download(key, path)
 
 
 @dataclass(frozen=True)

@@ -72,7 +72,7 @@ class WorkerConfiguration:
     reconnect_delay_seconds: float = 1
     expected_host_timeout_seconds: float = 30
     host_disconnect_timeout_seconds: float = 900
-    max_active_projects: int = 1
+    max_active_projects: int = 100
     stop_timeout_seconds: int = 10
     data_dir: Path | None = None
 

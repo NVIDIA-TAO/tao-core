@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The gear sessions' execution config (``cv/loop/session.py``): images and routing, the injected
-``Compute``, and releasing a plan's compute Projects when its session ends."""
+compute, opening a session's containers, and releasing a plan's compute Projects when its session
+ends."""
 
 import asyncio
 import json
@@ -12,7 +13,8 @@ from unittest import mock
 
 import pytest
 
-from khai.core.errors import ValidationError
+from khai.core.cv.container import JobState
+from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, run_action_async
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSessions, GearSite, SessionState
@@ -71,16 +73,9 @@ class FakeCompute:
         self.cancelled.append(plan_id)
 
 
-class FakeSite:
-    """A site's Jobs: no Job runs in these tests."""
-
-    def __init__(self, compute: FakeCompute) -> None:
-        self.compute = compute
-
-
-def site_of(compute):
-    """Patch the sessions' ComputeSite: the arguments the actions build it with."""
-    return mock.patch("khai.harness.cv.loop.session.ComputeSite", side_effect=lambda *args: FakeSite(args[0]))
+def built_sites():
+    """Record the gear sites the actions build (and build them)."""
+    return mock.patch("khai.harness.cv.loop.session.GearSite", wraps=GearSite)
 
 
 def test_the_compute_backend_reads_its_images_and_routing(tmp_path):
@@ -153,12 +148,22 @@ def test_the_default_route_sends_every_operation_to_one_image():
 def test_the_actions_hand_the_injected_compute_the_configured_images(tmp_path):
     config = write_config(tmp_path, {"execution": COMPUTE})
     compute = FakeCompute()
-    with site_of(compute) as built:
+    with built_sites() as built:
         run_action(config, "s1", "catalog", {}, compute=compute)
-    ((given, images, _),) = [call.args for call in built.call_args_list]
-    assert given is compute
-    assert dict(images.images) == COMPUTE["images"]
-    assert images.key_for("snapshot") == "pytorch"
+    (site,) = [call.kwargs for call in built.call_args_list]
+    assert site["compute"] is compute
+    assert dict(site["execution"].images) == COMPUTE["images"]
+    assert site["execution"].key_for("snapshot") == "pytorch"
+    assert site["execution"].transfers_url is None
+
+
+def test_the_execution_may_name_an_s3_location_for_the_transfers_check(tmp_path):
+    section = {**COMPUTE, "transfers_url": "s3://khai-bucket/transfers/"}
+    execution = SessionConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
+    assert execution.transfers_url == "s3://khai-bucket/transfers/"
+    for url in ("s3://khai-bucket/transfers", "ftp://host/bucket/", "s3://user@host/bucket/"):
+        error = load_error(tmp_path, {"execution": {**COMPUTE, "transfers_url": url}})
+        assert any("transfers_url" in issue for issue in error.info.details["issues"]), url
 
 
 def test_the_actions_refuse_a_compute_config_without_a_backend(tmp_path):
@@ -172,9 +177,9 @@ def test_the_tools_pass_their_compute_backend_to_the_actions(tmp_path):
     compute = FakeCompute()
     config = write_config(tmp_path, {"execution": COMPUTE})
     settings = KhaiCvToolSettings(config_path=config, compute=compute)
-    with site_of(compute) as built:
+    with built_sites() as built:
         asyncio.run(run_action_async(settings, "s1", "catalog", {}))
-    assert built.call_args.args[0] is compute
+    assert built.call_args.kwargs["compute"] is compute
 
 
 class EndingGear(GearSessions):
@@ -197,7 +202,7 @@ class EndingGear(GearSessions):
 )
 def test_an_ended_session_releases_its_plans_resources(tmp_path, state, closed, cancelled):
     backend = FakeCompute()
-    sessions = EndingGear(GearSite(CvContext(None), tmp_path, FakeSite(backend)))
+    sessions = EndingGear(GearSite(CvContext(None), tmp_path, backend))
     job_id = f"plan-a.1.{state}"
     sessions.submit(job_id, {"plan_id": "plan-a", "ends": state})
     deadline = time.monotonic() + WAIT_SECONDS
@@ -212,6 +217,71 @@ def test_a_failed_release_is_logged_and_the_session_keeps_its_outcome(tmp_path, 
         async def close_plan(self, plan_id: str) -> None:
             raise ConnectionError("worker unreachable")
 
-    site = GearSite(CvContext(None), tmp_path, FakeSite(Unreachable()))
+    site = GearSite(CvContext(None), tmp_path, Unreachable())
     site.release("plan-a", SessionState.SUCCEEDED)
     assert "could not release the execution resources of plan plan-a" in caplog.text
+
+
+class UnsharedSite:
+    """A gear site whose worker shares none of its folders: ``open`` refuses."""
+
+    def __init__(self, root: Path) -> None:
+        self.root, self.opened, self.released = root, [], []
+        self.context, self.model_store, self.providers = CvContext(None), None, None
+
+    def open(self, plan_id: str, project_id: str) -> None:
+        self.opened.append((plan_id, project_id))
+        raise ProviderError("worker_files_unshared", "Worker gpu-2 does not share the gear's folders")
+
+    def release(self, plan_id: str, session_state: str) -> None:
+        self.released.append((plan_id, session_state))
+
+
+class OpeningGear(GearSessions):
+    part = "Opening Gear"
+    request_schema = {"type": "object"}
+
+
+def test_a_session_opens_its_containers_first_and_a_refusal_fails_it_with_the_reason(tmp_path):
+    site = UnsharedSite(tmp_path)
+    sessions = OpeningGear(site)
+    sessions.submit("plan-a.3.data", {"plan_id": "plan-a", "revision": 3})
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not sessions.status("plan-a.3.data").state.terminal:
+        assert time.monotonic() < deadline, "the session did not end"
+        time.sleep(0.01)
+    status = sessions.status("plan-a.3.data")
+    assert (status.state, status.error) == (JobState.FAILED, "Worker gpu-2 does not share the gear's folders")
+    assert site.opened == [("plan-a", "r3")]
+    assert site.released == [("plan-a", SessionState.FAILED)]
+    assert sessions.progress("plan-a.3.data")["phase"] == "preparing the model files"  # no longer opening
+
+
+class StagingGear(GearSessions):
+    """A gear whose staging sees the session's cancel first, as staging Jobs do."""
+
+    part = "Staging Gear"
+    request_schema = {"type": "object"}
+
+    def _runner(self, job):
+        return None, None
+
+    def spec(self, job, bound, providers, control):
+        control.check_cancelled()
+        raise AssertionError("a cancelled session stages nothing")
+
+
+def test_a_session_cancelled_before_its_driver_ran_opens_no_container(tmp_path):
+    """Cancelling must not first pull and start a container of every image (or need the worker)."""
+    site = UnsharedSite(tmp_path)
+    sessions = StagingGear(site)
+    marker = tmp_path / "sessions" / "staging_gear" / "plan-a.3.data.cancel"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    sessions.submit("plan-a.3.data", {"plan_id": "plan-a", "revision": 3})
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not sessions.status("plan-a.3.data").state.terminal:
+        assert time.monotonic() < deadline, "the session did not end"
+        time.sleep(0.01)
+    assert sessions.status("plan-a.3.data").state is JobState.CANCELLED
+    assert (site.opened, site.released) == ([], [("plan-a", SessionState.CANCELLED)])

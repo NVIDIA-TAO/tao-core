@@ -41,7 +41,7 @@ ENTRY_POINT = pathlib.PurePosixPath("integrations/compute/workers/bootstrap.py")
 # Worker defaults that govern shutdown. ``settings.worker_document`` omits them,
 # so the installer applies the same defaults WorkerConfiguration declares.
 DEFAULT_STOP_TIMEOUT_SECONDS = 10
-DEFAULT_MAX_ACTIVE_PROJECTS = 1
+DEFAULT_MAX_ACTIVE_PROJECTS = 100
 MINIMUM_STOP_TIMEOUT_SECONDS = 90
 STOP_TIMEOUT_MARGIN_SECONDS = 30
 

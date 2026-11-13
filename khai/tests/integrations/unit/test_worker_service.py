@@ -17,6 +17,7 @@ from khai.core.contracts.compute_projects import (
     project_key,
 )
 from khai.core.contracts.jobs import (
+    BindMount,
     ContainerSpec,
     JobAdmission,
     JobAdmissionState,
@@ -156,6 +157,12 @@ class FakeWorker:
         self.calls.append(("logs", tail, max_bytes))
         return JobLogs(handle=handle, text="operation output")
 
+    async def check_mounts(self, spec):
+        self._check(spec.key)
+        self.calls.append("check_mounts")
+        first, *others = spec.container.mounts
+        return {first.source: "token"}, {mount.source: "mount_source_not_allowed" for mount in others}
+
 
 def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
     worker = FakeWorker(spec)
@@ -181,6 +188,13 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
             await plugin.cancel(handle)
         assert (await plugin.close_project(project)).state is ProjectState.CLOSED
         assert (await plugin.cancel_project(project)).state is ProjectState.CANCELLED
+        mounts = tuple(BindMount(source=f"/srv/{name}", target=f"/khai/{name}") for name in ("jobs", "data"))
+        container = replace(worker.project_spec.container, mounts=mounts)
+        checked = replace(worker.project_spec, container=container)
+        assert await plugin.check_mounts(checked) == (
+            {"/srv/jobs": "token"},
+            {"/srv/data": "mount_source_not_allowed"},
+        )
 
     asyncio.run(scenario())
     assert worker.calls == [
@@ -196,6 +210,7 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
         "cancel",
         "close_project",
         "cancel_project",
+        "check_mounts",
     ]
 
 

@@ -24,6 +24,7 @@ DEFAULT_USER_ID = "dummy-user"
 DEFAULT_WORKSPACE_ID = "default"
 MOUNT_ROOT_NAME = "data"
 STATE_DIR_NAME = "state"
+MAX_ACTIVE_PROJECTS = 1000  # WorkerConfiguration's bound
 REQUIRED_VARIABLES = ("KHAI_TARGET_ROOT", "KHAI_HOST", "KHAI_HOST_PORT")
 
 _IPV4 = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
@@ -84,6 +85,17 @@ def _port(value: str) -> int:
     if not 1 <= port <= 65535:
         raise SettingsError("KHAI_HOST_PORT must be between 1 and 65535") from None
     return port
+
+
+def _project_capacity(value: str) -> int:
+    """How many Projects (containers) may be open at once; a gear session opens one per image."""
+    try:
+        capacity = int(value)
+    except ValueError:
+        raise SettingsError("KHAI_MAX_ACTIVE_PROJECTS must be an integer") from None
+    if not 1 <= capacity <= MAX_ACTIVE_PROJECTS:
+        raise SettingsError(f"KHAI_MAX_ACTIVE_PROJECTS must be between 1 and {MAX_ACTIVE_PROJECTS}")
+    return capacity
 
 
 def _mount_roots(configured: str | None, default_root: str, target_root: PurePosixPath) -> list[str]:
@@ -159,4 +171,7 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
     gpus = (environment.get("KHAI_REQUIRED_GPU_DEVICES") or "").strip()
     if gpus:
         document["required_gpu_devices"] = [item.strip() for item in gpus.split(",") if item.strip()]
+    capacity = (environment.get("KHAI_MAX_ACTIVE_PROJECTS") or "").strip()
+    if capacity:
+        document["max_active_projects"] = _project_capacity(capacity)
     return document

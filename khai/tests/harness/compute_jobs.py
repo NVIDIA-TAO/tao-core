@@ -4,9 +4,9 @@
 """Real Jobs for the CV suites, through ComputeController, as in production.
 
 ``ComputeJobs(root)`` starts a worker (Docker) that registers with a worker listener, both in this
-process on a background event loop, and the gear sessions' ``Compute`` (``cv/runner/operations.py``)
-on them, whose ``site`` (a ``ComputeSite``) runs the Jobs: every Job runs ``khai-op run`` in a compute
-Project of ``KHAI_TEST_CV_IMAGE``, with ``root`` mounted as the data store. Nothing starts a process
+process on a background event loop, and the gateway's compute (``RegisteredCompute``) on them, whose
+``site`` (a ``GearSite``, ``cv/gear_session.py``) runs the Jobs: every Job runs ``khai-op run`` in a
+compute Project of ``KHAI_TEST_CV_IMAGE``, with ``root`` mounted as the data store. Nothing starts a process
 for a Job. Each instance has its own worker and its own state folder (beside ``root``, so it outlives a
 test's own cleanup), so two tests never share a Job; ``close`` cancels its Projects, stops the worker
 and removes the state folder.
@@ -23,13 +23,16 @@ import threading
 import time
 import unittest
 import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.defaults import load as load_defaults
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.gear_session import GearSite
 from khai.harness.cv.loop.session import GearExecution
-from khai.harness.cv.runner.operations import ComputeSite
 from khai.harness.cv.stores import ContainerPaths, Stores
 from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
@@ -108,14 +111,16 @@ class ComputeJobs:
                 return jobs
         return cls(root, packs)
 
-    def new_site(self) -> ComputeSite:
-        """A new site's Jobs over this instance's controller and folders (as after a restart)."""
+    def new_site(self, context: CvContext | None = None, root: Path | None = None) -> GearSite:
+        """A new gear site over this instance's controller and folders (as after a restart);
+        ``context`` and ``root``: the site's (default: an empty context and the state folder)."""
         images = GearExecution(
             {IMAGE_KEY: CV_IMAGE}, IMAGE_KEY, container_user=f"{os.getuid()}:{os.getgid()}", root=self.state
         )
-        if self._argv is None:
-            return ComputeSite(self.compute, images, self.paths)
-        return _Command(self.compute, images, self.paths, self._argv)
+        site = {"compute": self.compute, "execution": images, "paths": self.paths}
+        if self._argv is not None:
+            return _Command(context or CvContext(None), root or self.state, argv=self._argv, **site)
+        return GearSite(context or CvContext(None), root or self.state, **site)
 
     def open_projects(self, plan_id: str) -> list:
         """The plan's compute Projects that have not ended."""
@@ -195,15 +200,15 @@ class ComputeJobs:
             await self._worker.shutdown()
 
 
-class _Command(ComputeSite):
-    """A site's Jobs with each Job's command replaced (still a Job on the worker)."""
+@dataclass(frozen=True)
+class _Command(GearSite):
+    """A site's Jobs with each Job's command replaced (still a Job on the worker): ``argv(command,
+    container Job folder)``."""
 
-    def __init__(self, compute, images, paths, argv) -> None:
-        super().__init__(compute, images, paths)
-        self._argv = argv
+    argv: Callable[[tuple[str, ...], str], Sequence[str]] | None = None
 
     def command(self, inside):
-        return tuple(self._argv(super().command(inside), str(inside)))
+        return tuple(self.argv(super().command(inside), str(inside)))
 
 
 def sleeping(started: str = "started", seconds: int = 60):
@@ -218,7 +223,7 @@ def sleeping(started: str = "started", seconds: int = 60):
 
 
 class _OnFirstUse:
-    """The ``ComputeSite`` of ``ComputeJobs.shared(root)``, started by the first call (a runner that
+    """The ``GearSite`` of ``ComputeJobs.shared(root)``, started by the first call (a runner that
     runs no Job needs no worker)."""
 
     def __init__(self, root) -> None:

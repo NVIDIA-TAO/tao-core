@@ -20,7 +20,7 @@ from khai.core.contracts.jobs import (
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.errors import ConflictError, ProviderError, ValidationError
+from khai.core.errors import ConflictError, NotFoundError, ProviderError, ValidationError
 from khai.integrations.compute.controller import ComputeController
 from khai.integrations.compute.journal import JobJournal, SubmissionState
 from khai.integrations.compute.projects import ProjectJournal
@@ -39,6 +39,7 @@ class ProjectPlugin:
         self.lookup_error = None
         self.prepare_error = None
         self.stop_error = None
+        self.full = False  # a worker without room refuses a new Project before recording it
 
     async def lookup_project(self, key):
         self.calls.append("lookup_project")
@@ -52,6 +53,8 @@ class ProjectPlugin:
         handle = project_handle(spec)
         local = self.projects.load(handle)
         assert local.spec == spec
+        if self.full and spec.key not in self.accepted:
+            raise ConflictError("worker_project_capacity", "Close a Project before preparing another")
         if spec.key not in self.accepted:
             self.starts += 1
             self.accepted[spec.key] = handle
@@ -65,6 +68,8 @@ class ProjectPlugin:
 
     async def get_project(self, handle):
         self.calls.append("get_project")
+        if handle not in self.snapshots:
+            raise NotFoundError("project_not_found", "Project is absent from this worker")
         return self.snapshots[handle]
 
     async def _stop(self, handle, kind):
@@ -663,6 +668,62 @@ def test_after_its_project_ends_a_job_runs_in_the_next_generation_with_its_own_s
         second = await controller.start_job(spec, again, **TIMINGS)
         assert (second.key.execution.project_id, second.submission_key) == ("project.2", "submission.g2")
         assert await controller.find_job(job.key, job.submission_key) == first  # still found in gen 1
+
+    asyncio.run(scenario())
+
+
+def test_open_project_readies_the_open_generation_once_and_the_next_after_it_ends(setup):
+    """A gear session opens its containers before any Job; a later Job runs in the one it opened."""
+    controller, plugin, spec = setup
+    ready = {key: value for key, value in TIMINGS.items() if key != "submit_seconds"}
+
+    async def scenario():
+        opened = await controller.open_project(spec, **ready)
+        assert opened.key.project_id == "project.1"
+        assert await controller.open_project(spec, **ready) == opened
+        started = await controller.start_job(spec, job_spec(spec), **TIMINGS)
+        assert started.key.execution.project_id == "project.1"
+        await controller.cancel_generations(spec.key)
+        ended(plugin, opened)
+        assert (await controller.open_project(spec, **ready)).key.project_id == "project.2"
+
+    asyncio.run(scenario())
+
+
+def test_a_project_the_worker_refused_ends_failed_so_the_plans_others_are_still_stopped(setup):
+    """A worker without room refuses a Project before recording it: its reservation must not block the
+    plan's cleanup, which still stops the plan's open containers, nor the key's next generation."""
+    controller, plugin, spec = setup
+    ready = {key: value for key, value in TIMINGS.items() if key != "submit_seconds"}
+    other = replace(spec, key=replace(spec.key, project_id="other"))
+
+    async def scenario():
+        opened = await controller.open_project(spec, **ready)
+        plugin.full = True
+        with pytest.raises(ConflictError):
+            await controller.open_project(other, **ready)
+        await controller.cancel_plan("plan")
+        assert controller.projects.load(opened).stop_kind == "cancel"
+        refused = await controller.lookup_project(replace(other.key, project_id="other.1"))
+        snapshot = await controller.get_project(refused)
+        assert (snapshot.state, snapshot.error.code) == (ProjectState.FAILED, "project_not_prepared")
+        plugin.full = False
+        assert (await controller.open_project(other, **ready)).key.project_id == "other.2"
+
+    asyncio.run(scenario())
+
+
+def test_a_project_the_worker_once_confirmed_is_not_failed_by_a_missing_record(setup):
+    """Only a reservation the worker never confirmed can end on its absence: a confirmed one's
+    disappearance stays an error to reconcile."""
+    controller, plugin, spec = setup
+
+    async def scenario():
+        handle = await controller.prepare_project(spec)
+        del plugin.snapshots[handle]
+        with pytest.raises(NotFoundError):
+            await controller.get_project(handle)
+        assert controller.projects.load(handle).snapshot.state is ProjectState.READY
 
     asyncio.run(scenario())
 

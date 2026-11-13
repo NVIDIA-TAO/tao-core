@@ -87,8 +87,9 @@ The four packages (khai.core, khai.harness, khai.integrations, khai.apps) are on
 backends through the khai-cv actions (`run_action`), as a test or step by step from Python. For
 the production Data Gear, a config sets `"domain": "production"` and a `data_gear` section (`root`:
 the gear sessions' folder, `execution`: `{"images": {...}, "default_image": ..., "worker_id"?, "container_user"?, "shm_size"?,
-"operation_images": {...}}`, the images the Jobs run in; every Job runs in a compute Project on a GPU
-worker through ComputeController, and the application injects that backend), optional `gpus`: the GPUs the Jobs can use, checked against each
+"operation_images": {...}, "transfers_url"?}`, the images the Jobs run in; a gear session opens a container
+of each image on a GPU worker through ComputeController, once it is known how the worker gets the site's
+files: the folders it shares, else through S3 at `transfers_url`; the application injects that backend), optional `gpus`: the GPUs the Jobs can use, checked against each
 teacher's `train.num_gpus`; see `cv/loop/session.py`). An optional
 `decision_overdue_seconds` (default 600) is how long a plan may wait for the plan supervisor's
 decision after a gear stage ended before the user is told; see `cv/loop/session.py`.

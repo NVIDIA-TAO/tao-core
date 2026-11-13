@@ -17,6 +17,7 @@ from khai.core.contracts.compute_projects import (
     project_key,
 )
 from khai.core.contracts.jobs import (
+    BindMount,
     ContainerSpec,
     JobAdmission,
     JobAdmissionState,
@@ -489,3 +490,61 @@ def test_transfer_jobs_are_sent_as_they_are(spec):
 
     assert asyncio.run(plugin.submit(transfer)) == job_handle(transfer)
     assert [request.spec for request in transport.requests] == [transfer]
+
+
+MOUNTS = (
+    BindMount(source="/srv/khai/jobs", target="/khai/jobs", read_only=False),
+    BindMount(source="/srv/khai/data", target="/khai/data"),
+)
+
+
+def _mount_answers(tokens, errors):
+    return lambda request: WorkerReply(
+        request_id=request.request_id, action=request.action, mount_tokens=tokens, mount_errors=errors
+    )
+
+
+def checked_project(spec):
+    """The Project whose mounts a check names."""
+    return ProjectSpec(key=project_key(spec.key), container=replace(spec.container, mounts=MOUNTS))
+
+
+def test_mount_check_sends_the_project_alone_and_returns_the_answers(spec):
+    """The request names the Project whose mounts are checked; tokens never travel to the worker."""
+    transport = ScriptedTransport(
+        _mount_answers({"/srv/khai/jobs": "a" * 64}, {"/srv/khai/data": "mount_source_unavailable"})
+    )
+    plugin = TransportComputePlugin(spec.key.scope, spec.key.target_id, transport)
+
+    tokens, errors = asyncio.run(plugin.check_mounts(checked_project(spec)))
+
+    assert (dict(tokens), dict(errors)) == (
+        {"/srv/khai/jobs": "a" * 64},
+        {"/srv/khai/data": "mount_source_unavailable"},
+    )
+    (request,) = transport.requests
+    assert (request.action, request.project_spec) == (WorkerAction.CHECK_MOUNTS, checked_project(spec))
+
+
+@pytest.mark.parametrize(
+    "tokens, errors",
+    [({"/srv/khai/jobs": "a"}, {}), ({"/srv/khai/jobs": "a", "/srv/other": "b"}, {"/srv/khai/data": "x"})],
+    ids=["one-unanswered", "a-stranger-answered"],
+)
+def test_mount_check_reply_must_answer_exactly_the_asked_mounts(spec, tokens, errors):
+    plugin = TransportComputePlugin(
+        spec.key.scope, spec.key.target_id, ScriptedTransport(_mount_answers(tokens, errors))
+    )
+    with pytest.raises(ProviderError) as error:
+        asyncio.run(plugin.check_mounts(checked_project(spec)))
+    assert error.value.code == "worker_reply_mismatch"
+
+
+def test_mount_check_of_a_foreign_target_is_rejected_before_transport(spec):
+    transport = ScriptedTransport(lambda _: pytest.fail("Must not ask about a foreign target"))
+    plugin = TransportComputePlugin(spec.key.scope, spec.key.target_id, transport)
+    project = checked_project(spec)
+    foreign = replace(project, key=replace(project.key, target_id="other"))
+    with pytest.raises(ValidationError, match="binding"):
+        asyncio.run(plugin.check_mounts(foreign))
+    assert not transport.requests

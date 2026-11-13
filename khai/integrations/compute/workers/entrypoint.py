@@ -26,6 +26,7 @@ from khai.core.contracts.compute_projects import (
     project_key,
 )
 from khai.core.contracts.jobs import (
+    BindMount,
     JobAdmission,
     JobAdmissionState,
     JobHandle,
@@ -39,6 +40,7 @@ from khai.core.contracts.jobs import (
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.workers import MAX_MOUNT_TOKEN_CHARS, MOUNT_CHECK_FILE
 from khai.core.errors import (
     CapabilityError,
     ConflictError,
@@ -137,6 +139,28 @@ def _error(
     )
 
 
+def _mount_token(path: Path) -> str:
+    """The text of a mount check file, a regular file opened without following a symlink or waiting on
+    a FIFO: ``mount_token_missing`` when there is none, ``mount_token_unreadable`` when it cannot be
+    read as a token."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise ValidationError("mount_token_missing", "The mount source holds no mount check file") from None
+    except OSError:
+        raise ValidationError("mount_token_unreadable", "The mount check file cannot be read") from None
+    try:
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError("not a regular file")
+            text = stream.read(MAX_MOUNT_TOKEN_CHARS + 1).decode("ascii")
+    except (OSError, UnicodeError):
+        text = None
+    if text is None or len(text) > MAX_MOUNT_TOKEN_CHARS or "\x00" in text:
+        raise ValidationError("mount_token_unreadable", "The mount check file holds no token")
+    return text
+
+
 def _engine_unavailable(error: KhaiError) -> bool:
     """Recognize engine uncertainty without hiding durable-state or validation faults."""
     return isinstance(error, ProviderError) and error.code in {
@@ -210,7 +234,7 @@ class ExecutionWorker:
         state_dir: Path,
         runtime: ContainerRuntime,
         launch_policy: LaunchPolicy,
-        max_active_projects: int = 1,
+        max_active_projects: int = 100,
         stop_timeout_seconds: int = 10,
         host_disconnect_timeout_seconds: float = 900,
         clock: Callable[[], float] = time.time,
@@ -693,6 +717,38 @@ class ExecutionWorker:
         self._scope(key)
         self._ready()
         return await asyncio.to_thread(self.projects.lookup, key)
+
+    async def check_mounts(self, spec: ProjectSpec) -> tuple[dict[str, str], dict[str, str]]:
+        """What this worker reads in the ``MOUNT_CHECK_FILE`` of each mount source ``spec``'s container
+        names, by source, and the error code of every other source.
+
+        A source is read only after it passes the checks a Project's mounts pass
+        (``LaunchPolicy.check_source``). Nothing is prepared, created or changed, and the Project need
+        not exist; its data directory mount, this worker's own folder, is not checked.
+        """
+        self._scope(spec.key)
+        self._ready()
+        tokens, errors = await asyncio.to_thread(self._read_mount_tokens, spec.container.mounts)
+        _LOGGER.info(
+            "Mount check for %s/%s: %d readable, errors %s",
+            spec.key.plan_id,
+            spec.key.project_id,
+            len(tokens),
+            sorted(set(errors.values())) or "none",
+        )
+        return tokens, errors
+
+    def _read_mount_tokens(
+        self, mounts: tuple[BindMount, ...]
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        tokens, errors = {}, {}
+        for mount in mounts:
+            try:
+                folder = self.launch_policy.check_source(Path(mount.source))
+                tokens[mount.source] = _mount_token(folder / MOUNT_CHECK_FILE)
+            except KhaiError as error:
+                errors[mount.source] = error.code
+        return tokens, errors
 
     @_accepted
     async def get_project(self, handle: ProjectHandle) -> ProjectSnapshot:

@@ -1,14 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The on-demand GPU smoke test: request validation, the workflow, the streamed run, the gateway
-route, the client and the `khai smoke-test gpu` command."""
+"""The on-demand GPU smoke test: request validation, the workflow on the gear site, the streamed run,
+the gateway route, the client and the `khai smoke-test gpu` command."""
 
 import asyncio
 import hashlib
 import io
 import json
+import subprocess
 import unittest
+from pathlib import Path, PurePosixPath
 from unittest import mock
 from urllib.parse import urlsplit
 
@@ -25,15 +27,17 @@ from khai.core.contracts.jobs import (
     JobResult,
     JobSnapshot,
     JobState,
+    TransferDirection,
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.storage_objects import StorageObject
 from khai.core.contracts.worker_channels import WorkerRegistration
-from khai.core.contracts.workers import WorkerAction, WorkerReply
-from khai.core.errors import ConflictError, ProviderError, ValidationError
+from khai.core.contracts.workers import MOUNT_CHECK_FILE, WorkerAction, WorkerReply
+from khai.core.errors import CapabilityError, ConflictError, ProviderError, ValidationError
+from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.integrations.compute.object_url_messages import ObjectAccess, ObjectUrlRequest
 from khai.integrations.compute.object_urls import ObjectUrlSigner
+from khai.integrations.model_sources.store import LocalRelease
 from khai.integrations.storage.s3_endpoints import S3EndpointRegistry
 
 from khai.apps.cli.main import main
@@ -42,8 +46,7 @@ from khai.apps.config.storage import s3_config
 from khai.apps.gateway.app import create_app
 from khai.apps.gateway.service import SessionService
 from khai.apps.host.gpu_smoke import (
-    CONTAINER_DATA,
-    IMAGE,
+    DEFAULT_MODEL_URI,
     MAX_WAIT_SECONDS,
     GpuSmokeRequest,
     GpuSmokeRunner,
@@ -68,21 +71,31 @@ S3_FLAGS = [
     "--s3-secret-access-key",
     "host-secret",
 ]
+PYTORCH = "registry.example/khai-pytorch@sha256:" + "a" * 64
+DATA_SERVICES = "registry.example/khai-data-services@sha256:" + "b" * 64
+EXECUTION = {
+    "images": {"pytorch": PYTORCH, "data_services": DATA_SERVICES},
+    "default_image": "pytorch",
+    "operation_images": {"probe": "data_services"},
+}
 FAST = SmokeTimings(poll_seconds=0, project_ready_seconds=5, job_seconds=5)
+MODEL_CONTENT = b"weights" * 100
+MODEL_SHA256 = hashlib.sha256(MODEL_CONTENT).hexdigest()
+MODEL_FILE = "mobilenet_v2.hdf5"
 IMAGE_BYTES = 1234
 IMAGE_CONTENT = b"x" * IMAGE_BYTES
 IMAGE_SHA256 = hashlib.sha256(IMAGE_CONTENT).hexdigest()
 
 
 def smoke_request(**changes) -> GpuSmokeRequest:
-    return GpuSmokeRequest(**{"storage": s3_config(S3), **changes})
+    return GpuSmokeRequest(**changes)
 
 
 class GpuSmokeRequestTests(unittest.TestCase):
-    def test_defaults_use_the_first_registered_worker_within_a_minute(self):
+    def test_defaults_use_the_first_registered_worker_within_a_minute_and_no_bucket(self):
         request = smoke_request()
-        self.assertIsNone(request.worker_id)
-        self.assertEqual(request.wait_seconds, 60)
+        self.assertEqual((request.worker_id, request.storage), (None, None))
+        self.assertEqual((request.wait_seconds, request.model_uri), (60, DEFAULT_MODEL_URI))
         self.assertEqual(smoke_request(wait_seconds=MAX_WAIT_SECONDS).wait_seconds, MAX_WAIT_SECONDS)
 
     def test_invalid_requests_are_refused_before_anything_runs(self):
@@ -93,6 +106,8 @@ class GpuSmokeRequestTests(unittest.TestCase):
             {"wait_seconds": -1},
             {"wait_seconds": float("nan")},
             {"wait_seconds": MAX_WAIT_SECONDS + 1},
+            {"model_uri": "mobilenet_v2"},
+            {"model_uri": None},
         ]
         for change in cases:
             with self.subTest(change=change), self.assertRaises(ValidationError) as caught:
@@ -100,34 +115,94 @@ class GpuSmokeRequestTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "invalid_smoke_request")
 
     def test_the_request_keeps_the_secret_out_of_repr(self):
-        self.assertNotIn("host-secret", repr(smoke_request()))
+        self.assertNotIn("host-secret", repr(smoke_request(storage=s3_config(S3))))
+
+
+class FakeModelStore:
+    """The site's models store: ``ensure`` puts the model's one file in place, as a download would."""
+
+    def __init__(self, root, sources):
+        self.root, self.uris = root, []
+
+    def ensure(self, uri, progress):
+        self.uris.append(uri)
+        folder = self.root / "ngc" / "nvidia" / "tao" / "pretrained_classification" / "mobilenet_v2"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / MODEL_FILE).write_bytes(MODEL_CONTENT)
+        entry = {"path": MODEL_FILE, "size": len(MODEL_CONTENT), "sha256": MODEL_SHA256}
+        return LocalRelease(uri, "mobilenet_v2", folder, (entry,))
+
+
+def write_gear_config(root: Path, execution=None) -> Path:
+    """A khai-cv config whose gear runs on ``execution``'s images, with the site's stores under ``root``."""
+    for store in ("data", "models"):
+        (root / store).mkdir(exist_ok=True)
+    stores = {name: {"backend": "local", "root": name} for name in ("data", "models")}
+    (root / "site.json").write_text(json.dumps({"bindings": [], "stores": stores}))
+    (root / "scenario.json").write_text(json.dumps({}))
+    path = root / "khai-cv.json"
+    config = {
+        "db": "state/loop.sqlite",
+        "workspace": "state/work",
+        "site": "site.json",
+        "domain": "production",
+        "data_gear": {"root": "gears", "execution": execution or EXECUTION},
+        "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "state/jobs"},
+    }
+    path.write_text(json.dumps(config))
+    return path
+
+
+def _uploaded(url, content):
+    """The ArtifactRef a worker reports for an object its transfers uploaded."""
+    sha256 = hashlib.sha256(content).hexdigest()
+    return ArtifactRef(
+        artifact_id=url, storage_binding="s3", uri=url, sha256=sha256, size_bytes=len(content), kind="object", producer="job"
+    )
+
+
+def host_path(mounts, inside: str) -> Path:
+    """The host file a container path names, through the container's mounts."""
+    for mount in mounts:
+        if PurePosixPath(inside).is_relative_to(mount.target):
+            return Path(mount.source) / PurePosixPath(inside).relative_to(mount.target)
+    raise AssertionError(f"{inside} is not mounted")
 
 
 class ScriptedWorker:
-    """Answers worker commands the way a healthy or failing worker would.
+    """Answers worker commands the way a healthy or failing worker on the gateway's machine would.
 
-    A transfer Job asks the listener's authority for a presigned URL for its upload, as a real
-    worker does, and reports the image as uploaded. With ``hold``, every Project state request
-    waits until the event is set.
+    The mount check reads each folder's check file on this machine, unless ``answers`` says what the
+    worker reads there (another machine's folder) or why it cannot mount it. A Job runs its phases in
+    order: its pre transfers, its container, its post transfers. A container runs on the mounted folders,
+    or in ``data_dir`` where it mounts the data directory: ``sha256sum`` hashes the files (``unreadable``:
+    fails; ``digest``: answers that digest), the fractal Job writes the image (``exit_code``: fails).
+    Each transfer asks the listener's authority for a presigned URL, as a real worker does: a download
+    checks the object the gateway uploaded and keeps it in ``data_dir`` at its key (with one), an upload
+    sends the file there to ``objects``. With ``hold``, every Project state request waits until it is set.
     """
 
-    # The controller's own prepare_project reads the first Project state.
     def __init__(
         self,
         *,
-        project_states=(ProjectState.PULLING, ProjectState.PULLING, ProjectState.READY),
+        project_states=(ProjectState.PULLING, ProjectState.READY),
         exit_code=0,
         hold=None,
-        upload_fails=False,
+        answers=None,
+        unreadable=False,
+        digest=None,
     ):
-        self.project_states = list(project_states)
-        self.exit_code = exit_code
-        self.hold = hold
-        self.upload_fails = upload_fails
+        self.project_states = tuple(project_states)
+        self.exit_code, self.hold, self.answers = exit_code, hold, answers or {}
+        self.unreadable, self.digest = unreadable, digest
         self.requests = []
         self.version = 0
-        self.jobs = {}
+        self.states = {}
+        self.outcomes = {}
         self.presigned = []
+        self.objects = {}
+        self.uploaded = {}  # request digest -> the objects a Job's transfers uploaded, as its result says
+        self.data_dir = None
         self.authority = None
         self.registration = None
 
@@ -149,38 +224,109 @@ class ScriptedWorker:
             else None,
         )
 
-    def _outcome(self, handle):
-        """State, exit code, error and artifacts of a submitted Job."""
-        spec = self.jobs[handle.request_digest]
-        if not spec.transfers:
-            if self.exit_code == 0:
-                return JobState.SUCCEEDED, 0, None, ()
-            failure = ProviderError("job_exit_nonzero", "Job exited with an error").info
-            return JobState.FAILED, self.exit_code, failure, ()
-        if self.upload_fails or any(reply.error for reply in self.presigned):
-            failure = ProviderError("storage_unavailable", "Object storage could not be reached").info
-            return JobState.FAILED, None, failure, ()
-        (upload,) = spec.transfers
-        uploaded = ArtifactRef(
-            artifact_id=upload.url,
-            storage_binding="s3",
-            uri=upload.url,
-            sha256=IMAGE_SHA256,
-            size_bytes=IMAGE_BYTES,
-            kind="object",
-            producer="job:test",
-        )
-        return JobState.SUCCEEDED, 0, None, (uploaded,)
+    def _check_mounts(self, mounts):
+        tokens, errors = {}, {}
+        for mount in mounts:
+            answer = self.answers.get(mount.source)
+            if answer is None:
+                tokens[mount.source] = (Path(mount.source) / MOUNT_CHECK_FILE).read_text()
+            elif answer.startswith("mount_"):
+                errors[mount.source] = answer
+            else:
+                tokens[mount.source] = answer
+        return tokens, errors
 
-    async def _transfer(self, handle, spec):
-        for transfer in spec.transfers:
-            request = ObjectUrlRequest(
-                request_id=f"object-url:{len(self.presigned)}",
-                job=handle,
-                url=transfer.url,
-                access=ObjectAccess.WRITE,
-            )
-            self.presigned.append(await self.authority.resolve(self.registration, request))
+    def _run_container(self, spec):
+        """State, exit code and output of a container Job."""
+        argv, container = spec.container.argv, spec.container
+        if "khai-op" in argv:
+            return self._run_op(container)
+        if argv[0] == "sha256sum":
+            if self.unreadable:
+                return JobState.FAILED, 1, f"sha256sum: {argv[1]}: No such file or directory"
+            sums = [
+                f"{self.digest or hashlib.sha256(self._host(container, inside).read_bytes()).hexdigest()}  {inside}"
+                for inside in argv[1:]
+            ]
+            return JobState.SUCCEEDED, 0, "\n".join(sums)
+        if self.exit_code:
+            return JobState.FAILED, self.exit_code, "CUDA is not available in this container"
+        output = self._host(container, argv[3])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(IMAGE_CONTENT)
+        return JobState.SUCCEEDED, 0, "rendered 1536x1024 Mandelbrot on GPU\nsaved fractal.png\x1b[31m"
+
+    def _run_op(self, container):
+        """A khai-op Job: the probe of the folder its request names, its outputs written as khai-op
+        writes them, packed over S3 by the script the Job carries (khai-op standing in as `true`)."""
+        argv = container.argv
+        packed = argv[:2] == ("bash", "-c")
+        command = argv[7:] if packed else argv
+        paths = dict(zip(command[2::2], command[3::2]))
+        request = json.loads(self._host(container, paths["--job"]).read_text())
+        location = self._host(container, request["payload"]["options"]["uri"])
+        images = sorted(location.rglob("*.png"))
+        report = json.dumps({"reachable": location.is_dir(), "image_count": len(images), "format": "image_folder"})
+        result = {"contract_version": 1, "operation": "probe", "model": "", "task_profile": "", "status": "succeeded"}
+        files = {"report.json": report.encode(), "result.json": json.dumps({**result, "report": "report.json"}).encode()}
+        entries = [{"path": name, "sha256": hashlib.sha256(data).hexdigest(), "schema": "json", "size": len(data)} for name, data in files.items()]
+        files["manifest.json"] = json.dumps({"files": entries}).encode()
+        outputs = self._host(container, paths["--outputs"])
+        outputs.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            (outputs / name).write_bytes(data)
+        if packed:
+            folders = [str(self._host(container, path)) for path in argv[4:6]]
+            subprocess.run(["bash", "-c", argv[2], "khai-pack", *folders, argv[6], "true"], check=True)
+        return JobState.SUCCEEDED, 0, f"probed {len(images)} images"
+
+    def _host(self, container, inside):
+        """The file a container path names: in ``data_dir`` where it mounts the data directory, else
+        through its mounts."""
+        if container.data_dir_mount is not None:
+            return self.data_dir / PurePosixPath(inside).relative_to(container.data_dir_mount)
+        return host_path(container.mounts, inside)
+
+    async def _run(self, handle, spec):
+        """A Job's phases in order, the first failure ending it; the container's output is kept."""
+        outcome = await self._run_transfers(handle, spec.pre_transfers)
+        if outcome[0] is JobState.SUCCEEDED and spec.container is not None:
+            outcome = self._run_container(spec)
+        if outcome[0] is JobState.SUCCEEDED:
+            state, exit_code, _ = await self._run_transfers(handle, spec.post_transfers)
+            outcome = (state, exit_code, outcome[2])
+        return outcome
+
+    async def _presigned(self, handle, url, access):
+        """Whether the listener's authority signs ``url`` for ``access``, as a real worker asks it."""
+        request = ObjectUrlRequest(request_id=f"object-url:{len(self.presigned)}", job=handle, url=url, access=access)
+        reply = await self.authority.resolve(self.registration, request)
+        self.presigned.append(reply)
+        return reply.error is None
+
+    async def _run_transfers(self, handle, transfers):
+        for transfer in transfers:
+            key = urlsplit(transfer.url).path.split("/", 2)[2]  # path style: /<bucket>/<key>
+            local = None if self.data_dir is None else self.data_dir / key
+            if transfer.direction is TransferDirection.UPLOAD:  # each file, a folder's one by one
+                files = {transfer.url: local}
+                if transfer.is_prefix:
+                    files = {transfer.url + path.relative_to(local).as_posix(): path for path in local.rglob("*")}
+                for url, path in ((url, path) for url, path in files.items() if path.is_file()):
+                    if not await self._presigned(handle, url, ObjectAccess.WRITE):
+                        return JobState.FAILED, None, ""
+                    self.objects[url] = content = path.read_bytes()
+                    self.uploaded.setdefault(handle.request_digest, []).append(_uploaded(url, content))
+                continue
+            if not await self._presigned(handle, transfer.url, ObjectAccess.READ):
+                return JobState.FAILED, None, ""
+            content = self.objects.get(transfer.url)
+            if content is None or hashlib.sha256(content).hexdigest() != transfer.sha256:
+                return JobState.FAILED, None, ""
+            if local is not None:
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(content)
+        return JobState.SUCCEEDED, 0, ""
 
     async def call(self, request):
         self.requests.append(request)
@@ -188,71 +334,61 @@ class ScriptedWorker:
         action = request.action
         if action is WorkerAction.LOOKUP_PROJECT or action is WorkerAction.LOOKUP:
             pass  # Nothing known yet: a successful null reply.
+        elif action is WorkerAction.CHECK_MOUNTS:
+            mounts = request.project_spec.container.mounts
+            reply["mount_tokens"], reply["mount_errors"] = self._check_mounts(mounts)
         elif action is WorkerAction.PREPARE_PROJECT:
-            self.project = project_handle(request.project_spec)
-            reply["project_handle"] = self.project
+            handle = project_handle(request.project_spec)
+            self.states.setdefault(handle, list(self.project_states))
+            reply["project_handle"] = handle
         elif action is WorkerAction.GET_PROJECT:
             if self.hold is not None:
                 await self.hold.wait()
-            state = (
-                self.project_states.pop(0)
-                if len(self.project_states) > 1
-                else self.project_states[0]
-            )
+            states = self.states[request.project_handle]
+            state = states.pop(0) if len(states) > 1 else states[0]
             reply["project_snapshot"] = self._project(request.project_handle, state)
         elif action in (WorkerAction.CLOSE_PROJECT, WorkerAction.CANCEL_PROJECT):
-            stopped = (
-                ProjectState.CLOSED
-                if action is WorkerAction.CLOSE_PROJECT
-                else ProjectState.CANCELLED
-            )
+            stopped = ProjectState.CLOSED if action is WorkerAction.CLOSE_PROJECT else ProjectState.CANCELLED
+            self.states[request.project_handle] = [stopped]
             reply["project_snapshot"] = self._project(request.project_handle, stopped)
         elif action is WorkerAction.SUBMIT:
             handle = job_handle(request.spec)
-            self.jobs[handle.request_digest] = request.spec
-            if request.spec.transfers:
-                await self._transfer(handle, request.spec)
+            self.outcomes[handle.request_digest] = await self._run(handle, request.spec)
             reply["handle"] = handle
         elif action is WorkerAction.ADMISSION:
-            reply["admission"] = JobAdmission(
-                handle=request.handle, state=JobAdmissionState.ACCEPTED
-            )
-        elif action is WorkerAction.GET:
-            state, exit_code, error, _ = self._outcome(request.handle)
-            reply["snapshot"] = JobSnapshot(
-                handle=request.handle,
-                state=state,
-                version=self._version(),
-                created_at="2026-10-30T00:00:00Z",
-                updated_at="2026-10-30T00:00:02Z",
-                container_id="container-1",
-                exit_code=exit_code,
-                error=error,
-            )
-        elif action is WorkerAction.RESULT:
-            state, exit_code, error, artifacts = self._outcome(request.handle)
-            reply["result"] = JobResult(
-                handle=request.handle,
-                state=state,
-                exit_code=exit_code,
-                error=error,
-                artifacts=artifacts,
-            )
+            reply["admission"] = JobAdmission(handle=request.handle, state=JobAdmissionState.ACCEPTED)
+        elif action in (WorkerAction.GET, WorkerAction.RESULT):
+            state, exit_code, _ = self.outcomes[request.handle.request_digest]
+            error = None if state is JobState.SUCCEEDED else ProviderError("job_failed", "Job failed").info
+            if action is WorkerAction.GET:
+                reply["snapshot"] = JobSnapshot(
+                    handle=request.handle,
+                    state=state,
+                    version=self._version(),
+                    created_at="2026-10-30T00:00:00Z",
+                    updated_at="2026-10-30T00:00:02Z",
+                    container_id="container-1",
+                    exit_code=exit_code,
+                    error=error,
+                )
+            else:
+                artifacts = tuple(self.uploaded.get(request.handle.request_digest, ()))
+                reply["result"] = JobResult(
+                    handle=request.handle, state=state, exit_code=exit_code, error=error, artifacts=artifacts
+                )
         elif action is WorkerAction.LOGS:
-            reply["logs"] = JobLogs(
-                handle=request.handle,
-                text="rendered 1536x1024 Mandelbrot on GPU\nsaved fractal.png\x1b[31m",
-            )
+            _, _, text = self.outcomes[request.handle.request_digest]
+            reply["logs"] = JobLogs(handle=request.handle, text=text)
         return WorkerReply(**reply)
 
     def actions(self):
         return [request.action for request in self.requests]
 
-    def first(self, action):
-        return next(request for request in self.requests if request.action is action)
+    def of(self, action):
+        return [request for request in self.requests if request.action is action]
 
     def submitted(self):
-        return [request.spec for request in self.requests if request.action is WorkerAction.SUBMIT]
+        return [request.spec for request in self.of(WorkerAction.SUBMIT)]
 
 
 class SmokeListener:
@@ -303,133 +439,226 @@ class SmokeListener:
         return self.worker
 
 
-class HostStorage:
-    """The host's own S3 storage controller; downloads write ``content`` locally."""
-
-    def __init__(self, content=IMAGE_CONTENT):
-        self.content = content
-        self.closed = 0
-        self.key = None
-
-    async def create_storage(self, config):
-        self.config = config
-        return self
-
-    async def download(self, key, destination):
-        self.key = key
-        destination.write_bytes(self.content)
-        return StorageObject(key=key, size_bytes=len(self.content))
-
-    async def close(self):
-        self.closed += 1
-
-
-def smoke_runner(directory, listener, endpoints, storage_controllers):
-    config = GpuSmokeConfig(state_dir=directory / "smoke")
-    return GpuSmokeRunner(
-        listener, endpoints, config, storage_controllers=storage_controllers, timings=FAST
-    )
-
-
 class RunnerMixin(TemporaryDirectoryMixin):
-    def runner(self, worker, storage=None, **listener_options):
-        self.storage = storage or HostStorage()
+    def runner(self, worker, *, gear=True, uploads=None, execution=None, **listener_options):
+        """A runner on ``worker`` whose gear site is the one under the test's folder (``gear=False``:
+        the gateway has no khai-cv config; ``execution``: its gear execution); ``uploads`` (default: into
+        the worker's bucket)."""
         self.endpoints = S3EndpointRegistry()
         self.listener = SmokeListener(worker, ObjectUrlSigner(self.endpoints), **listener_options)
-        return smoke_runner(self.directory, self.listener, self.endpoints, lambda: self.storage)
+        self.config_path = write_gear_config(self.directory, execution)
+        cv = KhaiCvToolSettings(config_path=self.config_path, model_store=FakeModelStore) if gear else None
+
+        async def upload(files):
+            for url, path in files.items():
+                worker.objects[url] = path.read_bytes()
+
+        async def download(files):
+            for url, path in files.items():
+                path.write_bytes(worker.objects[url])
+
+        config = GpuSmokeConfig(state_dir=self.directory / "smoke")
+        return GpuSmokeRunner(
+            self.listener,
+            self.endpoints,
+            config,
+            cv=cv,
+            uploads=uploads or upload,
+            downloads=download,
+            timings=FAST,
+        )
+
+    @property
+    def jobs(self):
+        return self.directory / "gears" / "compute" / "jobs"
 
 
 class GpuSmokeWorkflowTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
-    async def run_workflow(self, worker, request=None, storage=None, **listener_options):
+    async def run_workflow(self, worker, request=None, **runner_options):
         steps = []
-        runner = self.runner(worker, storage, **listener_options)
+        runner = self.runner(worker, **runner_options)
         with self.assertLogs("uvicorn.error", level="INFO") as logs:
             try:
                 result = await runner.run(request or smoke_request(), steps.append)
-            except ProviderError as error:
+            except (ProviderError, ConflictError) as error:
                 result = error
         return result, steps, "\n".join(logs.output)
 
-    async def test_the_workflow_renders_uploads_and_downloads_the_image(self):
+    async def test_every_gear_container_sees_the_downloaded_model_and_the_gpu_image_reaches_the_gateway(self):
         worker = ScriptedWorker()
 
         result, steps, logs = await self.run_workflow(worker)
 
-        run_id = worker.first(WorkerAction.PREPARE_PROJECT).project_spec.key.project_id
-        key = f"khai-gpu-smoke/{run_id}/fractal.png"
-        url = f"https://s3.example.invalid/smoke-bucket/{key}"
-        self.assertEqual((result.object_uri, result.sha256, result.worker_id), (url, IMAGE_SHA256, "gpu-1"))
-        self.assertEqual(result.local_path, self.directory / "smoke" / "downloads" / run_id / "fractal.png")
-        self.assertEqual(result.local_path.stat().st_size, IMAGE_BYTES)
-        self.assertEqual((self.storage.key, self.storage.closed), (key, 1))
-        self.assertEqual(self.listener.waits, [(None, 60)])
-        registered = [endpoint.describe() for endpoint in self.endpoints.endpoints()]
-        self.assertEqual(registered[0]["endpoint_url"], "https://s3.example.invalid")
+        run_id = worker.of(WorkerAction.PREPARE_PROJECT)[0].project_spec.key.project_id.split(".")[0]
+        model = self.directory / "models" / "ngc/nvidia/tao/pretrained_classification/mobilenet_v2" / MODEL_FILE
+        fractal = self.jobs / "gpu-smoke" / run_id / "fractal.png"
+        self.assertEqual((result.worker_id, result.sharing, result.images), ("gpu-1", "mounts", ("pytorch", "data_services")))
+        self.assertEqual(result.model_files, {str(model): MODEL_SHA256})
+        self.assertEqual((result.fractal, result.fractal_bytes, result.fractal_sha256), (fractal, IMAGE_BYTES, IMAGE_SHA256))
+        self.assertIsNone(result.transfers_url)
+        self.assertEqual(self.listener.waits[0], (None, 60))
+        self.assertEqual(list(self.endpoints.endpoints()), [])  # no bucket: no credentials registered
 
-        project = worker.first(WorkerAction.PREPARE_PROJECT).project_spec
-        self.assertEqual(project.container.image, IMAGE)
-        self.assertEqual(project.container.argv, ("sleep", "infinity"))
-        self.assertEqual(project.container.resources.gpu_devices, ("all",))
-        # The gateway names no worker path: the worker mounts its own data directory, and the
-        # image lies there at the path its object key names.
-        self.assertEqual((project.container.mounts, project.container.data_dir_mount), ((), CONTAINER_DATA))
-        render, upload = worker.submitted()
+        # The worker was asked once about the gear's folders, then a container of each image opened.
+        (check,) = worker.of(WorkerAction.CHECK_MOUNTS)
+        folders = [str(self.jobs), str(self.directory / "data"), str(self.directory / "models")]
+        self.assertEqual([mount.source for mount in check.project_spec.container.mounts], folders)
+        projects = {request.project_spec.key.project_id: request.project_spec for request in worker.of(WorkerAction.PREPARE_PROJECT)}
+        self.assertEqual(set(projects), {f"{run_id}.pytorch.1", f"{run_id}.data_services.1", "r1.data_services.1"})
+        container = projects[f"{run_id}.data_services.1"].container
+        self.assertEqual((container.image, container.argv, container.resources.gpu_devices), (DATA_SERVICES, ("khai-op", "idle"), ("all",)))
+        # Each container hashed the model file where its models store is mounted; the fractal ran where
+        # the gear trains, into the shared Job folders.
+        inside = f"/khai/models/ngc/nvidia/tao/pretrained_classification/mobilenet_v2/{MODEL_FILE}"
+        model_jobs = [spec for spec in worker.submitted() if spec.container.argv[0] == "sha256sum"]
+        (probe,) = [spec for spec in worker.submitted() if spec.container.argv[0] == "khai-op"]
+        (render,) = [spec for spec in worker.submitted() if spec.container.argv[0] == "python"]
+        self.assertEqual({spec.key.execution.project_id: spec.container.argv for spec in model_jobs}, {f"{run_id}.pytorch.1": ("sha256sum", inside), f"{run_id}.data_services.1": ("sha256sum", inside)})
+        # khai-op probed the dataset as a gear Job of the data stack's image, on the shared folders
+        self.assertEqual((probe.key.execution.project_id, probe.container.argv[1]), ("r1.data_services.1", "run"))
+        request = json.loads((self.jobs / probe.key.execution.job_id / "job.json").read_text())
+        self.assertEqual(request["payload"]["options"]["uri"], f"/khai/data/gpu-smoke/{run_id}")
+        self.assertEqual(render.key.execution.project_id, f"{run_id}.pytorch.1")
         self.assertEqual(render.container.argv[:2], ("python", "-c"))
-        self.assertEqual(render.container.argv[3], f"{CONTAINER_DATA}/{key}")
-        (transfer,) = upload.transfers
-        self.assertEqual((upload.container, upload.key.execution.project_id), (None, run_id))
-        self.assertEqual(transfer.url, url)
-        # The worker got a URL signed by the gateway for exactly that object, never the secret.
-        (signed,) = worker.presigned
-        self.assertEqual(signed.method, "PUT")
-        self.assertEqual(urlsplit(signed.url)[1:3], ("s3.example.invalid", f"/smoke-bucket/{key}"))
-        sent = json.dumps([request.to_dict() for request in worker.requests])
-        self.assertNotIn("host-secret", sent + signed.url)
-        self.assertEqual(worker.actions()[-1], WorkerAction.CLOSE_PROJECT)
+        self.assertEqual(render.container.argv[3], f"/khai/jobs/gpu-smoke/{run_id}/fractal.png")
+        self.assertEqual(set(worker.actions()[-2:]), {WorkerAction.CLOSE_PROJECT})
 
-        self.assertEqual(steps[0], "registered the credentials of https://s3.example.invalid with the gateway")
-        self.assertEqual(steps[1], "waiting up to 60 s for a worker to be registered")
-        self.assertIn(f"GPU smoke test {run_id}: waiting up to 60 s", logs)
         for expected in (
+            "waiting up to 60 s for a worker to be registered",
             "worker gpu-1 (target gpu-1) is registered",
-            "Project is pulling",
-            "Project is ready",
+            f"downloading {DEFAULT_MODEL_URI} into the models store",
+            f"the gateway holds {model} (SHA-256 {MODEL_SHA256})",
+            "the worker shares every gear folder with the gateway: the containers mount them as they are",
+            "the 2 containers are ready",
+            f"the pytorch container sees {inside}: SHA-256 matches the gateway's",
+            f"the data_services container sees {inside}: SHA-256 matches the gateway's",
+            f"probing the 6 images of {self.directory / 'data' / 'gpu-smoke' / run_id} with khai-op in a data_services container",
+            "khai-op found the 6 images (image_folder); its report reached the gateway",
             "fractal Job succeeded (exit code 0)",
             "Job output 'rendered 1536x1024 Mandelbrot on GPU'",
             "Job output 'saved fractal.png\\x1b[31m'",  # escaped, not raw
-            "submitted the upload Job; the worker asks the gateway for a presigned URL",
-            f"worker uploaded {url} ({IMAGE_BYTES} bytes, SHA-256 {IMAGE_SHA256})",
-            f"downloaded {url} to {result.local_path}: {IMAGE_BYTES} bytes, SHA-256 matches the worker's",
-            "Project closed",
+            f"the gateway reads {fractal}: {IMAGE_BYTES} bytes, SHA-256 {IMAGE_SHA256}",
+            "closing the containers",
         ):
             self.assertIn(expected, steps)
             self.assertIn(f"GPU smoke test {run_id}: {expected}", logs)
-        self.assertNotIn("host-secret", logs + "\n".join(steps))
 
-    async def test_a_failed_upload_job_stops_the_test_and_cancels_the_project(self):
-        worker = ScriptedWorker(upload_fails=True)
+    async def test_with_a_bucket_the_worker_also_downloads_a_probe_object_with_a_url_the_gateway_signed(self):
+        worker = ScriptedWorker()
+
+        result, steps, logs = await self.run_workflow(worker, smoke_request(storage=s3_config(S3)))
+
+        run_id = result.fractal.parent.name
+        prefix = f"https://s3.example.invalid/smoke-bucket/khai-gpu-smoke/{run_id}/"
+        self.assertEqual(result.transfers_url, prefix)
+        registered = [endpoint.describe() for endpoint in self.endpoints.endpoints()]
+        self.assertEqual(registered[0]["endpoint_url"], "https://s3.example.invalid")
+        (probe,) = [spec for spec in worker.submitted() if spec.container is None]
+        (download,) = probe.pre_transfers
+        self.assertTrue(download.url.startswith(f"{prefix}khai-probe/"))
+        self.assertEqual(download.sha256, hashlib.sha256(worker.objects[download.url]).hexdigest())
+        (signed,) = worker.presigned
+        self.assertEqual(signed.method, "GET")
+        self.assertEqual(urlsplit(signed.url)[1:3], ("s3.example.invalid", urlsplit(download.url).path))
+        sent = json.dumps([request.to_dict() for request in worker.requests])
+        self.assertNotIn("host-secret", sent + signed.url + logs + "\n".join(steps))
+        self.assertIn("the worker downloaded the probe object; its size and SHA-256 match", steps)
+
+    async def test_a_probe_the_worker_cannot_download_fails_the_test_and_cancels_the_containers(self):
+        worker = ScriptedWorker()
+
+        async def lost(files):  # the objects never reach the bucket
+            pass
+
+        runner = self.runner(worker, uploads=lost)
+        with self.assertLogs("uvicorn.error"), self.assertRaises(ProviderError) as caught:
+            await runner.run(smoke_request(storage=s3_config(S3)), lambda message: None)
+
+        self.assertEqual(caught.exception.code, "gpu_smoke_transfers_failed")
+        self.assertEqual(set(worker.actions()[-2:]), {WorkerAction.CANCEL_PROJECT})
+
+    async def test_a_worker_seeing_other_folders_is_refused_before_any_container_opens(self):
+        worker = ScriptedWorker(answers={str(self.directory / "data"): "mount_source_not_allowed"})
+
+        error, steps, _ = await self.run_workflow(worker)
+
+        self.assertEqual(error.code, "worker_files_unshared")
+        self.assertIn(f"{self.directory / 'data'}: outside the worker's allowed mount roots", error.info.message)
+        self.assertEqual(len(worker.of(WorkerAction.CHECK_MOUNTS)), 1)  # checked once
+        self.assertNotIn(WorkerAction.PREPARE_PROJECT, worker.actions())
+
+    async def test_a_worker_on_another_machine_gets_the_model_and_returns_the_gpu_image_through_s3(self):
+        folders = (self.jobs, self.directory / "data", self.directory / "models")
+        worker = ScriptedWorker(answers={str(folder): "mount_source_not_allowed" for folder in folders})
+        worker.data_dir = self.directory / "worker"
+        gear = "https://s3.example.invalid/smoke-bucket/khai-gear/"
+
+        result, steps, logs = await self.run_workflow(
+            worker, smoke_request(storage=s3_config(S3)), execution={**EXECUTION, "transfers_url": gear}
+        )
+
+        run_id = result.fractal.parent.name
+        self.assertEqual((result.sharing, result.fractal_bytes, result.fractal_sha256), ("transfers", IMAGE_BYTES, IMAGE_SHA256))
+        self.assertEqual(result.fractal, self.jobs / "gpu-smoke" / run_id / "fractal.png")
+        model = f"models/ngc/nvidia/tao/pretrained_classification/mobilenet_v2/{MODEL_FILE}"
+        self.assertEqual((worker.data_dir / "khai-gear" / model).read_bytes(), MODEL_CONTENT)
+        specs = worker.submitted()
+        model_delivery, dataset_delivery = [spec for spec in specs if spec.key.execution.job_id.startswith("deliver-")]
+        self.assertEqual([transfer.url for transfer in model_delivery.pre_transfers], [f"{gear}{model}"])
+        # khai-op probed the dataset over S3: delivered as its content tree, its outputs packed
+        tree = {transfer.url.split("/trees/")[1].split("/")[0] for transfer in dataset_delivery.pre_transfers}
+        self.assertEqual((len(dataset_delivery.pre_transfers), len(tree)), (6, 1))
+        (probe,) = [spec for spec in specs if spec.container is not None and spec.container.argv[0] == "bash"]
+        self.assertEqual(probe.container.argv[:2] + probe.container.argv[7:9], ("bash", "-c", "khai-op", "run"))
+        self.assertTrue(any(url.startswith(f"{gear}jobs/{probe.key.execution.job_id}/archive/part-") for url in worker.objects))
+        self.assertIn("khai-op found the 6 images (image_folder); its report reached the gateway", steps)
+        commands = {spec.container.argv[0]: spec for spec in specs if spec.container is not None}
+        self.assertEqual(commands["sha256sum"].container.argv, ("sha256sum", f"/khai/data/khai-gear/{model}"))
+        render = commands["python"]
+        self.assertEqual((render.container.mounts, render.container.data_dir_mount), ((), "/khai/data"))
+        self.assertEqual(render.container.argv[3], f"/khai/data/khai-gear/jobs/gpu-smoke/{run_id}/fractal.png")
+        (upload,) = render.post_transfers
+        self.assertEqual(upload.url, f"{gear}jobs/gpu-smoke/{run_id}/fractal.png")
+        self.assertIn(f"the worker shares none of the gear's folders but moves objects at {gear}: the files go there", steps)
+        sent = json.dumps([request.to_dict() for request in worker.requests])
+        self.assertNotIn("host-secret", sent + logs + "\n".join(steps))
+
+    async def test_a_container_that_cannot_read_the_model_fails_the_test(self):
+        error, _, _ = await self.run_workflow(ScriptedWorker(unreadable=True))
+        self.assertEqual(error.code, "gpu_smoke_file_unseen")
+
+    async def test_a_container_reading_another_file_fails_the_checksum(self):
+        worker = ScriptedWorker(digest="f" * 64)
 
         error, _, _ = await self.run_workflow(worker)
 
-        self.assertEqual((error.code, error.info.details["error"]), ("gpu_smoke_upload_failed", "storage_unavailable"))
-        self.assertFalse(hasattr(self.storage, "config"))  # Nothing was downloaded.
-        self.assertEqual(worker.actions()[-1], WorkerAction.CANCEL_PROJECT)
-
-    async def test_a_downloaded_image_that_differs_from_the_upload_fails_the_test(self):
-        worker = ScriptedWorker()
-
-        error, _, _ = await self.run_workflow(worker, storage=HostStorage(b"y" * IMAGE_BYTES))
-
         self.assertEqual(error.code, "gpu_smoke_checksum_mismatch")
-        self.assertEqual(worker.actions()[-1], WorkerAction.CANCEL_PROJECT)
+        self.assertEqual(set(worker.actions()[-2:]), {WorkerAction.CANCEL_PROJECT})
+
+    async def test_a_failed_fractal_job_fails_the_test_and_cancels_the_containers(self):
+        worker = ScriptedWorker(exit_code=3)
+
+        error, steps, _ = await self.run_workflow(worker)
+
+        self.assertEqual(error.code, "gpu_smoke_job_failed")
+        self.assertIn("fractal Job failed (exit code 3)", steps)
+        self.assertEqual(steps[-1], "cancelling the containers")
+        self.assertEqual(set(worker.actions()[-2:]), {WorkerAction.CANCEL_PROJECT})
+
+    async def test_a_container_that_never_becomes_ready_fails_the_test(self):
+        worker = ScriptedWorker(project_states=(ProjectState.FAILED,))
+
+        error, steps, _ = await self.run_workflow(worker)
+
+        self.assertEqual((error.code, error.info.details["error"]), ("project_not_ready", "image_pull_failed"))
+        self.assertNotIn(WorkerAction.SUBMIT, worker.actions())
+        self.assertEqual(steps[-1], "cancelling the containers")
 
     async def test_a_named_worker_is_waited_for_by_its_id(self):
-        result, steps, _ = await self.run_workflow(
-            ScriptedWorker(), smoke_request(worker_id="gpu-1", wait_seconds=5)
-        )
+        result, steps, _ = await self.run_workflow(ScriptedWorker(), smoke_request(worker_id="gpu-1", wait_seconds=5))
         self.assertEqual(result.worker_id, "gpu-1")
-        self.assertEqual(self.listener.waits, [("gpu-1", 5)])
-        self.assertEqual(steps[1], "waiting up to 5 s for worker gpu-1 to be registered")
+        self.assertEqual(self.listener.waits[0], ("gpu-1", 5))
+        self.assertEqual(steps[0], "waiting up to 5 s for worker gpu-1 to be registered")
 
     async def test_no_registered_worker_fails_without_touching_any_worker(self):
         worker = ScriptedWorker()
@@ -438,54 +667,27 @@ class GpuSmokeWorkflowTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
             (smoke_request(worker_id="gpu-9"), {}, "Worker gpu-9 was not registered within 60 s"),
         ):
             with self.subTest(message=message):
-                steps = []
                 with self.assertRaises(ProviderError) as caught:
-                    await self.runner(worker, **options).run(request, steps.append)
+                    await self.runner(worker, **options).run(request, lambda message: None)
                 self.assertEqual(caught.exception.code, "gpu_smoke_no_worker")
                 self.assertEqual(caught.exception.info.message, message)
         self.assertEqual(worker.requests, [])
 
-    async def test_a_failed_job_stops_before_upload_and_cancels_the_project(self):
-        worker = ScriptedWorker(exit_code=3)
-
-        error, steps, _ = await self.run_workflow(worker)
-
-        self.assertEqual(error.code, "gpu_smoke_job_failed")
-        self.assertEqual(len(worker.submitted()), 1)  # No upload Job followed.
-        self.assertEqual(worker.actions()[-1], WorkerAction.CANCEL_PROJECT)
-        self.assertFalse(hasattr(self.storage, "config"))
-        self.assertIn("fractal Job failed (exit code 3)", steps)
-        self.assertEqual(steps[-1], "Project cancelled")
-
-    async def test_a_project_that_never_becomes_ready_is_cancelled(self):
-        worker = ScriptedWorker(project_states=(ProjectState.FAILED,))
-
-        error, steps, _ = await self.run_workflow(worker)
-
-        self.assertEqual(error.code, "gpu_smoke_project_failed")
-        self.assertEqual(error.info.details, {"state": "failed", "error": "image_pull_failed"})
-        self.assertNotIn(WorkerAction.SUBMIT, worker.actions())
-        # A failed Project is already terminal: the stop is answered from the journal.
-        self.assertEqual(steps[-1], "Project failed")
-
-    async def test_a_storage_the_gateway_cannot_open_names_the_sandbox_policy(self):
+    async def test_without_the_gear_config_the_test_is_refused_before_any_worker_command(self):
         worker = ScriptedWorker()
-        runner = self.runner(worker)
-        self.storage.create_storage = mock.AsyncMock(return_value=None)
-
-        with self.assertLogs("uvicorn.error"), self.assertRaises(ProviderError) as caught:
-            await runner.run(smoke_request(), lambda message: None)
-
-        self.assertEqual(caught.exception.code, "gpu_smoke_storage_unavailable")
-        self.assertIn("sandbox policy", caught.exception.info.message)
-        self.assertEqual((self.storage.closed, worker.actions()[-1]), (1, WorkerAction.CANCEL_PROJECT))
+        with self.assertRaises(CapabilityError) as caught:
+            await self.runner(worker, gear=False).run(smoke_request(), lambda message: None)
+        self.assertEqual(caught.exception.code, "gpu_smoke_needs_gear_site")
+        self.assertEqual(worker.requests, [])
 
 
 class GpuSmokeRunTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
     @staticmethod
-    async def until_the_worker_reports_the_project_state(worker):
+    async def until_the_worker_reports_a_project_state(worker, containers=1):
+        """Until the worker was asked the state of ``containers`` containers."""
+
         async def project_state_requested():
-            while WorkerAction.GET_PROJECT not in worker.actions():
+            while len({request.project_handle for request in worker.of(WorkerAction.GET_PROJECT)}) < containers:
                 await asyncio.sleep(0.001)
 
         await asyncio.wait_for(project_state_requested(), 5)
@@ -501,11 +703,12 @@ class GpuSmokeRunTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names[-2:], ["result", "done"])
         self.assertEqual(set(names[:-2]), {"step"})
         result = events[-2][1]
-        self.assertEqual(result["worker_id"], "gpu-1")
-        self.assertTrue(result["object_uri"].startswith("https://s3.example.invalid/smoke-bucket/khai-gpu-smoke/"))
-        self.assertEqual(result["sha256"], IMAGE_SHA256)
-        self.assertEqual(result["size_bytes"], IMAGE_BYTES)
-        self.assertTrue(result["gateway_path"].endswith("/fractal.png"))
+        self.assertEqual((result["worker_id"], result["sharing"]), ("gpu-1", "mounts"))
+        self.assertEqual(result["images"], ["pytorch", "data_services"])
+        self.assertEqual(list(result["model_files"].values()), [MODEL_SHA256])
+        self.assertEqual((result["fractal_bytes"], result["fractal_sha256"]), (IMAGE_BYTES, IMAGE_SHA256))
+        self.assertTrue(result["fractal_path"].endswith("/fractal.png"))
+        self.assertIsNone(result["transfers_url"])
         self.assertEqual(events[-1][1], {"status": "passed"})
 
     async def test_a_failing_run_streams_the_error_then_done(self):
@@ -539,33 +742,28 @@ class GpuSmokeRunTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first.finished)
         await self.collect(runner.start(smoke_request()))
 
-    async def test_leaving_the_stream_while_the_worker_prepares_cancels_the_project(self):
-        worker = ScriptedWorker(hold=asyncio.Event())
+    async def test_leaving_the_stream_while_the_images_are_pulled_cancels_the_containers(self):
+        worker = ScriptedWorker(project_states=(ProjectState.PULLING,))  # pulls until cancelled
         runner = self.runner(worker)
         run = runner.start(smoke_request())
 
         with self.assertLogs("uvicorn.error") as logs:
             stream = run.events()
             await anext(stream)
-            await self.until_the_worker_reports_the_project_state(worker)
+            await self.until_the_worker_reports_a_project_state(worker, containers=2)  # both pulling
             await stream.aclose()
             await asyncio.wait_for(runner.close(), 5)
 
+            async def both_cancelled():
+                while len(worker.of(WorkerAction.CANCEL_PROJECT)) < 2:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(both_cancelled(), 5)
+
         self.assertTrue(run.finished)
-        self.assertEqual(worker.actions()[-1], WorkerAction.CANCEL_PROJECT)
+        self.assertNotIn(WorkerAction.CLOSE_PROJECT, worker.actions())
+        self.assertNotIn(WorkerAction.SUBMIT, worker.actions())
         self.assertIn("GPU smoke test cancelled", "\n".join(logs.output))
-
-    async def test_closing_the_runner_cancels_an_active_run(self):
-        worker = ScriptedWorker(hold=asyncio.Event())
-        runner = self.runner(worker)
-        run = runner.start(smoke_request())
-        await self.until_the_worker_reports_the_project_state(worker)
-
-        with self.assertLogs("uvicorn.error"):
-            await asyncio.wait_for(runner.close(), 5)
-
-        self.assertTrue(run.finished)
-        self.assertEqual(worker.actions()[-1], WorkerAction.CANCEL_PROJECT)
 
     async def test_a_silent_interval_yields_a_keepalive(self):
         worker = ScriptedWorker(hold=asyncio.Event())
@@ -592,31 +790,23 @@ def parse_sse(text: str) -> list:
     return events
 
 
-class GpuSmokeRouteTests(TemporaryDirectoryMixin, unittest.TestCase):
+class GpuSmokeRouteTests(RunnerMixin, unittest.TestCase):
     def build(self, runner, listener=None):
         from fastapi.testclient import TestClient
 
         application = open_application(make_config(self.directory))
-        app = create_app(
-            SessionService(application.sessions), worker_listener=listener, gpu_smoke=runner
-        )
+        app = create_app(SessionService(application.sessions), worker_listener=listener, gpu_smoke=runner)
         client = TestClient(app, base_url="http://127.0.0.1")
         client.__enter__()
         self.addCleanup(client.__exit__, None, None, None)
         return client
 
-    def runner(self, worker):
-        endpoints = S3EndpointRegistry()
-        self.listener = SmokeListener(worker, ObjectUrlSigner(endpoints))
-        return smoke_runner(self.directory, self.listener, endpoints, HostStorage)
-
-    def body(self, **changes):
-        return {"s3": dict(S3), **changes}
-
     def test_the_route_streams_the_run_as_server_sent_events(self):
         client = self.build(self.runner(ScriptedWorker()), self.listener)
 
-        with self.assertLogs("uvicorn.error"), client.stream("POST", "/v1/smoke-tests/gpu", json=self.body()) as response:
+        with self.assertLogs("uvicorn.error"), client.stream(
+            "POST", "/v1/smoke-tests/gpu", json={"s3": dict(S3)}
+        ) as response:
             self.assertEqual(response.status_code, 200)
             self.assertTrue(response.headers["content-type"].startswith("text/event-stream"))
             text = "".join(response.iter_text())
@@ -625,15 +815,27 @@ class GpuSmokeRouteTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual([name for name, _ in events[-2:]], ["result", "done"])
         self.assertTrue(all(data["api_version"] == 1 for _, data in events))
         self.assertEqual(events[-1][1]["status"], "passed")
+        self.assertTrue(events[-2][1]["transfers_url"].startswith("https://s3.example.invalid/smoke-bucket/"))
         self.assertNotIn("host-secret", text)
+
+    def test_a_request_without_a_bucket_runs_the_gear_check_alone(self):
+        client = self.build(self.runner(ScriptedWorker()), self.listener)
+
+        with self.assertLogs("uvicorn.error"), client.stream(
+            "POST", "/v1/smoke-tests/gpu", json={"worker_id": "gpu-1", "model_uri": DEFAULT_MODEL_URI}
+        ) as response:
+            events = parse_sse("".join(response.iter_text()))
+
+        self.assertEqual(events[-1][1]["status"], "passed")
+        self.assertIsNone(events[-2][1]["transfers_url"])
 
     def test_invalid_requests_are_refused_before_the_stream_opens(self):
         client = self.build(self.runner(ScriptedWorker()), self.listener)
         cases = [
-            (self.body(wait_seconds=0), "invalid_smoke_request"),
-            (self.body(s3={**S3, "bucket": "Not A Bucket!"}), "invalid_storage_config"),
-            (self.body(s3={**S3, "secret_access_key": None}), "invalid_request"),
-            ({"worker_id": "gpu-1"}, "invalid_request"),
+            ({"wait_seconds": 0}, "invalid_smoke_request"),
+            ({"model_uri": "mobilenet_v2"}, "invalid_smoke_request"),
+            ({"s3": {**S3, "bucket": "Not A Bucket!"}}, "invalid_storage_config"),
+            ({"s3": {**S3, "secret_access_key": None}}, "invalid_request"),
         ]
         for body, code in cases:
             with self.subTest(code=code):
@@ -641,7 +843,7 @@ class GpuSmokeRouteTests(TemporaryDirectoryMixin, unittest.TestCase):
                 self.assertEqual(response.status_code, 422)
                 self.assertEqual(response.json()["error"]["code"], code)
                 self.assertNotIn("host-secret", response.text)
-        response = client.post("/v1/smoke-tests/gpu", json=self.body(s3={**S3, "bucket": "khai_bucket"}))
+        response = client.post("/v1/smoke-tests/gpu", json={"s3": {**S3, "bucket": "khai_bucket"}})
         self.assertIn("Invalid S3 bucket: use", response.json()["error"]["message"])
 
     def test_a_run_in_progress_is_a_conflict(self):
@@ -649,12 +851,12 @@ class GpuSmokeRouteTests(TemporaryDirectoryMixin, unittest.TestCase):
         runner.start = mock.Mock(side_effect=ConflictError("smoke_test_in_progress", "busy"))
         client = self.build(runner, self.listener)
 
-        response = client.post("/v1/smoke-tests/gpu", json=self.body())
+        response = client.post("/v1/smoke-tests/gpu", json={})
 
         self.assertEqual((response.status_code, response.json()["error"]["code"]), (409, "smoke_test_in_progress"))
 
     def test_without_the_worker_listener_the_test_is_unavailable(self):
-        response = self.build(None).post("/v1/smoke-tests/gpu", json=self.body())
+        response = self.build(None).post("/v1/smoke-tests/gpu", json={})
 
         self.assertEqual((response.status_code, response.json()["error"]["code"]), (409, "worker_listener_disabled"))
 
@@ -686,15 +888,18 @@ class FakeSmokeClient:
 
 class SmokeTestCommandTests(unittest.TestCase):
     PASSED = (
-        ("step", {"message": "Project is ready"}),
+        ("step", {"message": "the 2 containers are ready"}),
         (
             "result",
             {
                 "worker_id": "gpu-1",
-                "object_uri": "https://s3.example.invalid/smoke-bucket/k",
-                "size_bytes": 5,
-                "sha256": "a" * 64,
-                "gateway_path": "/g/f.png",
+                "sharing": "mounts",
+                "model_files": {"/m/model.hdf5": "b" * 64},
+                "images": ["pytorch", "data_services"],
+                "fractal_path": "/j/fractal.png",
+                "fractal_bytes": 5,
+                "fractal_sha256": "a" * 64,
+                "transfers_url": None,
             },
         ),
         ("done", {"status": "passed"}),
@@ -702,41 +907,62 @@ class SmokeTestCommandTests(unittest.TestCase):
 
     def run_command(self, client, *extra):
         out, err = io.StringIO(), io.StringIO()
-        argv = ["smoke-test", "gpu", *S3_FLAGS, *extra]
+        argv = ["smoke-test", "gpu", *extra]
         code = main(argv, environment={}, client_factory=lambda settings: client, stdout=out, stderr=err)
         return code, out.getvalue(), err.getvalue()
 
     def test_a_passing_test_prints_each_step_and_the_result(self):
         client = FakeSmokeClient(self.PASSED)
 
-        code, out, err = self.run_command(client, "--worker", "gpu-1", "--wait-seconds", "5", "--s3-region", "eu-west-1")
+        code, out, err = self.run_command(client, "--worker", "gpu-1", "--wait-seconds", "5")
 
         self.assertEqual(code, 0)
         self.assertEqual(
             out.splitlines(),
             [
-                "Project is ready",
-                "passed: https://s3.example.invalid/smoke-bucket/k (5 bytes, SHA-256 " + "a" * 64 + ") "
-                "from worker gpu-1; the gateway saved it at /g/f.png",
+                "the 2 containers are ready",
+                "passed: worker gpu-1 shares the gear's folders (mounts); the containers of pytorch, "
+                "data_services see /m/model.hdf5; the GPU image is at /j/fractal.png (5 bytes, SHA-256 "
+                + "a" * 64
+                + ")",
             ],
         )
-        self.assertIn("the worker never receives them", err)
-        self.assertNotIn("host-secret", out + err)
+        self.assertEqual(err, "")
         self.assertEqual(
             client.requests,
-            [
-                {
-                    "worker_id": "gpu-1",
-                    "wait_seconds": 5.0,
-                    "s3": {**S3, "region": "eu-west-1", "addressing_style": None},
-                }
-            ],
+            [{"model_uri": DEFAULT_MODEL_URI, "worker_id": "gpu-1", "wait_seconds": 5.0, "s3": None}],
         )
 
-    def test_defaults_leave_the_worker_choice_to_the_gateway(self):
+    def test_a_worker_passing_over_s3_is_said_to_get_the_files_through_s3(self):
+        result = {**self.PASSED[1][1], "sharing": "transfers"}
+        client = FakeSmokeClient((self.PASSED[0], ("result", result), self.PASSED[2]))
+
+        code, out, _ = self.run_command(client)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(out.splitlines()[-1].startswith("passed: worker gpu-1 gets the gear's files through S3 (transfers);"))
+
+    def test_a_bucket_is_sent_whole_and_its_secret_never_printed(self):
+        result = {**self.PASSED[1][1], "transfers_url": "https://s3.example.invalid/smoke-bucket/k/"}
+        client = FakeSmokeClient((self.PASSED[0], ("result", result), self.PASSED[2]))
+
+        code, out, err = self.run_command(client, *S3_FLAGS, "--s3-region", "eu-west-1", "--model-uri", "ngc://o/m:v")
+
+        self.assertEqual(code, 0)
+        self.assertIn("it moves objects at https://s3.example.invalid/smoke-bucket/k/", out)
+        self.assertIn("the worker never receives them", err)
+        self.assertNotIn("host-secret", out + err)
+        (request,) = client.requests
+        self.assertEqual(request["s3"], {**S3, "region": "eu-west-1", "addressing_style": None})
+        self.assertEqual(request["model_uri"], "ngc://o/m:v")
+
+    def test_part_of_a_bucket_is_refused_before_the_gateway_is_asked(self):
         client = FakeSmokeClient(self.PASSED)
-        self.run_command(client)
-        self.assertEqual((client.requests[0]["worker_id"], client.requests[0]["wait_seconds"]), (None, 60.0))
+
+        code, _, err = self.run_command(client, "--s3-endpoint", "https://s3.example.invalid")
+
+        self.assertEqual((code, client.requests), (2, []))
+        self.assertIn("together, or none", err)
 
     def test_a_failed_test_prints_the_error_and_exits_1(self):
         client = FakeSmokeClient(
@@ -775,7 +1001,7 @@ class GpuSmokeClientTests(unittest.TestCase):
         seen = []
         body = (
             b": keepalive\n\n"
-            + b'event: step\ndata: {"api_version": 1, "message": "Project is pulling"}\n\n'
+            + b'event: step\ndata: {"api_version": 1, "message": "the 2 containers are ready"}\n\n'
             + b": keepalive\n\n"
             + b'event: done\ndata: {"api_version": 1, "status": "passed"}\n\n'
         )
@@ -794,10 +1020,109 @@ class GpuSmokeClientTests(unittest.TestCase):
 
         from khai.apps.cli.client import GatewayError
 
-        body = b'event: step\ndata: {"api_version": 1, "message": "Project is pulling"}\n\n'
+        body = b'event: step\ndata: {"api_version": 1, "message": "the 2 containers are ready"}\n\n'
         with self.assertRaises(GatewayError) as caught:
             list(self.client(lambda request: httpx.Response(200, content=body)).gpu_smoke_stream({}))
         self.assertEqual(caught.exception.code, "stream_interrupted")
+
+
+class FakeS3Controller:
+    """The S3 storage controller the gateway's object moves open; ``opens``: whether its storage can be
+    created; ``objects``: what its buckets hold, by key. ``made`` holds every instance."""
+
+    opens = True
+    made: list = []
+    objects: dict = {}
+
+    def __init__(self):
+        self.config, self.moved, self.closed = None, [], False
+        FakeS3Controller.made.append(self)
+
+    async def create_storage(self, config):
+        self.config = config
+        return self if self.opens else None
+
+    async def upload(self, source, key):
+        self.moved.append(("upload", key))
+        self.objects[key] = source.read_bytes()
+
+    async def download(self, key, destination):
+        self.moved.append(("download", key))
+        destination.write_bytes(self.objects[key])
+
+    async def close(self):
+        self.closed = True
+
+
+class MoveObjectsTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase):
+    """The gateway's object uploads and downloads (the transfers checks, gear Jobs over S3): its own
+    credentials, one storage controller per endpoint and bucket, closed whatever happens."""
+
+    URL = "https://s3.example.invalid/smoke-bucket/khai/"
+
+    async def move(self, move, files, opens=True):
+        from khai.apps.bootstrap.factory import _move_objects
+        from khai.integrations.storage.s3_endpoints import S3Endpoint
+
+        endpoints = S3EndpointRegistry()
+        endpoints.put(S3Endpoint(**{key: S3[key] for key in ("endpoint_url", "access_key_id", "secret_access_key")}))
+        FakeS3Controller.opens, FakeS3Controller.made = opens, []
+        with mock.patch("khai.integrations.storage.s3.S3StorageController", FakeS3Controller):
+            await _move_objects(endpoints, move, files)
+        return FakeS3Controller.made
+
+    async def test_files_go_to_the_keys_their_urls_name_and_come_back_one_controller_per_bucket(self):
+        from khai.apps.bootstrap.factory import _get_object, _put_object
+
+        for name in ("a", "b"):
+            (self.directory / name).write_bytes(name.encode())
+        other = "https://s3.example.invalid/other-bucket/x"
+        files = {f"{self.URL}a": self.directory / "a", f"{self.URL}b": self.directory / "b", other: self.directory / "a"}
+        first, second = await self.move(_put_object, files)
+        self.assertEqual((first.config.bucket, first.config.endpoint_url), ("smoke-bucket", S3["endpoint_url"]))
+        self.assertEqual(sorted(first.moved), [("upload", "khai/a"), ("upload", "khai/b")])
+        self.assertEqual((second.config.bucket, second.moved), ("other-bucket", [("upload", "x")]))
+        self.assertTrue(first.closed and second.closed)
+        back = self.directory / "back"
+        (controller,) = await self.move(_get_object, {f"{self.URL}b": back})
+        self.assertEqual((controller.moved, back.read_bytes(), controller.closed), ([("download", "khai/b")], b"b", True))
+
+    async def test_a_storage_that_cannot_be_opened_is_refused_and_the_controller_closed(self):
+        from khai.apps.bootstrap.factory import _put_object
+
+        (self.directory / "a").write_bytes(b"a")
+        with self.assertRaises(ProviderError) as caught:
+            await self.move(_put_object, {f"{self.URL}a": self.directory / "a"}, opens=False)
+        self.assertEqual(caught.exception.code, "storage_unavailable")
+        self.assertTrue(FakeS3Controller.made[0].closed)
+
+    async def test_a_batch_moves_at_most_objects_at_once_at_the_same_time(self):
+        from khai.apps.bootstrap.factory import OBJECTS_AT_ONCE
+
+        moving, most = [], []
+
+        async def counting(storage, key, path):
+            moving.append(key)
+            most.append(len(moving))
+            await asyncio.sleep(0.01)
+            moving.remove(key)
+
+        await self.move(counting, {f"{self.URL}{number}": self.directory / str(number) for number in range(20)})
+        self.assertEqual(max(most), OBJECTS_AT_ONCE)
+
+    async def test_the_first_failure_stops_the_others_and_closes_the_controller(self):
+        moved = []
+
+        async def failing(storage, key, path):
+            if key == "khai/a":
+                raise ProviderError("storage_failed", "The upload failed")
+            await asyncio.sleep(1)
+            moved.append(key)
+
+        with self.assertRaises(ProviderError) as caught:
+            await self.move(failing, {f"{self.URL}a": self.directory / "a", f"{self.URL}b": self.directory / "b"})
+        self.assertEqual((caught.exception.code, moved), ("storage_failed", []))
+        self.assertTrue(FakeS3Controller.made[0].closed)
 
 
 class GpuSmokeServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
@@ -827,6 +1152,9 @@ class GpuSmokeServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertIs(runner._endpoints, call.kwargs["storage_endpoints"])
         self.assertIs(listener.object_urls._endpoints, runner._endpoints)
         self.assertEqual(listener.object_urls._expires_seconds, 120)
+        self.assertIsNotNone(runner._uploads)
+        self.assertIsNotNone(runner._downloads)
+        self.assertIsNone(runner._cv)  # no khai-cv config: a run is refused with the reason
 
     def test_no_runner_without_the_worker_listener(self):
         code, call = self.serve({"KHAI_WORKER_LISTENER_ENABLED": "false"})

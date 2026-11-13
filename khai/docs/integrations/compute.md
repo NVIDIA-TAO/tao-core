@@ -54,6 +54,7 @@ Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST` and `KHAI_HOST_PORT` are
 | `KHAI_ALLOWED_MOUNT_ROOTS` | Colon-separated absolute paths; defaults to `<root>/data`. |
 | `KHAI_DATA_DIR` | The worker's data directory, where transfers keep their files and which containers mount on request (`ContainerSpec.data_dir_mount`). Must lie inside an allowed mount root; defaults to the first one. |
 | `KHAI_REQUIRED_GPU_DEVICES` | Comma-separated `all`, indices or GPU UUIDs; omitted means CPU-only readiness. |
+| `KHAI_MAX_ACTIVE_PROJECTS` | How many Projects (containers) may be open at once, 1 to 1000; defaults to 100, so it rarely needs setting. A gear session opens one per image of the khai-cv config's `data_gear.execution`. The unit's stop timeout grows with it (see below). |
 | `KHAI_PYTHON` | `python3`. |
 
 Settings are validated after the launcher's OS and Docker checks and before the virtual environment is built or any unit is installed, including identities the host listener would refuse at registration. Setup reports only a reason code (`invalid_worker_settings`) for a bad value, not which variable is wrong.

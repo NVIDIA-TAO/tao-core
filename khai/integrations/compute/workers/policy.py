@@ -93,6 +93,18 @@ class LaunchPolicy:
         docker_options(container)
         if not container.mounts:
             return
+        roots, docker_socket = self._resolved_roots()
+        for mount in container.mounts:
+            _admitted_source(Path(mount.source), roots, docker_socket)
+
+    def check_source(self, source: Path) -> Path:
+        """``source`` resolved on the target, once it passes the checks ``validate`` applies to every
+        mount source (same error codes); the host's mount check reads the folder it returns."""
+        roots, docker_socket = self._resolved_roots()
+        return _admitted_source(source, roots, docker_socket)
+
+    def _resolved_roots(self) -> tuple[list[Path], Path]:
+        """The approved roots and the Docker socket, resolved on the target."""
         roots = []
         try:
             for configured_root in self.allowed_mount_roots:
@@ -105,23 +117,25 @@ class LaunchPolicy:
             raise ValidationError(
                 "mount_root_unavailable", "Cannot validate configured target mount roots"
             ) from None
-        for mount in container.mounts:
-            try:
-                source = Path(mount.source).resolve(strict=True)
-                mode = source.stat().st_mode
-            except (OSError, RuntimeError):
-                raise ValidationError(
-                    "mount_source_unavailable", "Cannot validate the target mount source"
-                ) from None
-            if (
-                source == Path(source.anchor)
-                or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))
-                or docker_socket.is_relative_to(source)
-            ):
-                raise ValidationError(
-                    "unsafe_mount_source", "Mount source exposes a protected target path"
-                )
-            if not any(source.is_relative_to(root) for root in roots):
-                raise ValidationError(
-                    "mount_source_not_allowed", "Mount source is outside approved roots"
-                )
+        return roots, docker_socket
+
+
+def _admitted_source(source: Path, roots: list[Path], docker_socket: Path) -> Path:
+    """``source`` resolved, when it is a regular file or directory inside an approved root that
+    exposes neither the filesystem root nor the Docker socket."""
+    try:
+        resolved = source.resolve(strict=True)
+        mode = resolved.stat().st_mode
+    except (OSError, RuntimeError):
+        raise ValidationError(
+            "mount_source_unavailable", "Cannot validate the target mount source"
+        ) from None
+    if (
+        resolved == Path(resolved.anchor)
+        or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))
+        or docker_socket.is_relative_to(resolved)
+    ):
+        raise ValidationError("unsafe_mount_source", "Mount source exposes a protected target path")
+    if not any(resolved.is_relative_to(root) for root in roots):
+        raise ValidationError("mount_source_not_allowed", "Mount source is outside approved roots")
+    return resolved

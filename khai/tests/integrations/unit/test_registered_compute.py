@@ -88,5 +88,22 @@ class CallTests(unittest.TestCase):
         self.assertTrue(raised.exception.info.retryable)
 
 
+
+class ObjectMovesTests(unittest.TestCase):
+    def test_the_hosts_object_uploads_and_downloads_are_kept_for_callers_that_move_objects(self):
+        async def upload(files):
+            pass
+
+        async def download(files):
+            pass
+
+        class Listener:
+            pass
+
+        compute = RegisteredCompute(lambda: None)
+        self.assertEqual((compute.uploads, compute.downloads), (None, None))
+        compute = RegisteredCompute.on_listener(Listener(), JOURNALS, uploads=upload, downloads=download)
+        self.assertEqual((compute.uploads, compute.downloads), (upload, download))
+
 if __name__ == "__main__":
     unittest.main()

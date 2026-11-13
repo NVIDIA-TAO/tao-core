@@ -294,3 +294,33 @@ def test_the_data_directory_mount_passes_the_same_checks_as_others(policy, tmp_p
         with pytest.raises(ValidationError) as caught:
             configured.validate(requested)
         assert caught.value.code == code
+
+
+def test_check_source_returns_the_folder_a_project_would_mount(policy):
+    root = policy.allowed_mount_roots[0]
+    folder = root / "jobs"
+    folder.mkdir()
+    alias = root / "jobs-alias"
+    alias.symlink_to(folder)
+    assert policy.check_source(folder) == folder
+    assert policy.check_source(alias) == folder
+
+
+@pytest.mark.parametrize(
+    "kind, code",
+    [
+        ("outside", "mount_source_not_allowed"),
+        ("missing", "mount_source_unavailable"),
+        ("socket_ancestor", "unsafe_mount_source"),
+    ],
+)
+def test_check_source_refuses_what_validate_refuses_with_the_same_code(policy, tmp_path, kind, code):
+    root = policy.allowed_mount_roots[0]
+    (tmp_path / "outside").mkdir()
+    source = {"outside": tmp_path / "outside", "missing": root / "missing", "socket_ancestor": root}[kind]
+    if kind == "socket_ancestor":
+        policy = replace(policy, docker_socket=root / "docker.sock")
+    for check in (lambda: policy.check_source(source), lambda: policy.validate(container(source))):
+        with pytest.raises(ValidationError) as error:
+            check()
+        assert error.value.code == code

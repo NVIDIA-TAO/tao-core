@@ -48,13 +48,13 @@ class Recording:
         self.site, self.unreachable = site, unreachable
         self.calls, self.requests = {"submit": 0, "status": 0}, []
 
-    def submit(self, request):
+    def submit(self, request, control=None):
         if self.unreachable:
             self.unreachable -= 1
             raise ConnectionError("controller unreachable")
         self.calls["submit"] += 1
         self.requests.append(request)
-        return self.site.submit(request)
+        return self.site.submit(request, control)
 
     def status(self, request):
         self.calls["status"] += 1
