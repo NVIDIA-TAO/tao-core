@@ -3167,3 +3167,568 @@ def test_readiness_check_belongs_to_the_worker_binding_and_a_started_worker(tmp_
             await executor.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_committed_worker_telemetry_is_recoverable_and_preserves_stop_confirmation(tmp_path, project):
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
+
+    async def scenario():
+        runtime = FakeRuntime()
+        store = await SQLiteTelemetryStore.open(tmp_path / "telemetry.sqlite")
+        recorder = TelemetryRecorder(store, project.key.scope, "worker")
+        executor = worker(tmp_path, project, runtime, telemetry=recorder)
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            handle = await executor.submit(job(project))
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            await executor.cancel_project(owner)
+            await terminal(executor, handle)
+        finally:
+            await executor.shutdown()
+        await store.flush()
+        page = await store.query(project.key.scope, limit=100)
+        snapshots = [record.event for record in page.records if record.event.event_name.endswith(".snapshot")]
+        project_states = [
+            event.outcome for event in snapshots if event.event_name == "compute.project.snapshot"
+        ]
+        assert "stop_requested" in project_states
+        assert project_states[-1] == "cancelled"
+        assert project_states.index("stop_requested") < project_states.index("cancelled")
+        assert all(event.plan_id == project.key.plan_id for event in snapshots)
+        before = {event.event_id for event in snapshots}
+        assert recorder.failed_events == 0
+        recovered = worker(tmp_path, project, runtime, telemetry=recorder)
+        await recovered.start()
+        await recovered.shutdown()
+        await store.flush()
+        after = [
+            record.event
+            for record in (await store.query(project.key.scope, limit=100)).records
+            if record.event.event_name.endswith(".snapshot")
+        ]
+        assert len({event.event_id for event in after}) == len(after)
+        assert before.issubset({event.event_id for event in after})
+        assert store.health()["write_failures"] == 0
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_telemetry_separates_execution_budget_and_requested_gpu_hours(tmp_path, project):
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
+
+    async def scenario():
+        selected = gpu_project(project)
+        clock, runtime = Clock(), FakeRuntime()
+        store = await SQLiteTelemetryStore.open(tmp_path / "telemetry.sqlite")
+        recorder = TelemetryRecorder(store, selected.key.scope, "worker")
+        executor = worker(tmp_path, selected, runtime, clock=clock, telemetry=recorder)
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(selected)
+            handle = await executor.submit(job(selected))
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            clock.value += 600
+            runtime.finish("exec-1")
+            await terminal(executor, handle)
+            await executor.close_project(owner)
+            await store.flush()
+            page = await store.query(selected.key.scope, filters={"event_name": "compute.job.gpu_accounting"})
+            assert len(page.records) == 1
+            evidence = page.records[0].event
+            assert evidence.measurements["gpu_execution_seconds"] == 600
+            assert evidence.measurements["gpu_allocated_hours"] == pytest.approx(2 * 600 / 3600)
+            assert evidence.attributes["accounting_uncertain"] is False
+            timings = await store.query(
+                selected.key.scope, filters={"event_name": "compute.job.execution_timing"}
+            )
+            assert len(timings.records) == 1
+            assert timings.records[0].event.measurements["duration_ms"] >= 0
+            assert recorder.failed_events == 0
+        finally:
+            await executor.shutdown()
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("diagnostic_failure", ("telemetry_store", "resource_monitor"))
+def test_worker_recovers_and_supervises_existing_container_with_unavailable_diagnostics(
+    tmp_path, project, monkeypatch, caplog, diagnostic_failure
+):
+    from khai.integrations.compute import connections
+    from khai.integrations.compute.workers import bootstrap, docker
+    from khai.integrations.telemetry import resource_monitoring
+
+    class Runtime(FakeRuntime):
+        def check_prerequisites(self, devices=()):
+            pass
+
+    runtime = Runtime()
+    watchdog_calls = []
+    original_enforce = ExecutionWorker.enforce_safeguards
+
+    async def enforce(self):
+        watchdog_calls.append(True)
+        return await original_enforce(self)
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            assert (kwargs["telemetry_store"] is None) == (diagnostic_failure == "telemetry_store")
+
+        def set_rejection_handler(self, handler):
+            pass
+
+        def set_host_contact_handler(self, handler):
+            pass
+
+        async def run(self, stop):
+            # Startup reconciled the surviving container and its expired host lease.
+            assert not runtime.containers
+            await wait_for(lambda: bool(watchdog_calls))
+            stop.set()
+
+        async def drain(self):
+            pass
+
+    async def scenario():
+        existing = worker(tmp_path, project, runtime, clock=Clock())
+        await existing.start()
+        await existing.prepare_project(project)
+        assert runtime.containers
+        await existing.shutdown()  # The Project container intentionally survives shutdown.
+        if diagnostic_failure == "telemetry_store":
+            (tmp_path / "worker" / "telemetry.sqlite").write_bytes(b"broken diagnostic database")
+        configuration = bootstrap.WorkerConfiguration(
+            scope=project.key.scope,
+            target_id=project.key.target_id,
+            worker_id="worker",
+            state_dir=tmp_path / "worker",
+            docker_endpoint="unix:///var/run/docker.sock",
+            allowed_mount_roots=(tmp_path,),
+            host="127.0.0.1",
+            host_port=8765,
+        )
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "add_signal_handler", lambda *_: None)
+        monkeypatch.setattr(loop, "remove_signal_handler", lambda *_: True)
+        await bootstrap.run_service(configuration)
+        assert watchdog_calls
+        assert count(runtime, "stop_container") == 1
+        assert not runtime.containers
+
+    monkeypatch.setattr(bootstrap.sys, "platform", "linux")
+    monkeypatch.setattr(bootstrap, "require_docker_group", lambda: None)
+    monkeypatch.setattr(docker, "DockerRuntime", lambda endpoint: runtime)
+    monkeypatch.setattr(connections, "WorkerConnection", Connection)
+    monkeypatch.setattr(ExecutionWorker, "enforce_safeguards", enforce)
+    if diagnostic_failure == "resource_monitor":
+        def broken_monitor(*args, **kwargs):
+            raise OSError("private resource diagnostic path")
+
+        monkeypatch.setattr(resource_monitoring, "ResourceMonitoring", broken_monitor)
+    asyncio.run(scenario())
+    expected = (
+        "Worker telemetry unavailable; execution recovery and safety supervision continue"
+        if diagnostic_failure == "telemetry_store"
+        else "Worker resource monitoring unavailable; safety supervision continues"
+    )
+    assert expected in caplog.messages
+    assert not any("private resource" in message for message in caplog.messages)
+
+
+def test_restart_reprojects_completed_gpu_interval_missing_from_telemetry(tmp_path, project):
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
+
+    async def scenario():
+        selected = gpu_project(project)
+        clock, runtime = Clock(), FakeRuntime()
+        first = worker(tmp_path, selected, runtime, clock=clock)
+        await first.start()
+        owner = await first.prepare_project(selected)
+        handle = await first.submit(job(selected))
+        await wait_for(lambda: "exec-1" in runtime.outputs)
+        clock.value += 42
+        runtime.finish("exec-1")
+        await terminal(first, handle)
+        await first.close_project(owner)
+        await first.shutdown()
+        # Authoritative interval is committed; no diagnostic collector existed.
+        store = await SQLiteTelemetryStore.open(tmp_path / "telemetry.sqlite")
+        recorder = TelemetryRecorder(store, selected.key.scope, "worker")
+        for index in range(2):
+            recovered = worker(tmp_path, selected, runtime, clock=clock, telemetry=recorder)
+            if index == 0:
+                completed = recovered.accounting.completed_interval
+                reads = []
+
+                def intermittent(job_id):
+                    reads.append(job_id)
+                    if len(reads) == 1:
+                        raise ProviderError("temporarily_unavailable", "Retry timing evidence")
+                    return completed(job_id)
+
+                recovered.accounting.completed_interval = intermittent
+            await recovered.start()
+            if index == 0:
+                assert handle.request_digest not in recovered._timing_emitted
+                await recovered._observe_execution_timing(handle)
+                assert handle.request_digest in recovered._timing_emitted
+            await recovered.shutdown()
+        await store.flush()
+        page = await store.query(selected.key.scope, filters={"event_name": "compute.job.gpu_accounting"})
+        assert len(page.records) == 1
+        assert page.records[0].event.measurements["gpu_execution_seconds"] == 42
+        assert page.records[0].event.measurements["gpu_allocated_hours"] == pytest.approx(2 * 42 / 3600)
+        assert store.health()["write_failures"] == 0
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+class RecordingResourceMonitor:
+    def __init__(self, runtime, *, fail=False):
+        self.runtime = runtime
+        self.calls = []
+        self.fail = fail
+        self.check_admission = None
+
+    async def recover(self, identities):
+        # No engine effect may occur before recovery of the partial window.
+        assert not self.runtime.calls
+        self.calls.append(("recover", tuple(identities)))
+        if self.fail:
+            raise OSError("private diagnostic path")
+
+    async def project_started(self, identity):
+        if self.check_admission is not None:
+            self.check_admission(identity)
+        self.calls.append(("started", identity))
+        if self.fail:
+            raise RuntimeError("private diagnostic payload")
+
+    async def project_finished(self, identity):
+        self.calls.append(("finished", identity))
+        if self.fail:
+            raise RuntimeError("private diagnostic payload")
+
+    async def close(self):
+        self.calls.append(("close", None))
+        if self.fail:
+            raise RuntimeError("private diagnostic payload")
+
+
+def test_resource_window_starts_after_reservation_before_container_effects(tmp_path, project):
+    async def scenario():
+        runtime = FakeRuntime()
+        monitor = RecordingResourceMonitor(runtime)
+        executor = worker(tmp_path, project, runtime, resource_monitor=monitor)
+        await executor.start()
+        assert monitor.calls == [("recover", ())]
+
+        def admitted(identity):
+            entries = executor.projects.entries()
+            assert identity == project_identity(project.key)
+            assert len(entries) == 1 and not entries[0].snapshot.state.terminal
+            assert not any(
+                name in {"pull_image", "create_container", "start_container"} for name, _ in runtime.calls
+            )
+
+        monitor.check_admission = admitted
+        owner = await executor.prepare_project(project)
+        assert monitor.calls[-1] == ("started", project_identity(project.key))
+        await executor.close_project(owner)
+        assert not runtime.containers
+        assert monitor.calls[-1] == ("finished", project_identity(project.key))
+        await executor.shutdown()
+        assert monitor.calls[-1] == ("close", None)
+
+    asyncio.run(scenario())
+
+
+def test_resource_window_stays_active_until_terminal_container_cleanup_confirms(tmp_path, project):
+    async def scenario():
+        runtime = FakeRuntime()
+        monitor = RecordingResourceMonitor(runtime)
+        executor = worker(tmp_path, project, runtime, resource_monitor=monitor)
+        await executor.start()
+        owner = await executor.prepare_project(project)
+        remove = runtime.remove_container
+
+        def unavailable(identity):
+            raise ProviderError("docker_unavailable", "Engine cleanup unavailable", retryable=True)
+
+        runtime.remove_container = unavailable
+        with pytest.raises(ProviderError):
+            await executor.cancel_project(owner)
+        assert executor.projects.load(owner).snapshot.state is ProjectState.CANCELLED
+        assert not any(name == "finished" for name, _ in monitor.calls)
+        runtime.remove_container = remove
+        await executor.enforce_safeguards()
+        assert not runtime.containers
+        assert monitor.calls[-1] == ("finished", project_identity(project.key))
+        await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_resource_window_recovers_before_engine_reconciliation_and_shutdown_only_pauses(tmp_path, project):
+    async def scenario():
+        runtime = FakeRuntime()
+        first_monitor = RecordingResourceMonitor(runtime)
+        executor = worker(tmp_path, project, runtime, resource_monitor=first_monitor)
+        await executor.start()
+        owner = await executor.prepare_project(project)
+        await executor.shutdown()
+        assert first_monitor.calls[-1] == ("close", None)
+        assert not any(name == "finished" for name, _ in first_monitor.calls)
+        runtime.calls.clear()
+        recovered_monitor = RecordingResourceMonitor(runtime)
+        recovered = worker(tmp_path, project, runtime, resource_monitor=recovered_monitor)
+        await recovered.start()
+        assert recovered_monitor.calls[0] == ("recover", (project_identity(project.key),))
+        assert not any(name == "finished" for name, _ in recovered_monitor.calls)
+        await recovered.cancel_project(owner)
+        assert recovered_monitor.calls[-1] == ("finished", project_identity(project.key))
+        await recovered.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_resource_monitor_failure_does_not_block_worker_stop_or_leak_diagnostics(tmp_path, project, caplog):
+    async def scenario():
+        runtime = FakeRuntime()
+        monitor = RecordingResourceMonitor(runtime, fail=True)
+        executor = worker(tmp_path, project, runtime, resource_monitor=monitor)
+        await executor.start()
+        owner = await executor.prepare_project(project)
+        await executor.prepare_project(project)
+        result = await executor.cancel_project(owner)
+        assert result.state is ProjectState.CANCELLED
+        assert not runtime.containers
+        await executor.shutdown()
+        messages = [message for message in caplog.messages if "resource monitoring unavailable" in message]
+        assert len(messages) == 4  # Once per failing hook, including duplicate prepare.
+        assert not any("private diagnostic" in message for message in caplog.messages)
+
+    asyncio.run(scenario())
+
+
+def test_resource_monitor_finishes_rejected_create_without_container(tmp_path, project):
+    async def scenario():
+        runtime = FakeRuntime()
+        monitor = RecordingResourceMonitor(runtime)
+        executor = worker(tmp_path, project, runtime, resource_monitor=monitor)
+        await executor.start()
+
+        def rejected(*args):
+            raise ProviderError("docker_api_rejected", "Container creation rejected")
+
+        runtime.create_container = rejected
+        with pytest.raises(ProviderError):
+            await executor.prepare_project(project)
+        assert not runtime.containers
+        assert executor.projects.entries()[0].snapshot.state is ProjectState.FAILED
+        assert monitor.calls[-1] == ("finished", project_identity(project.key))
+        await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_overlapping_worker_projects_emit_one_resource_summary_and_idle_emits_none(tmp_path, project):
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring
+    from khai.integrations.telemetry.resources import GPUReading, ResourceSample
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
+
+    class Sampler:
+        def __init__(self):
+            self.calls = 0
+
+        def sample(self):
+            self.calls += 1
+            return ResourceSample(
+                host={"cpu_utilization_percent": 10, "system_ram_available_bytes": 1024},
+                gpu=(GPUReading(uuid="GPU-1", utilization_percent=20, vram_used_bytes=100),),
+                host_source="fixture",
+            )
+
+    async def scenario():
+        runtime, sampler = FakeRuntime(), Sampler()
+        store = await SQLiteTelemetryStore.open(tmp_path / "telemetry.sqlite")
+        monitor = ResourceMonitoring(
+            TelemetryRecorder(store, project.key.scope, "worker"),
+            disk_path=tmp_path,
+            state_dir=tmp_path,
+            interval_seconds=60,
+            sampler=sampler,
+            disk_usage=lambda path: SimpleNamespace(used=100, total=1000),
+        )
+        executor = worker(tmp_path, project, runtime, resource_monitor=monitor)
+        await executor.start()
+        assert sampler.calls == 0
+        first = await executor.prepare_project(project)
+        second_spec = replace(project, key=replace(project.key, project_id="second"))
+        second = await executor.prepare_project(second_spec)
+        assert sampler.calls == 1  # One baseline for the overlapping window.
+        await executor.close_project(first)
+        await store.flush()
+        assert not (await store.query(project.key.scope)).records
+        await executor.close_project(second)
+        await store.flush()
+        records = (await store.query(project.key.scope)).records
+        assert len(records) == 1
+        event = records[0].event
+        assert event.event_name == "resource.summary"
+        assert event.measurements["project_count"] == 2
+        assert event.measurements["max_active_projects"] == 2
+        assert event.project_id is None  # Machine-wide window, not either Project's allocation.
+        samples = sampler.calls
+        await executor.enforce_safeguards()
+        await executor.shutdown()
+        assert sampler.calls == samples
+        await store.flush()
+        assert len((await store.query(project.key.scope)).records) == 1
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ("timeout", "incomplete"))
+def test_resource_finish_retries_without_repeating_container_cleanup(tmp_path, project, monkeypatch, failure):
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.integrations.compute.workers import entrypoint
+    from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring
+    from khai.integrations.telemetry.resources import ResourceSample
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
+
+    class Monitor(ResourceMonitoring):
+        attempts = 0
+
+        async def project_finished(self, identity):
+            self.attempts += 1
+            if self.attempts == 1:
+                if failure == "timeout":
+                    await asyncio.Event().wait()
+                return False
+            return await super().project_finished(identity)
+
+    async def scenario():
+        runtime = FakeRuntime()
+        sampled = []
+
+        def sample():
+            sampled.append(True)
+            return ResourceSample(host={"cpu_utilization_percent": 10}, gpu_reason="gpu_unavailable")
+
+        store = await SQLiteTelemetryStore.open(tmp_path / "telemetry.sqlite")
+        monitor = Monitor(
+            TelemetryRecorder(store, project.key.scope, "worker"),
+            disk_path=tmp_path,
+            state_dir=tmp_path,
+            interval_seconds=60,
+            sampler=SimpleNamespace(sample=sample),
+            disk_usage=lambda path: SimpleNamespace(used=100, total=1000),
+        )
+        executor = worker(tmp_path, project, runtime, resource_monitor=monitor)
+        await executor.start()
+        owner = await executor.prepare_project(project)
+        monkeypatch.setattr(entrypoint, "_RESOURCE_HOOK_TIMEOUT_SECONDS", 0.1)
+        monkeypatch.setattr(entrypoint, "_RESOURCE_FINISH_RETRY_SECONDS", 0.01)
+        result = await executor.close_project(owner)
+        assert result.state is ProjectState.CLOSED
+        assert not runtime.containers
+        assert executor._pending_resource_finishes == {project_identity(project.key)}
+        await wait_for(lambda: not executor._pending_resource_finishes)
+        assert monitor.attempts == 2
+        assert count(runtime, "remove_container") == 1
+        await store.flush()
+        records = (await store.query(project.key.scope)).records
+        assert len(records) == 1 and records[0].event.event_name == "resource.summary"
+        samples_at_finish = len(sampled)
+        await executor.enforce_safeguards()
+        await executor.shutdown()
+        assert executor._resource_finish_retry is None
+        assert len(sampled) == samples_at_finish
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_worker_shutdown_cancels_diagnostic_finish_retry_before_pausing_monitor(
+    tmp_path, project, monkeypatch
+):
+    from khai.integrations.compute.workers import entrypoint
+
+    class Monitor(RecordingResourceMonitor):
+        attempts = 0
+        cancelled = False
+
+        async def project_finished(self, identity):
+            self.attempts += 1
+            if self.attempts == 1:
+                return False
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.cancelled = True
+
+        async def close(self):
+            assert self.cancelled
+            await super().close()
+
+    async def scenario():
+        runtime = FakeRuntime()
+        monitor = Monitor(runtime)
+        executor = worker(tmp_path, project, runtime, resource_monitor=monitor)
+        await executor.start()
+        owner = await executor.prepare_project(project)
+        monkeypatch.setattr(entrypoint, "_RESOURCE_FINISH_RETRY_SECONDS", 0.001)
+        await executor.close_project(owner)
+        await wait_for(lambda: monitor.attempts == 2)
+        await executor.shutdown()
+        assert executor._resource_finish_retry is None
+        assert monitor.calls[-1] == ("close", None)
+        assert executor._guard is None
+        assert count(runtime, "remove_container") == 1
+
+    asyncio.run(scenario())
+
+
+def test_caller_cancellation_does_not_strand_resource_finish_notification(tmp_path, project, monkeypatch):
+    from khai.integrations.compute.workers import entrypoint
+
+    class Monitor(RecordingResourceMonitor):
+        attempts = 0
+
+        async def project_finished(self, identity):
+            self.attempts += 1
+            if self.attempts == 1:
+                await asyncio.Event().wait()
+            await super().project_finished(identity)
+            return True
+
+    async def scenario():
+        runtime = FakeRuntime()
+        monitor = Monitor(runtime)
+        executor = worker(tmp_path, project, runtime, resource_monitor=monitor)
+        await executor.start()
+        monkeypatch.setattr(entrypoint, "_RESOURCE_FINISH_RETRY_SECONDS", 0.001)
+        identity = project_identity(project.key)
+        notification = asyncio.create_task(executor._finish_resource_project(identity))
+        await wait_for(lambda: monitor.attempts == 1)
+        notification.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await notification
+        await wait_for(lambda: not executor._pending_resource_finishes)
+        assert monitor.attempts == 2
+        assert monitor.calls[-1] == ("finished", identity)
+        assert not runtime.calls  # Notification retry performs no container operation.
+        await executor.shutdown()
+        assert executor._resource_finish_retry is None
+
+    asyncio.run(scenario())

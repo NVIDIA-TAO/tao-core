@@ -15,6 +15,8 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import KhaiError, ProviderError
+from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.telemetry.store import SQLiteTelemetryStore
 from khai.core.interfaces.knowledge import KnowledgePort
 from khai.harness.agents.agent_tasks import AgentTasks, gear_agent_tasks
 from khai.harness.agents.cv_agent import (
@@ -100,6 +102,8 @@ class Application:
     cv_compute: "RegisteredCompute | None" = None
     plans: PlanRuntime | None = None
     knowledge: KnowledgeResources | None = None
+    telemetry_store: SQLiteTelemetryStore | None = None
+    telemetry: TelemetryRecorder | None = None
 
     async def close_resources(self) -> None:
         """Close application-owned RAG resources after chat/plan work has stopped."""
@@ -107,7 +111,15 @@ class Application:
             if self.knowledge is not None:
                 await self.knowledge.close()
         finally:
-            self.storage_endpoints.close()
+            try:
+                self.storage_endpoints.close()
+            finally:
+                await self._close_telemetry()
+
+    async def _close_telemetry(self) -> None:
+        """Flush diagnostics even when another provider fails during cleanup."""
+        if self.telemetry_store is not None:
+            await self.telemetry_store.close()
 
 
 class ApplicationFactory:
@@ -122,17 +134,34 @@ class ApplicationFactory:
         if config.llm is not None:
             config = replace(config, llm=await resolve_llm_settings(config.llm))
         # The database holds private conversation text; only the owner may enter a directory we create.
-        config.database.path.parent.mkdir(
-            mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True
-        )
-        store = await SQLiteAgentStore.open(
-            SQLiteStoreConfig(
-                path=config.database.path,
-                scope=config.scope,
-                gateway=config.gateway_agent,
-                busy_timeout_seconds=config.database.busy_timeout_seconds,
+        config.database.path.parent.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
+        telemetry_store = None
+        recorder = None
+        if config.telemetry.enabled:
+            telemetry_store = await SQLiteTelemetryStore.open(
+                config.telemetry.database_path(config.database.path),
+                queue_capacity=config.telemetry.queue_capacity,
             )
-        )
+            recorder = TelemetryRecorder(
+                telemetry_store, config.scope, source_id=f"gateway:{telemetry_store.source_id}"
+            )
+            recorder.record(
+                "application.opened", component="application", category="lifecycle", outcome="success"
+            )
+        try:
+            store = await SQLiteAgentStore.open(
+                SQLiteStoreConfig(
+                    path=config.database.path,
+                    scope=config.scope,
+                    gateway=config.gateway_agent,
+                    busy_timeout_seconds=config.database.busy_timeout_seconds,
+                ),
+                telemetry=recorder,
+            )
+        except BaseException:
+            if telemetry_store is not None:
+                await telemetry_store.close()
+            raise
         stores = SessionStores(
             sessions=store.sessions,
             requests=store.requests,
@@ -142,24 +171,26 @@ class ApplicationFactory:
             coordinator=store.coordinator,
         )
         binding = SessionBinding(scope=config.scope, gateway=config.gateway_agent)
-        sessions = SessionLifecycle(stores, binding)
+        sessions = SessionLifecycle(stores, binding, telemetry=recorder)
         resources = None
         chat = None
-        storage_endpoints = S3EndpointRegistry()
-        uploads = partial(_move_objects, storage_endpoints, _put_object)
-        downloads = partial(_move_objects, storage_endpoints, _get_object)
+        storage_endpoints = S3EndpointRegistry(telemetry=recorder)
+        uploads = partial(_move_objects, storage_endpoints, _put_object, telemetry=recorder)
+        downloads = partial(_move_objects, storage_endpoints, _get_object, telemetry=recorder)
         try:
             if config.knowledge is not None:
-                resources = await open_knowledge(config.knowledge, config.scope)
+                resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
             chat = None
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
             if config.worker_listener is not None:
-                worker_listener = _build_worker_listener(config.worker_listener, storage_endpoints)
+                worker_listener = _build_worker_listener(
+                    config.worker_listener, storage_endpoints, telemetry_store
+                )
             if config.cv is not None:  # the site's model files come from its catalog sources
                 from khai.integrations.model_sources import model_store
 
-                config = replace(config, cv=replace(config.cv, model_store=model_store))
+                config = replace(config, cv=replace(config.cv, model_store=model_store, telemetry=recorder))
             execution = _gear_execution(config.cv) if worker_listener is not None else None
             if execution is not None:
                 from khai.integrations.compute.backends.registered import RegisteredCompute
@@ -170,6 +201,7 @@ class ApplicationFactory:
                     execution.worker_id,
                     uploads=uploads,
                     downloads=downloads,
+                    telemetry=recorder,
                 )
                 config = replace(config, cv=replace(config.cv, compute=cv_compute))
             if worker_listener is not None:
@@ -184,9 +216,7 @@ class ApplicationFactory:
             if config.llm is not None:
                 catalog = None
                 if config.cv is not None and config.cv_knowledge:
-                    catalog = await _catalog_knowledge(
-                        config.cv, store.knowledge, config.scope
-                    )
+                    catalog = await _catalog_knowledge(config.cv, store.knowledge, config.scope)
                 provider = store.knowledge
                 if resources is not None:
                     from khai.integrations.knowledge.router import (
@@ -196,10 +226,7 @@ class ApplicationFactory:
                     provider = CollectionKnowledgeRouter(
                         {
                             "cv-catalog": store.knowledge,
-                            **{
-                                name: resources.store.knowledge
-                                for name in config.knowledge.collections
-                            },
+                            **{name: resources.store.knowledge for name in config.knowledge.collections},
                         }
                     )
                 retrieval = RetrievalPorts(memory=store.memory, knowledge=provider)
@@ -211,15 +238,17 @@ class ApplicationFactory:
                         gateway=config.gateway_agent,
                         knowledge=catalog,
                         rag=config.knowledge,
+                        telemetry=recorder,
                     ),
                     retrieval,
                 )
-                plans = _plan_runtime(config.cv, agents, config.plans)
+                plans = _plan_runtime(config.cv, agents, config.plans, recorder)
                 chat = ChatService(
                     sessions,
                     store.coordinator,
                     agents.intake,
                     on_plans_changed=plans.wake if plans is not None else None,
+                    telemetry=recorder,
                 )
             return Application(
                 config=config,
@@ -232,6 +261,8 @@ class ApplicationFactory:
                 chat=chat,
                 plans=plans,
                 knowledge=resources,
+                telemetry_store=telemetry_store,
+                telemetry=recorder,
             )
         except BaseException:
             try:
@@ -242,12 +273,18 @@ class ApplicationFactory:
                     if resources is not None:
                         await resources.close()
                 finally:
-                    storage_endpoints.close()
+                    try:
+                        storage_endpoints.close()
+                    finally:
+                        if telemetry_store is not None:
+                            await telemetry_store.close()
             raise
 
 
 def _build_worker_listener(
-    settings: WorkerListenerConfig, endpoints: S3EndpointRegistry
+    settings: WorkerListenerConfig,
+    endpoints: S3EndpointRegistry,
+    telemetry_store: SQLiteTelemetryStore | None = None,
 ) -> "HostWorkerListener":
     """Create the worker listener with open enrollment; constructing it opens no socket.
 
@@ -256,16 +293,18 @@ def _build_worker_listener(
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.compute.object_urls import ObjectUrlSigner
 
-    signer = ObjectUrlSigner(
-        endpoints, expires_seconds=settings.object_url_expiry_seconds
+    signer = ObjectUrlSigner(endpoints, expires_seconds=settings.object_url_expiry_seconds)
+    return HostWorkerListener(
+        settings.host, settings.port, object_urls=signer, telemetry_store=telemetry_store
     )
-    return HostWorkerListener(settings.host, settings.port, object_urls=signer)
 
 
 async def _move_objects(
     endpoints: S3EndpointRegistry,
     move: Callable[[Any, str, Path], Awaitable[Any]],
     files: Mapping[str, Path],
+    *,
+    telemetry: TelemetryRecorder | None = None,
 ) -> None:
     """``move(storage, key, local file)`` for each object URL of ``files``, with the gateway's own
     credentials for the endpoint it names (``s3://`` URLs: the default endpoint), through one storage
@@ -286,7 +325,7 @@ async def _move_objects(
             await move(storage, key, path)
 
     for (endpoint_url, bucket), objects in buckets.items():
-        controller = S3StorageController()
+        controller = S3StorageController(telemetry=telemetry)
         try:
             storage = await controller.create_storage(endpoints.endpoint(endpoint_url).storage_config(bucket))
             if storage is None:
@@ -323,18 +362,25 @@ class _Agents:
 
 
 def _plan_runtime(
-    cv: KhaiCvToolSettings | None, agents: _Agents, settings: PlanRuntimeSettings
+    cv: KhaiCvToolSettings | None,
+    agents: _Agents,
+    settings: PlanRuntimeSettings,
+    telemetry: TelemetryRecorder | None = None,
 ) -> PlanRuntime | None:
     """The plan scheduler and executor threads, with the CV settings and an enabled runtime; the
     executor answers the gears' decisions with the gear agent."""
     if cv is None or agents.supervisor is None or not settings.enabled:
         return None
     return PlanRuntime(
-        CvPlanBackend(cv.config_path, partial(run_action, compute=cv.compute, model_store=cv.model_store)),
+        CvPlanBackend(
+            cv.config_path,
+            partial(run_action, compute=cv.compute, model_store=cv.model_store, telemetry=cv.telemetry),
+        ),
         agents.supervisor,
         settings.poll_seconds,
         settings.max_executing_plans,
         agents.gear,
+        telemetry=telemetry,
     )
 
 
@@ -345,6 +391,7 @@ class _AgentSettings:
     gateway: AgentRef
     knowledge: RetrievalPolicy | None = None
     rag: KnowledgeSettings | None = None
+    telemetry: TelemetryRecorder | None = None
 
 
 async def _catalog_knowledge(
@@ -396,7 +443,8 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             max_response_bytes=llm.max_response_bytes,
             output_token_parameter=OutputTokenParameter(llm.output_token_parameter),
             allow_http=llm.allow_http,
-        )
+        ),
+        telemetry=settings.telemetry,
     )
     agent_model = AgentModelConfig(model=model, max_output_tokens=llm.max_output_tokens)
     registry = ToolRegistry(khai_cv_bindings(cv) if cv is not None else ())
@@ -405,7 +453,13 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     if llm.compaction is not None:
         policy = llm.compaction.policy()
         counter = EstimatedTokenCounter()
-    builder = ContextBuilder(ToolDispatcher(registry), capabilities, retrieval, counter)
+    builder = ContextBuilder(
+        ToolDispatcher(registry, telemetry=settings.telemetry),
+        capabilities,
+        retrieval,
+        counter,
+        telemetry=settings.telemetry,
+    )
     context = (llm.max_context_tokens, llm.context_reserve_tokens, llm.timeout_seconds)
     if cv is None:
         limits = ExecutionLimits(
@@ -457,7 +511,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     registry.register(cv_agent_binding(cv_agent))
     supervisor = PlanSupervisor(definitions.resolve(PLAN_SUPERVISOR), provider, builder)
     intake = IntakeAgent(definitions.resolve(settings.gateway), provider, builder)
-    gear = gear_agent_tasks(provider, agent_model, llm.turn_timeout_seconds)
+    gear = gear_agent_tasks(provider, agent_model, llm.turn_timeout_seconds, telemetry=settings.telemetry)
     return _Agents(intake=intake, supervisor=supervisor, gear=gear)
 
 

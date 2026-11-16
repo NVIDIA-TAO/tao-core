@@ -393,3 +393,10 @@ MR titles: `[KHAI-<id>][<type>] <title>` with an actual issue ID.
 ## Implementation guidance
 
 See [AGENTS.md](AGENTS.md), the [component map](docs/apps/components.md), and [implementation considerations](docs/apps/decisions.md).
+
+## Telemetry
+
+Telemetry is persisted continuously in a separate SQLite database and retained until explicit
+deletion. Use `khai telemetry status` to inspect collection health and `khai telemetry export`
+to export JSONL/CSV by date, timezone or execution ID. See [telemetry](docs/apps/telemetry.md)
+for configuration, coverage, deletion and measurement limits.

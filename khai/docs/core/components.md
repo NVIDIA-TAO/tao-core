@@ -101,3 +101,12 @@ Additional implemented modules:
 - `interfaces/invocations.py`: async scoped InvocationStore and immutable ExchangeStore protocols.
 - `_exceptions.py` and `contracts/error_info.py`: basic failures separate from wire diagnostics; public errors.py exports stay available.
 - `contracts/_wire.py` and `_json.py`: shared per-record versioned serialization, defensive copies and finite immutable JSON. These are internal helpers; `contracts/wire.py` exposes `WireRecord` publicly for versioned records that providers define.
+
+
+## Diagnostic telemetry
+
+`contracts/telemetry.py` declares versioned `TelemetryEvent`, `TelemetryRecord` and `TelemetryPage`.
+`interfaces/telemetry.py` declares the injected sink. `core/telemetry.py` binds correlation IDs and
+measures operations without owning storage. Diagnostics never replace authoritative state or
+execution events. Concrete collection and export behavior is described in
+[telemetry](../apps/telemetry.md).

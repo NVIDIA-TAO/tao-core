@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from khai.core.errors import NotFoundError, ValidationError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.integrations.storage.s3_config import (
     _REGION,
     RedactedSecret,
@@ -95,8 +96,12 @@ class S3EndpointRegistry:
     """
 
     def __init__(
-        self, *, presigner_factory: Callable[[S3StorageConfig], S3Presigner] = S3Presigner
+        self,
+        *,
+        presigner_factory: Callable[[S3StorageConfig], S3Presigner] = S3Presigner,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
+        self._telemetry = telemetry
         self._endpoints: dict[str, S3Endpoint] = {}
         self._default: str | None = None
         self._presigners: dict[tuple[str, str], S3Presigner] = {}
@@ -114,24 +119,45 @@ class S3EndpointRegistry:
 
         The first endpoint added becomes the default.
         """
-        if not isinstance(endpoint, S3Endpoint):
-            raise ValidationError("invalid_storage_config", "Expected an S3Endpoint")
-        self._forget_presigners(endpoint.endpoint_url)
-        self._endpoints[endpoint.endpoint_url] = endpoint
-        if self._default is None:
-            self._default = endpoint.endpoint_url
+        with observe(
+            self._telemetry,
+            "storage.endpoint_put",
+            component="storage_registry",
+            category="storage",
+            attributes={"backend": "s3"},
+        ):
+            if not isinstance(endpoint, S3Endpoint):
+                raise ValidationError("invalid_storage_config", "Expected an S3Endpoint")
+            self._forget_presigners(endpoint.endpoint_url)
+            self._endpoints[endpoint.endpoint_url] = endpoint
+            if self._default is None:
+                self._default = endpoint.endpoint_url
 
     def make_default(self, endpoint_url: str) -> None:
         """Use the registered ``endpoint_url`` for ``s3://`` object URLs."""
-        self._default = self._registered(endpoint_url)
+        with observe(
+            self._telemetry,
+            "storage.endpoint_make_default",
+            component="storage_registry",
+            category="storage",
+            attributes={"backend": "s3"},
+        ):
+            self._default = self._registered(endpoint_url)
 
     def remove(self, endpoint_url: str) -> None:
         """Forget an endpoint's credentials; removing the default leaves no default."""
-        normalized = self._registered(endpoint_url)
-        self._forget_presigners(normalized)
-        del self._endpoints[normalized]
-        if self._default == normalized:
-            self._default = None
+        with observe(
+            self._telemetry,
+            "storage.endpoint_remove",
+            component="storage_registry",
+            category="storage",
+            attributes={"backend": "s3"},
+        ):
+            normalized = self._registered(endpoint_url)
+            self._forget_presigners(normalized)
+            del self._endpoints[normalized]
+            if self._default == normalized:
+                self._default = None
 
     def endpoint_for(self, url: ObjectUrl) -> str:
         """The registered endpoint an object URL refers to; ``s3://`` URLs use the default."""
@@ -152,12 +178,19 @@ class S3EndpointRegistry:
 
     def presigner(self, endpoint_url: str, bucket: str) -> S3Presigner:
         """A presigner for ``bucket`` on a registered endpoint, reused until the endpoint changes."""
-        normalized = self._registered(endpoint_url)
-        cached = self._presigners.get((normalized, bucket))
-        if cached is None:
-            cached = self._presigner_factory(self._endpoints[normalized].storage_config(bucket))
-            self._presigners[(normalized, bucket)] = cached
-        return cached
+        with observe(
+            self._telemetry,
+            "storage.endpoint_presigner",
+            component="storage_registry",
+            category="storage",
+            attributes={"backend": "s3"},
+        ):
+            normalized = self._registered(endpoint_url)
+            cached = self._presigners.get((normalized, bucket))
+            if cached is None:
+                cached = self._presigner_factory(self._endpoints[normalized].storage_config(bucket))
+                self._presigners[(normalized, bucket)] = cached
+            return cached
 
     def close(self) -> None:
         """Release every presigner's client; the credentials stay registered."""

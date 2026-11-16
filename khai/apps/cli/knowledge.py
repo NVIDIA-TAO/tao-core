@@ -236,13 +236,14 @@ def _validate_command(
             )
 
 
-async def _execute(
+async def _execute_with_telemetry(
     arguments: argparse.Namespace,
     settings: KnowledgeSettings,
     scope: AccessScope,
     environment: Mapping[str, str],
+    telemetry=None,
 ) -> dict:
-    resources = await open_knowledge(settings, scope)
+    resources = await open_knowledge(settings, scope, telemetry=telemetry)
     try:
         store = resources.store
         if arguments.command == "query":
@@ -288,11 +289,12 @@ async def _execute(
                 source_namespace=arguments.source_namespace,
                 allow_http=arguments.s3_allow_http,
                 ca_bundle=arguments.s3_ca_bundle,
+                telemetry=telemetry,
             )
         else:
             from khai.apps.bootstrap.knowledge_sources import read_local_sources
 
-            sources = await read_local_sources(tuple(arguments.source))
+            sources = await read_local_sources(tuple(arguments.source), telemetry=telemetry)
         prepared = await asyncio.to_thread(
             prepare_snapshot,
             sources,
@@ -302,6 +304,7 @@ async def _execute(
             approved_by=arguments.approved_by,
             embedding_space=resources.embedder.space,
             fits_document=resources.embedder.fits_document,
+            telemetry=telemetry,
         )
         if arguments.publish:
             report = await build_snapshot(
@@ -315,3 +318,34 @@ async def _execute(
         return report.to_dict()
     finally:
         await resources.close()
+
+
+async def _execute(
+    arguments: argparse.Namespace,
+    settings: KnowledgeSettings,
+    scope: AccessScope,
+    environment: Mapping[str, str],
+) -> dict:
+    """Retain command telemetry alongside the configured gateway data, including failed builds."""
+    from uuid import uuid4
+    from khai.apps.config.telemetry import TelemetrySettings
+    from khai.core.telemetry import TelemetryRecorder, observe
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
+
+    config = TelemetrySettings.from_environment(environment)
+    telemetry_store = None
+    recorder = None
+    if config.enabled:
+        state_path = Path(environment.get("KHAI_DATABASE_PATH", str(settings.path.with_name("khai.db")))).expanduser()
+        path = config.database_path(state_path)
+        if path.resolve() in {settings.path.resolve(), state_path.resolve()}:
+            raise ValidationError("invalid_config", "Telemetry needs its own database")
+        telemetry_store = await SQLiteTelemetryStore.open(path, queue_capacity=config.queue_capacity)
+        recorder = TelemetryRecorder(telemetry_store, scope, source_id=f"knowledge-cli:{uuid4()}")
+    try:
+        with observe(recorder, "knowledge.command", component="knowledge_cli", category="knowledge",
+                     attributes={"operation": arguments.command}):
+            return await _execute_with_telemetry(arguments, settings, scope, environment, recorder)
+    finally:
+        if telemetry_store is not None:
+            await telemetry_store.close()

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from khai.core.contracts.knowledge import KnowledgeQuery
 from khai.core.errors import ValidationError
 from khai.core.interfaces.knowledge import KnowledgePort
+from khai.core.telemetry import TelemetryRecorder
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -36,7 +37,9 @@ class RetrievalCase:
             raise ValidationError("invalid_retrieval_case", "Expected source IDs must be nonempty")
 
 
-async def evaluate_retrieval(provider: KnowledgePort, cases: tuple[RetrievalCase, ...]) -> dict:
+async def evaluate_retrieval(
+    provider: KnowledgePort, cases: tuple[RetrievalCase, ...], telemetry: TelemetryRecorder | None = None
+) -> dict:
     """Measure source recall@k, MRR@k, no-answer accuracy and p50/p95 retrieval latency.
 
     Queries carry explicit snapshot/source-version filters for reproducible runs.
@@ -51,9 +54,7 @@ async def evaluate_retrieval(provider: KnowledgePort, cases: tuple[RetrievalCase
         evidence = await provider.retrieve(case.query)
         elapsed = time.monotonic() - started
         if not isinstance(evidence, tuple) or len(evidence) > case.query.limit:
-            raise ValidationError(
-                "invalid_retrieval_result", "Provider exceeded bounded result contract"
-            )
+            raise ValidationError("invalid_retrieval_result", "Provider exceeded bounded result contract")
         for item in evidence:
             case.query.require_matches(item)
         retrieved = [item.record.provenance.source_id for item in evidence]
@@ -74,6 +75,20 @@ async def evaluate_retrieval(provider: KnowledgePort, cases: tuple[RetrievalCase
                 "citation_count": sum(item.record.citation is not None for item in evidence),
             }
         )
+    if telemetry is not None:
+        for row in rows:
+            telemetry.record(
+                "knowledge.benchmark_case",
+                component="retrieval_evaluator",
+                category="benchmark",
+                outcome="success",
+                attributes={"benchmark_case_id": row["case_id"]},
+                measurements={
+                    key: (int(value) if isinstance(value, bool) else value)
+                    for key, value in row.items()
+                    if key != "case_id"
+                },
+            )
     answerable = [row for row in rows if row["recall_at_k"] is not None]
     empty = [row for row in rows if row["no_answer_correct"] is not None]
     latency = sorted(row["latency_seconds"] for row in rows)

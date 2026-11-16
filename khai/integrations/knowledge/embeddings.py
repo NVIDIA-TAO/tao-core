@@ -25,6 +25,7 @@ from khai.core.contracts.embeddings import (
     EmbeddingSpace,
 )
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.telemetry import TelemetryRecorder, observe
 
 DEFAULT_CPU_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 MAX_EMBEDDING_TEXTS = 256
@@ -138,15 +139,33 @@ class LocalCPUEmbeddingProvider:
     cancellation retains its admission slot until native work actually finishes.
     """
 
-    def __init__(self, config: LocalCPUEmbeddingConfig, model: Any, space: EmbeddingSpace) -> None:
+    def __init__(
+        self,
+        config: LocalCPUEmbeddingConfig,
+        model: Any,
+        space: EmbeddingSpace,
+        telemetry: TelemetryRecorder | None = None,
+    ) -> None:
+        self._telemetry = telemetry
         self.config, self._model, self.space = config, model, space
         self._lock = threading.Lock()
         self._admission = threading.BoundedSemaphore(MAX_PENDING_CPU_REQUESTS)
 
     @classmethod
-    async def open(cls, config: LocalCPUEmbeddingConfig) -> LocalCPUEmbeddingProvider:
+    async def open(
+        cls, config: LocalCPUEmbeddingConfig, telemetry: TelemetryRecorder | None = None
+    ) -> LocalCPUEmbeddingProvider:
         """Load only local files on CPU; fail rather than download or substitute a model."""
-        return await asyncio.to_thread(cls._load, config)
+        with observe(
+            telemetry,
+            "embedding.load",
+            component="embedding_provider",
+            category="rag",
+            attributes={"embedding_model": config.model, "backend": "cpu"},
+        ):
+            provider = await asyncio.to_thread(cls._load, config)
+            provider._telemetry = telemetry
+            return provider
 
     @classmethod
     def _load(cls, config: LocalCPUEmbeddingConfig) -> LocalCPUEmbeddingProvider:
@@ -206,6 +225,26 @@ class LocalCPUEmbeddingProvider:
         return len(self._model.tokenizer(text, add_special_tokens=True, truncation=False)["input_ids"])
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
+        """Embed one batch with content-free latency, cardinality and space attribution."""
+        with observe(
+            self._telemetry,
+            "embedding.batch",
+            component="embedding_provider",
+            category="rag",
+            attributes={
+                "embedding_model": self.space.model,
+                "embedding_version": self.space.revision,
+                "embedding_dimension": self.space.dimensions,
+                "provider": self.space.provider,
+                "purpose": request.purpose.value,
+            },
+        ) as observation:
+            observation.measurements["input_count"] = len(request.texts)
+            result = await self._embed_observed(request)
+            observation.measurements["vector_count"] = len(result.vectors)
+            return result
+
+    async def _embed_observed(self, request: EmbeddingRequest) -> EmbeddingResult:
         _require_space(request, self.space)
         prefix = (
             self.config.document_prefix
@@ -325,7 +364,10 @@ class EndpointEmbeddingConfig:
 class EndpointEmbeddingProvider:
     """Bounded HTTP adapter; caller-owned clients stay open, credentials never enter identities."""
 
-    def __init__(self, config: EndpointEmbeddingConfig, client: Any = None) -> None:
+    def __init__(
+        self, config: EndpointEmbeddingConfig, client: Any = None, telemetry: TelemetryRecorder | None = None
+    ) -> None:
+        self._telemetry = telemetry
         self.config, self._client = config, client
         self.space = EmbeddingSpace(
             provider="openai-compatible-embeddings",
@@ -348,6 +390,26 @@ class EndpointEmbeddingProvider:
         return len(self.config.document_prefix + text) <= self.config.max_input_chars
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
+        """Embed one batch with content-free latency, cardinality and space attribution."""
+        with observe(
+            self._telemetry,
+            "embedding.batch",
+            component="embedding_provider",
+            category="rag",
+            attributes={
+                "embedding_model": self.space.model,
+                "embedding_version": self.space.revision,
+                "embedding_dimension": self.space.dimensions,
+                "provider": self.space.provider,
+                "purpose": request.purpose.value,
+            },
+        ) as observation:
+            observation.measurements["input_count"] = len(request.texts)
+            result = await self._embed_observed(request)
+            observation.measurements["vector_count"] = len(result.vectors)
+            return result
+
+    async def _embed_observed(self, request: EmbeddingRequest) -> EmbeddingResult:
         _require_space(request, self.space)
         prefix = (
             self.config.document_prefix

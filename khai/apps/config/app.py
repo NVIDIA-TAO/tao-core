@@ -27,6 +27,7 @@ from khai.apps.config.knowledge import KnowledgeSettings
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.logs import LogSettings
 from khai.apps.config.server import ServerConfig
+from khai.apps.config.telemetry import TelemetrySettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 
 DUMMY_USER_ID = "dummy-user"
@@ -57,6 +58,7 @@ class AppConfig:
     plans: PlanRuntimeSettings = field(default_factory=PlanRuntimeSettings)
     logging: LogSettings = field(default_factory=LogSettings)
     knowledge: KnowledgeSettings | None = None
+    telemetry: TelemetrySettings = field(default_factory=TelemetrySettings)
 
     def __post_init__(self) -> None:
         if not isinstance(self.scope, AccessScope) or not isinstance(
@@ -81,6 +83,15 @@ class AppConfig:
             raise ValidationError(
                 "invalid_config", "RAG and conversation databases must be separate"
             )
+        if not isinstance(self.telemetry, TelemetrySettings):
+            raise ValidationError("invalid_config", "telemetry must be a typed configuration")
+        if self.telemetry.enabled:
+            telemetry_path = self.telemetry.database_path(self.database.path).resolve()
+            other_paths = [self.database.path]
+            if self.knowledge is not None:
+                other_paths.append(self.knowledge.path)
+            if any(telemetry_path == path.resolve() for path in other_paths):
+                raise ValidationError("invalid_config", "Telemetry must have a separate database")
         if self.worker_listener is not None and not isinstance(
             self.worker_listener, WorkerListenerConfig
         ):
@@ -123,6 +134,7 @@ class AppConfig:
             plans=plan_runtime_settings(environment),
             logging=LogSettings.from_environment(environment),
             knowledge=KnowledgeSettings.from_environment(environment),
+            telemetry=TelemetrySettings.from_environment(environment),
         )
 
 

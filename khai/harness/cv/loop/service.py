@@ -67,6 +67,7 @@ from khai.core.cv.schema import workflow_id
 from khai.core.cv.validation import inline_refs
 from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
 from khai.harness.cv.documents import plain
@@ -136,8 +137,7 @@ REPORT_TEXTS = {
         " user can resume the plan, which continues where it stopped."
     ),
     "handled": (
-        "The plan supervisor handled the user's command to {kind} plan {plan_id}. Its"
-        " report:\n\n{report}"
+        "The plan supervisor handled the user's command to {kind} plan {plan_id}. Its report:\n\n{report}"
     ),
 }
 PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value  # a step's error code that fails its plan
@@ -296,6 +296,7 @@ class ServicePorts:
     clock: Callable[[], float] = time.time
     new_plan_id: Callable[[], str] = field(default=_new_plan_id)
     decision_overdue_seconds: float = DECISION_OVERDUE_SECONDS
+    telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -322,7 +323,10 @@ class CvService:
         self._stages = ports.stages
         self._compiler = PlanCompiler(ports.context, ports.defaults)
         self._runner = StageRunner(
-            ports.store, {Gear.DATA: ports.execution, Gear.MODEL: ports.model_gear}, ports.stages
+            ports.store,
+            {Gear.DATA: ports.execution, Gear.MODEL: ports.model_gear},
+            ports.stages,
+            telemetry=ports.telemetry,
         )
         self._workspace = workspace
 
@@ -1192,9 +1196,7 @@ class CvService:
         outcome = extract(
             self._runner.reports(stage), targets(attempt.gears), self._context.defaults["limits"]
         )
-        outcome["gpu_hours_used"] = (
-            self._store.gpu_seconds(plan.plan_id, attempt.number) / SECONDS_PER_HOUR
-        )
+        outcome["gpu_hours_used"] = self._store.gpu_seconds(plan.plan_id, attempt.number) / SECONDS_PER_HOUR
         preflight = _preflight_failure(self._store.steps(stage))
         with self._store.transaction():
             self._store.update_stage(replace(stage, outcome=outcome, ended_at=self._ports.clock()))
@@ -1204,9 +1206,54 @@ class CvService:
                 self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=preflight))
             else:
                 reason = budget_reason or _stage_ended_reason(stage)
-                self._store.update_plan(
-                    replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason)
+                self._store.update_plan(replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason))
+        if self._ports.telemetry is not None:
+            recorder = self._ports.telemetry
+            recorder.record(
+                "deft.stage_completed",
+                component="deft_runner",
+                category="deft",
+                outcome=stage.status.value,
+                plan_id=plan.plan_id,
+                attributes={"gear": stage.gear.value, "attempt": stage.attempt, "stop_reason": budget_reason},
+                measurements={
+                    "attempt_execution_seconds": outcome["gpu_hours_used"] * SECONDS_PER_HOUR,
+                    "artifact_count": len(outcome["artifacts"]),
+                },
+            )
+            for name, target in outcome["targets"].items():
+                value = target.get("value")
+                recorder.record(
+                    "deft.metric",
+                    component="results_provenance",
+                    category="deft",
+                    outcome="measured" if type(value) in (int, float) else "unavailable",
+                    plan_id=plan.plan_id,
+                    attributes={
+                        "metric_name": target["metric"],
+                        "gear": stage.gear.value,
+                        "attempt": stage.attempt,
+                        "step_id": target.get("step"),
+                    },
+                    measurements={
+                        "value": value if type(value) in (int, float) else None,
+                        "target": target.get("target")
+                        if type(target.get("target")) in (int, float)
+                        else None,
+                    },
                 )
+            baseline = outcome.get("signals", {}).get("baseline_metrics", {})
+            for name, value in baseline.items():
+                if type(value) in (int, float):
+                    recorder.record(
+                        "deft.baseline_metric",
+                        component="results_provenance",
+                        category="deft",
+                        outcome="measured",
+                        plan_id=plan.plan_id,
+                        attributes={"metric_name": name, "gear": stage.gear.value, "attempt": stage.attempt},
+                        measurements={"value": value},
+                    )
         log_event(
             _LOGGER,
             "plan.stage_ended",

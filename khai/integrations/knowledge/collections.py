@@ -19,6 +19,7 @@ from khai.core.contracts.knowledge_collections import (
     SnapshotStatus,
 )
 from khai.core.errors import CapabilityError, ConflictError, NotFoundError, ValidationError
+from khai.core.telemetry import observe
 from khai.core.validation import require_non_empty
 from khai.integrations.knowledge.index import decode_vector
 from khai.integrations.knowledge.store import canonical
@@ -35,38 +36,41 @@ class CollectionManager:
 
     async def begin(self, spec: SnapshotSpec) -> SnapshotState:
         """Start an invisible build or recover its identical existing state."""
-        if not isinstance(spec, SnapshotSpec):
-            raise ValidationError("invalid_snapshot_spec", "Expected a typed snapshot specification")
-        self._store.require_key(spec.key)
-        if spec.embedding_space != self._store.config.embedding_space:
-            raise CapabilityError(
-                "embedding_space_mismatch", "Build uses another configured embedding space"
-            )
-        if spec.expected_record_count > self._store.config.max_records_per_snapshot:
-            raise CapabilityError("knowledge_build_limit", "Build exceeds configured record limit")
+        with observe(
+            self._store.telemetry, "knowledge.begin", component="collection_manager", category="rag"
+        ):
+            if not isinstance(spec, SnapshotSpec):
+                raise ValidationError("invalid_snapshot_spec", "Expected a typed snapshot specification")
+            self._store.require_key(spec.key)
+            if spec.embedding_space != self._store.config.embedding_space:
+                raise CapabilityError(
+                    "embedding_space_mismatch", "Build uses another configured embedding space"
+                )
+            if spec.expected_record_count > self._store.config.max_records_per_snapshot:
+                raise CapabilityError("knowledge_build_limit", "Build exceeds configured record limit")
 
-        def begin(connection: sqlite3.Connection) -> SnapshotState:
-            existing = self._get_snapshot(connection, spec.key)
-            if existing is not None:
-                if existing.spec != spec:
-                    raise ConflictError(
-                        "knowledge_build_changed", "Snapshot identity has another specification"
-                    )
-                return existing
-            head = self._get_head(connection, spec.key.collection)
-            connection.execute(
-                "INSERT OR IGNORE INTO rag_collections(key,scope,payload) VALUES(?,?,?)",
-                (canonical(head.key), canonical(head.key.scope), canonical(head)),
-            )
-            state = SnapshotState(spec=spec, status=SnapshotStatus.BUILDING)
-            connection.execute(
-                "INSERT INTO rag_snapshots(key,collection_key,scope,payload) VALUES(?,?,?,?)",
-                (canonical(spec.key), canonical(head.key), canonical(head.key.scope), canonical(state)),
-            )
-            self._store.index.create_snapshot(connection, spec.key)
-            return state
+            def begin(connection: sqlite3.Connection) -> SnapshotState:
+                existing = self._get_snapshot(connection, spec.key)
+                if existing is not None:
+                    if existing.spec != spec:
+                        raise ConflictError(
+                            "knowledge_build_changed", "Snapshot identity has another specification"
+                        )
+                    return existing
+                head = self._get_head(connection, spec.key.collection)
+                connection.execute(
+                    "INSERT OR IGNORE INTO rag_collections(key,scope,payload) VALUES(?,?,?)",
+                    (canonical(head.key), canonical(head.key.scope), canonical(head)),
+                )
+                state = SnapshotState(spec=spec, status=SnapshotStatus.BUILDING)
+                connection.execute(
+                    "INSERT INTO rag_snapshots(key,collection_key,scope,payload) VALUES(?,?,?,?)",
+                    (canonical(spec.key), canonical(head.key), canonical(head.key.scope), canonical(state)),
+                )
+                self._store.index.create_snapshot(connection, spec.key)
+                return state
 
-        return await self._store._call(begin)
+            return await self._store._call(begin)
 
     async def get_snapshot(self, key: SnapshotKey) -> SnapshotState | None:
         """Read the exact build, including retired state."""
@@ -84,13 +88,19 @@ class CollectionManager:
         self, key: SnapshotKey, *, operation_id: str, expected_generation: int
     ) -> CollectionReceipt:
         """Atomically publish exactly the complete declared records and derived index."""
-        return await self._transition(key, operation_id, expected_generation, "publish")
+        with observe(
+            self._store.telemetry, "knowledge.publish", component="collection_manager", category="rag"
+        ):
+            return await self._transition(key, operation_id, expected_generation, "publish")
 
     async def retire(
         self, key: SnapshotKey, *, operation_id: str, expected_generation: int
     ) -> CollectionReceipt:
         """Remove a published snapshot from retrieval, clearing its current pointer if needed."""
-        return await self._transition(key, operation_id, expected_generation, "retire")
+        with observe(
+            self._store.telemetry, "knowledge.retire", component="collection_manager", category="rag"
+        ):
+            return await self._transition(key, operation_id, expected_generation, "retire")
 
     async def _transition(
         self, key: SnapshotKey, operation_id: str, expected_generation: int, action: str

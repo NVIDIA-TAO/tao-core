@@ -1034,7 +1034,8 @@ class FakeS3Controller:
     made: list = []
     objects: dict = {}
 
-    def __init__(self):
+    def __init__(self, *, telemetry=None):
+        self.telemetry = telemetry
         self.config, self.moved, self.closed = None, [], False
         FakeS3Controller.made.append(self)
 
@@ -1060,7 +1061,7 @@ class MoveObjectsTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
 
     URL = "https://s3.example.invalid/smoke-bucket/khai/"
 
-    async def move(self, move, files, opens=True):
+    async def move(self, move, files, opens=True, telemetry=None):
         from khai.apps.bootstrap.factory import _move_objects
         from khai.integrations.storage.s3_endpoints import S3Endpoint
 
@@ -1068,7 +1069,7 @@ class MoveObjectsTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         endpoints.put(S3Endpoint(**{key: S3[key] for key in ("endpoint_url", "access_key_id", "secret_access_key")}))
         FakeS3Controller.opens, FakeS3Controller.made = opens, []
         with mock.patch("khai.integrations.storage.s3.S3StorageController", FakeS3Controller):
-            await _move_objects(endpoints, move, files)
+            await _move_objects(endpoints, move, files, telemetry=telemetry)
         return FakeS3Controller.made
 
     async def test_files_go_to_the_keys_their_urls_name_and_come_back_one_controller_per_bucket(self):
@@ -1086,6 +1087,17 @@ class MoveObjectsTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         back = self.directory / "back"
         (controller,) = await self.move(_get_object, {f"{self.URL}b": back})
         self.assertEqual((controller.moved, back.read_bytes(), controller.closed), ([("download", "khai/b")], b"b", True))
+
+    async def test_object_moves_pass_the_injected_recorder_to_storage(self):
+        from khai.apps.bootstrap.factory import _put_object
+        from khai.core.telemetry import TelemetryRecorder
+
+        recorder = mock.Mock(spec=TelemetryRecorder)
+        source = self.directory / "source"
+        source.write_bytes(b"test data")
+        (controller,) = await self.move(_put_object, {f"{self.URL}source": source}, telemetry=recorder)
+        self.assertIs(controller.telemetry, recorder)
+        self.assertTrue(controller.closed)
 
     async def test_a_storage_that_cannot_be_opened_is_refused_and_the_controller_closed(self):
         from khai.apps.bootstrap.factory import _put_object

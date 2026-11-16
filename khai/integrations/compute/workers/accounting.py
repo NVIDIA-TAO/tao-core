@@ -187,6 +187,24 @@ class WorkerAccounting:
                 or uncertain not in (0, 1)
             ):
                 raise ProviderError("worker_accounting_corrupt", "GPU interval evidence is invalid")
-        return sum(
-            (max(0.0, (end if end is not None else now) - start) for start, end, _ in rows), 0.0
-        ), any(bool(uncertain) for _, _, uncertain in rows)
+        return sum((max(0.0, (end if end is not None else now) - start) for start, end, _ in rows), 0.0), any(
+            bool(uncertain) for _, _, uncertain in rows
+        )
+
+    def completed_interval(self, job: str) -> tuple[float, bool, float] | None:
+        """Read a closed GPU execution interval for diagnostics without changing its accounting."""
+        with self._db() as db:
+            row = db.execute("SELECT started,ended,uncertain FROM intervals WHERE job=?", (job,)).fetchone()
+        if row is None or row[1] is None:
+            return None
+        start, end, uncertain = row
+        if (
+            type(start) not in (int, float)
+            or type(end) not in (int, float)
+            or not math.isfinite(start)
+            or not math.isfinite(end)
+            or end < start
+            or uncertain not in (0, 1)
+        ):
+            raise ProviderError("worker_accounting_corrupt", "GPU interval evidence is invalid")
+        return end - start, bool(uncertain), end

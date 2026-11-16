@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.scope import AccessScope
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
     RetrievalFailureMode,
@@ -33,7 +34,7 @@ class KnowledgeResources:
 
 
 async def open_knowledge(
-    settings: KnowledgeSettings, scope: AccessScope
+    settings: KnowledgeSettings, scope: AccessScope, *, telemetry: TelemetryRecorder | None = None
 ) -> KnowledgeResources:
     """Initialize the configured provider only when the application explicitly enables RAG."""
     from khai.integrations.knowledge.embeddings import (
@@ -52,7 +53,8 @@ async def open_knowledge(
                 document_prefix=settings.document_prefix,
                 query_prefix=settings.query_prefix,
                 max_input_tokens=settings.max_input_tokens,
-            )
+            ),
+            telemetry=telemetry,
         )
     else:
         embedder = EndpointEmbeddingProvider(
@@ -66,7 +68,8 @@ async def open_knowledge(
                 document_prefix=settings.document_prefix,
                 query_prefix=settings.query_prefix,
                 max_input_chars=settings.max_input_chars,
-            )
+            ),
+            telemetry=telemetry,
         )
     store = await SQLiteRAGStore.open(
         SQLiteRAGConfig(
@@ -76,7 +79,7 @@ async def open_knowledge(
             min_cosine_similarity=settings.min_cosine_similarity,
         ),
         embedder,
-    )
+        telemetry=telemetry,    )
     return KnowledgeResources(store=store, embedder=embedder)
 
 

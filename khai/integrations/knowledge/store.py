@@ -26,6 +26,7 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.interfaces.embeddings import EmbeddingPort
+from khai.core.telemetry import TelemetryRecorder
 
 _Result = TypeVar("_Result")
 _APPLICATION_ID = 1263026503
@@ -109,25 +110,36 @@ class SQLiteRAGStore:
     Closing waits for admitted database work and never closes the injected embedder.
     """
 
-    def __init__(self, config: SQLiteRAGConfig, embedding_port: EmbeddingPort) -> None:
+    def __init__(
+        self,
+        config: SQLiteRAGConfig,
+        embedding_port: EmbeddingPort,
+        telemetry: TelemetryRecorder | None = None,
+    ) -> None:
         from khai.integrations.knowledge.collections import CollectionManager
         from khai.integrations.knowledge.index import SQLiteHybridIndex
         from khai.integrations.knowledge.provider import KnowledgeProvider
 
+        self.telemetry = telemetry
         self.config = config
         self.embedding_port = embedding_port
-        self.index = SQLiteHybridIndex(config.scope)
+        self.index = SQLiteHybridIndex(config.scope, telemetry=telemetry)
         self.collections = CollectionManager(self)
         self.knowledge = KnowledgeProvider(self)
         self._closed = False
         self._pending: set[asyncio.Task] = set()
 
     @classmethod
-    async def open(cls, config: SQLiteRAGConfig, embedding_port: EmbeddingPort) -> "SQLiteRAGStore":
+    async def open(
+        cls,
+        config: SQLiteRAGConfig,
+        embedding_port: EmbeddingPort,
+        telemetry: TelemetryRecorder | None = None,
+    ) -> "SQLiteRAGStore":
         """Create or validate the dedicated schema and its FTS5 capability."""
         if not isinstance(config, SQLiteRAGConfig) or not isinstance(embedding_port, EmbeddingPort):
             raise ValidationError("invalid_rag_config", "Expected RAG configuration and embedding port")
-        store = cls(config, embedding_port)
+        store = cls(config, embedding_port, telemetry=telemetry)
         await store._work(store._initialize)
         return store
 

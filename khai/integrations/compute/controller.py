@@ -41,6 +41,7 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.interfaces.compute import ComputePort
+from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.delivery import (
     RequestNotAdmittedError,
     RequestNotSentCancelled,
@@ -49,6 +50,7 @@ from khai.integrations.compute.delivery import (
 )
 from khai.integrations.compute.journal import JobEntry, JobJournal, SubmissionState, utc_now
 from khai.integrations.compute.projects import ProjectEntry, ProjectJournal
+from khai.integrations.compute.telemetry import observed
 
 _PROJECT_READY = (ProjectState.READY, ProjectState.RUNNING)
 _PROJECT_PREPARING = (ProjectState.STARTING, ProjectState.PULLING)
@@ -73,6 +75,7 @@ class ComputeController:
         plugins: Mapping[str, ComputePort],
         journal: JobJournal,
         projects: ProjectJournal | None = None,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
         if (
             not isinstance(scope, AccessScope)
@@ -106,6 +109,7 @@ class ComputeController:
             raise ValidationError(
                 "shared_compute_journal", "Job and Project journals require separate database files"
             )
+        self.telemetry = telemetry
         self.scope = scope
         self.plugins = MappingProxyType(dict(plugins))
         self.journal = journal
@@ -158,6 +162,7 @@ class ComputeController:
 
         return (await asyncio.to_thread(self.projects.change, handle, update)).snapshot
 
+    @observed("controller.project.prepare", component="compute_controller")
     async def prepare_project(self, spec: ProjectSpec) -> ProjectHandle:
         if not isinstance(spec, ProjectSpec):
             raise ValidationError("invalid_project_spec", "Expected a validated ProjectSpec")
@@ -232,6 +237,7 @@ class ComputeController:
         await self.wait_project_ready(handle, timeout_seconds=ready_seconds, poll_seconds=poll_seconds)
         return handle
 
+    @observed("controller.job.start", component="compute_controller")
     async def start_job(
         self,
         project: ProjectSpec,
@@ -265,6 +271,7 @@ class ComputeController:
         for handle in await self._generations(key):
             await self.cancel_project(handle)
 
+    @observed("controller.plan.close", component="compute_controller")
     async def close_plan(self, plan_id: str) -> None:
         """Close the plan's Projects that have not ended; one still running a Job is cancelled."""
         for handle in await self._open_plan_projects(plan_id):
@@ -275,6 +282,7 @@ class ComputeController:
                     raise
                 await self.cancel_project(handle)
 
+    @observed("controller.plan.cancel", component="compute_controller")
     async def cancel_plan(self, plan_id: str) -> None:
         """Cancel the plan's Projects that have not ended, a running Job included."""
         for handle in await self._open_plan_projects(plan_id):
@@ -324,8 +332,7 @@ class ComputeController:
                 cause = snapshot.error.code if snapshot.error is not None else "-"
                 raise ProviderError(
                     "project_not_ready",
-                    f"Project {handle.key.project_id} did not become ready"
-                    f" ({snapshot.state.value}: {cause})",
+                    f"Project {handle.key.project_id} did not become ready ({snapshot.state.value}: {cause})",
                     {"state": snapshot.state.value, "error": cause},
                 )
             if loop.time() >= deadline:
@@ -336,6 +343,7 @@ class ComputeController:
                 )
             await asyncio.sleep(poll_seconds)
 
+    @observed("controller.project.close", component="compute_controller")
     async def close_project(self, handle: ProjectHandle) -> ProjectSnapshot:
         if not isinstance(handle, ProjectHandle):
             raise ValidationError("invalid_project_handle", "Expected a validated ProjectHandle")
@@ -365,6 +373,7 @@ class ComputeController:
         )
         return await self._project_observe(handle, observed)
 
+    @observed("controller.project.cancel", component="compute_controller")
     async def cancel_project(self, handle: ProjectHandle) -> ProjectSnapshot:
         if not isinstance(handle, ProjectHandle):
             raise ValidationError("invalid_project_handle", "Expected a validated ProjectHandle")
@@ -426,6 +435,7 @@ class ComputeController:
             raise ValidationError("invalid_job_handle", "Expected a validated JobHandle")
         return self._plugin(handle.key)
 
+    @observed("controller.job.submit", component="compute_controller")
     async def submit(self, spec: JobSpec) -> JobHandle:
         if not isinstance(spec, JobSpec):
             raise ValidationError("invalid_job_spec", "Expected a validated JobSpec")
@@ -625,6 +635,7 @@ class ComputeController:
             )
         return result
 
+    @observed("controller.job.cancel", component="compute_controller")
     async def cancel(self, handle: JobHandle) -> JobSnapshot:
         """Reject job-only cancellation without changing shared Project execution.
 

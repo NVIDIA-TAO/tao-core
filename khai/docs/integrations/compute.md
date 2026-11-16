@@ -270,3 +270,54 @@ Allowed roots and their contents must remain controlled by the trusted target ad
 Tests use real local WebSocket connections, SQLite journals and fake Docker boundaries, with setup exercised through a controlled command boundary. They cover request correlation, disconnect/recovery, `RegisteredComputePlugin` construction rules, setup receipts, persistent state, Project reuse, cancellation and execution-time accounting. Integration tests exercise real heartbeat acknowledgements and expiry without host polling, and observe `PULLING` over the command channel while a controlled image download is blocked. Setup tests do not install packages or start real system services. Generated-unit parsing requires Linux/systemd and is explicitly skipped elsewhere.
 
 Real Ubuntu provisioning, Docker/GPU execution, worker enrollment over a real network and end-to-end DEFT qualification require a target and are not established by controlled tests. Install the declared `compute` extra for transport/worker dependencies. A packaging test checks that `setup_worker.sh`, `setup_worker.py` and `khai-worker.service.in` are included in the wheel.
+
+## Telemetry
+
+- Host `ComputeController` command observations and worker execution evidence are separate. A command
+  observation ending with `completed` means its method returned; only committed Project/Job snapshots
+  establish lifecycle or terminal outcomes. Stop-request/gate-close evidence never means termination.
+- Workers write incrementally to `state_dir/telemetry.sqlite`, independently of their control journals.
+  Project/Job snapshot records use stable identities and are projected again at recovery, so the latest
+  committed outcome can be recovered if the process ended between its control commit and diagnostic enqueue.
+  Completed GPU accounting intervals are re-projected at recovery with stable IDs as well.
+  An unavailable/corrupt telemetry database logs a diagnostic warning and does not block worker recovery or its safety watchdog.
+  This is diagnostic projection, not an atomic second control journal or a promise to recover every intermediate sample.
+- Records include UTC occurrence and collector receipt times, source/scope and execution IDs. Duration spans
+  use the emitting worker's monotonic clock. Project/Job age is a separate same-worker wall-clock estimate;
+  no precise duration is inferred by subtracting timestamps from different hosts.
+- Job execution timing measures the operation on the worker, separately from submission calls. Admission-to-execution
+  time includes pre-execution staging. Project budget usage stays elapsed GPU Job seconds, independent of GPU count.
+  Closed GPU-accounting intervals are emitted once by stable identity; derived GPU-hours multiply by explicitly
+  requested device count only. Selector `all` keeps that count and derived GPU-hours unavailable. Recovery retains
+  uncertain accounting and reports a lost monotonic timer as unavailable.
+- `ResourceMonitoring` belongs to the ExecutionWorker. It takes a baseline after the first Project's durable
+  reservation and before image pull/container startup, then samples internally every `worker.json`
+  `telemetry_sample_seconds` (default `5.0`, minimum one second). No sampling runs while the worker is idle.
+  Overlapping Projects share one active window; only the last Project's terminal state **and confirmed container
+  cleanup** end it. One resource summary is emitted for that window, rather than a telemetry row for every sample.
+- The summary describes worker CPU/RAM, GPU/VRAM and filesystem capacity/usage for the configured worker data
+  volume (`data_dir`, or `state_dir` when no data directory is configured). These are machine/device/filesystem
+  observations, **not** isolated per-Job attribution or directory-size measurements. Other workloads may affect them.
+  Unsupported measurements stay unavailable. The summary retains baseline and peak/P50 measurements and
+  baseline-relative changes where available; it does not infer an idle baseline after recovering running Projects.
+- Worker shutdown checkpoints and pauses an unfinished window without claiming Project completion. Recovery
+  restores that aggregate before container reconciliation, marks the observation gap, and waits for confirmed
+  cleanup of any previously tracked terminal Project. Broken probes/checkpoints never disable recovery, stop
+  gates or the safety watchdog; bounded diagnostic failures are logged without private exception payloads.
+  Failed finish notifications retry separately with bounded backoff, without the lifecycle lock or repeating
+  container cleanup. Shutdown cancels those retries before checkpointing the unfinished window.
+- Container exit code/OOM facts are included; private logs, arguments, environment values and presigned URLs are
+  not telemetry. Transfer records count completed objects' bytes; a failed partial object is not falsely counted
+  as a complete transfer.
+- `worker.telemetry` sends bounded batches over the existing WebSocket. The host validates registration scope,
+  source and target, then acknowledges only after SQLite commits. Reconnect retries retained records and host
+  deduplication uses stable event identities. A persisted delivery cursor advances after the exact acknowledgement.
+  Slow telemetry writes do not hold the heartbeat or command reader; unavailable delivery retains records for retry.
+- Host and worker telemetry has no TTL and no automatic pruning, including completed resource summaries. Delivery does not
+  delete the worker copy. Gateway export/deletion operates on the gateway's collector; remote worker copies remain
+  separate retained stores. Host deletion retains identity-only tombstones so a lost delivery ACK cannot resurrect
+  deleted payloads. Control journals, conversations and artifacts are never deleted by telemetry operations.
+
+Controlled tests exercise SQLite persistence, lost acknowledgements, reconnection, replay deduplication,
+partition validation, slow collection alongside live heartbeats, cancellation and recovery. Real Docker/GPU
+hardware collection and remote-network performance require qualification on the deployment target.

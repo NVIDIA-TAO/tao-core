@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from harness_support import (
     teacher,
 )
 
+from khai.core.contracts.scope import AccessScope
 from khai.core.cv.container import JobState, JobStatus
 from khai.core.errors import (
     BudgetExceeded,
@@ -30,12 +32,14 @@ from khai.core.errors import (
     ProviderError,
     ValidationError,
 )
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.execution.fake import ScriptedExecution
 from khai.harness.cv.execution.model_gear import UNAVAILABLE_REASON, UnavailableModelGear
 from khai.harness.cv.loop.records import Stage, StageStatus
 from khai.harness.cv.loop.service import (
     DECISION_OVERDUE_SECONDS,
     LEASE_SECONDS,
+    CvService,
     _overdue_summary,
 )
 from khai.harness.cv.targets import Gear
@@ -766,3 +770,28 @@ def test_a_late_decision_names_a_short_wait_in_seconds_and_a_budget_stop():
     assert _overdue_summary(budget, stage, 3 * 3600) == (
         f"the plan has waited 3.0 h {after} (plan GPU budget exhausted)"
     )
+
+
+def test_deft_telemetry_reports_measured_kpis_and_step_states(harness):
+    events = []
+    recorder = TelemetryRecorder(
+        SimpleNamespace(emit=events.append), AccessScope(user_id="u", workspace_id="w")
+    )
+    ports = replace(harness.service._ports, telemetry=recorder)
+    harness.service = CvService(ports, harness.root / "work")
+    plan_id = harness.create()
+    status = harness.reconcile_until_decision(plan_id)
+    assert status["status"] == "awaiting_decision"
+    assert recorder.failed_events == 0
+    metric = next(
+        event
+        for event in events
+        if event.event_name == "deft.metric" and event.attributes["metric_name"] == "miou"
+    )
+    assert metric.plan_id == plan_id and metric.measurements["value"] == 0.85
+    assert metric.outcome == "measured"
+    states = [event for event in events if event.event_name == "deft.step_state"]
+    assert states and all(event.plan_id == plan_id and event.job_id for event in states)
+    assert any(event.outcome == "submitting" for event in states)
+    assert any(event.outcome == "succeeded" for event in states)
+    assert all("checkpoint" not in event.measurements for event in events)

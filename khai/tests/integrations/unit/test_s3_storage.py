@@ -13,6 +13,7 @@ import base64
 import copy
 import dataclasses
 import importlib
+import json
 import logging
 import os
 import pickle
@@ -24,13 +25,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.storage_objects import StorageListing, StorageListQuery, StorageObject
 from khai.core.errors import CapabilityError, KhaiError, ValidationError
 from khai.core.interfaces.storage import Storage, StorageConfig, StorageController
+from khai.core.telemetry import TelemetryRecorder
 
 boto3 = pytest.importorskip("boto3")
 
@@ -2633,3 +2637,33 @@ def test_stubbed_missing_object_maps_to_not_found(offline_client, tmp_path):
 
         stubber.assert_no_pending_responses()
     assert error.code == "storage_object_not_found"
+
+
+def test_storage_telemetry_only_counts_verified_bytes_and_preserves_private_paths(tmp_path):
+    events = []
+    recorder = TelemetryRecorder(
+        SimpleNamespace(emit=events.append), AccessScope(user_id="u", workspace_id="w")
+    )
+    fake = FakeS3()
+    source = tmp_path / "PRIVATE_SOURCE"
+    source.write_bytes(b"PRIVATE_DATA")
+
+    async def scenario():
+        controller = S3StorageController(client_factory=lambda config: fake, telemetry=recorder)
+        storage = await controller.create_storage(make_config())
+        assert storage is not None
+        await storage.upload(source, "PRIVATE_KEY")
+        await storage.download("PRIVATE_KEY", tmp_path / "PRIVATE_DESTINATION")
+        with pytest.raises(KhaiError):
+            await storage.download("PRIVATE_MISSING", tmp_path / "PRIVATE_FAILURE")
+        await controller.close()
+
+    asyncio.run(scenario())
+    assert recorder.failed_events == 0 and len(events) == 4
+    assert events[0].event_name == "storage.initialize" and events[0].outcome == "success"
+    for event in events[1:3]:
+        assert event.measurements["bytes"] == len(b"PRIVATE_DATA")
+        assert event.measurements["duration_ms"] >= 0
+    assert events[3].outcome == "error" and "bytes" not in events[3].measurements
+    serialized = json.dumps([event.to_dict() for event in events])
+    assert all(value not in serialized for value in ("PRIVATE_", KEY_ID, SECRET, ENDPOINT))

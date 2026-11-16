@@ -5,6 +5,7 @@
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,7 @@ from khai.core.contracts.embeddings import EmbeddingResult, EmbeddingSpace
 from khai.core.contracts.knowledge import KnowledgeQuery
 from khai.core.contracts.scope import AccessScope, SessionKey
 from khai.core.errors import ConflictError, ProviderError
+from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.knowledge.evaluation import RetrievalCase, evaluate_retrieval
 from khai.integrations.knowledge.sources import SourceInput
 from khai.integrations.knowledge.store import SQLiteRAGConfig, SQLiteRAGStore
@@ -194,3 +196,55 @@ def test_live_cpu_model_through_sqlite_vec(tmp_path, monkeypatch):
         await store.close()
 
     asyncio.run(scenario())
+
+
+def test_workflow_telemetry_preserves_content_privacy_and_published_evidence(tmp_path):
+    events = []
+    recorder = TelemetryRecorder(SimpleNamespace(emit=events.append), SCOPE)
+    secret = b"PRIVATE_KNOWLEDGE budget quota"
+
+    async def scenario():
+        store = await SQLiteRAGStore.open(
+            SQLiteRAGConfig(path=tmp_path / "rag.sqlite", scope=SCOPE, embedding_space=SPACE),
+            Embedder(),
+            telemetry=recorder,
+        )
+        snapshot = prepare_snapshot(
+            [SourceInput(source_id="source-one", source_version="v1", name="doc.txt", data=secret)],
+            scope=SCOPE,
+            collection="docs",
+            snapshot="one",
+            approved_by="reviewer",
+            embedding_space=SPACE,
+            telemetry=recorder,
+        )
+        await build_snapshot(store, snapshot, operation_id="publish", expected_generation=0)
+        found = await store.knowledge.retrieve(query("budget"))
+        assert found and found[0].record.content == secret.decode()
+        await evaluate_retrieval(
+            store.knowledge,
+            (
+                RetrievalCase(
+                    case_id="held-out-1", query=query("budget"), relevant_sources=frozenset({"source-one"})
+                ),
+            ),
+            telemetry=recorder,
+        )
+        await store.close()
+
+    asyncio.run(scenario())
+    assert recorder.failed_events == 0
+    names = {event.event_name for event in events}
+    assert {
+        "knowledge.parse",
+        "knowledge.chunk",
+        "knowledge.prepare",
+        "knowledge.ingest",
+        "knowledge.publish",
+        "knowledge.index_search",
+        "knowledge.retrieve",
+        "knowledge.benchmark_case",
+    } <= names
+    retrieved = next(event for event in events if event.event_name == "knowledge.retrieve")
+    assert retrieved.measurements["result_count"] == 1
+    assert "PRIVATE_KNOWLEDGE" not in str([event.to_dict() for event in events])

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from khai.core.errors import KhaiError, ValidationError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.cv.loop.records import CommandKind
 from khai.harness.cv.loop.service import REPORT_EVENTS, CvService
 from khai.harness.cv.loop.session import SessionConfig, service_session
@@ -315,6 +316,7 @@ def run_action(
     *,
     compute: Any = None,
     model_store: Any = None,
+    telemetry: TelemetryRecorder | None = None,
 ) -> Any:
     """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
     ``model_store``: the composition root's injected providers).
@@ -323,32 +325,54 @@ def run_action(
     error (``KhaiError``), ``unknown_action`` for a name that is not an action. Each run is logged
     as ``action.run`` with its ids and outcome, never its values.
     """
-    action = ACTIONS.get(name)
-    if action is None:
-        raise ValidationError("unknown_action", f"No khai.op action {name}", {"action": name})
-    level = logging.DEBUG if name in QUIET_ACTIONS else logging.INFO
-    facts = {
-        "action": name,
-        "owner": owner,
-        "plan_id": values.get("plan_id"),
-        "idempotency_key": values.get("idempotency_key"),
-    }
-    started = time.monotonic()
-    try:
-        result = _run(action, config_path, owner, values, compute=compute, model_store=model_store)
-    except KhaiError as error:
-        log_event(
-            _LOGGER,
-            "action.run",
-            level=level,
-            **facts,
-            duration_ms=elapsed_ms(started),
-            error_code=error.info.code,
-        )
-        raise
-    shown = {key: result[key] for key in RESULT_FIELDS if isinstance(result, Mapping) and key in result}
-    log_event(_LOGGER, "action.run", level=level, **{**facts, **shown}, duration_ms=elapsed_ms(started))
-    return result
+    with observe(
+        telemetry,
+        "cv.action",
+        component="cv_service",
+        category="deft",
+        attributes={"operation": name},
+        plan_id=values.get("plan_id"),
+        session_id=owner,
+    ) as observation:
+        action = ACTIONS.get(name)
+        if action is None:
+            raise ValidationError("unknown_action", f"No khai.op action {name}", {"action": name})
+        level = logging.DEBUG if name in QUIET_ACTIONS else logging.INFO
+        facts = {
+            "action": name,
+            "owner": owner,
+            "plan_id": values.get("plan_id"),
+            "idempotency_key": values.get("idempotency_key"),
+        }
+        started = time.monotonic()
+        try:
+            result = _run(
+                action,
+                config_path,
+                owner,
+                values,
+                compute=compute,
+                model_store=model_store,
+                telemetry=telemetry,
+            )
+        except KhaiError as error:
+            log_event(
+                _LOGGER,
+                "action.run",
+                level=level,
+                **facts,
+                duration_ms=elapsed_ms(started),
+                error_code=error.info.code,
+            )
+            raise
+        if isinstance(result, Mapping):
+            if isinstance(result.get("status"), str):
+                observation.attributes["status"] = result["status"]
+            if isinstance(result.get("candidates"), (list, tuple)):
+                observation.measurements["candidate_count"] = len(result["candidates"])
+        shown = {key: result[key] for key in RESULT_FIELDS if isinstance(result, Mapping) and key in result}
+        log_event(_LOGGER, "action.run", level=level, **{**facts, **shown}, duration_ms=elapsed_ms(started))
+        return result
 
 
 def _run(action: Action, config_path: Path, owner: str, values: Mapping[str, Any], **providers: Any) -> Any:

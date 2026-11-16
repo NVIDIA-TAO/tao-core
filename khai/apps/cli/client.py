@@ -48,6 +48,20 @@ class GatewayClient:
         """Release the underlying connection pool."""
         self._http.close()
 
+    def telemetry_status(self) -> dict[str, Any]:
+        """Read collector health and retained coverage on the gateway."""
+        return self._request("GET", "/v1/telemetry/status")
+
+    def telemetry_events(self, *, filters: dict[str, str] | None = None, **options: Any) -> dict[str, Any]:
+        """Page through one stable, scoped occurrence-time selection."""
+        params = {key: value for key, value in options.items() if value is not None}
+        params["filters"] = json.dumps(filters or {})
+        return self._request("GET", "/v1/telemetry/events", params=params)
+
+    def telemetry_delete(self, selection: dict[str, Any]) -> dict[str, Any]:
+        """Delete only a confirmed snapshot from the telemetry database."""
+        return self._request("POST", "/v1/telemetry/delete", json=selection)
+
     def get_user(self) -> dict[str, Any]:
         return self._request("GET", "/v1/user")
 

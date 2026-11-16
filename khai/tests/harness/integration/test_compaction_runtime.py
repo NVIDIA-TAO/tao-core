@@ -9,6 +9,7 @@ installed; the harness production package does not import a concrete provider.
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,14 +18,18 @@ from khai.core.contracts.invocations import AgentPhase
 from khai.core.contracts.llm import (
     AgentModelConfig,
     FinishReason,
+    LLMRequest,
     LLMTurn,
+    Message,
     ModelCapabilities,
     ModelRef,
     Role,
+    TokenUsage,
 )
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.tools import ToolCall, ToolDefinition
 from khai.core.errors import ConflictError, ProviderError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.cv_agent import (
     CV_TASK_NAME,
     CvAgent,
@@ -103,7 +108,7 @@ def _builder(bindings=(), *, estimated=False):
     )
 
 
-async def _open(path, model, *, bindings=(), policy=None, estimated=False):
+async def _open(path, model, *, bindings=(), policy=None, estimated=False, telemetry=None):
     store = await sqlite.SQLiteAgentStore.open(
         sqlite.SQLiteStoreConfig(path=path, scope=SCOPE, gateway=GATEWAY, busy_timeout_seconds=5)
     )
@@ -118,10 +123,10 @@ async def _open(path, model, *, bindings=(), policy=None, estimated=False):
         SessionBinding(scope=SCOPE, gateway=GATEWAY),
     )
     await sessions.create("session")
-    agent = IntakeAgent(
-        _definition(tools=bindings, policy=policy), model, _builder(bindings, estimated=estimated)
-    )
-    return store, sessions, ChatService(sessions, store.coordinator, agent)
+    builder = _builder(bindings, estimated=estimated)
+    builder.telemetry = telemetry
+    agent = IntakeAgent(_definition(tools=bindings, policy=policy), model, builder)
+    return store, sessions, ChatService(sessions, store.coordinator, agent, telemetry=telemetry)
 
 
 async def _turn(chat, text="continue"):
@@ -545,5 +550,191 @@ def test_internal_checkpoint_failure_bypasses_tool_error_normalization(tmp_path)
         assert parent.checkpoint.pending_calls[0].name == "cv_agent"
         assert not parent.is_terminal
         await chat.close()
+
+    asyncio.run(scenario())
+
+
+class UsageModel(Model):
+    """Scripted provider that publishes the production provider's measured-usage event contract."""
+
+    def __init__(self, recorder, respond):
+        super().__init__(respond)
+        self.recorder = recorder
+
+    async def generate(self, request):
+        with observe(
+            self.recorder, "llm.call", component="model_provider", category="llm",
+            attributes={"model_request_id": request.request_id},
+        ) as observation:
+            observation.measurements.update(input_tokens=None, output_tokens=None)
+            turn = await super().generate(request)
+            observation.measurements.update(
+                input_tokens=turn.usage.input_tokens, output_tokens=turn.usage.output_tokens,
+                cached_input_tokens=turn.usage.cached_input_tokens,
+                reasoning_output_tokens=turn.usage.reasoning_output_tokens,
+            )
+            return turn
+
+
+def test_turn_telemetry_totals_include_tool_iterations_delegation_and_compaction(tmp_path):
+    async def scenario():
+        events = []
+        recorder = TelemetryRecorder(SimpleNamespace(emit=events.append), SCOPE)
+        rounds = 0
+        delegated = 0
+        summaries = 0
+
+        async def inspect(arguments, context):
+            nonlocal delegated
+            delegated += 1
+            request = LLMRequest(
+                request_id=f"delegated-{delegated}", model=MODEL,
+                messages=(
+                    Message(role=Role.SYSTEM, content="delegated"),
+                    Message(role=Role.USER, content="inspect"),
+                ),
+            )
+            await asyncio.create_task(model.generate(request))
+            return {"evidence_id": f"source-{delegated}", "content": "z" * 3_000}
+
+        async def respond(request):
+            nonlocal rounds, summaries
+            instructions = request.messages[0].content
+            if instructions == SUMMARIZER_INSTRUCTIONS:
+                summaries += 1
+                return LLMTurn(
+                    text="Inspected sources; retain evidence references.",
+                    finish_reason=FinishReason.END_TURN,
+                    usage=TokenUsage(input_tokens=40, output_tokens=4),
+                )
+            if instructions == "delegated":
+                return LLMTurn(
+                    text="found", finish_reason=FinishReason.END_TURN,
+                    usage=TokenUsage(input_tokens=3, output_tokens=1),
+                )
+            rounds += 1
+            usage = TokenUsage(
+                input_tokens=10, output_tokens=5, cached_input_tokens=2, reasoning_output_tokens=1
+            )
+            if rounds <= 6:
+                return LLMTurn(
+                    text="", finish_reason=FinishReason.TOOL_USE,
+                    tool_calls=(ToolCall(call_id=f"call-{rounds}", name="inspect", arguments={}),),
+                    usage=usage,
+                )
+            return LLMTurn(text="done", finish_reason=FinishReason.END_TURN, usage=usage)
+
+        model = UsageModel(recorder, respond)
+        _, _, chat = await _open(
+            tmp_path / "turn-usage.db", model, bindings=(_binding(inspect),), telemetry=recorder,
+            policy=CompactionPolicy(trigger_ratio=0.65, target_ratio=0.45, max_output_tokens=200),
+        )
+        try:
+            await _turn(chat)
+        finally:
+            await chat.close()
+        assert rounds == 7 and delegated == 6 and summaries > 0
+        completed = [event for event in events if event.event_name == "turn.completed"]
+        calls = [event for event in events if event.event_name == "llm.call"]
+        assert len(completed) == 1 and len(calls) == rounds + delegated + summaries
+        event = completed[0]
+        assert event.measurements["input_tokens"] == 10 * rounds + 3 * delegated + 40 * summaries
+        assert event.measurements["output_tokens"] == 5 * rounds + delegated + 4 * summaries
+        assert event.measurements["llm_calls"] == len(calls)
+        assert event.attributes["usage_complete"] is True
+        assert all(
+            call.session_id == event.session_id and call.request_id == event.request_id for call in calls
+        )
+        assert recorder.failed_events == 0
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_chat_turns_report_their_own_usage(tmp_path):
+    async def scenario():
+        events = []
+        recorder = TelemetryRecorder(SimpleNamespace(emit=events.append), SCOPE)
+        release = asyncio.Event()
+        entered = 0
+
+        async def respond(request):
+            nonlocal entered
+            entered += 1
+            if entered == 2:
+                release.set()
+            await release.wait()
+            tokens = int(request.messages[-1].content)
+            return LLMTurn(
+                text="done", finish_reason=FinishReason.END_TURN,
+                usage=TokenUsage(input_tokens=tokens, output_tokens=2),
+            )
+
+        _, sessions, chat = await _open(
+            tmp_path / "concurrent.db", UsageModel(recorder, respond), telemetry=recorder
+        )
+        await sessions.create("second")
+        try:
+            first = await chat.start_turn("session", "7")
+            second = await chat.start_turn("second", "70")
+            await asyncio.gather(first.result(), second.result())
+        finally:
+            await chat.close()
+        turns = {event.session_id: event for event in events if event.event_name == "turn.completed"}
+        assert turns["session"].measurements["input_tokens"] == 7
+        assert turns["second"].measurements["input_tokens"] == 70
+        assert all(event.measurements["llm_calls"] == 1 for event in turns.values())
+        assert recorder.failed_events == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_failed_or_cancelled_turn_exposes_known_usage_and_missing_call_counts(tmp_path, cancel):
+    async def scenario():
+        events = []
+        recorder = TelemetryRecorder(SimpleNamespace(emit=events.append), SCOPE)
+        entered = asyncio.Event()
+        rounds = 0
+
+        async def inspect(arguments, context):
+            return {"found": True}
+
+        async def respond(request):
+            nonlocal rounds
+            rounds += 1
+            if rounds == 1:
+                return LLMTurn(
+                    text="", finish_reason=FinishReason.TOOL_USE,
+                    tool_calls=(ToolCall(call_id="one", name="inspect", arguments={}),),
+                    usage=TokenUsage(input_tokens=11, output_tokens=3),
+                )
+            entered.set()
+            if cancel:
+                await asyncio.Event().wait()
+            raise ProviderError("provider_timeout", "Provider unavailable")
+
+        _, _, chat = await _open(
+            tmp_path / "failed.db", UsageModel(recorder, respond),
+            bindings=(_binding(inspect),), telemetry=recorder,
+        )
+        try:
+            pending = await chat.start_turn("session", "inspect")
+            await entered.wait()
+            if cancel:
+                await chat.close()
+            with pytest.raises(asyncio.CancelledError if cancel else ProviderError):
+                await pending.result()
+        finally:
+            await chat.close()
+        event = next(event for event in events if event.event_name == "turn.completed")
+        assert event.outcome == ("cancelled" if cancel else "failure")
+        assert event.measurements["llm_calls"] == 2
+        assert event.measurements["input_tokens"] is None and event.measurements["output_tokens"] is None
+        assert event.measurements["known_input_tokens"] == 11
+        assert event.measurements["known_output_tokens"] == 3
+        assert event.measurements["llm_calls_missing_input_tokens"] == 1
+        assert event.measurements["llm_calls_missing_output_tokens"] == 1
+        assert event.attributes["usage_complete"] is False
+        assert recorder.failed_events == 0
 
     asyncio.run(scenario())

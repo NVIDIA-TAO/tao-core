@@ -18,6 +18,7 @@ from khai.core.contracts.llm import FinishReason, LLMRequest, Message, Role, pen
 from khai.core.contracts.sessions import ConversationMessage
 from khai.core.errors import BudgetExceeded, ProviderError
 from khai.core.interfaces.llm import LLMPort
+from khai.core.telemetry import observe
 from khai.harness.context.summaries import (
     ContextSummary,
     SummaryKind,
@@ -111,93 +112,116 @@ class ContextCompactor:
         The callback persists full original history and summary together. Counters,
         content-free diagnostics and all summary calls stay within the run deadline.
         """
-        policy = context.definition.compaction
-        if policy is None:
-            return context
-        builder = self._builder
-        budget = builder.input_budget(context.definition)
-        used = await self._measure(context)
-        if used <= int(policy.trigger_ratio * budget):
-            return context
-        for kind in (SummaryKind.HISTORY, SummaryKind.EXCHANGE):
-            while self.calls < policy.max_summary_calls:
-                candidate = await self._candidate(context, kind)
-                if candidate is None:
-                    break
-                request, stop = candidate
-                self.calls += 1
-                await checkpoint(context)  # Record attempted summary work before the provider call.
-                started = time.monotonic()
-                try:
-                    turn = await asyncio.wait_for(self._llm.generate(request), policy.timeout_seconds)
-                except asyncio.TimeoutError:
-                    raise ProviderError(
-                        "compaction_timeout", "Context summarization timed out"
-                    ) from None
-                if (
-                    turn.finish_reason is not FinishReason.END_TURN
-                    or turn.tool_calls
-                    or not turn.text.strip()
-                ):
-                    raise ProviderError(
-                        "invalid_context_summary", "Summarizer returned no complete summary"
+        with observe(
+            self._builder.telemetry,
+            "context.compaction",
+            component="context_compactor",
+            category="context",
+            attributes={"purpose": "compaction"},
+            invocation_id=context.invocation_id,
+        ) as observation:
+            policy = context.definition.compaction
+            if policy is None:
+                observation.outcome = "skipped"
+                return context
+            builder = self._builder
+            budget = builder.input_budget(context.definition)
+            used = await self._measure(context)
+            observation.measurements.update(input_tokens_before=used, input_budget_tokens=budget)
+            if used <= int(policy.trigger_ratio * budget):
+                observation.outcome = "skipped"
+                return context
+            for kind in (SummaryKind.HISTORY, SummaryKind.EXCHANGE):
+                while self.calls < policy.max_summary_calls:
+                    candidate = await self._candidate(context, kind)
+                    if candidate is None:
+                        break
+                    request, stop = candidate
+                    self.calls += 1
+                    await checkpoint(context)  # Record attempted summary work before the provider call.
+                    started = time.monotonic()
+                    try:
+                        turn = await asyncio.wait_for(self._llm.generate(request), policy.timeout_seconds)
+                    except asyncio.TimeoutError:
+                        raise ProviderError("compaction_timeout", "Context summarization timed out") from None
+                    if (
+                        turn.finish_reason is not FinishReason.END_TURN
+                        or turn.tool_calls
+                        or not turn.text.strip()
+                    ):
+                        raise ProviderError(
+                            "invalid_context_summary", "Summarizer returned no complete summary"
+                        )
+                    # Input framing is not completion tokenization. Enforce the explicit
+                    # provider output cap and validate reported usage when available;
+                    # independently count the complete subsequent model request below.
+                    output_tokens = turn.usage.output_tokens
+                    if output_tokens is not None and output_tokens > policy.max_output_tokens:
+                        raise BudgetExceeded("summary_output_exceeded", "Summary exceeds its output budget")
+                    source = context.history if kind is SummaryKind.HISTORY else context.exchange
+                    summary = ContextSummary(
+                        session=context.session,
+                        agent=context.definition.ref,
+                        config_fingerprint=context.definition.fingerprint(builder.dispatcher),
+                        model=context.definition.model.model,
+                        source_kind=kind,
+                        invocation_id=context.invocation_id if kind is SummaryKind.EXCHANGE else None,
+                        source_count=stop,
+                        source_digest=digest_messages(source[:stop]),
+                        text=turn.text,
+                        source_message_ids=tuple(m.message_id for m in source[:stop])
+                        if kind is SummaryKind.HISTORY
+                        else (),
                     )
-                # Input framing is not completion tokenization. Enforce the explicit
-                # provider output cap and validate reported usage when available;
-                # independently count the complete subsequent model request below.
-                output_tokens = turn.usage.output_tokens
-                if output_tokens is not None and output_tokens > policy.max_output_tokens:
-                    raise BudgetExceeded("summary_output_exceeded", "Summary exceeds its output budget")
-                source = context.history if kind is SummaryKind.HISTORY else context.exchange
-                summary = ContextSummary(
-                    session=context.session,
-                    agent=context.definition.ref,
-                    config_fingerprint=context.definition.fingerprint(builder.dispatcher),
-                    model=context.definition.model.model,
-                    source_kind=kind,
-                    invocation_id=context.invocation_id if kind is SummaryKind.EXCHANGE else None,
-                    source_count=stop,
-                    source_digest=digest_messages(source[:stop]),
-                    text=turn.text,
-                    source_message_ids=tuple(m.message_id for m in source[:stop])
-                    if kind is SummaryKind.HISTORY
-                    else (),
-                )
-                updated = replace(
-                    context,
-                    **{
-                        "history_summary" if kind is SummaryKind.HISTORY else "exchange_summary": summary
-                    },
-                )
-                after = await self._measure(updated)
-                if after >= used:
-                    raise BudgetExceeded(
-                        "compaction_not_reducing", "Summary did not reduce context size"
+                    updated = replace(
+                        context,
+                        **{"history_summary" if kind is SummaryKind.HISTORY else "exchange_summary": summary},
                     )
-                await checkpoint(updated)
-                log_event(
-                    _LOGGER,
-                    "context.compacted",
-                    source_kind=kind.value,
-                    source_count=stop,
-                    input_tokens_before=used,
-                    input_tokens_after=after,
-                    token_count_mode=builder.token_count_mode,
-                    summary_calls=self.calls,
-                    duration_ms=round((time.monotonic() - started) * 1000),
-                    summary_input_tokens=turn.usage.input_tokens,
-                    summary_output_tokens=turn.usage.output_tokens,
+                    after = await self._measure(updated)
+                    if after >= used:
+                        raise BudgetExceeded("compaction_not_reducing", "Summary did not reduce context size")
+                    await checkpoint(updated)
+                    log_event(
+                        _LOGGER,
+                        "context.compacted",
+                        source_kind=kind.value,
+                        source_count=stop,
+                        input_tokens_before=used,
+                        input_tokens_after=after,
+                        token_count_mode=builder.token_count_mode,
+                        summary_calls=self.calls,
+                        duration_ms=round((time.monotonic() - started) * 1000),
+                        summary_input_tokens=turn.usage.input_tokens,
+                        summary_output_tokens=turn.usage.output_tokens,
+                    )
+                    if builder.telemetry is not None:
+                        builder.telemetry.record(
+                            "context.summary_committed",
+                            component="context_compactor",
+                            category="context",
+                            outcome="success",
+                            attributes={
+                                "source_kind": kind.value,
+                                "token_count_mode": builder.token_count_mode,
+                            },
+                            measurements={
+                                "source_count": stop,
+                                "input_tokens_before": used,
+                                "input_tokens_after": after,
+                                "summary_calls": self.calls,
+                            },
+                            invocation_id=context.invocation_id,
+                        )
+                    context, used = updated, after
+                    if used <= int(policy.target_ratio * budget):
+                        return context
+            if used > budget:
+                raise BudgetExceeded(
+                    "context_budget_exceeded",
+                    "Protected context cannot fit after bounded compaction",
+                    {"input_tokens": used, "max_input_tokens": budget},
                 )
-                context, used = updated, after
-                if used <= int(policy.target_ratio * budget):
-                    return context
-        if used > budget:
-            raise BudgetExceeded(
-                "context_budget_exceeded",
-                "Protected context cannot fit after bounded compaction",
-                {"input_tokens": used, "max_input_tokens": budget},
-            )
-        return context
+            return context
 
     async def _measure(self, context: ContextInput) -> int:
         return await asyncio.to_thread(lambda: self._builder.count(self._builder.unpacked(context)))

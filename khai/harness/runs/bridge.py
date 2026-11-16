@@ -24,6 +24,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from khai.core.cv.container import ExecutionPort, JobState, JobStatus
 from khai.core.errors import ConflictError, KhaiError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.cv.extract import StepReport
 from khai.harness.cv.loop.records import Stage, StageStatus, StepRecord, StepStatus
 from khai.harness.cv.loop.store import LoopStore
@@ -68,7 +69,9 @@ class StageRunner:
         store: LoopStore,
         backends: Mapping[Gear, ExecutionPort],
         stages: Mapping[Gear, tuple[Step, ...]],
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
+        self._telemetry = telemetry
         self._store = store
         self._backends = backends
         self._stages = stages
@@ -96,13 +99,21 @@ class StageRunner:
 
     def drain(self, stage: Stage) -> StageStatus:
         """Stop the stage: submit nothing more, cancel what is in flight; CANCELLED once nothing is."""
-        in_flight = False
-        for record, step in self._pairs(stage):
-            if record.status is StepStatus.PENDING:
-                self._save(replace(record, status=StepStatus.CANCELLED))
-            elif record.status in (StepStatus.SUBMITTING, StepStatus.SUBMITTED):
-                in_flight = self._cancel(record, step) or in_flight
-        return StageStatus.RUNNING if in_flight else StageStatus.CANCELLED
+        with observe(
+            self._telemetry,
+            "deft.stop_request",
+            component="run_control_bridge",
+            category="deft",
+            plan_id=stage.plan_id,
+            attributes={"gear": stage.gear.value, "attempt": stage.attempt},
+        ):
+            in_flight = False
+            for record, step in self._pairs(stage):
+                if record.status is StepStatus.PENDING:
+                    self._save(replace(record, status=StepStatus.CANCELLED))
+                elif record.status in (StepStatus.SUBMITTING, StepStatus.SUBMITTED):
+                    in_flight = self._cancel(record, step) or in_flight
+            return StageStatus.RUNNING if in_flight else StageStatus.CANCELLED
 
     def pending_decision(self, stage: Stage) -> Mapping[str, Any] | None:
         """The decision a job of the stage is parked on, or None."""
@@ -225,6 +236,17 @@ class StageRunner:
     def _save(self, record: StepRecord) -> StepRecord:
         with self._store.transaction():
             self._store.update_step(record)
+        if self._telemetry is not None:
+            self._telemetry.record(
+                "deft.step_state",
+                component="run_control_bridge",
+                category="deft",
+                outcome=record.status.value,
+                plan_id=record.plan_id,
+                job_id=record.job_id,
+                attributes={"gear": record.gear.value, "attempt": record.attempt, "step_id": record.name},
+                measurements={"execution_seconds": record.gpu_seconds if record.status.terminal else None},
+            )
         return record
 
 

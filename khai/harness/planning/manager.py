@@ -35,6 +35,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from khai.core.errors import ConflictError, KhaiError, NotFoundError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.logs import bind, log_event
 from khai.harness.planning.ports import PlanBackend
 from khai.harness.projects.supervisor import PlanExecutor
@@ -85,7 +86,9 @@ class PlanScheduler:
         backend: PlanBackend,
         executor: PlanExecutor,
         poll_seconds: float,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
+        self._telemetry = telemetry
         self._backend = backend
         self._executor = executor
         self._poll_seconds = poll_seconds
@@ -113,26 +116,27 @@ class PlanScheduler:
 
     def step(self) -> None:
         """One round: report, then submit (see the module docstring)."""
-        plans = self._backend.queue()
-        for item in plans["to_report"]:
-            if item["event"] == "ended" and self._executor.busy(item["plan_id"]):
-                continue  # the plan supervisor's last report is stored when its run ends
-            self._report(item)
-        for plan in plans["commands"]:
-            if self._executor.handle_commands(plan):
-                log_event(
-                    _LOGGER, "plan.commands_handed", plan_id=plan["plan_id"], session_id=plan["owner"]
-                )
-        waiting = [
-            plan
-            for plan in plans["executing"]
-            if not plan["leased"] and not self._executor.executing(plan["plan_id"])
-        ]
-        for plan in [*waiting, *plans["queued"]]:
-            if self._executor.free_slots <= 0:
-                return
-            if self._executor.submit(plan):
-                log_event(_LOGGER, "plan.submitted", plan_id=plan["plan_id"], session_id=plan["owner"])
+        with observe(self._telemetry, "plan.scheduler_tick", component="plan_scheduler", category="planning"):
+            plans = self._backend.queue()
+            for item in plans["to_report"]:
+                if item["event"] == "ended" and self._executor.busy(item["plan_id"]):
+                    continue  # the plan supervisor's last report is stored when its run ends
+                self._report(item)
+            for plan in plans["commands"]:
+                if self._executor.handle_commands(plan):
+                    log_event(
+                        _LOGGER, "plan.commands_handed", plan_id=plan["plan_id"], session_id=plan["owner"]
+                    )
+            waiting = [
+                plan
+                for plan in plans["executing"]
+                if not plan["leased"] and not self._executor.executing(plan["plan_id"])
+            ]
+            for plan in [*waiting, *plans["queued"]]:
+                if self._executor.free_slots <= 0:
+                    return
+                if self._executor.submit(plan):
+                    log_event(_LOGGER, "plan.submitted", plan_id=plan["plan_id"], session_id=plan["owner"])
 
     def _run(self) -> None:
         while not self._stop.is_set():

@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from typing import Any
 
 from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import KhaiError, NotFoundError, ValidationError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.core.validation import validate_json
 from khai.harness.agents.definitions import ToolRef
 from khai.harness.context.checkpoints import CheckpointPersistenceError
@@ -90,8 +92,9 @@ class ToolDispatcher:
     retrying the identical call after an unknown outcome cannot repeat the effect.
     """
 
-    def __init__(self, registry: ToolRegistry) -> None:
+    def __init__(self, registry: ToolRegistry, telemetry: TelemetryRecorder | None = None) -> None:
         self._registry = registry
+        self._telemetry = telemetry
 
     @property
     def registry(self) -> ToolRegistry:
@@ -163,7 +166,24 @@ class ToolDispatcher:
         as ``tool.call`` with its duration and outcome, never its arguments or result.
         """
         started = time.monotonic()
-        result = await self._invoke(call, context)
+        with observe(
+            self._telemetry,
+            "tool.call",
+            component="tool_dispatcher",
+            category="tool",
+            attributes={
+                "tool_name": call.name if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call.name) else "invalid"
+            },
+            tool_call_id=hashlib.sha256(call.call_id.encode()).hexdigest(),
+            invocation_id=context.tool_context.invocation_id,
+            session_id=context.tool_context.session.session_id if context.tool_context.session else None,
+        ) as observation:
+            result = await self._invoke(call, context)
+            observation.outcome = "success" if result.ok else "failure"
+            if result.failure is not None:
+                observation.attributes["failure_kind"] = result.failure.kind.value
+                if result.failure.details.get("outcome") == "unknown":
+                    observation.outcome = "unknown"
         failure = result.failure
         details = failure.details if failure is not None else {}
         error = details.get("error")

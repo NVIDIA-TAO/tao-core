@@ -37,6 +37,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, TypeVar
 
 from khai.core.errors import KhaiError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.agent_tasks import AgentTask, AgentTasks, DefaultAnswers
 from khai.harness.logs import bind, log_event
 from khai.harness.planning.ports import PlanAgent, PlanBackend
@@ -58,7 +59,9 @@ class PlanExecutor:
         poll_seconds: float,
         max_plans: int,
         tasks: AgentTasks | None = None,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
+        self._telemetry = telemetry
         self.executor_id = f"executor-{uuid.uuid4().hex[:12]}"
         self._backend = backend
         self._agent = agent
@@ -188,10 +191,18 @@ class PlanExecutor:
     async def _execute(self, plan: dict[str, Any]) -> None:
         """Execute ``plan`` until it ends, logged as ``plan.execution_started`` and
         ``plan.execution_ended`` with the plan's ids."""
-        with bind(session_id=plan["owner"], plan_id=plan["plan_id"]):
-            log_event(_LOGGER, "plan.execution_started", executor=self.executor_id)
-            await self._drive(plan)
-            log_event(_LOGGER, "plan.execution_ended", executor=self.executor_id)
+        with observe(
+            self._telemetry,
+            "plan.execution",
+            component="project_supervisor",
+            category="planning",
+            plan_id=plan["plan_id"],
+            session_id=plan["owner"],
+        ):
+            with bind(session_id=plan["owner"], plan_id=plan["plan_id"]):
+                log_event(_LOGGER, "plan.execution_started", executor=self.executor_id)
+                await self._drive(plan)
+                log_event(_LOGGER, "plan.execution_ended", executor=self.executor_id)
 
     async def _drive(self, plan: dict[str, Any]) -> None:
         owner, plan_id = plan["owner"], plan["plan_id"]
@@ -221,39 +232,45 @@ class PlanExecutor:
                 if not await self._supervise(owner, plan_id, pending[0]):
                     return
 
-    async def _supervise(
-        self, owner: str, plan_id: str, command: Mapping[str, Any] | None = None
-    ) -> bool:
+    async def _supervise(self, owner: str, plan_id: str, command: Mapping[str, Any] | None = None) -> bool:
         """Run the plan agent for a plan command, or for a decision; True when it reported."""
-        log_event(
-            _LOGGER,
+        with observe(
+            self._telemetry,
             "plan.supervise",
+            component="project_supervisor",
+            category="planning",
             plan_id=plan_id,
-            wake="decide" if command is None else "command",
-            command_id=None if command is None else command["command_id"],
-            kind=None if command is None else command["kind"],
-        )
-        earlier = await self._call(self._backend.runs, owner, plan_id, EARLIER_REPORTS)
-        hosted = self._host is not None and hasattr(self._host, "supervise_agent")
-        if hosted:
-            assert self._chat_loop is not None
-            future = asyncio.run_coroutine_threadsafe(
-                self._host.supervise_agent(owner, self._agent, plan_id, command, earlier),
-                self._chat_loop,
+            session_id=owner,
+        ):
+            log_event(
+                _LOGGER,
+                "plan.supervise",
+                plan_id=plan_id,
+                wake="decide" if command is None else "command",
+                command_id=None if command is None else command["command_id"],
+                kind=None if command is None else command["kind"],
             )
-            run = await asyncio.wrap_future(future)
-        else:
-            run = await self._agent.supervise(owner, plan_id, command, earlier)
-        if run.report:
-            record = {"agent": self._agent.name, "report": run.report}
-            if command is not None:
-                record["command_id"] = command["command_id"]
-            await self._call(self._backend.record_run, owner, plan_id, record)
-        if not hosted:
-            await self._store_history(owner, run)
-        if run.error is not None:
-            _LOGGER.warning("plan agent for plan %s failed: %s", plan_id, run.error.info.message)
-        return bool(run.report)
+            earlier = await self._call(self._backend.runs, owner, plan_id, EARLIER_REPORTS)
+            hosted = self._host is not None and hasattr(self._host, "supervise_agent")
+            if hosted:
+                assert self._chat_loop is not None
+                future = asyncio.run_coroutine_threadsafe(
+                    self._host.supervise_agent(owner, self._agent, plan_id, command, earlier),
+                    self._chat_loop,
+                )
+                run = await asyncio.wrap_future(future)
+            else:
+                run = await self._agent.supervise(owner, plan_id, command, earlier)
+            if run.report:
+                record = {"agent": self._agent.name, "report": run.report}
+                if command is not None:
+                    record["command_id"] = command["command_id"]
+                await self._call(self._backend.record_run, owner, plan_id, record)
+            if not hosted:
+                await self._store_history(owner, run)
+            if run.error is not None:
+                _LOGGER.warning("plan agent for plan %s failed: %s", plan_id, run.error.info.message)
+            return bool(run.report)
 
     async def _store_history(self, owner: str, run: Any) -> None:
         """Store the run's private history on the chat thread; a failure is only logged."""

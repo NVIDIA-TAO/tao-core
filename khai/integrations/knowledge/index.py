@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from khai.core.contracts.knowledge_collections import SnapshotKey
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import CapabilityError, ValidationError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.integrations.knowledge.store import canonical
 
 
@@ -63,7 +64,8 @@ class SQLiteHybridIndex:
     well as its candidates. Vector/query inputs are normalized only for cosine.
     """
 
-    def __init__(self, scope: AccessScope) -> None:
+    def __init__(self, scope: AccessScope, telemetry: TelemetryRecorder | None = None) -> None:
+        self._telemetry = telemetry
         self._scope = scope
 
     def table(self, key: SnapshotKey) -> str:
@@ -141,40 +143,48 @@ class SQLiteHybridIndex:
         limit: int,
     ) -> tuple[int, ...]:
         """Rank eligible records only; refuse oversize inputs before this bounded operation."""
-        terms = _terms(text)
-        keys = {row["id"]: row["ref"] for row in rows}
-        lexical_positions = {}
-        if terms is not None:
-            for snapshot in snapshots:
-                table = self.table(snapshot)
-                found = connection.execute(
-                    f"SELECT r.id FROM {table} JOIN rag_records r ON r.id={table}.rowid "
-                    f"WHERE {table} MATCH ? AND {where} AND r.snapshot_key=? "
-                    f"ORDER BY bm25({table}),r.ref LIMIT ?",
-                    (terms, *parameters, canonical(snapshot), candidate_limit),
-                ).fetchall()
-                for position, row in enumerate(found, 1):
-                    lexical_positions[row[0]] = position
-        # BM25 scores from different corpora are not compared directly. Merge by
-        # within-snapshot rank, breaking ties by the complete immutable reference.
-        lexical = sorted(
-            lexical_positions, key=lambda identifier: (lexical_positions[identifier], keys[identifier])
-        )[:candidate_limit]
-        for row in rows:
-            decode_vector(row["vector"], len(vector))
-        # Scalar sqlite-vec search applies every SQL scope/version/metadata filter
-        # before ordering and limiting. No global KNN followed by post-filtering.
-        found = connection.execute(
-            f"SELECT id FROM (SELECT r.id,r.ref,vec_distance_cosine(r.vector,?) AS distance "
-            f"FROM rag_records r WHERE {where}) WHERE distance < ? "
-            "ORDER BY distance,ref LIMIT ?",
-            (vector_blob(vector), *parameters, 1.0 - minimum_cosine, candidate_limit),
-        ).fetchall()
-        dense = [row[0] for row in found]
-        fused: dict[int, float] = {}
-        for ranking in (lexical, dense):
-            for position, identifier in enumerate(ranking, 1):
-                fused[identifier] = fused.get(identifier, 0.0) + 1.0 / (60 + position)
-        return tuple(
-            sorted(fused, key=lambda identifier: (-fused[identifier], keys[identifier]))[:limit]
-        )
+        with observe(
+            self._telemetry,
+            "knowledge.index_search",
+            component="search_index",
+            category="rag",
+            attributes={"backend": "sqlite-vec-fts5"},
+        ) as observation:
+            observation.measurements.update(
+                eligible_records=len(rows), candidate_limit=candidate_limit, requested_count=limit
+            )
+            terms = _terms(text)
+            keys = {row["id"]: row["ref"] for row in rows}
+            lexical_positions = {}
+            if terms is not None:
+                for snapshot in snapshots:
+                    table = self.table(snapshot)
+                    found = connection.execute(
+                        f"SELECT r.id FROM {table} JOIN rag_records r ON r.id={table}.rowid "
+                        f"WHERE {table} MATCH ? AND {where} AND r.snapshot_key=? "
+                        f"ORDER BY bm25({table}),r.ref LIMIT ?",
+                        (terms, *parameters, canonical(snapshot), candidate_limit),
+                    ).fetchall()
+                    for position, row in enumerate(found, 1):
+                        lexical_positions[row[0]] = position
+            # BM25 scores from different corpora are not compared directly. Merge by
+            # within-snapshot rank, breaking ties by the complete immutable reference.
+            lexical = sorted(
+                lexical_positions, key=lambda identifier: (lexical_positions[identifier], keys[identifier])
+            )[:candidate_limit]
+            for row in rows:
+                decode_vector(row["vector"], len(vector))
+            # Scalar sqlite-vec search applies every SQL scope/version/metadata filter
+            # before ordering and limiting. No global KNN followed by post-filtering.
+            found = connection.execute(
+                f"SELECT id FROM (SELECT r.id,r.ref,vec_distance_cosine(r.vector,?) AS distance "
+                f"FROM rag_records r WHERE {where}) WHERE distance < ? "
+                "ORDER BY distance,ref LIMIT ?",
+                (vector_blob(vector), *parameters, 1.0 - minimum_cosine, candidate_limit),
+            ).fetchall()
+            dense = [row[0] for row in found]
+            fused: dict[int, float] = {}
+            for ranking in (lexical, dense):
+                for position, identifier in enumerate(ranking, 1):
+                    fused[identifier] = fused.get(identifier, 0.0) + 1.0 / (60 + position)
+            return tuple(sorted(fused, key=lambda identifier: (-fused[identifier], keys[identifier]))[:limit])

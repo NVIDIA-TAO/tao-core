@@ -55,6 +55,7 @@ from khai.core.errors import (
     SchemaVersionError,
     ValidationError,
 )
+from khai.core.telemetry import TelemetryRecorder
 from khai.core.validation import require_non_empty, require_utc
 
 _SCHEMA_VERSION = 1
@@ -186,9 +187,10 @@ class SQLiteAgentStore:
     local partition binding; this provider does not implement user login/RBAC.
     """
 
-    def __init__(self, config: SQLiteStoreConfig) -> None:
+    def __init__(self, config: SQLiteStoreConfig, telemetry: TelemetryRecorder | None = None) -> None:
         from khai.integrations.storage.sqlite_retrieval import SQLiteKnowledge, SQLiteMemory
 
+        self.telemetry = telemetry
         self._config = config
         self.sessions = _Sessions(self)
         self.requests = _Requests(self)
@@ -199,11 +201,13 @@ class SQLiteAgentStore:
         self.knowledge = SQLiteKnowledge(self)
 
     @classmethod
-    async def open(cls, config: SQLiteStoreConfig) -> "SQLiteAgentStore":
+    async def open(
+        cls, config: SQLiteStoreConfig, telemetry: TelemetryRecorder | None = None
+    ) -> "SQLiteAgentStore":
         """Create/validate schema one explicitly, then return injected port views."""
         if not isinstance(config, SQLiteStoreConfig):
             raise ValidationError("invalid_sqlite_config", "Expected SQLiteStoreConfig")
-        store = cls(config)
+        store = cls(config, telemetry=telemetry)
         failure = None
         try:
             await asyncio.to_thread(store._initialize)

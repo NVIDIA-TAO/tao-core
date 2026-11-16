@@ -13,6 +13,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.apps.bootstrap.factory import Application, ApplicationFactory
 from khai.apps.config.app import DUMMY_USER_ID, AppConfig
 from khai.apps.config.database import DatabaseConfig
+from khai.apps.config.telemetry import TelemetrySettings
 
 
 def make_config(directory: Path) -> AppConfig:
@@ -20,6 +21,7 @@ def make_config(directory: Path) -> AppConfig:
         scope=AccessScope(user_id=DUMMY_USER_ID, workspace_id="ws"),
         gateway_agent=AgentRef(name="intake", version="1"),
         database=DatabaseConfig(path=directory / "khai.db"),
+        telemetry=TelemetrySettings(enabled=False),
     )
 
 

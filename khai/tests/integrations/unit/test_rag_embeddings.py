@@ -8,12 +8,15 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
 
 from khai.core.contracts.embeddings import EmbeddingPurpose, EmbeddingRequest, EmbeddingSpace
+from khai.core.contracts.scope import AccessScope
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.knowledge.embeddings import (
     EndpointEmbeddingConfig,
     EndpointEmbeddingProvider,
@@ -133,7 +136,7 @@ def test_endpoint_is_bounded_before_dispatch_and_during_read():
     "url",
     [
         "http://example/v1",
-        "https://user:secret@example/v1",
+        f"https://test-user:{uuid4().hex}@example.invalid/v1",
         "https://example/v1?key=secret",
         "file:///tmp/model",
     ],
@@ -348,3 +351,36 @@ def test_oversized_batch_rejected_before_endpoint_dispatch(monkeypatch):
     provider = EndpointEmbeddingProvider(endpoint())
     with pytest.raises(CapabilityError, match="batch exceeds"):
         asyncio.run(provider.embed(request(provider)))
+
+
+def test_embedding_telemetry_preserves_failure_and_never_records_content():
+    events = []
+    recorder = TelemetryRecorder(
+        SimpleNamespace(emit=events.append), AccessScope(user_id="u", workspace_id="w")
+    )
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200, json={"model": "mini", "data": [{"index": 0, "embedding": [1, 0]}]}
+                )
+            )
+        ) as client:
+            provider = EndpointEmbeddingProvider(endpoint(), client, telemetry=recorder)
+            await provider.embed(request(provider, texts=("PRIVATE_DOCUMENT",)))
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(503, text="PRIVATE_PROVIDER_BODY"))
+        ) as client:
+            provider = EndpointEmbeddingProvider(endpoint(), client, telemetry=recorder)
+            with pytest.raises(ProviderError):
+                await provider.embed(
+                    request(provider, texts=("PRIVATE_QUERY",), purpose=EmbeddingPurpose.QUERY)
+                )
+
+    asyncio.run(scenario())
+    assert recorder.failed_events == 0 and len(events) == 2
+    assert events[0].measurements["input_count"] == events[0].measurements["vector_count"] == 1
+    assert events[1].outcome == "error" and events[1].attributes["purpose"] == "query"
+    assert "vector_count" not in events[1].measurements
+    assert "PRIVATE_" not in json.dumps([event.to_dict() for event in events])

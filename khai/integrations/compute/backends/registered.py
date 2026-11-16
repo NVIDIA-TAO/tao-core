@@ -20,6 +20,7 @@ from typing import Any
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
+from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.backends._base import TransportComputePlugin
 from khai.integrations.compute.connections import HostWorkerListener
 from khai.integrations.compute.controller import ComputeController
@@ -74,7 +75,10 @@ class RegisteredComputePlugin(TransportComputePlugin):
 
 
 def registered_controller(
-    listener: HostWorkerListener, registration: WorkerRegistration, journals: Path
+    listener: HostWorkerListener,
+    registration: WorkerRegistration,
+    journals: Path,
+    telemetry: TelemetryRecorder | None = None,
 ) -> ComputeController:
     """A ComputeController for one worker registered with ``listener``: its plugin, and the Job and
     Project journals in ``journals`` (``jobs.sqlite``, ``projects.sqlite``; the folder is created).
@@ -88,6 +92,7 @@ def registered_controller(
         plugins={registration.target_id: plugin},
         journal=JobJournal(journals / "jobs.sqlite"),
         projects=ProjectJournal(journals / "projects.sqlite"),
+        telemetry=telemetry,
     )
 
 
@@ -139,6 +144,8 @@ class RegisteredCompute:
         timings: ComputeTimings = ComputeTimings(),
         uploads: ObjectMoves | None = None,
         downloads: ObjectMoves | None = None,
+        *,
+        telemetry: TelemetryRecorder | None = None,
     ) -> "RegisteredCompute":
         """The controller of ``worker_id`` (any worker when None) once it registers with ``listener``
         within ``timings.worker_wait_seconds``; its journals in ``journals``."""
@@ -155,7 +162,7 @@ class RegisteredCompute:
                 raise ProviderError(
                     "compute_worker_unavailable", f"No {worker} registered within {wait:g} s", retryable=True
                 ) from None
-            return await asyncio.to_thread(registered_controller, listener, registration, journals)
+            return await asyncio.to_thread(registered_controller, listener, registration, journals, telemetry)
 
         return cls(connect, timings, uploads, downloads)
 

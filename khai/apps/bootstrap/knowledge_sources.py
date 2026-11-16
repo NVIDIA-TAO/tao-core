@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.telemetry import TelemetryRecorder, observe
 
 if TYPE_CHECKING:
     from khai.integrations.knowledge.sources import SourceInput
@@ -38,7 +39,7 @@ def _add_source(sources: list["SourceInput"], source: "SourceInput", total: int)
     return total
 
 
-async def read_local_sources(paths: tuple[Path, ...]) -> tuple["SourceInput", ...]:
+async def read_local_sources(paths: tuple[Path, ...], *, telemetry: TelemetryRecorder | None = None) -> tuple["SourceInput", ...]:
     """Read explicit local files, bounding retained bytes incrementally."""
     from khai.integrations.knowledge.sources import read_local_source
 
@@ -46,7 +47,10 @@ async def read_local_sources(paths: tuple[Path, ...]) -> tuple["SourceInput", ..
     sources, total = [], 0
     for value in paths:
         path = value.expanduser().resolve()
-        source = await read_local_source(path, source_id=path.as_uri())
+        with observe(telemetry, "knowledge.source_read", component="source_reader", category="knowledge",
+                     attributes={"backend": "local"}) as observed:
+            source = await read_local_source(path, source_id=path.as_uri())
+            observed.measurements["bytes"] = len(source.data)
         total = _add_source(sources, source, total)
     return tuple(sources)
 
@@ -122,6 +126,7 @@ async def read_storage_sources(
     source_namespace: str | None = None,
     allow_http: bool = False,
     ca_bundle: Path | None = None,
+    telemetry: TelemetryRecorder | None = None,
 ) -> tuple["SourceInput", ...]:
     """Acquire objects through the Storage Controller and close it on every outcome.
 
@@ -140,7 +145,7 @@ async def read_storage_sources(
         allow_http=allow_http,
         ca_bundle=ca_bundle,
     )
-    controller = S3StorageController()
+    controller = S3StorageController(telemetry=telemetry)
     try:
         storage = await controller.create_storage(config)
         if storage is None:
