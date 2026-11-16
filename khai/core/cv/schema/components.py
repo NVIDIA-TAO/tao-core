@@ -18,10 +18,12 @@ from typing import Annotated, Any, Literal, Optional, Protocol
 
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
-from khai.core.cv.kpi import Kpi
+from khai.core.cv.kpi import Guard, Kpi
 from khai.core.cv.schema.common import (
+    Deployment,
     Document,
     Fraction,
+    Identifier,
     NonNegativeFloat,
     Object,
     OpenDocument,
@@ -30,7 +32,9 @@ from khai.core.cv.schema.common import (
     Text,
     Versioned,
 )
+from khai.core.cv.schema.deploy import HardwareProfile, Measurement, MeasureTarget
 from khai.core.cv.schema.export import CALIBRATED_PRECISIONS, Calibration
+from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import HyperparameterSpace, SelectionPolicy
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import (
@@ -40,6 +44,7 @@ from khai.core.cv.vocab import (
     FitAction,
     HpoMethod,
     Method,
+    Precision,
     QuantizedPrecision,
     Role,
     RoutingReason,
@@ -396,11 +401,16 @@ class StudentEntry(OpenDocument):
 
 class DeploymentCheck(OpenDocument):
     """The ``deployment-checker`` result: whether the model meets the deployment guards, with its
-    measurements.
+    measurements, where they were taken, the method that took them and the checkpoint they belong to (for an
+    engine, the checkpoint it was exported from): a run reports them as its ``system`` metrics only for its
+    best checkpoint, measured on the deployment's device.
     """
 
     holds: bool
-    measured: Optional[Object] = None
+    measured: Optional[Measurement] = None
+    target: Optional[MeasureTarget] = None
+    method: Optional[Text] = None
+    checkpoint: Optional[Ref] = None
 
 
 class StudentProposal(OpenDocument):
@@ -498,10 +508,110 @@ class Exported(Versioned):
     provenance: Object
 
 
-class Compiled(OpenDocument):
-    """The ``compiler`` result: the deployment engine."""
+class CompileRequest(Versioned):
+    """The ``compiler`` request: build an engine for ``deployment`` from each graph of the export (every
+    graph, or those ``graphs`` names), reusing ``timing_cache`` when given.
+    """
 
+    model: Text
+    exported: Exported
+    deployment: Deployment
+    graphs: list[Identifier] = []  # empty: every graph of export.json
+    timing_cache: Optional[Ref] = None
+
+    @model_validator(mode="after")
+    def _unique_graphs(self) -> "CompileRequest":
+        """A graph is named once."""
+        if len(self.graphs) != len(set(self.graphs)):
+            raise ValueError("a graph is named once")
+        return self
+
+
+class CompiledEngine(Document):
+    """One graph's engine (``ArtifactSchema.TRT_ENGINE``) and its ``engine.json``
+    (``ArtifactSchema.ENGINE_METADATA``).
+    """
+
+    graph: Identifier
     engine: Ref
+    metadata: Ref
+
+
+class Compiled(Versioned):
+    """The ``compiler`` result: one engine per graph, the checkpoint the export came from (what measurements
+    and scores of the engines name), their precision, the hardware they were built on (and run on only) and
+    the timing cache after the build, for the next build to reuse.
+    """
+
+    engines: list[CompiledEngine] = Field(min_length=1)
+    checkpoint: Ref
+    precision: Precision
+    hardware: HardwareProfile
+    timing_cache: Optional[Ref] = None
+    provenance: Object
+
+    @model_validator(mode="after")
+    def _one_engine_per_graph(self) -> "Compiled":
+        """Each graph has one engine."""
+        graphs = [entry.graph for entry in self.engines]
+        if len(graphs) != len(set(graphs)):
+            raise ValueError("each graph has one engine")
+        return self
+
+
+def _samples_with_role(dataset: Optional[Ref], role: Optional[Role]) -> None:
+    """``ValueError`` unless a dataset and its role are given together or not at all."""
+    if (dataset is None) != (role is None):
+        raise ValueError("dataset and dataset_role are given together")
+
+
+class EngineMeasureRequest(Versioned):
+    """A ``deployment-checker`` request on engines: time the ``compiled`` engines (every one, or those
+    ``graphs`` names) on the deployment target and judge the KPI's ``system`` ``guards``; feed samples of
+    ``dataset`` (role ``dataset_role``) when given, else inputs of the engines' shapes and types.
+    """
+
+    model: Text
+    compiled: Compiled
+    deployment: Deployment
+    guards: list[Guard] = []
+    graphs: list[Identifier] = []
+    dataset: Optional[Ref] = None
+    dataset_role: Optional[Role] = None
+    method: Optional[MethodSpec] = None
+
+    @model_validator(mode="after")
+    def _samples(self) -> "EngineMeasureRequest":
+        """Samples name their role."""
+        _samples_with_role(self.dataset, self.dataset_role)
+        return self
+
+
+class EngineEvaluateRequest(Versioned):
+    """A ``student-evaluator`` request on engines: run the ``compiled`` engines on ``dataset`` (role
+    ``dataset_role``), fed as ``exported``'s ``export.json`` says (preprocessing, tokenizer sidecars), and
+    score the predictions with the task's shared evaluation (``method``: ``measure.trt_accuracy``).
+    """
+
+    model: Text
+    compiled: Compiled
+    exported: Exported
+    dataset: Ref
+    dataset_role: Role
+    kpi: Optional[Kpi] = None
+    method: Optional[MethodSpec] = None
+
+
+class EngineEvaluation(Versioned):
+    """An engine evaluation: the task's metrics, the checkpoint the engines came from, the predictions
+    (``ArtifactSchema.PREDICTIONS``) and the hardware the engines ran on.
+    """
+
+    metrics: dict[str, float]
+    checkpoint: Ref
+    predictions: Optional[Ref] = None
+    hardware: HardwareProfile
+    provenance: Object
 
 
 class FitRung(Document):
@@ -612,7 +722,7 @@ KINDS = {
     ComponentKind.PARETO_SELECTOR: (GearRequest, ParetoChoice),
     ComponentKind.QUANTIZER: (QuantizeRequest, Quantized),
     ComponentKind.EXPORTER: (ExportRequest, Exported),
-    ComponentKind.COMPILER: (GearRequest, Compiled),
+    ComponentKind.COMPILER: (CompileRequest, Compiled),
     ComponentKind.FITTER: (GearRequest, Fitted),
     ComponentKind.LABELER: (GearRequest, Enriched),
     ComponentKind.VERIFIER: (GearRequest, Enriched),

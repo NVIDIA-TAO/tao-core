@@ -35,7 +35,7 @@ class WorkflowPresetTests(unittest.TestCase):
         compress = workflows.get("compress")  # one loop: gate, baseline, rounds and final, no stages
         self.assertEqual([s["step"] for s in compress.gate], ["fit"])
         self.assertEqual(
-            [s["step"] for s in compress.final], ["distill", "fit", "compile", "student_eval"]
+            [s["step"] for s in compress.final], ["distill", "fit", "export", "compile", "student_eval"]
         )
         self.assertEqual(workflows.get("train").model_operations({}), 3)
 

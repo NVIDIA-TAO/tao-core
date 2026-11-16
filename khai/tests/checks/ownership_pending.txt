@@ -4,6 +4,5 @@
 # The list may only shrink: when a module moves, delete its line; a new move-out must be
 # added here with its reason or test_ownership.py fails.
 khai.op.cli	tao-pytorch	S2	only the mask_grounding_dino pack's setup.py names it (cli.selfcheck); the module is the op service's entry point and stays — a later phase decides whether pack setup scripts keep importing selfcheck from it
-khai.op.methods.measure	tao-pytorch	S2	the MeasureMethod base only the model gear's measure methods extend (local_gpu, student eval); the deploy stack does not measure
 khai.op.vectors	tao-data-services	S2	the vector normalize/compare helpers only the data gear's mining and services use
 schema.export	tao-pytorch	S2	export.json (khai.export.v1): only the PyTorch exporter writes it today; the deploy stack reads it once compile.tensorrt is built (tao-deploy), and this line goes then

@@ -15,4 +15,24 @@ class LocalGpu(Document):
     timed_runs: Positive  # runs averaged
 
 
-PARAMS = {Method.LOCAL_GPU: LocalGpu}
+class TrtLatency(Document):
+    """Timing a TensorRT engine on the deploy worker's GPU: untimed warm-up runs, then timed runs (CUDA
+    events) at ``batch``; ``use_samples`` feeds samples of the request's dataset instead of inputs of the
+    engine's shapes and types.
+    """
+
+    warmup_runs: Positive  # untimed runs first
+    timed_runs: Positive  # runs timed: median, p95, throughput
+    batch: Positive
+    use_samples: bool
+
+
+class TrtAccuracy(Document):
+    """Scoring a TensorRT engine: run it on the request's dataset, ``batch`` samples at a time, and score
+    the predictions with the task's shared evaluation.
+    """
+
+    batch: Positive
+
+
+PARAMS = {Method.LOCAL_GPU: LocalGpu, Method.TRT_LATENCY: TrtLatency, Method.TRT_ACCURACY: TrtAccuracy}

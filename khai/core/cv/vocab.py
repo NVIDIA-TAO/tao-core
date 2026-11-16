@@ -88,6 +88,9 @@ class ArtifactSchema(Name):
     QUANTIZED_CHECKPOINT = "model-checkpoint-quantized"  # quantize: weights + quantizer state
     EXPORT_METADATA = "model-export-metadata"  # export: export.json (``schema.export``)
     EXPORT_SIDECAR = "model-export-sidecar"  # export: a file beside the graphs (e.g. a tokenizer)
+    TRT_ENGINE = "model-trt-engine"  # compile: a serialized TensorRT engine
+    ENGINE_METADATA = "model-engine-metadata"  # compile: engine.json (``schema.deploy``)
+    TIMING_CACHE = "trt-timing-cache"  # compile: a TensorRT timing cache a later build reuses
 
 
 # ---- workflows ---------------------------------------------------------------------------------------------
@@ -235,6 +238,8 @@ class Method(Name):
     QKD = "qkd"  # quantize: quantization-aware distillation
     TENSORRT = "tensorrt"  # compile
     LOCAL_GPU = "local_gpu"  # measure
+    TRT_LATENCY = "trt_latency"  # measure: latency and memory of a TensorRT engine on the target
+    TRT_ACCURACY = "trt_accuracy"  # measure: a TensorRT engine's task metrics on a dataset role
 
 
 class Hook(Name):

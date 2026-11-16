@@ -73,9 +73,22 @@ Additional implemented modules:
   external data and sidecars, preprocessing (uint8 images normalized in the graph, tokenized text),
   embedding space, quantization and producer. The long-lived contract between the PyTorch stack's `export`
   operation (tao-pytorch) and whatever runs the ONNX graphs later.
-- `cv/schema/components.py` quantizer / exporter / fitter: typed `QuantizeRequest`/`Quantized`,
-  `ExportRequest`/`Exported` and `Fitted` with its `FitRung` history; `cv/schema/methods/quantize.py`
-  holds the PTQ params (calibration algorithm, exclusions, mixed-precision layers).
+- `cv/schema/deploy.py`: the deploy worker's contracts: `HardwareProfile` (GPU, compute capability,
+  driver, CUDA, TensorRT, x86_64 / aarch64, discrete / Jetson), `engine.json` (`khai.engine.v1`: the export
+  an engine was built from by digest, the strongly typed build, typed I/O with each dynamic input's
+  optimization profile, layers by precision, timing cache) and the `Measurement` / `MeasureTarget` a
+  deployment check reports.
+- `cv/schema/components.py` quantizer / exporter / fitter / compiler: typed `QuantizeRequest`/`Quantized`,
+  `ExportRequest`/`Exported`, `Fitted` with its `FitRung` history and `CompileRequest`/`Compiled` (one
+  engine per exported graph); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
+  deployment checker's and student evaluator's requests on engines, bound to their kinds once the deploy
+  stack's `measure.trt_latency` / `trt_accuracy` are built (the kinds take `GearRequest` until then, which
+  the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
+  deployment is measured on its engine; `local_gpu` runs only when chosen. `DeploymentCheck` types its `measured`, `target`, `method` and
+  `checkpoint`. `cv/schema/methods/quantize.py` holds the PTQ params (calibration algorithm, exclusions,
+  mixed-precision layers); `methods/compile.py` the TensorRT build (workspace, optimization level, batch
+  range, hardware compatibility, timing cache, strict precision); `methods/measure.py` `local_gpu`,
+  `trt_latency` and `trt_accuracy`.
 - `cv/workflows/`: workflow YAML, `data/steps.yaml`, step types and workflow validation;
   no orchestration or model-selection metadata. `model_gear/quantize.yaml` is the Model Gear up to ONNX without a
   deployment target: baseline, accuracy-only fit ladder (`actions`, `max_drop`, `gate_metrics`,

@@ -52,7 +52,13 @@ REGION = {"mask": {"size": [2, 2], "counts": [1, 3]}}
 TEST_PLAN, TEST_REVISION = "plan_test", 1
 PLANNER_PLAN, PLANNER_REVISION = "planner", 1  # planning Jobs made before a plan exists
 # Local Jobs answer in milliseconds: poll often.
-LOCAL_OVERRIDES = {"execution": {"poll_s": 0.02}, "runner": {"engine": {"process_poll_s": 0.02}}}
+# Local Jobs run in one image (KHAI_TEST_CV_IMAGE, the PyTorch stack): a deployment check times the checkpoint
+# there with the model stack's measure.local_gpu, not the deploy image's engine methods (the shipped default).
+LOCAL_OVERRIDES = {
+    "execution": {"poll_s": 0.02},
+    "runner": {"engine": {"process_poll_s": 0.02}},
+    "methods": {"measure": {"default": "local_gpu"}},
+}
 # The predefined deft loop without the routing paths not built yet (augment, generate, auto_label,
 # verify): the mining path only. A custom workflow, so it runs through the same compile / checksum path
 # as any user's own.
@@ -104,7 +110,7 @@ MINING_DEFT = {
     "rounds": {"$setting": "iterations"},
 }
 # Evaluate a checkpoint, then measure it where it deploys (``check_deployment``: the worker's
-# measure.local_gpu).
+# measure.local_gpu, the local default: LOCAL_OVERRIDES).
 MEASURED_EVAL = {
     "id": "measured_eval",
     "version": 1,

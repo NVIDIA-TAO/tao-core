@@ -24,6 +24,7 @@ from khai.core.cv.schema.decisions import (
     SearchSpaceDecision,
     StudentsDecision,
 )
+from khai.core.cv.schema.deploy import EngineMetadata, parse_engine_metadata
 from khai.core.cv.schema.events import EVENT_PAYLOADS, RunEvent
 from khai.core.cv.schema.export import ExportMetadata, parse_export_metadata
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult, ModelGearRequest, ModelGearResult
@@ -95,6 +96,7 @@ SCHEMAS = {
     "memory-query.v1": MemoryQuery,
     "memory-hit.v1": MemoryHit,
     "export-metadata.v1": ExportMetadata,
+    "engine-metadata.v1": EngineMetadata,
 }
 
 
@@ -140,6 +142,7 @@ __all__ = [
     "RunEvent",
     "ExportMetadata",
     "parse_export_metadata",
+    "parse_engine_metadata",
     "DataGearRequest",
     "DataGearResult",
     "ModelGearRequest",
