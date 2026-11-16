@@ -89,6 +89,7 @@ from khai.core.errors import (
     SchemaVersionError,
     ValidationError,
 )
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.gear_models import prepare_models
@@ -258,10 +259,13 @@ class GearSite:
     gpus: int | None = None
     model_store: Any = None
     sharing: str = SHARE_BY_MOUNTS
+    telemetry: TelemetryRecorder | None = None
 
     @property
     def providers(self) -> WorkspaceProviders:
-        return WorkspaceProviders(self.root / RUNNER_DIR, defaults=self.context.defaults)
+        return WorkspaceProviders(
+            self.root / RUNNER_DIR, defaults=self.context.defaults, telemetry=self.telemetry
+        )
 
     def client(self, providers: WorkspaceProviders) -> OperationClient:
         return OperationClient(self, providers, self.context.defaults)

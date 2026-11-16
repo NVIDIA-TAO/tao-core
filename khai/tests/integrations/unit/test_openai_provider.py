@@ -6,6 +6,8 @@
 import asyncio
 import json
 from dataclasses import replace
+from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -20,6 +22,7 @@ from khai.core.contracts.llm import (
     ProviderContinuation,
     Role,
 )
+from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.tools import (
     ToolCall,
     ToolDefinition,
@@ -29,6 +32,7 @@ from khai.core.contracts.tools import (
 )
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
 from khai.core.interfaces.llm import LLMPort
+from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.llm.openai import (
     OpenAICompatibleConfig,
     OpenAICompatibleProvider,
@@ -380,7 +384,7 @@ def test_missing_credential_is_safe(config, model_request, monkeypatch) -> None:
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("base_url", "https://user:secret@model.invalid/v1"),
+        ("base_url", f"https://test-user:{uuid4().hex}@model.invalid/v1"),
         ("base_url", "https://model.invalid/v1?key=secret"),
         ("base_url", "file:///tmp/model"),
         ("base_url", "http://127.0.0.1:8000/v1"),
@@ -666,3 +670,117 @@ def test_retry_after_is_bounded_advisory_metadata(config, model_request, header,
     with pytest.raises(ProviderError) as caught:
         asyncio.run(run())
     assert caught.value.info.details.get("retry_after_seconds") == seconds
+
+
+def test_telemetry_records_usage_and_failure_without_prompt_or_credential(config, model_request):
+    events = []
+    recorder = TelemetryRecorder(
+        SimpleNamespace(emit=events.append), AccessScope(user_id="u", workspace_id="w")
+    )
+    response = _completion({"role": "assistant", "content": "PRIVATE_RESPONSE"})
+    response["usage"] = {
+        "prompt_tokens": 12,
+        "completion_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 3},
+        "completion_tokens_details": {"reasoning_tokens": 2},
+    }
+    secret_request = replace(model_request, messages=(Message(role=Role.USER, content="PRIVATE_PROMPT"),))
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=response))
+        ) as client:
+            with recorder.bind(session_id="session", invocation_id="invocation"):
+                turn = await OpenAICompatibleProvider(config, client, telemetry=recorder).generate(
+                    secret_request
+                )
+                assert turn.text == "PRIVATE_RESPONSE"
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(429, text="PRIVATE_BODY"))
+        ) as client:
+            with pytest.raises(ProviderError):
+                await OpenAICompatibleProvider(config, client, telemetry=recorder).generate(secret_request)
+
+    asyncio.run(scenario())
+    assert recorder.failed_events == 0
+    assert len(events) == 2
+    success, failure = events
+    assert success.session_id == "session" and success.invocation_id == "invocation"
+    assert success.measurements["input_tokens"] == 12
+    assert success.measurements["output_tokens"] == 7
+    assert success.measurements["cached_input_tokens"] == 3
+    assert success.measurements["reasoning_output_tokens"] == 2
+    assert success.measurements["ttft_ms"] is None
+    assert failure.outcome == "error" and failure.attributes["error_code"]
+    assert failure.measurements["input_tokens"] is None
+    serialized = json.dumps([event.to_dict() for event in events])
+    assert all(
+        value not in serialized
+        for value in ("PRIVATE_PROMPT", "PRIVATE_RESPONSE", "PRIVATE_BODY", "test-only-credential")
+    )
+
+
+def test_telemetry_keeps_cancelled_model_calls_visible(config, model_request):
+    events = []
+    recorder = TelemetryRecorder(
+        SimpleNamespace(emit=events.append), AccessScope(user_id="u", workspace_id="w")
+    )
+
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def handle(request):
+            entered.set()
+            await asyncio.sleep(60)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            pending = asyncio.create_task(
+                OpenAICompatibleProvider(config, client, telemetry=recorder).generate(model_request)
+            )
+            await entered.wait()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+    asyncio.run(scenario())
+    assert recorder.failed_events == 0
+    assert len(events) == 1 and events[0].outcome == "cancelled"
+    assert events[0].measurements["duration_ms"] >= 0
+
+
+def test_turn_usage_accumulates_actual_provider_attempts_with_partial_usage(config, model_request):
+    events = []
+    recorder = TelemetryRecorder(
+        SimpleNamespace(emit=events.append), AccessScope(user_id="u", workspace_id="w")
+    )
+    first = _completion()
+    first["usage"] = {
+        "prompt_tokens": 12, "completion_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 3},
+        "completion_tokens_details": {"reasoning_tokens": 2},
+    }
+    third = _completion()
+    third["usage"] = {"prompt_tokens": 4}
+    responses = iter([
+        httpx.Response(200, json=first),
+        httpx.Response(429, text="provider error body"),
+        httpx.Response(200, json=third),
+    ])
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(responses))) as client:
+            provider = OpenAICompatibleProvider(config, client, telemetry=recorder)
+            with recorder.collect_model_usage() as usage:
+                await provider.generate(model_request)
+                with pytest.raises(ProviderError):
+                    await provider.generate(model_request)
+                await provider.generate(model_request)
+            return usage.finish()
+
+    values, complete = asyncio.run(scenario())
+    assert values["input_tokens"] is None and values["output_tokens"] is None
+    assert values["known_input_tokens"] == 16 and values["known_output_tokens"] == 7
+    assert values["llm_calls"] == len(events) == 3
+    assert values["llm_calls_missing_input_tokens"] == 1
+    assert values["llm_calls_missing_output_tokens"] == 2
+    assert not complete and recorder.failed_events == 0

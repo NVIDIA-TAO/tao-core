@@ -7,6 +7,7 @@ import asyncio
 import gzip
 import json
 from dataclasses import replace
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -508,7 +509,6 @@ def test_credentials_and_catalog_are_resolved_again_for_each_discovery(config, m
         "file:///tmp/model",
         "/v1",
         "https:///v1",
-        "https://user:private-secret@model.invalid/v1",
         "https://model.invalid/v1?key=private-secret",
         "https://model.invalid/v1#private-secret",
         "https://model.invalid:0/v1",
@@ -525,6 +525,18 @@ def test_invalid_endpoint_urls_are_rejected_without_echoing_them(config, url) ->
         replace(config, base_url=url)
     assert caught.value.code == "invalid_discovery_config"
     assert "private-secret" not in str(caught.value)
+
+
+def test_endpoint_userinfo_is_rejected_without_echoing_credentials(config) -> None:
+    # Synthetic credentials exist only for this test's execution.
+    password = uuid4().hex
+    url = f"https://user:{password}@model.invalid/v1"
+    with pytest.raises(ValidationError) as error:
+        replace(config, base_url=url)
+    assert error.value.code == "invalid_discovery_config"
+    rendered = str(error.value) + repr(error.value.info.to_dict())
+    assert password not in rendered
+    assert url not in rendered
 
 
 def test_plain_http_requires_explicit_opt_in(config) -> None:

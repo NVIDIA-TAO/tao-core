@@ -14,6 +14,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -41,6 +42,7 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.interfaces.runtime import RuntimeStore
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.cv_agent import CV_TASK_NAME
 from khai.harness.agents.intake import CHAT_TASK_NAME, IntakeAgent
 from khai.harness.agents.plan_supervisor import SUPERVISE_TASK_NAME
@@ -56,9 +58,7 @@ from khai.harness.tools.loop import ToolLoopResult
 from khai.harness.tools.registry import ToolContext
 
 API_VERSION = 1  # wire version of the chat events and replies
-CHAT_STATE_VERSION = (
-    2  # layout of AgentCheckpoint.state written by this service (2: history_window, context)
-)
+CHAT_STATE_VERSION = 2  # layout of AgentCheckpoint.state written by this service (2: history_window, context)
 AGENT_STATE_VERSION = 2  # layout of a CV agent or plan supervisor invocation's AgentCheckpoint.state
 AGENT_TASK_NAMES = (CV_TASK_NAME, SUPERVISE_TASK_NAME)
 MAX_USER_TEXT_CHARS = 32_000
@@ -198,7 +198,9 @@ class ChatService:
         agent: IntakeAgent,
         clock: Callable[[], datetime] = _utc_now,
         on_plans_changed: Callable[[], None] | None = None,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
+        self._telemetry = telemetry
         self._sessions = sessions
         self._runtime = runtime
         self._agent = agent
@@ -303,9 +305,13 @@ class ChatService:
                 parent_invocation_id=origin.key.invocation_id,
                 checkpoint=checkpoint,
             )
-            run = await agent.supervise(session_id, plan_id, command, earlier_reports, context=context)
-            await self.store_agent_run(session_id, run)
-            return run
+            usage_scope = (
+                self._telemetry.without_model_usage() if self._telemetry is not None else nullcontext()
+            )
+            with usage_scope:
+                run = await agent.supervise(session_id, plan_id, command, earlier_reports, context=context)
+                await self.store_agent_run(session_id, run)
+                return run
         finally:
             self._supervising.discard(identity)
             if current_task is not None:
@@ -456,19 +462,42 @@ class ChatService:
         """Run the turn, logged as ``turn.start`` and ``turn.end`` with the session's ids."""
         session_id = session.key.session_id
         request_id = uuid.uuid4().hex
-        with bind(session_id=session_id, request_id=request_id):
-            log_event(_LOGGER, "turn.start")
-            started = time.monotonic()
-            outcome = await self._answer(session, text, request_id, queue)
-            error = outcome.error
-            log_event(
-                _LOGGER,
-                "turn.end",
-                duration_ms=elapsed_ms(started),
-                ok=error is None,
-                error_code=error.info.code if error is not None else None,
+        with (
+            bind(session_id=session_id, request_id=request_id),
+            observe(
+                self._telemetry,
+                "turn.completed",
+                component="agent_runtime",
+                category="harness",
+                session_id=session_id,
+                request_id=request_id,
+            ) as observation,
+        ):
+            usage_scope = (
+                self._telemetry.collect_model_usage() if self._telemetry is not None else nullcontext(None)
             )
-            return outcome
+            with usage_scope as usage:
+                try:
+                    log_event(_LOGGER, "turn.start")
+                    started = time.monotonic()
+                    outcome = await self._answer(session, text, request_id, queue)
+                    error = outcome.error
+                    observation.outcome = "failure" if error is not None else "success"
+                    if error is not None:
+                        observation.attributes["error_code"] = error.info.code
+                    log_event(
+                        _LOGGER,
+                        "turn.end",
+                        duration_ms=elapsed_ms(started),
+                        ok=error is None,
+                        error_code=error.info.code if error is not None else None,
+                    )
+                    return outcome
+                finally:
+                    if usage is not None:
+                        measurements, complete = usage.finish()
+                        observation.measurements.update(measurements)
+                        observation.attributes["usage_complete"] = complete
 
     async def _answer(
         self, session: SessionState, text: str, request_id: str, queue: _Channel

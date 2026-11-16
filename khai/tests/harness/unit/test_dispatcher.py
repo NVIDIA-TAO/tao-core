@@ -6,11 +6,14 @@
 import asyncio
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import NotFoundError, ProviderError, ValidationError
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect, ToolRef, ToolRegistry
 
@@ -340,3 +343,46 @@ def test_saved_result_contract_validates_without_the_original_handler():
     with pytest.raises(ValidationError) as oversized:
         changed.require_saved_result(ToolResult.succeeded("c", {"answer": "x" * 1000}), saved)
     assert oversized.value.code == "tool_output_too_large"
+
+
+def test_telemetry_covers_denials_and_cancellation_without_arguments_or_signed_ids():
+    events = []
+    recorder = TelemetryRecorder(
+        SimpleNamespace(emit=events.append), AccessScope(user_id="u", workspace_id="w")
+    )
+
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def slow(args, ctx):
+            entered.set()
+            await asyncio.sleep(60)
+
+        configured = dispatcher(slow)
+        observed = ToolDispatcher(configured.registry, telemetry=recorder)
+        result = await observed.invoke(
+            ToolCall(call_id="PRIVATE_SIGNATURE", name="echo", arguments={"bad": "PRIVATE_ARGUMENT"}),
+            context(),
+        )
+        assert result.failure.kind is ToolFailureKind.INVALID_ARGUMENTS
+        denied = await observed.invoke(
+            ToolCall(call_id="invalid", name="PRIVATE_MODEL_TEXT\n" * 50, arguments={}), context()
+        )
+        assert denied.failure.kind is ToolFailureKind.NOT_ALLOWED
+        task = asyncio.create_task(
+            observed.invoke(ToolCall(call_id="c", name="echo", arguments={"x": 1}), context())
+        )
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert recorder.failed_events == 0 and len(events) == 3
+    assert events[0].outcome == "failure" and events[0].attributes["failure_kind"] == "invalid_arguments"
+    assert events[1].attributes["tool_name"] == "invalid"
+    assert events[2].outcome == "cancelled"
+    serialized = json.dumps([event.to_dict() for event in events])
+    assert all(
+        value not in serialized for value in ("PRIVATE_SIGNATURE", "PRIVATE_ARGUMENT", "PRIVATE_MODEL_TEXT")
+    )

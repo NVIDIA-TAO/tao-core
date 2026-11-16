@@ -25,6 +25,7 @@ from typing import Any
 
 from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKind
 from khai.core.errors import KhaiError, ValidationError
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
 from khai.harness.agents.instructions import CV_AGENT, PLAN_SUPERVISOR, agent_instructions
 from khai.harness.cv.loop.actions import ACTIONS, Action, Kind, Param, run_action
@@ -140,6 +141,7 @@ class KhaiCvToolSettings:
     max_handoffs: int = DEFAULT_MAX_HANDOFFS
     compute: Any = field(default=None, compare=False, repr=False)
     model_store: Any = field(default=None, compare=False, repr=False)
+    telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         for name in ("max_tool_rounds", "max_tool_calls"):
@@ -263,7 +265,11 @@ async def run_action_async(
 ) -> Any:
     """Run one khai.cv action on a worker thread, so the event loop stays free while it waits for
     the loop lock; raises the action's error."""
-    providers = {"compute": settings.compute, "model_store": settings.model_store}
+    providers = {
+        "compute": settings.compute,
+        "model_store": settings.model_store,
+        "telemetry": settings.telemetry,
+    }
     return await asyncio.to_thread(run_action, settings.config_path, owner, action, values, **providers)
 
 

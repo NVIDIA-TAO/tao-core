@@ -604,6 +604,7 @@ def test_gateway_construction_failure_closes_rag_resources(tmp_path):
         gpu_smoke=None,
         storage_endpoints=None,
         cv_compute=None,
+        telemetry_store=None,
         close_resources=AsyncMock(),
     )
     with (

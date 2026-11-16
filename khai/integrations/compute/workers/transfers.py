@@ -31,6 +31,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
@@ -43,8 +44,10 @@ from xml.etree import ElementTree
 from khai.core.contracts.artifacts import ArtifactRef
 from khai.core.contracts.jobs import JobHandle, JobSpec, ObjectTransfer, TransferDirection
 from khai.core.errors import CapabilityError, KhaiError, NotFoundError, ProviderError, ValidationError
+from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.delivery import error_from_info
 from khai.integrations.compute.object_url_messages import ObjectAccess, ObjectUrlReply, ObjectUrlRequest
+from khai.integrations.compute.telemetry import identities
 from khai.integrations.storage.s3_urls import ObjectUrl, parse_object_url
 from khai.integrations.storage.s3_worker import raise_if_cancelled, run_cooperatively
 
@@ -233,7 +236,9 @@ class WorkerTransfers:
         *,
         http_factory: Callable[[], HttpObjects] = HttpObjects,
         limits: TransferLimits = TransferLimits(),
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
+        self.telemetry = telemetry
         self._data_dir = Path(data_dir)
         self._http_factory = http_factory
         self._limits = limits
@@ -310,6 +315,7 @@ class _JobTransfers:
     """The items of one running transfer Job, sharing its HTTP session."""
 
     def __init__(self, owner: WorkerTransfers, handle: JobHandle, http: HttpObjects) -> None:
+        self._transferred_bytes = 0
         self._owner = owner
         self._handle = handle
         self._http = http
@@ -319,6 +325,39 @@ class _JobTransfers:
         )
 
     async def run(self, transfer: ObjectTransfer) -> tuple[ArtifactRef, ...]:
+        started = time.monotonic()
+        self._transferred_bytes = 0
+        outcome, code = "success", None
+        try:
+            return await self._run(transfer)
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception as error:
+            outcome = "error"
+            code = error.code if isinstance(error, KhaiError) else "unexpected_error"
+            raise
+        finally:
+            if self._owner.telemetry is not None:
+                self._owner.telemetry.record(
+                    "storage.worker.transfer",
+                    component="worker_transfers",
+                    category="storage",
+                    outcome=outcome,
+                    measurements={
+                        "duration_ms": (time.monotonic() - started) * 1000,
+                        "transferred_bytes": self._transferred_bytes,
+                    },
+                    attributes={
+                        "direction": transfer.direction.value,
+                        "backend": "s3",
+                        "error_code": code,
+                        "partial": outcome != "success",
+                    },
+                    **identities(self._handle),
+                )
+
+    async def _run(self, transfer: ObjectTransfer) -> tuple[ArtifactRef, ...]:
         target = parse_object_url(transfer.url)
         worker_path = self._owner._local_path(target)
         if transfer.direction is TransferDirection.DOWNLOAD:
@@ -339,6 +378,7 @@ class _JobTransfers:
         signed = await self._presigned(target, ObjectAccess.READ)
         download = _Download(signed.url, destination, expectation)
         size = await run_cooperatively(partial(self._receive_blocking, download), _SETTLE_SECONDS)
+        self._transferred_bytes += size
         _LOGGER.info("Job %s: downloaded %s (%d bytes)", self._label, target.text, size)
 
     async def _download_prefix(self, prefix: ObjectUrl, directory: Path) -> None:
@@ -358,9 +398,8 @@ class _JobTransfers:
                 "object_too_large", "The file exceeds the largest object a single upload can store"
             )
         signed = await self._presigned(target, ObjectAccess.WRITE)
-        version = await run_cooperatively(
-            partial(self._send_blocking, signed.url, hashed), _SETTLE_SECONDS
-        )
+        version = await run_cooperatively(partial(self._send_blocking, signed.url, hashed), _SETTLE_SECONDS)
+        self._transferred_bytes += hashed.size
         _LOGGER.info(
             "Job %s: uploaded %s (%d bytes, sha256 %s)",
             self._label,

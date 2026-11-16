@@ -49,6 +49,7 @@ from khai.core.cv.runs import (
 )
 from khai.core.cv.validation import atomic_json, canonical_json, digest
 from khai.core.cv.vocab import IdPrefix, StepState, engine_event, event_type
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.ids import id_pattern, new_id
 from khai.harness.cv.runner.cache import ObjectStore, is_reference
@@ -100,7 +101,10 @@ class WorkspaceRunStore:
     event paging reads (shipped ones if omitted).
     """
 
-    def __init__(self, root: str | Path, *, defaults: Mapping[str, Any]) -> None:
+    def __init__(
+        self, root: str | Path, *, defaults: Mapping[str, Any], telemetry: TelemetryRecorder | None = None
+    ) -> None:
+        self._telemetry = telemetry
         self.root = Path(root).resolve()  # created on first write
         self.defaults = defaults
 
@@ -187,6 +191,25 @@ class WorkspaceRunStore:
             stream.write(canonical_json(_event_line(value, event, sequence, decimals)) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
+        if self._telemetry is not None:
+            self._telemetry.record(
+                "deft.run_event",
+                component="deft_runner",
+                category="deft",
+                event_id=f"deft:{value['id']}:{sequence}",
+                occurred_at=datetime.fromtimestamp(value["updated_at"], timezone.utc).isoformat(),
+                run_id=value["id"],
+                outcome=str(value.get("status", "unknown")),
+                attributes={"event_type": event["event"], "step_id": event.get("step")},
+                measurements={
+                    "sequence": sequence,
+                    "failed_steps": sum(
+                        1
+                        for step in value.get("steps", {}).values()
+                        if step.get("status") == StepState.FAILED
+                    ),
+                },
+            )
 
     def events(self, run_id: str, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
         """Engine view of the event log: ``{**payload, event, sequence, time}`` after ``after``."""
@@ -300,11 +323,13 @@ class WorkspaceProviders:
     run store reads.
     """
 
-    def __init__(self, root: str | Path, *, defaults: Mapping[str, Any]) -> None:
+    def __init__(
+        self, root: str | Path, *, defaults: Mapping[str, Any], telemetry: TelemetryRecorder | None = None
+    ) -> None:
         self.root = Path(root).resolve()
         self.defaults = defaults
         self.artifacts = WorkspaceArtifacts(self.root / OBJECTS_DIR)
-        self.runs = WorkspaceRunStore(self.root, defaults=defaults)
+        self.runs = WorkspaceRunStore(self.root, defaults=defaults, telemetry=telemetry)
         self.work = self.root / WORK_DIR  # runner-private step workspaces and Job submission intents
 
 

@@ -23,6 +23,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
@@ -35,6 +36,7 @@ from khai.core.errors import (
     ProviderError,
     ValidationError,
 )
+from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.channel import (
     RpcMessage,
     RpcProtocolError,
@@ -45,6 +47,8 @@ from khai.integrations.compute.channel import (
     rpc_result,
 )
 from khai.integrations.compute.object_url_messages import ObjectUrlReply, ObjectUrlRequest
+from khai.integrations.compute.telemetry_delivery import METHOD as TELEMETRY_METHOD
+from khai.integrations.compute.telemetry_delivery import accept_batch, delivery_consumer, relay
 from khai.integrations.compute.transport import (
     MAX_FRAME_BYTES,
     RequestNotSentCancelled,
@@ -55,6 +59,7 @@ from khai.integrations.compute.transport import (
 
 if TYPE_CHECKING:
     from khai.integrations.compute.object_urls import ObjectUrlSigner
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
 
 _LOGGER = logging.getLogger(__name__)
 OBJECT_URL_METHOD = "worker.resolve_object_url"
@@ -194,6 +199,7 @@ class _HostConnection:
         self.pending: dict[str, tuple[WorkerRequest, asyncio.Future]] = {}
         self.abandoned: dict[str, WorkerAction] = {}
         self.object_url_answers: set[asyncio.Task] = set()
+        self.telemetry_answers: set[asyncio.Task] = set()
 
     def abandon(self, request: WorkerRequest, future: asyncio.Future) -> None:
         self.pending.pop(request.request_id, None)
@@ -262,6 +268,7 @@ class HostWorkerListener:
         registration_timeout_seconds: float = 5,
         max_pending_registrations: int = 8,
         object_urls: "ObjectUrlSigner | None" = None,
+        telemetry_store: "SQLiteTelemetryStore | None" = None,
     ) -> None:
         _address(bind_host, allow_wildcard=True)
         if advertise_host is None:
@@ -295,6 +302,7 @@ class HostWorkerListener:
         self._open_enrollment = workers is None
         self._bindings = {item.worker_id: item for item in workers or ()}
         self.object_urls = object_urls
+        self.telemetry_store = telemetry_store
         self._registration_changed = asyncio.Event()
         self._connections: dict[str, _HostConnection] = {}
         self._handlers: set[asyncio.Task] = set()
@@ -480,6 +488,7 @@ class HostWorkerListener:
                 self._connections.pop(registration.worker_id)
             raise
         connection.ready = True
+        self._record_worker_event(connection.registration, "connected")
         self._notify_registration_change()
         return connection
 
@@ -521,15 +530,29 @@ class HostWorkerListener:
                 for answer in tuple(connection.object_url_answers):
                     answer.cancel()
                 await asyncio.gather(*connection.object_url_answers, return_exceptions=True)
+                for answer in tuple(connection.telemetry_answers):
+                    answer.cancel()
+                await asyncio.gather(*connection.telemetry_answers, return_exceptions=True)
                 worker_id = connection.registration.worker_id
                 if self._connections.get(worker_id) is connection:
                     self._connections.pop(worker_id)
+                    self._record_worker_event(connection.registration, "disconnected")
             self._handlers.discard(task)
             self._registering.discard(task)
             # Let the library flush the correlated protocol error before close;
             # only broken/expired close handshakes are aborted by WorkerChannel.
             await channel.close(code=close_code)
 
+    def _record_worker_event(self, registration: WorkerRegistration, state: str) -> None:
+        """Host-side presence stays observable while the remote collector is unreachable."""
+        recorder = TelemetryRecorder(self.telemetry_store, registration.scope, "host")
+        recorder.record(
+            "worker.connection." + state,
+            component="worker_listener",
+            category="worker",
+            outcome=state,
+            attributes={"worker_id": registration.worker_id, "target_id": registration.target_id},
+        )
 
     # Loop waiting for new messages coming from the worker here until the channel is closed
     async def _receive(self, connection: _HostConnection) -> None:
@@ -544,6 +567,9 @@ class HostWorkerListener:
 
             if message.method is not None:
                 if message.id is None:  # No operations are performed for notifications.
+                    continue
+                if message.method == TELEMETRY_METHOD:
+                    await self._answer_telemetry(connection, message)
                     continue
                 if message.method == OBJECT_URL_METHOD:
                     self._answer_object_url(connection, message)
@@ -564,7 +590,6 @@ class HostWorkerListener:
                 deadline = loop.time() + self.heartbeat_timeout_seconds
                 await connection.channel.send(rpc_result(message.id, {"heartbeat_id": heartbeat}))
                 continue
-
 
             if "error" in message.value:
                 if message.id in connection.abandoned:
@@ -593,7 +618,6 @@ class HostWorkerListener:
                 )
                 continue
 
-
             reply = WorkerReply.from_dict(message.value.get("result"))
             if message.id != reply.request_id:
                 raise ValidationError("worker_reply_mismatch", "Response identity differs from payload")
@@ -605,6 +629,33 @@ class HostWorkerListener:
             if pending is None or pending[0].action != reply.action or pending[1].done():
                 raise ValidationError("worker_reply_mismatch", "Reply does not match a pending command")
             pending[1].set_result(reply)
+
+    async def _answer_telemetry(self, connection: _HostConnection, message: RpcMessage) -> None:
+        # A slow disk must not delay heartbeats or compute replies. One batch per
+        # worker is enough; reject excess traffic without creating unbounded tasks.
+        if connection.telemetry_answers:
+            await connection.channel.send(rpc_error(message.id, -32001, "Telemetry batch already pending"))
+            return
+        answer = asyncio.create_task(self._send_telemetry_reply(connection, message))
+        connection.telemetry_answers.add(answer)
+        answer.add_done_callback(connection.telemetry_answers.discard)
+
+    async def _send_telemetry_reply(self, connection: _HostConnection, message: RpcMessage) -> None:
+        try:
+            result = await accept_batch(
+                self.telemetry_store, connection.registration, message.value.get("params")
+            )
+            response = rpc_result(message.id, result)
+        except KhaiError as error:
+            response = rpc_error(
+                message.id, -32001, "Telemetry batch not acknowledged", data={"code": error.code}
+            )
+        except (OSError, RuntimeError):
+            response = rpc_error(message.id, -32001, "Telemetry storage unavailable")
+        try:
+            await connection.channel.send(response)
+        except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
+            pass  # Retained worker events are resent after reconnect.
 
     def _answer_object_url(self, connection: _HostConnection, message: RpcMessage) -> None:
         """Answer a worker's object URL request in its own task, so the reader keeps reading."""
@@ -806,6 +857,7 @@ class WorkerConnection:
         reconnect_delay_seconds: float = 1,
         expected_host_timeout_seconds: float = 30,
         max_inflight_requests: int = _MAX_PENDING_REQUESTS,
+        telemetry_store: "SQLiteTelemetryStore | None" = None,
     ) -> None:
         _address(host)
         _port(port)
@@ -835,6 +887,9 @@ class WorkerConnection:
         self.reconnect_delay_seconds = reconnect_delay_seconds
         self.expected_host_timeout_seconds = expected_host_timeout_seconds
         self.max_inflight_requests = max_inflight_requests
+        self.telemetry_store = telemetry_store
+        self.telemetry = TelemetryRecorder(telemetry_store, registration.scope, registration.worker_id)
+        self._telemetry_waiters: dict[str, asyncio.Future] = {}
         self._commands: dict[str, asyncio.Task] = {}
         # Set while a registered connection is served; object URL requests wait for it.
         self._serving = asyncio.Event()
@@ -932,6 +987,34 @@ class WorkerConnection:
             raise
         answer.set_result(reply)
 
+    async def _exchange_telemetry(self, params: dict) -> dict:
+        uplink = self._uplink
+        if uplink is None or not uplink.open:
+            raise ConnectionError("Host connection unavailable")
+        request_id = "telemetry:" + uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._telemetry_waiters[request_id] = future
+        try:
+            uplink.send(rpc_request(TELEMETRY_METHOD, params, request_id))
+            return await asyncio.wait_for(future, self.connect_timeout_seconds)
+        finally:
+            self._telemetry_waiters.pop(request_id, None)
+            if not future.done():
+                future.cancel()
+
+    def _settle_telemetry(self, message: RpcMessage) -> None:
+        future = self._telemetry_waiters.get(message.id)
+        if future is None or future.done():
+            return  # A late ACK after timeout is safe; the same IDs may be resent.
+        if "error" in message.value:
+            future.set_exception(
+                ProviderError(
+                    "telemetry_not_acknowledged", "Host did not commit the telemetry batch", retryable=True
+                )
+            )
+        else:
+            future.set_result(message.value.get("result"))
+
     def _end_serving(self) -> None:
         self._serving.clear()
         self._uplink = None
@@ -939,6 +1022,10 @@ class WorkerConnection:
             if not answer.done():
                 answer.set_exception(ConnectionError("Host connection closed"))
         self._object_url_waiters.clear()
+        for answer in self._telemetry_waiters.values():
+            if not answer.done():
+                answer.set_exception(ConnectionError("Host connection closed"))
+        self._telemetry_waiters.clear()
 
     async def drain(self) -> None:
         completion = asyncio.gather(*tuple(self._commands.values()), return_exceptions=True)
@@ -975,6 +1062,17 @@ class WorkerConnection:
                     reason = "connection_closed"
                 except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError) as error:
                     reason = _failure_reason(error)
+                self.telemetry.record(
+                    "worker.disconnected",
+                    component="worker_connection",
+                    category="worker",
+                    outcome="unavailable",
+                    attributes={
+                        "error_code": reason,
+                        "worker_id": self.registration.worker_id,
+                        "target_id": self.registration.target_id,
+                    },
+                )
                 failures = 1 if self._healthy_connection else failures + 1
                 if self._healthy_connection:
                     self._connect_attempts = 0
@@ -1097,6 +1195,16 @@ class WorkerConnection:
             lease = await asyncio.wait_for(register(), self.connect_timeout_seconds)
             self._registration_failure = None
             self._registered = True
+            self.telemetry.record(
+                "worker.connected",
+                component="worker_connection",
+                category="worker",
+                outcome="connected",
+                attributes={
+                    "worker_id": self.registration.worker_id,
+                    "target_id": self.registration.target_id,
+                },
+            )
             _LOGGER.info(
                 "Registered with host %s:%d as worker %s (lease %gs)",
                 self.host,
@@ -1127,6 +1235,7 @@ class WorkerConnection:
         uplink = _Uplink(channel, self.max_inflight_requests + _SEND_QUEUE_HEADROOM)
         pong = asyncio.Event()
         heartbeat = [0]
+        heartbeat_sent = [0.0]
         contacts: asyncio.Queue[float] = asyncio.Queue(maxsize=_MAX_PENDING_CONTACTS)
 
         def observe_contact() -> None:
@@ -1161,6 +1270,23 @@ class WorkerConnection:
             if pong.is_set() or not _is_heartbeat_ack(message, heartbeat[0]):
                 raise ValidationError("invalid_host_heartbeat", "Host heartbeat does not match")
             self._healthy_connection = True
+            collector = self.telemetry_store.health() if self.telemetry_store is not None else {}
+            self.telemetry.record(
+                "worker.heartbeat",
+                component="worker_connection",
+                category="worker",
+                outcome="acknowledged",
+                measurements={
+                    "duration_ms": (time.monotonic() - heartbeat_sent[0]) * 1000,
+                    "collector_rejected_events": collector.get("rejected_events"),
+                    "collector_write_failures": collector.get("write_failures"),
+                    "collector_pending_events": collector.get("pending_events"),
+                },
+                attributes={
+                    "worker_id": self.registration.worker_id,
+                    "target_id": self.registration.target_id,
+                },
+            )
             pong.set()
             observe_contact()
 
@@ -1168,7 +1294,9 @@ class WorkerConnection:
             while channel.active:
                 message = await self._read_message(uplink)
                 if message.method is None:
-                    if message.id in self._object_url_waiters:
+                    if isinstance(message.id, str) and message.id.startswith("telemetry:"):
+                        self._settle_telemetry(message)
+                    elif message.id in self._object_url_waiters:
                         self._settle_object_url(message)
                     else:
                         acknowledge_heartbeat(message)
@@ -1182,6 +1310,7 @@ class WorkerConnection:
         async def heartbeats() -> None:
             while channel.active:
                 heartbeat[0] += 1
+                heartbeat_sent[0] = time.monotonic()
                 pong.clear()
                 uplink.send(
                     rpc_request(
@@ -1192,15 +1321,26 @@ class WorkerConnection:
                 await asyncio.sleep(self.heartbeat_interval_seconds)
 
         # This is the main loop after a connection is open successfully, receiving messages
-        tasks = (
+        tasks = [
             asyncio.create_task(receive()),
             asyncio.create_task(uplink.transmit()),
             asyncio.create_task(heartbeats()),
             asyncio.create_task(persist_contact()),
-        )
+        ]
         if registered:
             self._uplink = uplink
             self._serving.set()
+            if self.telemetry_store is not None:
+                tasks.append(
+                    asyncio.create_task(
+                        relay(
+                            self.telemetry_store,
+                            self.registration,
+                            delivery_consumer(self.host, self.port, self.registration.worker_id),
+                            self._exchange_telemetry,
+                        )
+                    )
+                )
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:

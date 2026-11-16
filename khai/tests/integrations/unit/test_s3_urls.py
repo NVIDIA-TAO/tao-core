@@ -3,6 +3,8 @@
 
 """Object URLs name S3 objects and prefixes without credentials and never echo rejected text."""
 
+from uuid import uuid4
+
 import pytest
 
 from khai.core.errors import ValidationError
@@ -50,7 +52,6 @@ def test_object_and_prefix_urls_parse_into_their_parts(text, expected):
         ("s3://a..b/key", "bucket"),
         ("s3://ab/key", "bucket"),
         ("s3://user@bucket/key", "url"),
-        ("http://user:pass@host/bucket/key", "endpoint"),
         ("http://host:99999/bucket/key", "endpoint"),
         ("s3://bucket/key?versionId=1", "url"),
         ("s3://bucket/key#fragment", "url"),
@@ -71,6 +72,19 @@ def test_malformed_urls_name_the_part_but_never_echo_the_value(text, field):
     assert error.value.info.details == {"field": field}
     if isinstance(text, str) and text:
         assert text not in str(error.value.info.to_dict())
+
+
+def test_object_url_userinfo_is_rejected_without_echoing_credentials():
+    # Synthetic credentials exist only for this test's execution.
+    password = uuid4().hex
+    url = f"http://user:{password}@host/bucket/key"
+    with pytest.raises(ValidationError) as error:
+        parse_object_url(url)
+    assert error.value.code == "invalid_object_url"
+    assert error.value.info.details == {"field": "endpoint"}
+    rendered = str(error.value) + repr(error.value.info.to_dict())
+    assert password not in rendered
+    assert url not in rendered
 
 
 def test_endpoints_normalize_case_and_a_trailing_slash_only():

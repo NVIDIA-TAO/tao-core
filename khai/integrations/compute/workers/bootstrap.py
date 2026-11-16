@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -75,6 +76,7 @@ class WorkerConfiguration:
     max_active_projects: int = 100
     stop_timeout_seconds: int = 10
     data_dir: Path | None = None
+    telemetry_sample_seconds: float = 5.0
 
     def __post_init__(self) -> None:
         resources = ResourceRequirements(gpu_devices=self.required_gpu_devices)
@@ -90,18 +92,14 @@ class WorkerConfiguration:
         except ValueError:
             address = None
         if address is None or address.is_unspecified or address.is_multicast:
-            raise ValidationError(
-                "invalid_worker_configuration", "Use an explicit reachable host IP address"
-            )
+            raise ValidationError("invalid_worker_configuration", "Use an explicit reachable host IP address")
         if type(self.host_port) is not int or not 1 <= self.host_port <= 65535:
             raise ValidationError("invalid_worker_configuration", "Host port must be 1 to 65535")
         endpoint_values = (self.docker_endpoint,)
         paths = (self.state_dir,) if self.data_dir is None else (self.state_dir, self.data_dir)
         for value in endpoint_values:
             if type(value) is not str or not value.strip() or any(c in value for c in "\x00\r\n"):
-                raise ValidationError(
-                    "invalid_worker_configuration", "Worker endpoint settings are invalid"
-                )
+                raise ValidationError("invalid_worker_configuration", "Worker endpoint settings are invalid")
         for value in paths:
             if (
                 not isinstance(value, Path)
@@ -110,17 +108,20 @@ class WorkerConfiguration:
                 or ".." in value.parts
                 or "\x00" in str(value)
             ):
-                raise ValidationError(
-                    "invalid_worker_configuration", "Absolute worker paths are required"
-                )
+                raise ValidationError("invalid_worker_configuration", "Absolute worker paths are required")
         for value in (
             self.heartbeat_interval_seconds,
             self.connect_timeout_seconds,
             self.reconnect_delay_seconds,
             self.expected_host_timeout_seconds,
             self.host_disconnect_timeout_seconds,
+            self.telemetry_sample_seconds,
         ):
             validate_timeout(value)
+        if self.telemetry_sample_seconds < 1:
+            raise ValidationError(
+                "invalid_telemetry_interval", "Telemetry sample interval must be at least one second"
+            )
         for value, maximum in (
             (self.max_active_projects, 1000),
             (self.stop_timeout_seconds, 300),
@@ -132,9 +133,7 @@ class WorkerConfiguration:
         try:
             endpoint = urlsplit(self.docker_endpoint)
         except ValueError:
-            raise ValidationError(
-                "invalid_worker_configuration", "Use a local Docker Unix socket"
-            ) from None
+            raise ValidationError("invalid_worker_configuration", "Use a local Docker Unix socket") from None
         if (
             endpoint.scheme != "unix"
             or endpoint.netloc
@@ -194,6 +193,7 @@ class WorkerDocument(BaseModel):
     max_active_projects: StrictInt = WorkerConfiguration.max_active_projects
     stop_timeout_seconds: StrictInt = WorkerConfiguration.stop_timeout_seconds
     data_dir: Path | None = WorkerConfiguration.data_dir
+    telemetry_sample_seconds: StrictFloat = WorkerConfiguration.telemetry_sample_seconds
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -223,6 +223,7 @@ class WorkerDocument(BaseModel):
             max_active_projects=self.max_active_projects,
             stop_timeout_seconds=self.stop_timeout_seconds,
             data_dir=self.data_dir,
+            telemetry_sample_seconds=self.telemetry_sample_seconds,
         )
 
 
@@ -258,9 +259,7 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
     try:
         parsed = WorkerDocument.model_validate(document)
     except DocumentValidationError:
-        raise ValidationError(
-            "invalid_worker_configuration", "Worker configuration is invalid"
-        ) from None
+        raise ValidationError("invalid_worker_configuration", "Worker configuration is invalid") from None
     parsed.configuration()  # Fail here, not after the service is installed.
     return document
 
@@ -320,11 +319,14 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     if sys.platform != "linux":
         raise ValidationError("unsupported_worker_os", "This worker service requires a Linux target")
     require_docker_group()
+    from khai.core.telemetry import TelemetryRecorder
     from khai.integrations.compute.connections import WorkerConnection
     from khai.integrations.compute.workers.docker import DockerRuntime
     from khai.integrations.compute.workers.entrypoint import ExecutionWorker
     from khai.integrations.compute.workers.service import WorkerService
     from khai.integrations.compute.workers.transfers import WorkerTransfers
+    from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
 
     _LOGGER.info(
         "Starting worker %s for target %s; host %s:%d",
@@ -342,6 +344,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         raise
     worker = None
     service = None
+    telemetry_store = None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     registered_signals = []
@@ -384,6 +387,36 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         except asyncio.CancelledError:
             worker = await construction
             raise
+        try:
+            telemetry_store = await SQLiteTelemetryStore.open(configuration.state_dir / "telemetry.sqlite")
+        except (KhaiError, OSError, RuntimeError, ValueError, sqlite3.Error):
+            # A damaged diagnostic DB must never prevent recovery or the watchdog
+            # from supervising containers that survived the previous worker.
+            _LOGGER.warning(
+                "Worker telemetry unavailable; execution recovery and safety supervision continue"
+            )
+        else:
+            recorder = TelemetryRecorder(telemetry_store, configuration.scope, configuration.worker_id)
+            worker.telemetry = recorder
+            if transfers is not None:
+                transfers.telemetry = recorder
+            try:
+                worker.resource_monitor = ResourceMonitoring(
+                    recorder,
+                    disk_path=configuration.data_dir or configuration.state_dir,
+                    state_dir=configuration.state_dir,
+                    interval_seconds=configuration.telemetry_sample_seconds,
+                )
+            except Exception:
+                # Diagnostic configuration must not disable existing-container
+                # recovery or worker-owned stop safeguards.
+                _LOGGER.warning("Worker resource monitoring unavailable; safety supervision continues")
+            recorder.record(
+                "worker.started",
+                component="worker_service",
+                category="worker",
+                attributes={"target_id": configuration.target_id, "worker_id": configuration.worker_id},
+            )
         await worker.start()
         service = WorkerService(worker)
         connection = WorkerConnection(
@@ -403,6 +436,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             connect_timeout_seconds=configuration.connect_timeout_seconds,
             reconnect_delay_seconds=configuration.reconnect_delay_seconds,
             expected_host_timeout_seconds=configuration.expected_host_timeout_seconds,
+            telemetry_store=telemetry_store,
         )
         if transfers is None:
             _LOGGER.warning("worker.json sets no data_dir; this worker refuses transfer Jobs")
@@ -420,10 +454,20 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             if service is not None:
                 await service.close()
         finally:
-            if worker is not None:
-                await worker.shutdown()
-            else:
-                await asyncio.to_thread(runtime.close)
+            try:
+                if worker is not None:
+                    await worker.shutdown()
+                else:
+                    await asyncio.to_thread(runtime.close)
+            finally:
+                if telemetry_store is not None:
+                    recorder.record(
+                        "worker.stopped",
+                        component="worker_service",
+                        category="worker",
+                        attributes={"worker_id": configuration.worker_id},
+                    )
+                    await telemetry_store.close()
             _LOGGER.info("Worker service stopped")
 
 

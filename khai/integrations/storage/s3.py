@@ -42,6 +42,7 @@ from khai.core.contracts.storage_objects import (
 )
 from khai.core.errors import KhaiError, NotFoundError, ValidationError
 from khai.core.interfaces.storage import Storage, StorageConfig, StorageController
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.integrations.storage.s3_client import build_boto3_client as build_boto3_client
 from khai.integrations.storage.s3_client import close_client
 from khai.integrations.storage.s3_config import RedactedSecret as RedactedSecret
@@ -250,7 +251,10 @@ class S3Storage(Storage):
     closes. After close every operation raises ``storage_closed``.
     """
 
-    def __init__(self, client: Any, config: S3StorageConfig) -> None:
+    def __init__(
+        self, client: Any, config: S3StorageConfig, telemetry: TelemetryRecorder | None = None
+    ) -> None:
+        self._telemetry = telemetry
         self._client = client
         self._bucket = config.bucket
         self._max_object_bytes = config.max_object_bytes
@@ -263,8 +267,17 @@ class S3Storage(Storage):
 
         The stored size is checked against the local size observed before sending.
         """
-        validate_storage_key(key)
-        return await self._run("upload", partial(self._upload_blocking, source, key))
+        with observe(
+            self._telemetry,
+            "storage.upload",
+            component="storage_plugin",
+            category="storage",
+            attributes={"backend": "s3", "operation": "upload"},
+        ) as observation:
+            validate_storage_key(key)
+            result = await self._run("upload", partial(self._upload_blocking, source, key))
+            observation.measurements["bytes"] = result.size_bytes
+            return result
 
     async def download(self, key: str, destination: Path) -> StorageObject:
         """Download ``key`` to ``destination``, replacing it atomically with a private (0600) file.
@@ -272,12 +285,28 @@ class S3Storage(Storage):
         The parent directory must exist. Data is staged in a private temporary file in that
         directory; no partial destination is ever left behind.
         """
-        validate_storage_key(key)
-        return await self._run("download", partial(self._download_blocking, key, destination))
+        with observe(
+            self._telemetry,
+            "storage.download",
+            component="storage_plugin",
+            category="storage",
+            attributes={"backend": "s3", "operation": "download"},
+        ) as observation:
+            validate_storage_key(key)
+            result = await self._run("download", partial(self._download_blocking, key, destination))
+            observation.measurements["bytes"] = result.size_bytes
+            return result
 
     async def list(self, query: StorageListQuery) -> StorageListing:
         """Return one page of immediate children, or all descendants for a recursive query."""
-        return await self._run("list", partial(self._list_blocking, query))
+        with observe(
+            self._telemetry,
+            "storage.list",
+            component="storage_plugin",
+            category="storage",
+            attributes={"backend": "s3", "operation": "list"},
+        ):
+            return await self._run("list", partial(self._list_blocking, query))
 
     async def presign(self, request: PresignRequest) -> PresignedRequest:
         """Sign ``request`` for this bucket, so someone without credentials can perform it.
@@ -285,9 +314,16 @@ class S3Storage(Storage):
         Signing is local and never contacts the endpoint. The returned URL is a bearer
         credential until it expires; never log it.
         """
-        if self._closed:
-            raise not_ready("storage_closed", "presign")
-        return await asyncio.to_thread(presign, self._client, self._bucket, request)
+        with observe(
+            self._telemetry,
+            "storage.presign",
+            component="storage_plugin",
+            category="storage",
+            attributes={"backend": "s3", "operation": "presign"},
+        ):
+            if self._closed:
+                raise not_ready("storage_closed", "presign")
+            return await asyncio.to_thread(presign, self._client, self._bucket, request)
 
     async def shutdown(self) -> None:
         """Refuse new operations, stop running ones cooperatively and wait for them.
@@ -462,7 +498,10 @@ class S3StorageController(StorageController):
     boto3 client builder, mainly for tests.
     """
 
-    def __init__(self, *, client_factory: S3ClientFactory | None = None) -> None:
+    def __init__(
+        self, *, client_factory: S3ClientFactory | None = None, telemetry: TelemetryRecorder | None = None
+    ) -> None:
+        self._telemetry = telemetry
         self._client_factory = client_factory or build_boto3_client
         self._lock = asyncio.Lock()
         self._config: S3StorageConfig | None = None
@@ -477,12 +516,21 @@ class S3StorageController(StorageController):
         :meth:`close`. An existing bucket is never modified; one owned by someone else
         is a failure.
         """
-        async with self._lock:
-            try:
-                return await self._create(_checked_config(config))
-            except KhaiError as failure:
-                _log_failure(failure)
-                return None
+        with observe(
+            self._telemetry,
+            "storage.initialize",
+            component="storage_controller",
+            category="storage",
+            attributes={"backend": "s3"},
+        ) as observation:
+            async with self._lock:
+                try:
+                    return await self._create(_checked_config(config))
+                except KhaiError as failure:
+                    observation.outcome = "failure"
+                    observation.attributes["error_code"] = failure.code
+                    _log_failure(failure)
+                    return None
 
     async def close(self) -> None:
         """Stop in-flight operations and release the client; idempotent.
@@ -510,7 +558,7 @@ class S3StorageController(StorageController):
         open_ready = partial(self._open_ready_client, config)
         self._client = await run_cooperatively(open_ready, _settle_limit_seconds(config), close_client)
         self._config = config
-        self._storage = S3Storage(self._client, config)
+        self._storage = S3Storage(self._client, config, telemetry=self._telemetry)
         return self._storage
 
     def _open_ready_client(self, config: S3StorageConfig, cancel: threading.Event) -> Any:

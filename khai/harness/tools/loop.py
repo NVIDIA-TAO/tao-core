@@ -13,6 +13,7 @@ from khai.core.contracts.invocations import AgentPhase
 from khai.core.contracts.llm import LLMRequest, LLMTurn, Message, pending_tool_calls
 from khai.core.errors import BudgetExceeded, CapabilityError, KhaiError, ProviderError
 from khai.core.interfaces.llm import LLMPort
+from khai.core.telemetry import observe
 from khai.harness.context.checkpoints import CheckpointPersistenceError, LoopCheckpoint
 from khai.harness.context.compaction import ContextCompactor
 from khai.harness.logs import elapsed_ms, log_event
@@ -53,17 +54,33 @@ async def run_tool_loop(
     budget (the provider's count), ``model_timeout`` when one model call takes longer than
     ``model_timeout_seconds``, and ``run_timeout`` past ``invocation_timeout_seconds``.
     """
-    limits = context.definition.limits
-    try:
-        return await asyncio.wait_for(
-            _run(llm, builder, context, tool_context), limits.invocation_timeout_seconds
-        )
-    except asyncio.TimeoutError:
-        raise BudgetExceeded(
-            "run_timeout",
-            f"The agent run exceeded {limits.invocation_timeout_seconds:g} s",
-            {"invocation_timeout_seconds": limits.invocation_timeout_seconds},
-        ) from None
+    with observe(
+        builder.telemetry,
+        "agent.invocation",
+        component="agent_runtime",
+        category="agent",
+        attributes={
+            "agent_name": context.definition.ref.name,
+            "agent_version": context.definition.ref.version,
+            "task_name": context.definition.task_name,
+            "purpose": "agent",
+        },
+        agent_id=context.definition.ref.name,
+        invocation_id=tool_context.invocation_id,
+        plan_id=context.task.get("plan_id"),
+        session_id=tool_context.session.session_id if tool_context.session else None,
+    ):
+        limits = context.definition.limits
+        try:
+            return await asyncio.wait_for(
+                _run(llm, builder, context, tool_context), limits.invocation_timeout_seconds
+            )
+        except asyncio.TimeoutError:
+            raise BudgetExceeded(
+                "run_timeout",
+                f"The agent run exceeded {limits.invocation_timeout_seconds:g} s",
+                {"invocation_timeout_seconds": limits.invocation_timeout_seconds},
+            ) from None
 
 
 async def _run(

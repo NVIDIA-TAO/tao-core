@@ -27,6 +27,7 @@ from khai.core.contracts.llm import (
 )
 from khai.core.contracts.tools import ProviderToolInput, ToolCall, ToolInputStatus
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.core.validation import require_non_empty
 
 if TYPE_CHECKING:
@@ -138,9 +139,15 @@ class OpenAICompatibleProvider:
     require the optional HTTP dependency or read credentials.
     """
 
-    def __init__(self, config: OpenAICompatibleConfig, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        config: OpenAICompatibleConfig,
+        client: httpx.AsyncClient | None = None,
+        telemetry: TelemetryRecorder | None = None,
+    ) -> None:
         if not isinstance(config, OpenAICompatibleConfig):
             raise ValidationError("invalid_provider_config", "Expected OpenAICompatibleConfig")
+        self._telemetry = telemetry
         self._config = config
         self._client = client
 
@@ -151,6 +158,48 @@ class OpenAICompatibleProvider:
         return self._config.capabilities
 
     async def generate(self, request: LLMRequest) -> LLMTurn:
+        """Return one turn and record actual provider usage, never message content."""
+        with observe(
+            self._telemetry,
+            "llm.call",
+            component="model_provider",
+            category="llm",
+            attributes={
+                "provider": request.model.model.provider,
+                "model": request.model.model.name,
+                "reasoning_effort": request.model.reasoning_effort,
+                "model_request_id": request.request_id,
+            },
+        ) as observation:
+            observation.measurements.update(
+                input_tokens=None,
+                output_tokens=None,
+                cached_input_tokens=None,
+                reasoning_output_tokens=None,
+                ttft_ms=None,
+            )
+            try:
+                turn = await self._generate(request)
+            except ProviderError as error:
+                status = error.detail.get("status_code")
+                observation.measurements["http_status_code"] = status if type(status) is int else None
+                observation.attributes["retryable"] = error.info.retryable
+                raise
+            observation.measurements.update(
+                input_tokens=turn.usage.input_tokens,
+                output_tokens=turn.usage.output_tokens,
+                cached_input_tokens=turn.usage.cached_input_tokens,
+                reasoning_output_tokens=turn.usage.reasoning_output_tokens,
+                tool_calls=len(turn.tool_calls),
+            )
+            observation.attributes.update(
+                finish_reason=turn.finish_reason.value,
+                effective_model=turn.effective_model.name if turn.effective_model else None,
+                effective_reasoning_effort=turn.effective_reasoning_effort,
+            )
+            return turn
+
+    async def _generate(self, request: LLMRequest) -> LLMTurn:
         """Return one complete response; cancellation propagates through HTTP cleanup."""
         failure = None
         try:

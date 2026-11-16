@@ -6,6 +6,7 @@ optional, and container Jobs keep the identities they had before transfers exist
 name object URLs only: the worker chooses where their files live."""
 
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 
@@ -192,7 +193,6 @@ def test_a_trailing_slash_names_a_prefix():
         "s3://khaibucket/in/a.png?x",
         "http://10.0.0.5:8333/b/k?X-Amz-Signature=secret",
         "s3://khaibucket/in/a.png#fragment",
-        "http://user:secret@10.0.0.5/b/k",
         "khaibucket/in/a.png",
         "s3:///in/a.png",
         "s3://khaibucket",
@@ -205,6 +205,18 @@ def test_object_urls_with_credentials_or_without_a_path_are_rejected(url):
     with pytest.raises(ValidationError) as error:
         _download(url=url)
     assert error.value.code == "invalid_object_url"
+
+
+def test_object_url_userinfo_is_rejected_without_echoing_credentials():
+    # Synthetic credentials exist only for this test's execution.
+    password = uuid4().hex
+    url = f"http://user:{password}@10.0.0.5/b/k"
+    with pytest.raises(ValidationError) as error:
+        _download(url=url)
+    assert error.value.code == "invalid_object_url"
+    rendered = str(error.value) + repr(error.value.info.to_dict())
+    assert password not in rendered
+    assert url not in rendered
 
 
 def test_the_longest_object_url_is_accepted():

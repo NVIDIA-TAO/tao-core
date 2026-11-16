@@ -338,9 +338,12 @@ class GpuSmokeRunner:
             timings,
             self._uploads,
             self._downloads,
+            telemetry=self._cv.telemetry,
         )
         compute.start(loop)
-        return gear_site(config, load_site(config.site), compute, self._cv.model_store)
+        return gear_site(
+            config, load_site(config.site), compute, self._cv.model_store, telemetry=self._cv.telemetry
+        )
 
     async def _registered_worker(
         self, request: GpuSmokeRequest, report: ProgressReport

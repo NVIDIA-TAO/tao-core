@@ -50,6 +50,7 @@ from khai.core.cv.container import ExecutionPort
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.vocab import Operation
 from khai.core.errors import ValidationError
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DATA_GEAR_STEPS, DataGearSessions
 from khai.harness.cv.defaults import SiteDefaults
@@ -256,6 +257,7 @@ def service_session(
     owner: str,
     compute: Any = None,
     model_store: Any = None,
+    telemetry: TelemetryRecorder | None = None,
 ) -> Iterator[CvService]:
     """``owner``'s service over the configured store and backends, under an exclusive file lock
     (``compute`` and ``model_store``: the composition root's injected providers)."""
@@ -265,7 +267,7 @@ def service_session(
         store = LoopStore(config.db)
         try:
             context = load_site(config.site)
-            execution, model_gear = _backends(config, context, compute, model_store)
+            execution, model_gear = _backends(config, context, compute, model_store, telemetry)
             ports = ServicePorts(
                 store=store,
                 execution=execution,
@@ -274,6 +276,7 @@ def service_session(
                 defaults=SiteDefaults.load(config.defaults) if config.defaults else SiteDefaults(),
                 stages=PRODUCTION_STAGES if config.domain == PRODUCTION_DOMAIN else STAGES,
                 decision_overdue_seconds=config.decision_overdue_seconds,
+                telemetry=telemetry,
             )
             yield CvService(ports, config.workspace, owner)
         finally:
@@ -308,7 +311,13 @@ def model_catalog(config_path: Path) -> CvModelCatalog:
     return CvModelCatalog(load_site(SessionConfig.load(config_path).site))
 
 
-def gear_site(config: SessionConfig, context: CvContext, compute: Any, model_store: Any = None) -> GearSite:
+def gear_site(
+    config: SessionConfig,
+    context: CvContext,
+    compute: Any,
+    model_store: Any = None,
+    telemetry: TelemetryRecorder | None = None,
+) -> GearSite:
     """The site the gear sessions of ``config`` run on: its Jobs on ``compute`` (the composition root's
     ``RegisteredCompute``), mounting the site's stores; ``model_store``: the composition root's models
     store factory. ``invalid_config`` without the ``data_gear`` section, ``compute_backend_unavailable``
@@ -338,6 +347,7 @@ def gear_site(config: SessionConfig, context: CvContext, compute: Any, model_sto
         paths=paths,
         gpus=config.gpus,
         model_store=store,
+        telemetry=telemetry,
     )
 
 
@@ -346,10 +356,11 @@ def _backends(
     context: CvContext,
     compute: Any,
     model_store: Any = None,
+    telemetry: TelemetryRecorder | None = None,
 ) -> tuple[ExecutionPort, ExecutionPort]:
     """Data Gear and Model Gear backends: the gear sessions in production, else scripted."""
     if config.domain == PRODUCTION_DOMAIN:
-        site = gear_site(config, context, compute, model_store)
+        site = gear_site(config, context, compute, model_store, telemetry=telemetry)
         return DataGearSessions(site), ModelGearSessions(site)
     scenario: Mapping[str, Any] = read_json(config.scenario, "scenario")
     config.backend_state.mkdir(parents=True, exist_ok=True)

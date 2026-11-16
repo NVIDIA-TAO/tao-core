@@ -51,6 +51,7 @@ from khai.core.contracts.sessions import ConversationMessage
 from khai.core.contracts.tools import ToolDefinition
 from khai.core.errors import BudgetExceeded, CapabilityError, ValidationError
 from khai.core.interfaces.memory import MemoryPort
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.definitions import AgentDefinition
 from khai.harness.context.estimation import EstimatedTokenCounter
 from khai.harness.context.packing import ContextEvidence, ContextPacker, PackingInput, TokenCounter
@@ -108,9 +109,11 @@ class ContextBuilder:
         capabilities: ModelCapabilities,
         retrieval: RetrievalPorts | None = None,
         token_counter: TokenCounter | EstimatedTokenCounter | None = None,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
         if retrieval is not None and not isinstance(retrieval, RetrievalPorts):
             raise ValidationError("invalid_retrieval_ports", "Retrieval ports must be typed")
+        self.telemetry = telemetry
         self._dispatcher = dispatcher
         self._capabilities = capabilities
         self._ports = retrieval if retrieval is not None else RetrievalPorts()
@@ -158,6 +161,39 @@ class ContextBuilder:
         return (await self.prepare_with_report(context)).request
 
     async def prepare_with_report(self, context: ContextInput) -> PreparedContext:
+        """Build context and record content-free retrieval and packing measurements."""
+        with observe(
+            self.telemetry,
+            "context.prepared",
+            component="context_builder",
+            category="context",
+            agent_id=context.definition.ref.name,
+            invocation_id=context.invocation_id,
+            session_id=context.session.session_id if context.session else None,
+        ) as observation:
+            prepared = await self._prepare_with_report(context)
+            report = prepared.report
+            observation.attributes.update(
+                token_count_mode=self.token_count_mode,
+                memory_status=report["memory"]["status"],
+                knowledge_status=report["knowledge"]["status"],
+            )
+            observation.measurements.update(
+                input_tokens_estimate=prepared.input_tokens,
+                input_budget_tokens=self.input_budget(context.definition),
+                retrieval_duration_ms=prepared.retrieval_seconds * 1000,
+                evidence_token_delta=prepared.evidence_token_delta,
+            )
+            for name in ("history", "memory", "knowledge"):
+                for field in ("available", "retrieved", "packed", "omitted"):
+                    value = report[name].get(field)
+                    if value is not None:
+                        observation.measurements[f"{name}_{field}"] = (
+                            len(value) if isinstance(value, list) else value
+                        )
+            return prepared
+
+    async def _prepare_with_report(self, context: ContextInput) -> PreparedContext:
         """Retrieve the definition's evidence for this run (once per run) and build the first
         request, with a content-free report (history kept, each source's status, the retrieval
         time; token estimates or configured counter values when packing is enabled). An internal
@@ -177,13 +213,9 @@ class ContextBuilder:
                 RetrievalQueries(
                     session=context.session,
                     policy=policy,
-                    memory=(
-                        None if policy.memory is None else policy.memory.for_task(task, context.session)
-                    ),
+                    memory=(None if policy.memory is None else policy.memory.for_task(task, context.session)),
                     knowledge=(
-                        None
-                        if policy.knowledge is None
-                        else policy.knowledge.for_task(task, context.session)
+                        None if policy.knowledge is None else policy.knowledge.for_task(task, context.session)
                     ),
                     knowledge_queries=tuple(
                         source.for_task(task, context.session) for source in policy.knowledge_queries
@@ -233,9 +265,29 @@ class ContextBuilder:
         )
         return request, input_tokens, input_tokens - packer.count(without)
 
-    def build(
-        self, context: ContextInput, evidence: Sequence[ContextEvidence] | None = None
-    ) -> LLMRequest:
+    def build(self, context: ContextInput, evidence: Sequence[ContextEvidence] | None = None) -> LLMRequest:
+        """Build every model request, with budget metadata but without its messages."""
+        with observe(
+            self.telemetry,
+            "context.built",
+            component="context_builder",
+            category="context",
+            invocation_id=context.invocation_id,
+            attributes={"token_count_mode": self.token_count_mode},
+        ) as observation:
+            result = self._build(context, evidence)
+            packer = self._packer_for(context.definition)
+            observation.measurements.update(
+                input_budget_tokens=self.input_budget(context.definition),
+                input_tokens_estimate=packer.count(result)
+                if packer is not None and self.telemetry is not None
+                else None,
+                message_count=len(result.messages),
+                tool_definitions=len(result.tools),
+            )
+            return result
+
+    def _build(self, context: ContextInput, evidence: Sequence[ContextEvidence] | None = None) -> LLMRequest:
         """The request for the next model call of the run, with ``evidence`` (default: the
         context's own)."""
         definition = context.definition
@@ -248,9 +300,7 @@ class ContextBuilder:
         # With compaction enabled history is mandatory: only an accepted summary
         # may replace it. Optional evidence remains packable as whole records.
         if definition.compaction is not None:
-            bare = replace(
-                request, messages=(request.messages[0], *request.messages[1 + len(evidence) :])
-            )
+            bare = replace(request, messages=(request.messages[0], *request.messages[1 + len(evidence) :]))
             return packer.pack(
                 PackingInput(
                     request=bare,

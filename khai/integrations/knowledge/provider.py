@@ -23,6 +23,7 @@ from khai.core.errors import (
     ProviderError,
     ValidationError,
 )
+from khai.core.telemetry import observe
 from khai.integrations.knowledge.index import vector_blob
 from khai.integrations.knowledge.store import canonical
 
@@ -55,6 +56,21 @@ class KnowledgeProvider:
         self._store = store
 
     async def ingest(self, record: KnowledgeRecord) -> KnowledgeRef:
+        """Stage one knowledge record and report outcome without recording its text."""
+        with observe(
+            self._store.telemetry, "knowledge.ingest", component="knowledge_provider", category="rag"
+        ) as observation:
+            result = await self._ingest(record)
+            observation.attributes.update(
+                collection_id=result.collection,
+                snapshot_id=result.snapshot,
+                source_version=record.provenance.source_version,
+                source_id=record.provenance.source_id,
+            )
+            observation.measurements["record_count"] = 1
+            return result
+
+    async def _ingest(self, record: KnowledgeRecord) -> KnowledgeRef:
         """Embed and atomically stage one immutable record and its derived index entry."""
         if not isinstance(record, KnowledgeRecord):
             raise ValidationError("invalid_knowledge_record", "Expected a prepared knowledge record")
@@ -137,6 +153,20 @@ class KnowledgeProvider:
         return state
 
     async def retrieve(self, query: KnowledgeQuery) -> tuple[EvidenceChunk, ...]:
+        """Retrieve published evidence and report count and latency, never query or chunks."""
+        with observe(
+            self._store.telemetry, "knowledge.retrieve", component="knowledge_provider", category="rag"
+        ) as observation:
+            result = await self._retrieve_observed(query)
+            observation.measurements.update(
+                result_count=len(result),
+                requested_count=query.limit,
+                citation_count=sum(item.record.citation is not None for item in result),
+            )
+            observation.attributes["status"] = "empty" if not result else "found"
+            return result
+
+    async def _retrieve_observed(self, query: KnowledgeQuery) -> tuple[EvidenceChunk, ...]:
         """Return scoped ranked evidence, preserving pinned-version and failure semantics."""
         if not isinstance(query, KnowledgeQuery):
             raise ValidationError("invalid_knowledge_query", "Expected a scoped knowledge query")

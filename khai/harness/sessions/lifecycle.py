@@ -28,6 +28,7 @@ from khai.core.interfaces.memory import MemoryPort
 from khai.core.interfaces.runtime import RuntimeStore
 from khai.core.interfaces.session import SessionStore
 from khai.core.interfaces.user_requests import UserRequestStore
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.core.validation import require_non_empty
 
 
@@ -124,7 +125,10 @@ class SessionLifecycle:
     Conflicts/cancellation propagate; callers reload rather than replaying effects.
     """
 
-    def __init__(self, stores: SessionStores, binding: SessionBinding) -> None:
+    def __init__(
+        self, stores: SessionStores, binding: SessionBinding, telemetry: TelemetryRecorder | None = None
+    ) -> None:
+        self._telemetry = telemetry
         self._stores = stores
         self._binding = binding
 
@@ -140,18 +144,32 @@ class SessionLifecycle:
 
     async def create(self, session_id: str) -> SessionState:
         """Create an empty conversation, or return an existing correctly bound one."""
-        key = SessionKey(session_id=session_id, scope=self._binding.scope)
-        stored = await self._stores.sessions.load(key)
-        if stored is not None:
-            return self._require_session(stored, key)
-        return await self._save(SessionState(key=key, gateway_agent=self._binding.gateway))
+        with observe(
+            self._telemetry,
+            "session.create",
+            component="session_lifecycle",
+            category="session",
+            session_id=session_id,
+        ):
+            key = SessionKey(session_id=session_id, scope=self._binding.scope)
+            stored = await self._stores.sessions.load(key)
+            if stored is not None:
+                return self._require_session(stored, key)
+            return await self._save(SessionState(key=key, gateway_agent=self._binding.gateway))
 
     async def restore(self, session_id: str) -> SessionState:
         """Restore public history by ID inside the configured user/workspace scope.
 
         Callers do not supply scope; private invocation checkpoints remain separate.
         """
-        return await self._restore_bound(SessionKey(session_id=session_id, scope=self._binding.scope))
+        with observe(
+            self._telemetry,
+            "session.restore",
+            component="session_lifecycle",
+            category="session",
+            session_id=session_id,
+        ):
+            return await self._restore_bound(SessionKey(session_id=session_id, scope=self._binding.scope))
 
     async def _restore_bound(self, key: SessionKey) -> SessionState:
         """Keep full scope validation for internal operations carrying typed references."""
@@ -168,26 +186,33 @@ class SessionLifecycle:
         references validate past outcomes only; they cannot publish new dialogue.
         The provider repeats these checks atomically to reject concurrent changes.
         """
-        original = await self._restore_source(key)
-        if type(expected_version) is not int or original.version != expected_version:
-            raise ConflictError("session_version_conflict", "Conversation version changed")
-        if original.gateway_agent == self._binding.gateway:
-            return original
-        for invocation_key in original.invocations:
-            if not (await self._load_invocation(invocation_key)).is_terminal:
-                raise ConflictError(
-                    "active_session_invocation", "Finish or resolve active work before rebinding"
-                )
-        history = tuple(
-            agent
-            for agent in (*original.historical_gateway_agents, original.gateway_agent)
-            if agent != self._binding.gateway
-        )
-        expected = replace(
-            original, gateway_agent=self._binding.gateway, historical_gateway_agents=history
-        )
-        rebound = await self._stores.sessions.rebind_gateway(key, expected_version)
-        return self._require_saved(expected, rebound)
+        with observe(
+            self._telemetry,
+            "session.rebind_gateway",
+            component="session_lifecycle",
+            category="session",
+            session_id=key.session_id,
+        ):
+            original = await self._restore_source(key)
+            if type(expected_version) is not int or original.version != expected_version:
+                raise ConflictError("session_version_conflict", "Conversation version changed")
+            if original.gateway_agent == self._binding.gateway:
+                return original
+            for invocation_key in original.invocations:
+                if not (await self._load_invocation(invocation_key)).is_terminal:
+                    raise ConflictError(
+                        "active_session_invocation", "Finish or resolve active work before rebinding"
+                    )
+            history = tuple(
+                agent
+                for agent in (*original.historical_gateway_agents, original.gateway_agent)
+                if agent != self._binding.gateway
+            )
+            expected = replace(
+                original, gateway_agent=self._binding.gateway, historical_gateway_agents=history
+            )
+            rebound = await self._stores.sessions.rebind_gateway(key, expected_version)
+            return self._require_saved(expected, rebound)
 
     async def accept(self, request: UserRequest) -> SessionState:
         """Persist an immutable user submission, then append its public transcript entry.
@@ -196,17 +221,23 @@ class SessionLifecycle:
         This does not route/consume a clarification or dispatch an agent: those
         effects require the application's routing transaction/recovery boundary.
         """
-        acceptance = await self._prepare_acceptance(request)
-        if not acceptance.request_persisted:
-            identifier = await self._stores.requests.put(request)
-            loaded = await self._stores.requests.get(request.session, request.request_id)
-            if identifier != request.request_id or loaded != request:
-                raise ProviderError(
-                    "invalid_request_commit", "Provider did not preserve the user submission"
-                )
-        if acceptance.prepared == acceptance.original:
-            return acceptance.original
-        return await self._save(acceptance.prepared)
+        with observe(
+            self._telemetry,
+            "session.accept",
+            component="session_lifecycle",
+            category="memory" if "accept" in ("remember", "recall") else "session",
+        ):
+            acceptance = await self._prepare_acceptance(request)
+            if not acceptance.request_persisted:
+                identifier = await self._stores.requests.put(request)
+                loaded = await self._stores.requests.get(request.session, request.request_id)
+                if identifier != request.request_id or loaded != request:
+                    raise ProviderError(
+                        "invalid_request_commit", "Provider did not preserve the user submission"
+                    )
+            if acceptance.prepared == acceptance.original:
+                return acceptance.original
+            return await self._save(acceptance.prepared)
 
     async def prepare_accept(self, request: UserRequest) -> SessionState:
         """Validate a submission and prepare its transcript update without writing.
@@ -214,7 +245,13 @@ class SessionLifecycle:
         Runtime commits this snapshot, immutable request and invocation transition
         together. Reading a snapshot does not reserve its version or dispatch work.
         """
-        return (await self._prepare_acceptance(request)).prepared
+        with observe(
+            self._telemetry,
+            "session.prepare_accept",
+            component="session_lifecycle",
+            category="memory" if "prepare_accept" in ("remember", "recall") else "session",
+        ):
+            return (await self._prepare_acceptance(request)).prepared
 
     async def _prepare_acceptance(self, request: UserRequest) -> _Acceptance:
         if not isinstance(request, UserRequest):
@@ -268,14 +305,20 @@ class SessionLifecycle:
         truth or provenance checksums. The provider preserves immutable versions.
         No messages are automatically ingested and no curated knowledge is written.
         """
-        if not isinstance(record, MemoryRecord):
-            raise ValidationError("invalid_memory_record", "Remember requires a typed memory record")
-        provider = self._memory_provider()
-        await self._restore_source(record.ref.session)
-        reference = await provider.remember(record)
-        if not isinstance(reference, MemoryRef) or reference != record.ref:
-            raise ProviderError("invalid_memory_commit", "Memory provider changed the record reference")
-        return reference
+        with observe(
+            self._telemetry,
+            "session.remember",
+            component="session_lifecycle",
+            category="memory" if "remember" in ("remember", "recall") else "session",
+        ):
+            if not isinstance(record, MemoryRecord):
+                raise ValidationError("invalid_memory_record", "Remember requires a typed memory record")
+            provider = self._memory_provider()
+            await self._restore_source(record.ref.session)
+            reference = await provider.remember(record)
+            if not isinstance(reference, MemoryRef) or reference != record.ref:
+                raise ProviderError("invalid_memory_commit", "Memory provider changed the record reference")
+            return reference
 
     async def recall(self, query: MemoryQuery) -> tuple[MemoryItem, ...]:
         """Recall explicit scoped memories without adding them to any agent context.
@@ -285,31 +328,37 @@ class SessionLifecycle:
         This API exposes no private invocation history and grants no internal
         agent access to public conversations; context admission is a separate gate.
         """
-        if not isinstance(query, MemoryQuery):
-            raise ValidationError("invalid_memory_query", "Recall requires a typed memory query")
-        provider = self._memory_provider()
-        await self._restore_bound(query.session)
-        if query.include_cross_session and not self._binding.allow_cross_session_memory:
-            raise CapabilityError("cross_session_memory_disabled", "Cross-session memory is disabled")
-        items = await provider.recall(query)
-        if type(items) is not tuple or len(items) > query.limit:
-            raise ProviderError(
-                "invalid_memory_response", "Memory provider returned an invalid result page"
-            )
-        references: set[MemoryRef] = set()
-        sources = {query.session}
-        for item in items:
-            if not isinstance(item, MemoryItem):
-                raise ProviderError("invalid_memory_response", "Memory results require typed records")
-            query.require_matches(item)
-            reference = item.record.ref
-            if reference in references:
-                raise ProviderError("duplicate_memory_result", "Memory results cannot repeat a record")
-            references.add(reference)
-            if reference.session not in sources:
-                await self._restore_source(reference.session)
-                sources.add(reference.session)
-        return items
+        with observe(
+            self._telemetry,
+            "session.recall",
+            component="session_lifecycle",
+            category="memory" if "recall" in ("remember", "recall") else "session",
+        ):
+            if not isinstance(query, MemoryQuery):
+                raise ValidationError("invalid_memory_query", "Recall requires a typed memory query")
+            provider = self._memory_provider()
+            await self._restore_bound(query.session)
+            if query.include_cross_session and not self._binding.allow_cross_session_memory:
+                raise CapabilityError("cross_session_memory_disabled", "Cross-session memory is disabled")
+            items = await provider.recall(query)
+            if type(items) is not tuple or len(items) > query.limit:
+                raise ProviderError(
+                    "invalid_memory_response", "Memory provider returned an invalid result page"
+                )
+            references: set[MemoryRef] = set()
+            sources = {query.session}
+            for item in items:
+                if not isinstance(item, MemoryItem):
+                    raise ProviderError("invalid_memory_response", "Memory results require typed records")
+                query.require_matches(item)
+                reference = item.record.ref
+                if reference in references:
+                    raise ProviderError("duplicate_memory_result", "Memory results cannot repeat a record")
+                references.add(reference)
+                if reference.session not in sources:
+                    await self._restore_source(reference.session)
+                    sources.add(reference.session)
+            return items
 
     def _memory_provider(self) -> MemoryPort:
         provider = self._stores.memory
@@ -324,62 +373,68 @@ class SessionLifecycle:
         This compatibility entry point verifies that exact stored pair for replay;
         it cannot repair a missing transcript by moving an old event to the tail.
         """
-        if not isinstance(event, HarnessEvent):
-            raise ValidationError("invalid_gateway_event", "Expected a typed harness event")
-        session = await self._restore_bound(event.session)
-        coordinator = self._stores.coordinator
-        if coordinator is None:
-            raise CapabilityError(
-                "publication_store_required", "Gateway verification requires the runtime coordinator"
-            )
-        publication = await coordinator.get_event(session.key, event.event_id)
-        if publication is None:
-            raise NotFoundError("publication_not_found", "Gateway publication was not found")
-        if not isinstance(publication, Publication) or publication.event != event:
-            raise ConflictError("publication_mismatch", "Gateway event differs from its publication")
-        if event.sequence >= session.next_event_sequence:
-            raise ValidationError("event_not_committed", "Publication is outside the committed sequence")
-        if event.invocation is None:
-            raise CapabilityError("missing_event_source", "Public dialogue needs an invocation")
-        source = await self._load_invocation(event.invocation)
-        request = await self._stores.requests.get(session.key, event.request_id)
-        if request is None:
-            raise NotFoundError(
-                "request_not_found", "Public dialogue needs its persisted user submission"
-            )
-        session.require_invocation(source)
-        if (
-            source.agent not in (session.gateway_agent, *session.historical_gateway_agents)
-            or event.audience is not EventAudience.USER
-            or event.kind
-            not in (
-                HarnessEventKind.OUTPUT,
-                HarnessEventKind.NEEDS_INPUT,
-                HarnessEventKind.ERROR,
-                HarnessEventKind.CANCELLED,
-            )
-            or (event.agent, event.task_id, event.request_id)
-            != (source.agent.name, source.task_id, request.request_id)
-            or (request.session, request.task_id) != (session.key, source.task_id)
+        with observe(
+            self._telemetry,
+            "session.append_gateway",
+            component="session_lifecycle",
+            category="memory" if "append_gateway" in ("remember", "recall") else "session",
         ):
-            raise CapabilityError("invalid_user_event", "Publication source or user turn does not match")
-        text = event.payload.get("text")
-        if not isinstance(text, str) or not text.strip():
-            raise ValidationError("missing_public_text", "Public dialogue needs explicit text")
-        expected = ConversationMessage(
-            message_id=f"event:{event.event_id}",
-            request_id=event.request_id,
-            task_id=event.task_id,
-            role=Role.ASSISTANT,
-            content=text,
-            source_agent=source.agent,
-            source_invocation=source.key,
-        )
-        if not self._existing_message(session, expected):
-            raise ConflictError(
-                "atomic_transcript_required", "Publication must already have its atomic transcript entry"
+            if not isinstance(event, HarnessEvent):
+                raise ValidationError("invalid_gateway_event", "Expected a typed harness event")
+            session = await self._restore_bound(event.session)
+            coordinator = self._stores.coordinator
+            if coordinator is None:
+                raise CapabilityError(
+                    "publication_store_required", "Gateway verification requires the runtime coordinator"
+                )
+            publication = await coordinator.get_event(session.key, event.event_id)
+            if publication is None:
+                raise NotFoundError("publication_not_found", "Gateway publication was not found")
+            if not isinstance(publication, Publication) or publication.event != event:
+                raise ConflictError("publication_mismatch", "Gateway event differs from its publication")
+            if event.sequence >= session.next_event_sequence:
+                raise ValidationError("event_not_committed", "Publication is outside the committed sequence")
+            if event.invocation is None:
+                raise CapabilityError("missing_event_source", "Public dialogue needs an invocation")
+            source = await self._load_invocation(event.invocation)
+            request = await self._stores.requests.get(session.key, event.request_id)
+            if request is None:
+                raise NotFoundError(
+                    "request_not_found", "Public dialogue needs its persisted user submission"
+                )
+            session.require_invocation(source)
+            if (
+                source.agent not in (session.gateway_agent, *session.historical_gateway_agents)
+                or event.audience is not EventAudience.USER
+                or event.kind
+                not in (
+                    HarnessEventKind.OUTPUT,
+                    HarnessEventKind.NEEDS_INPUT,
+                    HarnessEventKind.ERROR,
+                    HarnessEventKind.CANCELLED,
+                )
+                or (event.agent, event.task_id, event.request_id)
+                != (source.agent.name, source.task_id, request.request_id)
+                or (request.session, request.task_id) != (session.key, source.task_id)
+            ):
+                raise CapabilityError("invalid_user_event", "Publication source or user turn does not match")
+            text = event.payload.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ValidationError("missing_public_text", "Public dialogue needs explicit text")
+            expected = ConversationMessage(
+                message_id=f"event:{event.event_id}",
+                request_id=event.request_id,
+                task_id=event.task_id,
+                role=Role.ASSISTANT,
+                content=text,
+                source_agent=source.agent,
+                source_invocation=source.key,
             )
-        return session
+            if not self._existing_message(session, expected):
+                raise ConflictError(
+                    "atomic_transcript_required", "Publication must already have its atomic transcript entry"
+                )
+            return session
 
     async def list(self, query: SessionQuery) -> SessionPage:
         """Return a scoped bounded page; cursor semantics belong to the store."""
@@ -394,10 +449,17 @@ class SessionLifecycle:
 
     async def delete(self, key: SessionKey, expected_version: int) -> None:
         """Delete the conversation at its expected version; do not cascade to execution."""
-        session = await self._restore_bound(key)
-        if session.version != expected_version:
-            raise ConflictError("session_version_conflict", "Conversation version changed")
-        await self._stores.sessions.delete(key, expected_version)
+        with observe(
+            self._telemetry,
+            "session.delete",
+            component="session_lifecycle",
+            category="session",
+            session_id=key.session_id,
+        ):
+            session = await self._restore_bound(key)
+            if session.version != expected_version:
+                raise ConflictError("session_version_conflict", "Conversation version changed")
+            await self._stores.sessions.delete(key, expected_version)
 
     def _require_scope(self, key: SessionKey) -> None:
         if key.scope != self._binding.scope:

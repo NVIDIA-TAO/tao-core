@@ -30,6 +30,7 @@ from jsonschema import Draft202012Validator
 from khai.core.contracts.llm import AgentModelConfig, LLMRequest, Message, Role
 from khai.core.errors import KhaiError
 from khai.core.interfaces.llm import LLMPort
+from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.instructions import GEAR_AGENT, agent_instructions
 from khai.harness.logs import elapsed_ms, log_event
 
@@ -37,9 +38,7 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_SECONDS = 120.0
 DEFAULT_ATTEMPTS = 2
 # The answer format a model without structured output gets in the task message.
-ANSWER_FORMAT = (
-    "\n\nAnswer with only one JSON object, no other text, valid under this JSON Schema:\n{schema}"
-)
+ANSWER_FORMAT = "\n\nAnswer with only one JSON object, no other text, valid under this JSON Schema:\n{schema}"
 
 
 class AnsweredBy(str, Enum):
@@ -97,28 +96,38 @@ class LlmAgentTasks:
     instructions: str
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     attempts: int = DEFAULT_ATTEMPTS
+    telemetry: TelemetryRecorder | None = None
 
     def run(self, task: AgentTask) -> AgentTaskResult:
-        started = time.monotonic()
-        try:
-            outcome = asyncio.run(asyncio.wait_for(self._ask(task), self.timeout_seconds))
-        except (KhaiError, asyncio.TimeoutError, OSError) as error:
-            outcome = AgentTaskResult(
-                dict(task.default),
-                AnsweredBy.DEFAULT,
-                error=getattr(error, "code", type(error).__name__),
+        with observe(
+            self.telemetry,
+            "agent.decision",
+            component="decision_agent",
+            category="agent",
+            attributes={"task_name": task.name, "purpose": "gear"},
+        ) as observation:
+            started = time.monotonic()
+            try:
+                outcome = asyncio.run(asyncio.wait_for(self._ask(task), self.timeout_seconds))
+            except (KhaiError, asyncio.TimeoutError, OSError) as error:
+                outcome = AgentTaskResult(
+                    dict(task.default),
+                    AnsweredBy.DEFAULT,
+                    error=getattr(error, "code", type(error).__name__),
+                )
+            observation.attributes.update(answered_by=outcome.answered_by.value, error_code=outcome.error)
+            observation.outcome = "fallback" if outcome.answered_by is AnsweredBy.DEFAULT else "success"
+            log_event(
+                _LOGGER,
+                "agent_task.end",
+                task=task.name,
+                answered_by=outcome.answered_by.value,
+                duration_ms=elapsed_ms(started),
+                input_tokens=outcome.input_tokens,
+                output_tokens=outcome.output_tokens,
+                error_code=outcome.error,
             )
-        log_event(
-            _LOGGER,
-            "agent_task.end",
-            task=task.name,
-            answered_by=outcome.answered_by.value,
-            duration_ms=elapsed_ms(started),
-            input_tokens=outcome.input_tokens,
-            output_tokens=outcome.output_tokens,
-            error_code=outcome.error,
-        )
-        return outcome
+            return outcome
 
     async def _ask(self, task: AgentTask) -> AgentTaskResult:
         structured = self.llm.capabilities(self.model.model).supports_structured_output
@@ -177,6 +186,8 @@ def _problems(text: str, schema: Mapping[str, Any]) -> list[str]:
     return [f"{'/'.join(map(str, error.path)) or '<root>'}: {error.message}" for error in errors]
 
 
-def gear_agent_tasks(llm: LLMPort, model: AgentModelConfig, timeout_seconds: float) -> LlmAgentTasks:
+def gear_agent_tasks(
+    llm: LLMPort, model: AgentModelConfig, timeout_seconds: float, telemetry: TelemetryRecorder | None = None
+) -> LlmAgentTasks:
     """The gear agent: agent tasks answered by ``llm`` with the gear agent's instructions."""
-    return LlmAgentTasks(llm, model, agent_instructions(GEAR_AGENT), timeout_seconds)
+    return LlmAgentTasks(llm, model, agent_instructions(GEAR_AGENT), timeout_seconds, telemetry=telemetry)

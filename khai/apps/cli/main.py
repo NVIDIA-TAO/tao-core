@@ -15,6 +15,7 @@ from typing import Any, TextIO
 from khai.core.errors import KhaiError
 
 from khai.apps.cli import knowledge as knowledge_cli
+from khai.apps.cli import telemetry as telemetry_cli
 from khai.apps.cli.client import GatewayClient, GatewayError
 from khai.apps.cli.render import Renderer, Waiting
 from khai.apps.config.app import AppConfig
@@ -160,6 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("session_id", help="ID or unique prefix")
     show.add_argument("plan_id")
     knowledge_cli.add_commands(groups)
+    telemetry_cli.add_commands(groups)
     return parser
 
 
@@ -220,6 +222,8 @@ def main(
         client = (client_factory or _default_client)(settings)
         arguments.environment, arguments.gateway = environment, settings.base_url
         try:
+            if arguments.group == "telemetry":
+                return telemetry_cli.run(client, arguments, out, err)
             return _COMMANDS[(arguments.group, arguments.command)](
                 client, arguments, out, err
             )
@@ -323,6 +327,8 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
             gpu_smoke=application.gpu_smoke,
             storage_endpoints=application.storage_endpoints,
             cv_compute=application.cv_compute,
+            telemetry=application.telemetry_store,
+            telemetry_scope=config.scope,
         )
         # uvicorn uses the application logging handlers.
         uvicorn.run(

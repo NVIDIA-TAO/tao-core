@@ -106,6 +106,8 @@ def create_app(
     gpu_smoke: "GpuSmokeRunner | None" = None,
     storage_endpoints: "S3EndpointRegistry | None" = None,
     cv_compute: "RegisteredCompute | None" = None,
+    telemetry: Any = None,
+    telemetry_scope: Any = None,
 ) -> "FastAPI":
     """Build the gateway app; fastapi is imported here so importing this module stays cheap.
 
@@ -178,6 +180,9 @@ def create_app(
             yield
 
     app = FastAPI(title="khai gateway", lifespan=lifespan)
+    if telemetry_scope is not None:
+        from khai.apps.gateway.telemetry import install_routes
+        install_routes(app, telemetry, telemetry_scope)
 
     def require_endpoints() -> "S3EndpointRegistry":
         if storage_endpoints is None:

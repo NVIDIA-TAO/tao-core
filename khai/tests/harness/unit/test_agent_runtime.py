@@ -4,6 +4,7 @@
 """Agent definitions, the context builder and the tool loop: limits, budgets and context rules."""
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from khai.core.contracts.scope import AccessScope, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage
 from khai.core.contracts.tools import ToolCall, ToolDefinition
 from khai.core.errors import BudgetExceeded, CapabilityError, ProviderError, ValidationError
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.cv_agent import HANDOFFS_EXHAUSTED, CvAgentHandler
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.retrieval import MemoryRetrieval, RetrievalPolicy, RetrievalQuery
@@ -230,3 +232,29 @@ def test_the_cv_agent_tool_refuses_more_handoffs_than_the_run_allows():
         CvAgentHandler(_NeverRuns())({"instruction": "propose", "intent": "x"}, context)
     )
     assert failure.details == {"code": HANDOFFS_EXHAUSTED}
+
+
+def test_agent_context_telemetry_keeps_correlation_and_budget_failures():
+    events = []
+    recorder = TelemetryRecorder(SimpleNamespace(emit=events.append), SESSION.scope)
+    builder = _builder()
+    builder.telemetry = recorder
+    definition = _definition(max_model_turns=1)
+    context = ContextInput(definition=definition, task={"instruction": "PRIVATE_TASK"}, session=SESSION)
+    with pytest.raises(ProviderError):
+        asyncio.run(
+            run_tool_loop(
+                _Model(),
+                builder,
+                context,
+                ToolContext(owner="s", session=SESSION, invocation_id="test-invocation"),
+            )
+        )
+    assert recorder.failed_events == 0
+    agent = next(event for event in events if event.event_name == "agent.invocation")
+    assert agent.outcome == "error" and agent.attributes["error_code"] == "tool_rounds_exhausted"
+    assert agent.invocation_id == "test-invocation" and agent.session_id == "s"
+    prepared = next(event for event in events if event.event_name == "context.prepared")
+    assert prepared.measurements["input_budget_tokens"] == 1500
+    assert prepared.attributes["memory_status"] == "disabled"
+    assert all("PRIVATE_TASK" not in str(event.to_dict()) for event in events)
