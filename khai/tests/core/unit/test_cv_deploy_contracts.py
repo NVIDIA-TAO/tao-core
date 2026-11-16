@@ -1,0 +1,345 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Model Gear deploy contracts (KHAI-431): engine.json, the hardware profile, the compiler, the engine
+measure and evaluate requests, the deployment check's measurements, the compile / measure method params and
+the compile step.
+"""
+
+from copy import deepcopy
+
+import pytest
+
+from khai.core.cv.defaults import load
+from khai.core.cv.resolved import method_choice
+from khai.core.cv.schema import SCHEMAS, kind_schemas
+from khai.core.cv.schema.components import (
+    Compiled,
+    CompileRequest,
+    DeploymentCheck,
+    EngineEvaluateRequest,
+    EngineEvaluation,
+    EngineMeasureRequest,
+)
+from khai.core.cv.schema.deploy import (
+    ENGINE_SCHEMA,
+    EngineMetadata,
+    HardwareProfile,
+    engine_precision,
+    parse_engine_metadata,
+)
+from khai.core.cv.schema.export import Quantization
+from khai.core.cv.schema.methods import params_model
+from khai.core.cv.vocab import Module, Precision
+from khai.core.cv.workflows.definitions import predefined_workflows
+from khai.core.cv.workflows.steps import step_gives, step_needs
+from khai.core.cv.workflows.validate import check_workflow
+from khai.core.validation import validate_json
+
+SHA = "a" * 64
+
+
+def _ref(schema, digest="a"):
+    return {"uri": f"cache://{schema}", "sha256": digest * 64, "schema": schema}
+
+
+CHECKPOINT = _ref("model-checkpoint-quantized", "b")
+DATA = _ref("khai.dataset.v1", "c")
+EXPORTED = {
+    "schema_version": 1,
+    "metadata": _ref("model-export-metadata"),
+    "files": [_ref("model-onnx", "d")],
+    "provenance": {},
+}
+DEPLOYMENT = {"device": "a100", "runtime": "trt", "precision": "int8"}
+# The A100 of the D0 spike, in the TensorRT 26.03 image.
+HARDWARE = {
+    "gpu": "NVIDIA A100 80GB PCIe",
+    "compute_capability": "8.0",
+    "memory_mb": 81182,
+    "driver": "580.95.05",
+    "cuda": "13.0",
+    "tensorrt": "10.16.0.72",
+    "arch": "x86_64",
+    "platform": "discrete",
+}
+PROFILE = {"min": [1, 3, 256, 256], "opt": [8, 3, 256, 256], "max": [32, 3, 256, 256]}
+# The SigLIP2-PAS INT8 vision engine of the D0 spike.
+ENGINE = {
+    "schema": ENGINE_SCHEMA,
+    "model": "siglip2-pas",
+    "engine": {"path": "vision.engine", "sha256": "e" * 64, "size_bytes": 455309468},
+    "source": {"export": SHA, "graph": "vision", "onnx": "d" * 64, "checkpoint": "b" * 64},
+    "precision": "int8",
+    "hardware": HARDWARE,
+    "build": {
+        "strongly_typed": True,
+        "optimization_level": 3,
+        "hardware_compatibility": "none",
+        "workspace_mb": 8192,
+    },
+    "io": [
+        {
+            "name": "image",
+            "dtype": "uint8",
+            "shape": ["batch", 3, 256, 256],
+            "mode": "input",
+            "profile": PROFILE,
+        },
+        {"name": "image_embedding", "dtype": "float32", "shape": ["batch", 1152], "mode": "output"},
+    ],
+    "layers": {"total": 424, "by_precision": {"int8": 111, "fp32": 203, "int64": 108, "other": 2}},
+    "timing_cache": {"sha256": "f" * 64, "reused": False},
+    "build_seconds": 84.3,
+    "producer": {"package": "khai-deploy", "version": "0.1.0", "libraries": {"tensorrt": "10.16.0.72"}},
+}
+COMPILED = {
+    "schema_version": 1,
+    "engines": [
+        {
+            "graph": "vision",
+            "engine": _ref("model-trt-engine", "e"),
+            "metadata": _ref("model-engine-metadata", "1"),
+        }
+    ],
+    "checkpoint": CHECKPOINT,
+    "precision": "int8",
+    "hardware": HARDWARE,
+    "timing_cache": _ref("trt-timing-cache", "f"),
+    "provenance": {},
+}
+
+
+def _with(document, path, value):
+    """A copy of ``document`` with the item at ``path`` (keys and list indexes) set to ``value``."""
+    copy = deepcopy(document)
+    target = copy
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return copy
+
+
+def test_an_int8_engine_json_is_valid_in_the_model_and_its_published_schema():
+    parsed = parse_engine_metadata(ENGINE)
+    assert isinstance(parsed, EngineMetadata)
+    assert parsed.io[0].profile.opt == [8, 3, 256, 256]
+    validate_json(ENGINE, EngineMetadata.model_json_schema(by_alias=True))
+    assert SCHEMAS["engine-metadata.v1"] is EngineMetadata
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "match"),
+    [
+        (("io", 0, "profile"), None, "dynamic inputs have a profile"),
+        (("io", 1, "profile"), PROFILE, "dynamic inputs have a profile"),
+        (("io", 0, "profile", "min"), [1, 3, 256], "one rank"),
+        (("io", 0, "profile", "max"), [32, 3, 288, 256], "keeps the static axis 2"),
+        (("io", 0, "profile", "opt"), [64, 3, 256, 256], "min <= opt <= max"),
+        (("io", 1, "name"), "image", "names must be unique"),
+        (
+            ("io", 1),
+            {"name": "mask", "dtype": "int64", "shape": [1, 64], "mode": "input"},
+            "inputs and outputs",
+        ),
+        (("layers", "total"), 400, "add up to the total"),
+        (("build", "strongly_typed"), False, "strongly_typed"),
+        (("build", "optimization_level"), 6, "optimization_level"),
+        (("hardware", "compute_capability"), "sm80", "compute_capability"),
+        (("hardware", "platform"), "jetson", "aarch64"),
+        (("precision",), "int4", "precision"),
+    ],
+)
+def test_engine_json_rejects_inconsistent_documents(path, value, match):
+    with pytest.raises(ValueError, match=match):
+        parse_engine_metadata(_with(ENGINE, path, value))
+
+
+def test_a_jetson_engine_is_built_for_its_own_gpu_only():
+    jetson = {
+        **HARDWARE,
+        "gpu": "Orin",
+        "compute_capability": "8.7",
+        "arch": "aarch64",
+        "platform": "jetson",
+        "tensorrt": "10.3.0",
+    }
+    document = _with(ENGINE, ("hardware",), jetson)
+    parse_engine_metadata(document)
+    with pytest.raises(ValueError, match="its own GPU only"):
+        parse_engine_metadata(_with(document, ("build", "hardware_compatibility"), "ampere_plus"))
+
+
+def test_engine_json_of_another_schema_is_rejected():
+    for document in ({**ENGINE, "schema": "khai.engine.v2"}, {**ENGINE, "schema": None}, [ENGINE]):
+        with pytest.raises(ValueError, match="Unsupported engine metadata schema"):
+            parse_engine_metadata(document)
+
+
+def test_an_engine_runs_at_the_exports_precision_or_fp32():
+    fp16 = Quantization.parse(
+        {
+            "precision": "fp16",
+            "method": "ptq_fp16",
+            "tool": "torch",
+            "tool_version": "2.15",
+            "explicit": False,
+            "checkpoint": SHA,
+        }
+    )
+    assert engine_precision(fp16) == Precision.FP16
+    assert engine_precision(None) == Precision.FP32
+
+
+def test_the_compiler_builds_from_an_export_and_returns_one_engine_per_graph():
+    request = {"schema_version": 1, "model": "siglip2-pas", "exported": EXPORTED, "deployment": DEPLOYMENT}
+    CompileRequest.check(request)
+    CompileRequest.check({**request, "graphs": ["vision"], "timing_cache": _ref("trt-timing-cache", "f")})
+    request_schema, result_schema = kind_schemas("compiler")
+    validate_json(request, request_schema)
+    validate_json(COMPILED, result_schema)
+    Compiled.check(COMPILED)
+    with pytest.raises(ValueError, match="named once"):
+        CompileRequest.check({**request, "graphs": ["vision", "vision"]})
+    with pytest.raises(ValueError):
+        CompileRequest.check({**request, "exported": None})
+    with pytest.raises(ValueError, match="one engine"):
+        Compiled.check({**COMPILED, "engines": COMPILED["engines"] * 2})
+    with pytest.raises(ValueError):
+        Compiled.check({**COMPILED, "engines": []})
+
+
+def test_an_engine_measurement_judges_guards_on_samples_named_with_their_role():
+    request = {
+        "schema_version": 1,
+        "model": "siglip2-pas",
+        "compiled": COMPILED,
+        "deployment": DEPLOYMENT,
+        "guards": [{"task": "system", "metric": "latency_ms", "max": 15}],
+        "method": {"name": "trt_latency", "params": {"batch": 8}},
+    }
+    EngineMeasureRequest.check(request)
+    EngineMeasureRequest.check({**request, "dataset": DATA, "dataset_role": "proxy"})
+    with pytest.raises(ValueError, match="given together"):
+        EngineMeasureRequest.check({**request, "dataset": DATA})
+
+
+def test_a_deployment_check_types_engine_and_checkpoint_measurements_alike():
+    engine = {
+        "holds": True,
+        "measured": {
+            "latency_ms": 11.67,
+            "latency_p95_ms": 11.86,
+            "throughput_per_s": 684.8,
+            "memory_mb": 998,
+            "engine_mb": 434.2,
+        },
+        "target": {
+            "device": "a100",
+            "measured_on": "a100",
+            "estimated": False,
+            "runs": 100,
+            "batch": 8,
+            "hardware": HARDWARE,
+        },
+        "method": "trt_latency",
+        "checkpoint": CHECKPOINT,
+    }
+    assert DeploymentCheck.parse(engine).target.hardware.compute_capability == "8.0"
+    # measure.local_gpu (the model stack) times a checkpoint and reports its peak memory as it always did
+    local = {
+        "schema_version": 1,
+        "holds": False,
+        "measured": {"latency_ms": 3.2, "peak_memory_mb": 812.0},
+        "checkpoint": CHECKPOINT,
+        "method": "local_gpu",
+        "target": {"device": "orin", "measured_on": "cuda", "estimated": True, "runs": 100},
+    }
+    DeploymentCheck.check(local)
+    validate_json(local, kind_schemas("deployment-checker")[1])
+    with pytest.raises(ValueError, match="latency_ms"):
+        DeploymentCheck.check(_with(engine, ("measured",), {"memory_mb": 998}))
+    with pytest.raises(ValueError, match="runs"):
+        DeploymentCheck.check(_with(engine, ("target", "runs"), 0))
+
+
+def test_an_engine_evaluation_feeds_the_engines_as_the_export_says_and_reports_task_metrics():
+    EngineEvaluateRequest.check(
+        {
+            "schema_version": 1,
+            "model": "siglip2-pas",
+            "compiled": COMPILED,
+            "exported": EXPORTED,
+            "dataset": DATA,
+            "dataset_role": "proxy",
+            "method": {"name": "trt_accuracy"},
+        }
+    )
+    EngineEvaluation.check(
+        {
+            "schema_version": 1,
+            "metrics": {"retrieval_map": 0.74},
+            "checkpoint": CHECKPOINT,
+            "predictions": _ref("model-predictions", "9"),
+            "hardware": HARDWARE,
+            "provenance": {},
+        }
+    )
+    with pytest.raises(ValueError):
+        EngineEvaluateRequest.check(
+            {
+                "schema_version": 1,
+                "model": "siglip2-pas",
+                "compiled": COMPILED,
+                "exported": EXPORTED,
+                "dataset": DATA,
+            }
+        )
+
+
+def test_tensorrt_params_build_a_batch_profile_and_refuse_an_unordered_range():
+    model = params_model(Module.COMPILE, "tensorrt")
+    params = {
+        "workspace_mb": 8192,
+        "optimization_level": 3,
+        "batch": {"min": 1, "opt": 8, "max": 32},
+        "hardware_compatibility": "none",
+        "timing_cache": True,
+        "strict_precision": True,
+    }
+    parsed = model.parse(params)
+    assert parsed.batch.profile([3, 256, 256]).model_dump() == PROFILE
+    with pytest.raises(ValueError, match="min <= opt <= max"):
+        model.check(_with(params, ("batch", "opt"), 64))
+    with pytest.raises(ValueError):
+        model.check(_with(params, ("hardware_compatibility",), "turing_plus"))
+    params_model(Module.MEASURE, "trt_latency").check(
+        {"warmup_runs": 10, "timed_runs": 100, "batch": 8, "use_samples": True}
+    )
+    with pytest.raises(ValueError):
+        params_model(Module.MEASURE, "trt_accuracy").check({"batch": 0})
+
+
+def test_compile_builds_from_the_exported_graphs_and_compress_exports_its_student_first():
+    assert step_needs({"step": "compile"}) == ["exported"]
+    assert step_gives({"step": "compile"}) == ["engine"]
+    compress = predefined_workflows()["compress"]
+    final = [step["step"] for step in compress["final"]]
+    assert final.index("export") < final.index("compile")
+    check_workflow(compress)
+
+
+def test_a_hardware_profile_is_typed():
+    HardwareProfile.check(HARDWARE)
+    with pytest.raises(ValueError):
+        HardwareProfile.check({**HARDWARE, "arch": "ppc64le"})
+    with pytest.raises(ValueError):
+        HardwareProfile.check({**HARDWARE, "memory_mb": 0})
+
+
+def test_a_deployment_is_measured_on_its_engine_unless_local_gpu_is_chosen():
+    assert method_choice(load(), Module.MEASURE, {})["name"] == "trt_latency"
+    chosen = {"method": {"name": "local_gpu"}}
+    assert method_choice(load(), Module.MEASURE, chosen) == {
+        "name": "local_gpu",
+        "params": {"warmup_runs": 10, "timed_runs": 100},
+    }

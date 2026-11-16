@@ -128,8 +128,10 @@ export:
 compile:
   kind: compiler
   operation: compile
-  summary: Compile the chosen student for the deployment runtime (TensorRT or ONNX Runtime).
+  summary: >-
+    Build an engine per exported graph for the deployment target (TensorRT, strongly typed: the export's precision),
+    on the target's GPU; writes engine.json (khai.engine.v1) beside each engine.
   options:
     deployment: {type: deployment, configurable: true, required: true}
-  needs: [student]
+  needs: [exported]
   gives: [engine]

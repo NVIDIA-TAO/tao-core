@@ -518,7 +518,22 @@ def default_values() -> dict[str, Any]:
                 },
                 "qkd": {},
             },
-            "compile": {"default": "tensorrt", "tensorrt": {"workspace_mb": 4096}},
-            "measure": {"default": "local_gpu", "local_gpu": {"warmup_runs": 10, "timed_runs": 100}},
+            "compile": {
+                "default": "tensorrt",
+                "tensorrt": {
+                    "workspace_mb": 8192,
+                    "optimization_level": 3,
+                    "batch": {"min": 1, "opt": 8, "max": 32},
+                    "hardware_compatibility": "none",
+                    "timing_cache": True,
+                    "strict_precision": True,
+                },
+            },
+            "measure": {
+                "default": "trt_latency",
+                "local_gpu": {"warmup_runs": 10, "timed_runs": 100},
+                "trt_latency": {"warmup_runs": 10, "timed_runs": 100, "batch": 1, "use_samples": False},
+                "trt_accuracy": {"batch": 32},
+            },
         },
     }

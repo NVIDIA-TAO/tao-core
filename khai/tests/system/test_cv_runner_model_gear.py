@@ -206,7 +206,7 @@ class OneLoopWorkflowTests(unittest.TestCase):
             self.order(compress.round),
             ["search_student", "measure_students", "distill", "student_eval", "keep_pareto"],
         )
-        self.assertEqual(self.order(compress.final), ["distill", "fit", "compile", "student_eval"])
+        self.assertEqual(self.order(compress.final), ["distill", "fit", "export", "compile", "student_eval"])
         self.assertTrue({"kpi-checker", "labeler", "verifier"} <= set(deft.component_kinds))
         self.assertTrue({"fitter", "student-searcher", "distiller"} <= set(compress.component_kinds))
         self.assertNotIn("train", compress.operations)  # model gear only
@@ -225,7 +225,7 @@ class OneLoopWorkflowTests(unittest.TestCase):
             "rounds": 0,
             "final": [{"step": "compile", "deployment": {"$setting": "deployment"}}],
         }
-        with self.assertRaisesRegex(ValueError, "needs \\['student'\\]"):
+        with self.assertRaisesRegex(ValueError, "needs \\['exported'\\]"):
             load_workflow(loop)
         staged = {
             **{k: v for k, v in loop.items() if k not in ("baseline", "round", "rounds", "final")},

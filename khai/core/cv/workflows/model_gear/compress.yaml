@@ -32,6 +32,7 @@ rounds: {$setting: search_rounds}
 final:
   - {step: distill, id: full, of: student, mode: full, epochs: {$setting: distill_epochs}, qkd: {$setting: qkd}}
   - {step: fit, id: fit_student, of: student, deployment: {$setting: deployment}}
+  - {step: export, id: export_student, of: student}
   - {step: compile, deployment: {$setting: deployment}}
   - {step: student_eval, id: final_eval, of: student, deployment: {$setting: deployment}}
 stops: [target_met, no_gain, max_rounds]
