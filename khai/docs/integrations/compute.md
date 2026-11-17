@@ -51,8 +51,6 @@ Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST` and `KHAI_HOST_PORT` are
 | `KHAI_WORKER_ID`, `KHAI_TARGET_ID` | The machine's hostname. Must pass the listener's identity rule (1 to 256 characters, no spaces or control characters). |
 | `KHAI_USER_ID`, `KHAI_WORKSPACE_ID` | `dummy-user` and `default`. These form the worker's scope, so set them to the `AccessScope` of the host's plugin. |
 | `KHAI_DOCKER_ENDPOINT` | `unix:///var/run/docker.sock`. |
-| `KHAI_ALLOWED_MOUNT_ROOTS` | Colon-separated absolute paths; defaults to `<root>/data`. |
-| `KHAI_DATA_DIR` | The worker's data directory, where transfers keep their files and which containers mount on request (`ContainerSpec.data_dir_mount`). Must lie inside an allowed mount root; defaults to the first one. |
 | `KHAI_REQUIRED_GPU_DEVICES` | Comma-separated `all`, indices or GPU UUIDs; omitted means CPU-only readiness. |
 | `KHAI_MAX_ACTIVE_PROJECTS` | How many Projects (containers) may be open at once, 1 to 1000; defaults to 100, so it rarely needs setting. A gear session opens one per image of the khai-cv config's `data_gear.execution`. The unit's stop timeout grows with it (see below). |
 | `KHAI_PYTHON` | `python3`. |
@@ -96,7 +94,7 @@ find "$KHAI_TARGET_ROOT" -type d -exec chmod g+s {} +
 
 Run it as the account that owns the files; `chgrp` needs that account to be a member of `<group>`. Entries another account owns, such as files a container wrote under `data/`, report errors and must be fixed by their owner.
 
-The root holds `venv/`, `state/`, `data/`, `worker.json`, the unit file and a deployment receipt. Setup also refuses any `KHAI_ALLOWED_MOUNT_ROOTS` entry that contains the target root or the checkout, with `mount_root_contains_worker_sources`, so a launched container cannot rewrite the code or state the worker depends on.
+The root holds `venv/`, `state/`, `data/`, `worker.json`, the unit file and a deployment receipt. The root is the worker's working directory: containers may mount only inside `data/` (the one `allowed_mount_roots` entry), which is also the data directory, where transfers keep their files and which containers mount on request (`ContainerSpec.data_dir_mount`). `KHAI_ALLOWED_MOUNT_ROOTS` and `KHAI_DATA_DIR` are no longer read; setup refuses them (`invalid_worker_settings`). Setup also refuses a checkout inside `data/` (`mount_root_contains_worker_sources`), so a launched container cannot rewrite the code or state the worker depends on.
 
 On success setup prints the worker ID, target root and host address, then names `systemctl status khai-worker.service` and `journalctl -u khai-worker.service -f`. It prints no machine-readable receipt.
 

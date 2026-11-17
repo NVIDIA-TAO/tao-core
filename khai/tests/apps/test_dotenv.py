@@ -18,7 +18,6 @@ LLM = {
     "KHAI_LLM_MAX_CONTEXT_TOKENS": "8000",
     "KHAI_LLM_MAX_OUTPUT_TOKENS": "512",
     "KHAI_LLM_BASE_URL": "https://models.example/v1",
-    "KHAI_CHAT_SYSTEM_PROMPT": "Be helpful.",
 }
 
 
@@ -91,7 +90,6 @@ class LLMSettingsTests(unittest.TestCase):
                          ("gpt-test", 8000, 512))
         self.assertEqual(settings.api_key_env_var, "KHAI_LLM_API_KEY")
         self.assertEqual(settings.base_url, "https://models.example/v1")
-        self.assertEqual(settings.system_prompt, "Be helpful.")
         self.assertFalse(settings.allow_http)
 
     def test_every_setting_can_be_overridden(self):
@@ -103,7 +101,6 @@ class LLMSettingsTests(unittest.TestCase):
                 "KHAI_LLM_TIMEOUT_SECONDS": "5.5",
                 "KHAI_LLM_OUTPUT_TOKEN_PARAMETER": "max_tokens",
                 "KHAI_LLM_ALLOW_HTTP": "true",
-                "KHAI_CHAT_SYSTEM_PROMPT": "Be brief.",
                 "KHAI_CHAT_HISTORY_MESSAGES": "6",
             }
         )
@@ -111,19 +108,14 @@ class LLMSettingsTests(unittest.TestCase):
             (settings.base_url, settings.api_key_env_var, settings.timeout_seconds, settings.output_token_parameter),
             ("http://localhost:8000/v1", "MY_KEY", 5.5, "max_tokens"),
         )
-        self.assertEqual((settings.allow_http, settings.system_prompt, settings.history_messages), (True, "Be brief.", 6))
+        self.assertEqual((settings.allow_http, settings.history_messages), (True, 6))
 
-    def test_endpoint_and_prompt_are_required_and_explicit_limits_are_validated(self):
-        required = (
-            "KHAI_LLM_BASE_URL",
-            "KHAI_CHAT_SYSTEM_PROMPT",
-        )
+    def test_the_endpoint_is_required_and_explicit_limits_are_validated(self):
+        required = ("KHAI_LLM_BASE_URL",)
         for missing in required:
             with self.subTest(missing=missing), self.assertRaises(ValidationError) as caught:
                 LLMSettings.from_environment({k: v for k, v in LLM.items() if k != missing})
             self.assertEqual(caught.exception.code, "missing_llm_setting")
-        with self.assertRaises(ValidationError):
-            LLMSettings.from_environment({**LLM, "KHAI_CHAT_SYSTEM_PROMPT": "  "})
         with self.assertRaises(ValidationError):
             LLMSettings.from_environment({**LLM, "KHAI_LLM_BASE_URL": ""})
         invalid = [
@@ -142,7 +134,7 @@ class LLMSettingsTests(unittest.TestCase):
                 LLMSettings.from_environment({**LLM, **override})
 
     def test_app_config_carries_llm_settings_only_when_configured(self):
-        agent = {"KHAI_GATEWAY_AGENT_NAME": "intake", "KHAI_GATEWAY_AGENT_VERSION": "1"}
+        agent = {}
         self.assertIsNone(AppConfig.from_environment(agent).llm)
         self.assertEqual(AppConfig.from_environment({**agent, **LLM}).llm.model_name, "gpt-test")
 

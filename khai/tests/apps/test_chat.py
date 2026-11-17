@@ -13,6 +13,7 @@ from khai.core.contracts.tools import ToolCall
 from khai.core.errors import ConflictError, NotFoundError, ProviderError, ValidationError
 
 from khai.apps.bootstrap.factory import ApplicationFactory
+from khai.harness.agents.intake import INTAKE_BASE_PROMPT
 from khai.harness.runtime.engine import MAX_USER_TEXT_CHARS
 from khai.harness.planning.manager import automatic_message
 from apps_support import (
@@ -94,7 +95,7 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         await self.turn(service, "second")
 
         system = llm.requests[1].messages[0]
-        self.assertTrue(system.content.startswith("SYSTEM PROMPT"))
+        self.assertTrue(system.content.startswith(INTAKE_BASE_PROMPT))
         self.assertIn("Plans are not available yet", system.content)
         self.assertEqual(
             [(m.role.value, m.content) for m in llm.requests[1].messages[1:]],
@@ -345,11 +346,10 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         windows = [state.checkpoint.state["history_window"] for state in await self.chat_invocations()]
         self.assertEqual(windows, [40, 36])
 
-    async def test_fingerprint_changes_with_prompt_history_window_or_model(self):
+    async def test_fingerprint_changes_with_history_window_or_model(self):
         base = make_chat_service(self.application, ScriptedLLM())._agent.fingerprint
         self.assertEqual(base, make_chat_service(self.application, ScriptedLLM())._agent.fingerprint)
         self.assertNotEqual(base, make_chat_service(self.application, ScriptedLLM(), history_messages=3)._agent.fingerprint)
-        self.assertNotEqual(base, make_chat_service(self.application, ScriptedLLM(), system_prompt="Other")._agent.fingerprint)
 
     async def test_an_empty_model_outcome_is_kept_in_private_history_without_fabricated_text(self):
         turn = LLMTurn(text="", finish_reason=FinishReason.MAX_TOKENS, provider_finish_reason="length")

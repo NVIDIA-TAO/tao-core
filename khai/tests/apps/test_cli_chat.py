@@ -147,10 +147,10 @@ class GatewayStartupTests(TemporaryDirectoryMixin, unittest.TestCase):
         return code, err.getvalue(), run, key_after
 
     BASE = (
-        "KHAI_GATEWAY_AGENT_NAME=intake\nKHAI_GATEWAY_AGENT_VERSION=1\n"
+        "KHAI_GATEWAY_PORT=8650\n"
         "KHAI_LLM_MODEL=gpt-test\nKHAI_LLM_MAX_CONTEXT_TOKENS=8000\nKHAI_LLM_MAX_OUTPUT_TOKENS=512\n"
         "KHAI_LLM_API_KEY_ENV=KHAI_TEST_KEY\n"
-        "KHAI_LLM_BASE_URL=https://models.example/v1\nKHAI_CHAT_SYSTEM_PROMPT=Be helpful.\n"
+        "KHAI_LLM_BASE_URL=https://models.example/v1\n"
     )
 
     def test_settings_come_from_the_env_file_and_chat_routes_are_served(self):
@@ -182,14 +182,14 @@ class GatewayStartupTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["port"], 9002)
 
     def test_without_a_model_the_gateway_serves_sessions_but_not_chat(self):
-        code, err, run, _ = self.serve("KHAI_GATEWAY_AGENT_NAME=intake\nKHAI_GATEWAY_AGENT_VERSION=1\n")
+        code, err, run, _ = self.serve("KHAI_GATEWAY_PORT=8650\n")
         self.assertEqual(code, 0)
         self.assertNotIn("warning", err)
         app = run.call_args.args[0]
         self.assertIn("/v1/sessions", {route.path for route in app.routes})
 
     def test_a_malformed_env_file_fails_without_echoing_its_content(self):
-        code, err, run, _ = self.serve("KHAI_GATEWAY_AGENT_NAME=intake\nsk-this-is-a-secret\n")
+        code, err, run, _ = self.serve("KHAI_GATEWAY_PORT=8650\nsk-this-is-a-secret\n")
         self.assertEqual(code, 1)
         self.assertIn("invalid_env_file", err)
         self.assertNotIn("sk-this-is-a-secret", err)

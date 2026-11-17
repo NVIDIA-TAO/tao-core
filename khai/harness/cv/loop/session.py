@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configuration and the locked service session each khai.op action runs in (``run_action``).
 
-The config is a JSON file; relative paths in it are resolved against the file's directory::
+The config is a JSON file; relative paths in it are resolved against the file's directory, or against
+the folder ``SessionConfig.load`` is given (the gateway's working folder for its built-in config)::
 
     {"db": "loop.sqlite", "workspace": "work", "site": "site.json", "defaults": "defaults.json",
      "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "jobs"}}
@@ -16,7 +17,10 @@ The config is a JSON file; relative paths in it are resolved against the file's 
 ``bindings`` are the site's model bindings (``registries.bindings.BindingCatalog``; a binding's
 ``pack`` may name a research pack folder with its own manifest, relative to the site file);
 ``cv_defaults`` (optional) override the CV defaults (``khai.core.cv.defaults``); ``stores`` (optional)
-are the site's dataset and model stores and model sources (``cv/stores.py``).
+are the site's dataset and model stores and model sources (``cv/stores.py``); ``data_gear``
+(optional) holds this machine's values of the config's ``data_gear``: ``gpus`` and the execution's
+``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` and ``min_free_gb``
+(``SITE_DATA_GEAR_SCHEMA``).
 ``defaults`` is optional: the site's task defaults that complete partial TaskSpecs
 (``cv/defaults.py``). ``domain`` is optional: ``scripted`` (default) runs the gear recipes on the
 scripted backends; ``production`` runs the Data Gear and the Model Gear as sessions on the workflow
@@ -199,6 +203,25 @@ CONFIG_SCHEMA = {
 }
 
 
+# The site file's optional ``data_gear`` section: this machine's values of the config's ``data_gear``
+# (``gpus``) and ``data_gear.execution`` (the worker, the containers' user and /dev/shm size, the
+# transfers check's S3 location, the free disk space), over the config's own. The images and their
+# routing stay the config's.
+SITE_EXECUTION_KEYS = ("worker_id", "container_user", "shm_size", "transfers_url", "min_free_gb")
+SITE_DATA_GEAR_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "gpus": CONFIG_SCHEMA["properties"]["data_gear"]["properties"]["gpus"],
+        "execution": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {key: EXECUTION_SCHEMA["properties"][key] for key in SITE_EXECUTION_KEYS},
+        },
+    },
+}
+
+
 SITE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -207,6 +230,7 @@ SITE_SCHEMA = {
         "bindings": {"type": "array", "items": {"type": "object"}},
         "cv_defaults": {"type": "object"},
         "stores": STORES_SCHEMA,
+        "data_gear": SITE_DATA_GEAR_SCHEMA,
     },
 }
 
@@ -226,18 +250,22 @@ class SessionConfig:
     decision_overdue_seconds: float = DECISION_OVERDUE_SECONDS
 
     @classmethod
-    def load(cls, path: Path) -> "SessionConfig":
+    def load(cls, path: Path, base: Path | None = None) -> "SessionConfig":
+        """The config at ``path``, its relative paths resolved against ``base`` (default: the file's
+        own folder). When the site file exists, its ``data_gear`` section overrides this machine's
+        values of the config's ``data_gear`` (``SITE_DATA_GEAR_SCHEMA``)."""
         if not path.is_file():
             raise ValidationError("invalid_config", f"No khai.op config at {path}", {"path": str(path)})
         raw = read_json(path, "khai.op config")
         require_schema(CONFIG_SCHEMA, raw, "invalid_config", "The khai.op config is invalid")
-        root = path.parent
+        root = base if base is not None else path.parent
+        site = root / raw["site"]
         execution = raw["execution"]
-        gear = raw.get("data_gear")
+        gear = _with_site_values(raw.get("data_gear"), site)
         return cls(
             db=root / raw["db"],
             workspace=root / raw["workspace"],
-            site=root / raw["site"],
+            site=site,
             scenario=root / execution["scenario"],
             backend_state=root / execution["state"],
             defaults=root / raw["defaults"] if "defaults" in raw else None,
@@ -246,9 +274,25 @@ class SessionConfig:
             gear_execution=(
                 gear_execution(gear["execution"], root / gear["root"] / COMPUTE_FOLDER) if gear else None
             ),
-            gpus=raw.get("data_gear", {}).get("gpus"),
+            gpus=gear.get("gpus") if gear else None,
             decision_overdue_seconds=raw.get("decision_overdue_seconds", DECISION_OVERDUE_SECONDS),
         )
+
+
+def _with_site_values(gear: Mapping[str, Any] | None, site: Path) -> dict[str, Any] | None:
+    """The config's ``data_gear`` with the site file's ``data_gear`` values over it; a missing site
+    file changes nothing (``load_site`` reports it). ``invalid_config`` for an invalid section."""
+    if gear is None:
+        return None
+    if not site.is_file():
+        return dict(gear)
+    raw = read_json(site, "site")
+    values = raw.get("data_gear", {}) if isinstance(raw, Mapping) else {}
+    require_schema(SITE_DATA_GEAR_SCHEMA, values, "invalid_config", "The site's data_gear section is invalid")
+    merged = {**gear, "execution": {**gear["execution"], **values.get("execution", {})}}
+    if "gpus" in values:
+        merged["gpus"] = values["gpus"]
+    return merged
 
 
 @contextmanager
@@ -306,9 +350,10 @@ def _resolved_pack(binding: Mapping[str, Any], root: Path) -> dict[str, Any]:
     return dict(binding)
 
 
-def model_catalog(config_path: Path) -> CvModelCatalog:
-    """The configured site's model catalog, outside any action session."""
-    return CvModelCatalog(load_site(SessionConfig.load(config_path).site))
+def model_catalog(config_path: Path, base: Path | None = None) -> CvModelCatalog:
+    """The configured site's model catalog, outside any action session (``base``: as for
+    ``SessionConfig.load``)."""
+    return CvModelCatalog(load_site(SessionConfig.load(config_path, base).site))
 
 
 def gear_site(

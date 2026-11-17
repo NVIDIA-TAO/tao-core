@@ -193,6 +193,82 @@ def test_the_tools_pass_their_compute_backend_to_the_actions(tmp_path):
     assert built.call_args.kwargs["compute"] is compute
 
 
+def write_site_values(root: Path, data_gear: dict) -> None:
+    """Give ``root``'s site file (``write_config``'s) this machine's ``data_gear`` values."""
+    site = json.loads((root / "site.json").read_text())
+    (root / "site.json").write_text(json.dumps({**site, "data_gear": data_gear}))
+
+
+def test_the_relative_paths_resolve_against_the_folder_given(tmp_path):
+    config_folder, work = tmp_path / "config", tmp_path / "work"
+    config_folder.mkdir(), work.mkdir()
+    path = write_config(config_folder, {"execution": COMPUTE})
+    config = SessionConfig.load(path, work)
+    assert (config.db, config.site) == (work / "state" / "loop.sqlite", work / "site.json")
+    assert config.gear_execution.root == work / "gears" / "compute"
+    assert SessionConfig.load(path).site == config_folder / "site.json"  # default: the file's own folder
+
+
+def test_the_site_file_sets_this_machines_gear_values(tmp_path):
+    path = write_config(tmp_path, {"execution": {**COMPUTE, "shm_size": "8g"}, "gpus": 1})
+    values = {
+        "worker_id": "worker-2",
+        "container_user": "1000:1001",
+        "transfers_url": "s3://khai-bucket/transfers/",
+        "min_free_gb": 50,
+    }
+    write_site_values(tmp_path, {"gpus": 4, "execution": values})
+    config = SessionConfig.load(path)
+    execution = config.gear_execution
+    assert config.gpus == 4
+    assert (execution.worker_id, execution.container_user, execution.transfers_url) == (
+        "worker-2",
+        "1000:1001",
+        "s3://khai-bucket/transfers/",
+    )
+    assert (execution.min_free_gb, execution.shm_size) == (50, "8g")  # the config's value where the site has none
+    assert dict(execution.images) == COMPUTE["images"]
+
+
+@pytest.mark.parametrize(
+    ("data_gear", "issue"),
+    [
+        ({"execution": {"images": {"pytorch": PYTORCH}}}, "images"),
+        ({"execution": {"default_image": "data_services"}}, "default_image"),
+        ({"root": "elsewhere"}, "root"),
+        ({"execution": {"container_user": "1000:1001:1"}}, "container_user"),
+        ({"gpus": -1}, "gpus"),
+    ],
+)
+def test_the_site_file_cannot_change_the_images_or_set_invalid_values(tmp_path, data_gear, issue):
+    path = write_config(tmp_path, {"execution": COMPUTE})
+    write_site_values(tmp_path, data_gear)
+    with pytest.raises(ValidationError) as raised:
+        SessionConfig.load(path)
+    assert raised.value.code == "invalid_config"
+    assert any(issue in item for item in raised.value.info.details["issues"]), raised.value.info.details
+
+
+def test_the_tools_run_the_actions_on_their_working_folder(tmp_path):
+    config_folder, work = tmp_path / "config", tmp_path / "work"
+    config_folder.mkdir(), work.mkdir()
+    path = write_config(config_folder, {"execution": COMPUTE})
+    write_config(work, {"execution": COMPUTE})  # the site file the working folder holds
+    write_site_values(work, {"execution": {"container_user": "1000:1001"}})
+    settings = KhaiCvToolSettings(config_path=path, work_dir=work, compute=FakeCompute())
+    with built_sites() as built:
+        asyncio.run(run_action_async(settings, "s1", "catalog", {}))
+    assert built.call_args.kwargs["execution"].container_user == "1000:1001"
+    assert (work / "state" / "loop.sqlite").is_file()
+    assert not (config_folder / "state").exists()
+
+
+def test_a_relative_working_folder_is_refused(tmp_path):
+    with pytest.raises(ValidationError) as raised:
+        KhaiCvToolSettings(config_path=tmp_path / "khai-cv.json", work_dir=Path("work"))
+    assert raised.value.code == "invalid_cv_setting"
+
+
 class EndingGear(GearSessions):
     """A gear whose run ends at once in the state the request names."""
 

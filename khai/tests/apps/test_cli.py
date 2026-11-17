@@ -140,12 +140,10 @@ class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
     def test_gateway_serve_validates_configuration_before_starting(self):
         out, err = io.StringIO(), io.StringIO()
         base = {
-            "KHAI_GATEWAY_AGENT_NAME": "intake",
-            "KHAI_GATEWAY_AGENT_VERSION": "1",
             "KHAI_ENV_FILE": str(self.directory / "no-such.env"),
         }
         for environment, expected in (
-            ({"KHAI_ENV_FILE": base["KHAI_ENV_FILE"]}, "missing_gateway_agent"),
+            ({**base, "KHAI_GATEWAY_AGENT_NAME": "intake"}, "retired_setting"),
             ({**base, "KHAI_GATEWAY_HOST": "0.0.0.0"}, "gateway_host_not_loopback"),
             ({**base, "KHAI_GATEWAY_PORT": "nope"}, "invalid_config"),
         ):

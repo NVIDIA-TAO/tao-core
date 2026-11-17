@@ -87,7 +87,7 @@ class ScriptedLLM:
         return LLMTurn(text=f"echo: {last_user}", finish_reason=FinishReason.END_TURN)
 
 
-def make_chat_service(application, llm, *, history_messages=40, system_prompt="SYSTEM PROMPT"):
+def make_chat_service(application, llm, *, history_messages=40):
     limits = ExecutionLimits(
         max_model_turns=1,
         max_tool_calls=0,
@@ -100,7 +100,6 @@ def make_chat_service(application, llm, *, history_messages=40, system_prompt="S
     )
     definition = intake_definition(
         application.config.gateway_agent,
-        system_prompt,
         AgentModelConfig(model=FAKE_MODEL, max_output_tokens=100),
         limits,
         history_messages,

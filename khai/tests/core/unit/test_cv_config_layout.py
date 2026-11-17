@@ -15,10 +15,14 @@ FIXTURES_ROOT = Path(__file__).resolve().parents[1] / "fixtures"
 
 
 def test_configuration_paths_cover_the_declared_models_package(declared_test_models):
-    """The declared config folders are the models packages plus any common sibling."""
-    (models_dir,) = config_dirs()
-    assert models_dir.name == "test_models"
-    assert (models_dir / "probe_model" / "experiment.yaml").is_file()
+    """The declared config folders are the models packages plus any common sibling: khai's built-in
+    ``models`` and ``common`` first, then the test-installed ``test_models`` (no common sibling)."""
+    built_in, common, test_models = config_dirs()
+    assert (built_in.name, common.name, test_models.name) == ("models", "common", "test_models")
+    assert built_in.parent == common.parent == Path(loader.__file__).resolve().parents[1]
+    assert (built_in / "siglip2_pas" / "experiment.yaml").is_file()
+    assert (common / "common_config.py").is_file()
+    assert (test_models / "probe_model" / "experiment.yaml").is_file()
 
 
 @pytest.fixture

@@ -7,12 +7,20 @@
 #   ./onboarding.sh
 #
 # It asks whether to run the gateway in an NVIDIA OpenShell sandbox or in a plain Docker
-# container, installs OpenShell if you want it to, writes .env from your answers, builds the
-# gateway image, starts the gateway and installs the khai CLI here. Each step is a script in
-# scripts/ that can also be run on its own later, for example to restart or reconfigure.
+# container, installs OpenShell if you want it to, writes .env from your answers (including the
+# gateway's working folder on this machine, KHAI_WORK_DIR), lets the OpenShell gateway mount host
+# folders if you agree, builds the gateway image, starts the gateway with the working folder
+# mounted and installs the khai CLI here. Each step is a script in scripts/ that can also be run on
+# its own later, for example to restart or reconfigure.
+#
+# OpenShell mounts a host folder into a sandbox only when its gateway's config switches host bind
+# mounts on; OpenShell calls that an unsafe operator override, because every sandbox of that
+# gateway may then mount host folders, so onboarding asks first.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/scripts/lib/common.sh"
+
+OPENSHELL_CONFIG_DIR="$HOME/.config/openshell"
 
 print_welcome() {
   info "KHAI gateway onboarding"
@@ -52,7 +60,74 @@ ensure_openshell() {
 
 configure() {
   step "Settings"
-  "$SCRIPTS_DIR/configure_env.sh" "$DEPLOY_MODE"
+  if [ "$LOCAL_WORKER" = y ]; then
+    "$SCRIPTS_DIR/configure_env.sh" "$DEPLOY_MODE" "$WORKER_ROOT/data"
+  else
+    "$SCRIPTS_DIR/configure_env.sh" "$DEPLOY_MODE"
+  fi
+}
+
+# The config file the OpenShell gateway reads (OPENSHELL_GATEWAY_CONFIG in its gateway.env), or nothing.
+openshell_gateway_config() {
+  local line value=""
+  [ -f "$OPENSHELL_CONFIG_DIR/gateway.env" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      OPENSHELL_GATEWAY_CONFIG=*) value=$(strip_quotes "${line#OPENSHELL_GATEWAY_CONFIG=}") ;;
+    esac
+  done <"$OPENSHELL_CONFIG_DIR/gateway.env"
+  printf '%s' "$value"
+}
+
+bind_mounts_enabled() {
+  local config
+  config=$(openshell_gateway_config)
+  [ -n "$config" ] && [ -f "$config" ] \
+    && grep -Eq '^[[:space:]]*allow_driver_config[[:space:]]*=[[:space:]]*true' "$config" \
+    && grep -Eq '^[[:space:]]*enable_bind_mounts[[:space:]]*=[[:space:]]*true' "$config"
+}
+
+# The sandbox mounts the working folder, so the OpenShell gateway must allow host bind mounts. When it
+# does not, write the README's gateway config (only where none exists) and restart the gateway, after
+# asking; an existing config is left for you to change.
+ensure_bind_mounts() {
+  local config="$OPENSHELL_CONFIG_DIR/gateway.toml" existing
+  step "OpenShell host folders"
+  if bind_mounts_enabled; then
+    info "The OpenShell gateway lets sandboxes mount host folders."
+    return 0
+  fi
+  info "The sandbox mounts the working folder from this machine. The OpenShell gateway allows that only"
+  info "with host bind mounts switched on, which OpenShell calls an unsafe operator override: every"
+  info "sandbox of this OpenShell gateway may then mount host folders."
+  existing=$(openshell_gateway_config)
+  if [ -n "$existing" ] || [ -e "$config" ]; then
+    fail "the OpenShell gateway has its own config (${existing:-$config}): set allow_driver_config = true" \
+      "and enable_bind_mounts = true in it (README, Gear-session Jobs under OpenShell), restart it and" \
+      "run ./onboarding.sh again"
+  fi
+  confirm "Switch host bind mounts on and restart the OpenShell gateway?" y \
+    || fail "the sandbox cannot mount the working folder without host bind mounts; run ./onboarding.sh" \
+      "again to switch them on"
+  mkdir -p "$OPENSHELL_CONFIG_DIR"
+  cat >"$config" <<'EOF'
+[openshell]
+version = 2
+
+[openshell.gateway]
+compute_driver = "docker"
+
+[openshell.drivers.docker]
+socket_path = "/var/run/docker.sock"
+allow_driver_config = true
+enable_bind_mounts = true
+
+[openshell.drivers.docker.resource_admission]
+enabled = false
+EOF
+  printf 'OPENSHELL_GATEWAY_CONFIG=%s\n' "$config" >>"$OPENSHELL_CONFIG_DIR/gateway.env"
+  info "Wrote $config and named it in $OPENSHELL_CONFIG_DIR/gateway.env."
+  restart_gateway_service
 }
 
 build_image() {
@@ -78,17 +153,97 @@ install_cli() {
   fi
 }
 
+# Where a worker on this machine is installed: its working directory (KHAI_TARGET_ROOT), holding its
+# environment, state, worker.json and service, and data/, the only folder its containers may mount.
+WORKER_ROOT=${KHAI_WORKER_ROOT:-$HOME/khai-worker}
+SETUP_WORKER="$ROOT_DIR/integrations/compute/scripts/setup_worker.sh"
+LOCAL_WORKER=n  # y: a GPU worker is installed on this machine
+
+# The address a worker on this machine dials: the listener's own, or loopback when it binds every
+# interface (the sandbox forward or the host-network container listens there too).
+local_listener_host() {
+  local address
+  address=$(setting KHAI_WORKER_LISTENER_ADDRESS)
+  [ "$address" != 0.0.0.0 ] || address=127.0.0.1
+  printf '%s' "$address"
+}
+
+# The address a worker on another machine dials: the listener's own, else this machine's first
+# address (hostname -I), else a placeholder to fill in.
+remote_listener_host() {
+  local address
+  address=$(setting KHAI_WORKER_LISTENER_ADDRESS)
+  if [ "$address" = 0.0.0.0 ]; then
+    address=""
+    if command -v hostname >/dev/null 2>&1; then
+      address=$(hostname -I 2>/dev/null | { read -r first _ || true; printf '%s' "${first:-}"; })
+    fi
+    [ -n "$address" ] || address='<address of this machine>'
+  fi
+  printf '%s' "$address"
+}
+
+# The command that installs the worker on this machine.
+local_worker_command() {
+  printf 'KHAI_TARGET_ROOT=%q KHAI_HOST=%s KHAI_HOST_PORT=%s bash %q' \
+    "$WORKER_ROOT" "$(local_listener_host)" "$(setting KHAI_WORKER_LISTENER_PORT)" "$SETUP_WORKER"
+}
+
+# Whether a GPU worker runs on this machine too. Then the gateway's working folder is the worker's
+# data folder (WORKER_ROOT/data), mounted into the sandbox or container at the same path, so the
+# two share files directly; the rest of WORKER_ROOT (the worker's environment and state) stays out
+# of the gateway's and the containers' reach.
+choose_worker() {
+  local problem
+  step "GPU worker"
+  info "A GPU worker on this machine is installed into $WORKER_ROOT; the gateway then works in its"
+  info "data folder, $WORKER_ROOT/data, so the gateway and the worker share files directly."
+  if confirm "Install a GPU worker on this machine (needs Ubuntu, Docker and passwordless sudo)?" n; then
+    problem=$(work_dir_problem "$WORKER_ROOT/data")
+    [ -z "$problem" ] || fail "the worker's data folder $WORKER_ROOT/data is $problem; set KHAI_WORKER_ROOT elsewhere"
+    LOCAL_WORKER=y
+  fi
+}
+
+# Install the worker on this machine (setup_worker.sh), its KHAI_HOST and KHAI_HOST_PORT the gateway's
+# worker listener. It runs before the gateway starts, because setup claims only an empty
+# WORKER_ROOT and the gateway creates the shared folder inside it; the worker keeps trying to
+# register until the gateway listens. A failure stops onboarding, so running it again starts clean.
+install_worker() {
+  load_settings
+  step "Installing the GPU worker"
+  KHAI_TARGET_ROOT="$WORKER_ROOT" KHAI_HOST="$(local_listener_host)" \
+    KHAI_HOST_PORT="$(setting KHAI_WORKER_LISTENER_PORT)" bash "$SETUP_WORKER" \
+    || fail "the worker setup stopped (its KHAI_SETUP_ERROR code is above; log: $WORKER_ROOT/setup.log)." \
+      "Fix the cause and run ./onboarding.sh again."
+  info "The worker is installed in $WORKER_ROOT and registers with the gateway once it runs."
+}
+
 print_next_steps() {
-  local manage=scripts/container.sh
+  local manage=scripts/container.sh work_dir port listener
   load_settings
   if [ "$DEPLOY_MODE" = openshell ]; then
     manage=scripts/sandbox.sh
   fi
+  work_dir=$(setting KHAI_WORK_DIR)
+  port=$(setting KHAI_WORKER_LISTENER_PORT)
+  listener=$(setting KHAI_WORKER_LISTENER_ADDRESS)
   step "Done"
   info "Chat:        .venv/bin/khai session new"
   info "Manage:      $manage status|stop|start|delete"
-  info "GPU workers: set KHAI_HOST=<this machine's address> and" \
-    "KHAI_HOST_PORT=$(setting KHAI_WORKER_LISTENER_PORT) on each worker (see README, Worker listener)."
+  info "Working folder: $work_dir; add your models to its site.json (see README, Working folder)."
+  if [ "$LOCAL_WORKER" = y ]; then
+    info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
+  else
+    info "GPU worker on another machine: clone this repository there and run, from the root of the clone:"
+    info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
+      "bash khai/integrations/compute/scripts/setup_worker.sh"
+    info "  It shares no folder with the gateway: gear files reach it over S3 (transfers_url in the"
+    info "  working folder's site.json; see README, Gear-session Jobs on a worker)."
+    if [ "$listener" = 127.0.0.1 ]; then
+      warn "the worker listener accepts this machine only (KHAI_WORKER_LISTENER_ADDRESS=127.0.0.1)"
+    fi
+  fi
   info "Smoke test:  .venv/bin/khai smoke-test gpu \\"
   info "               --s3-endpoint <url> --s3-bucket <bucket> --s3-access-key-id <id> --s3-secret-access-key <key>"
   if [ "$DEPLOY_MODE" = openshell ]; then
@@ -103,7 +258,14 @@ main() {
   if [ "$DEPLOY_MODE" = openshell ]; then
     ensure_openshell
   fi
+  choose_worker
   configure
+  if [ "$DEPLOY_MODE" = openshell ]; then
+    ensure_bind_mounts
+  fi
+  if [ "$LOCAL_WORKER" = y ]; then
+    install_worker
+  fi
   build_image
   start_gateway
   install_cli

@@ -11,8 +11,8 @@ reads a plan's state when the user asks, and posts the user's change or stop of 
 command for the plan supervisor. It explains the automatic messages the plan scheduler sends when a
 plan is submitted for execution, when one of its gear stages ends, when its decision is overdue,
 when it ends, and when the plan supervisor handled a plan command. Its definition
-(``intake_definition``) holds its instructions: the deployment's base prompt, its agent instructions
-(``instructions/intake.md``) and its tools' rules.
+(``intake_definition``) holds its instructions: its base prompt (``INTAKE_BASE_PROMPT``), its agent
+instructions (``instructions/intake.md``) and its tools' rules.
 """
 
 from collections.abc import Sequence
@@ -37,12 +37,17 @@ from khai.harness.tools.loop import ToolLoopResult, run_tool_loop
 from khai.harness.tools.registry import ToolContext
 
 CHAT_TASK_NAME = "chat"
+# The gateway agent every deployment runs. Its version stays "1", the value deployments used, so the
+# sessions and invocations they stored keep naming this agent.
+INTAKE_AGENT = AgentRef(name="intake", version="1")
+# The first words of every Intake request, ahead of its agent instructions.
+INTAKE_BASE_PROMPT = "You are a helpful assistant. Answer concisely and say so when you are unsure."
 
 
-def intake_instructions(base_prompt: str) -> str:
-    """Intake's role prompt: the deployment's base prompt, then Intake's agent instructions
+def intake_instructions() -> str:
+    """Intake's role prompt: ``INTAKE_BASE_PROMPT``, then Intake's agent instructions
     (``instructions/intake.md``)."""
-    return f"{base_prompt}\n\n{agent_instructions(INTAKE)}"
+    return f"{INTAKE_BASE_PROMPT}\n\n{agent_instructions(INTAKE)}"
 
 
 def intake_tool_rules() -> str:
@@ -58,20 +63,19 @@ PLANS_UNAVAILABLE_RULE = (
 
 def intake_definition(
     gateway: AgentRef,
-    base_prompt: str,
     model: AgentModelConfig,
     limits: ExecutionLimits,
     history_messages: int,
     settings: KhaiCvToolSettings | None = None,
     retrieval: RetrievalPolicy | None = None,
 ) -> AgentDefinition:
-    """Intake as the gateway agent. With the khai.cv settings: the base prompt, its agent
+    """Intake as the gateway agent. With the khai.cv settings: ``INTAKE_BASE_PROMPT``, its agent
     instructions and its tools' rules, and the ``cv_agent`` tool plus the Intake-role khai.cv tools.
-    Without them: the base prompt and ``PLANS_UNAVAILABLE_RULE``, and no tools."""
+    Without them: ``INTAKE_BASE_PROMPT`` and ``PLANS_UNAVAILABLE_RULE``, and no tools."""
     if settings is None:
-        instructions, tools, targets = f"{base_prompt}\n\n{PLANS_UNAVAILABLE_RULE}", (), ()
+        instructions, tools, targets = f"{INTAKE_BASE_PROMPT}\n\n{PLANS_UNAVAILABLE_RULE}", (), ()
     else:
-        instructions = f"{intake_instructions(base_prompt)}\n\n{intake_tool_rules()}"
+        instructions = f"{intake_instructions()}\n\n{intake_tool_rules()}"
         tools = (DELEGATE_TOOL, *khai_cv_tool_refs(INTAKE_ROLE))
         targets = (CV_AGENT,)
     return AgentDefinition(

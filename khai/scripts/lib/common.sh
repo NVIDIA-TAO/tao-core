@@ -123,6 +123,108 @@ repository_path() {
   esac
 }
 
+# --- working folder ---------------------------------------------------------------------------
+# KHAI_WORK_DIR: the gateway's working folder on this machine. sandbox.sh and container.sh mount it
+# read-write at the same path, and a worker on this machine shares it (it is that worker's
+# KHAI_TARGET_ROOT/data, the only folder the worker lets its containers mount), so a
+# path in it names the same files for the gateway, the worker and the GPU containers. The built-in
+# khai-cv config's relative paths (site.json, the loop database, the gear folders) resolve against it.
+
+# The gateway image's user (Dockerfile: useradd --uid 1000 sandbox). The gateway writes the working
+# folder as this user with the folder's group; the GPU containers run as it to write the Job folders.
+GATEWAY_UID=1000
+
+default_work_dir() {
+  printf '%s' "$HOME/.khai/working_directory"
+}
+
+# work_dir_problem PATH: why PATH cannot be the working folder; nothing when it can. The mount
+# settings split on commas and colons, and the gateway must not get write access to this checkout.
+work_dir_problem() {
+  local checkout
+  checkout=$(dirname "$ROOT_DIR")
+  case "$1" in
+    /*) ;;
+    *) printf 'not an absolute path'; return 0 ;;
+  esac
+  case "$1" in
+    *[\"\\,:]*) printf 'a path with a quote, backslash, comma or colon'; return 0 ;;
+  esac
+  case "$checkout/" in
+    "${1%/}/"*) printf 'a folder holding this checkout (%s)' "$checkout" ;;
+  esac
+}
+
+# check_work_dir PATH: fail unless PATH can be the working folder.
+check_work_dir() {
+  local problem
+  problem=$(work_dir_problem "$1")
+  [ -z "$problem" ] || fail "KHAI_WORK_DIR $1 is $problem"
+}
+
+# prepare_work_dir FOLDER: create the working folder and its stores (data/, models/), owned by this
+# account's group, group-writable and setgid, so this account, a local worker, the gateway (GATEWAY_UID
+# with that group) and the GPU containers share them; write site.json when the folder has none.
+prepare_work_dir() {
+  local folder=$1 group child
+  group=$(id -g)
+  for child in "$folder" "$folder/data" "$folder/models"; do
+    mkdir -p "$child" || fail "cannot create $child"
+    if [ -O "$child" ]; then
+      { chgrp "$group" "$child" && chmod u+rwx,g+rwxs "$child"; } \
+        || fail "cannot give group $group write access to $child"
+    elif [ ! -w "$child" ]; then
+      fail "$child belongs to another account and this account cannot write it"
+    fi
+  done
+  [ -e "$folder/site.json" ] || write_site_file "$folder/site.json" "$group"
+}
+
+# write_site_file FILE GROUP: the working folder's first site.json: no models yet, the stores in
+# data/ and models/ (NGC downloads with NGC_API_KEY), the GPU containers as GATEWAY_UID with GROUP.
+write_site_file() {
+  cat >"$1" <<EOF || fail "cannot write $1"
+{
+  "bindings": [],
+  "stores": {
+    "data": {"backend": "local", "root": "data"},
+    "models": {"backend": "local", "root": "models"},
+    "sources": {"ngc": {"api_key_env": "NGC_API_KEY"}}
+  },
+  "data_gear": {"execution": {"container_user": "$GATEWAY_UID:$2"}}
+}
+EOF
+  info "Wrote $1; add your models to its bindings (README, Working folder)."
+}
+
+# render_policy SOURCE DEST FOLDER GROUP: the OpenShell policy SOURCE with FOLDER added to
+# filesystem_policy.read_write (unless listed there) and process.run_as_group set to GROUP, so the
+# sandboxed gateway can write the working folder.
+render_policy() {
+  awk -v folder="$3" -v group="$4" '
+    FNR == NR {
+      entry = $0
+      sub(/[ \t]+#.*$/, "", entry)
+      sub(/[ \t]+$/, "", entry)
+      if (entry == "    - " folder) listed = 1
+      next
+    }
+    /^[^ #]/ { section = $1 }
+    section == "process:" && /^  run_as_group:/ {
+      print "  run_as_group: \"" group "\"   # the group of the working folder (KHAI_WORK_DIR)"
+      grouped = 1
+      next
+    }
+    { print }
+    section == "filesystem_policy:" && /^  read_write:/ {
+      writable = 1
+      if (!listed) print "    - " folder "   # the working folder (KHAI_WORK_DIR), shared with this machine"
+    }
+    END { if (!writable || !grouped) exit 3 }
+  ' "$1" "$1" >"$2" \
+    || fail "$1 has no filesystem_policy.read_write list or process.run_as_group; add $3 and group $4 yourself"
+}
+
 is_deploy_setting() {
   local prefix
   for prefix in "${DEPLOY_SETTING_PREFIXES[@]}"; do
@@ -154,6 +256,24 @@ write_gateway_env_file() {
       printf '%s=%s\n' "$key" "${SETTINGS[$key]}" >>"$1"
     fi
   done
+}
+
+# --- OpenShell --------------------------------------------------------------------------------
+
+GATEWAY_CONNECT_SECONDS=30
+
+# Restart this account's OpenShell gateway service and wait until the openshell CLI reaches it.
+restart_gateway_service() {
+  info "Restarting the OpenShell gateway service..."
+  systemctl --user restart openshell-gateway
+  for _ in $(seq "$GATEWAY_CONNECT_SECONDS"); do
+    if openshell status 2>&1 | grep -q "Version:"; then
+      info "The OpenShell gateway is connected."
+      return 0
+    fi
+    sleep 1
+  done
+  fail "the OpenShell gateway did not connect; see 'systemctl --user status openshell-gateway'"
 }
 
 # --- gateway ----------------------------------------------------------------------------------

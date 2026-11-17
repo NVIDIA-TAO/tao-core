@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 
 from cv_support import local_defaults, mgd_fixture
-from khai_automl.gear.decisions.propose import propose
-from khai_automl.gear.decisions.sampler import (
+from khai.harness.cv.runner.gears.hpo_gear.decisions.propose import propose
+from khai.harness.cv.runner.gears.hpo_gear.decisions.sampler import (
     check_values,
     draw,
     grid_at,

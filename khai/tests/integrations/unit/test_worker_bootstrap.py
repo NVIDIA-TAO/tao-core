@@ -789,25 +789,21 @@ def test_the_workspace_override_reaches_the_scope():
     assert document["scope"]["workspace_id"] == "team-cv"
 
 
-def test_mount_roots_accept_a_colon_separated_override():
-    document = worker_document(
-        {**ENV, "KHAI_ALLOWED_MOUNT_ROOTS": "/mnt/datasets:/scratch"}, hostname="h"
-    )
-    assert document["allowed_mount_roots"] == ["/mnt/datasets", "/scratch"]
-    assert document["data_dir"] == "/mnt/datasets"
+def test_containers_mount_only_inside_the_target_roots_data_folder():
+    """The target root is the worker's working directory; its environment and state stay out of reach."""
+    document = worker_document(ENV, hostname="h")
+    assert document["allowed_mount_roots"] == ["/opt/khai-worker/data"]
+    assert document["data_dir"] == "/opt/khai-worker/data"
+    assert document["state_dir"] == "/opt/khai-worker/state"
 
 
-def test_the_data_directory_may_be_set_inside_a_mount_root():
-    roots = {**ENV, "KHAI_ALLOWED_MOUNT_ROOTS": "/mnt/datasets:/scratch"}
-    document = worker_document({**roots, "KHAI_DATA_DIR": "/scratch/khai"}, hostname="h")
-    assert document["data_dir"] == "/scratch/khai"
-
-
-@pytest.mark.parametrize("data_dir", ["/elsewhere", "relative", "/opt/khai-worker/data/../state"])
-def test_a_data_directory_outside_the_mount_roots_is_refused(data_dir):
+@pytest.mark.parametrize("name", ["KHAI_ALLOWED_MOUNT_ROOTS", "KHAI_DATA_DIR"])
+def test_the_retired_folder_settings_are_refused_by_name(name):
     with pytest.raises(ValidationError) as error:
-        worker_document({**ENV, "KHAI_DATA_DIR": data_dir}, hostname="h")
-    assert "KHAI_DATA_DIR" in error.value.info.message
+        worker_document({**ENV, name: "/mnt/datasets"}, hostname="h")
+    assert error.value.info.code == "invalid_worker_configuration"
+    assert f"{name} is no longer read" in error.value.info.message
+    assert worker_document({**ENV, name: " "}, hostname="h")["data_dir"] == "/opt/khai-worker/data"
 
 
 def test_the_project_capacity_reaches_the_worker_and_keeps_its_default_when_unset(tmp_path):
@@ -823,21 +819,6 @@ def test_an_unusable_project_capacity_is_refused_by_name(capacity):
     with pytest.raises(ValidationError) as error:
         worker_document({**ENV, "KHAI_MAX_ACTIVE_PROJECTS": capacity}, hostname="h")
     assert "KHAI_MAX_ACTIVE_PROJECTS" in error.value.info.message
-
-
-@pytest.mark.parametrize("root", ["/opt/khai-worker", "/opt"])
-def test_a_mount_root_may_not_contain_the_workers_own_install_tree(root):
-    """Otherwise an agent-requested container could rewrite the worker's venv and configuration."""
-    with pytest.raises(ValidationError) as error:
-        worker_document({**ENV, "KHAI_ALLOWED_MOUNT_ROOTS": root}, hostname="h")
-    assert error.value.info.code == "invalid_worker_configuration"
-    assert "KHAI_TARGET_ROOT" in error.value.info.message
-
-
-@pytest.mark.parametrize("root", ["/", "relative", "/data/../escape"])
-def test_a_degenerate_mount_root_is_refused(root):
-    with pytest.raises(ValidationError):
-        worker_document({**ENV, "KHAI_ALLOWED_MOUNT_ROOTS": root}, hostname="h")
 
 
 @pytest.mark.parametrize("identity", ["has space", "tab\tid", "x" * 257, " "])

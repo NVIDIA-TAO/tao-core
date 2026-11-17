@@ -124,7 +124,8 @@ INTAKE_ROLE = KhaiCvRole(
 class KhaiCvToolSettings:
     """Where the khai.cv config is, and the agents' tool limits.
 
-    ``config_path`` is every action's config. ``max_tool_rounds`` limits the model calls of one
+    ``config_path`` is every action's config; ``work_dir`` (absolute) is the folder its relative paths
+    resolve against, default the config file's own folder. ``max_tool_rounds`` limits the model calls of one
     agent run, ``max_tool_calls`` its tool calls, and ``tool_timeout_seconds`` is each tool call's
     deadline (``cv_agent`` runs a whole CV agent within it). A chat turn lasts at most
     ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
@@ -133,6 +134,7 @@ class KhaiCvToolSettings:
     """
 
     config_path: Path
+    work_dir: Path | None = None
     max_tool_rounds: int = DEFAULT_CV_MAX_TOOL_ROUNDS
     max_tool_calls: int = DEFAULT_CV_MAX_TOOL_CALLS
     tool_timeout_seconds: float = DEFAULT_CV_TOOL_TIMEOUT_SECONDS
@@ -144,6 +146,8 @@ class KhaiCvToolSettings:
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.work_dir is not None and not Path(self.work_dir).is_absolute():
+            raise ValidationError("invalid_cv_setting", "work_dir must be an absolute path")
         for name in ("max_tool_rounds", "max_tool_calls"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
@@ -268,6 +272,7 @@ async def run_action_async(
     providers = {
         "compute": settings.compute,
         "model_store": settings.model_store,
+        "base": settings.work_dir,
         "telemetry": settings.telemetry,
     }
     return await asyncio.to_thread(run_action, settings.config_path, owner, action, values, **providers)

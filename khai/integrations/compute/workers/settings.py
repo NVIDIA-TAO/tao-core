@@ -98,54 +98,36 @@ def _project_capacity(value: str) -> int:
     return capacity
 
 
-def _mount_roots(configured: str | None, default_root: str, target_root: PurePosixPath) -> list[str]:
-    """Return approved mount roots, keeping the worker's own install tree out of reach.
-
-    The default is a dedicated directory beneath the target root. A root that contains the
-    target root would expose the worker's environment, configuration and journals to any
-    container the host asks for, so it is refused rather than silently narrowed.
-    """
-    values = [item for item in (configured or "").split(":") if item.strip()] or [default_root]
-    roots = []
-    for item in values:
-        candidate = _absolute(item.strip(), "KHAI_ALLOWED_MOUNT_ROOTS")
-        if target_root == candidate or target_root.is_relative_to(candidate):
-            raise SettingsError(
-                "KHAI_ALLOWED_MOUNT_ROOTS must not contain the worker's own KHAI_TARGET_ROOT"
-            )
-        roots.append(str(candidate))
-    return roots
+# Settings no longer read, refused so that a setup run with them never silently means something else.
+RETIRED_VARIABLES = {
+    "KHAI_ALLOWED_MOUNT_ROOTS": "containers mount only inside KHAI_TARGET_ROOT/data",
+    "KHAI_DATA_DIR": "the worker's data directory is KHAI_TARGET_ROOT/data",
+}
 
 
-def _data_dir(configured: str | None, mount_roots: list[str]) -> str:
-    """Return the worker's data directory: ``KHAI_DATA_DIR``, else the first approved mount root.
-
-    Transfers save and read files there and containers mount it on request, so it must lie
-    inside an approved mount root.
-    """
-    if not (configured or "").strip():
-        return mount_roots[0]
-    candidate = _absolute(configured.strip(), "KHAI_DATA_DIR")
-    if not any(candidate.is_relative_to(PurePosixPath(root)) for root in mount_roots):
-        raise SettingsError("KHAI_DATA_DIR must lie inside one of KHAI_ALLOWED_MOUNT_ROOTS")
-    return str(candidate)
+def _refuse_retired(environment: Mapping[str, str]) -> None:
+    for name, replacement in RETIRED_VARIABLES.items():
+        if str(environment.get(name, "")).strip():
+            raise SettingsError(f"{name} is no longer read: {replacement}")
 
 
 def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
     """Build a complete version-2 worker.json from environment settings and defaults.
 
     ``KHAI_TARGET_ROOT``, ``KHAI_HOST`` and ``KHAI_HOST_PORT`` are required. Identities fall
-    back to ``hostname``; the state directory and mount root derive from the target root, and
-    the data directory defaults to the first mount root.
+    back to ``hostname``; the state directory and the data directory (the one mount root, where
+    containers may mount and transfers keep their files) derive from the target root.
     Raises :class:`SettingsError` with a message naming the variable at fault.
     """
     missing = [name for name in REQUIRED_VARIABLES if not str(environment.get(name, "")).strip()]
     if missing:
         raise SettingsError(f"Set {', '.join(missing)} before running setup")
+    _refuse_retired(environment)
     target_root = _absolute(environment["KHAI_TARGET_ROOT"].strip(), "KHAI_TARGET_ROOT")
-    mount_roots = _mount_roots(
-        environment.get("KHAI_ALLOWED_MOUNT_ROOTS"), str(target_root / MOUNT_ROOT_NAME), target_root
-    )
+    # The worker's working directory is the target root. Only its data folder may be mounted into a
+    # container (and is the data directory): the root also holds the worker's environment, state and
+    # configuration, which no container may reach.
+    data_dir = str(target_root / MOUNT_ROOT_NAME)
     document = {
         "schema_version": SCHEMA_VERSION,
         "scope": {
@@ -163,8 +145,8 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
         "docker_endpoint": (
             environment.get("KHAI_DOCKER_ENDPOINT") or DEFAULT_DOCKER_ENDPOINT
         ).strip(),
-        "allowed_mount_roots": mount_roots,
-        "data_dir": _data_dir(environment.get("KHAI_DATA_DIR"), mount_roots),
+        "allowed_mount_roots": [data_dir],
+        "data_dir": data_dir,
         "host": _reachable_address(environment["KHAI_HOST"].strip()),
         "host_port": _port(environment["KHAI_HOST_PORT"]),
     }

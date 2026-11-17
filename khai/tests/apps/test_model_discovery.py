@@ -22,7 +22,6 @@ DISCOVER = "khai.integrations.llm.discovery.discover_model_limits"
 ENVIRONMENT = {
     "KHAI_LLM_MODEL": "configured-model",
     "KHAI_LLM_BASE_URL": "https://models.example/v1",
-    "KHAI_CHAT_SYSTEM_PROMPT": "Help the user.",
 }
 
 
@@ -30,7 +29,6 @@ def settings(**overrides):
     return LLMSettings(
         model_name="configured-model",
         base_url="https://models.example/v1",
-        system_prompt="Help the user.",
         **overrides,
     )
 

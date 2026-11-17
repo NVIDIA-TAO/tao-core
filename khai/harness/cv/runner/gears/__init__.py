@@ -1,16 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The runner's gear packages: ``common`` (code the engine and several gears share) plus one rules
-package per gear, loaded through the ``khai.gears`` entry points in name order. A step type's builders
-live in the package of its core-catalog gear (``khai.core/cv/workflows/steps/<gear>.yaml``); a gear
-package never imports another gear package.
+package per gear, all built in (``BUILT_IN``): ``data_gear``, ``hpo_gear`` and ``model_gear`` (the
+compression steps and decisions, and the deployment steps in ``model_gear.deploy``). A step type's
+builders live in the package of its core-catalog gear (``khai.core/cv/workflows/steps/<gear>.yaml``);
+a gear package never imports another gear package. No ``khai.gears`` entry point is read: an installed
+gear repository adds no builders, so the host plans and builds every workflow with khai alone.
 
 Nothing is loaded at import: ``packages()``, ``gears_by_name()``, ``steps()``, ``prepare()`` and
 ``defaults()`` build their tables on first use and cache them, so importing this module — or a rules
-package that imports it — never re-enters the entry-point load.
+package that imports it — never re-enters the package load.
 """
 
-import importlib.metadata
+import importlib
 from contextlib import contextmanager
 from functools import cache
 
@@ -18,19 +20,18 @@ from khai.harness.cv.runner.gears import common
 from khai.harness.cv.runner.gears.common.base import BoundRunner, RunInputs, StepPlan, not_built
 from khai.harness.cv.runner.gears.common.steps import Evaluation, evaluation_request
 
-ENTRY_POINT_GROUP = "khai.gears"
+BUILT_IN = ("data_gear", "hpo_gear", "model_gear")  # the gear rules packages, in load order
 
 
 @cache
 def packages():
-    """The rules packages in load order (``common`` first, then the ``khai.gears`` entry points in
-    entry-point-name order)."""
-    return (common,) + tuple(
-        entry.load()
-        for entry in sorted(
-            importlib.metadata.entry_points(group=ENTRY_POINT_GROUP), key=lambda e: e.name
-        )
-    ) + _EXTRA
+    """The rules packages in load order: ``common`` first, then the ``BUILT_IN`` gear packages, then
+    the test-installed ones."""
+    return (
+        (common,)
+        + tuple(importlib.import_module(f"{__name__}.{name}") for name in BUILT_IN)
+        + _EXTRA
+    )
 
 
 @cache
@@ -88,7 +89,7 @@ def register_decisions(registry) -> None:
 
 
 def reset() -> None:
-    """Drop every cached table (tests): the next read reloads entry points and packages."""
+    """Drop every cached table (tests): the next read rebuilds them from the packages."""
     packages.cache_clear()
     gears_by_name.cache_clear()
     _merged.cache_clear()
@@ -112,7 +113,7 @@ def installed(package):
 
 
 __all__ = [
-    "ENTRY_POINT_GROUP",
+    "BUILT_IN",
     "BoundRunner",
     "Evaluation",
     "RunInputs",

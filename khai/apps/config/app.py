@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ValidationError
+from khai.harness.agents.intake import INTAKE_AGENT
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 
 from khai.apps.config.cv import (
@@ -39,6 +40,13 @@ RETIRED_SETTINGS = {
     "KHAI_WORKER_LISTENER_HOST": "it was renamed to KHAI_WORKER_LISTENER_ADDRESS",
     "KHAI_GPU_SMOKE_TEST": "run the GPU smoke test with `khai smoke-test gpu` instead",
     "KHAI_GPU_SMOKE_WORKER_DATA_ROOT": "the worker now uses its own data directory (data_dir in its worker.json)",
+    "KHAI_GATEWAY_AGENT_NAME": "the gateway agent is Intake (khai.harness agents/intake.py, INTAKE_AGENT)",
+    "KHAI_GATEWAY_AGENT_VERSION": "the gateway agent is Intake (khai.harness agents/intake.py, INTAKE_AGENT)",
+    "KHAI_CHAT_SYSTEM_PROMPT": "Intake's base prompt is in its code (khai.harness agents/intake.py, INTAKE_BASE_PROMPT)",
+    "KHAI_CV_CONFIG": (
+        "the khai-cv config is built in (apps/config/khai-cv.json); set KHAI_WORK_DIR to the folder its"
+        " paths are relative to, and this machine's gear values in that folder's site.json"
+    ),
 }
 
 
@@ -102,28 +110,17 @@ class AppConfig:
             raise ValidationError(
                 "invalid_config", "gpu_smoke must be a typed configuration"
             )
-        if self.cv is not None and self.llm is None:
-            raise ValidationError(
-                "invalid_config", "The khai-cv tools need a chat model (KHAI_LLM_MODEL)"
-            )
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "AppConfig":
-        """Build configuration from KHAI_* variables; the gateway agent has no default."""
+        """Build configuration from KHAI_* variables; the gateway agent is Intake (``INTAKE_AGENT``)."""
         _refuse_retired_settings(environment)
-        agent_name = environment.get("KHAI_GATEWAY_AGENT_NAME", "")
-        agent_version = environment.get("KHAI_GATEWAY_AGENT_VERSION", "")
-        if not agent_name.strip() or not agent_version.strip():
-            raise ValidationError(
-                "missing_gateway_agent",
-                "Set KHAI_GATEWAY_AGENT_NAME and KHAI_GATEWAY_AGENT_VERSION",
-            )
         return cls(
             scope=AccessScope(
                 user_id=DUMMY_USER_ID,
                 workspace_id=environment.get("KHAI_WORKSPACE_ID", DEFAULT_WORKSPACE_ID),
             ),
-            gateway_agent=AgentRef(name=agent_name, version=agent_version),
+            gateway_agent=INTAKE_AGENT,
             server=ServerConfig.from_environment(environment),
             database=DatabaseConfig.from_environment(environment),
             llm=LLMSettings.from_environment(environment),

@@ -1,11 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The system tier needs every gear package installed.
+"""The system tier needs every gear package installed: the gear repositories' operation plug-ins
+(``khai.stacks``). The gear rules are khai's own (``khai.harness.cv.runner.gears``), so no
+``khai.gears`` entry point is needed or read.
 
 Asked for by path (``pytest tests/system``), a missing gear package stops the run and names the
 missing entry points. In a run of the whole suite (``pytest``), the tier is left out and one line
 of the summary says why, so the other suites run in an environment without the gear packages.
+
+khai reads only its built-in model configuration (``siglip2-pas``). The tier also runs tao-pytorch's
+other models, whose configurations have not moved to khai yet, so it declares them itself: when
+this conftest is configured (module-level calls at collection need them) until collection ends, and
+again around each system test, like the harness suites' fixture models.
 """
+import contextlib
+import importlib
 import importlib.metadata
 import sys
 from pathlib import Path
@@ -13,13 +22,21 @@ from pathlib import Path
 import pytest
 from compute_jobs import close_all, close_since, open_count
 
+from khai.core.cv.config import installed
+
 REQUIRED = {
-    "khai.gears": ("data_gear", "model_gear", "model_gear_deploy", "hpo_gear"),
     "khai.stacks": ("data", "model", "deploy"),
 }
+GEAR_CONFIG = "khai_pytorch.config"  # the module whose ``CONFIG`` declares tao-pytorch's models
 SYSTEM_DIR = Path(__file__).resolve().parent
+_COLLECTION_MODELS = contextlib.ExitStack()
 
 sys.path.insert(0, str(SYSTEM_DIR))  # cv_support importable as a plain module
+
+
+def gear_models() -> contextlib.AbstractContextManager:
+    """Declare tao-pytorch's model configurations (``khai_pytorch.config.CONFIG``) for a block."""
+    return installed(importlib.import_module(GEAR_CONFIG).CONFIG)
 
 
 def missing_entry_points() -> list[str]:
@@ -48,6 +65,27 @@ def pytest_configure(config: pytest.Config) -> None:
             f"missing entry points: {', '.join(missing)}",
             returncode=1,
         )
+    if not missing:
+        _COLLECTION_MODELS.enter_context(gear_models())
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Drop the collection-time declaration once every system module is imported."""
+    _COLLECTION_MODELS.close()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    stack = contextlib.ExitStack()
+    stack.enter_context(gear_models())
+    item._gear_models = stack
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item: pytest.Item) -> None:
+    stack = getattr(item, "_gear_models", None)
+    if stack is not None:
+        stack.close()
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:

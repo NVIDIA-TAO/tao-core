@@ -51,7 +51,8 @@ ORDER = ("host", "opsvc", "data", "pytorch", "deploy", "automl")
 
 # Modules every gear repo is meant to name: extension points, not move-out candidates.
 EXTENSION_POINTS = {
-    "config.spec": "the ``khai.config`` declaration contract every gear repo names",
+    "config.spec": "the ``ConfigSpec`` declaration contract: tao-pytorch's not-yet-moved model "
+    "configurations name it, and its suites install their declaration with it",
     "config.tuning": "the hyperparameter-search contract (``Tunable`` marks, trial configs) the "
     "model gear's marks and the hpo gear name",
 }

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Model configuration resolution and the ``khai.config`` declarations."""
+"""Model configuration resolution and the configuration declarations (khai's built-in models)."""
 
 from khai.core.cv.config.models.loader import (
     config_dirs,

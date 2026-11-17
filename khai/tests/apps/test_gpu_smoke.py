@@ -54,7 +54,7 @@ from khai.apps.host.gpu_smoke import (
 )
 from apps_support import TemporaryDirectoryMixin, make_config, open_application
 
-AGENT = {"KHAI_GATEWAY_AGENT_NAME": "intake", "KHAI_GATEWAY_AGENT_VERSION": "1"}
+AGENT = {}
 S3 = {
     "endpoint_url": "https://s3.example.invalid",
     "bucket": "smoke-bucket",

@@ -20,6 +20,11 @@ Without the `model_gear` section in the scenario, the loop uses the Model Gear p
 fails every request and hands the decision back to the agent. Dataset and checkpoint URIs are
 placeholders.
 
+SegFormer and OneFormer here are the harness test fixtures (`tests/harness/fixture_models`), not
+built-in models: khai's only built-in model is `siglip2-pas`. The scripted backend keys each
+operation's results by model, and this story needs two teachers with different results, so it
+declares the two fixture models next to the built-in one.
+
 ## Run it
 
 `tests/harness/integration/test_demo.py` drives this demo through the khai-cv actions (`run_action`, the
@@ -29,13 +34,17 @@ function the agents' tools call) with a scripted agent:
 python -m pytest tests/harness/integration/test_demo.py -v
 ```
 
-To step through it yourself, call the same actions from Python, from the `khai/` folder:
+To step through it yourself, call the same actions from Python, from the `khai/` folder, with the
+fixture models declared (the test gets them from `tests/harness/conftest.py`):
 
 ```python
 import json
+import sys
 from pathlib import Path
+from khai.core.cv.config import ConfigSpec, installed
 from khai.harness.cv.loop.actions import run_action
 
+sys.path.insert(0, "tests/harness")  # the fixture_models package
 demo = Path("examples/demo").resolve()
 work = Path("/tmp/khai-demo"); work.mkdir(exist_ok=True)
 config = work / "khai-cv.json"
@@ -45,14 +54,15 @@ config.write_text(json.dumps({
 }))
 task = json.loads((demo / "task.json").read_text())
 
-draft = run_action(config, "demo", "task-draft", {"task": task})
-plan = run_action(config, "demo", "plan-create",
-                  {"task": task, "digest": draft["digest"], "idempotency_key": "create-1"})
-run_action(config, "demo", "start",
-           {"plan_id": plan["plan_id"], "executor": "me", "idempotency_key": "start-1"})
-run_action(config, "demo", "status", {"plan_id": plan["plan_id"]})  # repeat until "next": "decide"
+with installed(ConfigSpec(name="demo", models="fixture_models")):
+    draft = run_action(config, "demo", "task-draft", {"task": task})
+    plan = run_action(config, "demo", "plan-create",
+                      {"task": task, "digest": draft["digest"], "idempotency_key": "create-1"})
+    run_action(config, "demo", "start",
+               {"plan_id": plan["plan_id"], "executor": "me", "idempotency_key": "start-1"})
+    run_action(config, "demo", "status", {"plan_id": plan["plan_id"]})  # repeat until "next": "decide"
 ```
 
-Continue with `propose`, `model-gear` and `finish`, as the plan supervisor's instructions describe (`khai/harness/agents/instructions/plan-supervisor.md`).
-With an LLM, run the KHAI gateway (khai.apps) with `KHAI_CV_CONFIG` pointing at such a config:
-Intake, the CV agent and the plan supervisor then drive the same loop.
+Continue with `propose`, `model-gear` and `finish` in the same `with` block, as the plan supervisor's instructions describe (`khai/harness/agents/instructions/plan-supervisor.md`).
+The KHAI gateway (khai.apps) runs only its built-in production config (`apps/config/khai-cv.json`, with
+`KHAI_WORK_DIR`), so this scripted demo runs through the actions, as above or in the test, not through chat.

@@ -3,19 +3,30 @@
 
 """AppConfig and its ServerConfig, DatabaseConfig children, validated at the environment boundary."""
 
+import json
+import tempfile
 import unittest
+from fnmatch import fnmatch
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None
+
 from khai.core.errors import ValidationError
+from khai.harness.agents.intake import INTAKE_AGENT
+from khai.harness.cv.loop.session import SessionConfig
 
 from khai.apps.config.app import DUMMY_USER_ID, AppConfig
+from khai.apps.config.cv import BUILTIN_CV_CONFIG
 from khai.apps.config.database import DEFAULT_DATABASE_PATH, DatabaseConfig
 from khai.apps.config.gpu_smoke import DEFAULT_GPU_SMOKE_DIR, GpuSmokeConfig
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.logs import LogFormat, LogSettings
 from khai.apps.config.server import ServerConfig
 
-AGENT = {"KHAI_GATEWAY_AGENT_NAME": "intake", "KHAI_GATEWAY_AGENT_VERSION": "2"}
+AGENT = {}
 
 
 class AppConfigTests(unittest.TestCase):
@@ -25,7 +36,7 @@ class AppConfigTests(unittest.TestCase):
         )
         self.assertEqual(config.database.path, Path("/tmp/x.db"))
         self.assertEqual((config.scope.user_id, config.scope.workspace_id), (DUMMY_USER_ID, "default"))
-        self.assertEqual((config.gateway_agent.name, config.gateway_agent.version), ("intake", "2"))
+        self.assertEqual((config.gateway_agent.name, config.gateway_agent.version), ("intake", "1"))
         self.assertEqual((config.server.host, config.server.port), ("127.0.0.1", 9000))
         self.assertIsNone(config.llm)
 
@@ -41,14 +52,12 @@ class AppConfigTests(unittest.TestCase):
             "KHAI_LLM_MAX_CONTEXT_TOKENS": "8000",
             "KHAI_LLM_MAX_OUTPUT_TOKENS": "512",
             "KHAI_LLM_BASE_URL": "https://models.example/v1",
-            "KHAI_CHAT_SYSTEM_PROMPT": "Be helpful.",
         }
         self.assertIsInstance(AppConfig.from_environment({**AGENT, **model}).llm, LLMSettings)
 
-    def test_gateway_agent_has_no_default(self):
-        with self.assertRaises(ValidationError) as caught:
-            AppConfig.from_environment({"KHAI_GATEWAY_AGENT_NAME": "intake"})
-        self.assertEqual(caught.exception.code, "missing_gateway_agent")
+    def test_the_gateway_agent_is_intake(self):
+        self.assertEqual(AppConfig.from_environment({}).gateway_agent, INTAKE_AGENT)
+        self.assertEqual((INTAKE_AGENT.name, INTAKE_AGENT.version), ("intake", "1"))
 
     def test_child_validation_errors_surface_through_the_app_config(self):
         for host in ("0.0.0.0", "10.1.2.3", "example.com", "localhost"):
@@ -64,6 +73,10 @@ class AppConfigTests(unittest.TestCase):
             ("KHAI_WORKER_LISTENER_HOST", "KHAI_WORKER_LISTENER_ADDRESS"),
             ("KHAI_GPU_SMOKE_TEST", "khai smoke-test gpu"),
             ("KHAI_GPU_SMOKE_WORKER_DATA_ROOT", "data_dir"),
+            ("KHAI_CV_CONFIG", "KHAI_WORK_DIR"),
+            ("KHAI_CHAT_SYSTEM_PROMPT", "INTAKE_BASE_PROMPT"),
+            ("KHAI_GATEWAY_AGENT_NAME", "INTAKE_AGENT"),
+            ("KHAI_GATEWAY_AGENT_VERSION", "INTAKE_AGENT"),
         ):
             with self.subTest(name=name), self.assertRaises(ValidationError) as caught:
                 AppConfig.from_environment({**AGENT, name: "anything"})
@@ -153,11 +166,25 @@ class AgentLimitSettingsTests(unittest.TestCase):
         "KHAI_LLM_MAX_CONTEXT_TOKENS": "8000",
         "KHAI_LLM_MAX_OUTPUT_TOKENS": "512",
         "KHAI_LLM_BASE_URL": "https://models.example/v1",
-        "KHAI_CHAT_SYSTEM_PROMPT": "Be helpful.",
     }
 
     def cv(self, **extra):
-        return {**self.MODEL, "KHAI_CV_CONFIG": "/x/khai-cv.json", **extra}
+        return {**self.MODEL, "KHAI_WORK_DIR": "/x/work", **extra}
+
+    def test_the_built_in_config_resolves_against_the_working_folder(self):
+        config = AppConfig.from_environment(self.cv())
+        self.assertEqual((config.cv.config_path, config.cv.work_dir), (BUILTIN_CV_CONFIG, Path("/x/work")))
+        self.assertIsNone(AppConfig.from_environment(self.MODEL).cv)  # no working folder: no CV tools
+
+    def test_a_working_folder_needs_no_chat_model(self):
+        config = AppConfig.from_environment({**AGENT, "KHAI_WORK_DIR": "/x/work"})
+        self.assertIsNone(config.llm)
+        self.assertEqual(config.cv.work_dir, Path("/x/work"))  # the GPU smoke test and gear compute use it
+
+    def test_a_relative_working_folder_is_refused(self):
+        with self.assertRaises(ValidationError) as caught:
+            AppConfig.from_environment(self.cv(KHAI_WORK_DIR="work"))
+        self.assertEqual(caught.exception.code, "invalid_cv_setting")
 
     def test_defaults(self):
         config = AppConfig.from_environment(self.cv())
@@ -193,3 +220,39 @@ class AgentLimitSettingsTests(unittest.TestCase):
         ):
             with self.subTest(extra=extra), self.assertRaises(ValidationError):
                 AppConfig.from_environment(self.cv(**extra))
+
+
+class BuiltInCvConfigTests(unittest.TestCase):
+    """apps/config/khai-cv.json: the gear images and their routing; its files are in the working folder."""
+
+    def test_every_path_is_in_the_working_folder_and_each_operation_has_its_image(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            config = SessionConfig.load(BUILTIN_CV_CONFIG, work)
+        self.assertEqual(config.domain, "production")
+        for path in (config.db, config.workspace, config.site, config.scenario, config.data_gear_root):
+            self.assertTrue(path.is_relative_to(work), path)
+        execution = config.gear_execution
+        self.assertEqual(set(execution.images), {"pytorch", "deploy", "data_services"})
+        routes = {operation: execution.key_for(operation) for operation in ("compile", "probe", "analyze", "train", "measure")}
+        # measure runs where its default method is: the deploy stack's trt_latency (local_gpu only when chosen)
+        self.assertEqual(
+            routes,
+            {"compile": "deploy", "probe": "data_services", "analyze": "data_services", "train": "pytorch", "measure": "deploy"},
+        )
+        self.assertIsNone(execution.container_user)  # per machine: the working folder's site.json sets it
+
+    def test_the_working_folders_site_file_sets_this_machines_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            site = {"bindings": [], "data_gear": {"gpus": 2, "execution": {"container_user": "1000:1001"}}}
+            (work / "site.json").write_text(json.dumps(site), encoding="utf-8")
+            config = SessionConfig.load(BUILTIN_CV_CONFIG, work)
+        self.assertEqual((config.gpus, config.gear_execution.container_user), (2, "1000:1001"))
+        self.assertEqual(config.gear_execution.shm_size, "8g")  # the built-in value stays
+
+    @unittest.skipIf(tomllib is None, "reading pyproject.toml needs Python 3.11")
+    def test_the_package_ships_it(self):
+        pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
+        patterns = pyproject["tool"]["setuptools"]["package-data"]["khai.apps"]
+        self.assertTrue(any(fnmatch(f"config/{BUILTIN_CV_CONFIG.name}", pattern) for pattern in patterns), patterns)

@@ -101,16 +101,20 @@ def _has_part(root: Path, name: str) -> bool:
 
 
 def layout_issues(pack: str | Path) -> list[str]:
-    """Missing local files or components shared with a registered built-in family.
+    """Missing local files or components shared with the folder of a built-in pack's family.
 
     Family layout reuse is informational; the pack's entry class still determines
-    its runtime components. Documentation and the entry file must remain local.
+    its runtime components. Documentation and the entry file must remain local. The family is a
+    sibling pack folder of the same packs root (a plain package name with its own ``pack.py``),
+    shared whether or not the family's own model is declared (``siglip2_pas`` reuses ``siglip2/``,
+    which is not a catalog model); family metadata can never point the check anywhere else.
     """
     root = Path(pack)
     builtin = _builtin(root)
     manifests = model_manifests() if builtin else {}
     family = (manifests.get(root.name, {}).get("family") or "").replace("-", "_")
-    shared = root.parent / family if family in manifests else None   # the sibling family folder of a built-in pack
+    folder = root.parent / family   # the sibling family folder of a built-in pack
+    shared = folder if family.isidentifier() and (folder / "pack.py").is_file() else None
     issues = []
     for name, purpose in LAYOUT.items():
         if _has_part(root, name) or (name == PACK_MANIFEST_FILE and builtin):
@@ -171,8 +175,8 @@ def load_manifest(pack: str | Path) -> dict[str, Any]:
     else:
         raw = model_manifests().get(Path(pack).name) if _builtin(pack) else None
         if raw is None:
-            raise ValueError(f"Model pack has no manifest: {pack} (built-in: a khai.config declaration's "
-                             f"catalog entry; other packs: {PACK_MANIFEST_FILE})")
+            raise ValueError(f"Model pack has no manifest: {pack} (built-in: a catalog entry of khai's "
+                             f"built-in model configurations; other packs: {PACK_MANIFEST_FILE})")
         source = f"declared catalog entry {Path(pack).name}"
     manifest = PackManifest.check(raw, f"manifest {source}")
     if manifest.get("config_schema"):

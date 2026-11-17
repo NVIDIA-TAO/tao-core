@@ -18,7 +18,7 @@ Every value a Job's work decides with (gear-module method and params, the embedd
 
 ## Contracts and values come from khai.core.cv
 
-khai.op holds code only. Every CV contract, closed name set and tunable value is khai.core's, so every repository reads one definition — except the model configurations, which live in the gear repositories (`khai_pytorch/config/` in tao-pytorch) and are discovered through `khai.config` declarations. `khai.core.cv.catalog` holds the task-profile YAML; `khai.op.loader` reads and validates the catalog for standalone operations. Host registry loading belongs in khai.harness and remains a separate integration task:
+khai.op holds code only. Every CV contract, closed name set and tunable value is khai.core's, so every repository reads one definition, the model configurations included: the built-in models live in `khai.core.cv.config.models` (today only `siglip2-pas`), and no gear repository's configuration is read. `khai.core.cv.catalog` holds the task-profile YAML; `khai.op.loader` reads and validates the catalog for standalone operations. Host registry loading belongs in khai.harness and remains a separate integration task:
 
 | What | home |
 |---|---|
