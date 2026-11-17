@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -301,6 +302,9 @@ def test_a_draft_may_start_from_another_checkpoint(harness):
 
 def test_a_binding_without_a_checkpoint_needs_one_in_the_draft(harness):
     context = site([{"id": "bare", "model": MODEL_A}])
+    host = context.host("bare")  # and its catalog entry declares no checkpoint source
+    bare = replace(host.binding, spec=replace(host.binding.spec, sources={}))
+    context.bindings._bindings["bare"] = replace(host, binding=bare)
     teachers = Teachers(context)
     gears_context = _context(harness)
 

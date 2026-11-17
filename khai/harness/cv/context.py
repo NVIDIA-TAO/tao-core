@@ -24,7 +24,8 @@ from khai.harness.cv.stores import Stores
 class CvContext:
     """What the planner, the catalog and the runner's staging read about the site.
 
-    ``bindings``: the site's bindings (``registries.bindings.BindingCatalog``; its model registry is
+    ``bindings``: the model bindings (``registries.bindings.BindingCatalog``: one per built-in model
+    configuration, ``catalog_bindings``, when the site file is loaded; its model registry is
     ``models``). ``tasks`` and ``workflows``: the registries, by default the catalog's task profiles and
     the predefined workflows. ``defaults``: a loaded defaults document
     (``khai.core.cv.defaults.load(overrides)``); the shipped one if omitted. ``stores``: where the site

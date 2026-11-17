@@ -17,9 +17,9 @@
     "max_candidates": 3
   },
   "data": {
-    "proxy": "s3://data/proxy",
-    "mining_pool": "s3://data/mining_pool",
-    "benchmark": "s3://data/benchmark"
+    "proxy": "data/proxy",
+    "mining_pool": "data/mining_pool",
+    "benchmark": "data/benchmark"
   },
   "kpi": {
     "objectives": [

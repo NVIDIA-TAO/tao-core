@@ -4,13 +4,13 @@
 
 A binding is a model id bound to its pack and configuration (``ModelRegistry.bind``), with its
 permitted operations and worker requirements. The composition root (khai-apps; the dev host before it
-exists) builds the catalog from configuration and injects it into the CV context (``CvContext``). In
+exists) builds the catalog from khai's model configurations (``catalog_bindings``: one binding per
+model, whatever the site file says) and injects it into the CV context (``CvContext``). In
 the full system the catalog follows the registry release the GPU image serves (D103). Staging reads it
 (``runner.staging``: candidates, an experiment's binding); running a revision binds the run spec's own
 model (``runner.run_spec.bind_model``) and does not read it.
 """
 
-import json
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
@@ -20,9 +20,8 @@ from pathlib import Path
 from typing import Any
 
 import khai.harness.cv
-from khai.core.cv.schema import PackManifest
 from khai.core.cv.schema.common import Ref
-from khai.core.cv.schema.packs import PACK_MANIFEST_FILE, Requirements
+from khai.core.cv.schema.packs import Requirements
 from khai.core.cv.schema.plan import Experiment
 from khai.core.cv.validation import digest, json_schema
 from khai.core.cv.vocab import BINDING_OPERATIONS, DEFT_OPERATIONS, ErrorCode, Operation
@@ -31,7 +30,6 @@ from khai.harness.cv.registries.models import (
     BindingRequest,
     ModelBinding,
     ModelRegistry,
-    ModelSpec,
     source_files,
 )
 from khai.harness.cv.schema import merged
@@ -60,9 +58,11 @@ def framework_identity(defaults: Mapping[str, Any]) -> str:
 class HostBinding:
     """One registered binding: identity, display name, the bound model, whether it is synthetic
     (``simulation``), permitted operations and worker requirements, its identity digest (``digest``)
-    and the site's starting ``checkpoint`` for it (a staged artifact reference) when the site declares
-    one: a CV request that names no checkpoint starts from it (W1). ``priority``: the site's preference
-    among teachers (larger first; ``None``: after every binding that has one).
+    and its starting ``checkpoint`` (a staged artifact reference) when the binding declares one (a
+    catalog binding does not: it starts from its catalog entry's checkpoint source,
+    ``starting_checkpoint``): a CV request that names no checkpoint starts from it (W1). ``priority``:
+    a preference among teachers (larger first; ``None``, as for every catalog binding: after every
+    binding that has one).
     """
 
     id: str
@@ -77,7 +77,7 @@ class HostBinding:
 
 
 def starting_checkpoint(host: HostBinding) -> dict[str, Any] | None:
-    """Where a teacher starts: the site's checkpoint, else its catalog checkpoint source, else None."""
+    """Where a teacher starts: the binding's checkpoint, else its catalog checkpoint source, else None."""
     if host.checkpoint is not None:
         return dict(host.checkpoint)
     source = host.binding.spec.sources.get("checkpoint")
@@ -146,7 +146,7 @@ class BindingCatalog(Mapping):
     """Bindings by id. ``bindings`` is a list of dictionaries: ``id``, optional ``name``, the
     ``BindingRequest`` fields (``model``, optional ``pack``, ``config``, ``options``,
     ``timeout_seconds``), and optional ``operations``, ``requirements``, ``simulation``,
-    ``checkpoint`` (the site's starting checkpoint: an artifact reference ``{uri, sha256, schema}``
+    ``checkpoint`` (a starting checkpoint: an artifact reference ``{uri, sha256, schema}``
     already in the artifact store) and ``priority`` (a finite number: which teacher the plan tries
     first; larger first). Several configurations of one architecture can coexist under
     different ids. ``defaults``: the CV defaults (the model registry's when omitted).
@@ -228,7 +228,7 @@ class BindingCatalog(Mapping):
         return iter(self._bindings)
 
     def __len__(self) -> int:
-        """How many bindings the site has."""
+        """How many bindings the catalog has."""
         return len(self._bindings)
 
     def host(self, key: str) -> HostBinding:
@@ -264,27 +264,16 @@ class BindingCatalog(Mapping):
             fail(ErrorCode.BINDING_CHANGED, "Host model binding changed after registration")
 
 
-def register_external_packs(models: ModelRegistry, bindings: Iterable[Mapping[str, Any]]) -> None:
-    """Register the model spec of each binding whose ``pack`` is a folder outside the catalog with a
-    manifest: the manifest is enough (data only; its code runs in Jobs). Registered models are skipped.
-    """
-    for supplied in bindings:
-        pack, model = supplied.get("pack"), supplied.get("model")
-        if (
-            isinstance(model, str)
-            and model not in models.ids()
-            and isinstance(pack, str)
-            and (Path(pack) / PACK_MANIFEST_FILE).is_file()
-        ):
-            manifest = PackManifest.check(
-                json.loads((Path(pack) / PACK_MANIFEST_FILE).read_text()), f"{pack} manifest"
-            )
-            models.register(ModelSpec.from_manifest(manifest, models.tasks))
+def catalog_bindings(models: ModelRegistry) -> list[dict[str, Any]]:
+    """One binding per model of ``models`` (khai's built-in model configurations,
+    ``khai/core/cv/config/models``), with the model id as its id: the model's default configuration and
+    operations, and the checkpoint and weight sources of its catalog entry."""
+    return [{"id": model, "model": model} for model in sorted(models.ids())]
 
 
 def by_priority(bindings: Mapping[str, HostBinding]) -> list[HostBinding]:
-    """The bindings in the order the site prefers them as teachers: larger ``priority`` first, the
-    ones without one after, then by binding id.
+    """The bindings in the order they are tried as teachers: larger ``priority`` first, the ones
+    without one after (every catalog binding), then by binding id.
     """
     return sorted(
         bindings.values(),

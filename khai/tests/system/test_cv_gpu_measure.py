@@ -17,9 +17,9 @@ import pytest
 from compute_jobs import CV_IMAGE, NO_CV_IMAGE, in_worker
 from cv_support import MEASURED_EVAL, deft_runner, local_defaults, mgd_datasets
 
+from khai.core.cv.schema import PackManifest
 from khai.core.cv.vocab import Answerer
-from khai.harness.cv.registries.bindings import register_external_packs
-from khai.harness.cv.registries.models import BindingRequest
+from khai.harness.cv.registries.models import BindingRequest, ModelSpec
 from khai.harness.cv.registries.workflows import WorkflowRegistry, load_workflow
 from khai.harness.cv.runner import build, default_models, default_registry, register_model
 from khai.harness.cv.runner.gears import BoundRunner, RunInputs
@@ -58,9 +58,9 @@ class GpuMeasureTests(unittest.TestCase):
             "title": "Tiny",
         }
         (pack / "manifest.json").write_text(json.dumps(manifest))
-        binding = {"model": "tiny-referring", "pack": str(pack), "config": {"device": "cuda"}}
         models = default_models()
-        register_external_packs(models, [binding])
+        # A pack outside the model catalog: its manifest is its model spec (data only; its code runs in Jobs)
+        models.register(ModelSpec.from_manifest(PackManifest.check(manifest, "tiny manifest"), models.tasks))
         self.registry = default_registry()
         request = BindingRequest("tiny-referring", pack, {"device": "cuda"}, timeout_seconds=300)
         self.binding = register_model(self.registry, request, models)

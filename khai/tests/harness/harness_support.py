@@ -96,9 +96,16 @@ def scenario(**changes: Any) -> dict[str, Any]:
     return value
 
 
+# The fixture site file: local stores beside it, as onboarding writes them. It names no models: its
+# bindings are the model catalog's, one per catalog model (the fixture models), with the model id.
+SITE = {
+    "stores": {"data": {"backend": "local", "root": "data"}, "models": {"backend": "local", "root": "models"}}
+}
+
+
 def write_site(path: Path) -> Path:
-    """The fixture site as a khai.op config's ``site`` file."""
-    path.write_text(json.dumps({"bindings": BINDINGS}))
+    """The fixture site as a khai.op config's ``site`` file (``SITE``)."""
+    path.write_text(json.dumps(SITE))
     return path
 
 

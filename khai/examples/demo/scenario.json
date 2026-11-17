@@ -2,7 +2,7 @@
   "polls_to_finish": 2,
   "gpu_seconds_per_job": 600,
   "models": {
-    "segformer": {
+    "oneformer": {
       "baseline": {
         "metrics": {
           "miou": 0.8
@@ -19,7 +19,7 @@
         }
       }
     },
-    "oneformer": {
+    "segformer": {
       "baseline": {
         "metrics": {
           "miou": 0.82
@@ -38,7 +38,7 @@
     }
   },
   "model_gear": {
-    "teacher-b": {
+    "segformer": {
       "student": "student-s",
       "metrics": {
         "miou": 0.91,

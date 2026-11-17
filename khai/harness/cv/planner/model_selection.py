@@ -24,8 +24,8 @@ class TeacherSelection:
 
     def first_teacher(self, request: Mapping[str, Any]) -> str:
         """The binding id of attempt 1: the top of ``select_candidates`` over the bindings serving the
-        completed request, ranked by each binding's site ``priority`` (larger first), then by
-        binding id. ``unknown_model`` (``NotFoundError``) when none serves it.
+        completed request, ranked by each binding's ``priority`` (larger first; the catalog's bindings
+        have none), then by binding id. ``unknown_model`` (``NotFoundError``) when none serves it.
         """
         hosts = serving_bindings(self.context, request)
         if not hosts:

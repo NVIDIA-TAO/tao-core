@@ -4,6 +4,7 @@
 import asyncio
 import json
 
+import harness_support
 import pytest
 from harness_support import SCENARIO, task, write_site
 
@@ -32,8 +33,16 @@ from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
 from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
 
 
+def catalog_models() -> list[str]:
+    """The model ids of the catalog: the built-in models and the fixture models."""
+    return sorted(manifest["id"] for manifest in model_manifests().values())
+
+
 @pytest.fixture
-def config(tmp_path):
+def config(tmp_path, monkeypatch):
+    # The requests' datasets sit in the site's data store, as a real site's do.
+    data = {role: str(tmp_path / "data" / role) for role in harness_support.TASK["data"]}
+    monkeypatch.setitem(harness_support.TASK, "data", data)
     write_site(tmp_path / "site.json")
     (tmp_path / "scenario.json").write_text(json.dumps(SCENARIO))
     (tmp_path / "task.json").write_text(json.dumps(task()))
@@ -68,10 +77,12 @@ def test_actions_return_json_and_advance_the_loop(config):
     )
     status = run_action(config, "s1", "status", {"plan_id": created["plan_id"]})
 
-    assert [model["id"] for model in models["models"]] == ["teacher-a", "teacher-b", "weak-x"]
+    # The catalog is the built-in models and the fixture models, each bound by its model id.
+    assert [model["id"] for model in models["models"]] == catalog_models()
     assert (created["status"], started["attempt"]) == ("queued", 1)
     assert (status["status"], status["next"]) == ("awaiting_decision", "decide")
-    assert status["attempts"][0]["stages"][0]["values"] == {"kpi": 0.85, "latency": 20.0}
+    # The first teacher is the first catalog binding serving the task: oneformer (0.93 mIoU at 83 ms).
+    assert status["attempts"][0]["stages"][0]["values"] == {"kpi": 0.93, "latency": 83.0}
 
 
 def test_the_config_sets_how_long_a_decision_may_wait(config):
@@ -270,11 +281,11 @@ def test_the_catalog_tools_return_plain_json_for_bindings_with_default_operation
     context = ToolContext(owner="s1")
 
     catalog = _dispatch(settings, CV_AGENT_ROLE, _call("catalog", {}), context)
-    model = _dispatch(settings, CV_AGENT_ROLE, _call("model", {"model_id": "teacher-a"}), context)
+    model = _dispatch(settings, CV_AGENT_ROLE, _call("model", {"model_id": "segformer"}), context)
 
     assert catalog.ok, catalog.failure
     assert model.ok, model.failure
-    row = next(row for row in catalog.output["result"]["models"] if row["id"] == "teacher-a")
+    row = next(row for row in catalog.output["result"]["models"] if row["id"] == "segformer")
     assert (type(row["kind"]), type(row["capabilities"][0])) == (str, str)
 
 
@@ -356,16 +367,25 @@ def test_the_intake_plan_resume_tool_resumes_only_a_failed_plan(config):
         assert "plan_resume" not in [ref.name for ref in khai_cv_tool_refs(role)]
 
 
-def test_a_site_binding_may_name_a_research_pack_folder_beside_the_site(tmp_path):
-    manifest = {**model_manifests()["segformer"], "id": "segformer-research", "title": "Research"}
-    (tmp_path / "packs" / "research").mkdir(parents=True)
-    (tmp_path / "packs" / "research" / "manifest.json").write_text(json.dumps(manifest))
-    binding = {"id": "research", "model": "segformer-research", "pack": "packs/research"}
-    (tmp_path / "site.json").write_text(json.dumps({"bindings": [binding]}))
+@pytest.mark.parametrize("site", [{}, {"bindings": []}])
+def test_the_model_catalog_is_the_built_in_model_configurations_not_the_sites(tmp_path, site):
+    (tmp_path / "site.json").write_text(json.dumps(site))
 
     context = load_site(tmp_path / "site.json")
 
-    assert context.host("research").binding.pack == str((tmp_path / "packs" / "research").resolve())
+    assert sorted(context.bindings) == catalog_models()
+    assert all(context.host(model).binding.model == model for model in context.bindings)
+
+
+def test_a_site_that_still_lists_bindings_is_refused(tmp_path):
+    binding = {"id": "teacher", "model": "segformer"}
+    (tmp_path / "site.json").write_text(json.dumps({"bindings": [binding]}))
+
+    with pytest.raises(ValidationError) as refused:
+        load_site(tmp_path / "site.json")
+
+    assert refused.value.code == "invalid_config"
+    assert "khai/core/cv/config/models" in refused.value.info.message
 
 
 ENDPOINT = {"model": "gpt-vision", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}

@@ -180,12 +180,12 @@ prepare_work_dir() {
   [ -e "$folder/site.json" ] || write_site_file "$folder/site.json" "$group"
 }
 
-# write_site_file FILE GROUP: the working folder's first site.json: no models yet, the stores in
-# data/ and models/ (NGC downloads with NGC_API_KEY), the GPU containers as GATEWAY_UID with GROUP.
+# write_site_file FILE GROUP: the working folder's first site.json: the stores in data/ and models/
+# (NGC downloads with NGC_API_KEY) and the GPU containers as GATEWAY_UID with GROUP. The models are
+# khai's built-in model configurations, not the site's.
 write_site_file() {
   cat >"$1" <<EOF || fail "cannot write $1"
 {
-  "bindings": [],
   "stores": {
     "data": {"backend": "local", "root": "data"},
     "models": {"backend": "local", "root": "models"},
@@ -194,7 +194,7 @@ write_site_file() {
   "data_gear": {"execution": {"container_user": "$GATEWAY_UID:$2"}}
 }
 EOF
-  info "Wrote $1; add your models to its bindings (README, Working folder)."
+  info "Wrote $1 (README, Working folder)."
 }
 
 # render_policy SOURCE DEST FOLDER GROUP: the OpenShell policy SOURCE with FOLDER added to

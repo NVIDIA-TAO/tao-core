@@ -76,7 +76,7 @@ The khai-cv config is built in: [`apps/config/khai-cv.json`](apps/config/khai-cv
 
 | Path | Holds |
 | --- | --- |
-| `site.json` | The site: your model bindings (none at first; a binding's `model` must be a built-in model, today only `siglip2-pas` for `embedding.retrieval.v1`), the `data/` and `models/` stores, the model sources (`NGC_API_KEY`) and this machine's gear values (`data_gear`). Written when missing, never overwritten. |
+| `site.json` | The site: the `data/` and `models/` stores, the model sources (`NGC_API_KEY`), optional overrides of the CV defaults (`cv_defaults`) and this machine's gear values (`data_gear`). Written when missing, never overwritten. It names no models: the model catalog is khai's built-in model configurations (`khai/core/cv/config/models`, today `siglip2-pas` for `embedding.retrieval.v1`), one binding per model, and a site file that still lists `bindings` is refused. |
 | `data/`, `models/` | The stores; the gear containers mount them read-only. |
 | `state/` | The khai-cv loop database and its workspace. |
 | `gears/` | The gear sessions: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). |
@@ -121,15 +121,17 @@ khai session new --no-chat           # create only
 
 The same model is what the Astra gap analysis (`gap_analysis.astra_attribute`) asks to verify failures: with `KHAI_LLM_MODEL` set, the method's `model`, `base_url` and `api_key_env` default to `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL` and the key's variable name (a site's `cv_defaults` can still choose others). Its Jobs get the key's value from the gateway when they start on the worker, through the worker channel and only into that Job's environment. The gateway sends the key only to `KHAI_LLM_BASE_URL`: a plan whose method sends it elsewhere is refused (`credential_endpoint_mismatch`). The model must accept images through the OpenAI Responses API (`<KHAI_LLM_BASE_URL>/responses`); `azure/openai/gpt-6-astra` on `https://inference-api.nvidia.com/v1` does.
 
-Astra is a gap analysis for person attribute search (PAS) data: its queries ask for attributes, and its images have them. To use it in a plan's DEFT rounds, the working folder's `site.json` chooses it and gives the model's binding what it needs:
+Astra is a gap analysis for person attribute search (PAS) data: its queries ask for attributes, and its images have them. To use it in a plan's DEFT rounds, the working folder's `site.json` chooses it:
 
 ```json
-{
-  "bindings": [{"id": "siglip2-pas", "model": "siglip2-pas",
-                "config": {"task_options": {"trace_depth": 10},
-                           "gap_options": {"vocab_dir": "<data store>/<dataset>/vocab"}}}],
-  "cv_defaults": {"methods": {"gap_analysis": {"default": "astra_attribute"}}}
-}
+{"cv_defaults": {"methods": {"gap_analysis": {"default": "astra_attribute"}}}}
+```
+
+and the model's built-in configuration, `khai/core/cv/config/models/siglip2_pas/experiment.yaml`, gives it what it needs (a change there is a commit and a gateway image rebuild):
+
+```yaml
+task_options: {trace_depth: 10}
+gap_options: {vocab_dir: <data store>/<dataset>/vocab}
 ```
 
 - `trace_depth` makes `predict` save each query's ranking (`top_ids`, `gt_ids`), which Astra reads. It needs gear images built with this khai, as the built-in config pins them.

@@ -162,8 +162,9 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
 - **The TaskSpec is the CV request** (`khai.core.cv.schema.Request`, the shared contract): the
   workflow and its settings, the task profile, the model, the datasets by role, the KPI
   (objectives and guards), the deployment and the budget. The plan keeps the normalized request
-  as `source_task`. The plans are made against the site (`CvContext`): its model bindings are the
-  teachers, each with its starting checkpoint.
+  as `source_task`. The plans are made against the site (`CvContext`): its model bindings, one per
+  built-in model configuration (`khai/core/cv/config/models`), are the teachers, each with its starting
+  checkpoint (the catalog entry's `sources.checkpoint`).
 - **TaskSpec → PlanSpec.** A plan tries one teacher at a time. A revision holds the current
   teacher's settings in `gears` (`model`: the binding and its checkpoint reference, `workflow`,
   `datasets`, `kpi`, `data_gear`: the workflow's settings and the binding configuration to

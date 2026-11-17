@@ -122,8 +122,8 @@ def _workflow_row(context: CvContext, key: str, models: list[Row]) -> Row:
 
 
 def entries(context: CvContext) -> list[Row]:
-    """Every catalog row, sorted by kind, then id; the site bindings in the order the site prefers
-    them as teachers (``by_priority``).
+    """Every catalog row, sorted by kind, then id; the site bindings in the order they are tried as
+    teachers (``by_priority``).
     """
     models = [_model_row(context, host.id, host) for host in by_priority(context.bindings)]
     specs = [_spec_row(context, key, models) for key in context.models.ids()]

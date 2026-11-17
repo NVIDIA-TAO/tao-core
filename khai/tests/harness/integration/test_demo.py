@@ -16,6 +16,14 @@ LOCK_WAIT_SECONDS = 2
 OWNER = "demo"
 
 
+def demo_task() -> dict:
+    """The demo's CV request, its datasets resolved in the demo's data store (``task.json`` names them
+    relative to the demo folder)."""
+    task = json.loads((DEMO / "task.json").read_text())
+    task["data"] = {role: str(DEMO / path) for role, path in task["data"].items()}
+    return task
+
+
 class Agent:
     """Scripted stand-in for the LLM: follows the CV agent's instructions with fixed choices."""
 
@@ -62,7 +70,7 @@ def _judgment(status: dict) -> dict:
 
 def test_demo_reaches_a_candidate(tmp_path):
     agent = Agent(tmp_path)
-    task = json.loads((DEMO / "task.json").read_text())
+    task = demo_task()
     draft = agent.run("task-draft", task=task)
     plan_id = agent.run("plan-create", task=task, digest=draft["digest"], idempotency_key="create")[
         "plan_id"
@@ -71,7 +79,7 @@ def test_demo_reaches_a_candidate(tmp_path):
     agent.run("start", plan_id=plan_id, executor="executor-1", idempotency_key="start")
 
     status = agent.wait_for_decision(plan_id)
-    gears = {"model": {"model_id": "teacher-b"}}
+    gears = {"model": {"model_id": "segformer"}}
     assert agent.run("revision-validate", plan_id=plan_id, gears=gears)["valid"]
     proposal = {
         "judgment": _judgment(status),

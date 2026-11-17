@@ -113,9 +113,9 @@ the plan ends, go to the user through Intake.
 
 6. **[TOOL — `catalog`, `model`, `revision_validate`, `propose`] Propose the next teacher.**
    1. Pick a teacher that has not been tried, from `catalog` (with the `task_profile`): a row's
-      `id` is the site binding to use. The catalog lists the site's preferred teachers first (its
-      `priority`, larger first): take the first untried row unless the evidence says another fits
-      better, and say why in the reason. Check `model` (`model_id`) for its `config` and
+      `id` is the binding to use: one per built-in model, with its model id. The catalog lists the
+      teachers in the order they are tried: take the first untried row unless the evidence says
+      another fits better, and say why in the reason. Check `model` (`model_id`) for its `config` and
       `config_schema`.
    2. Draft only what may change in the next revision's gears, as `gears`:
 
