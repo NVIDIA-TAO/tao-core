@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Resolve missing model limits before composing agents or opening application resources."""
+"""Resolve the effective model limits before composing agents or opening application resources."""
 
+import logging
 from dataclasses import replace
 
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
 
 from khai.apps.config.llm import LLMSettings
+
+_LOGGER = logging.getLogger(__name__)
 
 _LIMIT_SETTINGS = (
     ("max_context_tokens", "KHAI_LLM_MAX_CONTEXT_TOKENS"),
@@ -16,19 +19,20 @@ _LIMIT_SETTINGS = (
 
 
 async def resolve_llm_settings(settings: LLMSettings) -> LLMSettings:
-    """Discover only absent limits, preserve overrides, and validate the effective settings.
+    """The settings with their effective limits, after one discovery request to the endpoint.
 
-    Fully specified settings need no discovery request or credentials at startup. Failure
-    to discover a required limit is actionable; no output cap or model is guessed.
+    A configured limit is a ceiling: the limit the endpoint reports for the model replaces it only
+    when smaller, and a limit the endpoint does not report stays as configured. A limit that is not
+    configured must be reported. When discovery fails and both limits are configured, startup
+    continues with them and logs a warning; otherwise the typed failure names the settings to
+    configure. No output cap or model is guessed.
     """
-    missing = [(field, name) for field, name in _LIMIT_SETTINGS if getattr(settings, field) is None]
-    if not missing:
-        return settings
     from khai.integrations.llm.discovery import (
         ModelDiscoveryConfig,
         discover_model_limits,
     )
 
+    missing = [(field, name) for field, name in _LIMIT_SETTINGS if getattr(settings, field) is None]
     try:
         discovered = await discover_model_limits(
             ModelDiscoveryConfig(
@@ -41,6 +45,14 @@ async def resolve_llm_settings(settings: LLMSettings) -> LLMSettings:
             )
         )
     except (CapabilityError, ProviderError) as error:
+        if not missing:
+            _LOGGER.warning(
+                "Model limit discovery failed (%s: %s); using the configured %s",
+                error.code,
+                error.message,
+                " and ".join(name for _, name in _LIMIT_SETTINGS),
+            )
+            return settings
         names = ", ".join(name for _, name in missing)
         raise type(error)(
             error.code,
@@ -55,6 +67,10 @@ async def resolve_llm_settings(settings: LLMSettings) -> LLMSettings:
             "missing_llm_setting",
             "Model metadata did not provide required limits; set " + ", ".join(unresolved),
         )
-    # Dataclass validation checks the combined manual/discovered limits, reserve and
-    # compaction summary cap before any model capabilities or agents are constructed.
-    return replace(settings, **{field: getattr(discovered, field) for field, _ in missing})
+    limits = {}
+    for field, _ in _LIMIT_SETTINGS:
+        configured, reported = getattr(settings, field), getattr(discovered, field)
+        limits[field] = reported if configured is None else min(configured, reported or configured)
+    # Dataclass validation checks the effective limits, reserve and compaction summary cap
+    # before any model capabilities or agents are constructed.
+    return replace(settings, **limits)

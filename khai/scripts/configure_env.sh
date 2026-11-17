@@ -11,8 +11,8 @@
 #
 # Defaults come from the current .env when there is one, otherwise from .env.example. The new
 # .env keeps the template's order and comments, and lines the template does not have are dropped.
-# Explicit model limits are preserved even though their optional examples are commented out.
-# An existing .env is first copied to .env.backup-<timestamp>.
+# The model token limits are template lines like the others: the current values are kept, else the
+# template's are written. An existing .env is first copied to .env.backup-<timestamp>.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -133,16 +133,10 @@ backup_current_env() {
 
 # Write the new .env through a private temporary file, so a failure never leaves half of it.
 write_env() {
-  local line key staged="$ENV_FILE.new"
+  local line staged="$ENV_FILE.new"
   (umask 077 && : >"$staged")
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
-      '# KHAI_LLM_MAX_CONTEXT_TOKENS='* | '# KHAI_LLM_MAX_OUTPUT_TOKENS='*)
-        printf '%s\n' "$line" >>"$staged"
-        key=${line#\# }
-        key=${key%%=*}
-        if [[ -v CURRENT[$key] ]]; then filled_line "$key=" >>"$staged"; fi
-        ;;
       '' | '#'*) printf '%s\n' "$line" >>"$staged" ;;
       *) filled_line "$line" >>"$staged" ;;
     esac
@@ -178,6 +172,9 @@ main() {
     ask_sandbox_settings
   fi
   write_env
+  info "Model token limits: $(default_for KHAI_LLM_MAX_CONTEXT_TOKENS) context and" \
+    "$(default_for KHAI_LLM_MAX_OUTPUT_TOKENS) output tokens; the gateway lowers them to what the" \
+    "endpoint reports (README, Model token limits)."
 }
 
 main "$@"

@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Startup resolves missing model limits while preserving explicit configuration."""
+"""Startup asks the endpoint for the model's limits: configured limits are ceilings that smaller
+reported ones lower, and a limit that is not configured must be reported."""
 
 import asyncio
-import builtins
+import logging
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
@@ -23,6 +24,15 @@ ENVIRONMENT = {
     "KHAI_LLM_MODEL": "configured-model",
     "KHAI_LLM_BASE_URL": "https://models.example/v1",
 }
+DEFAULTS = {"max_context_tokens": 128000, "max_output_tokens": 1024}  # .env.example's
+FAILURES = [
+    ProviderError("credential_unavailable", "Configured provider credential is unavailable"),
+    ProviderError("model_discovery_http_error", "Catalog unavailable", {"status_code": 401}),
+    ProviderError("model_discovery_timeout", "Discovery timed out", retryable=True),
+    ProviderError("invalid_model_metadata", "Reported token limits must be positive integers"),
+    ProviderError("provider_dependency_unavailable", "Install khai[openai] for model discovery"),
+    CapabilityError("model_discovery_model_not_found", "Configured model is absent"),
+]
 
 
 def settings(**overrides):
@@ -70,9 +80,12 @@ def test_explicit_environment_limits_never_trigger_discovery(name, invalid):
         ({"max_output_tokens": 1024}, (16000, 2048), (16000, 1024)),
         ({"max_output_tokens": 1024}, (16000, None), (16000, 1024)),
         ({"max_context_tokens": 12000}, (None, 2048), (12000, 2048)),
+        (DEFAULTS, (16000, 512), (16000, 512)),
+        (DEFAULTS, (200000, 100000), (128000, 1024)),
+        (DEFAULTS, (None, None), (128000, 1024)),
     ],
 )
-def test_resolves_only_missing_limits_and_preserves_reserve(manual, reported, expected):
+def test_each_limit_is_the_smaller_of_the_configured_and_reported_one(manual, reported, expected):
     configured = settings(**manual, api_key_env_var="CUSTOM_MODEL_KEY", timeout_seconds=7)
     result = DiscoveredModelLimits(max_context_tokens=reported[0], max_output_tokens=reported[1])
     with patch(DISCOVER, new_callable=AsyncMock, return_value=result) as discover:
@@ -93,23 +106,20 @@ def test_resolves_only_missing_limits_and_preserves_reserve(manual, reported, ex
     )
 
 
-def test_both_manual_limits_skip_discovery_and_credential_lookup():
-    configured = settings(max_context_tokens=16000, max_output_tokens=1024)
-    with patch.dict("os.environ", {}, clear=True), patch(DISCOVER) as discover:
+@pytest.mark.parametrize("failure", FAILURES)
+def test_failed_discovery_keeps_both_configured_limits_and_warns(failure, caplog):
+    configured = settings(**DEFAULTS)
+    with patch(DISCOVER, side_effect=failure), caplog.at_level(logging.WARNING, "khai.apps.bootstrap.llm"):
         assert asyncio.run(resolve_llm_settings(configured)) is configured
-    discover.assert_not_called()
+    assert failure.code in caplog.text
+    assert "KHAI_LLM_MAX_CONTEXT_TOKENS and KHAI_LLM_MAX_OUTPUT_TOKENS" in caplog.text
 
 
-def test_manual_limits_do_not_import_optional_discovery_provider():
-    original_import = builtins.__import__
-
-    def without_discovery(name, *args, **kwargs):
-        assert name != "khai.integrations.llm.discovery"
-        return original_import(name, *args, **kwargs)
-
-    configured = settings(max_context_tokens=16000, max_output_tokens=1024)
-    with patch("builtins.__import__", side_effect=without_discovery):
+def test_without_a_credential_at_startup_the_configured_limits_stay_and_nothing_is_requested():
+    configured = settings(**DEFAULTS)
+    with patch.dict("os.environ", {}, clear=True), patch("httpx.AsyncClient") as client:
         assert asyncio.run(resolve_llm_settings(configured)) is configured
+    client.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -161,16 +171,7 @@ def test_discovered_output_limit_accepts_equal_default_summary_cap():
     assert resolved.max_output_tokens == resolved.compaction.max_output_tokens == 1024
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        ProviderError("credential_unavailable", "Configured provider credential is unavailable"),
-        ProviderError("model_discovery_http_error", "Catalog unavailable", {"status_code": 401}),
-        ProviderError("model_discovery_timeout", "Discovery timed out", retryable=True),
-        ProviderError("invalid_model_metadata", "Reported token limits must be positive integers"),
-        CapabilityError("model_discovery_model_not_found", "Configured model is absent"),
-    ],
-)
+@pytest.mark.parametrize("failure", FAILURES)
 def test_discovery_errors_preserve_safe_typed_details_and_name_missing_settings(failure):
     with patch(DISCOVER, side_effect=failure), pytest.raises(type(failure)) as caught:
         asyncio.run(resolve_llm_settings(settings(max_context_tokens=16000)))

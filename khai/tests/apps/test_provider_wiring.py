@@ -165,6 +165,33 @@ class ProviderWiringTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestC
         self.assertEqual(application.config.llm.max_output_tokens, 256)
         self.assertEqual(FakeOpenAI.requests[0]["body"]["max_completion_tokens"], 256)
 
+    async def test_the_endpoints_smaller_limits_lower_the_configured_ones(self):
+        FakeOpenAI.model_metadata = {
+            "context_length": 32000,
+            "top_provider": {"context_length": 16000, "max_completion_tokens": 512},
+        }
+        with mock.patch.dict("os.environ", {"KHAI_TEST_API_KEY": API_KEY}):
+            # .env.example's limits
+            application = await self.open_chat(max_context_tokens=128000, max_output_tokens=1024)
+            self.addAsyncCleanup(application.close_resources)
+            events = await drain(await application.chat.start_turn("s1", "ping"))
+
+        self.assertEqual([name for name, _ in events], ["accepted", "message", "done"])
+        self.assertEqual(FakeOpenAI.model_requests, [{"path": "/v1/models", "auth": f"Bearer {API_KEY}"}])
+        self.assertEqual((application.config.llm.max_context_tokens, application.config.llm.max_output_tokens), (16000, 512))
+        self.assertEqual(FakeOpenAI.requests[0]["body"]["max_completion_tokens"], 512)
+
+    async def test_the_endpoints_larger_limits_leave_the_configured_ones(self):
+        FakeOpenAI.model_metadata = {"context_length": 32000, "top_provider": {"max_completion_tokens": 4096}}
+        with mock.patch.dict("os.environ", {"KHAI_TEST_API_KEY": API_KEY}):
+            application = await self.open_chat()
+            self.addAsyncCleanup(application.close_resources)
+            events = await drain(await application.chat.start_turn("s1", "ping"))
+
+        self.assertEqual([name for name, _ in events], ["accepted", "message", "done"])
+        self.assertEqual((application.config.llm.max_context_tokens, application.config.llm.max_output_tokens), (8000, 256))
+        self.assertEqual(FakeOpenAI.requests[0]["body"]["max_completion_tokens"], 256)
+
     async def test_provider_http_failure_is_recorded_without_leaking_the_key(self):
         FakeOpenAI.status = 500
         with mock.patch.dict("os.environ", {"KHAI_TEST_API_KEY": API_KEY}):
