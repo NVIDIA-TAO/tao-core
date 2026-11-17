@@ -8,8 +8,9 @@ payload: a container operation, object transfers between object storage and the
 worker before and after it, or transfers alone. Providers resolve targets,
 enforce resource support, operate the container runtime and interpret object
 URLs. All records use schema version one; ``JobSpec.pre_transfers``,
-``JobSpec.post_transfers`` and ``ContainerSpec.data_dir_mount`` are compatible
-additions whose empty values leave Job and Project identities unchanged.
+``JobSpec.post_transfers``, ``ContainerSpec.data_dir_mount`` and
+``ContainerSpec.credentials`` are compatible additions whose empty values leave
+Job and Project identities unchanged.
 """
 
 import hashlib
@@ -37,7 +38,8 @@ MAX_OBJECT_URL_CHARS = 2048
 _FIRST_PRINTABLE = 0x20
 _DELETE_CONTROL = 0x7F
 _OPTIONAL_TRANSFER_PHASES = ("pre_transfers", "post_transfers")
-_OPTIONAL_CONTAINER_FIELDS = ("data_dir_mount",)
+# ContainerSpec fields added later, by their unset wire value: left out of identity digests while unset.
+_OPTIONAL_CONTAINER_FIELDS = {"data_dir_mount": None, "credentials": []}
 
 
 def _text(name: str, value: str) -> None:
@@ -166,6 +168,13 @@ class ContainerSpec(WireRecord):
     directory read-write: the directory a Job's transfers save to and read from.
     The worker chooses that directory, so the request never names a worker path.
     It is part of the persistent container's profile, like ``mounts``.
+
+    ``credentials`` names the environment variables that hold the operation's
+    secrets (an API key): distinct names, none also given a value in
+    ``environment``. The provider resolves each value when it starts the
+    operation and puts it only in that operation's environment, so no value is
+    part of this record, its request digest or a journal. A Project's startup
+    container declares none.
     """
 
     image: str
@@ -176,6 +185,7 @@ class ContainerSpec(WireRecord):
     resources: ResourceRequirements = field(default_factory=ResourceRequirements)
     workdir: str | None = None
     docker_options: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    credentials: tuple[str, ...] = ()
 
     def _validate(self) -> None:
         if _PINNED_IMAGE.fullmatch(self.image) is None:
@@ -194,6 +204,15 @@ class ContainerSpec(WireRecord):
             for name, value in self.environment.items()
         ):
             raise ValidationError("invalid_job_environment", "Invalid environment name or value")
+        if (
+            any(_ENVIRONMENT_NAME.fullmatch(name) is None for name in self.credentials)
+            or len(set(self.credentials)) != len(self.credentials)
+            or set(self.credentials) & set(self.environment)
+        ):
+            raise ValidationError(
+                "invalid_job_credentials",
+                "Credentials are distinct environment names not also given a value in the environment",
+            )
         destinations = [str(PurePosixPath(mount.target)) for mount in self.mounts]
         if self.data_dir_mount is not None:
             _absolute_path("data_dir_mount", self.data_dir_mount)
@@ -447,9 +466,9 @@ def job_spec_digest(spec: JobSpec) -> str:
     Object keys are sorted and non-ASCII characters are JSON-escaped. Equivalent
     mapping insertion orders produce the same digest; sequence order remains
     significant. The digest binds all version envelopes and execution settings.
-    Empty ``pre_transfers`` and ``post_transfers`` lists and an unset
-    ``data_dir_mount`` are left out, so Jobs keep the digests they had before those
-    fields existed, and stored identities stay valid.
+    Empty ``pre_transfers`` and ``post_transfers`` lists, an unset
+    ``data_dir_mount`` and empty ``credentials`` are left out, so Jobs keep the
+    digests they had before those fields existed, and stored identities stay valid.
     """
     if not isinstance(spec, JobSpec):
         raise ValidationError("invalid_job_spec", "Expected a validated JobSpec")
@@ -472,7 +491,7 @@ def canonical_container(container: Mapping[str, Any]) -> dict[str, Any]:
     return {
         name: value
         for name, value in container.items()
-        if not (name in _OPTIONAL_CONTAINER_FIELDS and value is None)
+        if not (name in _OPTIONAL_CONTAINER_FIELDS and value == _OPTIONAL_CONTAINER_FIELDS[name])
     }
 
 

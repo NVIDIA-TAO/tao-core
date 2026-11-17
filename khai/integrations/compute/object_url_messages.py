@@ -1,21 +1,27 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Messages of ``worker.resolve_object_url``: a worker asks its host for a presigned URL.
+"""Messages a worker sends its host on its own initiative, while it runs a Job.
 
-While it runs a Job's transfers, a worker asks its host for a presigned GET, PUT or LIST URL
-of an object or prefix, and gets the URL (hidden from ``repr``, never to be logged) with its
-expiry, or a typed refusal. Storage credentials never reach the worker. Both
-messages use schema version 2, the version of every message on the worker channel.
+``worker.resolve_object_url``: while it runs a Job's transfers, a worker asks its host for a
+presigned GET, PUT or LIST URL of an object or prefix, and gets the URL (hidden from ``repr``,
+never to be logged) with its expiry, or a typed refusal. Storage credentials never reach the
+worker. Both messages use schema version 2.
+
+``worker.resolve_credential``: when it starts a Job's operation, a worker asks its host for the
+value of each of the Job's credentials (``ContainerSpec.credentials``), and gets the value (hidden
+from ``repr``, never to be logged or persisted) or a typed refusal. Both messages use the worker
+channel's schema version (``WORKER_MESSAGE_VERSION``, 5), which added credentials.
 """
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import ClassVar
 
 from khai.core.contracts.jobs import JobHandle
 from khai.core.contracts.wire import WireRecord
-from khai.core.contracts.workers import require_request_id
+from khai.core.contracts.workers import WORKER_MESSAGE_VERSION, require_request_id
 from khai.core.errors import ErrorInfo, ValidationError
 from khai.core.validation import require_utc
 from khai.integrations.storage.s3_urls import parse_object_url
@@ -23,6 +29,8 @@ from khai.integrations.storage.s3_urls import parse_object_url
 OBJECT_URL_MESSAGE_VERSION = 2
 MAX_CONTINUATION_CHARS = 1024
 MAX_PRESIGNED_URL_CHARS = 8192
+MAX_CREDENTIAL_CHARS = 16384
+_CREDENTIAL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PRESIGNED_METHODS = frozenset({"GET", "PUT"})
 _FIRST_PRINTABLE = 0x20
 _DELETE_CONTROL = 0x7F
@@ -121,3 +129,54 @@ class ObjectUrlReply(WireRecord):
                 "invalid_object_url_reply", "A presigned reply needs a GET or PUT URL and its expiry"
             )
         require_utc("expires_at", self.expires_at)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CredentialRequest(WireRecord):
+    """A worker's request to its host for the value of one credential of Job ``job``, sent when it
+    starts the Job's operation.
+
+    ``name`` is one of the Job's ``ContainerSpec.credentials``: the environment variable the
+    operation reads the value from. The host checks that the Job belongs to the requesting
+    worker's scope and target and that it gives out ``name``, not that the Job declared it.
+    """
+
+    WIRE_VERSION: ClassVar[int] = WORKER_MESSAGE_VERSION
+
+    request_id: str
+    job: JobHandle
+    name: str
+
+    def _validate(self) -> None:
+        require_request_id(self.request_id, "invalid_credential_request")
+        if type(self.name) is not str or _CREDENTIAL_NAME.fullmatch(self.name) is None:
+            raise ValidationError(
+                "invalid_credential_request", "A credential is named by an environment variable"
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
+class CredentialReply(WireRecord):
+    """The host's answer to a CredentialRequest: the credential's value, or why it was refused.
+
+    ``value`` is a secret: it is hidden from ``repr`` and must never be logged or persisted. A
+    refusal carries only ``error``.
+    """
+
+    WIRE_VERSION: ClassVar[int] = WORKER_MESSAGE_VERSION
+
+    request_id: str
+    value: str | None = field(default=None, repr=False)
+    error: ErrorInfo | None = None
+
+    def _validate(self) -> None:
+        require_request_id(self.request_id, "invalid_credential_reply")
+        if (self.value is None) == (self.error is None):
+            raise ValidationError("invalid_credential_reply", "A reply carries either a value or a refusal")
+        if self.value is not None and (
+            not self.value or len(self.value) > MAX_CREDENTIAL_CHARS or "\x00" in self.value
+        ):
+            raise ValidationError(
+                "invalid_credential_reply",
+                f"A credential value is 1..{MAX_CREDENTIAL_CHARS} characters without NUL",
+            )

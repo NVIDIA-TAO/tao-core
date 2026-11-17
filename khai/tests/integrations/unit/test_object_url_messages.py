@@ -1,15 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The worker's object URL messages: versioned, matched to object or prefix, never leaking URLs."""
+"""The worker's object URL and credential messages: versioned, matched to object or prefix, never
+leaking URLs or credential values."""
 
 import pytest
 
 from khai.core.contracts.callbacks import ExecutionRef
 from khai.core.contracts.jobs import ContainerSpec, JobKey, JobSpec, job_handle
 from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.workers import WORKER_MESSAGE_VERSION
 from khai.core.errors import NotFoundError, SchemaVersionError, ValidationError
-from khai.integrations.compute.object_url_messages import ObjectAccess, ObjectUrlReply, ObjectUrlRequest
+from khai.integrations.compute.object_url_messages import (
+    CredentialReply,
+    CredentialRequest,
+    ObjectAccess,
+    ObjectUrlReply,
+    ObjectUrlRequest,
+)
 
 PRESIGNED = "http://10.86.83.44:8333/khaibucket/out/b.png?X-Amz-Signature=secret-signature"
 
@@ -115,3 +123,52 @@ def test_object_url_requests_name_an_s3_object_or_prefix_matching_their_access(s
 def test_object_url_replies_are_a_complete_presigned_request_or_only_an_error(change):
     with pytest.raises(ValidationError):
         _url_reply(**change)
+
+
+SECRET = "nvapi-secret-credential-value"
+
+
+def test_credential_messages_round_trip_in_the_worker_channel_schema(spec):
+    request = CredentialRequest(request_id="credential:1", job=job_handle(spec), name="KHAI_LLM_API_KEY")
+    refusal = CredentialReply(
+        request_id="credential:1", error=NotFoundError("credential_not_served", "Not given out").info
+    )
+    for record in (request, CredentialReply(request_id="credential:1", value=SECRET), refusal):
+        payload = record.to_dict()
+        assert payload["schema_version"] == WORKER_MESSAGE_VERSION == 5
+        assert type(record).from_dict(payload) == record
+        for version in (4, 6):
+            with pytest.raises(SchemaVersionError):
+                type(record).from_dict({**payload, "schema_version": version})
+        with pytest.raises(ValidationError):
+            type(record).from_dict({**payload, "extra": True})
+
+
+def test_a_credential_value_stays_out_of_repr_and_errors_but_travels_on_the_wire():
+    reply = CredentialReply(request_id="credential:1", value=SECRET)
+    assert SECRET not in repr(reply)
+    assert reply.to_dict()["value"] == SECRET
+    with pytest.raises(ValidationError) as error:
+        CredentialReply(request_id="credential:1", value=SECRET + "\x00")
+    assert SECRET not in str(error.value.info.to_dict())
+
+
+@pytest.mark.parametrize("name", ["", "1KEY", "KEY-NAME", "KEY NAME", "K\x00"])
+def test_a_credential_is_named_by_an_environment_variable(spec, name):
+    with pytest.raises(ValidationError) as error:
+        CredentialRequest(request_id="credential:1", job=job_handle(spec), name=name)
+    assert error.value.code in ("invalid_credential_request", "invalid_value")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"value": ""},
+        {"value": "v" * 16385},
+        {"value": SECRET, "error": NotFoundError("credential_not_served", "Refused").info},
+    ],
+)
+def test_credential_replies_carry_a_bounded_value_or_only_an_error(change):
+    with pytest.raises(ValidationError):
+        CredentialReply(request_id="credential:1", **change)

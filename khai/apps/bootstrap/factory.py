@@ -184,13 +184,20 @@ class ApplicationFactory:
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
             if config.worker_listener is not None:
+                # Only gear Jobs (KHAI_WORK_DIR set) ever need the LLM's key on a worker.
                 worker_listener = _build_worker_listener(
-                    config.worker_listener, storage_endpoints, telemetry_store
+                    config.worker_listener,
+                    storage_endpoints,
+                    telemetry_store,
+                    config.llm if config.cv is not None else None,
                 )
             if config.cv is not None:  # the site's model files come from its catalog sources
                 from khai.integrations.model_sources import model_store
 
                 config = replace(config, cv=replace(config.cv, model_store=model_store, telemetry=recorder))
+            if config.cv is not None and config.llm is not None:
+                # The CV methods that call an LLM (the Astra gap analysis) use the gateway's own.
+                config = replace(config, cv=replace(config.cv, llm_endpoint=_llm_endpoint(config.llm)))
             execution = _gear_execution(config.cv) if worker_listener is not None else None
             if execution is not None:
                 from khai.integrations.compute.backends.registered import RegisteredCompute
@@ -285,18 +292,32 @@ def _build_worker_listener(
     settings: WorkerListenerConfig,
     endpoints: S3EndpointRegistry,
     telemetry_store: SQLiteTelemetryStore | None = None,
+    llm: LLMSettings | None = None,
 ) -> "HostWorkerListener":
     """Create the worker listener with open enrollment; constructing it opens no socket.
 
-    It signs the object URLs its workers ask for while running transfers, with ``endpoints``.
+    It signs the object URLs its workers ask for while running transfers, with ``endpoints``, and
+    gives them the value of the LLM's API key variable (``llm.api_key_env_var``) for the Jobs that
+    call the LLM (their ``ContainerSpec.credentials``); no credential without ``llm``.
     """
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.compute.object_urls import ObjectUrlSigner
 
     signer = ObjectUrlSigner(endpoints, expires_seconds=settings.object_url_expiry_seconds)
     return HostWorkerListener(
-        settings.host, settings.port, object_urls=signer, telemetry_store=telemetry_store
+        settings.host,
+        settings.port,
+        object_urls=signer,
+        telemetry_store=telemetry_store,
+        credentials=(llm.api_key_env_var,) if llm is not None else (),
     )
+
+
+def _llm_endpoint(llm: LLMSettings) -> dict[str, str]:
+    """The gateway's LLM endpoint as the params of a CV method that calls one (``model``,
+    ``base_url``, ``api_key_env``: KHAI_LLM_MODEL, KHAI_LLM_BASE_URL and the name of the API key's
+    variable, KHAI_LLM_API_KEY unless KHAI_LLM_API_KEY_ENV renames it)."""
+    return {"model": llm.model_name, "base_url": llm.base_url, "api_key_env": llm.api_key_env_var}
 
 
 async def _move_objects(
@@ -374,7 +395,14 @@ def _plan_runtime(
     return PlanRuntime(
         CvPlanBackend(
             cv.config_path,
-            partial(run_action, compute=cv.compute, model_store=cv.model_store, base=cv.work_dir, telemetry=cv.telemetry),
+            partial(
+                run_action,
+                compute=cv.compute,
+                model_store=cv.model_store,
+                base=cv.work_dir,
+                telemetry=cv.telemetry,
+                llm_endpoint=cv.llm_endpoint,
+            ),
         ),
         agents.supervisor,
         settings.poll_seconds,
@@ -401,7 +429,9 @@ async def _catalog_knowledge(
     that retrieves it; None (logged) when the catalog cannot be read (e.g. the production catalog
     is not implemented yet)."""
     try:
-        snapshot = await ingest_catalog(knowledge, model_catalog(cv.config_path, cv.work_dir), scope)
+        snapshot = await ingest_catalog(
+            knowledge, model_catalog(cv.config_path, cv.work_dir, cv.llm_endpoint), scope
+        )
     except KhaiError as error:
         _LOGGER.warning("CV catalog knowledge not available: %s", error.info.message)
         return None

@@ -366,3 +366,56 @@ def test_a_site_binding_may_name_a_research_pack_folder_beside_the_site(tmp_path
     context = load_site(tmp_path / "site.json")
 
     assert context.host("research").binding.pack == str((tmp_path / "packs" / "research").resolve())
+
+
+ENDPOINT = {"model": "gpt-vision", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
+
+
+def test_the_gateways_llm_endpoint_is_what_the_methods_calling_an_llm_default_to(tmp_path):
+    (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
+    astra = load_site(tmp_path / "site.json", ENDPOINT).defaults["methods"]["gap_analysis"]["astra_attribute"]
+    assert {name: astra[name] for name in ENDPOINT} == ENDPOINT
+    assert astra["selection"] == "budget"  # Its other params keep their defaults.
+    shipped = load_site(tmp_path / "site.json").defaults["methods"]["gap_analysis"]["astra_attribute"]
+    assert shipped["api_key_env"] == "NVIDIA_API_KEY"  # Without an endpoint, the CV defaults' own.
+
+
+def test_a_sites_cv_defaults_still_choose_over_the_gateways_endpoint(tmp_path):
+    chosen = {"methods": {"gap_analysis": {"astra_attribute": {"model": "site-vlm"}}}}
+    (tmp_path / "site.json").write_text(json.dumps({"bindings": [], "cv_defaults": chosen}))
+    astra = load_site(tmp_path / "site.json", ENDPOINT).defaults["methods"]["gap_analysis"]["astra_attribute"]
+    assert (astra["model"], astra["base_url"], astra["api_key_env"]) == (
+        "site-vlm",
+        ENDPOINT["base_url"],
+        ENDPOINT["api_key_env"],
+    )
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        {**ENDPOINT, "model": " "},
+        {"model": "m", "base_url": "https://llm.example/v1"},
+        {**ENDPOINT, "extra": "x"},
+    ],
+)
+def test_an_llm_endpoint_is_exactly_its_three_params(tmp_path, endpoint):
+    (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
+    with pytest.raises(ValidationError) as error:
+        load_site(tmp_path / "site.json", endpoint)
+    assert error.value.code == "invalid_llm_endpoint"
+
+
+def test_actions_pass_the_gateways_llm_endpoint_into_the_session(config, monkeypatch):
+    from khai.harness.cv.loop import actions
+
+    seen = []
+    opened = actions.service_session
+
+    def recording(*arguments, **providers):
+        seen.append(providers.get("llm_endpoint"))
+        return opened(*arguments, **providers)
+
+    monkeypatch.setattr(actions, "service_session", recording)
+    assert run_action(config, "owner", "status", {}, llm_endpoint=ENDPOINT)["plans"] == []
+    assert seen == [ENDPOINT]

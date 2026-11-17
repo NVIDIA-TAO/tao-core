@@ -136,13 +136,13 @@ def _reply(spec, action):
 
 
 @pytest.mark.parametrize("action", list(WorkerAction))
-def test_all_actions_round_trip_in_schema_four(spec, action):
+def test_all_actions_round_trip_in_schema_five(spec, action):
     for record in (_request(spec, action), _reply(spec, action)):
         payload = record.to_dict()
-        assert payload["schema_version"] == 4
+        assert payload["schema_version"] == 5
         assert type(record).from_dict(payload) == record
-        # An older peer (version 3 has no readiness check) and a future version are both refused.
-        for version in (3, 5):
+        # An older peer (version 4 has no Job credentials) and a future version are both refused.
+        for version in (4, 6):
             with pytest.raises(SchemaVersionError):
                 type(record).from_dict({**payload, "schema_version": version})
         with pytest.raises(ValidationError):

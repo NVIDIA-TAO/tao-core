@@ -33,6 +33,7 @@ from khai.core.contracts.jobs import (
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import MAX_READINESS_ERROR_CHARS, MOUNT_CHECK_FILE
 from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError, ValidationError
+from khai.integrations.compute.object_url_messages import CredentialReply
 from khai.integrations.compute.projects import project_identity
 from khai.integrations.compute.workers.entrypoint import ExecutionWorker
 from khai.integrations.compute.workers.policy import LaunchPolicy
@@ -66,6 +67,7 @@ class FakeRuntime:
         self.execs = {}
         self.outputs = {}
         self.operations = {}
+        self.secrets = {}  # exec id -> the credential values its operation got
         self.calls = []
         self.fail_create_reply = False
         self.configuration_warning = False
@@ -137,12 +139,13 @@ class FakeRuntime:
             if operation.container_id == identity and operation.running:
                 self.finish(exec_id, 137)
 
-    def create_exec(self, identity, spec):
+    def create_exec(self, identity, spec, secrets=None):
         self.calls.append(("create_exec", identity))
         assert self.containers[identity].running
         exec_id = "exec-" + str(len(self.execs) + 1)
         self.execs[exec_id] = ExecObservation(running=False, exit_code=0, pid=0, container_id=identity)
         self.operations[exec_id] = spec
+        self.secrets[exec_id] = dict(secrets or {})
         return exec_id
 
     def start_exec(self, exec_id):
@@ -1027,10 +1030,10 @@ def test_policy_revoked_after_admission_fails_job_without_changing_admission(
         proceed = asyncio.Event()
         original = executor._launch
 
-        async def delayed(handle, owner):
+        async def delayed(handle, owner, *secrets):
             launching.set()
             await proceed.wait()
-            return await original(handle, owner)
+            return await original(handle, owner, *secrets)
 
         monkeypatch.setattr(executor, "_launch", delayed)
         await executor.start()
@@ -3285,6 +3288,9 @@ def test_worker_recovers_and_supervises_existing_container_with_unavailable_diag
         def set_host_contact_handler(self, handler):
             pass
 
+        async def resolve_credential(self, request, *, wait_seconds=120.0):
+            raise AssertionError("Recovery must not ask for credentials")
+
         async def run(self, stop):
             # Startup reconciled the surviving container and its expired host lease.
             assert not runtime.containers
@@ -3732,3 +3738,95 @@ def test_caller_cancellation_does_not_strand_resource_finish_notification(tmp_pa
         assert executor._resource_finish_retry is None
 
     asyncio.run(scenario())
+
+
+SECRET = "host-secret-value"
+
+
+def credential_job(project, name="llm"):
+    spec = job(project, name)
+    return replace(spec, container=replace(spec.container, credentials=("KHAI_LLM_API_KEY",)))
+
+
+class Credentials:
+    """Answers each credential request as the host would: the value, or ``error``'s refusal."""
+
+    def __init__(self, error=None):
+        self.error, self.asked = error, []
+
+    async def __call__(self, request):
+        self.asked.append((request.job, request.name))
+        if self.error is not None:
+            return CredentialReply(request_id=request.request_id, error=self.error.info)
+        return CredentialReply(request_id=request.request_id, value=SECRET)
+
+
+def test_an_operation_gets_its_credentials_from_the_host_in_its_environment_only(tmp_path, project, caplog):
+    caplog.set_level(logging.DEBUG)
+    runtime, credentials = FakeRuntime(), Credentials()
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime, credentials=credentials)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            handle = await executor.submit(credential_job(project))
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            runtime.finish("exec-1")
+            return handle, (await terminal(executor, handle)).state
+        finally:
+            await executor.shutdown()
+
+    handle, state = asyncio.run(scenario())
+    assert state is JobState.SUCCEEDED
+    assert credentials.asked == [(handle, "KHAI_LLM_API_KEY")]
+    assert runtime.secrets["exec-1"] == {"KHAI_LLM_API_KEY": SECRET}
+    assert runtime.operations["exec-1"].credentials == ("KHAI_LLM_API_KEY",)
+    assert "KHAI_LLM_API_KEY" not in runtime.operations["exec-1"].environment
+    # The value is in no journal and no log line.
+    files = [path for path in (tmp_path / "worker").rglob("*") if path.is_file()]
+    assert files and not any(SECRET.encode() in path.read_bytes() for path in files)
+    assert SECRET not in caplog.text
+
+
+def test_a_refused_credential_fails_the_job_before_its_operation_starts(tmp_path, project):
+    runtime = FakeRuntime()
+    refusal = ProviderError("credential_unset", "KHAI_LLM_API_KEY is not set on the host")
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime, credentials=Credentials(refusal))
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            handle = await executor.submit(credential_job(project))
+            return await terminal(executor, handle)
+        finally:
+            await executor.shutdown()
+
+    snapshot = asyncio.run(scenario())
+    assert snapshot.state is JobState.FAILED
+    assert snapshot.error.code == "credential_unset"
+    assert snapshot.error.details["credential"] == "KHAI_LLM_API_KEY"
+    assert count(runtime, "create_exec") == 0
+
+
+def test_a_worker_that_cannot_ask_for_credentials_refuses_the_jobs_that_need_them(tmp_path, project):
+    runtime = FakeRuntime()
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            with pytest.raises(KhaiError) as caught:
+                await executor.submit(credential_job(project))
+            # The refusal is durable: the same Job is refused again, never launched.
+            with pytest.raises(KhaiError):
+                await executor.submit(credential_job(project))
+            return caught.value
+        finally:
+            await executor.shutdown()
+
+    error = asyncio.run(scenario())
+    assert error.code == "credentials_unsupported"
+    assert count(runtime, "create_exec") == 0

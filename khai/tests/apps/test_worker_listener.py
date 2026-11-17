@@ -16,9 +16,13 @@ from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
 
+from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.cli.main import main
 from khai.apps.config.app import AppConfig
+from khai.apps.config.cv import BUILTIN_CV_CONFIG
+from khai.apps.config.llm import LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.gateway.app import create_app
 from khai.apps.gateway.service import SessionService
@@ -114,6 +118,48 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
 
     def test_no_listener_is_built_when_it_is_not_configured(self):
         self.assertIsNone(self.compose(None).worker_listener)
+
+    def test_without_an_llm_the_listener_gives_workers_no_credential(self):
+        listener = self.compose(WorkerListenerConfig(host="127.0.0.1", port=2333)).worker_listener
+        self.assertEqual(listener.credentials, frozenset())
+
+    def test_without_cv_tools_the_listener_gives_workers_no_credential_even_with_an_llm(self):
+        llm = LLMSettings(
+            model_name="vision-model",
+            max_context_tokens=8000,
+            max_output_tokens=256,
+            base_url="https://llm.example/v1",
+            api_key_env_var="KHAI_TEST_LLM_KEY",
+        )
+        config = dataclasses.replace(
+            make_config(self.directory),
+            worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+            llm=llm,
+        )
+        application = asyncio.run(ApplicationFactory(config).open())
+        self.assertEqual(application.worker_listener.credentials, frozenset())
+
+    def test_with_an_llm_the_listener_gives_its_key_and_the_cv_methods_use_its_endpoint(self):
+        llm = LLMSettings(
+            model_name="vision-model",
+            max_context_tokens=8000,
+            max_output_tokens=256,
+            base_url="https://llm.example/v1",
+            api_key_env_var="KHAI_TEST_LLM_KEY",
+        )
+        config = dataclasses.replace(
+            make_config(self.directory),
+            worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+            llm=llm,
+            cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory),
+        )
+        with mock.patch.dict("os.environ", {"KHAI_TEST_LLM_KEY": "secret-value"}):
+            application = asyncio.run(ApplicationFactory(config).open())
+        self.assertEqual(application.worker_listener.credentials, frozenset({"KHAI_TEST_LLM_KEY"}))
+        self.assertEqual(
+            application.config.cv.llm_endpoint,
+            {"model": "vision-model", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_TEST_LLM_KEY"},
+        )
 
 
 class FakeListener:

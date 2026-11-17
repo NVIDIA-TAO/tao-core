@@ -318,10 +318,12 @@ def run_action(
     model_store: Any = None,
     base: Path | None = None,
     telemetry: TelemetryRecorder | None = None,
+    llm_endpoint: Mapping[str, str] | None = None,
 ) -> Any:
     """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
     ``model_store``: the composition root's injected providers; ``base``: the folder the config's
-    relative paths resolve against, default the config file's own).
+    relative paths resolve against, default the config file's own; ``llm_endpoint``: the gateway's
+    LLM endpoint, ``session.ENDPOINT_PARAMS``, which the methods that call one default to).
 
     Blocks while another action holds the loop lock. Returns the action's result; raises its
     error (``KhaiError``), ``unknown_action`` for a name that is not an action. Each run is logged
@@ -358,6 +360,7 @@ def run_action(
                 compute=compute,
                 model_store=model_store,
                 telemetry=telemetry,
+                llm_endpoint=llm_endpoint,
             )
         except KhaiError as error:
             log_event(

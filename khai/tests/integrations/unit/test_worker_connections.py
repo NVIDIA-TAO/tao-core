@@ -20,7 +20,12 @@ from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import ConflictError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.channel import WorkerChannel, rpc_request, rpc_result
 from khai.integrations.compute.connections import HostWorkerListener, WorkerBinding, WorkerConnection
-from khai.integrations.compute.object_url_messages import ObjectAccess, ObjectUrlReply, ObjectUrlRequest
+from khai.integrations.compute.object_url_messages import (
+    CredentialRequest,
+    ObjectAccess,
+    ObjectUrlReply,
+    ObjectUrlRequest,
+)
 from khai.integrations.compute.transport import (
     MAX_FRAME_BYTES,
     RequestNotSentCancelled,
@@ -2457,6 +2462,88 @@ def test_object_url_requests_give_up_when_no_host_answers(binding):
 
     failure = asyncio.run(scenario())
     assert (failure.code, failure.info.retryable) == ("object_url_unavailable", True)
+
+
+SERVED_KEY, OTHER_KEY, UNSET_KEY = "KHAI_TEST_LLM_KEY", "KHAI_TEST_OTHER_KEY", "KHAI_TEST_UNSET_KEY"
+
+
+def credential_request(binding, name=SERVED_KEY, target_id=None, request_id="credential:1"):
+    job = object_url_request(binding, target_id).job
+    return CredentialRequest(request_id=request_id, job=job, name=name)
+
+
+def test_workers_get_the_credentials_their_host_gives_out_and_nothing_else(binding, monkeypatch, caplog):
+    monkeypatch.setenv(SERVED_KEY, "served-secret-value")
+    monkeypatch.setenv(OTHER_KEY, "other-secret-value")
+    monkeypatch.delenv(UNSET_KEY, raising=False)
+    caplog.set_level(logging.DEBUG)
+
+    async def scenario():
+        host = listener(binding, credentials=(SERVED_KEY, UNSET_KEY))
+        await host.start()
+        stop = asyncio.Event()
+        connection = worker(binding, host, never_dispatched)
+        running = asyncio.create_task(connection.run(stop))
+        try:
+            await host.wait_for_worker(binding.worker_id)
+            asked = (
+                credential_request(binding),
+                credential_request(binding, OTHER_KEY, request_id="credential:2"),
+                credential_request(binding, UNSET_KEY, request_id="credential:3"),
+                credential_request(binding, target_id="another-gpu-host", request_id="credential:4"),
+            )
+            return await asyncio.gather(*(connection.resolve_credential(item) for item in asked))
+        finally:
+            stop.set()
+            await running
+            await host.close()
+
+    given, unserved, unset, foreign = asyncio.run(scenario())
+    assert (given.value, given.error) == ("served-secret-value", None)
+    assert [reply.error.code for reply in (unserved, unset, foreign)] == [
+        "credential_not_served",
+        "credential_unset",
+        "worker_binding_mismatch",
+    ]
+    assert all(reply.value is None for reply in (unserved, unset, foreign))
+    assert "secret-value" not in caplog.text  # Only names and codes are logged.
+
+
+@pytest.mark.parametrize("credentials", [("bad-name",), ("",), ["KHAI_LLM_API_KEY"]])
+def test_a_host_names_the_credentials_it_gives_out_by_environment_variable(credentials):
+    with pytest.raises(ValidationError) as error:
+        HostWorkerListener("127.0.0.1", 0, credentials=credentials)
+    assert error.value.code == "invalid_worker_credentials"
+
+
+def test_credential_requests_give_up_when_no_host_answers(binding):
+    async def scenario():
+        host = listener(binding)
+        await host.start()
+        port = host.bound_port
+        await host.close()
+        stop = asyncio.Event()
+        connection = WorkerConnection(
+            registration(binding),
+            "127.0.0.1",
+            port,
+            dispatch=never_dispatched,
+            heartbeat_interval_seconds=0.02,
+            connect_timeout_seconds=0.1,
+            reconnect_delay_seconds=0.02,
+            expected_host_timeout_seconds=0.5,
+        )
+        running = asyncio.create_task(connection.run(stop))
+        try:
+            with pytest.raises(ProviderError) as caught:
+                await connection.resolve_credential(credential_request(binding), wait_seconds=0.2)
+            return caught.value
+        finally:
+            stop.set()
+            await running
+
+    failure = asyncio.run(scenario())
+    assert (failure.code, failure.info.retryable) == ("credential_unavailable", True)
 
 
 class HeldChannel:

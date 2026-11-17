@@ -442,6 +442,8 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             _LOGGER.warning("worker.json sets no data_dir; this worker refuses transfer Jobs")
         else:
             transfers.bind(connection.resolve_object_url)
+        # A Job's credentials are asked of the host when its operation starts.
+        worker.credentials = connection.resolve_credential
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, partial(request_stop, sig))
             registered_signals.append(sig)

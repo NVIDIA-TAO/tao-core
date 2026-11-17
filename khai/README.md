@@ -119,6 +119,23 @@ khai session resume <id-or-prefix>   # shows history, then continues the chat
 khai session new --no-chat           # create only
 ```
 
+The same model is what the Astra gap analysis (`gap_analysis.astra_attribute`) asks to verify failures: with `KHAI_LLM_MODEL` set, the method's `model`, `base_url` and `api_key_env` default to `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL` and the key's variable name (a site's `cv_defaults` can still choose others). Its Jobs get the key's value from the gateway when they start on the worker, through the worker channel and only into that Job's environment. The gateway sends the key only to `KHAI_LLM_BASE_URL`: a plan whose method sends it elsewhere is refused (`credential_endpoint_mismatch`). The model must accept images through the OpenAI Responses API (`<KHAI_LLM_BASE_URL>/responses`); `azure/openai/gpt-6-astra` on `https://inference-api.nvidia.com/v1` does.
+
+Astra is a gap analysis for person attribute search (PAS) data: its queries ask for attributes, and its images have them. To use it in a plan's DEFT rounds, the working folder's `site.json` chooses it and gives the model's binding what it needs:
+
+```json
+{
+  "bindings": [{"id": "siglip2-pas", "model": "siglip2-pas",
+                "config": {"task_options": {"trace_depth": 10},
+                           "gap_options": {"vocab_dir": "<data store>/<dataset>/vocab"}}}],
+  "cv_defaults": {"methods": {"gap_analysis": {"default": "astra_attribute"}}}
+}
+```
+
+- `trace_depth` makes `predict` save each query's ranking (`top_ids`, `gt_ids`), which Astra reads. It needs gear images built with this khai, as the built-in config pins them.
+- `vocab_dir` is the folder of the dataset's `attribute_vocab.json` and `accessory_vocab.json`, in the data store.
+- The round's `analyze` Job then runs Astra in the data-services image on the saved measurements and shows the proxy images, staged with it, to the VLM. Its failures (`attribute.violation`) are routed to mining like the task's own kinds.
+
 The model key is read from `KHAI_LLM_API_KEY` (or the variable named by `KHAI_LLM_API_KEY_ENV`); `OPENAI_API_KEY` is no longer read, and `gateway serve` warns when only that one is set. Without `KHAI_LLM_MODEL` the gateway still manages sessions, and chat reports `chat_not_configured`. The CLI chats over server-sent events (`POST /v1/sessions/{id}/chat/stream`); `POST /v1/sessions/{id}/chat` is the plain REST equivalent. Every turn is saved to the session's SQLite records. Required with `KHAI_LLM_MODEL`: `KHAI_LLM_BASE_URL` (Intake's base prompt is in its code, `INTAKE_BASE_PROMPT` in `harness/agents/intake.py`; `KHAI_CHAT_SYSTEM_PROMPT` is retired); token limits can be supplied manually or discovered at startup as described below. The gateway agent is Intake, fixed in its code (`INTAKE_AGENT`; `KHAI_GATEWAY_AGENT_NAME` and `KHAI_GATEWAY_AGENT_VERSION` are retired). Other settings: `KHAI_DATABASE_PATH`, `KHAI_WORKSPACE_ID`, `KHAI_GATEWAY_HOST` (loopback only), `KHAI_GATEWAY_PORT`, `KHAI_ENV_FILE`, `KHAI_CHAT_WATCH_SECONDS` (how often the open chat shows plan updates, default 3; 0 turns it off; read by the CLI from the shell environment, not from `.env`), and the `KHAI_LLM_*` and `KHAI_CHAT_*` variables listed in `.env.example`. There is no authentication and one placeholder user (`dummy-user`); see the REST API and limitations in the [component map](docs/apps/components.md).
 
 ## Model token limits
@@ -371,7 +388,7 @@ The command prints `passed: ...` and exits 0, or prints `error [<code>]: ...` an
 
 Limits:
 - **The secret stays on the gateway.** The S3 access key and secret travel in the request to the gateway (loopback) and stay in its memory; the worker only gets a presigned URL for the probe object, over the plaintext worker channel. The secret is visible in the CLI's shell history and process list, so prefer a key limited to the test bucket.
-- **Host and workers upgrade together.** Worker messages are at schema version 4 (the preflight check's readiness check); a worker running an earlier version rejects every request.
+- **Host and workers upgrade together.** Worker messages are at schema version 5 (a Job's credentials); a worker running an earlier version rejects every request.
 - **Files stay.** Each run leaves its PNG in the Job folders, the model in the models store, a `.khai-mount-check` file in each gear folder and its probe object under `khai-gpu-smoke/` in the bucket (in transfers mode also the model and the PNG under `transfers_url` and in the worker's data directory); nothing deletes them.
 
 ### GPU smoke test in an OpenShell sandbox

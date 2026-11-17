@@ -175,6 +175,7 @@ def test_project_digest_is_canonical_and_preserves_startup_settings(spec):
     handle = project_handle(first)
     payload = first.to_dict()
     del payload["container"]["data_dir_mount"]  # Left out while unset.
+    del payload["container"]["credentials"]  # Left out while empty.
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     assert handle.request_digest == hashlib.sha256(encoded).hexdigest()
     assert handle.key == first.key
@@ -211,6 +212,14 @@ def test_projects_keep_the_digest_they_had_before_the_data_directory_mount(spec)
     del stored["container"]["data_dir_mount"]  # A record journaled before the field existed.
     assert project_handle(current).request_digest == before
     assert project_handle(ProjectSpec.from_dict(stored)).request_digest == before
+    del stored["container"]["credentials"]  # Nor had the credentials.
+    assert project_handle(ProjectSpec.from_dict(stored)).request_digest == before
+
+
+def test_a_project_startup_container_declares_no_credentials(spec):
+    with pytest.raises(ValidationError) as error:
+        replace(spec, container=replace(spec.container, credentials=("KHAI_LLM_API_KEY",)))
+    assert error.value.code == "invalid_project_credentials"
 
 
 @pytest.mark.parametrize("field,value", [("argv", []), ("image", "cv:latest"), ("resources", {})])

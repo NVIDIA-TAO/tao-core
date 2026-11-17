@@ -382,6 +382,11 @@ def request(operation="probe", plan_id="plan-a", project_id="r1", key="k" * 64, 
     }
 
 
+def astra_method(params):
+    """A Job's ``gap_analysis`` method: ``astra_attribute`` with ``params`` (its endpoint)."""
+    return {"name": "astra_attribute", "params": params}
+
+
 JOB = job_id(request())
 IMAGES = GearExecution(
     {"pytorch": PYTORCH, "data_services": DATA_SERVICES}, "pytorch", {"probe": "data_services"}
@@ -503,6 +508,36 @@ class SubmissionTests(ComputeBackendTestCase):
             + ("--outputs", f"{inside}/outputs"),
         )
         self.assertEqual(spec.submission_key, JOB)
+
+    def test_a_job_whose_method_calls_the_gateways_llm_gets_its_key_as_a_credential(self):
+        site = replace(self.site, credentials={"KHAI_LLM_API_KEY": "https://llm.example/v1"})
+        astra = {"model": "vlm", "base_url": "https://llm.example/v1/", "api_key_env": "KHAI_LLM_API_KEY"}
+        other = {**astra, "api_key_env": "NVIDIA_API_KEY"}
+        jobs = {
+            "with": request("analyze", key="a" * 64, methods={"gap_analysis": astra_method(astra)}),
+            "other": request("analyze", key="b" * 64, methods={"gap_analysis": astra_method(other)}),
+            "none": request("analyze", key="c" * 64),
+        }
+        for job in jobs.values():
+            site.submit(job)
+            self.assertEqual(site.status(job).state, JobState.SUCCEEDED)
+        submitted = self.controller.jobs.values()
+        declared = {job.spec.submission_key: job.spec.container.credentials for job in submitted}
+        self.assertEqual(
+            {name: declared[job_id(job)] for name, job in jobs.items()},
+            {"with": ("KHAI_LLM_API_KEY",), "other": (), "none": ()},
+        )
+        # Only the Job's operation gets it: the image's container declares none.
+        projects = self.controller.projects.values()
+        self.assertTrue(all(not project.spec.container.credentials for project in projects))
+
+    def test_a_job_that_would_send_the_gateways_key_elsewhere_is_refused_before_it_is_submitted(self):
+        site = replace(self.site, credentials={"KHAI_LLM_API_KEY": "https://llm.example/v1"})
+        astra = {"model": "vlm", "base_url": "https://other.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
+        with self.assertRaises(ValidationError) as raised:
+            site.submit(request("analyze", methods={"gap_analysis": astra_method(astra)}))
+        self.assertEqual(raised.exception.code, "credential_endpoint_mismatch")
+        self.assertEqual(self.submitted(), [])
 
     def test_a_host_path_outside_the_stores_is_refused_before_the_job_is_submitted(self):
         with self.assertRaises(ValidationError) as raised:

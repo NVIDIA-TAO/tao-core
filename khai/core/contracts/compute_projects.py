@@ -43,6 +43,8 @@ class ProjectSpec(WireRecord):
     Jobs execute their own argv/env/workdir against this prepared container.
     execution_budget_seconds bounds cumulative GPU Job duration across Runs,
     excluding between-Job idle time and without multiplying by GPU count.
+    The startup container declares no credentials: only a Job's operation gets
+    secrets (``ContainerSpec.credentials``).
     """
 
     key: ProjectKey
@@ -54,6 +56,10 @@ class ProjectSpec(WireRecord):
             not isfinite(self.execution_budget_seconds) or self.execution_budget_seconds <= 0
         ):
             raise ValidationError("invalid_project_budget", "Execution budget must be positive and finite")
+        if self.container.credentials:
+            raise ValidationError(
+                "invalid_project_credentials", "A Project's startup container declares no credentials"
+            )
 
 
 @dataclass(frozen=True, kw_only=True)

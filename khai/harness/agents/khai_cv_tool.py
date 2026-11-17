@@ -130,7 +130,10 @@ class KhaiCvToolSettings:
     deadline (``cv_agent`` runs a whole CV agent within it). A chat turn lasts at most
     ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
     supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
-    ``model_store`` are the composition root's injected providers, not settings.
+    ``model_store`` are the composition root's injected providers, not settings. ``llm_endpoint`` is the
+    gateway's own LLM endpoint as the params a method that calls one takes (``model``, ``base_url``,
+    ``api_key_env``; ``cv.loop.session.ENDPOINT_PARAMS``): those methods default to it, and their gear
+    Jobs get its API key as a credential. None: they keep the CV defaults' endpoint.
     """
 
     config_path: Path
@@ -144,6 +147,7 @@ class KhaiCvToolSettings:
     compute: Any = field(default=None, compare=False, repr=False)
     model_store: Any = field(default=None, compare=False, repr=False)
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
+    llm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.work_dir is not None and not Path(self.work_dir).is_absolute():
@@ -274,6 +278,7 @@ async def run_action_async(
         "model_store": settings.model_store,
         "base": settings.work_dir,
         "telemetry": settings.telemetry,
+        "llm_endpoint": settings.llm_endpoint,
     }
     return await asyncio.to_thread(run_action, settings.config_path, owner, action, values, **providers)
 

@@ -28,8 +28,13 @@ class PlanWiringTests(unittest.TestCase):
 
     def test_the_plans_actions_run_on_the_injected_compute_backend_and_model_store(self):
         compute, store = object(), object()
+        endpoint = {"model": "vlm", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
         cv = KhaiCvToolSettings(
-            config_path=Path("khai-cv.json"), work_dir=Path("/work"), compute=compute, model_store=store
+            config_path=Path("khai-cv.json"),
+            work_dir=Path("/work"),
+            compute=compute,
+            model_store=store,
+            llm_endpoint=endpoint,
         )
         agents = _Agents(intake=object(), supervisor=object())
         calls = []
@@ -38,7 +43,18 @@ class PlanWiringTests(unittest.TestCase):
             runtime = _plan_runtime(cv, agents, PlanRuntimeSettings(poll_seconds=5))
             runtime.scheduler._backend.queue()
 
-        self.assertEqual(calls, [{"compute": compute, "model_store": store, "base": Path("/work"), "telemetry": None}])
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "compute": compute,
+                    "model_store": store,
+                    "base": Path("/work"),
+                    "telemetry": None,
+                    "llm_endpoint": endpoint,
+                }
+            ],
+        )
 
     def test_no_plan_runtime_without_a_plan_supervisor_or_when_it_is_off(self):
         self.assertIsNone(_plan_runtime(self.cv, _Agents(intake=object()), PlanRuntimeSettings()))

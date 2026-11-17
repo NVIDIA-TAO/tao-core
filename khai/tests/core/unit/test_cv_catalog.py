@@ -73,6 +73,12 @@ def test_every_task_profile_is_valid_and_filed_by_category(catalog_tasks):
         assert all("." in kind for kind in profile.gap_analysis.failure_kinds)
 
 
+def test_the_retrieval_task_declares_the_astra_gap_analysis_failures(catalog_tasks):
+    # The DEFT loop routes the task's failure kinds to mining; Astra reports attribute violations.
+    kinds = catalog_tasks["embedding/retrieval.yaml"].gap_analysis.failure_kinds
+    assert set(kinds) == {"retrieval.miss_at_1", "retrieval.low_ap", "attribute.violation"}
+
+
 def test_steps_name_known_kinds_and_valid_option_schemas():
     for name, step in steps().items():
         assert step.kind in {kind.value for kind in KINDS}
