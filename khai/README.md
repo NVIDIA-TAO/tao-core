@@ -35,10 +35,11 @@ Own CLI, application configuration, request validation, composition and executio
 
 On the machine that will run the gateway, from the `khai/` folder of a fresh clone:
 
-If the model endpoint does not report both token limits, first create `.env` with the
-missing `KHAI_LLM_MAX_CONTEXT_TOKENS` and/or `KHAI_LLM_MAX_OUTPUT_TOKENS` values from its
-deployment configuration (see [model token limits](#model-token-limits)). Onboarding preserves
-these manual limits; otherwise startup attempts discovery and stops if a limit remains unknown.
+`.env.example` sets both model token limits (`KHAI_LLM_MAX_CONTEXT_TOKENS=128000`,
+`KHAI_LLM_MAX_OUTPUT_TOKENS=1024`) and onboarding writes them into `.env`; at startup the gateway
+lowers either to what the endpoint reports for the model. Endpoints that report no limits, such as
+standard OpenAI-compatible ones, use them as they are, so check them against your model (see
+[model token limits](#model-token-limits)).
 
 ```sh
 ./onboarding.sh
@@ -142,10 +143,14 @@ The model key is read from `KHAI_LLM_API_KEY` (or the variable named by `KHAI_LL
 
 ## Model token limits
 
-`KHAI_LLM_MAX_CONTEXT_TOKENS` and `KHAI_LLM_MAX_OUTPUT_TOKENS` are optional manual
-overrides. Omit or comment out either setting to discover that limit during gateway startup;
-an explicit blank, zero, negative or non-integer value is an error. With both supplied,
-startup makes no discovery request and does not need the API key until the first model call.
+`KHAI_LLM_MAX_CONTEXT_TOKENS` and `KHAI_LLM_MAX_OUTPUT_TOKENS` are the ceilings of every model
+request. `.env.example` sets them to 128000 and 1024, and onboarding writes them into `.env` (a
+value already in `.env` is kept). At every startup the gateway asks the endpoint for the model's
+limits and uses, for each, the smaller of the configured and the reported value; a limit the
+endpoint does not report stays as configured. Raise a value to use more of a larger model.
+Comment one out to require the endpoint's value: startup then stops if the endpoint does not
+report it (rerunning onboarding writes the template's value back). An explicit blank, zero,
+negative or non-integer value is an error.
 
 Discovery reads `GET <KHAI_LLM_BASE_URL>/models`, matches the exact `KHAI_LLM_MODEL` ID,
 and uses the configured API-key variable, timeout, response-size bound and HTTP opt-in.
@@ -153,21 +158,20 @@ It needs credentials at startup. Supported metadata inside the matching `data` e
 
 | Catalog format | Context limit | Output limit |
 | --- | --- | --- |
-| vLLM / NVIDIA NIM | `max_model_len` | Usually absent; supply a manual output cap |
+| vLLM / NVIDIA NIM | `max_model_len` | Usually absent; the configured cap applies |
 | OpenRouter | `context_length` or `top_provider.context_length` (smallest reported bound) | `top_provider.max_completion_tokens` |
 | Standard OpenAI-compatible `/models` | Not reported | Not reported |
 
-Manual values always win, including when discovery reports a different ceiling. Partial
-metadata fills only the limits it provides; startup names any still-missing settings to
-configure manually. An unknown model, invalid metadata, authentication or transport failure
-stops startup with a typed error. There is no fallback model, completion probe or inferred
-output limit. The reserve remains `KHAI_LLM_CONTEXT_RESERVE_TOKENS=4096` unless explicitly
-changed; output plus reserve must be smaller than context. [Context compaction](docs/apps/context-compaction.md)
-also checks its summary output cap against the effective model output cap.
+When discovery fails (no API key at startup, an unknown model, invalid metadata, an
+authentication or transport failure) and both limits are configured, startup continues with them
+and logs a warning; when a limit is not configured, the failure stops startup with a typed error
+that names it. There is no fallback model, completion probe or inferred output limit. The reserve
+remains `KHAI_LLM_CONTEXT_RESERVE_TOKENS=4096` unless explicitly changed; output plus reserve
+must be smaller than context. [Context compaction](docs/apps/context-compaction.md) also checks
+its summary output cap against the effective model output cap.
 
-For a vLLM/NIM endpoint reporting `max_model_len`, for example, omit
-`KHAI_LLM_MAX_CONTEXT_TOKENS` and set `KHAI_LLM_MAX_OUTPUT_TOKENS=1024`. For an endpoint
-without limit metadata, set both values from its deployment configuration.
+For an endpoint without limit metadata, such as inference-api.nvidia.com, the configured values
+are used as they are: check them against the model's deployment configuration.
 
 ## Object storage check
 

@@ -15,6 +15,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
+from khai.integrations.llm.discovery import DiscoveredModelLimits
 
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 
@@ -153,7 +154,12 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
             llm=llm,
             cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory),
         )
-        with mock.patch.dict("os.environ", {"KHAI_TEST_LLM_KEY": "secret-value"}):
+        with mock.patch.dict("os.environ", {"KHAI_TEST_LLM_KEY": "secret-value"}), mock.patch(
+            # startup asks the endpoint for its limits; this test reaches no network
+            "khai.integrations.llm.discovery.discover_model_limits",
+            new_callable=mock.AsyncMock,
+            return_value=DiscoveredModelLimits(),
+        ):
             application = asyncio.run(ApplicationFactory(config).open())
         self.assertEqual(application.worker_listener.credentials, frozenset({"KHAI_TEST_LLM_KEY"}))
         self.assertEqual(

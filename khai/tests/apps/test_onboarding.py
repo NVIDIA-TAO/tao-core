@@ -155,8 +155,8 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(settings["KHAI_LLM_API_KEY"], API_KEY)
         self.assertEqual(settings["KHAI_LLM_MODEL"], "gpt-test")
         self.assertEqual(settings["KHAI_LLM_BASE_URL"], "https://api.openai.com/v1")
-        self.assertNotIn("KHAI_LLM_MAX_CONTEXT_TOKENS", settings)
-        self.assertNotIn("KHAI_LLM_MAX_OUTPUT_TOKENS", settings)
+        self.assertEqual(settings["KHAI_LLM_MAX_CONTEXT_TOKENS"], "128000")  # .env.example's limits
+        self.assertEqual(settings["KHAI_LLM_MAX_OUTPUT_TOKENS"], "1024")
         self.assertEqual(settings["KHAI_GATEWAY_PORT"], "8650")
         self.assertEqual(settings["KHAI_WORKER_LISTENER_ADDRESS"], "0.0.0.0")
         self.assertEqual(settings["KHAI_WORKER_LISTENER_PORT"], "2444")
@@ -423,9 +423,11 @@ class OnboardingTests(unittest.TestCase):
         self.install_stubs(openshell=False)
         chosen = str(self.home / "work")
         self.assertEqual(self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "2444", chosen, "n").returncode, 0)
-        with (self.root / ".env").open("a", encoding="utf-8") as stream:
-            stream.write("\nKHAI_LLM_MAX_CONTEXT_TOKENS=16000\nKHAI_LLM_MAX_OUTPUT_TOKENS=512\n")
-            stream.write("KHAI_SANDBOX_MOUNTS=/srv/mirror:ro\n")
+        env = self.root / ".env"
+        text = env.read_text(encoding="utf-8")
+        text = text.replace("KHAI_LLM_MAX_CONTEXT_TOKENS=128000", "KHAI_LLM_MAX_CONTEXT_TOKENS=16000")
+        text = text.replace("KHAI_LLM_MAX_OUTPUT_TOKENS=1024", "KHAI_LLM_MAX_OUTPUT_TOKENS=512")
+        env.write_text(text.rstrip("\n") + "\nKHAI_SANDBOX_MOUNTS=/srv/mirror:ro\n", encoding="utf-8")
 
         result = self.onboard("n", "n", "", "", "", "", "", "", "", "n")
 

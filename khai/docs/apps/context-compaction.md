@@ -14,9 +14,9 @@ plus message/tool framing. Messages, tool calls/results, input schemas and respo
 are included; local-only request metadata is excluded. It is a heuristic, not the model's actual token count, and can overestimate
 or underestimate a request.
 
-The model's context capacity and output limit must still be known. Missing limits are resolved
-from the configured endpoint before agents are built; see [model token limits](../../README.md#model-token-limits).
-Manual limits take precedence; endpoints without sufficient metadata need manual limits.
+The model's context capacity and output limit must still be known: they are the configured
+limits, lowered to the endpoint's reported ones before agents are built, and a limit that is not
+configured must be reported; see [model token limits](../../README.md#model-token-limits).
 The default context reserve remains 4096 tokens. The configured summary cap must be at most
 the effective output limit; the default summary cap is 1024 tokens, so a reported output limit
 of 1024 is sufficient.
