@@ -108,8 +108,8 @@ def teacher_issues(context: CvContext, key: str, request: Mapping[str, Any]) -> 
             {
                 "code": ErrorCode.INVALID_CHECKPOINT,
                 "path": ["model", "candidates"],
-                "message": f"Site binding {key} declares no starting checkpoint "
-                "(its binding's checkpoint or its catalog entry's checkpoint source)",
+                "message": f"Binding {key} has no starting checkpoint: its catalog entry declares no"
+                " checkpoint source",
             }
         )
     issues.extend(_source_issues(context, host, request))

@@ -3,13 +3,14 @@
 
 """The Data Gear session (``khai.harness.cv.data_gear``) on the workflow runner, with real Jobs
 through ComputeController (``compute_jobs``): the scripted flow (the policy answers every decision) and
-the agent flow (the run parks, the decision is answered, the session resumes). The site binds the fake
+the agent flow (the run parks, the decision is answered, the session resumes). The tests bind the fake
 Mask Grounding DINO pack, whose trained checkpoint predicts every annotation exactly."""
 
 import json
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +26,7 @@ from khai.core.cv.container import JobState
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions
 from khai.harness.cv.gear_session import RUNNER_DIR, SESSIONS_DIR
+from khai.harness.cv.loop import session
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.runner import default_models
@@ -224,7 +226,7 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         (root / "initial.pth").write_text(json.dumps({"generation": 0, "learns": True}))
         providers = WorkspaceProviders(root / "gears" / RUNNER_DIR, defaults=local_defaults())
         checkpoint = providers.artifacts.put_file(root / "initial.pth", "model-checkpoint")
-        binding = {
+        self.binding = {
             "id": BINDING,
             "model": "mask-grounding-dino",
             "pack": str(pack),
@@ -233,11 +235,14 @@ class PlanOnTheRunnerTests(unittest.TestCase):
             "requirements": {"device": "cpu", "modules": ["numpy"]},
             "checkpoint": checkpoint,
         }
+        # A site file names no models (the catalog is the declared model configurations), so the fake
+        # pack's binding is the catalog of the site the actions load.
+        patcher = mock.patch.object(session, "load_site", self.load_site)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         overrides = {"execution": {"poll_s": 0.02}, "runner": {"engine": {"process_poll_s": 0.02}}}
         stores = {"data": {"backend": "local", "root": "."}, "models": {"backend": "local", "root": "models"}}
-        (root / "site.json").write_text(
-            json.dumps({"bindings": [binding], "cv_defaults": overrides, "stores": stores})
-        )
+        (root / "site.json").write_text(json.dumps({"cv_defaults": overrides, "stores": stores}))
         (root / "scenario.json").write_text("{}")
         self.config = root / "khai.op.json"
         self.config.write_text(
@@ -266,6 +271,12 @@ class PlanOnTheRunnerTests(unittest.TestCase):
 
     def tearDown(self):
         self.directory.cleanup()
+
+    def load_site(self, path, llm_endpoint=None, load=session.load_site):
+        """The site file's context with the fake pack's binding as its catalog."""
+        context = load(path, llm_endpoint)
+        bindings = BindingCatalog(context.models, [self.binding], defaults=context.defaults)
+        return replace(context, bindings=bindings)
 
     def run_action(self, action, **values):
         """The action with the gateway's compute backend, on this test's worker."""

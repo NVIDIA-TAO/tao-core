@@ -132,7 +132,10 @@ def _dataset(inputs: StageInputs, role: Role) -> dict[str, str]:
 
 
 def _start(inputs: StageInputs) -> str:
-    return inputs.gears["model"]["checkpoint"]["uri"]
+    """The teacher's starting checkpoint: its artifact's URI, or, for a catalog checkpoint source (which
+    the scripted domain does not download), the source's URI."""
+    checkpoint = inputs.gears["model"]["checkpoint"]
+    return checkpoint.get("uri") or checkpoint["source"]
 
 
 class Baseline(Step):

@@ -15,7 +15,8 @@ from khai.harness.cv.registries.catalog import entries
 
 
 class CvModelCatalog:
-    """The CV models the loop may use: the site's bindings, by binding id."""
+    """The CV models the loop may use: the context's bindings (one per built-in model configuration),
+    by binding id."""
 
     def __init__(self, context: CvContext) -> None:
         self.context = context

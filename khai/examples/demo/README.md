@@ -1,24 +1,28 @@
 # Demo: the fine-tune loop with a scripted backend
 
-A site with two teacher bindings (`site.json`: `teacher-a` on SegFormer, `teacher-b` on
-OneFormer, each with its starting checkpoint) and scripted backends in which:
+Two teachers and scripted backends in which:
 
-- teacher A reaches only 0.85 mIoU, at 20 ms;
-- teacher B reaches 0.93 mIoU but takes 83 ms on the Jetson AGX Orin;
-- the scripted Model Gear turns teacher B into `student-s` at 0.91 mIoU and 24 ms.
+- the first teacher, `oneformer`, reaches only 0.85 mIoU, at 20 ms;
+- the next, `segformer`, reaches 0.93 mIoU but takes 83 ms on the Jetson AGX Orin;
+- the scripted Model Gear turns `segformer` into `student-s` at 0.91 mIoU and 24 ms.
+
+The teachers are the model catalog's bindings, one per model with its model id, tried in id order;
+each starts from its catalog entry's checkpoint source. `site.json` names no models: it declares the
+`data/` and `models/` stores, beside it, that the checkpoint sources and the datasets need.
 
 The TaskSpec in `task.json` is a CV request: its KPI is mIoU ≥ 0.9 with a latency guard of
 33.3 ms (30 FPS) at INT8 on TensorRT. A correct agent therefore:
 
-1. runs teacher A and judges that accuracy is not met;
-2. proposes teacher B, the next teacher;
-3. judges that teacher B meets accuracy but not latency, and starts the Model Gear;
+1. runs `oneformer` and judges that accuracy is not met;
+2. proposes `segformer`, the next teacher;
+3. judges that `segformer` meets accuracy but not latency, and starts the Model Gear;
 4. judges that the student meets both, and finishes with the student as the candidate.
 
 Nothing is trained: `scenario.json` scripts every result, including the Model Gear's student.
 Without the `model_gear` section in the scenario, the loop uses the Model Gear placeholder, which
-fails every request and hands the decision back to the agent. Dataset and checkpoint URIs are
-placeholders.
+fails every request and hands the decision back to the agent. The datasets in `task.json` are
+paths in the demo's data store, relative to this folder (nothing reads them), and nothing is
+downloaded.
 
 SegFormer and OneFormer here are the harness test fixtures (`tests/harness/fixture_models`), not
 built-in models: khai's only built-in model is `siglip2-pas`. The scripted backend keys each
@@ -53,6 +57,7 @@ config.write_text(json.dumps({
     "execution": {"backend": "scripted", "scenario": str(demo / "scenario.json"), "state": "state/jobs"},
 }))
 task = json.loads((demo / "task.json").read_text())
+task["data"] = {role: str(demo / path) for role, path in task["data"].items()}  # in the data store
 
 with installed(ConfigSpec(name="demo", models="fixture_models")):
     draft = run_action(config, "demo", "task-draft", {"task": task})

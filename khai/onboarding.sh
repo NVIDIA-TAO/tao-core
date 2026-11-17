@@ -231,7 +231,7 @@ print_next_steps() {
   step "Done"
   info "Chat:        .venv/bin/khai session new"
   info "Manage:      $manage status|stop|start|delete"
-  info "Working folder: $work_dir; add your models to its site.json (see README, Working folder)."
+  info "Working folder: $work_dir (see README, Working folder)."
   if [ "$LOCAL_WORKER" = y ]; then
     info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
   else

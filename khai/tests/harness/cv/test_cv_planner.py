@@ -103,7 +103,9 @@ class TeacherSelectionTests(PortsCase):
 
     def test_a_teacher_without_a_checkpoint_or_for_another_task_cannot_start(self):
         selection = TeacherSelection(self.context)
-        self.context.bindings._bindings[BINDING] = replace(self.context.host(BINDING), checkpoint=None)
+        host = self.context.host(BINDING)
+        bare = replace(host.binding, spec=replace(host.binding.spec, sources={}))  # no catalog checkpoint
+        self.context.bindings._bindings[BINDING] = replace(host, binding=bare, checkpoint=None)
         self.assertEqual(
             self.codes(selection.teacher_issues(BINDING, self.request)),
             [(ErrorCode.INVALID_CHECKPOINT, ["model", "candidates"])],

@@ -4,19 +4,21 @@
 """A gear session's model files (``cv/gear_models.py``): the catalog's sources prepared before staging."""
 
 import hashlib
-import json
 from dataclasses import replace
 
 import pytest
 
+from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ValidationError
+from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions
 from khai.harness.cv.gear_models import prepare_models
 from khai.harness.cv.gear_session import GearSite, _preparation_phase
-from khai.harness.cv.loop.session import load_site
 from khai.harness.cv.planner.feasibility import teacher_issues
-from khai.harness.cv.registries.bindings import starting_checkpoint
+from khai.harness.cv.registries.bindings import BindingCatalog, starting_checkpoint
+from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.cv.stores import Stores
 from khai.integrations.model_sources.base import Release, ReleaseFile
 from khai.integrations.model_sources.store import ModelFiles
 
@@ -45,12 +47,18 @@ class Source:
 
 
 def site(tmp_path, variant=VARIANT, stores=True, snapshot=None):
+    """The teacher ``pas``: the catalog's ``retrieval-teacher`` with ``variant`` (and ``snapshot``) in its
+    configuration, as a revision overrides it, and, with ``stores``, local stores under ``tmp_path``."""
     model = {"variant": variant, **({"snapshot": snapshot} if snapshot else {})}
-    raw = {"bindings": [{"id": "pas", "model": "retrieval-teacher", "config": {"model": model}}]}
-    if stores:
-        raw["stores"] = {name: {"backend": "local", "root": root} for name, root in STORE_ROOTS.items()}
-    (tmp_path / "site.json").write_text(json.dumps(raw))
-    return load_site(tmp_path / "site.json")
+    defaults = load_cv_defaults()
+    models = ModelRegistry(catalog_specs(), defaults=defaults)
+    binding = {"id": "pas", "model": "retrieval-teacher", "config": {"model": model}}
+    roots = {name: {"backend": "local", "root": root} for name, root in STORE_ROOTS.items()}
+    return CvContext(
+        BindingCatalog(models, [binding], defaults=defaults),
+        defaults=defaults,
+        stores=Stores.load(roots, tmp_path) if stores else None,
+    )
 
 
 def store(context, sources):

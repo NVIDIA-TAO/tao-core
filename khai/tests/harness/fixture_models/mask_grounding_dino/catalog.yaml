@@ -23,3 +23,7 @@ requirements:
   modules:
   - numpy
 supports_epochs: true
+# Where a plan's teacher starts: the catalog checkpoint source (the site names no models).
+sources:
+  checkpoint:
+    source: ngc://nvidia/tao/fixture_mask_grounding_dino:v1

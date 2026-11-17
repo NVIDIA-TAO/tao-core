@@ -194,14 +194,14 @@ class OnboardingTests(unittest.TestCase):
             self.assertTrue(mode & stat.S_ISGID and mode & stat.S_IWGRP, (folder, oct(mode)))
             self.assertEqual(folder.stat().st_gid, os.getgid())
         site = json.loads((self.work / "site.json").read_text(encoding="utf-8"))
-        self.assertEqual(site["bindings"], [])
+        self.assertNotIn("bindings", site)  # the models are the built-in configurations, not the site's
         self.assertEqual(site["stores"]["data"], {"backend": "local", "root": "data"})
         self.assertEqual(site["data_gear"], {"execution": {"container_user": f"1000:{os.getgid()}"}})
         self.assertIn("KHAI_HOST=<address of this machine> KHAI_HOST_PORT=2444", result.stdout)
 
-        (self.work / "site.json").write_text('{"bindings": []}\n', encoding="utf-8")
+        (self.work / "site.json").write_text('{"cv_defaults": {}}\n', encoding="utf-8")
         self.assertEqual(self.script("container.sh", "run").returncode, 0)
-        self.assertEqual((self.work / "site.json").read_text(encoding="utf-8"), '{"bindings": []}\n')  # kept
+        self.assertEqual((self.work / "site.json").read_text(encoding="utf-8"), '{"cv_defaults": {}}\n')  # kept
 
     def worker_settings(self):
         return parse_dotenv(Path(f"{self.log}.worker").read_text(encoding="utf-8"))

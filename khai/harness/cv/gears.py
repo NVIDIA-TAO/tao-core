@@ -6,7 +6,7 @@ Model Gear.
 The CV agent proposes only what may change between revisions (a gears draft: the teacher, its
 Data Gear settings and its budget). The service compiles the full gears, copying the workflow,
 datasets, KPI and deployment from the plan's TaskSpec (the CV request), so an agent cannot alter
-them. A teacher is a site binding (``CvContext.bindings``); it starts from the binding's checkpoint
+them. A teacher is a binding of the catalog (``CvContext.bindings``); it starts from the binding's checkpoint
 unless the draft names another artifact reference.
 """
 

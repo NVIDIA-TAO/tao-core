@@ -10,12 +10,12 @@ the folder ``SessionConfig.load`` is given (the gateway's working folder for its
 
 ``site`` is the site the loop plans against (``CvContext``)::
 
-    {"bindings": [{"id": "segformer-b2", "model": "segformer",
-                   "checkpoint": {"uri": "s3://...", "sha256": "...", "schema": "model-checkpoint"}}],
-     "cv_defaults": {...}}
+    {"cv_defaults": {...}, "stores": {...}, "data_gear": {...}}
 
-``bindings`` are the site's model bindings (``registries.bindings.BindingCatalog``; a binding's
-``pack`` may name a research pack folder with its own manifest, relative to the site file);
+The models the loop plans with are not the site's: the model catalog is khai's built-in model
+configurations (``khai/core/cv/config/models``), one binding per model with its id
+(``registries.bindings.catalog_bindings``). A site file that still lists ``bindings`` is refused
+(``invalid_config``); an empty list, as onboarding wrote before, is accepted.
 ``cv_defaults`` (optional) override the CV defaults (``khai.core.cv.defaults``); ``stores`` (optional)
 are the site's dataset and model stores and model sources (``cv/stores.py``); ``data_gear``
 (optional) holds this machine's values of the config's ``data_gear``: ``gpus`` and the execution's
@@ -73,7 +73,7 @@ from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.model_gear import MODEL_GEAR_STEPS, ModelGearSessions
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import STAGES
-from khai.harness.cv.registries.bindings import BindingCatalog, register_external_packs
+from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.schema import merged, read_json, require_schema
 from khai.harness.cv.stores import STORES_SCHEMA, ContainerPaths, Stores
@@ -235,9 +235,8 @@ SITE_DATA_GEAR_SCHEMA = {
 SITE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["bindings"],
     "properties": {
-        "bindings": {"type": "array", "items": {"type": "object"}},
+        "bindings": {"type": "array", "items": {"type": "object"}},  # retired: only an empty list
         "cv_defaults": {"type": "object"},
         "stores": STORES_SCHEMA,
         "data_gear": SITE_DATA_GEAR_SCHEMA,
@@ -340,18 +339,25 @@ def service_session(
 
 
 def load_site(path: Path, llm_endpoint: Mapping[str, str] | None = None) -> CvContext:
-    """The site a khai.op config names: its bindings over the built-in models and the CV defaults
-    with the site's overrides, over ``llm_endpoint``'s (``endpoint_defaults``); ``invalid_config``
-    for a malformed file, ``invalid_binding`` for a malformed binding.
+    """The site a khai.op config names: the model catalog's bindings (``catalog_bindings``: one per
+    built-in model), the CV defaults with the site's overrides, over ``llm_endpoint``'s
+    (``endpoint_defaults``), and the site's stores. ``invalid_config`` for a malformed file or one that
+    still lists bindings.
     """
     raw = read_json(path, "site")
     require_schema(SITE_SCHEMA, raw, "invalid_config", "The site is invalid")
-    bindings = [_resolved_pack(binding, path.parent) for binding in raw["bindings"]]
+    if raw.get("bindings"):
+        raise ValidationError(
+            "invalid_config",
+            f"{path} lists bindings, which are no longer read: the model catalog is khai's built-in model"
+            " configurations (khai/core/cv/config/models). Remove the bindings from the site file.",
+            {"path": str(path)},
+        )
     defaults = load_cv_defaults(merged(endpoint_defaults(llm_endpoint), raw.get("cv_defaults") or {}))
     models = ModelRegistry(catalog_specs(), defaults=defaults)
-    register_external_packs(models, bindings)
     stores = Stores.load(raw["stores"], path.parent) if "stores" in raw else None
-    return CvContext(BindingCatalog(models, bindings, defaults=defaults), defaults=defaults, stores=stores)
+    catalog = BindingCatalog(models, catalog_bindings(models), defaults=defaults)
+    return CvContext(catalog, defaults=defaults, stores=stores)
 
 
 def endpoint_defaults(llm_endpoint: Mapping[str, str] | None) -> dict[str, Any]:
@@ -375,14 +381,6 @@ def endpoint_defaults(llm_endpoint: Mapping[str, str] | None) -> dict[str, Any]:
         for module, entry in load_cv_defaults()["methods"].items()
     }
     return {"methods": {module: chosen for module, chosen in methods.items() if chosen}}
-
-
-def _resolved_pack(binding: Mapping[str, Any], root: Path) -> dict[str, Any]:
-    """``binding`` with a relative ``pack`` folder resolved against the site file's folder."""
-    pack = binding.get("pack")
-    if isinstance(pack, str) and not Path(pack).is_absolute():
-        return {**binding, "pack": str(root / pack)}
-    return dict(binding)
 
 
 def model_catalog(
