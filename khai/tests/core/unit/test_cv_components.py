@@ -53,3 +53,22 @@ def test_a_pack_manifest_names_its_tasks_and_has_no_legacy_task_profile(catalog_
     ):
         with pytest.raises(ValueError):
             PackManifest.check(invalid)
+
+
+ANALYSIS_CONTEXT = {
+    "dataset_role": "proxy", "checkpoint": REF, "dataset": REF, "predictions": REF, "protocol": "p"
+}
+ANALYSIS = {"schema_version": 1, "task_profile": "embedding.retrieval.v1", "records": [{"sample_id": "s1"}]}
+
+
+@pytest.mark.parametrize("context", [ANALYSIS_CONTEXT, {**ANALYSIS_CONTEXT, "snapshot": REF}])
+def test_an_analysis_context_may_name_the_proxy_snapshot_whose_images_an_analysis_reads(context):
+    request_ = {**ANALYSIS, "context": context}
+    validate_json(request_, kind_schemas("analyzer")[0])
+
+
+@pytest.mark.parametrize("snapshot", [{"uri": "cache://x"}, "cache://x", {**REF, "extra": 1}])
+def test_an_analysis_context_snapshot_is_a_reference(snapshot):
+    with pytest.raises(ValueError):
+        request_ = {**ANALYSIS, "context": {**ANALYSIS_CONTEXT, "snapshot": snapshot}}
+        validate_json(request_, kind_schemas("analyzer")[0])

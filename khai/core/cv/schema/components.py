@@ -101,8 +101,10 @@ UniqueIds = Annotated[list[Text], AfterValidator(_unique), Field(json_schema_ext
 
 # ---- analysis and routing (data gear) ----------------------------------------------------------------------
 class AnalysisContext(Document):
-    """The proxy-set evaluation an analysis is about: checkpoint, dataset, predictions, protocol and label
-    map.
+    """The proxy-set evaluation an analysis is about: checkpoint, dataset (its manifest), predictions,
+    protocol and label map. ``snapshot`` is the proxy set's snapshot bundle, so its images are staged with
+    the analysis: a gap-analysis method that looks at them (``astra_attribute`` shows them to a VLM) reads
+    them from it.
     """
 
     dataset_role: Literal[Role.PROXY.value]
@@ -111,6 +113,7 @@ class AnalysisContext(Document):
     predictions: Ref
     protocol: Text
     label_map: Optional[Ref] = None
+    snapshot: Optional[Ref] = None
 
 
 class FailureOptions(Document):

@@ -48,7 +48,9 @@ options_schema:
       description: 'Per evaluable query, also report top_ids (the nearest gallery items) and gt_ids (the relevant items), both
         in ranking order and at most this many each. 0: report neither; the measurement is unchanged.'
 gap_analysis:
-  failure_kinds: [retrieval.miss_at_1, retrieval.low_ap]
+  # attribute.violation: the gap_analysis.astra_attribute method's (a query's top-1 image lacks an attribute the
+  # query asks for, verified by a VLM), so the DEFT loop routes it to mining like the task analyzer's own kinds.
+  failure_kinds: [retrieval.miss_at_1, retrieval.low_ap, attribute.violation]
   version: 1.1.0
   options: {minimum_ap: 0.5}
 reference_models:

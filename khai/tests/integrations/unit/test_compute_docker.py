@@ -429,6 +429,35 @@ def test_job_command_is_literal_exec_inside_existing_container():
     assert not any(name in ("create_container", "start", "stop") for name, _, _ in engine.calls)
 
 
+def test_an_operation_gets_its_credential_values_in_its_exec_environment_only():
+    engine = Engine()
+    adapter = runtime(engine)
+    spec = replace(profile(), credentials=("KHAI_LLM_API_KEY",))
+    assert adapter.create_exec("container-1", spec, {"KHAI_LLM_API_KEY": "secret-value"}) == "exec-1"
+    name, arguments, options = engine.calls[-1]
+    assert (name, arguments) == ("exec_create", ("container-1",))
+    assert options["environment"] == {"MODE": "cv", "KHAI_LLM_API_KEY": "secret-value"}
+    assert spec.environment == {"MODE": "cv"}
+
+
+@pytest.mark.parametrize(
+    "credentials,secrets",
+    [
+        (("KHAI_LLM_API_KEY",), None),
+        (("KHAI_LLM_API_KEY",), {"KHAI_LLM_API_KEY": ""}),
+        (("KHAI_LLM_API_KEY",), {"OTHER_KEY": "secret-value"}),
+        ((), {"KHAI_LLM_API_KEY": "secret-value"}),
+    ],
+)
+def test_an_operation_needs_exactly_one_value_for_each_of_its_credentials(credentials, secrets):
+    engine = Engine()
+    with pytest.raises(ValidationError) as error:
+        runtime(engine).create_exec("container-1", replace(profile(), credentials=credentials), secrets)
+    assert error.value.code == "invalid_job_credentials"
+    assert "secret-value" not in str(error.value.info.to_dict())
+    assert not any(name == "exec_create" for name, _, _ in engine.calls)
+
+
 def test_exec_start_is_called_before_return_and_output_is_bounded_then_closed():
     engine = Engine()
     engine.output = Output((b"x" * 150000, b"done"))

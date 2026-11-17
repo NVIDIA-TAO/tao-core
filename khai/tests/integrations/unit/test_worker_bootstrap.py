@@ -464,8 +464,10 @@ def test_service_startup_and_shutdown_release_owned_resources(
             calls.append("service.run")
             assert isinstance(connection, Connection)
             assert isinstance(stop, asyncio.Event)
-            # Transfer Jobs ask this connection's host for their object URLs.
+            # Transfer Jobs ask this connection's host for their object URLs, and an operation with
+            # credentials for their values.
             assert self.worker.transfers._resolve == connection.resolve_object_url
+            assert self.worker.credentials == connection.resolve_credential
             if failure_point == "service_run":
                 raise ProviderError("startup_failed", "Service connection failed")
 
@@ -497,6 +499,9 @@ def test_service_startup_and_shutdown_release_owned_resources(
 
         async def resolve_object_url(self, request, *, wait_seconds=120.0):
             raise AssertionError("Startup must not request object URLs")
+
+        async def resolve_credential(self, request, *, wait_seconds=120.0):
+            raise AssertionError("Startup must not request credentials")
 
     async def scenario():
         loop = asyncio.get_running_loop()

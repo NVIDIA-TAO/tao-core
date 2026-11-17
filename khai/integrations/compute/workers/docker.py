@@ -512,22 +512,35 @@ class DockerRuntime:
                 retryable=True,
             ) from None
 
-    def create_exec(self, container_id: str, spec: ContainerSpec) -> str:
+    def create_exec(
+        self, container_id: str, spec: ContainerSpec, secrets: Mapping[str, str] | None = None
+    ) -> str:
         """Prepare the literal operation command without starting it.
 
         The worker must validate image/mount/resource compatibility before this
         call and persist the returned exec identity before calling start_exec.
+        ``secrets`` holds the value of each of ``spec.credentials``, which the
+        worker resolved for this operation: they join its environment only, are
+        never persisted and are left out of every error.
         """
         _argument_id(container_id)
         if not isinstance(spec, ContainerSpec):
             raise ValidationError(
                 "invalid_container_spec", "Expected a validated operation specification"
             )
+        secrets = dict(secrets or {})
+        if set(secrets) != set(spec.credentials) or any(
+            type(value) is not str or not value or "\x00" in value for value in secrets.values()
+        ):
+            raise ValidationError(
+                "invalid_job_credentials",
+                "The operation needs one nonempty value for each of its credentials",
+            )
         result = self._call(
             "exec_create",
             container_id,
             cmd=list(spec.argv),
-            environment=dict(spec.environment),
+            environment={**spec.environment, **secrets},
             workdir=spec.workdir,
             stdout=True,
             stderr=True,

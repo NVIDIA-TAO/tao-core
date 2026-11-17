@@ -44,3 +44,24 @@ variants:
 - siglip2-base-patch16-512
 parameter_count: null
 catalog: []
+# Where the model's files come from (prepared into the site's models store when a plan starts).
+# The PAS teacher checkpoint is the TAO SigLIP 2 trainable model on NGC (needs the user's NGC key; a site
+# can serve it from a local copy through stores.sources.mirror).
+sources:
+  weights:
+    config: model.snapshot
+    variant: model.variant
+    variants:
+      siglip2-so400m-patch16-naflex: hf://google/siglip2-so400m-patch16-naflex@main
+      siglip2-so400m-patch14-224: hf://google/siglip2-so400m-patch14-224@main
+      siglip2-so400m-patch14-384: hf://google/siglip2-so400m-patch14-384@main
+      siglip2-so400m-patch16-256: hf://google/siglip2-so400m-patch16-256@main
+      siglip2-so400m-patch16-384: hf://google/siglip2-so400m-patch16-384@main
+      siglip2-so400m-patch16-512: hf://google/siglip2-so400m-patch16-512@main
+      siglip2-g-384: hf://google/siglip2-giant-opt-patch16-384@main
+      siglip2-base-patch16-224: hf://google/siglip2-base-patch16-224@main
+      siglip2-base-patch16-256: hf://google/siglip2-base-patch16-256@main
+      siglip2-base-patch16-384: hf://google/siglip2-base-patch16-384@main
+      siglip2-base-patch16-512: hf://google/siglip2-base-patch16-512@main
+  checkpoint:
+    source: ngc://nvidia/tao/siglip_v2:trainable_v2.0

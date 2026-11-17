@@ -38,6 +38,13 @@ or a ``train.gpu_ids`` entry) is refused before any Job runs.
 ``decision_overdue_seconds`` (optional, default ``DECISION_OVERDUE_SECONDS``) is how long a plan
 may wait for the plan supervisor's decision after a gear stage ended before the user is told.
 
+The composition root may give the session an ``llm_endpoint``: the gateway's own LLM endpoint as
+the params a method that calls one takes (``ENDPOINT_PARAMS``: ``model``, ``base_url`` and
+``api_key_env``, the environment variable holding its API key). Every such method of the CV defaults
+(``gap_analysis.astra_attribute``) then defaults to it, below the site's ``cv_defaults``
+(``endpoint_defaults``), and a gear Job whose method names its key gets the key as a credential
+(``GearSite.credentials``).
+
 Only the scripted backend exists; the session refuses any other rather than pretending to train.
 The Model Gear is scripted when the scenario has a ``model_gear`` section, otherwise it is the
 placeholder that fails every request.
@@ -68,7 +75,7 @@ from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import STAGES
 from khai.harness.cv.registries.bindings import BindingCatalog, register_external_packs
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
-from khai.harness.cv.schema import read_json, require_schema
+from khai.harness.cv.schema import merged, read_json, require_schema
 from khai.harness.cv.stores import STORES_SCHEMA, ContainerPaths, Stores
 from khai.harness.cv.targets import Gear
 
@@ -76,6 +83,9 @@ SCRIPTED_BACKEND = "scripted"
 SCRIPTED_DOMAIN = "scripted"
 PRODUCTION_DOMAIN = "production"
 PRODUCTION_STAGES = {Gear.DATA: DATA_GEAR_STEPS, Gear.MODEL: MODEL_GEAR_STEPS}
+# The params of a method that calls an LLM endpoint (``gap_analysis.astra_attribute``): the model, the
+# OpenAI-compatible base URL and the environment variable holding the API key.
+ENDPOINT_PARAMS = ("model", "base_url", "api_key_env")
 
 # ``data_gear.execution``: how the gear Jobs run on a worker through ComputeController: the images and
 # which one each operation uses, the worker (None: the first to register), the containers' user and
@@ -302,16 +312,18 @@ def service_session(
     compute: Any = None,
     model_store: Any = None,
     telemetry: TelemetryRecorder | None = None,
+    llm_endpoint: Mapping[str, str] | None = None,
 ) -> Iterator[CvService]:
     """``owner``'s service over the configured store and backends, under an exclusive file lock
-    (``compute`` and ``model_store``: the composition root's injected providers)."""
+    (``compute`` and ``model_store``: the composition root's injected providers; ``llm_endpoint``:
+    the gateway's LLM endpoint, ``ENDPOINT_PARAMS``)."""
     config.db.parent.mkdir(parents=True, exist_ok=True)
     with open(f"{config.db}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         store = LoopStore(config.db)
         try:
-            context = load_site(config.site)
-            execution, model_gear = _backends(config, context, compute, model_store, telemetry)
+            context = load_site(config.site, llm_endpoint)
+            execution, model_gear = _backends(config, context, compute, model_store, telemetry, llm_endpoint)
             ports = ServicePorts(
                 store=store,
                 execution=execution,
@@ -327,19 +339,42 @@ def service_session(
             store.close()
 
 
-def load_site(path: Path) -> CvContext:
+def load_site(path: Path, llm_endpoint: Mapping[str, str] | None = None) -> CvContext:
     """The site a khai.op config names: its bindings over the built-in models and the CV defaults
-    with the site's overrides; ``invalid_config`` for a malformed file, ``invalid_binding`` for a
-    malformed binding.
+    with the site's overrides, over ``llm_endpoint``'s (``endpoint_defaults``); ``invalid_config``
+    for a malformed file, ``invalid_binding`` for a malformed binding.
     """
     raw = read_json(path, "site")
     require_schema(SITE_SCHEMA, raw, "invalid_config", "The site is invalid")
     bindings = [_resolved_pack(binding, path.parent) for binding in raw["bindings"]]
-    defaults = load_cv_defaults(raw.get("cv_defaults"))
+    defaults = load_cv_defaults(merged(endpoint_defaults(llm_endpoint), raw.get("cv_defaults") or {}))
     models = ModelRegistry(catalog_specs(), defaults=defaults)
     register_external_packs(models, bindings)
     stores = Stores.load(raw["stores"], path.parent) if "stores" in raw else None
     return CvContext(BindingCatalog(models, bindings, defaults=defaults), defaults=defaults, stores=stores)
+
+
+def endpoint_defaults(llm_endpoint: Mapping[str, str] | None) -> dict[str, Any]:
+    """CV defaults overrides that point every method whose params name an LLM endpoint
+    (``ENDPOINT_PARAMS``) at ``llm_endpoint``; none without one. ``invalid_llm_endpoint`` when it is
+    not those three params, each nonempty text."""
+    if llm_endpoint is None:
+        return {}
+    if set(llm_endpoint) != set(ENDPOINT_PARAMS) or any(
+        type(value) is not str or not value.strip() for value in llm_endpoint.values()
+    ):
+        raise ValidationError(
+            "invalid_llm_endpoint", f"An LLM endpoint is {', '.join(ENDPOINT_PARAMS)}, each nonempty text"
+        )
+    methods = {
+        module: {
+            name: dict(llm_endpoint)
+            for name, params in entry.items()
+            if isinstance(params, Mapping) and set(ENDPOINT_PARAMS) <= set(params)
+        }
+        for module, entry in load_cv_defaults()["methods"].items()
+    }
+    return {"methods": {module: chosen for module, chosen in methods.items() if chosen}}
 
 
 def _resolved_pack(binding: Mapping[str, Any], root: Path) -> dict[str, Any]:
@@ -350,10 +385,12 @@ def _resolved_pack(binding: Mapping[str, Any], root: Path) -> dict[str, Any]:
     return dict(binding)
 
 
-def model_catalog(config_path: Path, base: Path | None = None) -> CvModelCatalog:
+def model_catalog(
+    config_path: Path, base: Path | None = None, llm_endpoint: Mapping[str, str] | None = None
+) -> CvModelCatalog:
     """The configured site's model catalog, outside any action session (``base``: as for
-    ``SessionConfig.load``)."""
-    return CvModelCatalog(load_site(SessionConfig.load(config_path, base).site))
+    ``SessionConfig.load``; ``llm_endpoint``: as for ``service_session``)."""
+    return CvModelCatalog(load_site(SessionConfig.load(config_path, base).site, llm_endpoint))
 
 
 def gear_site(
@@ -362,11 +399,14 @@ def gear_site(
     compute: Any,
     model_store: Any = None,
     telemetry: TelemetryRecorder | None = None,
+    llm_endpoint: Mapping[str, str] | None = None,
 ) -> GearSite:
     """The site the gear sessions of ``config`` run on: its Jobs on ``compute`` (the composition root's
     ``RegisteredCompute``), mounting the site's stores; ``model_store``: the composition root's models
-    store factory. ``invalid_config`` without the ``data_gear`` section, ``compute_backend_unavailable``
-    without ``compute``, ``compute_mounts_need_stores`` when the site declares no stores.
+    store factory; ``llm_endpoint``: the gateway's LLM endpoint, whose API key the Jobs that call it
+    get as a credential. ``invalid_config`` without the ``data_gear`` section,
+    ``compute_backend_unavailable`` without ``compute``, ``compute_mounts_need_stores`` when the site
+    declares no stores.
     """
     if config.data_gear_root is None or config.gear_execution is None:
         raise ValidationError("invalid_config", "The production domain needs the data_gear section", {})
@@ -393,6 +433,9 @@ def gear_site(
         gpus=config.gpus,
         model_store=store,
         telemetry=telemetry,
+        credentials=(
+            {llm_endpoint["api_key_env"]: llm_endpoint["base_url"]} if llm_endpoint is not None else {}
+        ),
     )
 
 
@@ -402,10 +445,13 @@ def _backends(
     compute: Any,
     model_store: Any = None,
     telemetry: TelemetryRecorder | None = None,
+    llm_endpoint: Mapping[str, str] | None = None,
 ) -> tuple[ExecutionPort, ExecutionPort]:
     """Data Gear and Model Gear backends: the gear sessions in production, else scripted."""
     if config.domain == PRODUCTION_DOMAIN:
-        site = gear_site(config, context, compute, model_store, telemetry=telemetry)
+        site = gear_site(
+            config, context, compute, model_store, telemetry=telemetry, llm_endpoint=llm_endpoint
+        )
         return DataGearSessions(site), ModelGearSessions(site)
     scenario: Mapping[str, Any] = read_json(config.scenario, "scenario")
     config.backend_state.mkdir(parents=True, exist_ok=True)

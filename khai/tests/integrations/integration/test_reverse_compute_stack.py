@@ -145,7 +145,7 @@ class Engine:
                 operation.exit_code = 137
                 operation.output.queue.put(None)
 
-    def create_exec(self, container_id, spec):
+    def create_exec(self, container_id, spec, secrets=None):
         with self.lock:
             assert self.containers[container_id].running
             identity = f"exec-{len(self.operations) + 1}"

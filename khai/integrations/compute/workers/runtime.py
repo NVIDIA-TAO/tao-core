@@ -83,7 +83,9 @@ class ContainerRuntime(Protocol):
         """Read a bounded container diagnostic tail before deletion."""
         ...
 
-    def create_exec(self, container_id: str, spec: ContainerSpec) -> str:
+    def create_exec(
+        self, container_id: str, spec: ContainerSpec, secrets: Mapping[str, str] | None = None
+    ) -> str:
         """Create the operation entry point inside its Project container."""
         ...
 

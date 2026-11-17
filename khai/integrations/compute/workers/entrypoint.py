@@ -11,12 +11,13 @@ import shutil
 import stat
 import threading
 import time
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+from uuid import uuid4
 
 from khai.core.contracts.artifacts import ArtifactRef
 from khai.core.contracts.compute_projects import (
@@ -29,6 +30,7 @@ from khai.core.contracts.compute_projects import (
 )
 from khai.core.contracts.jobs import (
     BindMount,
+    ContainerSpec,
     JobAdmission,
     JobAdmissionState,
     JobHandle,
@@ -61,6 +63,7 @@ from khai.core.errors import (
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.delivery import error_from_info
 from khai.integrations.compute.journal import JobEntry, JobJournal, utc_now
+from khai.integrations.compute.object_url_messages import CredentialReply, CredentialRequest
 from khai.integrations.compute.projects import (
     ContainerExitEvidence,
     ProjectEntry,
@@ -91,6 +94,8 @@ STATE_FILE_MODE = 0o660
 _OPERATION_EXIT_POLL_SECONDS = 0.5
 _RESOURCE_HOOK_TIMEOUT_SECONDS = 10.0
 _RESOURCE_FINISH_RETRY_SECONDS = 1.0
+# Asks the host for the value of one credential of a Job (``WorkerConnection.resolve_credential``).
+CredentialResolver = Callable[[CredentialRequest], Awaitable[CredentialReply]]
 
 
 def _shared_with_this_account(details: os.stat_result) -> bool:
@@ -241,6 +246,13 @@ class ExecutionWorker:
     or started after a worker restart: a Job interrupted in a transfer phase, or
     whose container operation ends after a restart with post transfers pending,
     becomes UNKNOWN.
+
+    A container operation with credentials (``ContainerSpec.credentials``) gets their values from
+    ``credentials``, which asks the host for each when the operation starts (bound to
+    ``WorkerConnection.resolve_credential`` once the connection exists). The values go only into
+    that operation's ``docker exec`` environment, never into a journal or a log; a refused or
+    unanswered one fails the Job before its operation starts. A worker without ``credentials``
+    refuses such Jobs (``credentials_unsupported``).
     """
 
     def __init__(
@@ -258,6 +270,7 @@ class ExecutionWorker:
         transfers: "WorkerTransfers | None" = None,
         telemetry: TelemetryRecorder | None = None,
         resource_monitor: "ResourceMonitoring | None" = None,
+        credentials: CredentialResolver | None = None,
     ) -> None:
         if not isinstance(scope, AccessScope) or not isinstance(target_id, str) or not target_id.strip():
             raise ValidationError("invalid_worker_identity", "Worker scope and target are required")
@@ -340,6 +353,7 @@ class ExecutionWorker:
         self.runtime = runtime
         self.launch_policy = launch_policy
         self.transfers = transfers
+        self.credentials = credentials
         self.max_active_projects = max_active_projects
         self.stop_timeout_seconds = stop_timeout_seconds
         self._lock = asyncio.Lock()
@@ -1298,6 +1312,7 @@ class ExecutionWorker:
                     "invalid_docker_option",
                     "invalid_container_request",
                     "transfers_unsupported",
+                    "credentials_unsupported",
                     "data_dir_not_configured",
                     "worker_path_not_allowed",
                     "duplicate_transfer_destination",
@@ -1353,6 +1368,10 @@ class ExecutionWorker:
             raise ConflictError("project_not_ready", "Project container is not running")
         if spec.container is not None:
             self._check_profile(spec, project.spec)
+            if spec.container.credentials and self.credentials is None:
+                raise CapabilityError(
+                    "credentials_unsupported", "This worker cannot get the values of a Job's credentials"
+                )
         if spec.transfers:
             self._check_transfers(spec)
         for prior in await self._project_jobs(owner.key):
@@ -1437,7 +1456,32 @@ class ExecutionWorker:
         if not task.cancelled() and task.exception() is not None:
             self._failed_tasks.add(digest)
 
-    async def _launch(self, handle: JobHandle, owner: ProjectHandle) -> Iterator[bytes] | None:
+    async def _credential_values(self, handle: JobHandle, container: ContainerSpec) -> dict[str, str] | None:
+        """The value of each of the operation's credentials, asked of the host now (outside the
+        lifecycle lock: the host may take a while to answer). None once the Job failed because the
+        host refused one or did not answer in time; its error names the credential, never a value."""
+        values: dict[str, str] = {}
+        for name in container.credentials:
+            request = CredentialRequest(request_id=f"credential:{uuid4().hex}", job=handle, name=name)
+            try:
+                reply = await self.credentials(request)
+                if reply.error is not None:
+                    raise error_from_info(reply.error)
+            except KhaiError as error:
+                async with self._lock:
+                    entry = await asyncio.to_thread(self.journal.load, handle)
+                    if not entry.snapshot.state.terminal:
+                        failure = replace(error.info, details={**error.info.details, "credential": name})
+                        await self._job_update(handle, JobState.FAILED, error=failure)
+                return None
+            values[name] = reply.value
+        return values
+
+    async def _launch(
+        self, handle: JobHandle, owner: ProjectHandle, secrets: dict[str, str] | None = None
+    ) -> Iterator[bytes] | None:
+        """Start the Job's operation in its Project's container; ``secrets``: its credentials' values
+        (``_credential_values``), for that operation's environment only."""
         async with self._lock:
             entry = await asyncio.to_thread(self.journal.load, handle)
             project = await asyncio.to_thread(self.projects.load, owner)
@@ -1461,7 +1505,9 @@ class ExecutionWorker:
             # A Job that ran pre transfers is RUNNING already; it never goes back to STARTING.
             launching = JobState.RUNNING if entry.snapshot.state is JobState.RUNNING else JobState.STARTING
             await self._job_update(handle, launching, container_id=container_id)
-            exec_id = await asyncio.to_thread(self.runtime.create_exec, container_id, entry.spec.container)
+            exec_id = await asyncio.to_thread(
+                self.runtime.create_exec, container_id, entry.spec.container, secrets or {}
+            )
             if entry.spec.container.resources.gpu_devices:
                 now, _, _ = await asyncio.to_thread(self.accounting.tick, self.clock())
                 await asyncio.to_thread(
@@ -1496,9 +1542,12 @@ class ExecutionWorker:
         return stream
 
     @observed("worker.job.execute", component="execution_worker")
-    async def _execute(self, handle: JobHandle, owner: ProjectHandle) -> None:
+    async def _execute(self, handle: JobHandle, owner: ProjectHandle, container: ContainerSpec) -> None:
         try:
-            stream = await _settle(self._launch(handle, owner))
+            secrets = await self._credential_values(handle, container) if container.credentials else {}
+            if secrets is None:
+                return
+            stream = await _settle(self._launch(handle, owner, secrets))
             if stream is None:
                 return
             await _settle(asyncio.to_thread(self._consume, handle, stream))
@@ -1535,7 +1584,7 @@ class ExecutionWorker:
         if spec.pre_transfers and not await self._transfer(handle, owner, spec.pre_transfers):
             return
         if spec.container is not None:
-            await self._execute(handle, owner)
+            await self._execute(handle, owner, spec.container)
             if not spec.post_transfers or not await self._operation_succeeded(handle):
                 return
         if spec.post_transfers and not await self._transfer(handle, owner, spec.post_transfers):

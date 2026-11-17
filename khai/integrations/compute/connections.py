@@ -9,14 +9,17 @@ authentication. A listener without configured bindings accepts any well-formed
 worker registration and applies no scope or target partitioning to its requests.
 Accepted operations survive connection loss and are never replayed.
 
-Besides registration and heartbeats, a worker sends one other request: it asks the
-host to sign an object URL for a transfer of the Job it runs (``worker.resolve_object_url``).
+Besides registration and heartbeats, a worker sends two other requests: it asks the
+host to sign an object URL for a transfer of the Job it runs (``worker.resolve_object_url``),
+and for the value of a credential of a Job whose operation it starts
+(``worker.resolve_credential``).
 """
 
 import asyncio
 import errno
 import ipaddress
 import logging
+import os
 import re
 import socket
 import time
@@ -46,7 +49,12 @@ from khai.integrations.compute.channel import (
     rpc_request,
     rpc_result,
 )
-from khai.integrations.compute.object_url_messages import ObjectUrlReply, ObjectUrlRequest
+from khai.integrations.compute.object_url_messages import (
+    CredentialReply,
+    CredentialRequest,
+    ObjectUrlReply,
+    ObjectUrlRequest,
+)
 from khai.integrations.compute.telemetry_delivery import METHOD as TELEMETRY_METHOD
 from khai.integrations.compute.telemetry_delivery import accept_batch, delivery_consumer, relay
 from khai.integrations.compute.transport import (
@@ -63,13 +71,17 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 OBJECT_URL_METHOD = "worker.resolve_object_url"
+CREDENTIAL_METHOD = "worker.resolve_credential"
 DEFAULT_OBJECT_URL_WAIT_SECONDS = 120.0
+DEFAULT_CREDENTIAL_WAIT_SECONDS = 120.0
 _MAX_PENDING_REQUESTS = 64
 _MAX_PENDING_OBJECT_URLS = 16
+_MAX_PENDING_CREDENTIALS = 16
 _MAX_PENDING_CONTACTS = 64
 # Room in a worker's send queue beyond one reply per in-flight command: heartbeats,
-# refusals and object URL requests.
+# refusals, object URL and credential requests.
 _SEND_QUEUE_HEADROOM = 64
+_CREDENTIAL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Repeated failures to reach the host are logged at most this often.
 _CONNECT_FAILURE_LOG_INTERVAL_SECONDS = 60
 _WORKER_METHODS = frozenset("worker." + action.value for action in WorkerAction)
@@ -166,6 +178,22 @@ def _object_url_unavailable() -> ProviderError:
     )
 
 
+def _credential_unavailable() -> ProviderError:
+    return ProviderError(
+        "credential_unavailable",
+        "The host did not answer the credential request in time",
+        retryable=True,
+    )
+
+
+# What a worker asks its host on its own initiative, by JSON-RPC method: the reply's type, the
+# error code prefix of a rejected or mismatched reply, and the request's name in messages.
+_HOST_REQUESTS = {
+    OBJECT_URL_METHOD: (ObjectUrlReply, "object_url", "object URL"),
+    CREDENTIAL_METHOD: (CredentialReply, "credential", "credential"),
+}
+
+
 def _require_request_binding(request: WorkerRequest, scope: AccessScope, target_id: str) -> None:
     if not isinstance(request, WorkerRequest):
         raise ValidationError("invalid_worker_request", "Expected a WorkerRequest")
@@ -199,6 +227,7 @@ class _HostConnection:
         self.pending: dict[str, tuple[WorkerRequest, asyncio.Future]] = {}
         self.abandoned: dict[str, WorkerAction] = {}
         self.object_url_answers: set[asyncio.Task] = set()
+        self.credential_answers: set[asyncio.Task] = set()
         self.telemetry_answers: set[asyncio.Task] = set()
 
     def abandon(self, request: WorkerRequest, future: asyncio.Future) -> None:
@@ -253,6 +282,12 @@ class HostWorkerListener:
 
     ``object_urls`` signs the object URLs workers ask for while running Jobs' transfers. Without
     it, every such request is refused with ``object_urls_unsupported``.
+
+    ``credentials`` names the host environment variables whose values workers may ask for when
+    they start a Job's operation (``ContainerSpec.credentials``), for instance the gateway's LLM API
+    key. Each value is read from this process's environment when a worker asks; any other name is
+    refused with ``credential_not_served``. Like object URLs, a value goes to any registered worker
+    for a Job of its own scope and target: the Job's declaration is not checked.
     """
 
     def __init__(
@@ -269,8 +304,16 @@ class HostWorkerListener:
         max_pending_registrations: int = 8,
         object_urls: "ObjectUrlSigner | None" = None,
         telemetry_store: "SQLiteTelemetryStore | None" = None,
+        credentials: tuple[str, ...] = (),
     ) -> None:
         _address(bind_host, allow_wildcard=True)
+        if not isinstance(credentials, tuple) or any(
+            type(name) is not str or _CREDENTIAL_NAME.fullmatch(name) is None for name in credentials
+        ):
+            raise ValidationError(
+                "invalid_worker_credentials",
+                "Name the credentials workers may ask for by environment variable",
+            )
         if advertise_host is None:
             advertise_host = None if ipaddress.ip_address(bind_host).is_unspecified else bind_host
         else:
@@ -303,6 +346,7 @@ class HostWorkerListener:
         self._bindings = {item.worker_id: item for item in workers or ()}
         self.object_urls = object_urls
         self.telemetry_store = telemetry_store
+        self.credentials = frozenset(credentials)
         self._registration_changed = asyncio.Event()
         self._connections: dict[str, _HostConnection] = {}
         self._handlers: set[asyncio.Task] = set()
@@ -527,9 +571,11 @@ class HostWorkerListener:
         finally:
             if connection is not None:
                 connection.fail_pending()
-                for answer in tuple(connection.object_url_answers):
+                for answer in (*connection.object_url_answers, *connection.credential_answers):
                     answer.cancel()
-                await asyncio.gather(*connection.object_url_answers, return_exceptions=True)
+                await asyncio.gather(
+                    *connection.object_url_answers, *connection.credential_answers, return_exceptions=True
+                )
                 for answer in tuple(connection.telemetry_answers):
                     answer.cancel()
                 await asyncio.gather(*connection.telemetry_answers, return_exceptions=True)
@@ -573,6 +619,9 @@ class HostWorkerListener:
                     continue
                 if message.method == OBJECT_URL_METHOD:
                     self._answer_object_url(connection, message)
+                    continue
+                if message.method == CREDENTIAL_METHOD:
+                    self._answer_credential(connection, message)
                     continue
                 if message.method != "worker.heartbeat":
                     await connection.channel.send(rpc_error(message.id, -32601, "Method not found"))
@@ -700,6 +749,69 @@ class HostWorkerListener:
             return await self.object_urls.resolve(registration, request)
         except KhaiError as error:
             return ObjectUrlReply(request_id=request.request_id, error=error.info)
+
+    def _answer_credential(self, connection: _HostConnection, message: RpcMessage) -> None:
+        """Answer a worker's credential request in its own task, so the reader keeps reading."""
+        answer = asyncio.create_task(self._send_credential_reply(connection, message))
+        connection.credential_answers.add(answer)
+        answer.add_done_callback(connection.credential_answers.discard)
+
+    async def _send_credential_reply(self, connection: _HostConnection, message: RpcMessage) -> None:
+        try:
+            request = CredentialRequest.from_dict(message.value.get("params"))
+            if message.id != request.request_id:
+                raise ValidationError("worker_request_mismatch", "RPC and payload identities differ")
+        except KhaiError:
+            response = rpc_error(message.id, -32602, "Invalid credential request")
+        else:
+            if len(connection.credential_answers) > _MAX_PENDING_CREDENTIALS:
+                busy = ProviderError(
+                    "credential_busy", "Too many credential requests are pending", retryable=True
+                )
+                reply = CredentialReply(request_id=request.request_id, error=busy.info)
+            else:
+                reply = self._credential(connection.registration, request)
+            response = rpc_result(message.id, reply.to_dict())
+        try:
+            await connection.channel.send(response)
+        except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
+            # The connection is closing; the worker asks again on its next one.
+            pass
+
+    def _credential(self, registration: WorkerRegistration, request: CredentialRequest) -> CredentialReply:
+        """The value of a credential this host gives out, for this worker's own Job, read from this
+        process's environment now; or the refusal. Only names and codes are logged."""
+        try:
+            key = request.job.key
+            if key.scope != registration.scope or key.target_id != registration.target_id:
+                raise ValidationError("worker_binding_mismatch", "Request does not belong to this worker")
+            if request.name not in self.credentials:
+                raise CapabilityError(
+                    "credential_not_served", f"This host gives workers no credential {request.name}"
+                )
+            value = os.environ.get(request.name, "")
+            if not value:
+                raise ProviderError("credential_unset", f"{request.name} is not set on the host")
+            reply = CredentialReply(request_id=request.request_id, value=value)
+        except KhaiError as error:
+            _LOGGER.info(
+                "Refused credential %s to worker %s (error=%s)",
+                request.name,
+                registration.worker_id,
+                error.code,
+            )
+            return CredentialReply(request_id=request.request_id, error=error.info)
+        execution = key.execution
+        _LOGGER.info(
+            "Gave credential %s to worker %s for Job %s/%s/%s/%s",
+            request.name,
+            registration.worker_id,
+            execution.plan_id,
+            execution.project_id,
+            execution.run_id,
+            execution.job_id,
+        )
+        return reply
 
     async def _call(self, worker_id: str, request: WorkerRequest) -> WorkerReply:
         message = rpc_request("worker." + request.action.value, request.to_dict(), request.request_id)
@@ -839,7 +951,7 @@ class WorkerConnection:
 
     A connection first registers with one request and its reply. Then an Rx task reads and
     routes every host message, while a Tx task, the channel's only writer, sends what the other
-    tasks queue: command replies and refusals, heartbeats and object URL requests.
+    tasks queue: command replies and refusals, heartbeats, object URL and credential requests.
     """
 
     def __init__(
@@ -891,10 +1003,12 @@ class WorkerConnection:
         self.telemetry = TelemetryRecorder(telemetry_store, registration.scope, registration.worker_id)
         self._telemetry_waiters: dict[str, asyncio.Future] = {}
         self._commands: dict[str, asyncio.Task] = {}
-        # Set while a registered connection is served; object URL requests wait for it.
+        # Set while a registered connection is served; object URL and credential requests wait for it.
         self._serving = asyncio.Event()
         self._uplink: _Uplink | None = None
-        self._object_url_waiters: dict[str, asyncio.Future] = {}
+        # The object URL and credential requests waiting for the host's answer, by request id: the
+        # future the answer settles and the request's method (``_HOST_REQUESTS``).
+        self._host_waiters: dict[str, tuple[asyncio.Future, str]] = {}
         self._running = False
         self._healthy_connection = False
         self._registered = False
@@ -936,54 +1050,82 @@ class WorkerConnection:
         """
         if not isinstance(request, ObjectUrlRequest):
             raise ValidationError("invalid_object_url_request", "Expected an ObjectUrlRequest")
+        return await self._ask_host(OBJECT_URL_METHOD, request, wait_seconds, _object_url_unavailable)
+
+    async def resolve_credential(
+        self, request: CredentialRequest, *, wait_seconds: float = DEFAULT_CREDENTIAL_WAIT_SECONDS
+    ) -> CredentialReply:
+        """Ask the host for the value of a credential of the Job this worker starts, waiting up to
+        ``wait_seconds`` for an answer.
+
+        It waits and retries as ``resolve_object_url`` does, since reading a value has no side
+        effect. A refusal is a reply carrying ``error``. Raises ``credential_unavailable``
+        (retryable) when no answer arrives in time. The value is never logged.
+        """
+        if not isinstance(request, CredentialRequest):
+            raise ValidationError("invalid_credential_request", "Expected a CredentialRequest")
+        return await self._ask_host(CREDENTIAL_METHOD, request, wait_seconds, _credential_unavailable)
+
+    async def _ask_host(
+        self,
+        method: str,
+        request: ObjectUrlRequest | CredentialRequest,
+        wait_seconds: float,
+        unavailable: Callable[[], ProviderError],
+    ) -> Any:
+        """Send ``request`` with ``method`` on the registered connection and return the host's reply,
+        asking again on the next connection when one is lost; ``unavailable()`` after ``wait_seconds``."""
         validate_timeout(wait_seconds)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_seconds
         while (remaining := deadline - loop.time()) > 0:
             try:
-                return await asyncio.wait_for(self._object_url_attempt(request), remaining)
+                return await asyncio.wait_for(self._host_attempt(method, request), remaining)
             except asyncio.TimeoutError:
                 break
             except (ConnectionError, OSError, RequestNotSentError):
                 continue
-        raise _object_url_unavailable()
+        raise unavailable()
 
-    async def _object_url_attempt(self, request: ObjectUrlRequest) -> ObjectUrlReply:
+    async def _host_attempt(self, method: str, request: ObjectUrlRequest | CredentialRequest) -> Any:
         await self._serving.wait()
         uplink = self._uplink
         if uplink is None or not uplink.open:
             raise ConnectionError("Host connection is not available")
-        if request.request_id in self._object_url_waiters:
-            raise ConflictError("duplicate_object_url_request", "Object URL request is already pending")
+        _, code, label = _HOST_REQUESTS[method]
+        if request.request_id in self._host_waiters:
+            raise ConflictError(f"duplicate_{code}_request", f"The {label} request is already pending")
         answer = asyncio.get_running_loop().create_future()
-        self._object_url_waiters[request.request_id] = answer
+        self._host_waiters[request.request_id] = (answer, method)
         try:
-            uplink.send(rpc_request(OBJECT_URL_METHOD, request.to_dict(), request.request_id))
+            uplink.send(rpc_request(method, request.to_dict(), request.request_id))
             return await answer
         finally:
-            if self._object_url_waiters.get(request.request_id) is answer:
-                del self._object_url_waiters[request.request_id]
+            if self._host_waiters.get(request.request_id, (None,))[0] is answer:
+                del self._host_waiters[request.request_id]
             if not answer.done():
                 answer.cancel()
 
-    def _settle_object_url(self, message: RpcMessage) -> None:
-        """Deliver the host's answer to its waiting request; a malformed one closes the channel."""
-        answer = self._object_url_waiters.pop(message.id)
+    def _settle_host_reply(self, message: RpcMessage) -> None:
+        """Deliver the host's answer to its waiting object URL or credential request; a malformed one
+        closes the channel."""
+        answer, method = self._host_waiters.pop(message.id)
+        reply_type, code, label = _HOST_REQUESTS[method]
         if "error" in message.value:
             answer.set_exception(
                 ProviderError(
-                    "object_url_rejected",
-                    "Host rejected the object URL request",
+                    f"{code}_rejected",
+                    f"Host rejected the {label} request",
                     details={"rpc_code": message.value["error"]["code"]},
                 )
             )
             return
         try:
-            reply = ObjectUrlReply.from_dict(message.value.get("result"))
+            reply = reply_type.from_dict(message.value.get("result"))
             if reply.request_id != message.id:
-                raise ValidationError("object_url_reply_mismatch", "Reply identity differs from request")
+                raise ValidationError(f"{code}_reply_mismatch", "Reply identity differs from request")
         except KhaiError:
-            answer.set_exception(ConnectionError("Host sent a malformed object URL reply"))
+            answer.set_exception(ConnectionError(f"Host sent a malformed {label} reply"))
             raise
         answer.set_result(reply)
 
@@ -1018,10 +1160,10 @@ class WorkerConnection:
     def _end_serving(self) -> None:
         self._serving.clear()
         self._uplink = None
-        for answer in self._object_url_waiters.values():
+        for answer, _ in self._host_waiters.values():
             if not answer.done():
                 answer.set_exception(ConnectionError("Host connection closed"))
-        self._object_url_waiters.clear()
+        self._host_waiters.clear()
         for answer in self._telemetry_waiters.values():
             if not answer.done():
                 answer.set_exception(ConnectionError("Host connection closed"))
@@ -1296,8 +1438,8 @@ class WorkerConnection:
                 if message.method is None:
                     if isinstance(message.id, str) and message.id.startswith("telemetry:"):
                         self._settle_telemetry(message)
-                    elif message.id in self._object_url_waiters:
-                        self._settle_object_url(message)
+                    elif message.id in self._host_waiters:
+                        self._settle_host_reply(message)
                     else:
                         acknowledge_heartbeat(message)
                 elif message.id is None:

@@ -43,7 +43,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -222,7 +222,15 @@ class GearSite:
     images, which one each operation uses, the Job folders and journals under its ``root``);
     ``paths``: the stores' container mounts and host-to-container rewrite; ``gpus``: the GPUs the
     Jobs can use (None: not configured); ``model_store``: the site's injected models store;
-    ``sharing``: how the worker gets the site's files (``open`` decides).
+    ``sharing``: how the worker gets the site's files (``open`` decides); ``credentials``: the
+    secrets the gateway gives the worker for a Job, by the environment variable that holds each,
+    with the endpoint (base URL) each may be sent to: the gateway's LLM API key.
+
+    A Job whose method params name one of ``credentials`` as their ``api_key_env``
+    (``gap_analysis.astra_attribute``) declares it (``ContainerSpec.credentials``): the worker asks
+    the gateway for its value when the operation starts and puts it only in that operation's
+    environment. A method that would send it to another ``base_url`` is refused
+    (``credential_endpoint_mismatch``), so a plan cannot send the key elsewhere.
 
     Each time a session starts or resumes its plan Project on the worker, ``preflight`` checks the
     worker afresh (each image's registry login, the GPUs, the free space of its disk, how it gets the
@@ -260,6 +268,7 @@ class GearSite:
     model_store: Any = None
     sharing: str = SHARE_BY_MOUNTS
     telemetry: TelemetryRecorder | None = None
+    credentials: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def providers(self) -> WorkspaceProviders:
@@ -928,6 +937,7 @@ class GearSite:
         the run's cancel, checked meanwhile)."""
         if self.compute.call(lambda controller: self._find(controller, request)) is not None:
             return
+        credentials = self._credentials(request)
         site = replace(self, sharing=self._decided(self._worker(), request["plan_id"], request["project_id"]))
         folder = site.folder(request)
         (folder / OUTPUTS_DIR).mkdir(parents=True, exist_ok=True)
@@ -944,7 +954,12 @@ class GearSite:
             project, job = site._specs(controller, request, argv)
             return controller.start_job(
                 project,
-                replace(job, pre_transfers=pre, post_transfers=post),
+                replace(
+                    job,
+                    container=replace(job.container, credentials=credentials),
+                    pre_transfers=pre,
+                    post_transfers=post,
+                ),
                 ready_seconds=timings.project_ready_seconds,
                 submit_seconds=timings.submit_seconds,
                 poll_seconds=timings.poll_seconds,
@@ -1011,6 +1026,28 @@ class GearSite:
             size_bytes=(folder / JOB_FILE).stat().st_size,
         )
         return (download,), (ObjectTransfer(direction=TransferDirection.UPLOAD, url=archive),)
+
+    def _credentials(self, request: Mapping[str, Any]) -> tuple[str, ...]:
+        """The credentials the Job's operation gets: each of ``credentials`` that one of the methods
+        it runs (its ``options.methods``) names as ``api_key_env``. ``credential_endpoint_mismatch``
+        when such a method's ``base_url`` is not the endpoint that credential may be sent to."""
+        options = (request.get("payload") or {}).get("options") or {}
+        named = set()
+        for module, method in sorted((options.get("methods") or {}).items()):
+            params = method.get("params") or {}
+            name = params.get("api_key_env")
+            if name not in self.credentials:
+                continue
+            endpoint, base_url = self.credentials[name], str(params.get("base_url", ""))
+            if base_url.rstrip("/") != endpoint.rstrip("/"):
+                raise ValidationError(
+                    "credential_endpoint_mismatch",
+                    f"{module}.{method.get('name')} would send {name} to {base_url}; the gateway sends"
+                    f" it only to {endpoint}",
+                    {"credential": name, "base_url": base_url, "endpoint": endpoint},
+                )
+            named.add(name)
+        return tuple(sorted(named))
 
     def _project_of(self, request: Mapping[str, Any]) -> ProjectSpec:
         """The Job's base Project (its image's container)."""

@@ -3,6 +3,8 @@
 
 """Container Job identities and evidence remain strict, immutable and transport-neutral."""
 
+import hashlib
+import json
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
@@ -450,3 +452,37 @@ def test_container_options_are_finite_immutable_and_part_of_request_identity(spe
 def test_container_options_reject_non_json_and_invalid_names(spec, options):
     with pytest.raises(ValidationError):
         replace(spec.container, docker_options=options)
+
+
+def test_credentials_name_variables_and_join_the_identity_only_when_declared(spec):
+    with_key = replace(spec, container=replace(spec.container, credentials=("KHAI_LLM_API_KEY",)))
+    assert with_key.container.credentials == ("KHAI_LLM_API_KEY",)
+    assert JobSpec.from_dict(with_key.to_dict()) == with_key
+    assert job_spec_digest(with_key) != job_spec_digest(spec)
+    # A Job without credentials keeps the digest it had before the field existed.
+    payload = spec.to_dict()
+    for name in ("pre_transfers", "post_transfers"):
+        del payload[name]
+    del payload["container"]["data_dir_mount"], payload["container"]["credentials"]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    assert job_spec_digest(spec) == hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    # A record written before the field existed reads with no credentials.
+    older = spec.to_dict()
+    del older["container"]["credentials"]
+    assert JobSpec.from_dict(older).container.credentials == ()
+
+
+@pytest.mark.parametrize(
+    "credentials,environment",
+    [
+        (("1KEY",), {}),
+        (("KEY-NAME",), {}),
+        (("KEY", "KEY"), {}),
+        (("KEY",), {"KEY": "a value given in the request"}),
+    ],
+)
+def test_credentials_are_distinct_names_never_given_a_value_in_the_request(spec, credentials, environment):
+    with pytest.raises(ValidationError) as error:
+        replace(spec.container, credentials=credentials, environment=environment)
+    assert error.value.code == "invalid_job_credentials"
+    assert "a value given in the request" not in str(error.value.info.to_dict())

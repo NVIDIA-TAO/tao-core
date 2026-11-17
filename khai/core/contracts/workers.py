@@ -13,8 +13,10 @@ asks whether the worker sees the folders a Project would mount as the host does.
 added the readiness check (``CHECK_READINESS``): whether the worker could run a Project's container
 now (its Docker holds the image, or can pull it with the registry login it has; the NVIDIA driver,
 the GPUs the container asks for and the NVIDIA Container Toolkit), and the free space of the disk
-holding its state. Every field is always serialized, so peers of different versions reject each
-other's messages; upgrade the host and its workers together.
+holding its state. Schema version 5 added a Job's credentials (``ContainerSpec.credentials``): the
+worker asks its host for their values when it starts the Job's operation. Every field is always
+serialized, so peers of different versions reject each other's messages; upgrade the host and its
+workers together.
 """
 
 from collections.abc import Mapping
@@ -36,7 +38,7 @@ from khai.core.contracts.jobs import (
 from khai.core.errors import ErrorInfo, ValidationError
 from khai.core.validation import require_non_empty
 
-WORKER_MESSAGE_VERSION = 4
+WORKER_MESSAGE_VERSION = 5
 MAX_REQUEST_ID_CHARS = 256
 # The mount check: the host writes a random token into this file of each folder it would mount, and
 # the worker returns what it reads there (at most MAX_MOUNT_TOKEN_CHARS characters).
