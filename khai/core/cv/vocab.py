@@ -220,6 +220,7 @@ class Method(Name):
     """
 
     TASK_METRICS = "task_metrics"  # gap_analysis
+    ASTRA_ATTRIBUTE = "astra_attribute"  # gap_analysis: attribute-group failures verified by a VLM (Astra)
     KNN_EMBEDDING = "knn_embedding"  # mining
     HYBRID_MINING = "hybrid_mining"  # failure retrieval and uncertainty exploration
     MODEL_PSEUDO_LABEL = "model_pseudo_label"  # auto_labeling

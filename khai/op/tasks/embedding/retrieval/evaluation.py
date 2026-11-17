@@ -25,6 +25,7 @@ TASK_PROFILE = task_profile_of(__name__)   # khai.core catalog: tasks/embedding/
 DEFAULT_ROLE = TASK_PROFILE.protocol_params["default_role"]   # a row without a role is a query and a gallery item
 GALLERY_ROLES = TASK_PROFILE.protocol_params["gallery_roles"]
 RECALL_DEPTH = TASK_PROFILE.protocol_params["recall_depth"]   # recall_at_5: a relevant item among this many nearest neighbours
+TRACE_DEPTH = "trace_depth"   # scoring option: how many ranked ids per query the measurement also carries (0: none)
 
 
 def _role(row: Record) -> str:
@@ -93,6 +94,7 @@ class _Gallery:
     vectors: np.ndarray
     members: list[int]
     metadata: "_Metadata | None" = None
+    trace_depth: int = 0
 
     def relevant_to(self, query: int, candidates: list[int]) -> set[int]:
         """The candidates relevant to ``query``: by PAS metadata when the query row carries it and the gallery does,
@@ -106,7 +108,9 @@ class _Gallery:
 
     def measure(self, query: int) -> dict[str, Any]:
         """One query's cosine ranking of the gallery (itself excluded): AP, recall at 1 and 5, the margin and the
-        nearest identity; ``evaluable`` is False for a gallery-only row or a query without a relevant item.
+        nearest identity; ``evaluable`` is False for a gallery-only row or a query without a relevant item. With
+        ``trace_depth`` it also names the ranking: ``top_ids`` (the nearest gallery items, nearest first) and ``gt_ids``
+        (the relevant items, in ranking order, so ``gt_ids[0]`` is the best-ranked correct answer).
         """
         row = self.rows[query]
         base = {"sample_id": self.ids[query], "identity": str(row["identity"])}
@@ -120,9 +124,13 @@ class _Gallery:
         ap = sum(sum(hits[:k + 1]) / (k + 1) for k, hit in enumerate(hits) if hit) / len(relevant)
         positives = [s for s, j in ranked if j in relevant]
         negatives = [s for s, j in ranked if j not in relevant]
-        return {**base, "evaluable": True, "average_precision": ap, "recall_at_1": bool(hits[0]),
-                "recall_at_5": any(hits[:RECALL_DEPTH]), "margin": max(positives) - max(negatives) if negatives else None,
-                "nearest_identity": str(self.rows[ranked[0][1]]["identity"])}
+        measurement = {**base, "evaluable": True, "average_precision": ap, "recall_at_1": bool(hits[0]),
+                       "recall_at_5": any(hits[:RECALL_DEPTH]), "margin": max(positives) - max(negatives) if negatives else None,
+                       "nearest_identity": str(self.rows[ranked[0][1]]["identity"])}
+        if self.trace_depth:
+            measurement["top_ids"] = [self.ids[j] for _, j in ranked[:self.trace_depth]]
+            measurement["gt_ids"] = [self.ids[j] for _, j in ranked if j in relevant][:self.trace_depth]
+        return measurement
 
 
 class RetrievalTask(Task):
@@ -141,7 +149,8 @@ class RetrievalTask(Task):
         if len(set(ids)) != len(ids):
             raise ValueError("Retrieval needs unique sample ids")
         members = [i for i, row in enumerate(rows) if _role(row) in GALLERY_ROLES]
-        gallery = _Gallery(rows, ids, _unit_embeddings(predictions), members, _Metadata.of(rows, members))
+        depth = self.options(context.options)[TRACE_DEPTH]
+        gallery = _Gallery(rows, ids, _unit_embeddings(predictions), members, _Metadata.of(rows, members), depth)
         return [gallery.measure(i) for i in range(len(rows))]
 
     def metrics(self, measurements: Sequence[Record], context: ScoringContext = ScoringContext()) -> dict[str, float]:

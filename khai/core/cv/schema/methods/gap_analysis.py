@@ -4,9 +4,11 @@
 (shapes only; values: defaults.py ``methods.gap_analysis``).
 """
 
+from typing import Literal
+
 from pydantic import Field
 
-from khai.core.cv.schema.common import Document, Positive
+from khai.core.cv.schema.common import Count, Document, Fraction, NonNegativeFloat, Positive, PositiveFloat, Text
 from khai.core.cv.vocab import Method
 
 
@@ -17,4 +19,31 @@ class TaskMetrics(Document):
     hardness_threshold: float = Field(ge=0)  # a sample is bad when its hardness exceeds this
 
 
-PARAMS = {Method.TASK_METRICS: TaskMetrics}
+class AstraAttribute(Document):
+    """Attribute-group failures (a query asks for ``attribute=value`` and its top-1 image lacks it), ranked by impact and
+    verified by a VLM (Astra) on sampled failures, so metadata noise does not rank as a failure."""
+
+    selection: Literal["budget", "topk"]  # budget: rank by excess violations, fill target_rows; topk: the weak_group_count highest violation rates
+    minimum_support: Positive  # smallest group reported (queries asking for it)
+    weak_group_count: Positive  # groups kept by the topk selection (and the minimum candidate depth)
+    target_rows: Positive  # budget selection: sample ids reported across all weak groups
+    rows_per_group: Positive  # sample ids reported per weak group
+    candidate_groups: Positive  # budget selection: groups sent to verification
+    samples_per_group: Positive  # failed queries the VLM checks per candidate group
+    min_confirm: Fraction  # budget selection: drop a group whose (shrunk) confirmation rate is below this
+    prior_strength: NonNegativeFloat  # shrinkage of a group's confirmation rate towards the global rate (pseudo-counts)
+    attribute_prior_strength: NonNegativeFloat  # >0: shrink towards the group's attribute rate instead
+    max_groups_per_attribute: Count  # weak groups per attribute name (0: no cap)
+    excluded_attributes: list[Text]  # attribute names never reported
+    verify: bool  # false: metadata only, no VLM call (confirmation rate 1)
+    max_calls: Positive  # VLM calls per analysis
+    workers: Positive  # parallel VLM calls
+    model: Text  # VLM model name
+    base_url: Text  # OpenAI Responses API endpoint
+    api_key_env: Text  # name of the environment variable holding the API key (the key itself never enters a Job)
+    max_output_tokens: Positive
+    timeout_s: PositiveFloat  # per VLM request
+    image_side: Positive  # longest image side sent to the VLM (pixels)
+
+
+PARAMS = {Method.TASK_METRICS: TaskMetrics, Method.ASTRA_ATTRIBUTE: AstraAttribute}
