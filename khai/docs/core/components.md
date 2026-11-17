@@ -88,7 +88,7 @@ Additional implemented modules:
   `checkpoint`. `cv/schema/methods/quantize.py` holds the PTQ params (calibration algorithm, exclusions,
   mixed-precision layers); `methods/compile.py` the TensorRT build (workspace, optimization level, batch
   range, hardware compatibility, timing cache, strict precision); `methods/measure.py` `local_gpu`,
-  `trt_latency` and `trt_accuracy`.
+  `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`.
 - `cv/workflows/`: workflow YAML, `data/steps.yaml`, step types and workflow validation;
   no orchestration or model-selection metadata. `model_gear/quantize.yaml` is the Model Gear up to ONNX without a
   deployment target: baseline, accuracy-only fit ladder (`actions`, `max_drop`, `gate_metrics`,

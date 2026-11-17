@@ -4,7 +4,7 @@
 values: defaults.py ``methods.measure``).
 """
 
-from khai.core.cv.schema.common import Document, Positive
+from khai.core.cv.schema.common import Document, Identifier, Positive
 from khai.core.cv.vocab import Method
 
 
@@ -18,13 +18,15 @@ class LocalGpu(Document):
 class TrtLatency(Document):
     """Timing a TensorRT engine on the deploy worker's GPU: untimed warm-up runs, then timed runs (CUDA
     events) at ``batch``; ``use_samples`` feeds samples of the request's dataset instead of inputs of the
-    engine's shapes and types.
+    engine's shapes and types. ``combine`` says which timed graphs the reported numbers are: ``sum``, all of
+    them added (one batch through every graph), or one graph's name (e.g. ``vision``), that graph's only.
     """
 
     warmup_runs: Positive  # untimed runs first
     timed_runs: Positive  # runs timed: median, p95, throughput
     batch: Positive
     use_samples: bool
+    combine: Identifier = "sum"  # "sum" or the name of one timed graph
 
 
 class TrtAccuracy(Document):
