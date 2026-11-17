@@ -37,6 +37,16 @@ metrics:
   bounds: [0, 1]
 protocol: khai-retrieval-cosine-map.v1
 protocol_params: {default_role: both, gallery_roles: [gallery, both], recall_depth: 5}
+options_schema:
+  type: object
+  additionalProperties: false
+  properties:
+    trace_depth:
+      type: integer
+      minimum: 0
+      default: 0
+      description: 'Per evaluable query, also report top_ids (the nearest gallery items) and gt_ids (the relevant items), both
+        in ranking order and at most this many each. 0: report neither; the measurement is unchanged.'
 gap_analysis:
   failure_kinds: [retrieval.miss_at_1, retrieval.low_ap]
   version: 1.1.0
