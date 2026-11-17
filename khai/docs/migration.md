@@ -15,7 +15,7 @@ TAO gear repositories. The code was moved and renamed; behaviour is unchanged.
 | Folder | Holds | From |
 |---|---|---|
 | `khai/core/cv/` | CV contracts, names, the configuration declaration (`ConfigSpec`) and its loaders, task profiles, the workflow and step loaders | khai-core `src/khai_core/cv/` |
-| `khai/harness/cv/` | Agent-side CV code: planning, the loop, the gear session, the workflow engine, the common step builders | khai-harness `src/khai_harness/cv/` |
+| `khai/harness/cv/` | Agent-side CV code: planning, the loop, the gear session, the workflow engine, the common step builders and every gear's rules (`runner/gears/`: `data_gear`, `hpo_gear`, `model_gear` with its deployment steps) | khai-harness `src/khai_harness/cv/`; the gear rules back from tao-data-services, tao-automl, tao-pytorch and tao-deploy |
 | `khai/op/` | The op service behind `khai-op`: the Job runner, the model interface, and each task's dataset format and scorer | khai-cv `src/khai_cv/core/`, `loader.py`, `tasks/` |
 | `khai/tests/core/`, `khai/tests/harness/cv/`, `khai/tests/op/` | The tests of the three folders; they need no gear package | the same repositories' tests |
 | `khai/tests/system/` | Tests that need every gear package installed and run real Jobs | khai-harness and khai-cv tests |
@@ -25,13 +25,21 @@ TAO gear repositories. The code was moved and renamed; behaviour is unchanged.
 
 | Code | Repository and folder |
 |---|---|
-| Model configurations, their catalog entries and building blocks; model packs, trainers, distillation, NAS, quantization, measurement; the model gear's steps and decisions | tao-pytorch, `khai_pytorch/` |
-| Data methods, dataset importers, mining, gap analysis, dataset services; the data gear's steps and decisions | tao-data-services, `khai_data_services/` |
-| The compile method and the deployment steps of the model gear | tao-deploy, `khai_deploy/` |
-| The HPO gear's search (sampler, proposer, step) | tao-automl, `khai_automl/` |
+| Model configurations (except siglip2-pas), their catalog entries and building blocks; model packs, trainers, distillation, NAS, quantization, measurement of the PyTorch model (`measure.local_gpu`) | tao-pytorch, `khai_pytorch/` |
+| Data methods, dataset importers, mining, gap analysis, dataset services | tao-data-services, `khai_data_services/` |
+| The compile method and the engine measure methods (`measure.trt_latency`, the default, and `measure.trt_accuracy`) | tao-deploy, `khai_deploy/` |
 
-A gear repository is found through the entry-point groups `khai.gears`, `khai.stacks` and
-`khai.config`; nothing here imports one.
+A gear repository holds operations only and is found through the `khai.stacks` entry-point group
+(in the operation containers); nothing here imports one. The gear rules moved back: every gear's
+steps and decisions (the data gear's, the HPO gear's search, the model gear's compression and
+deployment steps) are `khai.harness.cv.runner.gears`, and no `khai.gears` entry point is read, so
+the host plans, builds and dispatches every workflow with khai alone.
+
+The model configurations are moving back: `siglip2-pas` (its catalog entry, typed defaults and
+recipe) is khai's own built-in model in `khai/core/cv/config/models/`, beside a copy of
+tao-pytorch's `siglip2` (its sections, catalog entry and recipe; not enabled) and the `common/`
+building blocks it extends, and khai no longer reads the `khai.config` entry point tao-pytorch
+published. tao-pytorch's other model configurations are not declared until they move here.
 
 ## Names
 

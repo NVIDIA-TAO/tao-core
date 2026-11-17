@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The khai.cv settings (KHAI_CV_*) and the plan runtime settings (KHAI_PLAN_*), children of AppConfig."""
+"""The khai.cv settings (KHAI_WORK_DIR, KHAI_CV_*) and the plan runtime settings (KHAI_PLAN_*),
+children of AppConfig."""
 
 import math
 from collections.abc import Mapping
@@ -21,6 +22,9 @@ from khai.harness.agents.khai_cv_tool import (
 
 DEFAULT_PLAN_POLL_SECONDS = 5.0
 DEFAULT_MAX_EXECUTING_PLANS = 1
+# The khai-cv config built into khai.apps: the gear images and which operation runs in which. Its
+# relative paths (site.json, the loop database, the gear folders) resolve against KHAI_WORK_DIR.
+BUILTIN_CV_CONFIG = Path(__file__).with_name("khai-cv.json")
 
 
 @dataclass(frozen=True)
@@ -54,10 +58,13 @@ def plan_runtime_settings(environment: Mapping[str, str]) -> PlanRuntimeSettings
 
 
 def cv_tool_settings(environment: Mapping[str, str]) -> KhaiCvToolSettings | None:
-    """Read KHAI_CV_* variables; return None when KHAI_CV_CONFIG is unset (no CV tools)."""
-    config_path = environment.get("KHAI_CV_CONFIG", "").strip()
-    if not config_path:
+    """Read KHAI_WORK_DIR and the KHAI_CV_* variables into the built-in config's settings; return None
+    when KHAI_WORK_DIR is unset (no CV tools)."""
+    work_dir = environment.get("KHAI_WORK_DIR", "").strip()
+    if not work_dir:
         return None
+    if not Path(work_dir).is_absolute():
+        raise ValidationError("invalid_cv_setting", "KHAI_WORK_DIR must be an absolute path")
     try:
         rounds = int(environment.get("KHAI_CV_MAX_TOOL_ROUNDS", DEFAULT_CV_MAX_TOOL_ROUNDS))
         calls = int(environment.get("KHAI_CV_MAX_TOOL_CALLS", DEFAULT_CV_MAX_TOOL_CALLS))
@@ -79,7 +86,8 @@ def cv_tool_settings(environment: Mapping[str, str]) -> KhaiCvToolSettings | Non
     if not all(math.isfinite(value) for value in timeouts.values()):
         raise ValidationError("invalid_cv_setting", "The KHAI_*_TIMEOUT_SECONDS settings must be finite")
     return KhaiCvToolSettings(
-        config_path=Path(config_path),
+        config_path=BUILTIN_CV_CONFIG,
+        work_dir=Path(work_dir),
         max_tool_rounds=rounds,
         max_tool_calls=calls,
         max_handoffs=handoffs,

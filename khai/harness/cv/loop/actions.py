@@ -316,15 +316,18 @@ def run_action(
     *,
     compute: Any = None,
     model_store: Any = None,
+    base: Path | None = None,
     telemetry: TelemetryRecorder | None = None,
 ) -> Any:
     """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
-    ``model_store``: the composition root's injected providers).
+    ``model_store``: the composition root's injected providers; ``base``: the folder the config's
+    relative paths resolve against, default the config file's own).
 
     Blocks while another action holds the loop lock. Returns the action's result; raises its
     error (``KhaiError``), ``unknown_action`` for a name that is not an action. Each run is logged
     as ``action.run`` with its ids and outcome, never its values.
     """
+
     with observe(
         telemetry,
         "cv.action",
@@ -349,6 +352,7 @@ def run_action(
             result = _run(
                 action,
                 config_path,
+                base,
                 owner,
                 values,
                 compute=compute,
@@ -375,8 +379,15 @@ def run_action(
         return result
 
 
-def _run(action: Action, config_path: Path, owner: str, values: Mapping[str, Any], **providers: Any) -> Any:
-    with service_session(SessionConfig.load(config_path), owner, **providers) as service:
+def _run(
+    action: Action,
+    config_path: Path,
+    base: Path | None,
+    owner: str,
+    values: Mapping[str, Any],
+    **providers: Any,
+) -> Any:
+    with service_session(SessionConfig.load(config_path, base), owner, **providers) as service:
         if action.reconciles:
             service.reconcile()
         result = action.handler(service, values)

@@ -12,10 +12,10 @@ from harness_support import Harness
 from khai.core.cv.config import ConfigSpec, installed
 
 # The default tier declares the tiny fixture models for the harness suites: the catalog-driven
-# registries see the same ids the tests name, without any gear package installed. The declaration
+# registries see the same ids the tests name beside khai's built-in model. The declaration
 # is entered when this conftest is imported — module-level ``site()`` calls in the suites need it
 # at collection time — and dropped when collection ends so the other suites of the same pytest
-# session (the ``khai.config`` declaration tests of ``tests/core``) see the real installed set.
+# session (the declaration tests of ``tests/core``) see the built-in declaration alone.
 # It is entered again around each harness test for the calls made inside test bodies.
 _FIXTURE = ConfigSpec(name="test", models="fixture_models")
 _COLLECTION_MODELS = contextlib.ExitStack()

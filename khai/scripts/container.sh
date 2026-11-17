@@ -10,7 +10,9 @@
 # The container runs the image from scripts/build_image.sh on the host network: the gateway
 # listens on this machine's 127.0.0.1:KHAI_GATEWAY_PORT, for the khai CLI, and the worker
 # listener on KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT, for GPU workers. The
-# databases live in a named volume: replacement and delete preserve their state.
+# databases live in a named volume: replacement and delete preserve their state. KHAI_WORK_DIR, the
+# gateway's working folder, is created (lib/common.sh, prepare_work_dir) and bind-mounted read-write
+# at the same path, with the gateway in the folder's group, so a worker of this machine shares it.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -30,6 +32,7 @@ read_container_settings() {
   load_settings
   CONTAINER_NAME=$(setting KHAI_CONTAINER_NAME)
   GATEWAY_PORT=$(setting KHAI_GATEWAY_PORT)
+  WORK_DIR=${SETTINGS[KHAI_WORK_DIR]:-}
   STATE_VOLUME=${SETTINGS[KHAI_CONTAINER_STATE_VOLUME]:-${CONTAINER_NAME}-state}
   [[ "$STATE_VOLUME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail "invalid KHAI_CONTAINER_STATE_VOLUME"
   # Keep the gateway and knowledge CLI on the same persisted database locations.
@@ -53,7 +56,13 @@ container_exists() {
 }
 
 cmd_run() {
+  local work_arguments=()
   require_image
+  if [ -n "$WORK_DIR" ]; then
+    check_work_dir "$WORK_DIR"
+    prepare_work_dir "$WORK_DIR"
+    work_arguments=(--mount "type=bind,src=$WORK_DIR,dst=$WORK_DIR" --group-add "$(id -g)")
+  fi
   # Refuse to replace a container whose state lived only in its writable layer. An
   # operator must export that state before explicitly deleting the old container.
   if container_exists; then
@@ -71,6 +80,7 @@ cmd_run() {
   write_gateway_env_file "$GATEWAY_ENV_FILE"
   docker run --detach --name "$CONTAINER_NAME" --network host \
     --mount "type=volume,src=$STATE_VOLUME,dst=/var/lib/khai" \
+    "${work_arguments[@]}" \
     --env-file "$GATEWAY_ENV_FILE" "$IMAGE_TAG"
   rm -f "$GATEWAY_ENV_FILE"
   wait_for_gateway "$GATEWAY_PORT"

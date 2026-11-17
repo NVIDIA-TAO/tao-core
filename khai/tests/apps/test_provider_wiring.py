@@ -12,6 +12,7 @@ from unittest import mock
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.scope import AccessScope
+from khai.harness.agents.intake import INTAKE_BASE_PROMPT
 
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.config.app import AppConfig
@@ -86,7 +87,6 @@ class ProviderWiringTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestC
             base_url=f"http://127.0.0.1:{self.server.server_port}/v1",
             api_key_env_var="KHAI_TEST_API_KEY",
             allow_http=True,
-            system_prompt="You are a test agent.",
             **overrides,
         )
         config = AppConfig(
@@ -115,7 +115,7 @@ class ProviderWiringTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestC
         self.assertEqual(request["body"]["max_completion_tokens"], 256)
         roles = [(m["role"], m["content"]) for m in request["body"]["messages"]]
         self.assertEqual([role for role, _ in roles], ["system", "user"])
-        self.assertTrue(roles[0][1].startswith("You are a test agent."))
+        self.assertTrue(roles[0][1].startswith(INTAKE_BASE_PROMPT))
         self.assertIn("Plans are not available yet", roles[0][1])
         self.assertEqual(roles[1][1], "ping")
         reopened = await ApplicationFactory(self.config).open()

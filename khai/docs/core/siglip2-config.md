@@ -3,11 +3,14 @@
 SigLIP2 and SigLIP2/PAS have separate catalog entries. Both use the
 [catalog/config layout](cv-configuration.md): catalog YAML describes selection
 facts, while Python configuration sections and a YAML recipe define execution.
+khai enables only `siglip2-pas` (`BUILT_IN` in `config/spec.py`); `siglip2`'s folder
+holds the sections PAS extends, with its own catalog entry and recipe, and is not
+listed until it is enabled.
 
 | Model ID | Metadata | Configuration |
 | --- | --- | --- |
-| `siglip2` | [catalog entry](../../core/cv/catalog/models/siglip2.yaml) | [base configuration](../../core/cv/config/models/siglip2) |
-| `siglip2-pas` | [catalog entry](../../core/cv/catalog/models/siglip2_pas.yaml) | [PAS configuration](../../core/cv/config/models/siglip2_pas) |
+| `siglip2` (not enabled) | [catalog entry](../../core/cv/config/models/siglip2/catalog.yaml) | [base configuration](../../core/cv/config/models/siglip2) |
+| `siglip2-pas` | [catalog entry](../../core/cv/config/models/siglip2_pas/catalog.yaml) | [PAS configuration](../../core/cv/config/models/siglip2_pas) |
 
 `siglip2/default_config.py` defines typed experiment sections inherited from
 `common/common_config.py`. `siglip2_pas/default_config.py` inherits those sections

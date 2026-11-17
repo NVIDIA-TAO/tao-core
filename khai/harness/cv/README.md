@@ -31,7 +31,7 @@ models = CvModelCatalog(context).summaries(completion.request["task"][0])
 
 A gear session stages the request's data (`runner.staging`: `stage_datasets`, then `check_datasets` and `check_experiment`) and runs one plan revision (`runner.run_spec.run_revision`) with every Job going through ComputeController (`runner/operations.py`, on the session's `GearSite` over the gateway's injected `RegisteredCompute`: the containers of every image are opened when the session starts) (a Job that fails reports the controller's error and the last lines of its log, secret-looking values masked; a staging Job that crashed is reported as such, not as a layout problem). A deployment measurement taken on another device than the deployment's (`target.estimated`) does not become the run's `system` metrics, so the deployment guards stay unjudged (`runner.results.deployment_measurement`). The unit of work is Plan revision → Run → Job; the compute Projects a revision's Jobs run in are one container per revision (`execution_project_id`) and image, plus one for its sealed final benchmark.
 
-A revision runs one of three gears — `data_gear`, `model_gear`, `hpo_gear` (declared, not built yet) — and in-gear decision points (`check`, `route`) are answered by the run's answerer: the spec's `decisions.answerer` is the agent by default (a step's `ask` request parks on a `decision_requested` event and waits, the coded rule's verdict going only as its recommendation); `policy` answers with the rule directly, for tests and offline runs. The router is registered with the routing kind's request plus `ask` (`router_schemas`). An unanswered decision stops the run with `decision_unanswered` at its `decision_deadline` (`runner.engine.decision_timeout_s`); `Runner.pending_decision` is what a gear session reports so the scheduler can wake the gear agent. Between gears the CV agent decides.
+A revision runs one of three gears — `data_gear`, `model_gear`, `hpo_gear` (each one's rules built in under `runner/gears/`) — and in-gear decision points (`check`, `route`) are answered by the run's answerer: the spec's `decisions.answerer` is the agent by default (a step's `ask` request parks on a `decision_requested` event and waits, the coded rule's verdict going only as its recommendation); `policy` answers with the rule directly, for tests and offline runs. The router is registered with the routing kind's request plus `ask` (`router_schemas`). An unanswered decision stops the run with `decision_unanswered` at its `decision_deadline` (`runner.engine.decision_timeout_s`); `Runner.pending_decision` is what a gear session reports so the scheduler can wake the gear agent. Between gears the CV agent decides.
 
 ## Layout
 
@@ -53,6 +53,8 @@ runner/         one gear session (one gear's run of one teacher); every Job thro
                 staging.py               the request's data staged and checked
                 run_spec.py  check.py   a revision's run spec → step graph → run; the image check
                 workflows/  steps/  decisions/  engine/    by role, then by gear
+                gears/      every gear's step builders and coded decisions, built in:
+                            common, data_gear, hpo_gear, model_gear (+ deploy.py)
                 operations.py            the Job client
                 selections.py            every iteration's mined samples joined for training
                 mining.py                the site's mining method (neighbour selector or the model's hybrid mine)

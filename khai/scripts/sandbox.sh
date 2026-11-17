@@ -12,11 +12,13 @@
 # the listener binds 0.0.0.0, because the forward is its only way in and a host address such as
 # 10.0.0.5 does not exist there.
 #
-# KHAI_SANDBOX_MOUNTS (optional): comma-separated absolute host folders bind-mounted into the
-# sandbox at the same path (append :ro for read-only), for gear-session Jobs on a worker of this machine, where
-# the gateway and the worker must see the same folders. It needs the OpenShell gateway to allow
-# host bind mounts (README, "Gear-session Jobs under OpenShell") and the sandbox policy to allow
-# the folders.
+# KHAI_WORK_DIR, the gateway's working folder, is created (lib/common.sh, prepare_work_dir) and
+# bind-mounted read-write into the sandbox at the same path, so the gateway and a worker of this
+# machine see the same files. The sandbox gets the policy file with that folder added to its
+# writable paths and the folder's group as the gateway's group (a temporary copy; the file itself
+# is not changed). KHAI_SANDBOX_MOUNTS (optional): more comma-separated absolute host folders mounted
+# at the same path (append :ro for read-only); the policy must allow them. Host folders need the
+# OpenShell gateway to allow host bind mounts (README, "Gear-session Jobs under OpenShell").
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -39,6 +41,7 @@ read_sandbox_settings() {
   GATEWAY_PORT=$(setting KHAI_GATEWAY_PORT)
   LISTENER_ADDRESS=$(setting KHAI_WORKER_LISTENER_ADDRESS)
   LISTENER_PORT=$(setting KHAI_WORKER_LISTENER_PORT)
+  WORK_DIR=${SETTINGS[KHAI_WORK_DIR]:-}
 }
 
 sandbox_exists() {
@@ -70,11 +73,14 @@ delete_sandbox() {
   openshell sandbox delete "$SANDBOX_NAME"
 }
 
-# mount_args ARRAY: append --driver-config-json binding each KHAI_SANDBOX_MOUNTS folder at its
-# own path; nothing when the setting is empty.
+# mount_args ARRAY: append --driver-config-json binding the working folder (read-write) and each
+# KHAI_SANDBOX_MOUNTS folder at its own path; nothing when there are none.
 mount_args() {
   local -n arguments=$1
   local entry path read_only mounts="" entries=()
+  if [ -n "$WORK_DIR" ]; then
+    mounts="{\"type\":\"bind\",\"source\":\"$WORK_DIR\",\"target\":\"$WORK_DIR\",\"read_only\":false}"
+  fi
   IFS=, read -r -a entries <<<"${SETTINGS[KHAI_SANDBOX_MOUNTS]:-}"
   for entry in "${entries[@]}"; do
     [ -n "$entry" ] || continue
@@ -88,6 +94,7 @@ mount_args() {
     case "$path" in
       *[\"\\]*) fail "KHAI_SANDBOX_MOUNTS: $path contains a quote or backslash" ;;
     esac
+    [ "$path" != "$WORK_DIR" ] || continue  # mounted read-write already
     mounts+="${mounts:+,}{\"type\":\"bind\",\"source\":\"$path\",\"target\":\"$path\",\"read_only\":$read_only}"
   done
   if [ -n "$mounts" ]; then
@@ -96,9 +103,17 @@ mount_args() {
 }
 
 cmd_create() {
-  local env_arguments=() mount_arguments=()
+  local env_arguments=() mount_arguments=() policy=$POLICY_FILE
   require_image
   [ -f "$POLICY_FILE" ] || fail "policy file $POLICY_FILE not found"
+  if [ -n "$WORK_DIR" ]; then
+    check_work_dir "$WORK_DIR"
+    prepare_work_dir "$WORK_DIR"
+    RENDERED_POLICY=$(mktemp)
+    trap 'rm -f "$RENDERED_POLICY"' EXIT
+    render_policy "$POLICY_FILE" "$RENDERED_POLICY" "$WORK_DIR" "$(id -g)"
+    policy=$RENDERED_POLICY
+  fi
   if sandbox_exists; then
     info "Replacing the existing sandbox $SANDBOX_NAME (its database is lost)."
     delete_sandbox
@@ -109,7 +124,7 @@ cmd_create() {
   openshell sandbox create \
     --name "$SANDBOX_NAME" \
     --from "$IMAGE_TAG" \
-    --policy "$POLICY_FILE" \
+    --policy "$policy" \
     "${mount_arguments[@]}" \
     "${env_arguments[@]}" \
     --detach \

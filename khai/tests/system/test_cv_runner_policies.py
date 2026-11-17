@@ -8,10 +8,10 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from cv_support import recorded_referring_analysis
-from khai_data_services.gear.decisions import FailureRouter, gap_shares, route_failures
-from khai_data_services.gear.steps import routed_kinds
-from khai_pytorch.gear.decisions import register_model_gear
-from khai_pytorch.gear.decisions.ladder import recommend
+from khai.harness.cv.runner.gears.data_gear.decisions import FailureRouter, gap_shares, route_failures
+from khai.harness.cv.runner.gears.data_gear.steps import routed_kinds
+from khai.harness.cv.runner.gears.model_gear.decisions import register_model_gear
+from khai.harness.cv.runner.gears.model_gear.decisions.ladder import recommend
 
 from khai.core.errors import KhaiError
 from khai.core.validation import validate_json

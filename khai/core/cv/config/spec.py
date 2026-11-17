@@ -1,63 +1,57 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The ``khai.config`` declarations: which repository contributes which model configurations.
+"""The configuration declarations: which packages contribute the model configurations.
 
-Each repo that carries configuration defines one ``ConfigSpec`` in its ``config/__init__.py`` and
-publishes it as a ``khai.config`` entry point; ``specs()`` returns the installed declarations in
+khai's own configurations are the only ones read: ``BUILT_IN`` declares
+``khai.core.cv.config.models`` (one folder per model configuration, laid out like tao-pytorch's
+``config/models``) with its sibling ``common`` building blocks, and enables only ``siglip2_pas``:
+``siglip2``'s folder holds the sections PAS extends and is not a model until it is enabled. Other
+repositories' ``khai.config`` entry points are ignored, so an installed gear repository never adds
+models to the catalog. ``specs()`` returns the built-in declaration and any test-installed ones in
 name order. Tests install a declaration for a block through ``installed()``, which resets every
-cache that depends on the declarations (the config loader's and the catalog reader's register
-their resets through ``register_cache_reset``).
+cache that depends on the declarations (the config loader's and the catalog reader's register their
+resets through ``register_cache_reset``).
 """
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
-from importlib.metadata import entry_points
-
-ENTRY_POINT_GROUP = "khai.config"
 
 
 @dataclass(frozen=True)
 class ConfigSpec:
-    """What one repo contributes to the configuration. Defined once, in its ``config/__init__.py``.
+    """One package of model configurations: the built-in one, or one a test installs.
 
-    ``name`` is unique among the installed declarations ("pytorch", "data_services", "deploy");
-    ``models`` is the import name of a package holding one folder per model configuration, or
-    ``None`` when the repo contributes no models.
+    ``name`` is unique among the declarations ("khai" is the built-in one's); ``models`` is the
+    import name of a package holding one folder per model configuration, or ``None`` when the
+    declaration contributes no models; ``enabled`` names the folders that are models, or ``None``
+    for every folder. The config loader and the catalog reader skip a folder that is not enabled;
+    it stays importable, as the base another model extends.
     """
 
     name: str
     models: str | None = None
+    enabled: tuple[str, ...] | None = None
 
+    def enables(self, folder: str) -> bool:
+        """Whether the ``models`` folder named ``folder`` is one of this declaration's models."""
+        return self.enabled is None or folder in self.enabled
+
+
+BUILT_IN = ConfigSpec(name="khai", models="khai.core.cv.config.models", enabled=("siglip2_pas",))
 
 _EXTRA: tuple[ConfigSpec, ...] = ()
 _DEPENDENT_RESETS: list[Callable[[], None]] = []
 
 
 @cache
-def _entry_point_specs() -> tuple[tuple[str, ConfigSpec], ...]:
-    """The ``khai.config`` entry points as ``(origin, spec)`` pairs, loaded once; the origin names
-    the distribution for duplicate-name errors. ``ValueError`` when an entry point is not a
-    ``ConfigSpec``.
-    """
-    loaded = []
-    for entry in entry_points(group=ENTRY_POINT_GROUP):
-        origin = entry.dist.metadata["Name"] if entry.dist is not None else entry.value
-        spec = entry.load()
-        if not isinstance(spec, ConfigSpec):
-            raise ValueError(f"khai.config entry point {entry.name!r} of {origin} is not a ConfigSpec")
-        loaded.append((origin, spec))
-    return tuple(loaded)
-
-
-@cache
 def specs() -> tuple[ConfigSpec, ...]:
-    """The installed declarations in name order: ``khai.config`` entry points and test-installed
-    ones. ``ValueError`` naming both origins when a name repeats.
+    """The declarations in name order: ``BUILT_IN`` and the test-installed ones. ``ValueError``
+    naming both origins when a name repeats.
     """
     declared = [
-        *_entry_point_specs(),
+        ("khai", BUILT_IN),
         *((spec.models or "test-installed", spec) for spec in _EXTRA),
     ]
     by_name: dict[str, ConfigSpec] = {}
@@ -69,7 +63,7 @@ def specs() -> tuple[ConfigSpec, ...]:
     if repeated:
         name = min(repeated)
         first, second = repeated[name][:2]
-        raise ValueError(f"Duplicate khai.config declaration {name!r} from {first} and {second}")
+        raise ValueError(f"Duplicate configuration declaration {name!r} from {first} and {second}")
     return tuple(by_name[name] for name in sorted(by_name))
 
 

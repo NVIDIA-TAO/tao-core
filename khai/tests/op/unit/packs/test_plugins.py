@@ -13,7 +13,7 @@ from unittest import mock
 from khai.core.cv.vocab import Operation
 from khai.op import plugins
 from khai.op.container import describe, operations
-from khai.op.loader import load_entry
+from khai.op.loader import layout_issues, load_entry, model_manifests
 from khai.op.plugins import StackPlugin
 
 
@@ -117,6 +117,63 @@ class PackEntryTests(unittest.TestCase):
                 "ExternalPack")
             self.assertEqual(
                 load_entry(pack, {"entry": "pack.py:Pack", "id": "outside"}).__name__, "Pack")
+
+
+class FamilyLayoutTests(unittest.TestCase):
+    """``layout_issues`` finds a built-in pack's shared parts in its family's folder even when the
+    family's own model is not declared: the built-in ``siglip2-pas`` (family ``siglip2``) keeps only
+    its entry and README, and ``siglip2`` is not a catalog model."""
+
+    SHARED = ("dataloader/", "model/", "utils/", "scripts/train.py", "scripts/evaluate.py",
+              "scripts/inference.py", "scripts/analyze.py", "scripts/enhance.py")
+
+    @classmethod
+    def _family_folder(cls, folder):
+        """A full pack folder (its entry and every shared part) at ``folder``."""
+        folder.mkdir(parents=True)
+        (folder / "pack.py").write_text("")
+        for name in cls.SHARED:
+            part = folder / name.rstrip("/")
+            if name.endswith("/"):
+                part.mkdir()
+                (part / "__init__.py").write_text("")
+            else:
+                part.parent.mkdir(exist_ok=True)
+                part.write_text("")
+
+    def _issues(self, with_family_folder, family=None):
+        """The layout issues of a ``siglip2_pas`` pack folder under a fake plug-in's packs root
+        (``family``: replaces the catalog entry's family)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp).resolve() / "packs"
+            pack = packs / "siglip2_pas"
+            pack.mkdir(parents=True)
+            for name in ("__init__.py", "pack.py", "README.md"):
+                (pack / name).write_text("")
+            if with_family_folder:
+                self._family_folder(packs / "siglip2")
+            self._family_folder(Path(tmp).resolve() / "siglip2")  # outside the packs root
+            fake = StackPlugin(name="fake", operations=frozenset(), packs_root=packs,
+                               register=lambda tables: None)
+            with plugins.installed(fake):
+                manifests = model_manifests()
+                self.assertEqual(manifests["siglip2_pas"]["family"], "siglip2")
+                self.assertNotIn("siglip2", manifests)
+                if family is not None:
+                    manifests["siglip2_pas"]["family"] = family
+                with mock.patch("khai.op.loader.model_manifests", return_value=manifests):
+                    return layout_issues(pack)
+
+    def test_a_builtin_pack_reuses_its_family_folder_that_is_not_a_catalog_model(self):
+        self.assertEqual(self._issues(with_family_folder=True), [])
+
+    def test_without_the_family_folder_the_shared_parts_are_missing(self):
+        issues = self._issues(with_family_folder=False)
+        self.assertEqual([issue.split(" ", 1)[0] for issue in issues], list(self.SHARED))
+
+    def test_family_metadata_cannot_point_outside_the_packs_root(self):
+        issues = self._issues(with_family_folder=True, family="../siglip2")
+        self.assertEqual([issue.split(" ", 1)[0] for issue in issues], list(self.SHARED))
 
 
 if __name__ == "__main__":

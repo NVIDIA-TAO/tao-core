@@ -4,7 +4,10 @@
 
 # Ask for the per-machine gateway settings and write .env from .env.example.
 #
-#   scripts/configure_env.sh openshell|docker
+#   scripts/configure_env.sh openshell|docker [WORK_DIR]
+#
+# WORK_DIR, when given, is the gateway's working folder without asking (onboarding passes the data
+# folder of a GPU worker on this machine).
 #
 # Defaults come from the current .env when there is one, otherwise from .env.example. The new
 # .env keeps the template's order and comments, and lines the template does not have are dropped.
@@ -17,7 +20,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 declare -A TEMPLATE=() CURRENT=() ANSWERS=()
 
 usage() {
-  info "Usage: $0 openshell|docker"
+  info "Usage: $0 openshell|docker [WORK_DIR]"
 }
 
 # The value offered for KEY: the current .env's, else the template's.
@@ -72,6 +75,24 @@ ask_network_settings() {
   if [ "${ANSWERS[KHAI_GATEWAY_PORT]}" = "${ANSWERS[KHAI_WORKER_LISTENER_PORT]}" ]; then
     fail "the gateway and the worker listener need different ports"
   fi
+}
+
+# The gateway's working folder (KHAI_WORK_DIR), shared with the sandbox or container and a worker of
+# this machine; the current value, else $HOME/.khai/working_directory, is the default.
+ask_work_dir() {
+  local answer problem default
+  default=$(default_for KHAI_WORK_DIR)
+  [ -n "$default" ] || default=$(default_work_dir)
+  while true; do
+    ask answer "Gateway working folder on this machine, shared with the gateway and a local worker (KHAI_WORK_DIR)" "$default"
+    [ "$answer" = / ] || answer=${answer%/}
+    problem=$(work_dir_problem "$answer")
+    if [ -z "$problem" ]; then
+      ANSWERS[KHAI_WORK_DIR]=$answer
+      return 0
+    fi
+    warn "$answer is $problem"
+  done
 }
 
 ask_sandbox_settings() {
@@ -132,7 +153,7 @@ write_env() {
 }
 
 main() {
-  if [ $# -ne 1 ] || [[ $1 != openshell && $1 != docker ]]; then
+  if [ $# -lt 1 ] || [ $# -gt 2 ] || [[ $1 != openshell && $1 != docker ]]; then
     usage >&2
     exit 2
   fi
@@ -146,6 +167,13 @@ main() {
 
   ask_model_settings
   ask_network_settings
+  if [ $# -eq 2 ]; then
+    check_work_dir "$2"
+    ANSWERS[KHAI_WORK_DIR]=$2
+    info "Gateway working folder (KHAI_WORK_DIR): $2, the data folder of the GPU worker on this machine."
+  else
+    ask_work_dir
+  fi
   if [ "$1" = openshell ]; then
     ask_sandbox_settings
   fi

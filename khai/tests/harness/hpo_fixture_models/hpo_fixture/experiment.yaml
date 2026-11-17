@@ -1,0 +1,2 @@
+# The fixture recipe over the Python defaults; caller overrides take precedence.
+device: cpu

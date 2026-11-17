@@ -289,7 +289,6 @@ def test_application_factory_connects_documents_without_enabling_cv_or_loading_u
             knowledge=settings,
             llm=LLMSettings(
                 model_name="fake",
-                system_prompt="Answer the user using available evidence.",
                 max_context_tokens=8000,
                 max_output_tokens=100,
                 base_url="https://example.invalid/v1",
@@ -364,7 +363,6 @@ def test_factory_closes_new_rag_store_when_later_composition_fails(tmp_path):
             knowledge=KnowledgeSettings(collections=("docs",)),
             llm=LLMSettings(
                 model_name="fake",
-                system_prompt="Answer the user using available evidence.",
                 max_context_tokens=8000,
                 max_output_tokens=100,
                 base_url="https://example.invalid/v1",
@@ -571,7 +569,6 @@ def test_factory_closes_rag_when_worker_composition_fails_before_chat(tmp_path):
                 model_name="fake",
                 max_context_tokens=8000,
                 max_output_tokens=100,
-                system_prompt="Answer.",
                 base_url="https://example.invalid/v1",
             ),
         )
@@ -622,8 +619,6 @@ def test_gateway_construction_failure_closes_rag_resources(tmp_path):
             ["gateway", "serve"],
             environment={
                 "KHAI_ENV_FILE": str(tmp_path / "missing.env"),
-                "KHAI_GATEWAY_AGENT_NAME": "intake",
-                "KHAI_GATEWAY_AGENT_VERSION": "1",
             },
             stderr=io.StringIO(),
         )

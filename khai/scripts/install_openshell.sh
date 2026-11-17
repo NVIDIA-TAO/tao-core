@@ -27,7 +27,6 @@ OPENSHELL_VERSION=${OPENSHELL_VERSION:-v0.1.6}
 # SHA-256 of install.sh at the tag above.
 OPENSHELL_INSTALLER_SHA256=${OPENSHELL_INSTALLER_SHA256:-04c1a437d4a4fc11930d75a336fc4f52bf0c95251e8469c306e407e203769ae7}
 INSTALLER_URL="https://raw.githubusercontent.com/NVIDIA/OpenShell/${OPENSHELL_VERSION}/install.sh"
-GATEWAY_CONNECT_SECONDS=30
 
 sha256_of() {
   local digest
@@ -89,19 +88,6 @@ require_user_manager_docker_group() {
   fail "your systemd user manager lacks the docker group, so the OpenShell gateway service" \
     "cannot reach Docker. Restart it with 'sudo systemctl restart user@$(id -u).service'" \
     "(this restarts your user services), then run this script again"
-}
-
-restart_gateway_service() {
-  info "Restarting the OpenShell gateway service..."
-  systemctl --user restart openshell-gateway
-  for _ in $(seq "$GATEWAY_CONNECT_SECONDS"); do
-    if openshell status 2>&1 | grep -q "Version:"; then
-      info "The OpenShell gateway is connected."
-      return 0
-    fi
-    sleep 1
-  done
-  fail "the OpenShell gateway did not connect; see 'systemctl --user status openshell-gateway'"
 }
 
 check_prerequisites() {

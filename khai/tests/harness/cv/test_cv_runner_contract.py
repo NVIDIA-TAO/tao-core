@@ -260,8 +260,6 @@ class PackagedCatalogTests(unittest.TestCase):
             (package / "wrong" / "catalog.yaml").write_text(yaml.safe_dump(entry))
             sys.path.insert(0, directory)
             importlib.invalidate_caches()
-            entry_points = spec._entry_point_specs
-            spec._entry_point_specs = lambda: ()
             try:
                 with spec.installed(ConfigSpec(name="contract", models="contract_models")):
                     with self.assertRaisesRegex(
@@ -269,7 +267,6 @@ class PackagedCatalogTests(unittest.TestCase):
                     ):
                         reader.model_manifests()
             finally:
-                spec._entry_point_specs = entry_points
                 spec.specs.cache_clear()
                 sys.path.remove(directory)
                 sys.modules.pop("contract_models", None)

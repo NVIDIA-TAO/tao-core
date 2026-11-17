@@ -13,7 +13,7 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
 | `vocab.py` | every closed set of CV names as enums (roles, branches, run / execution states, stop reasons, events, operations, ...) |
 | `kpi.py` | the metric and KPI convention (objectives, guards, met / better) |
 | `catalog/` | task profiles as YAML plus `reader.py`, the one catalog reader (model manifests from the declared packages, task profiles); [layout and APIs](../../../docs/cv-configuration.md) |
-| `config/` | `spec.py` the `khai.config` declarations, `models/loader.py` recipe/default/override resolution over the declared packages; the model configurations and their `common/` building blocks live in the gear repositories |
+| `config/` | `spec.py` the declarations (`BUILT_IN`: khai's own models; no gear repository's `khai.config` entry point is read), `models/` one package per model, as in tao-pytorch (`siglip2_pas`, the one `BUILT_IN` enables, and `siglip2`, the sections it extends) and `loader.py` recipe/default/override resolution over the enabled folders, `common/` their building blocks |
 | `workflows/` | predefined workflows under one folder per gear (`common/` shared), the step catalog (`steps/<gear>.yaml`) and their shared validation |
 | `defaults.py` | shared deployment defaults for host and worker callers (`planner.workflows`, per-gear budget splits, limits) |
 | `payloads.py` | the `payload_type` of every CV document a generic khai.core record carries |
@@ -23,8 +23,8 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
 
 ## Decisions
 
-- **Catalog data.** `catalog/` holds the task YAML and `reader.py`; the model entries live in the
-  gear repositories' declared `models` packages (`catalog.yaml` per model folder). Schemas stay in
+- **Catalog data.** `catalog/` holds the task YAML and `reader.py`; the model entries live in
+  `config/models/` (`catalog.yaml` per model folder, read for the enabled ones). Schemas stay in
   `schema/`. `reader.py` is the one reader, shared by host and worker. Workflow definitions
   and validation remain in `workflows/`.
 
@@ -62,7 +62,7 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
 
 | Gear | Configuration files |
 |---|---|
-| Data gear | `workflows/data_gear/deft.yaml`, `deft_mining.yaml`; `workflows/steps/data_gear.yaml`; `schema/gears.py` (`DataGearRequest`, `DataGearResult`); `schema/methods/` `gap_analysis.py`, `mining.py`, `augment.py`, `synthetic.py`, `auto_labeling.py`, `verify.py`; `schema/mining.py`; `schema/decisions.py` (failure modes, routing); `defaults.py`: `methods.<module>` of those six modules; the SigLIP2 prompt bank lives in tao-pytorch `khai_pytorch/config/models/siglip2/mining.py` |
+| Data gear | `workflows/data_gear/deft.yaml`, `deft_mining.yaml`; `workflows/steps/data_gear.yaml`; `schema/gears.py` (`DataGearRequest`, `DataGearResult`); `schema/methods/` `gap_analysis.py`, `mining.py`, `augment.py`, `synthetic.py`, `auto_labeling.py`, `verify.py`; `schema/mining.py`; `schema/decisions.py` (failure modes, routing); `defaults.py`: `methods.<module>` of those six modules; the SigLIP2 prompt bank (`mining.prompts`) is defined in `config/models/siglip2/mining.py` |
 | Model gear | `workflows/model_gear/compress.yaml`; `workflows/steps/model_gear.yaml`; `schema/gears.py` (`ModelGearRequest`, `ModelGearResult`); `schema/methods/` `nas.py`, `distill.py`, `quantize.py`, `compile.py`, `measure.py`; `schema/decisions.py` (next fit action, student precision, student shortfall, search space, students, Pareto pick); `kpi.py` (the system guards: latency, memory); `defaults.py`: `methods.<module>` of those five modules |
 | All gears | `workflows/common/train.yaml`, `evaluate.yaml`; `workflows/steps/common.yaml`; `workflows/definitions.py`, `steps.py` (the loaders); `vocab.py`; `defaults.py`; `resolved.py`; `container.py`, `payloads.py`; `schema/`; `catalog/`; `config/`; `kpi.py`, `planning.py`, `runs.py`, `document.py`, `validation.py` |
 

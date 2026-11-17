@@ -58,13 +58,15 @@ inherits those components using PAS configuration. PAS keeps only its catalog
 entry point, documentation and license files; callers import shared code directly
 from `siglip2/` and select PAS through `--model siglip2-pas`. Base SigLIP2 never imports PAS.
 
-Both packs have catalog entries in tao-pytorch's `khai_pytorch/config/models/<model>/catalog.yaml`.
-Python defaults, schemas and YAML recipes live in `khai_pytorch/config/models/<model>/`.
-Each `default_config.ExperimentConfig` composes its model, dataset, training and
-deployment sections from that package and the shared types in `khai_pytorch/config/common/`.
-The `khai.config` declaration makes tao-core's loader discover these configuration packages. The worker loader composes and
-validates these inputs before model execution. Checkpoint/embedding format
-versions belong to the worker implementation.
+Only PAS is a built-in model: its catalog entry, Python defaults, schema and YAML recipe live in
+khai's `khai/core/cv/config/models/siglip2_pas/`, and its `default_config.ExperimentConfig`
+composes the SigLIP2 sections of `khai/core/cv/config/models/siglip2/` and the shared types in
+`khai/core/cv/config/common/`. Base SigLIP2's folder (a copy of tao-pytorch's
+`khai_pytorch/config/models/siglip2/`, with its catalog entry and recipe) is not enabled, so the
+worker serves the PAS pack only; the PAS pack's layout check still finds the shared code in the
+`siglip2/` pack folder. The
+worker loader composes and validates these inputs before model execution. Checkpoint/embedding
+format versions belong to the worker implementation.
 
 Standalone experiments use the same `pack_config` resolution as `khai-op`,
 including defaults for partial dataset entries. Runtime checks handle staged

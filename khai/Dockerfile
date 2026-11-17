@@ -59,7 +59,7 @@ COPY pyproject.toml uv.lock /app/
 WORKDIR /sandbox
 
 # Runtime defaults; every value can be overridden with `docker run -e` / `openshell --env`.
-# The model settings (KHAI_LLM_*) and KHAI_GATEWAY_AGENT_* have no defaults on purpose.
+# The model settings (KHAI_LLM_*) have no defaults on purpose.
 # The worker listener binds every interface, unlike the gateway: in a sandbox the port forward
 # from scripts/sandbox.sh is its only way in, and with `docker run --network host`
 # (scripts/container.sh) KHAI_WORKER_LISTENER_ADDRESS from .env chooses the host interface.

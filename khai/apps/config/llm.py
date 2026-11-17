@@ -24,8 +24,8 @@ DEFAULT_TURN_TIMEOUT_SECONDS = 1200.0
 class LLMSettings:
     """Explicit model-provider settings for the chat agent; the API key itself is never stored.
 
-    ``api_key_env_var`` names the environment variable holding the key. The model, endpoint
-    and system prompt have no defaults. Missing token limits are resolved from endpoint
+    ``api_key_env_var`` names the environment variable holding the key. The model and endpoint
+    have no defaults (Intake's base prompt is its own, ``INTAKE_BASE_PROMPT``). Missing token limits are resolved from endpoint
     metadata at startup; explicit values always take precedence.
     ``context_reserve_tokens`` is kept free in every request besides the output (room for the next
     round's tool results); ``turn_timeout_seconds`` bounds a whole chat turn.
@@ -35,7 +35,6 @@ class LLMSettings:
     max_context_tokens: int | None = None
     max_output_tokens: int | None = None
     base_url: str
-    system_prompt: str
     api_key_env_var: str = DEFAULT_LLM_API_KEY_ENV_VAR
     timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
     max_response_bytes: int = DEFAULT_LLM_MAX_RESPONSE_BYTES
@@ -47,7 +46,7 @@ class LLMSettings:
     compaction: CompactionSettings | None = None
 
     def __post_init__(self) -> None:
-        for name in ("model_name", "base_url", "api_key_env_var", "system_prompt"):
+        for name in ("model_name", "base_url", "api_key_env_var"):
             if type(getattr(self, name)) is not str or not getattr(self, name).strip():
                 raise ValidationError("invalid_llm_setting", f"{name} must be non-empty text")
         for name in ("max_context_tokens", "max_output_tokens"):
@@ -113,7 +112,6 @@ class LLMSettings:
                 "KHAI_LLM_OUTPUT_TOKEN_PARAMETER", DEFAULT_LLM_OUTPUT_TOKEN_PARAMETER
             ),
             allow_http=environment.get("KHAI_LLM_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes"),
-            system_prompt=_required_text(environment, "KHAI_CHAT_SYSTEM_PROMPT"),
             history_messages=_int_from(environment, "KHAI_CHAT_HISTORY_MESSAGES", DEFAULT_HISTORY_MESSAGES),
             context_reserve_tokens=_int_from(
                 environment, "KHAI_LLM_CONTEXT_RESERVE_TOKENS", DEFAULT_CONTEXT_RESERVE_TOKENS

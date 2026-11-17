@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resolve built-in Python defaults, YAML recipes and caller overrides without worker imports.
 
-Model configurations are discovered through the ``khai.config`` declarations (``config/spec.py``):
-every declared ``models`` package contributes one folder per model. ``config_dirs()`` returns the
-folders the configuration is read from — every declared models package plus each declaration's
-sibling ``common`` package when it has one.
+Model configurations are discovered through the declarations (``config/spec.py``: khai's built-in
+``khai.core.cv.config.models`` and any test-installed package): every declared ``models`` package
+contributes the folders its declaration enables, one per model (the built-in one enables
+``siglip2_pas``; this package's own ``loader`` module is not a folder).
+``config_dirs()`` returns the folders the configuration is read from — every declared models
+package plus each declaration's sibling ``common`` package when it has one.
 """
 
 import importlib
@@ -27,8 +29,9 @@ from khai.core.validation import validate_json, validate_schema
 
 @lru_cache(maxsize=None)
 def _configurations() -> dict[str, ModuleType]:
-    """Discover the model packages of every declaration once, on first use; ids come from folder
-    names, never from callers. A model id declared by two packages fails naming both.
+    """Discover the enabled model packages of every declaration once, on first use; ids come from
+    folder names, never from callers. A model id declared by two packages fails naming both, and an
+    enabled folder its package lacks fails naming it.
     """
     configurations = {}
     owners = {}
@@ -36,10 +39,13 @@ def _configurations() -> dict[str, ModuleType]:
         if declaration.models is None:
             continue
         package = importlib.import_module(declaration.models)
-        for module_info in pkgutil.iter_modules(package.__path__):
-            if not module_info.ispkg:
+        folders = [info.name for info in pkgutil.iter_modules(package.__path__) if info.ispkg]
+        missing = sorted(set(declaration.enabled or ()) - set(folders))
+        if missing:
+            raise ValueError(f"{declaration.models} has no model package {missing[0]!r} to enable")
+        for name in folders:
+            if not declaration.enables(name):
                 continue
-            name = module_info.name
             module = importlib.import_module(f"{declaration.models}.{name}.default_config")
             experiment = getattr(module, "ExperimentConfig", None)
             if not (isinstance(experiment, type) and issubclass(experiment, Document)):

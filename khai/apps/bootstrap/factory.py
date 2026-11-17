@@ -374,7 +374,7 @@ def _plan_runtime(
     return PlanRuntime(
         CvPlanBackend(
             cv.config_path,
-            partial(run_action, compute=cv.compute, model_store=cv.model_store, telemetry=cv.telemetry),
+            partial(run_action, compute=cv.compute, model_store=cv.model_store, base=cv.work_dir, telemetry=cv.telemetry),
         ),
         agents.supervisor,
         settings.poll_seconds,
@@ -401,7 +401,7 @@ async def _catalog_knowledge(
     that retrieves it; None (logged) when the catalog cannot be read (e.g. the production catalog
     is not implemented yet)."""
     try:
-        snapshot = await ingest_catalog(knowledge, model_catalog(cv.config_path), scope)
+        snapshot = await ingest_catalog(knowledge, model_catalog(cv.config_path, cv.work_dir), scope)
     except KhaiError as error:
         _LOGGER.warning("CV catalog knowledge not available: %s", error.info.message)
         return None
@@ -474,7 +474,6 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         )
         definition = intake_definition(
             settings.gateway,
-            llm.system_prompt,
             agent_model,
             limits,
             llm.history_messages,
@@ -494,7 +493,6 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             plan_supervisor_definition(agent_model, internal),
             intake_definition(
                 settings.gateway,
-                llm.system_prompt,
                 agent_model,
                 cv.limits(*context, gateway=True),
                 llm.history_messages,
@@ -521,4 +519,4 @@ def _gear_execution(cv: Any) -> Any:
         return None
     from khai.harness.cv.loop.session import SessionConfig
 
-    return SessionConfig.load(Path(cv.config_path)).gear_execution
+    return SessionConfig.load(Path(cv.config_path), cv.work_dir).gear_execution

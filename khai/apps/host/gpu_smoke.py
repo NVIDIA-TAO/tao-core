@@ -321,10 +321,10 @@ class GpuSmokeRunner:
         if self._cv is None or not Path(self._cv.config_path).is_file():
             raise CapabilityError(
                 "gpu_smoke_needs_gear_site",
-                "The GPU smoke test opens the gear containers: set KHAI_CV_CONFIG to a khai-cv config"
-                " with a data_gear.execution section and site stores",
+                "The GPU smoke test opens the gear containers: set KHAI_WORK_DIR to the working folder"
+                " whose site.json declares the stores",
             )
-        config = SessionConfig.load(Path(self._cv.config_path))
+        config = SessionConfig.load(Path(self._cv.config_path), self._cv.work_dir)
         timings = ComputeTimings(
             poll_seconds=self._timings.poll_seconds,
             project_ready_seconds=self._timings.project_ready_seconds,

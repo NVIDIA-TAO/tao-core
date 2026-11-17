@@ -32,7 +32,6 @@ LLM_ENV = {
     "KHAI_LLM_MAX_CONTEXT_TOKENS": "16000",
     "KHAI_LLM_MAX_OUTPUT_TOKENS": "2048",
     "KHAI_LLM_BASE_URL": "https://models.example/v1",
-    "KHAI_CHAT_SYSTEM_PROMPT": "Help the user.",
 }
 COMPACTION_ENV = {"KHAI_CONTEXT_COMPACTION": "true"}
 

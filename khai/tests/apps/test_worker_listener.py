@@ -24,7 +24,7 @@ from khai.apps.gateway.app import create_app
 from khai.apps.gateway.service import SessionService
 from apps_support import TemporaryDirectoryMixin, make_config
 
-AGENT = {"KHAI_GATEWAY_AGENT_NAME": "intake", "KHAI_GATEWAY_AGENT_VERSION": "1"}
+AGENT = {}
 LOOPBACK_ANY_PORT = WorkerListenerConfig(host="127.0.0.1", port=0)
 WILDCARD_ANY_PORT = WorkerListenerConfig(host="0.0.0.0", port=0)
 

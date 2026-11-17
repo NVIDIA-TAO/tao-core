@@ -4,15 +4,23 @@
 defines how an operation is configured. Neither package imports GPU frameworks,
 loads weights, downloads assets or implements model selection/execution.
 
-The model configurations themselves live in the gear repositories: each repo that
-carries them defines one `ConfigSpec` (`khai.core.cv.config.spec`) and publishes it
-as a `khai.config` entry point. `specs()` returns the installed declarations; the
-loader and the catalog reader discover every declared `models` package — one folder
-per model — plus each declaration's sibling `common` package when it has one.
-Tests install a declaration for a block through `installed()`, which resets every
-dependent cache. The model-side layout (the `common/` building blocks and the
-per-model packages) is documented in the gear repository's own docs — today
-`tao-pytorch/docs/model-configuration.md`.
+The model configurations are khai's own, laid out like tao-pytorch's `config/`:
+`config/models/` holds one package per model — `siglip2` and `siglip2_pas`, each with
+its `catalog.yaml`, typed defaults and `experiment.yaml` recipe — and `config/common/`
+their building blocks (`common_config.py` and the field types). `BUILT_IN`
+(`khai.core.cv.config.spec`) declares them and enables only `siglip2_pas`
+(`siglip2-pas`, `embedding.retrieval.v1`): `siglip2` holds the SigLIP2 sections PAS
+extends and is not a model until `BUILT_IN.enabled` names it. `specs()` returns that
+declaration plus any test-installed one: khai reads no other repository's
+configuration, and an installed gear repository's `khai.config` entry point is
+ignored. The loader and the catalog reader discover the folders each declaration
+enables in its `models` package (every folder when `enabled` is unset) plus each
+declaration's sibling `common` package when it has one. Tests install a declaration
+for a block through `installed()`, which resets every dependent cache. tao-pytorch
+keeps its own `siglip2` configuration for its SigLIP2 pack, and its
+`tests/config/test_cv_siglip2_config.py` keeps the two copies identical; its other
+model configurations (`tao-pytorch/docs/model-configuration.md`) are not declared
+until they move here.
 
 ```text
 src/khai.core/cv/
@@ -22,10 +30,13 @@ src/khai.core/cv/
     tasks/                   # task profiles; no new task-selection implementation
   config/
     __init__.py              # small public config API (loader + declarations)
-    spec.py                  # ConfigSpec, specs(), installed()
+    spec.py                  # ConfigSpec, specs(), installed(); BUILT_IN enables siglip2_pas
+    common/                  # building blocks: common_config.py, choices, fields, peft, variants
     models/
       __init__.py            # package docstring
       loader.py              # recipe/default/override resolution over declared packages
+      siglip2/               # SigLIP2 sections, catalog.yaml, experiment.yaml (not enabled)
+      siglip2_pas/           # the built-in model: catalog.yaml, default_config.py, experiment.yaml
   workflows/
     __init__.py              # package marker only
     steps.py                 # step types, options and inputs/outputs
@@ -40,8 +51,8 @@ src/khai.core/cv/
 
 The packaged catalog holds task YAML in `tasks/<category>/` only; it exposes no
 Python loading, lookup, caching or registry API of its own. Model entries live in
-the declared models packages instead — each `<model>/catalog.yaml` of every
-`khai.config` declaration. `catalog/reader.py` is the one reader, shared by the
+the declared models packages instead — each `<model>/catalog.yaml` of the built-in
+`config/models/` (and of a test-installed package). `catalog/reader.py` is the one reader, shared by the
 host registries and the op service: `model_metadata()` returns the checked
 `ModelMetadata` entries by pack folder name and `model_manifests()` composes each
 entry with its model recipe into a `PackManifest`; `task_profiles()` and
@@ -104,11 +115,12 @@ circular imports and keep configuration-only imports independent of workflow dat
 
 ## Configuration resolution
 
-`config/models/loader.py` applies the resolution rule over every `khai.config`
-declaration: each declared `models` package contributes one folder per model,
-discovered lazily on first use — the folder name (`_` → `-`) is the model id,
-and the package must define `default_config.ExperimentConfig` (discovery fails
-otherwise, and a model id declared by two packages fails naming both).
+`config/models/loader.py` applies the resolution rule over every declaration (the
+built-in one and any test-installed one): each declared `models` package contributes the
+folders its declaration enables, one per model, discovered lazily on first use — the
+folder name (`_` → `-`) is the model id, and the package must define
+`default_config.ExperimentConfig` (discovery fails otherwise, a model id declared by two
+packages fails naming both, and an enabled folder the package lacks fails naming it).
 Caller-supplied ids are only looked up, never imported. It replaces the former
 `registry.py`; it does not perform model selection or execute model code.
 
@@ -146,14 +158,12 @@ schema = model_schema("siglip2-pas")
 
 `cv/defaults.py` owns the existing planner, runner, container and worker-service
 settings. Their values and public imports are preserved; they are not model
-experiment defaults and do not belong in the gear repositories' `config/common/`.
+experiment defaults and do not belong in `config/common/`.
 
 ## Compatibility and delivery
 
-Model experiment bases live in `khai_pytorch.config.common.common_config`
-(tao-pytorch); deployment defaults
-use `cv.defaults`, and model configs use
-`khai_pytorch.config.models.<model>`. The public `cv.config.load_model`, `model_schema`,
+Model experiment bases live in `cv.config.common.common_config`; deployment defaults
+use `cv.defaults`, and model configs use `cv.config.models.<model>`. The public `cv.config.load_model`, `model_schema`,
 `model_recipe`, `config_dirs` and `specs` APIs, and the compatibility `cv.defaults` API,
 remain available. SigLIP2/PAS experiment
 configs use schema version 2; their earlier compact worker configuration is being
@@ -189,7 +199,7 @@ params. `knn_embedding` remains the default mining method. Selecting
 defaults during execution.
 
 SigLIP2's optional `mining.prompts` section is defined in
-`khai_pytorch/config/models/siglip2/mining.py` (tao-pytorch) and inherited by PAS. It defaults to `null`.
+`config/models/siglip2/mining.py` and inherited by PAS. It defaults to `null`.
 Prompt concepts, exclusive/independent semantics, uncertainty weights and named
 views must be supplied for uncertainty exploration. No task ontology is assumed.
 Ordinary model operations and retrieval-only hybrid mining need no prompt bank.

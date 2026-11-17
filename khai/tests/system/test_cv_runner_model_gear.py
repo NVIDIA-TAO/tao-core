@@ -20,7 +20,7 @@ from cv_support import (
     mining_workflows,
     non_learning_mgd_fixture,
 )
-from khai_data_services.gear.decisions import (
+from khai.harness.cv.runner.gears.data_gear.decisions import (
     PATHS,
     check_answer,
     check_routes,

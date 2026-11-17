@@ -4,7 +4,7 @@
 package)."""
 import unittest
 
-from khai_data_services.gear.decisions import ITERATION_SETTINGS
+from khai.harness.cv.runner.gears.data_gear.decisions import ITERATION_SETTINGS
 
 from khai.core.cv.schema import DECISION_POINTS
 from khai.core.cv.vocab import DecisionPoint

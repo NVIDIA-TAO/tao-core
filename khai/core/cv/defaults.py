@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared deployment defaults for existing CV host and worker callers.
 
-Model experiment defaults live separately in the ``common`` package of each declared
-configuration (``khai.config``).
+Model experiment defaults live separately in the built-in model configurations
+(``config/models/`` and their ``config/common/`` building blocks).
 ``load(overrides)`` merges and validates deployment settings without starting a runtime.
 """
 

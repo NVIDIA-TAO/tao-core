@@ -1246,10 +1246,10 @@ def test_missing_docker_socket_fails_before_anything_is_installed(machine, monke
     assert machine.system.calls == []
 
 
-def test_mount_root_containing_the_checkout_is_refused(machine, monkeypatch, capsys):
+def test_a_retired_mount_root_setting_is_refused_before_anything_is_installed(machine, monkeypatch, capsys):
     monkeypatch.setenv("KHAI_ALLOWED_MOUNT_ROOTS", str(machine.checkout))
 
-    with failing_with(capsys, "mount_root_contains_worker_sources"):
+    with failing_with(capsys, "invalid_worker_settings"):
         machine.install()
 
     assert machine.system.calls == []

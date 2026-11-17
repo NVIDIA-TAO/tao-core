@@ -3,9 +3,10 @@
 """The one reader of the CV catalog: model manifests (catalog metadata composed with each model's
 config recipe) and task profiles — shared by the host registries and the op service.
 
-Each declared models package holds one folder per model with its ``catalog.yaml``; task profiles
-stay under ``catalog/tasks/``. ``CATALOG`` is the packaged task-catalog location and may be replaced
-by tests together with the caches' ``cache_clear()``.
+Each declared models package holds one folder per model with its ``catalog.yaml``, read only for
+the folders its declaration enables; task profiles stay under ``catalog/tasks/``. ``CATALOG`` is
+the packaged task-catalog location and may be replaced by tests together with the caches'
+``cache_clear()``.
 """
 
 from copy import deepcopy
@@ -33,13 +34,14 @@ def _yaml_files(folder: "Traversable") -> list["Traversable"]:
 
 
 def _model_entries(declaration: ConfigSpec) -> list[tuple[str, "Traversable"]]:
-    """The ``(folder, catalog.yaml)`` pairs of one declared models package, by folder name."""
+    """The ``(folder, catalog.yaml)`` pairs of the folders one declaration enables in its models
+    package, by folder name."""
     if declaration.models is None:
         return []
     package = files(declaration.models)
     entries = []
     for folder in sorted(package.iterdir(), key=lambda path: path.name):
-        if not folder.is_dir():
+        if not folder.is_dir() or not declaration.enables(folder.name):
             continue
         entry = folder.joinpath("catalog.yaml")
         if entry.is_file():
