@@ -2,6 +2,9 @@
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG UV_VERSION=0.11.25
+ARG RAG_MODEL_SOURCE=downloaded-model
+ARG RAG_MODEL_ID=sentence-transformers/all-MiniLM-L6-v2
+ARG RAG_MODEL_REVISION=1110a243fdf4706b3f48f1d95db1a4f5529b4d41
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv_base_image
 
@@ -23,9 +26,23 @@ COPY apps ./apps
 # --no-editable installs real copies, so the runtime image needs no source.
 RUN uv sync --locked --no-dev --no-editable --extra apps
 
-# Optional CPU document retrieval. This stage is built only for the rag target.
+# CPU document retrieval uses the existing locked optional dependencies.
 FROM builder AS rag-builder
 RUN uv sync --locked --no-dev --no-editable --extra apps --extra rag-local
+
+# Acquire weights at build time. Local named-context builds skip this stage entirely.
+FROM rag-builder AS model-download
+ARG RAG_MODEL_ID
+ARG RAG_MODEL_REVISION
+COPY scripts/embedding_model.py /tmp/embedding_model.py
+RUN /app/.venv/bin/python /tmp/embedding_model.py download \
+    --model-id "${RAG_MODEL_ID}" --revision "${RAG_MODEL_REVISION}" \
+    --output-directory /embedding-model
+
+# Give downloaded models and local BuildKit contexts the same root layout.
+FROM scratch AS downloaded-model
+COPY --from=model-download /embedding-model/ /
+FROM ${RAG_MODEL_SOURCE} AS embedding-model
 
 # --- runtime -------------
 FROM ${PYTHON_IMAGE} AS runtime-base
@@ -87,12 +104,15 @@ USER sandbox
 ENTRYPOINT ["uv", "run", "--no-sync", "khai"]
 CMD ["gateway", "serve"]
 
-# Supply khai_embedding_model as a named local BuildKit context, never a remote model URL.
+# Explicit lightweight alternative for deployments that do not need local document RAG.
+FROM runtime-base AS gateway-lite
+COPY --from=builder /app/.venv /app/.venv
+
 # Both model files and installed packages remain root-owned; sandbox cannot change their identity.
 FROM runtime-base AS rag
-ARG RAG_MODEL_ID=sentence-transformers/all-MiniLM-L6-v2
+ARG RAG_MODEL_ID
 COPY --from=rag-builder /app/.venv /app/.venv
-COPY --from=khai_embedding_model / /opt/khai/models/all-MiniLM-L6-v2/
+COPY --from=embedding-model / /opt/khai/models/all-MiniLM-L6-v2/
 USER root
 RUN chmod -R a+rX,a-w /opt/khai/models/all-MiniLM-L6-v2
 USER sandbox
@@ -101,9 +121,8 @@ ENV KHAI_RAG_EMBEDDING_BACKEND=local \
     KHAI_RAG_MODEL_DIRECTORY=/opt/khai/models/all-MiniLM-L6-v2 \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1
-# Fail the image build for incomplete/incompatible model payloads, without network fallback.
-RUN /app/.venv/bin/python -c 'from sentence_transformers import SentenceTransformer; SentenceTransformer("/opt/khai/models/all-MiniLM-L6-v2", device="cpu", local_files_only=True, trust_remote_code=False, model_kwargs={"use_safetensors": True})'
+# Prove the bundled checkpoint/tokenizer can perform inference with networking disabled.
+RUN --network=none /app/.venv/bin/python -c 'from sentence_transformers import SentenceTransformer; model = SentenceTransformer("/opt/khai/models/all-MiniLM-L6-v2", device="cpu", local_files_only=True, trust_remote_code=False, model_kwargs={"use_safetensors": True}); model.encode(["KHAI embedding build check"], show_progress_bar=False)'
 
-# Last stage stays the default: normal builds do not install or copy embedding models.
-FROM runtime-base AS gateway
-COPY --from=builder /app/.venv /app/.venv
+# Normal image builds include the CPU model; retrieval remains opt-in at application startup.
+FROM rag AS gateway

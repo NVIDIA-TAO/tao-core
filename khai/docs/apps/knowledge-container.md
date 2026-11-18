@@ -1,36 +1,79 @@
 # Document RAG in the gateway container
 
-The optional RAG image contains a CPU embedding model and the SQLite/FTS5/sqlite-vec
-provider. It runs on the host side with the harness; GPU-operation images are separate.
-The normal `scripts/build_image.sh` build still omits these optional dependencies and
-model files. Existing gateway and worker-listener configuration stays applicable.
+The default gateway image includes a CPU embedding model and the SQLite/FTS5/sqlite-vec
+provider. Embeddings execute alongside the harness; GPU-operation images are separate.
+The checkpoint is bundled during the image build. It does not contain document knowledge:
+ingest and publish collections separately, then enable retrieval in the gateway.
+
+## Build with the bundled model
+
+Run from the `khai/` folder:
+
+```sh
+scripts/build_image.sh
+# Equivalent default Docker target:
+docker build -t khai-gateway:v1.0 .
+```
+
+Both build the `gateway` target, which includes the `rag` image:
+
+- Download the public [all-MiniLM-L6-v2 model](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+  from Hugging Face at commit `1110a243fdf4706b3f48f1d95db1a4f5529b4d41` (Apache-2.0).
+- Include safetensors weights, tokenizer files and SentenceTransformer configuration in
+  `/opt/khai/models/all-MiniLM-L6-v2`, read-only to the sandbox user.
+- Install the existing locked `rag-local` extra. Linux PyTorch comes from the CPU-wheel
+  index; this embedding model does not need CUDA.
+- Load the bundled model and encode a sample on CPU with network access disabled.
+  An incomplete or incompatible checkpoint fails the build.
+
+The first uncached build needs access to Hugging Face and its download hosts, in addition
+to package and base-image sources. Docker can reuse the download layer while its build
+inputs remain unchanged. The bundled model and CPU dependencies increase image size;
+application startup never downloads model files.
+
+For another compatible public model, supply its identity and full 40-character commit SHA:
+
+```sh
+scripts/build_image.sh --rag-model-id publisher/model --rag-model-revision "$MODEL_COMMIT"
+```
+
+Set `MODEL_COMMIT` to that model's reviewed commit first. Branch names and tags are rejected;
+a custom model ID requires an explicit revision. This build path uses unauthenticated
+[Hugging Face snapshot downloads](https://huggingface.co/docs/huggingface_hub/guides/download);
+private or gated models requiring credentials are not supported by it.
 
 ## Build with a local model
 
-Supply a complete, locally provisioned SentenceTransformer export containing
-`modules.json`, Transformer configuration, tokenizer files and safetensors weights.
-Materialize cache symlinks first; all model files must be inside the supplied directory.
-Record the model source/revision with your deployment inputs. The script validates
-the file layout; the image build also loads the model on CPU with networking disabled
-in the model loader, rejecting incomplete or incompatible model payloads.
+An existing local export can replace the download, including for an offline model supply:
 
 ```sh
 scripts/build_image.sh --rag-model-directory /absolute/path/to/all-MiniLM-L6-v2
 ```
 
-This uses Docker BuildKit named contexts (`docker build --build-context`) and the
-`rag` image target. It copies the model into `/opt/khai/models/all-MiniLM-L6-v2`, installs
-the `rag-local` extra and makes model files read-only. Model provisioning never occurs
-at application startup. Package/base-image acquisition still happens during the build.
-The `rag-local` extra resolves Linux PyTorch from its explicit CPU-wheel index; it does
-not install CUDA PyTorch for this CPU model.
-Use Python 3.10+ for model-input validation and Bash 4.3+ for the container scripts.
+Supply a complete SentenceTransformer export containing `modules.json`, Transformer
+configuration, tokenizer files and safetensors weights. Materialize cache symlinks first;
+all files must be inside the supplied directory. Record its source/revision with the
+deployment inputs. The script validates its layout, then uses a local BuildKit context
+and the `rag` target to bundle and validate it without contacting Hugging Face.
+Package/base-image acquisition still needs a network connection or an existing cache.
+Use Python 3.10+ for local-model validation and Bash 4.3+ for the container scripts.
 
-The default model identity is `sentence-transformers/all-MiniLM-L6-v2`. For another
-compatible local model, pass `--rag-model-id publisher/model` and configure its token
-limit and prefixes. The directory inside the image stays the same; the explicit model
-identity, file fingerprint, prefixes and embedding-library version identify the
-embedding space. Changed weights/configuration require a new knowledge snapshot.
+For a different local model, also pass `--rag-model-id publisher/model`; do not pass
+`--rag-model-revision` with a local directory. Configure the selected model's token limit
+and prefixes as needed. The image directory stays the same. Model identity, file
+fingerprint, prefixes and embedding-library version identify the embedding space;
+changed weights/configuration require a new knowledge snapshot.
+
+## Build without local RAG
+
+```sh
+scripts/build_image.sh --without-rag
+# Equivalent explicit Docker target:
+docker build --target gateway-lite -t khai-gateway:v1.0 .
+```
+
+This omits the embedding checkpoint and `rag-local` dependencies. It cannot perform local
+embedding-based RAG. `--without-rag` cannot be combined with model-selection options.
 
 ## Configure and persist
 
@@ -44,8 +87,8 @@ KHAI_RAG_DATABASE_PATH=/var/lib/khai/knowledge.db
 KHAI_CONTAINER_STATE_VOLUME=khai-gateway-state
 ```
 
-The RAG image supplies the local model settings. RAG remains disabled until explicitly
-enabled. A configured endpoint backend can override them; it does not load the local
+The default image supplies the local model settings. RAG remains disabled until explicitly
+enabled and requires published document collections. A configured endpoint backend can override them; it does not load the local
 model. See [knowledge configuration](knowledge.md) for required endpoint identity,
 credentials and publication controls.
 

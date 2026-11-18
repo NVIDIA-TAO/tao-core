@@ -12,10 +12,11 @@ import package `khai`. KHAI is independent of the TAO code elsewhere in this rep
 
 Install for development with `uv sync` (every suite's dependencies) and run every suite with
 `python -m pytest` from this folder. Each deployment installs its own extras: `apps` for the
-gateway and CLI ([Dockerfile](Dockerfile), `scripts/build_image.sh`) and `compute` for a GPU worker
+gateway and CLI and `compute` for a GPU worker
 service ([worker setup](docs/integrations/compute.md)). The CV operation package (`khai-op`) and its
 GPU operation image are no longer in this folder: they are moving to the TAO repositories. Rules for
-changing the code are in [AGENTS.md](AGENTS.md).
+changing the code are in [AGENTS.md](AGENTS.md). The default gateway image also installs
+`rag-local` and bundles a CPU embedding checkpoint; see [RAG container setup](docs/apps/knowledge-container.md).
 
 ## khai.apps
 
@@ -58,7 +59,7 @@ Each step is a script in `scripts/` that reads `.env` and can be run on its own:
 | --- | --- |
 | `scripts/configure_env.sh openshell\|docker` | Ask the settings again and rewrite `.env`. |
 | `scripts/install_openshell.sh` | Install OpenShell 0.1.6, pinned by the SHA-256 of its installer (see "GPU smoke test in an OpenShell sandbox"). |
-| `scripts/build_image.sh` | Build `khai-gateway:v1.0` from the `Dockerfile`, with this folder (`khai/`) as the build context. The same image serves both modes. |
+| `scripts/build_image.sh` | Build `khai-gateway:v1.0` from this folder (`khai/`), downloading and bundling a pinned CPU embedding model. `--rag-model-directory` supplies a local model instead; `--without-rag` omits local RAG. The same image serves both modes. |
 | `scripts/sandbox.sh create\|start\|stop\|status\|delete` | OpenShell: create the sandbox with every gateway setting as `--env`, forward `127.0.0.1:KHAI_GATEWAY_PORT` and `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` into it. Inside, the listener binds `0.0.0.0`, because a host address does not exist there. `create` prepares `KHAI_WORK_DIR` and mounts it read-write at its own path, then the `KHAI_SANDBOX_MOUNTS` folders; the sandbox gets a temporary copy of the policy file with the working folder added to `filesystem_policy.read_write` (unless listed) and `process.run_as_group` set to your group. `create` replaces an existing sandbox and its database. |
 | `scripts/container.sh run\|start\|stop\|status\|logs\|delete` | Docker: run the container on the host network with the gateway settings in a private `--env-file` that is removed after start. `run` prepares `KHAI_WORK_DIR` and bind-mounts it read-write at its own path, with `--group-add` of your group. `run` replaces an existing container and its database; `logs` follows the gateway output. |
 | `scripts/install_cli.sh` | `uv sync --locked --inexact --extra apps` into `.venv`; `--inexact` keeps extra packages such as test tools. |
@@ -404,8 +405,11 @@ uv run --locked pytest tests/apps
 ```
 
 The default development group includes test tools and the lightweight `rag-index` provider
-needed by the retrieval tests. It does not load/download an embedding model. Production
-builds use `uv sync --locked --no-dev --extra apps`; RAG remains an explicit production extra.
+needed by the retrieval tests. It does not load/download an embedding model. The default
+Docker image installs the locked `apps` and `rag-local` extras and downloads a pinned Hugging
+Face embedding checkpoint at build time. The model loads offline; document retrieval remains
+opt-in through `KHAI_RAG_ENABLED` and explicitly published collections. Use
+`scripts/build_image.sh --without-rag` for the smaller image without local RAG.
 
 GPU-operation packages are not host dependencies. The focused RAG tests inject embeddings;
 they do not establish real model quality or GPU coverage. For the image with a bundled CPU

@@ -46,9 +46,7 @@ def supported_bash():
         )
         if tuple(map(int, result.stdout.split("."))) >= (4, 3):
             return candidate
-    pytest.skip(
-        "container settings require Bash >=4.3 (associative arrays and namerefs)"
-    )
+    pytest.skip("container settings require Bash >=4.3 (associative arrays and namerefs)")
 
 
 DOCKER = r"""
@@ -123,11 +121,7 @@ def deployment(tmp_path):
 
         def calls(self):
             path = tmp_path / "calls.jsonl"
-            return (
-                [json.loads(line) for line in path.read_text().splitlines()]
-                if path.exists()
-                else []
-            )
+            return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
         def state(self):
             return json.loads((tmp_path / "state.json").read_text())
@@ -150,7 +144,7 @@ def model_directory(root):
     return model
 
 
-def test_default_build_preserves_non_rag_command(deployment):
+def test_default_build_uses_dockerfile_default_target(deployment):
     result = deployment.execute("build_image.sh")
     assert result.returncode == 0, result.stderr
     assert deployment.calls() == [
@@ -177,13 +171,11 @@ def test_rag_build_uses_explicit_local_context_and_model_identity(deployment):
     assert result.returncode == 0, result.stderr
     command = deployment.calls()[0]
     assert command[:3] == ["build", "--target", "rag"]
-    assert (
-        command[command.index("--build-context") + 1] == f"khai_embedding_model={model}"
-    )
-    assert (
-        command[command.index("--build-arg") + 1]
-        == "RAG_MODEL_ID=custom/reviewed-model"
-    )
+    assert command[command.index("--build-context") + 1] == f"khai_embedding_model={model}"
+    build_args = [command[index + 1] for index, value in enumerate(command) if value == "--build-arg"]
+    assert "RAG_MODEL_ID=custom/reviewed-model" in build_args
+    assert "RAG_MODEL_SOURCE=khai_embedding_model" in build_args
+    assert not any(value.startswith("RAG_MODEL_REVISION=") for value in build_args)
 
 
 @pytest.mark.parametrize("fault", ("weights", "symlink", "escape", "missing"))
@@ -194,9 +186,7 @@ def test_invalid_model_input_fails_before_docker(deployment, fault):
     elif fault == "symlink":
         (model / "cache-link").symlink_to(model / "config.json")
     elif fault == "escape":
-        (model / "modules.json").write_text(
-            json.dumps([{"path": "..", "type": "x.Transformer"}])
-        )
+        (model / "modules.json").write_text(json.dumps([{"path": "..", "type": "x.Transformer"}]))
     else:
         model = model / "missing"
     result = deployment.execute("build_image.sh", "--rag-model-directory", str(model))
@@ -205,9 +195,60 @@ def test_invalid_model_input_fails_before_docker(deployment, fault):
     assert deployment.calls() == []
 
 
-def test_custom_identity_requires_local_model_input(deployment):
+def test_custom_hub_identity_requires_pinned_revision(deployment):
     result = deployment.execute("build_image.sh", "--rag-model-id", "custom/model")
     assert result.returncode != 0
+    assert deployment.calls() == []
+
+
+def test_without_rag_selects_lightweight_target(deployment):
+    result = deployment.execute("build_image.sh", "--without-rag")
+    assert result.returncode == 0, result.stderr
+    assert deployment.calls()[0][:3] == ["build", "--target", "gateway-lite"]
+    assert "--build-context" not in deployment.calls()[0]
+
+
+def test_custom_hub_model_and_revision_are_passed_as_literal_build_arguments(deployment):
+    revision = "abcdef0123" * 4
+    model = "custom/$(not-a-shell-command)"
+    result = deployment.execute("build_image.sh", "--rag-model-id", model, "--rag-model-revision", revision)
+    assert result.returncode == 0, result.stderr
+    command = deployment.calls()[0]
+    build_args = [command[index + 1] for index, value in enumerate(command) if value == "--build-arg"]
+    assert build_args == [f"RAG_MODEL_ID={model}", f"RAG_MODEL_REVISION={revision}"]
+    assert "--build-context" not in command
+
+
+@pytest.mark.parametrize("revision", ("main", "abcdef0", "g" * 40, "a" * 39, "a" * 41))
+def test_unpinned_hub_revision_fails_before_docker(deployment, revision):
+    result = deployment.execute("build_image.sh", "--rag-model-revision", revision)
+    assert result.returncode != 0
+    assert "full 40-character commit SHA" in result.stderr
+    assert deployment.calls() == []
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    (
+        ("--rag-model-id", "custom/model"),
+        ("--rag-model-revision", "a" * 40),
+        ("--rag-model-directory", "/unused/model"),
+    ),
+)
+def test_without_rag_rejects_model_options_before_docker(deployment, option, value):
+    result = deployment.execute("build_image.sh", "--without-rag", option, value)
+    assert result.returncode != 0
+    assert "cannot be combined" in result.stderr
+    assert deployment.calls() == []
+
+
+def test_local_model_rejects_hub_revision_before_docker(deployment):
+    model = model_directory(deployment.data)
+    result = deployment.execute(
+        "build_image.sh", "--rag-model-directory", str(model), "--rag-model-revision", "a" * 40
+    )
+    assert result.returncode != 0
+    assert "cannot be combined" in result.stderr
     assert deployment.calls() == []
 
 
@@ -219,10 +260,7 @@ def test_container_replacement_and_delete_keep_the_same_state_volume(deployment)
     runs = [call for call in deployment.calls() if call[0] == "run"]
     assert len(runs) == 2
     for run in runs:
-        assert (
-            run[run.index("--mount") + 1]
-            == "type=volume,src=rag-test-state,dst=/var/lib/khai"
-        )
+        assert run[run.index("--mount") + 1] == "type=volume,src=rag-test-state,dst=/var/lib/khai"
     settings = (deployment.data / "container.env").read_text()
     assert "KHAI_RAG_DATABASE_PATH=/var/lib/khai/knowledge.db\n" in settings
     assert "KHAI_WORKSPACE_ID=review-workspace\n" in settings
