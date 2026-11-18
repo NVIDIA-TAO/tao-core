@@ -7,6 +7,7 @@ import argparse
 import csv
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, TextIO
@@ -78,9 +79,20 @@ def add_commands(groups: Any) -> None:
         for field in FILTER_FIELDS:
             parser.add_argument("--" + field.replace("_", "-"), dest=field, help="exact metadata match")
         if name == "export":
-            parser.add_argument("--format", choices=("jsonl", "csv"), default="jsonl")
-            parser.add_argument("--output", type=Path, required=True, help="file on this CLI machine")
-            parser.add_argument("--force", action="store_true", help="replace an existing export file")
+            parser.add_argument(
+                "--format", choices=("jsonl", "csv", "json", "html", "report"), default="jsonl"
+            )
+            parser.add_argument(
+                "--output",
+                type=Path,
+                required=True,
+                help="local file, or a new directory for --format report",
+            )
+            parser.add_argument(
+                "--force",
+                action="store_true",
+                help="replace an existing export file (report directories must be new)",
+            )
         else:
             parser.add_argument("--all", action="store_true", help="explicitly select all retained telemetry")
             parser.add_argument(
@@ -146,6 +158,9 @@ def _csv_row(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _export(client: GatewayClient, args: argparse.Namespace, selection: dict[str, Any], out: TextIO) -> None:
+    if args.format in {"json", "html", "report"}:
+        _export_report(client, args, selection, out)
+        return
     destination = args.output.expanduser()
     if destination.exists() and not args.force:
         raise GatewayError("export_exists", "Export file exists; choose another path or use --force")
@@ -200,3 +215,89 @@ def _export(client: GatewayClient, args: argparse.Namespace, selection: dict[str
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     print(f"Exported {count} events to {destination} (snapshot {highwater}).", file=out)
+
+
+def _export_report(
+    client: GatewayClient, args: argparse.Namespace, selection: dict[str, Any], out: TextIO
+) -> None:
+    """Capture once, render locally, and publish only complete report files."""
+    from khai.apps.telemetry.html import write_html
+    from khai.apps.telemetry.snapshot import ReportSnapshot
+
+    destination = args.output.expanduser()
+    bundle = args.format == "report"
+    # Never replace a directory: it may contain unrelated files or a previous report being read.
+    if os.path.lexists(destination) and (bundle or not args.force):
+        raise GatewayError(
+            "export_exists",
+            "Choose a new report directory"
+            if bundle
+            else "Export file exists; choose another path or use --force",
+        )
+    temporary = None
+    staging = None
+    try:
+        with ReportSnapshot(destination.parent) as snapshot:
+            snapshot.capture(client, selection)
+            if bundle:
+                staging = Path(tempfile.mkdtemp(prefix=".khai-report-", dir=destination.parent))
+                for name, render in (
+                    ("report.json", snapshot.write_json),
+                    ("report.html", lambda handle: write_html(snapshot, handle, json_link=True)),
+                ):
+                    path = staging / name
+                    # Match the private export-file permissions used by NamedTemporaryFile.
+                    with path.open("x", encoding="utf-8", newline="") as handle:
+                        os.chmod(path, 0o600)
+                        render(handle)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                # Reserving the destination prevents another exporter from overwriting this bundle.
+                # A directory appears only after rendering; move both completed files under it.
+                destination.mkdir(mode=0o700)
+                try:
+                    for name in ("report.json", "report.html"):
+                        os.replace(staging / name, destination / name)
+                except BaseException:
+                    for name in ("report.json", "report.html"):
+                        (destination / name).unlink(missing_ok=True)
+                    destination.rmdir()
+                    raise
+                staging.rmdir()
+                staging = None
+            else:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="",
+                    dir=destination.parent,
+                    prefix=".khai-telemetry-",
+                    delete=False,
+                ) as handle:
+                    temporary = Path(handle.name)
+                    if args.format == "json":
+                        snapshot.write_json(handle)
+                    else:
+                        write_html(snapshot, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if args.force:
+                    os.replace(temporary, destination)
+                else:
+                    os.link(temporary, destination)
+                    temporary.unlink()
+                temporary = None
+            count, highwater = snapshot.metadata["record_count"], snapshot.metadata["highwater"]
+    except FileExistsError:
+        raise GatewayError("export_exists", "Export destination exists; choose another path") from None
+    except OSError:
+        raise GatewayError(
+            "telemetry_export_io", "Could not write the export; check destination, permissions and free space"
+        ) from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        if staging is not None:
+            shutil.rmtree(staging)
+    files = " (report.json and report.html)" if bundle else ""
+    print(f"Exported {count} events to {destination}{files} (snapshot {highwater}).", file=out)

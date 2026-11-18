@@ -33,6 +33,9 @@ the collector received them. Stored timestamps are UTC.
 khai telemetry status
 khai telemetry export --from 2026-11-01 --to 2026-11-13 --timezone Asia/Ho_Chi_Minh --format jsonl --output telemetry.jsonl
 khai telemetry export --project-id PROJECT_ID --format csv --output project.csv
+khai telemetry export --from 2026-11-01 --to 2026-11-13 --format report --output november-report
+khai telemetry export --plan-id PLAN_ID --format json --output plan.json
+khai telemetry export --plan-id PLAN_ID --format html --output plan.html
 khai telemetry delete --to 2026-10-31 --timezone UTC --yes
 khai telemetry delete --all --yes
 ```
@@ -45,12 +48,60 @@ khai telemetry delete --all --yes
   the next export. This is a stable bound, not a lock against another explicit deletion.
 - JSONL preserves the complete versioned record. CSV retains variable measurements/attributes as
   JSON columns and escapes labels that spreadsheet programs could interpret as formulas.
-- Exports publish their final filename only after successful completion. Existing files need
-  `--force`; no event content is sent to an external telemetry service.
+- `--format report` produces `report.json` and an offline `report.html` together in a **new** directory.
+  Both use one capture of the same selected records. `--format json` and `--format html` write one
+  file instead. JSONL remains the default.
+- File exports publish their final filename only after successful completion. Existing files need
+  `--force`. Report bundles finish rendering both files before creating the output directory; that
+  directory must not already exist, even with `--force`. No event content is sent to an external
+  telemetry service.
 - Deletion requires `--yes` and a selection or `--all`. A bounded snapshot prevents deleting new
   arrivals accidentally. Minimal deleted-event identity tombstones prevent replay resurrection.
   Gateway deletion applies to the gateway copy; an independently retained worker database is a
   separate copy, not silently deleted by a host command.
+
+## JSON and HTML reports
+
+The HTML follows a summary-first layout: activity cards, turn and model usage, execution state,
+recorded DEFT measurements, worker resource windows, category/outcome counts, and expandable
+records. Open `report.html` directly in a browser. It works offline with no scripts, external
+fonts, analytics or CDN dependencies. Its download link opens the adjacent `report.json`.
+All event labels and records are escaped as text.
+
+The versioned JSON document contains:
+
+- `schema_version`, `report_type`, `generated_at`: report identity and UTC export time.
+- `selection`, `range`, `highwater`: requested filters, normalized gateway date boundaries and
+  insertion bound. This describes the selected history, not an authoritative execution snapshot.
+- `record_count`, `coverage`, `summary`: observed counts and explicit missing-data accounting.
+- `records`: **every selected original telemetry record**, including unknown fields and null values.
+
+Export captures pages into a private temporary SQLite file, calculates summaries locally and
+streams the complete JSON records. It does not load the entire history into memory or open the
+live gateway database on the CLI machine. Temporary files are removed on completion or a handled
+failure. No new dependency or database service is required.
+
+The HTML previews up to 50 newest rows per detailed section and 50 raw records. Category/outcome
+summaries cap high-cardinality label groups and flag truncation. The JSON `records` array is
+complete regardless of those display limits. Large exports still require enough local disk space.
+
+Interpret the report using these rules:
+
+- Overall token totals use **`llm.call` only**. Per-turn rows show `turn.completed` independently;
+  adding them would double-count model usage. Missing provider usage makes the total unavailable,
+  with its known subtotal and missing-call count retained. No observed model calls means unavailable
+  token totals, not measured zero use.
+- Project and Job tables use the latest `state_version` in the selection for each scoped target
+  and execution identity. Project execution seconds are cumulative; repeated snapshots are not
+  summed. The total is **GPU Job elapsed time**, independent of GPU count. It is not time consumed
+  strictly inside the selected dates, and uncertain accounting is explicitly identified.
+- Resource P50/peak values belong to each worker activity window. The report does not average
+  medians, assign a shared worker window to one Project or infer zero usage from a missing sample.
+- DEFT values, targets and baselines remain recorded observations. The report does not invent
+  scientific success, confidence intervals, root causes, artifact locations or recommendations.
+- Filters, collection gaps and explicit deletions can omit evidence. A successful export or API
+  operation is not proof that a complete Plan succeeded. Use `khai telemetry status` separately
+  to inspect current collector health.
 
 ## Collected evidence
 

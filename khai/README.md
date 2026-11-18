@@ -452,5 +452,7 @@ See [AGENTS.md](AGENTS.md), the [component map](docs/apps/components.md), and [i
 
 Telemetry is persisted continuously in a separate SQLite database and retained until explicit
 deletion. Use `khai telemetry status` to inspect collection health and `khai telemetry export`
-to export JSONL/CSV by date, timezone or execution ID. See [telemetry](docs/apps/telemetry.md)
+to export by date, timezone or execution ID. Add `--format report --output NEW_DIRECTORY`
+to save a complete JSON record and an offline HTML report together; JSONL, CSV, JSON and HTML
+file exports are also supported. See [telemetry](docs/apps/telemetry.md)
 for configuration, coverage, deletion and measurement limits.
