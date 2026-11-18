@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""onboarding.sh and scripts/: run in a copy of the repository with stub docker/openshell/uv/curl/systemctl.
+"""onboarding.sh and scripts/: run in a copy of the repository with stub docker/openshell/uv/python3/curl/systemctl.
 
 The stubs record their arguments instead of building images or creating sandboxes, so these tests
 check the answers → .env → commands path, not Docker or OpenShell themselves.
@@ -10,9 +10,11 @@ check the answers → .env → commands path, not Docker or OpenShell themselves
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -23,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]  # khai/: the folder onboarding.sh an
 # openshell on this machine is never reached.
 SYSTEM_TOOLS = (
     "awk", "bash", "basename", "env", "cat", "chgrp", "chmod", "cp", "date", "dirname", "grep", "head", "id",
-    "mkdir", "mktemp", "mv", "rm", "seq", "sleep",
+    "mkdir", "mktemp", "mv", "rm", "seq", "sleep", "tail", "tee",
 )
 # Each stub logs one line per call: its name and arguments, separated by tabs.
 STUB = """#!/bin/bash
@@ -50,6 +52,59 @@ for argument in "$@"; do
   if [ "$previous" = --policy ]; then cp "$argument" "$STUB_LOG.policy"; fi
   previous=$argument
 done
+"""
+# The gateway exits at once: after `sandbox create`, `sandbox get` reports the sandbox in phase Error.
+OPENSHELL_EXITED = STUB + """
+case "$1 $2" in
+  "sandbox get")
+    grep -q $'^openshell\\tsandbox\\tcreate' "$STUB_LOG" || exit 1
+    printf '  Name: khai-sandbox\\n  Phase: Error\\n  Exit Code: 1\\n' ;;
+esac
+"""
+# The gateway exits at once: after `run`, its container has exited.
+DOCKER_EXITED = STUB + """
+case "$1 $2" in
+  "container inspect")
+    grep -q $'^docker\\trun' "$STUB_LOG" || exit 1
+    echo "exited (exit code 1)" ;;
+esac
+"""
+# Nothing listens on the gateway's port.
+CURL_REFUSED = STUB + "exit 7\n"
+# Stand in for the gateway (`uv run --no-sync khai gateway serve`) under gateway_script.
+GATEWAY_FAILS = """#!/bin/bash
+echo starting
+echo "error [invalid_log_setting]: Unknown log level" >&2
+exit 3
+"""
+GATEWAY_RUNS = """#!/bin/bash
+trap 'echo stopping; exit 0' TERM
+echo ready
+while :; do sleep 0.1; done
+"""
+# The khai console script that uv or pip installs into .venv/bin: records KHAI_ENV_FILE and its arguments.
+CLI = """#!/bin/bash
+printf 'khai\\tKHAI_ENV_FILE=%s' "$KHAI_ENV_FILE" >> "$STUB_LOG"
+printf '\\t%s' "$@" >> "$STUB_LOG"
+printf '\\n' >> "$STUB_LOG"
+"""
+# install_cli.sh runs uv in the checkout; `uv sync` installs the CLI into .venv.
+UV = STUB + """
+if [ "$1" = sync ]; then mkdir -p .venv/bin && cp "$STUB_CLI" .venv/bin/khai; fi
+"""
+# Stands in for python3 and for the .venv's python, which `-m venv` copies it to. `-c` prints
+# STUB_PYTHON_VERSION (3.12 when unset) and fails below 3.10; `-m pip` works once the folder has pip,
+# which `-m venv` and `-m ensurepip` add, and `-m pip install` installs the CLI beside it.
+PYTHON = STUB + """
+folder=$(dirname "$0")
+case "$1 $2" in
+  "-c "*) version=${STUB_PYTHON_VERSION:-3.12}; echo "$version"; [ "${version#3.}" -ge 10 ] ;;
+  "-m venv") mkdir -p "$3/bin" && cp "$0" "$3/bin/python" && : >"$3/bin/pip" ;;
+  "-m ensurepip") : >"$folder/pip" ;;
+  "-m pip")
+    [ -e "$folder/pip" ] || exit 1
+    if [ "$3" = install ]; then cp "$STUB_CLI" "$folder/khai"; fi ;;
+esac
 """
 API_KEY = "sk-onboarding-secret"
 # Stands in for integrations/compute/scripts/setup_worker.sh: records the settings it was run with
@@ -79,6 +134,9 @@ class OnboardingTests(unittest.TestCase):
         for tool in SYSTEM_TOOLS:
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.log = Path(holder.name) / "calls.log"
+        self.cli = Path(holder.name) / "cli"
+        self.cli.write_text(CLI, encoding="utf-8")
+        self.cli.chmod(0o755)
         self.home = Path(holder.name) / "home"
         self.home.mkdir()
         self.work = self.home / ".khai" / "working_directory"  # the default working folder
@@ -94,19 +152,20 @@ class OnboardingTests(unittest.TestCase):
 
     def stub(self, name, script=STUB):
         path = self.bin / name
+        path.unlink(missing_ok=True)  # a system tool's symlink: replace it, never write through it
         path.write_text(script, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
     def install_stubs(self, *, openshell=True):
         self.stub("docker", DOCKER)
-        self.stub("uv")
+        self.stub("uv", UV)
         self.stub("curl")
         if openshell:
             self.stub("openshell", OPENSHELL)
             self.stub("systemctl")
 
     def environment(self):
-        return {"PATH": str(self.bin), "HOME": str(self.home), "STUB_LOG": str(self.log)}
+        return {"PATH": str(self.bin), "HOME": str(self.home), "STUB_LOG": str(self.log), "STUB_CLI": str(self.cli)}
 
     def onboard(self, *answers):
         return subprocess.run(
@@ -119,13 +178,61 @@ class OnboardingTests(unittest.TestCase):
             timeout=30,
         )
 
-    def script(self, *arguments):
+    def script(self, *arguments, **variables):
         return subprocess.run(
             ["bash", str(self.root / "scripts" / arguments[0]), *arguments[1:]],
             capture_output=True,
             check=False,
             text=True,
+            env={**self.environment(), **variables},
+            timeout=30,
+        )
+
+    def gateway_script(self):
+        """The script that starts the gateway in the image (lib/common.sh, gateway_script)."""
+        return subprocess.run(
+            ["bash", "-c", 'source "$1"; gateway_script', "-", str(self.root / "scripts/lib/common.sh")],
+            capture_output=True,
+            check=True,
+            text=True,
             env=self.environment(),
+        ).stdout
+
+    def start_gateway_script(self, gateway, logs):
+        """Run gateway_script as the image would, with GATEWAY standing in for the gateway."""
+        self.stub("uv", gateway)
+        process = subprocess.Popen(
+            ["bash", "-c", self.gateway_script(), "khai-gateway", str(logs)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=self.environment(),
+            start_new_session=True,
+        )
+        self.addCleanup(self.kill_process_group, process)
+        return process
+
+    @staticmethod
+    def kill_process_group(process):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)  # the script and the stand-in gateway, if still running
+        except ProcessLookupError:
+            pass
+        process.stdout.close()
+        process.wait()
+
+    def khai_command(self):
+        return self.home / ".local" / "bin" / "khai"  # where install_cli.sh puts it without XDG_BIN_HOME
+
+    def run_khai(self, command, *arguments, **variables):
+        """Run the khai command the way a user would, from a folder without .env."""
+        return subprocess.run(
+            [str(command), *arguments],
+            capture_output=True,
+            check=False,
+            text=True,
+            cwd=self.home,
+            env={**self.environment(), **variables},
             timeout=30,
         )
 
@@ -170,18 +277,225 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn(["build", "-t", "khai-gateway:v1.0", "-f", f"{self.root}/Dockerfile", str(self.root)], docker)
         run = next(call for call in docker if call[0] == "run")
         self.assertEqual(run[:5], ["run", "--detach", "--name", "khai-gateway", "--network"])
-        self.assertEqual((run[5], run[-1]), ("host", "khai-gateway:v1.0"))
+        self.assertEqual(run[5], "host")
         # The working folder at the same path, written by the gateway with this account's group.
         self.assertIn(f"type=bind,src={self.work},dst={self.work}", run)
         self.assertEqual(run[run.index("--group-add") + 1], str(os.getgid()))
+        # The gateway starts through gateway_script, with its logs in the working folder.
+        self.assertEqual(run[run.index("--entrypoint") + 1], "bash")
+        image = run.index("khai-gateway:v1.0")
+        self.assertEqual(run[image + 1 :], ["-c", self.gateway_script(), "khai-gateway", f"{self.work}/logs/gateway"])
         passed = parse_dotenv(Path(f"{self.log}.env-file").read_text(encoding="utf-8"))
         self.assertEqual(passed["KHAI_LLM_API_KEY"], API_KEY)
         self.assertEqual(passed["KHAI_WORKER_LISTENER_PORT"], "2444")
         self.assertEqual(passed["KHAI_WORK_DIR"], str(self.work))
         self.assertFalse([key for key in passed if key.startswith(("KHAI_DEPLOY_", "KHAI_SANDBOX_", "KHAI_CONTAINER_"))])
         self.assertEqual(self.calls("uv"), [["sync", "--locked", "--inexact", "--extra", "apps"]])
+        self.assertTrue(os.access(self.khai_command(), os.X_OK))
+        self.assertIn("Chat:        khai session new", result.stdout)
+        self.assertIn(
+            f"Logs:        {self.work}/logs/gateway/, one per gateway start; 'scripts/container.sh logs' follows it.",
+            result.stdout,
+        )
         self.assertEqual(self.calls("curl")[0][-1], "http://127.0.0.1:8650/v1/user")
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
+
+    def test_the_gateway_script_writes_a_log_per_start_and_exits_with_the_gateway(self):
+        logs = self.work / "logs" / "gateway"  # missing: the script creates it
+
+        gateway = self.start_gateway_script(GATEWAY_FAILS, logs)
+        output, _ = gateway.communicate(timeout=30)
+
+        self.assertEqual(gateway.returncode, 3)
+        self.assertEqual(output, "starting\nerror [invalid_log_setting]: Unknown log level\n")  # the console
+        [log] = logs.iterdir()
+        self.assertRegex(log.name, r"^\d{8}T\d{6}Z\.log$")  # its start time, UTC
+        self.assertEqual(log.read_text(encoding="utf-8"), output)
+
+    def test_stopping_the_gateway_script_stops_the_gateway_and_logs_its_last_lines(self):
+        logs = self.work / "logs" / "gateway"
+        gateway = self.start_gateway_script(GATEWAY_RUNS, logs)
+        deadline = time.monotonic() + 10
+        while not any("ready" in log.read_text(encoding="utf-8") for log in logs.glob("*.log")):
+            self.assertLess(time.monotonic(), deadline, "the gateway did not start")
+            time.sleep(0.05)
+
+        gateway.send_signal(signal.SIGTERM)  # as `openshell sandbox stop` or `docker stop` do
+        gateway.communicate(timeout=15)
+
+        self.assertEqual(gateway.returncode, 0)
+        [log] = logs.glob("*.log")
+        self.assertEqual(log.read_text(encoding="utf-8"), "ready\nstopping\n")
+
+    def test_a_gateway_that_exits_in_the_sandbox_is_reported_with_the_end_of_its_log(self):
+        self.install_stubs()
+        self.bind_mounts_on()
+        self.assertEqual(self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.log.unlink()
+        self.stub("openshell", OPENSHELL_EXITED)
+        self.stub("curl", CURL_REFUSED)
+        logs = self.work / "logs" / "gateway"
+        (logs / "20000101T000000Z.log").write_text("an earlier start\n", encoding="utf-8")
+        log = logs / "29991231T235959Z.log"  # this start's
+        log.write_text("starting\nerror [invalid_log_setting]: Unknown log level\n", encoding="utf-8")
+
+        result = self.script("sandbox.sh", "create")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(self.calls("curl")), 1)  # no minute of waiting for a gateway that exited
+        self.assertIn("Sandbox khai-sandbox:\n  Phase: Error\n  Exit Code: 1\n", result.stderr)
+        self.assertIn(
+            f"The gateway's last output ({log}):\n  starting\n  error [invalid_log_setting]: Unknown log level\n"
+            f"Full log: {log}\n",
+            result.stderr,
+        )
+        self.assertNotIn("an earlier start", result.stderr)
+        self.assertIn("error: the gateway exited before it answered at http://127.0.0.1:8650/v1/user", result.stderr)
+
+    def test_a_gateway_container_that_exits_is_reported_with_the_end_of_its_log(self):
+        self.install_stubs(openshell=False)
+        self.assertEqual(self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "", "n").returncode, 0)
+        self.log.unlink()
+        self.stub("docker", DOCKER_EXITED)
+        self.stub("curl", CURL_REFUSED)
+        log = self.work / "logs" / "gateway" / "29991231T235959Z.log"
+        log.write_text("error [invalid_log_setting]: Unknown log level\n", encoding="utf-8")
+
+        result = self.script("container.sh", "run")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Container khai-gateway: exited (exit code 1)\n", result.stderr)
+        self.assertIn(f"  error [invalid_log_setting]: Unknown log level\nFull log: {log}\n", result.stderr)
+
+    def test_sandbox_logs_follows_the_newest_gateway_log(self):
+        self.install_stubs()
+        self.bind_mounts_on()
+        self.assertEqual(self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.stub("tail")
+        logs = self.work / "logs" / "gateway"
+
+        result = self.script("sandbox.sh", "logs")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"no gateway log in {logs} yet", result.stderr)
+
+        for name in ("20261117T090000Z.log", "20261118T081417Z.log"):
+            (logs / name).write_text("...\n", encoding="utf-8")
+        result = self.script("sandbox.sh", "logs")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("tail"), [["-n", "100", "-f", str(logs / "20261118T081417Z.log")]])
+
+    def test_env_values_reach_the_gateway_as_its_own_env_parser_reads_them(self):
+        self.install_stubs(openshell=False)
+        self.assertEqual(self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "", "n").returncode, 0)
+        lines = (
+            "KHAI_LOG_LEVELS=khai.harness=DEBUG,uvicorn.access=WARNING   # per-logger levels\n"
+            'KHAI_TEST_QUOTED="kept # inside quotes"\n'
+            "KHAI_TEST_HASH=no#comment\n"
+        )
+        with (self.root / ".env").open("a", encoding="utf-8") as env:
+            env.write(lines)
+
+        self.assertEqual(self.script("container.sh", "run").returncode, 0)
+
+        expected = parse_dotenv(lines)
+        self.assertEqual(expected["KHAI_LOG_LEVELS"], "khai.harness=DEBUG,uvicorn.access=WARNING")
+        env_file = Path(f"{self.log}.env-file").read_text(encoding="utf-8")
+        passed = dict(line.split("=", 1) for line in env_file.splitlines())  # Docker reads values verbatim
+        self.assertEqual({key: passed[key] for key in expected}, expected)
+
+    def test_the_khai_command_runs_this_checkout_with_its_env_file_from_any_folder(self):
+        self.install_stubs(openshell=False)
+        checkout = self.root.parent / "it's a \"checkout\" $HOME" / "khai"  # quoted in the command
+        checkout.parent.mkdir()
+        self.root = self.root.rename(checkout)
+
+        result = self.script("install_cli.sh")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("uv"), [["sync", "--locked", "--inexact", "--extra", "apps"]])
+        command = self.khai_command()
+        self.assertTrue(os.access(command, os.X_OK))
+        self.assertIn(f"{command.parent} is not on PATH yet", result.stdout)
+        self.assertEqual(self.run_khai(command, "session", "list").returncode, 0)
+        # An env file named in the environment wins.
+        self.assertEqual(self.run_khai(command, "session", "show", "abc", KHAI_ENV_FILE="/srv/other.env").returncode, 0)
+        self.assertEqual(
+            self.calls("khai"),
+            [[f"KHAI_ENV_FILE={checkout}/.env", "session", "list"], ["KHAI_ENV_FILE=/srv/other.env", "session", "show", "abc"]],
+        )
+
+        # Run again with the command's folder on PATH: the script replaces its own command.
+        result = self.script("install_cli.sh", PATH=f"{command.parent}:{self.bin}")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Installed the khai command: {command} (runs the CLI from any folder)", result.stdout)
+        self.assertNotIn("was not written by this script", result.stderr)
+
+    def test_without_uv_python_creates_the_venv_and_pip_installs_the_cli(self):
+        self.stub("python3", PYTHON)
+        folder = self.home / "bin"
+
+        result = self.script("install_cli.sh", XDG_BIN_HOME=str(folder))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("uv is not installed; installing with Python and pip.", result.stdout)
+        self.assertIn(["-m", "venv", str(self.root / ".venv")], self.calls("python3"))
+        self.assertEqual(self.calls("python")[-1], ["-m", "pip", "install", "--disable-pip-version-check", "-e", ".[apps]"])
+        self.assertIn("pip does not follow uv.lock", result.stderr)
+        self.assertFalse(self.khai_command().exists())  # XDG_BIN_HOME instead of ~/.local/bin
+        self.assertEqual(self.run_khai(folder / "khai", "session", "list").returncode, 0)
+        self.assertEqual(self.calls("khai"), [[f"KHAI_ENV_FILE={self.root}/.env", "session", "list"]])
+
+    def test_pip_can_be_chosen_over_uv_and_adds_pip_to_a_venv_made_by_uv(self):
+        self.install_stubs(openshell=False)
+        self.stub("python3", PYTHON)
+        venv = self.root / ".venv" / "bin"
+        venv.mkdir(parents=True)
+        shutil.copy2(self.bin / "python3", venv / "python")  # as uv makes it: without pip
+
+        result = self.script("install_cli.sh", "--pip")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("uv"), [])
+        self.assertEqual(self.calls("python3"), [])  # the existing .venv is kept
+        self.assertEqual(
+            [call[:3] for call in self.calls("python")][1:],
+            [["-m", "pip", "--version"], ["-m", "ensurepip", "--upgrade"], ["-m", "pip", "install"]],
+        )
+        self.assertTrue(os.access(self.khai_command(), os.X_OK))
+
+    def test_the_cli_needs_uv_or_python_3_10_or_later(self):
+        result = self.script("install_cli.sh")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("python3 was not found; the CLI needs Python 3.10 or later", result.stderr)
+
+        self.stub("python3", PYTHON)
+        result = self.script("install_cli.sh", STUB_PYTHON_VERSION="3.9")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the CLI needs Python 3.10 or later; python3 is 3.9", result.stderr)
+        self.assertFalse((self.root / ".venv").exists())
+        self.assertFalse(self.khai_command().exists())
+
+        result = self.script("install_cli.sh", "--uv")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("usage: scripts/install_cli.sh [--pip]", result.stderr)
+
+    def test_a_khai_command_this_script_did_not_write_is_left_alone(self):
+        self.install_stubs(openshell=False)
+        command = self.khai_command()
+        command.parent.mkdir(parents=True)
+        command.write_text("#!/bin/sh\necho another khai\n", encoding="utf-8")
+
+        result = self.script("install_cli.sh")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(command.read_text(encoding="utf-8"), "#!/bin/sh\necho another khai\n")
+        self.assertIn(f"{command} was not written by this script", result.stderr)
 
     def test_the_working_folder_is_prepared_for_the_gateway_a_local_worker_and_the_containers(self):
         self.install_stubs(openshell=False)
@@ -189,7 +503,7 @@ class OnboardingTests(unittest.TestCase):
         result = self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "2444", "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        for folder in (self.work, self.work / "data", self.work / "models"):
+        for folder in (self.work, self.work / "data", self.work / "models", self.work / "logs", self.work / "logs/gateway"):
             mode = folder.stat().st_mode
             self.assertTrue(mode & stat.S_ISGID and mode & stat.S_IWGRP, (folder, oct(mode)))
             self.assertEqual(folder.stat().st_gid, os.getgid())
@@ -302,7 +616,12 @@ class OnboardingTests(unittest.TestCase):
         openshell = self.calls("openshell")
         create = next(call for call in openshell if call[:2] == ["sandbox", "create"])
         self.assertEqual(create[2:7], ["--name", "khai-sandbox", "--from", "khai-gateway:v1.0", "--policy"])
-        self.assertEqual(create[-8:], ["--detach", "--", "uv", "run", "--no-sync", "khai", "gateway", "serve"])
+        command = create.index("--")
+        self.assertEqual(create[command - 1], "--detach")
+        # The gateway starts through gateway_script, with its logs in the working folder.
+        self.assertEqual(
+            create[command + 1 :], ["bash", "-c", self.gateway_script(), "khai-gateway", f"{self.work}/logs/gateway"]
+        )
         passed = dict(create[index + 1].split("=", 1) for index, word in enumerate(create) if word == "--env")
         # Inside the sandbox the listener binds every interface; the forward binds the chosen one.
         self.assertEqual(passed["KHAI_WORKER_LISTENER_ADDRESS"], "0.0.0.0")

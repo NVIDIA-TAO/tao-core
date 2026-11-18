@@ -146,7 +146,7 @@ start_gateway() {
 
 install_cli() {
   step "khai CLI"
-  if confirm "Install the khai CLI on this machine (uv sync into .venv)?" y; then
+  if confirm "Install the khai CLI on this machine (into .venv, and the khai command into ~/.local/bin)?" y; then
     "$SCRIPTS_DIR/install_cli.sh"
   else
     info "Skipped; run scripts/install_cli.sh later to install it."
@@ -229,8 +229,9 @@ print_next_steps() {
   port=$(setting KHAI_WORKER_LISTENER_PORT)
   listener=$(setting KHAI_WORKER_LISTENER_ADDRESS)
   step "Done"
-  info "Chat:        .venv/bin/khai session new"
-  info "Manage:      $manage status|stop|start|delete"
+  info "Chat:        khai session new"
+  info "Manage:      $manage status|logs|stop|start|delete"
+  info "Logs:        $(gateway_log_dir "$work_dir")/, one per gateway start; '$manage logs' follows it."
   info "Working folder: $work_dir (see README, Working folder)."
   if [ "$LOCAL_WORKER" = y ]; then
     info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
@@ -244,7 +245,7 @@ print_next_steps() {
       warn "the worker listener accepts this machine only (KHAI_WORKER_LISTENER_ADDRESS=127.0.0.1)"
     fi
   fi
-  info "Smoke test:  .venv/bin/khai smoke-test gpu \\"
+  info "Smoke test:  khai smoke-test gpu \\"
   info "               --s3-endpoint <url> --s3-bucket <bucket> --s3-access-key-id <id> --s3-secret-access-key <key>"
   if [ "$DEPLOY_MODE" = openshell ]; then
     info "             The sandbox policy must allow the S3 endpoint first (see README)."
