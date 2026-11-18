@@ -4,7 +4,7 @@
 
 The working components run as Jobs (``runner.operations.OperationComponent``: the request goes to
 ``khai-op run`` in the operation container, the result comes back): each model's analyzer, the
-annotated-pool selector, the pool check, the model-gear work and every bound model's operations
+pool check, the model-gear work and every bound model's operations
 (``mine`` too, for a model that declares it). The runner adds its own decisions in-process (routing,
 the iteration settings, the accumulated selection, checkpoint choice, the NAS controller).
 ``JOB_COMPONENTS`` maps each fixed Job component to its contract kind, the operation that runs it, its
@@ -41,6 +41,7 @@ from khai.harness.cv.registries.models import (
 from khai.harness.cv.registries.tasks import default_tasks
 from khai.harness.cv.runner import gears
 from khai.harness.cv.runner.engine.components import ComponentRegistry
+from khai.harness.cv.runner.mining import KNN, configuration_schema
 from khai.harness.cv.runner.operations import OperationComponent, Target
 
 # component -> (contract kind, the operation whose Job does its work, description, the decision values it
@@ -83,7 +84,7 @@ JOB_COMPONENTS = {
         Uses((Module.COMPILE,)),
     ),
 }
-ANALYZER_USES, SELECTOR_USES = Uses((Module.GAP_ANALYSIS,)), Uses((Module.MINING,))
+ANALYZER_USES = Uses((Module.GAP_ANALYSIS,))
 # model operation -> the decision values its Job uses (predict and evaluate score with the task's
 # protocol)
 OPERATION_USES = {
@@ -94,10 +95,6 @@ OPERATION_USES = {
     # the native mine flow analyzes the proxy first (its gap analysis and scoring), then mines
     Operation.MINE: Uses((Module.MINING, Module.GAP_ANALYSIS), (SCORING,)),
 }
-SELECTOR_DESCRIPTION = (
-    "Select unchanged annotated pool rows by pinned embedding cosine similarity; exclude previously "
-    "trained rows."
-)
 OPERATION_KINDS = {
     Operation.PREDICT: ComponentKind.INFERENCER,
     Operation.EVALUATE: ComponentKind.EVALUATOR,
@@ -118,7 +115,7 @@ MINE_REQUEST_SCHEMA = {
         "proxy": _REF,
         "pool": _REF,
         "heldout": {"type": "array", "items": _REF},
-        "configuration": json_schema(HybridMiningParams),
+        "configuration": {"anyOf": [configuration_schema(KNN), json_schema(HybridMiningParams)]},
         "exclude": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
     },
 }
@@ -131,11 +128,10 @@ def default_models() -> ModelRegistry:
 
 def default_registry(models: ModelRegistry | None = None) -> ComponentRegistry:
     """All reusable components except model operations, which need a binding: each model's analyzer,
-    the pool selector and ``JOB_COMPONENTS`` as Jobs, and the runner's decisions.
+    ``JOB_COMPONENTS`` as Jobs, and the runner's decisions.
     """
     models = models if models is not None else default_models()
     registry = ComponentRegistry()
-    profiles = tuple(sorted({models.get(model).task_profile for model in models.ids()}))
     for model in models.ids():
         spec = models.get(model)
         registry.register(
@@ -149,18 +145,6 @@ def default_registry(models: ModelRegistry | None = None) -> ComponentRegistry:
                 Target(Operation.ANALYZE, None, (spec.task_profile,), spec.id, ANALYZER_USES),
             )
         )
-    registry.register(
-        OperationComponent(
-            ComponentDescriptor(
-                id=ComponentId.NEIGHBOR_SELECTOR,
-                version=COMPONENT_VERSION,
-                kind=ComponentKind.ENHANCER,
-                task_profiles=profiles,
-                description=SELECTOR_DESCRIPTION,
-            ),
-            Target(Operation.MINE, None, profiles, uses=SELECTOR_USES),
-        )
-    )
     for component, (kind, operation, description, uses) in JOB_COMPONENTS.items():
         registry.register(
             OperationComponent(

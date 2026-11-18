@@ -256,16 +256,14 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   first) into one khai.core `Selection` of the same pool, which the train Job checks like a mined
   one. The mine step excludes every sample mined before, so no sample is selected twice. A rejected
   iteration's samples stay in the joined selection.
-- **Mining method.** The site's `methods.mining.default` (khai.core's CV defaults with the site's
-  `cv_defaults`; `runner/mining.py`) picks how every mine step mines. `knn_embedding` (khai.core's
-  default) runs the annotated-pool neighbour selector on the embeddings the proxy and pool rows
-  carry in the pinned space (staging checks them). `hybrid_mining` runs the bound model's own
-  `mine.<model>` Job (khai.cv's `MineOp`), seeded by the accepted checkpoint's proxy failures; it
-  returns a khai.core `Selection` and staging needs no embeddings. Its request names the
+- **Mining method.** The run's `methods.mining.default` (khai.core's CV defaults with the request's
+  `methods` on top; `runner/mining.py`) picks how every mine step mines. Both `knn_embedding`
+  (khai.core's default) and `hybrid_mining` run the bound model's own `mine.<model>` Job (khai.cv's
+  `MineOp`), seeded by the accepted checkpoint's proxy failures; the model encodes the proxy and the
+  pool itself, so no data carries embeddings. It returns a khai.core `Selection`. Its request names the
   checkpoint, the proxy, the pool, the held-out roles, the iteration's params as `configuration`
-  and every id mined before. Its params are the site's `hybrid_mining` defaults with the
-  workflow's `selection_policy` `max_samples` and `top_k` (as `neighbors_per_query`) on top;
-  without a prompt bank (`mining.prompts` in the binding's configuration) `exploration_fraction`
+  and every id mined before. Its params are the run's params of the method (the
+  defaults with the request's on top); without a prompt bank (`mining.prompts` in the binding's configuration) `exploration_fraction`
   is 0.
 - **No-gain patience.** The KPI & Config checker ends the loop (`no_improvement`) once
   `decisions.no_gain_patience` iterations in a row kept no candidate (a positive integer, 1 when
@@ -329,8 +327,7 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   has no point for them, so `iteration_settings` is the harness's own. A round chooses the params of
   the site's mining method, not the method; the training configuration is the binding's, fixed per
   revision; the `train` result carries no validation metrics. The bound model's `mine` request
-  schema is the harness's (`runner/compose.MINE_REQUEST_SCHEMA`): khai.core's `SelectRequest` is the
-  neighbour selector's.
+  schema is the harness's (`runner/compose.MINE_REQUEST_SCHEMA`).
 - **No compute-cluster execution backend.** The gear sessions run local `khai-op` Jobs; the port is
   khai.core's `khai.core.cv.container.ExecutionPort`.
 - **The scripted Data Gear recipe's `mine` and `profile` steps are not pack operations.** A site

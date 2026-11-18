@@ -27,7 +27,7 @@ Every step that touches data or a model, and every planning-time dataset read, i
 
 ``OperationComponent`` is a runner component whose work is one Job (analyzers, mining, the pool check,
 model operations, the model gear's pack-backed work); ``DatasetOperations`` are the dataset services
-(probe, profile, snapshot, check_disjoint, check_embeddings) that staging and graph building read
+(probe, profile, snapshot, check_disjoint) that staging and graph building read
 data through. Each Job carries the decision values its work uses, resolved here from the
 client's defaults (``khai.core.cv.resolved``): the worker decides nothing from its own.
 
@@ -698,16 +698,6 @@ class DatasetOperations:
             Operation.CHECK_DISJOINT,
             {"datasets": dict(datasets), "format": data_format},
             self._snapshots(datasets.values(), _documents),
-        )
-
-    def check_embeddings(self, datasets: tuple, space: str) -> dict[str, Any]:
-        """Every row of ``datasets`` carries a finite, nonzero vector in ``space``, all of one
-        dimension.
-        """
-        return self._run(
-            Operation.CHECK_EMBEDDINGS,
-            {"datasets": [dict(ref) for ref in datasets], "space": space},
-            self._snapshots(datasets, _outside_images),
         )
 
 

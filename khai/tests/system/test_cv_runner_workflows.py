@@ -130,7 +130,7 @@ class RunnerLoopTests(unittest.TestCase):
     def test_evaluate_and_deft_specs_plan_from_the_same_spec_shape(self):
         evaluate = run_graph(BoundRunner(self.runner, self.binding), self.spec("evaluate"))
         self.assertEqual([s["id"] for s in evaluate["steps"]], ["baseline"])
-        settings = {"iterations": 1, "selection_policy": self.inputs["selection_policy"]}
+        settings = {"iterations": 1}
         deft = run_graph(
             BoundRunner(self.runner, self.binding),
             self.spec(MINING_DEFT["id"], settings),

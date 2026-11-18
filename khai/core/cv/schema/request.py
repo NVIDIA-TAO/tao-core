@@ -8,8 +8,9 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
     workflow: deft            # a predefined workflow (khai.core/cv/workflows/), or your own config
     deft:                     # that workflow's settings, in a block named after its id (only this block)
       iterations: 3
-      selection_policy: {embedding_space: siglip2.image.v1, top_k: 10, max_samples: 100,
-                         similarity_threshold: 0.3}
+    methods:                  # optional: the methods the user chose, each over defaults.py ``methods:``
+      mining: {name: knn_embedding, params: {max_samples: 500}}   # params left out stay the defaults'
+      gap_analysis: {name: astra_attribute}
     task: segmentation.semantic.v1   # the task profile; a list when one model serves several tasks
     model: {id: segformer, checkpoint: hf://nvidia/segformer-b2-ade}
     # model: {candidates: [segformer, oneformer], max_candidates: 2}   # ... or let the planner pick
@@ -35,8 +36,9 @@ from pydantic import Field, model_validator
 
 from khai.core.cv import kpi as M
 from khai.core.cv.schema.common import Budget, Document, Object, OpenDocument, Text
+from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import Deployment
-from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Gear, Orientation, PoolSource, Role, TargetKind
+from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Gear, Module, Orientation, PoolSource, Role, TargetKind
 
 _WORKFLOWS_DIR = Path(__file__).resolve().parent.parent / "workflows"
 
@@ -153,6 +155,9 @@ class Requirements(Document):
     data: Optional[Annotated[dict[str, Union[DatasetEntry, Pool]], Field(min_length=1)]] = None
     kpi: Optional[Union[Kpi, Objective]] = None
     scoring: Optional[dict[str, Object]] = None  # {task_id: options}, validated by each task profile
+    # {module: {name, params}}: the methods the user chose, each over defaults.py ``methods:`` (params left
+    # out stay the defaults'); checked by the planner
+    methods: Optional[dict[Module, MethodSpec]] = None
     budget: Optional[Budget] = None
     deployment: Optional[Deployment] = None  # where the deployable model runs
     target: Optional[Target] = None

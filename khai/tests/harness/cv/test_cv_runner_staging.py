@@ -17,7 +17,6 @@ from harness_cv_support import (
     pas_request,
 )
 
-from khai.core.cv.defaults import load
 from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import ErrorCategory, KhaiError
@@ -34,20 +33,20 @@ from khai.harness.cv.runner.staging import (
     check_experiment,
     objective,
     stage_datasets,
+    stage_methods,
 )
 
 TASK = "segmentation.referring.v1"
-SPACE = "fixture-v1"
 PROVIDER = ErrorCategory.PROVIDER
 
 
 class FakeDatasets:
     """Stages any location as a snapshot reference (and records it); refuses locations named
-    ``broken``; a location named ``missing`` is not reachable. Records the embedding checks; the
-    disjointness check fails when ``overlap`` is set."""
+    ``broken``; a location named ``missing`` is not reachable. The disjointness check fails when
+    ``overlap`` is set."""
 
     def __init__(self):
-        self.staged, self.embedding_checks, self.overlap = [], [], False
+        self.staged, self.overlap = [], False
 
     def probe(self, location):
         return {"reachable": "missing" not in location, "listing": f"listing of {location}"}
@@ -69,10 +68,6 @@ class FakeDatasets:
         if self.overlap:
             fail(ErrorCode.ROLE_OVERLAP, "proxy and benchmark share a sample", path=["data"])
         return {role: {"format": data_format} for role in datasets}
-
-    def check_embeddings(self, datasets, space):
-        self.embedding_checks.append((len(datasets), space))
-        return {}
 
 
 class StagingCase(unittest.TestCase):
@@ -156,13 +151,11 @@ class StagingTests(StagingCase):
 
 
 class CheckTests(StagingCase):
-    """``check_experiment`` on the fixture's staged roles, each snapshot carrying ``spaces``."""
+    """``check_experiment`` on the fixture's staged roles."""
 
-    def check(self, spaces=(SPACE,), datasets=None, settings=None):
+    def check(self, datasets=None, settings=None):
         datasets = self.inputs["datasets"] if datasets is None else datasets
-        snapshots = {
-            role: {"format": self.binding.format, "embedding_spaces": list(spaces)} for role in datasets
-        }
+        snapshots = {role: {"format": self.binding.format} for role in datasets}
         experiment = {
             "binding": BINDING,
             "checkpoint": self.inputs["checkpoint"],
@@ -172,42 +165,22 @@ class CheckTests(StagingCase):
         found = objective(self.context, self.request, [self.context.host(BINDING)])
         return check_experiment(self.staging, experiment, CheckInputs(found, datasets, snapshots))
 
-    def unpinned_settings(self):
-        policy = dict(self.request["deft_mining"]["selection_policy"])
-        policy.pop("embedding_space")
-        return {**self.request["deft_mining"], "selection_policy": policy}
+    def stage(self, params=None, name="knn_embedding"):
+        """The request's methods (its mining ``name`` with ``params``) staged on the fixture's roles."""
+        datasets = self.inputs["datasets"]
+        snapshots = {role: {"format": self.binding.format} for role in datasets}
+        found = objective(self.context, self.request, [self.context.host(BINDING)])
+        given = self.request["methods"]["mining"]["params"] if params is None else params
+        mining = {"name": name, "params": dict(given)}
+        inputs = CheckInputs(found, datasets, snapshots)
+        return stage_methods(self.staging, self.context.host(BINDING), {"mining": mining}, inputs)
 
-    def test_a_feasible_experiment_checks_the_embeddings_of_its_pinned_space(self):
-        host, workflow, settings = self.check()
+    def test_a_feasible_experiment_leaves_its_mining_params_to_the_models_mine(self):
+        host, workflow, _ = self.check()
         self.assertEqual((host.id, workflow.id), (BINDING, self.request["workflow"]))
-        self.assertEqual(settings["selection_policy"]["embedding_space"], SPACE)
-        self.assertEqual([space for _, space in self.datasets.embedding_checks], [SPACE])
-
-    def test_an_unpinned_policy_is_pinned_to_the_one_space_the_data_carries(self):
-        _, _, settings = self.check(settings=self.unpinned_settings())
-        self.assertEqual(settings["selection_policy"]["embedding_space"], SPACE)
-
-    def test_an_unpinned_policy_over_data_with_two_spaces_names_the_setting(self):
-        with self.assertRaises(KhaiError) as raised:
-            self.check(spaces=(SPACE, "other-v1"), settings=self.unpinned_settings())
-        self.assertEqual(raised.exception.code, ErrorCode.INVALID_SETTINGS)
-        self.assertIn("selection_policy.embedding_space", raised.exception.message)
-
-    def test_hybrid_mining_needs_no_embeddings_and_pins_no_space(self):
-        hybrid = load({"methods": {"mining": {"default": "hybrid_mining"}}})
-        config = binding_config(
-            self.binding,
-            id=BINDING,
-            name="PAS fixture",
-            simulation=True,
-            checkpoint=self.inputs["checkpoint"],
-        )
-        context = CvContext(BindingCatalog(default_models(), [config], defaults=hybrid), defaults=hybrid)
-        self.staging = StagingContext(context, self.datasets, self.fixture.artifacts)
-        self.context = context
-        _, _, settings = self.check(spaces=(), settings=self.unpinned_settings())
-        self.assertNotIn("embedding_space", settings["selection_policy"])
-        self.assertEqual(self.datasets.embedding_checks, [])
+        for name in ("knn_embedding", "hybrid_mining"):
+            staged = self.stage(params={"max_samples": 500}, name=name)
+            self.assertEqual(staged["mining"], {"name": name, "params": {"max_samples": 500}})
 
     def test_a_workflow_role_without_staged_data_fails(self):
         datasets = {k: v for k, v in self.inputs["datasets"].items() if k != "proxy"}

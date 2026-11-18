@@ -375,8 +375,37 @@ def method_params(module: Module | str, name: str, params: Mapping[str, Any] | N
             f"No params contract for method {name!r} of module {Module(module).value}"
             " (khai.core.cv.schema.methods)"
         )
-    merged = _merge(load()["methods"][Module(module).value][name], params)
+    base = load()["methods"][Module(module).value][name]
+    merged = _merge(base, _with_floor(base, params))
     return model.check(merged, f"params of {Module(module).value}.{name}")
+
+
+def _with_floor(base: Mapping[str, Any], params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """``params`` with a requested ``min_similarity`` below ``base``'s ``hard_min_similarity`` lowering that
+    floor too, unless the request sets the floor itself."""
+    params = dict(params or {})
+    requested = params.get("min_similarity")
+    if isinstance(requested, (int, float)) and "hard_min_similarity" in base:
+        params.setdefault("hard_min_similarity", min(requested, base["hard_min_similarity"]))
+    return params
+
+
+def with_methods(defaults: Mapping[str, Any], methods: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """``defaults`` with each of ``methods`` (``{module: {name, params}}``: a request's choices) as its
+    module's method, its params over the method's own, validated; what a run's steps and Jobs resolve
+    their decision values from."""
+    overrides = {
+        "methods": {
+            Module(module).value: {
+                "default": spec["name"],
+                spec["name"]: _with_floor(
+                    defaults["methods"][Module(module).value].get(spec["name"], {}), spec.get("params")
+                ),
+            }
+            for module, spec in methods.items()
+        }
+    }
+    return check(_merge(defaults, overrides)) if methods else deepcopy(dict(defaults))
 
 
 def default_values() -> dict[str, Any]:
@@ -500,14 +529,14 @@ def default_values() -> dict[str, Any]:
                     "hard_min_similarity": 0.6,
                     "similarity_step": 0.05,
                     "duplicate_similarity": 0.995,
-                    "exploration_fraction": 0.3,
+                    "exploration_fraction": 0.0,  # > 0 needs the model config's prompt bank
                     "diversity_weight": 0.2,
                     "chunk_size": 256,
                 },
                 "knn_embedding": {
-                    "top_k": 10,
-                    "max_samples": 100,
-                    "similarity_threshold": 0.3,
+                    "top_k": 25,
+                    "max_samples": 10000,
+                    "similarity_threshold": -1.0,  # no cutoff: the top_k nearest per query (cosine is >= -1)
                     "chunk_size": 512,
                 },
             },

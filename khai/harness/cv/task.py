@@ -77,6 +77,7 @@ GEARS_SCHEMA = {
             "properties": {"deployment": _OBJECT, "settings": _OBJECT},
         },
         "decisions": _OBJECT,  # who answers the gears' decision points (``answerer``)
+        "methods": _OBJECT,  # the methods the request chose ({module: {name, params}}), over the CV defaults
         # the teacher's GPU hours and, when the site or the proposal sets one, its loop time
         "budget": {**BUDGET_SCHEMA, "additionalProperties": False},
     },

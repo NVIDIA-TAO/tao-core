@@ -22,7 +22,6 @@ from khai.harness.cv.runner.gears.data_gear.steps import (
     check_pool,
     generate,
     mine,
-    prepare_mine,
     route,
     verify,
 )
@@ -39,7 +38,7 @@ STEPS = {
     "auto_label": auto_label,
     "verify": verify,
 }
-PREPARE = {"mine": prepare_mine}
+PREPARE = {}
 DEFAULTS = {
     DecisionPoint.FAILURE_MODES: failure_modes,
     DecisionPoint.ROUTING: default_routes,

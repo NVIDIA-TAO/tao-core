@@ -9,6 +9,8 @@ import pytest
 from harness_support import SCENARIO, task, write_site
 
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
+from khai.core.cv.defaults import load as load_cv_defaults
+from khai.core.cv.defaults import with_methods
 from khai.core.errors import KhaiError, NotFoundError, ValidationError
 from khai.harness.agents.instructions import (
     CV_AGENT,
@@ -27,7 +29,7 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_tool_refs,
 )
 from khai.harness.cv.loop.actions import run_action
-from khai.harness.cv.loop.session import load_site
+from khai.harness.cv.loop.session import endpoint_defaults, load_site
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
 from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
@@ -400,14 +402,25 @@ def test_the_gateways_llm_endpoint_is_what_the_methods_calling_an_llm_default_to
     assert shipped["api_key_env"] == "NVIDIA_API_KEY"  # Without an endpoint, the CV defaults' own.
 
 
-def test_a_sites_cv_defaults_still_choose_over_the_gateways_endpoint(tmp_path):
-    chosen = {"methods": {"gap_analysis": {"astra_attribute": {"model": "site-vlm"}}}}
-    (tmp_path / "site.json").write_text(json.dumps({"bindings": [], "cv_defaults": chosen}))
-    astra = load_site(tmp_path / "site.json", ENDPOINT).defaults["methods"]["gap_analysis"]["astra_attribute"]
-    assert (astra["model"], astra["base_url"], astra["api_key_env"]) == (
-        "site-vlm",
+def test_a_site_file_with_cv_defaults_is_refused_the_cv_defaults_are_khais(tmp_path):
+    chosen = {"methods": {"gap_analysis": {"default": "astra_attribute"}}}
+    (tmp_path / "site.json").write_text(json.dumps({"cv_defaults": chosen}))
+    with pytest.raises(ValidationError) as refused:
+        load_site(tmp_path / "site.json", ENDPOINT)
+    assert refused.value.code == "invalid_config"
+    assert "cv_defaults" in refused.value.info.message
+
+
+def test_a_requests_method_params_choose_over_the_gateways_endpoint():
+    defaults = with_methods(
+        load_cv_defaults(endpoint_defaults(ENDPOINT)),
+        {"gap_analysis": {"name": "astra_attribute", "params": {"model": "user-vlm"}}},
+    )
+    astra = defaults["methods"]["gap_analysis"]
+    assert astra["default"] == "astra_attribute"
+    assert (astra["astra_attribute"]["model"], astra["astra_attribute"]["base_url"]) == (
+        "user-vlm",
         ENDPOINT["base_url"],
-        ENDPOINT["api_key_env"],
     )
 
 

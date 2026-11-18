@@ -17,7 +17,7 @@ from typing import Annotated, Literal, Optional
 from pydantic import Field, model_validator
 
 from khai.core.cv.schema.common import Document, Object, Text
-from khai.core.cv.vocab import Device, Name, Operation, PackRole, PackStatus, SearchMethod
+from khai.core.cv.vocab import Device, Module, Name, Operation, PackRole, PackStatus, SearchMethod
 
 CONTRACT_VERSION = 1
 WORKER_PACKAGE = "khai.op"  # the worker runtime (model code, tasks, gear-module methods)
@@ -206,6 +206,7 @@ class ModelMetadata(Document):
     supports_epochs: Optional[bool] = None  # train() honors the job's per-experiment epochs
     license: Optional[str] = None
     sources: Optional[ModelSources] = None  # where its base weights and starting checkpoint come from
+    methods: Optional[dict[Module, Text]] = None  # the model's own method per module, over khai's defaults
 
     @model_validator(mode="after")
     def _no_repeats(self):

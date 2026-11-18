@@ -10,16 +10,17 @@ the folder ``SessionConfig.load`` is given (the gateway's working folder for its
 
 ``site`` is the site the loop plans against (``CvContext``)::
 
-    {"cv_defaults": {...}, "stores": {...}, "data_gear": {...}}
+    {"stores": {...}, "data_gear": {...}}
 
 The models the loop plans with are not the site's: the model catalog is khai's built-in model
 configurations (``khai/core/cv/config/models``), one binding per model with its id
 (``registries.bindings.catalog_bindings``). A site file that still lists ``bindings`` is refused
 (``invalid_config``); an empty list, as onboarding wrote before, is accepted.
-``cv_defaults`` (optional) override the CV defaults (``khai.core.cv.defaults``); ``stores`` (optional)
-are the site's dataset and model stores and model sources (``cv/stores.py``); ``data_gear``
-(optional) holds this machine's values of the config's ``data_gear``: ``gpus`` and the execution's
-``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` and ``min_free_gb``
+The CV defaults are khai's own (``khai.core.cv.defaults``) and a plan's request chooses its methods
+(``methods``): a site file that still has ``cv_defaults`` is refused (``invalid_config``).
+``stores`` (optional) are the site's dataset and model stores and model sources (``cv/stores.py``);
+``data_gear`` (optional) holds this machine's values of the config's ``data_gear``: ``gpus`` and the
+execution's ``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` and ``min_free_gb``
 (``SITE_DATA_GEAR_SCHEMA``).
 ``defaults`` is optional: the site's task defaults that complete partial TaskSpecs
 (``cv/defaults.py``). ``domain`` is optional: ``scripted`` (default) runs the gear recipes on the
@@ -41,7 +42,7 @@ may wait for the plan supervisor's decision after a gear stage ended before the 
 The composition root may give the session an ``llm_endpoint``: the gateway's own LLM endpoint as
 the params a method that calls one takes (``ENDPOINT_PARAMS``: ``model``, ``base_url`` and
 ``api_key_env``, the environment variable holding its API key). Every such method of the CV defaults
-(``gap_analysis.astra_attribute``) then defaults to it, below the site's ``cv_defaults``
+(``gap_analysis.astra_attribute``) then defaults to it, below a request's ``methods``
 (``endpoint_defaults``), and a gear Job whose method names its key gets the key as a credential
 (``GearSite.credentials``).
 
@@ -75,7 +76,7 @@ from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import STAGES
 from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
-from khai.harness.cv.schema import merged, read_json, require_schema
+from khai.harness.cv.schema import read_json, require_schema
 from khai.harness.cv.stores import STORES_SCHEMA, ContainerPaths, Stores
 from khai.harness.cv.targets import Gear
 
@@ -237,7 +238,6 @@ SITE_SCHEMA = {
     "additionalProperties": False,
     "properties": {
         "bindings": {"type": "array", "items": {"type": "object"}},  # retired: only an empty list
-        "cv_defaults": {"type": "object"},
         "stores": STORES_SCHEMA,
         "data_gear": SITE_DATA_GEAR_SCHEMA,
     },
@@ -340,11 +340,18 @@ def service_session(
 
 def load_site(path: Path, llm_endpoint: Mapping[str, str] | None = None) -> CvContext:
     """The site a khai.op config names: the model catalog's bindings (``catalog_bindings``: one per
-    built-in model), the CV defaults with the site's overrides, over ``llm_endpoint``'s
-    (``endpoint_defaults``), and the site's stores. ``invalid_config`` for a malformed file or one that
-    still lists bindings.
+    built-in model), khai's CV defaults over ``llm_endpoint``'s (``endpoint_defaults``), and the site's
+    stores. ``invalid_config`` for a malformed file or one that still lists bindings or ``cv_defaults``.
     """
     raw = read_json(path, "site")
+    if isinstance(raw, Mapping) and "cv_defaults" in raw:
+        raise ValidationError(
+            "invalid_config",
+            f"{path} has cv_defaults, which are no longer read: the CV defaults are khai's"
+            " (khai/core/cv/defaults.py) and a plan's request chooses its methods. Remove cv_defaults"
+            " from the site file.",
+            {"path": str(path)},
+        )
     require_schema(SITE_SCHEMA, raw, "invalid_config", "The site is invalid")
     if raw.get("bindings"):
         raise ValidationError(
@@ -353,7 +360,7 @@ def load_site(path: Path, llm_endpoint: Mapping[str, str] | None = None) -> CvCo
             " configurations (khai/core/cv/config/models). Remove the bindings from the site file.",
             {"path": str(path)},
         )
-    defaults = load_cv_defaults(merged(endpoint_defaults(llm_endpoint), raw.get("cv_defaults") or {}))
+    defaults = load_cv_defaults(endpoint_defaults(llm_endpoint))
     models = ModelRegistry(catalog_specs(), defaults=defaults)
     stores = Stores.load(raw["stores"], path.parent) if "stores" in raw else None
     catalog = BindingCatalog(models, catalog_bindings(models), defaults=defaults)

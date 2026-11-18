@@ -47,6 +47,7 @@ defaults and reports each value it filled.
    | `deployment` | `{"device", "runtime" ("trt" or "ort"), "precision" ("fp32", "fp16", "fp8", "int8")}` as given. |
    | `budget` | `{"gpu_hours", "wall_clock_s"}` as given; a number of teachers is `model.max_candidates`. |
    | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the `workflow` the request names, else the one the first `task_draft` returns (draft, then add the block and draft again). |
+   | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. Never add a method the user did not ask for. |
 
    Write identifiers in the forms the tools use: lower-case precision and runtime, ids from the
    catalog.

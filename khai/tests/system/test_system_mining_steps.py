@@ -79,7 +79,7 @@ class WorkflowCatalogTests(unittest.TestCase):
             ["augment", "evaluate", "generate", "predict", "pseudo_label", "train", "verify"],
         )
         self.assertEqual(set(deft["dataset_roles"]), {"proxy", "mining_pool", "benchmark"})
-        self.assertEqual(deft["required_settings"], ["selection_policy"])
+        self.assertNotIn("selection_policy", deft["settings"])  # mining is the run's methods
         self.assertIn("enhancer", deft["component_kinds"])
         # The checker ends every
         self.assertEqual([step["step"] for step in deft["baseline"]], ["evaluate", "check"])
@@ -94,11 +94,11 @@ class HybridMineStepTests(unittest.TestCase):
     accepted checkpoint's proxy failures, within the iteration's budget, excluding every sample mined
     before; its selection is what the train step's accumulate step joins."""
 
-    POLICY = {"top_k": 4, "max_samples": 20, "similarity_threshold": 0.0}
+    BUDGET = {"max_samples": 20, "neighbors_per_query": 4}  # the request's hybrid params
     TEXT_SCALE = {"min_similarity": 0.2, "hard_min_similarity": 0.0, "similarity_step": 0.02}
 
     def plan(self, round_number):
-        hybrid = {"default": "hybrid_mining", "hybrid_mining": self.TEXT_SCALE}
+        hybrid = {"default": "hybrid_mining", "hybrid_mining": {**self.TEXT_SCALE, **self.BUDGET}}
         spec = SimpleNamespace(failure_kinds=("retrieval.miss_at_1",), supports_epochs=True)
         binding = SimpleNamespace(
             model="siglip2-pas", profile="embedding.retrieval.v1", config={}, spec=spec
@@ -122,7 +122,7 @@ class HybridMineStepTests(unittest.TestCase):
 
     def iteration(self, plan, prefix):
         """One iteration's route, mine and train steps, as the deft_mining workflow lays them out."""
-        options = {"policy": dict(self.POLICY), "routed_kinds": None}
+        options = {"routed_kinds": None}
         gears.steps()["route"](plan, f"{prefix}_route", options)
         mine = {"pool": "mining_pool", "query": "proxy", "heldout": ["benchmark"], **options}
         gears.steps()["mine"](plan, f"{prefix}_select", mine)
@@ -144,11 +144,11 @@ class HybridMineStepTests(unittest.TestCase):
         configuration = settings["input"]["configuration"]
         self.assertEqual(
             (configuration["max_samples"], configuration["neighbors_per_query"]), (20, 4)
-        )  # the plan's budget and top_k
+        )  # the run's hybrid params
         self.assertEqual(
             {key: configuration[key] for key in self.TEXT_SCALE}, self.TEXT_SCALE
         )  # the site's
-        self.assertEqual(configuration["exploration_fraction"], 0.0)  # no prompt bank
+        self.assertEqual(configuration["exploration_fraction"], 0.0)  # khai's default
         self.assertEqual(mine["component"], "mine.siglip2-pas")
         self.assertEqual(
             mine["input"],
@@ -175,11 +175,6 @@ class HybridMineStepTests(unittest.TestCase):
             second["i2_train_accumulate"]["input"]["previous"], output_of("i1_train_accumulate")
         )
 
-    def test_hybrid_needs_no_embeddings_before_the_loop(self):
-        gears.prepare()["mine"](
-            self.plan(1), {"policy": dict(self.POLICY), "query": "proxy", "pool": "mining_pool"}
-        )
-
     def test_a_model_that_mines_registers_its_mine_job_with_the_hybrid_request(self):
         defaults = load({"methods": {"mining": {"default": "hybrid_mining"}}})
         params = defaults["methods"]["mining"]["hybrid_mining"]
@@ -204,3 +199,29 @@ class HybridMineStepTests(unittest.TestCase):
         values = resolve(defaults, OPERATION_USES[Operation.MINE], request)["options"]["methods"]
         self.assertEqual(values["mining"], {"name": "hybrid_mining", "params": request["configuration"]})
         self.assertEqual(values["gap_analysis"]["name"], defaults["methods"]["gap_analysis"]["default"])
+
+    def test_knn_is_the_models_mine_on_its_own_embeddings(self):
+        plan = self.plan(1)
+        plan.defaults = load({"methods": {"mining": {"default": "knn_embedding"}}})
+        steps = self.iteration(plan, "i1")
+        settings, mine = steps["i1_route_settings"]["input"], steps["i1_select"]
+        self.assertEqual(mine["component"], "mine.siglip2-pas")
+        self.assertEqual(mine["input"]["checkpoint"], {"$from": "teacher"})
+        self.assertNotIn("embedding_space", settings["configuration"])
+        registry = default_registry()
+        register_model(registry, BindingRequest("siglip2-pas", None, {}))
+        ref = {"uri": "file:///x", "sha256": "a" * 64, "schema": "dataset"}
+        request = {
+            "schema_version": 1,
+            "checkpoint": {**ref, "schema": "model-checkpoint"},
+            "proxy": ref,
+            "pool": ref,
+            "heldout": [],
+            "configuration": {**settings["configuration"], "max_samples": 7},
+            "exclude": [],
+        }
+        validate_json(request, registry.describe("mine.siglip2-pas")["input_schema"])
+        values = resolve(plan.defaults, OPERATION_USES[Operation.MINE], request)["options"]["methods"]
+        self.assertEqual(values["mining"]["name"], "knn_embedding")
+        self.assertEqual(values["mining"]["params"]["max_samples"], 7)
+        self.assertNotIn("embedding_space", values["mining"]["params"])

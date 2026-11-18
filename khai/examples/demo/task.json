@@ -1,11 +1,14 @@
 {
   "schema_version": 1,
   "workflow": "deft_mining",
-  "deft_mining": {
-    "selection_policy": {
-      "top_k": 5,
-      "max_samples": 200,
-      "similarity_threshold": 0.5
+  "methods": {
+    "mining": {
+      "name": "knn_embedding",
+      "params": {
+        "top_k": 5,
+        "max_samples": 200,
+        "similarity_threshold": 0.5
+      }
     }
   },
   "task": "segmentation.semantic.v1",

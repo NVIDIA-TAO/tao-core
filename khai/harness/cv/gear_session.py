@@ -78,6 +78,7 @@ from khai.core.cv.container import (
     Stage,
     execution_project_id,
 )
+from khai.core.cv.defaults import with_methods
 from khai.core.cv.validation import atomic_json, file_sha256
 from khai.core.cv.vocab import ErrorCode, Operation, RunState, StepState, StopCause, operation_component
 from khai.core.errors import (
@@ -276,8 +277,12 @@ class GearSite:
             self.root / RUNNER_DIR, defaults=self.context.defaults, telemetry=self.telemetry
         )
 
-    def client(self, providers: WorkspaceProviders) -> OperationClient:
-        return OperationClient(self, providers, self.context.defaults)
+    def client(
+        self, providers: WorkspaceProviders, defaults: Mapping[str, Any] | None = None
+    ) -> OperationClient:
+        """The Jobs' client, resolving their decision values from ``defaults`` (the run's; else the CV
+        defaults)."""
+        return OperationClient(self, providers, self.context.defaults if defaults is None else defaults)
 
     def release(self, plan_id: str, session_state: str) -> None:
         """Close the plan's resources after a success, else stop them (a Job may still run)."""
@@ -1518,7 +1523,7 @@ class GearSessions:
         self._cancel_marker(job_id).touch()
         run = self._run_of(record)
         if run is not None:  # a live run stops at its next safe point, its running Job cancelled
-            self._runner(record["job"])[0].runner.cancel(run["id"])
+            self._runner(record["job"], record.get("spec"))[0].runner.cancel(run["id"])
         if record["state"] in (SessionState.SUBMITTED, SessionState.AWAITING_DECISION):
             self._drive(job_id)
 
@@ -1549,7 +1554,9 @@ class GearSessions:
                 {"job_id": job_id, "step": step},
             )
         try:
-            self._runner(record["job"])[0].runner.answer_decision(record["run_id"], step, answer)
+            self._runner(record["job"], record.get("spec"))[0].runner.answer_decision(
+                record["run_id"], step, answer
+            )
         except ValueError as error:
             fail(ErrorCode.INVALID_ARGUMENTS, str(error))
         answered = {"step": step, "point": record["decision"]["point"], "answered_by": answered_by}
@@ -1604,6 +1611,7 @@ class GearSessions:
             job = record["job"]
             bound, providers = self._runner(job)
             spec = record.get("spec") or self.spec(job, bound, providers, control)
+            bound, providers = self._runner(job, spec)  # with the staged methods (knn's pinned space)
         except RunCancelled as stopped:
             return {**self._load(job_id), "state": SessionState.CANCELLED, "error": stopped.message}
         if not record.get("run_id") and control.requested():
@@ -1713,9 +1721,12 @@ class GearSessions:
             fail(ErrorCode.DATASET, "; ".join(issue["message"] for issue in issues))
         return staging, datasets, snapshots
 
-    def _runner(self, job: Mapping[str, Any]) -> tuple[BoundRunner, WorkspaceProviders]:
+    def _runner(
+        self, job: Mapping[str, Any], spec: Mapping[str, Any] | None = None
+    ) -> tuple[BoundRunner, WorkspaceProviders]:
         """A runner of the session's revision with the teacher bound (its configuration overridden by
-        the request's ``config``).
+        the request's ``config``), its steps and Jobs resolving their decision values from the CV
+        defaults with the run's methods (the staged ``spec``'s, else the job's) on top.
         """
         context = self._site.context
         host = context.host(job["binding"])
@@ -1727,12 +1738,11 @@ class GearSessions:
             registry, BindingRequest(model.model, pack, config, timeout_seconds=model.timeout_seconds)
         )
         providers = self._site.providers
-        operations = RevisionOperations(self._site.client(providers), job["plan_id"], job["revision"])
-        runner = Runner(
-            registry,
-            providers,
-            RunnerOptions(defaults=context.defaults, operations=operations),
-        )
+        methods = (spec or {}).get("methods") or job.get("methods") or {}
+        defaults = with_methods(context.defaults, methods)
+        client = self._site.client(providers, defaults)
+        operations = RevisionOperations(client, job["plan_id"], job["revision"])
+        runner = Runner(registry, providers, RunnerOptions(defaults=defaults, operations=operations))
         return BoundRunner(runner, binding), providers
 
     # --- the session records

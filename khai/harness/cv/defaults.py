@@ -7,9 +7,7 @@ The defaults come from a JSON file named in the khai.op config; each section is 
 (``khai.core.cv.schema.Requirements``)::
 
     {"request": {"workflow": "deft_mining",
-                 "deft_mining": {"iterations": 2,
-                                 "selection_policy": {"top_k": 5, "max_samples": 200,
-                                                      "similarity_threshold": 0.5}},
+                 "deft_mining": {"iterations": 2},
                  "budget": {"gpu_hours": 10},
                  "deployment": {"device": "jetson-agx-orin", "runtime": "trt", "precision": "fp16"}},
      "profiles": {"<task profile>": {"kpi": {"objectives": [{"metric": "...", "target": 0.7}],

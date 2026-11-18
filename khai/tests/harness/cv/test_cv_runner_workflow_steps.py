@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Workflow configuration checks that need no gear package or op stack: configs are validated when
-loaded and the selection-policy setting is the mining components' own schema."""
+loaded, and mining is the run's methods, not a workflow setting."""
 
 import unittest
 
@@ -21,8 +21,7 @@ class WorkflowDefinitionTests(unittest.TestCase):
             ("round: [{step: train, data: training, lr: 0.1}]", "unknown options"),
             ("round: [{step: train, data: training, epochs: {$setting: steps}}]", "undeclared setting"),
             (
-                "round: [{step: mine, policy: {embedding_space: e, top_k: 1, max_samples: 1, "
-                "similarity_threshold: 0.5}}]",
+                "round: [{step: mine}]",
                 "no earlier step gives",
             ),
             ("round: [{step: predict}, {step: predict}]", "used twice"),
@@ -36,10 +35,9 @@ class WorkflowDefinitionTests(unittest.TestCase):
             ("proxy", "training"),
         )
 
-    def test_the_selection_policy_schema_is_the_mining_components_own(self):
-        self.assertEqual(
-            default_workflows().get("deft").settings["selection_policy"]["$type"], "selection_policy"
-        )
+    def test_mining_is_not_a_workflow_setting(self):
+        for workflow in ("deft", "deft_mining"):
+            self.assertNotIn("selection_policy", default_workflows().get(workflow).settings)
 
 
 if __name__ == "__main__":

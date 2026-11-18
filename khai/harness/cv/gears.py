@@ -181,6 +181,7 @@ class Teachers:
             "model_gear": model_gear,
             "decisions": dict(task["decisions"]),
             "budget": self._budget(draft.get("budget", {}), context),
+            **({"methods": dict(task["methods"])} if task.get("methods") else {}),
         }
 
     def _budget(self, given: Mapping[str, Any], context: GearsContext) -> dict[str, Any]:
