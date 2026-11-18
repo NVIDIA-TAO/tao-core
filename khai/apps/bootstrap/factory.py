@@ -444,8 +444,10 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     khai.cv action binding and the ``cv_agent`` binding, and one dispatcher runs them for all
     agents, each limited to its role's tools: Intake (its agent instructions, the ``cv_agent`` tool
     and the Intake-role khai.cv tools), the CV agent, the plan supervisor (run in the plan
-    executor) and the gear agent (the agent tasks that answer the gears' decisions). Intake and the CV agent get the CV catalog knowledge when it was ingested. All agents
-    use the same provider and model.
+    executor) and the gear agent (the agent tasks that answer the gears' decisions). The CV agent
+    gets the CV catalog knowledge when it was ingested; Intake retrieves only the configured
+    documents and lists the catalog with its ``catalog`` tool, which has every model, where the
+    retrieved records can be a subset. All agents use the same provider and model.
 
     The provider reads the API key from the environment variable named in the settings at
     call time; the key is not stored here.
@@ -507,7 +509,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             agent_model,
             limits,
             llm.history_messages,
-            retrieval=agent_knowledge_policy(settings.rag, settings.knowledge, "text"),
+            retrieval=agent_knowledge_policy(settings.rag, None, "text"),
         )
         if policy is not None:
             definition = replace(definition, compaction=policy)
@@ -527,7 +529,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
                 cv.limits(*context, gateway=True),
                 llm.history_messages,
                 cv,
-                agent_knowledge_policy(settings.rag, settings.knowledge, "text"),
+                agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
             ),
         )
     )

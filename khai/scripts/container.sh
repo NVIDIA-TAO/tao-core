@@ -13,6 +13,10 @@
 # databases live in a named volume: replacement and delete preserve their state. KHAI_WORK_DIR, the
 # gateway's working folder, is created (lib/common.sh, prepare_work_dir) and bind-mounted read-write
 # at the same path, with the gateway in the folder's group, so a worker of this machine shares it.
+#
+# With a working folder the gateway also writes its output to a log per start in
+# KHAI_WORK_DIR/logs/gateway (lib/common.sh, gateway_script); `docker logs` keeps it as well. When the
+# gateway exits or does not answer, run and start print the container's state and its last output.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -33,6 +37,9 @@ read_container_settings() {
   CONTAINER_NAME=$(setting KHAI_CONTAINER_NAME)
   GATEWAY_PORT=$(setting KHAI_GATEWAY_PORT)
   WORK_DIR=${SETTINGS[KHAI_WORK_DIR]:-}
+  LOG_DIR=""
+  [ -z "$WORK_DIR" ] || LOG_DIR=$(gateway_log_dir "$WORK_DIR")
+  STARTED=""
   STATE_VOLUME=${SETTINGS[KHAI_CONTAINER_STATE_VOLUME]:-${CONTAINER_NAME}-state}
   [[ "$STATE_VOLUME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail "invalid KHAI_CONTAINER_STATE_VOLUME"
   # Keep the gateway and knowledge CLI on the same persisted database locations.
@@ -55,13 +62,44 @@ container_exists() {
   docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1
 }
 
+# The container's state, for example "exited (exit code 1)"; nothing when there is no container.
+container_state() {
+  docker container inspect --format '{{.State.Status}} (exit code {{.State.ExitCode}})' "$CONTAINER_NAME" \
+    2>/dev/null || true
+}
+
+# Whether the gateway has exited: its container then stopped.
+gateway_exited() {
+  case "$(container_state)" in
+    exited* | dead*) return 0 ;;
+  esac
+  return 1
+}
+
+# Why the gateway does not answer: the container's state and the gateway's last output, from its
+# log of this start or, without one, from Docker.
+report_gateway() {
+  local log line
+  info "Container $CONTAINER_NAME: $(container_state)"
+  log=$(newest_gateway_log "$LOG_DIR" "$STARTED")
+  if [ -n "$log" ]; then
+    show_gateway_log "$log"
+  else
+    info "The gateway's last output (docker logs $CONTAINER_NAME):"
+    while IFS= read -r line || [ -n "$line" ]; do
+      info "  $line"
+    done < <(docker logs --tail 20 "$CONTAINER_NAME" 2>&1)
+  fi
+}
+
 cmd_run() {
-  local work_arguments=()
+  local work_arguments=() image_arguments=("$IMAGE_TAG")
   require_image
   if [ -n "$WORK_DIR" ]; then
     check_work_dir "$WORK_DIR"
     prepare_work_dir "$WORK_DIR"
     work_arguments=(--mount "type=bind,src=$WORK_DIR,dst=$WORK_DIR" --group-add "$(id -g)")
+    image_arguments=(--entrypoint bash "$IMAGE_TAG" -c "$(gateway_script)" khai-gateway "$LOG_DIR")
   fi
   # Refuse to replace a container whose state lived only in its writable layer. An
   # operator must export that state before explicitly deleting the old container.
@@ -78,17 +116,19 @@ cmd_run() {
   GATEWAY_ENV_FILE=$(mktemp)
   trap 'rm -f "$GATEWAY_ENV_FILE"' EXIT
   write_gateway_env_file "$GATEWAY_ENV_FILE"
+  STARTED=$(utc_now)
   docker run --detach --name "$CONTAINER_NAME" --network host \
     --mount "type=volume,src=$STATE_VOLUME,dst=/var/lib/khai" \
     "${work_arguments[@]}" \
-    --env-file "$GATEWAY_ENV_FILE" "$IMAGE_TAG"
+    --env-file "$GATEWAY_ENV_FILE" "${image_arguments[@]}"
   rm -f "$GATEWAY_ENV_FILE"
-  wait_for_gateway "$GATEWAY_PORT"
+  wait_for_gateway "$GATEWAY_PORT" gateway_exited report_gateway
 }
 
 cmd_start() {
+  STARTED=$(utc_now)
   docker start "$CONTAINER_NAME" >/dev/null
-  wait_for_gateway "$GATEWAY_PORT"
+  wait_for_gateway "$GATEWAY_PORT" gateway_exited report_gateway
 }
 
 cmd_status() {

@@ -46,13 +46,13 @@ standard OpenAI-compatible ones, use them as they are, so check them against you
 ./onboarding.sh
 ```
 
-It is interactive. It asks whether the gateway runs in an NVIDIA OpenShell sandbox or in a plain Docker container, offers to install OpenShell when it is missing, writes `.env` from `.env.example` with your answers, builds the gateway image, starts the gateway with its [working folder](#working-folder) mounted, installs the `khai` CLI into `.venv`, offers to install a GPU worker on this machine and prints the next commands. It asks for `KHAI_LLM_API_KEY` (hidden), `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL`, `KHAI_GATEWAY_PORT` (8650), `KHAI_WORKER_LISTENER_ADDRESS` (0.0.0.0), `KHAI_WORKER_LISTENER_PORT` (2333), `KHAI_WORK_DIR` (`$HOME/.khai/working_directory`) and, for OpenShell, `KHAI_SANDBOX_NAME` (khai-sandbox) and `KHAI_SANDBOX_POLICY_FILE` (deploy/openshell/policy.yaml). Running it again offers the current `.env` values as defaults and saves the previous file as `.env.backup-<timestamp>`.
+It is interactive. It asks whether the gateway runs in an NVIDIA OpenShell sandbox or in a plain Docker container, offers to install OpenShell when it is missing, writes `.env` from `.env.example` with your answers, builds the gateway image, starts the gateway with its [working folder](#working-folder) mounted, installs the `khai` CLI into `.venv` with a `khai` command in `~/.local/bin`, offers to install a GPU worker on this machine and prints the next commands. It asks for `KHAI_LLM_API_KEY` (hidden), `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL`, `KHAI_GATEWAY_PORT` (8650), `KHAI_WORKER_LISTENER_ADDRESS` (0.0.0.0), `KHAI_WORKER_LISTENER_PORT` (2333), `KHAI_WORK_DIR` (`$HOME/.khai/working_directory`) and, for OpenShell, `KHAI_SANDBOX_NAME` (khai-sandbox) and `KHAI_SANDBOX_POLICY_FILE` (deploy/openshell/policy.yaml). Running it again offers the current `.env` values as defaults and saves the previous file as `.env.backup-<timestamp>`.
 
 For OpenShell, onboarding then checks that the OpenShell gateway lets sandboxes mount host folders (its config, named by `OPENSHELL_GATEWAY_CONFIG` in `~/.config/openshell/gateway.env`, sets `allow_driver_config` and `enable_bind_mounts`). When it does not, onboarding says that OpenShell calls host bind mounts an unsafe operator override (every sandbox of that OpenShell gateway may then mount host folders) and asks; on yes it writes `~/.config/openshell/gateway.toml` as in [Gear-session Jobs under OpenShell](#gear-session-jobs-under-openshell), names it in `gateway.env` and restarts the OpenShell gateway. It never edits a config file that already exists: it stops and tells you which settings to add. On no, it stops before building the image.
 
 Right after the deployment mode, onboarding asks whether to install a GPU worker on this machine (default no). On yes, the gateway's working folder is not asked: it is the worker's data folder, `<KHAI_TARGET_ROOT>/data` (`$HOME/khai-worker/data`, or under `KHAI_WORKER_ROOT` when set), the only folder the worker lets its containers mount; the sandbox or container mounts it at the same path, so the gateway and the worker share files directly, while the rest of the worker's folder (its environment, state and `worker.json`) stays out of their reach. Onboarding then runs `integrations/compute/scripts/setup_worker.sh` (Ubuntu, Docker, passwordless sudo; see the khai.integrations docs) with that `KHAI_TARGET_ROOT` and `KHAI_HOST` and `KHAI_HOST_PORT` set to the gateway's worker listener (`127.0.0.1` when it listens on every interface), before the gateway starts: setup claims only an empty folder, and the worker keeps trying to register until the gateway listens. A failed setup stops onboarding before the gateway is built, so running it again starts clean. On no, it prints the command for another machine (this machine's address from `hostname -I`, or a placeholder); such a worker shares no folder with the gateway, so gear files reach it over S3 (`transfers_url`).
 
-Requirements: Docker usable without sudo, `uv` for the CLI, `curl` to wait for the gateway, and for OpenShell what `scripts/install_openshell.sh` checks. Both modes are Linux-only as written: the plain container uses `docker run --network host`.
+Requirements: Docker usable without sudo, `uv` or Python 3.10 or later (with `venv` and pip) for the CLI, `curl` to wait for the gateway, and for OpenShell what `scripts/install_openshell.sh` checks. Both modes are Linux-only as written: the plain container uses `docker run --network host`.
 
 Each step is a script in `scripts/` that reads `.env` and can be run on its own:
 
@@ -61,18 +61,47 @@ Each step is a script in `scripts/` that reads `.env` and can be run on its own:
 | `scripts/configure_env.sh openshell\|docker` | Ask the settings again and rewrite `.env`. |
 | `scripts/install_openshell.sh` | Install OpenShell 0.1.6, pinned by the SHA-256 of its installer (see "GPU smoke test in an OpenShell sandbox"). |
 | `scripts/build_image.sh` | Build `khai-gateway:v1.0` from this folder (`khai/`), downloading and bundling a pinned CPU embedding model. `--rag-model-directory` supplies a local model instead; `--without-rag` omits local RAG. The same image serves both modes. |
-| `scripts/sandbox.sh create\|start\|stop\|status\|delete` | OpenShell: create the sandbox with every gateway setting as `--env`, forward `127.0.0.1:KHAI_GATEWAY_PORT` and `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` into it. Inside, the listener binds `0.0.0.0`, because a host address does not exist there. `create` prepares `KHAI_WORK_DIR` and mounts it read-write at its own path, then the `KHAI_SANDBOX_MOUNTS` folders; the sandbox gets a temporary copy of the policy file with the working folder added to `filesystem_policy.read_write` (unless listed) and `process.run_as_group` set to your group. `create` replaces an existing sandbox and its database. |
-| `scripts/container.sh run\|start\|stop\|status\|logs\|delete` | Docker: run the container on the host network with the gateway settings in a private `--env-file` that is removed after start. `run` prepares `KHAI_WORK_DIR` and bind-mounts it read-write at its own path, with `--group-add` of your group. `run` replaces an existing container and its database; `logs` follows the gateway output. |
-| `scripts/install_cli.sh` | `uv sync --locked --inexact --extra apps` into `.venv`; `--inexact` keeps extra packages such as test tools. |
+| `scripts/sandbox.sh create\|start\|stop\|status\|logs\|delete` | OpenShell: create the sandbox with every gateway setting as `--env`, forward `127.0.0.1:KHAI_GATEWAY_PORT` and `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` into it. Inside, the listener binds `0.0.0.0`, because a host address does not exist there. `create` prepares `KHAI_WORK_DIR` and mounts it read-write at its own path, then the `KHAI_SANDBOX_MOUNTS` folders; the sandbox gets a temporary copy of the policy file with the working folder added to `filesystem_policy.read_write` (unless listed) and `process.run_as_group` set to your group. `create` replaces an existing sandbox and its database. The gateway's output also goes to a log per start ([When the gateway does not start](#when-the-gateway-does-not-start)); `logs` follows the newest. |
+| `scripts/container.sh run\|start\|stop\|status\|logs\|delete` | Docker: run the container on the host network with the gateway settings in a private `--env-file` that is removed after start. `run` prepares `KHAI_WORK_DIR` and bind-mounts it read-write at its own path, with `--group-add` of your group. `run` replaces an existing container and its database; `logs` follows the gateway output, which also goes to a log per start ([When the gateway does not start](#when-the-gateway-does-not-start)). |
+| `scripts/install_cli.sh [--pip]` | Install the CLI into `.venv`: with uv when it is installed (`uv sync --locked --inexact --extra apps`: the versions locked in `uv.lock`; `--inexact` keeps extra packages such as test tools), otherwise, or with `--pip`, with Python 3.10 or later and pip (`python3`, or the interpreter named by `PYTHON`, creates `.venv` when there is none; `pip install -e '.[apps]'` resolves the version ranges in `pyproject.toml`, not `uv.lock`). Then write the `khai` command into `$XDG_BIN_HOME`, else `~/.local/bin`: it runs `.venv/bin/khai` with `KHAI_ENV_FILE` set to this checkout's `.env` (unless already set), so the CLI finds the gateway from any folder. A `khai` there that the script did not write is left alone; delete the command to uninstall it. |
 | `scripts/rerun_gpu_smoke.sh [all\|worker\|gateway\|test]` | Redeploy `khai-worker.service` on this machine from this checkout's `khai/integrations/compute/scripts/` (`setup_worker.sh`, passwordless sudo), rebuild and recreate the gateway the way `KHAI_DEPLOY_MODE` deploys it (plain Docker preserves its named state volume; configure OpenShell persistence separately), then run `khai smoke-test gpu`. S3 settings come from `KHAI_SMOKE_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` or are asked for; `KHAI_WORKER_ROOT` (default `$HOME/khai-worker`) and `KHAI_WORKER_HOST` (default `127.0.0.1`) locate the worker. |
 
-The deployment settings (`KHAI_DEPLOY_MODE`, `KHAI_SANDBOX_*`, `KHAI_CONTAINER_*`) configure these scripts and are not passed to the gateway. `KHAI_WORK_DIR` is both: the scripts mount it and the gateway resolves its built-in khai-cv config against it. S3 settings are not part of `.env`; they are given per command (see below).
+The deployment settings (`KHAI_DEPLOY_MODE`, `KHAI_SANDBOX_*`, `KHAI_CONTAINER_*`) configure these scripts and are not passed to the gateway. `KHAI_WORK_DIR` is both: the scripts mount it and the gateway resolves its built-in khai-cv config against it. S3 settings are not part of `.env`; they are given per command (see below). The scripts read `.env` the way the gateway does: a value may end in a comment (`KEY=value   # comment` is `value`), so quote a value that contains ` #`.
 
-Verified only with stub `docker`, `openshell`, `uv`, `curl` and `systemctl` (`tests/apps/test_onboarding.py`): the answers, the written `.env`, the prepared working folder, the policy copy and the commands the scripts issue. Onboarding has not been run end to end against real Docker and OpenShell.
+Verified only with stub `docker`, `openshell`, `uv`, `python3`, `curl` and `systemctl` (`tests/apps/test_onboarding.py`): the answers, the written `.env`, the prepared working folder, the policy copy, the `khai` command, the commands the scripts issue and the report of a gateway that does not start; the script that runs the gateway with its log is tested with a stand-in gateway. Onboarding has not been run end to end against real Docker and OpenShell; `scripts/install_cli.sh` has been run in a fresh clone with real uv and with real Python and pip.
+
+### When the gateway does not start
+
+`scripts/sandbox.sh create|start` and `scripts/container.sh run|start`, and so `./onboarding.sh`, wait up to a minute for the gateway to answer. When it exits first (OpenShell puts the sandbox in phase `Error`, Docker stops the container) they stop waiting at once. Either way they print the sandbox's phase and exit code or the container's state, then the end of the gateway's output, and fail:
+
+```text
+Sandbox khai-sandbox:
+  Phase: Error
+  Exit Code: 1
+The gateway's last output (/home/you/.khai/working_directory/logs/gateway/20261118T081417Z.log):
+  error [invalid_log_setting]: Unknown log level: WARNING
+Full log: /home/you/.khai/working_directory/logs/gateway/20261118T081417Z.log
+error: the gateway exited before it answered at http://127.0.0.1:8650/v1/user; its state and last output are above
+```
+
+With `KHAI_WORK_DIR`, the gateway's output goes to its console, as before, and to `KHAI_WORK_DIR/logs/gateway/<start time>.log` for as long as it runs: one log per start, named by the start time in UTC, kept until you delete it. `scripts/sandbox.sh logs` follows the newest; in Docker, `scripts/container.sh logs` follows the same output. The sandbox or container runs the gateway through `bash -c` with `gateway_script` from `scripts/lib/common.sh`, which passes stop signals on to the gateway and exits with its status.
+
+OpenShell keeps none of the gateway's output itself: `openshell logs <sandbox name>` shows OpenShell's own records and `openshell sandbox get <sandbox name>` the phase and exit code. Without `KHAI_WORK_DIR` there is no log: in Docker, `docker logs <container name>` still has the output; in OpenShell, `openshell sandbox exec` refuses a sandbox in phase `Error`, so run the gateway again in the sandbox's container, with the settings `sandbox.sh` passes, and read its output in your terminal. From this folder:
+
+```sh
+container=$(docker ps --filter ancestor=khai-gateway:v1.0 --filter name=khai-sandbox --format '{{.ID}}')
+envfile=$(mktemp)   # holds the model key; removed below
+bash -c 'source scripts/lib/common.sh; load_settings
+         SETTINGS[KHAI_WORKER_LISTENER_ADDRESS]=0.0.0.0; write_gateway_env_file "$1"' _ "$envfile"
+docker exec --env-file "$envfile" -w /sandbox "$container" timeout 30 uv run --no-sync khai gateway serve
+rm -f "$envfile"
+```
+
+That run is outside OpenShell's filesystem and network policy: it shows a settings error, not one the policy causes.
 
 ## Working folder
 
-`KHAI_WORK_DIR` is the gateway's folder on this machine (onboarding offers `$HOME/.khai/working_directory`). `scripts/sandbox.sh create` and `scripts/container.sh run` create it and its `data/` and `models/` stores, owned by your group, group-writable and setgid, and mount it read-write at the same path into the sandbox or container. The gateway runs as the image's user (uid 1000) with your group (OpenShell `run_as_group`, Docker `--group-add`), so you, the gateway, a GPU worker of this machine and the gear containers can all use it. The path must be absolute and must not hold this checkout, and may not contain a comma, colon, quote or backslash (the mount settings are lists).
+`KHAI_WORK_DIR` is the gateway's folder on this machine (onboarding offers `$HOME/.khai/working_directory`). `scripts/sandbox.sh create` and `scripts/container.sh run` create it, its `data/` and `models/` stores and `logs/gateway/`, owned by your group, group-writable and setgid, and mount it read-write at the same path into the sandbox or container. The gateway runs as the image's user (uid 1000) with your group (OpenShell `run_as_group`, Docker `--group-add`), so you, the gateway, a GPU worker of this machine and the gear containers can all use it. The path must be absolute and must not hold this checkout, and may not contain a comma, colon, quote or backslash (the mount settings are lists).
 
 The khai-cv config is built in: [`apps/config/khai-cv.json`](apps/config/khai-cv.json) names the gear images, pinned by digest, and which operation runs in which, so a new image is a commit and a gateway image rebuild. Its paths are relative to the working folder:
 
@@ -82,6 +111,7 @@ The khai-cv config is built in: [`apps/config/khai-cv.json`](apps/config/khai-cv
 | `data/`, `models/` | The stores; the gear containers mount them read-only. |
 | `state/` | The khai-cv loop database and its workspace. |
 | `gears/` | The gear sessions: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). |
+| `logs/gateway/` | The gateway's output, one log per start named by its start time in UTC ([When the gateway does not start](#when-the-gateway-does-not-start)). |
 
 `site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `1000:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. The images and their routing cannot be changed there.
 
@@ -396,7 +426,7 @@ Limits:
 5. Run `khai smoke-test gpu` on this machine.
 
 Observing it:
-- The CLI prints every step. `openshell sandbox connect <sandbox name>` also attaches to the gateway's console; detach with Ctrl-P Ctrl-Q. `openshell logs <sandbox name>` shows only OpenShell's own records, including the allowed requests, not the gateway's output.
+- The CLI prints every step. `openshell sandbox connect <sandbox name>` also attaches to the gateway's console; detach with Ctrl-P Ctrl-Q. The gateway's output is also in its log, `KHAI_WORK_DIR/logs/gateway/`, which `scripts/sandbox.sh logs` follows. `openshell logs <sandbox name>` shows only OpenShell's own records, including the allowed requests, not the gateway's output.
 - The rendered image is in the gear's Job folders, a host folder the sandbox mounts at the same path.
 - `scripts/sandbox.sh` passes every gateway setting with `--env`, which OpenShell intends for non-secret values; the model key ends up in the sandbox definition. Moving it to an OpenShell provider is not done yet.
 

@@ -77,7 +77,7 @@ confirm() {
 
 # --- .env -------------------------------------------------------------------------------------
 
-# Remove one pair of matching surrounding quotes, as the gateway's own .env parser does.
+# Remove one pair of matching surrounding quotes.
 strip_quotes() {
   local value=$1
   case "$value" in
@@ -85,6 +85,24 @@ strip_quotes() {
     \'*\') value=${value#\'}; value=${value%\'} ;;
   esac
   printf '%s' "$value"
+}
+
+# env_value VALUE: the value of a KEY=VALUE line as the gateway's own .env parser reads it
+# (apps/config/dotenv.py): trimmed, then without one pair of matching surrounding quotes or, when
+# not quoted, without a trailing comment (from the first " #"). The scripts pass these values to the
+# gateway, so `KEY=value   # comment` must mean value here too.
+env_value() {
+  local value=$1
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  case "$value" in
+    \"*\" | \'*\') strip_quotes "$value" ;;
+    *" #"*)
+      value=${value%%" #"*}
+      printf '%s' "${value%"${value##*[![:space:]]}"}"
+      ;;
+    *) printf '%s' "$value" ;;
+  esac
 }
 
 # read_env_file FILE ARRAY: load the KEY=VALUE lines of FILE into the associative ARRAY.
@@ -98,7 +116,7 @@ read_env_file() {
     esac
     line=${line#export }
     key=${line%%=*}
-    settings[$key]=$(strip_quotes "${line#*=}")
+    settings[$key]=$(env_value "${line#*=}")
   done <"$file"
 }
 
@@ -162,13 +180,14 @@ check_work_dir() {
   [ -z "$problem" ] || fail "KHAI_WORK_DIR $1 is $problem"
 }
 
-# prepare_work_dir FOLDER: create the working folder and its stores (data/, models/), owned by this
-# account's group, group-writable and setgid, so this account, a local worker, the gateway (GATEWAY_UID
-# with that group) and the GPU containers share them; write site.json when the folder has none.
+# prepare_work_dir FOLDER: create the working folder, its stores (data/, models/) and the gateway's
+# log folder (logs/gateway/), owned by this account's group, group-writable and setgid, so this
+# account, a local worker, the gateway (GATEWAY_UID with that group) and the GPU containers share
+# them; write site.json when the folder has none.
 prepare_work_dir() {
   local folder=$1 group child
   group=$(id -g)
-  for child in "$folder" "$folder/data" "$folder/models"; do
+  for child in "$folder" "$folder/data" "$folder/models" "$folder/logs" "$(gateway_log_dir "$folder")"; do
     mkdir -p "$child" || fail "cannot create $child"
     if [ -O "$child" ]; then
       { chgrp "$group" "$child" && chmod u+rwx,g+rwxs "$child"; } \
@@ -286,9 +305,71 @@ require_image() {
   image_exists || fail "image $IMAGE_TAG not found; build it with scripts/build_image.sh"
 }
 
-# wait_for_gateway PORT: wait until the gateway answers on loopback, for up to a minute.
+# --- gateway logs -----------------------------------------------------------------------------
+# With a working folder, the gateway's output goes to its console, as before, and to a log per
+# start: KHAI_WORK_DIR/logs/gateway/<start time, UTC>.log, for example 20261118T081417Z.log. The
+# logs are kept until you delete them.
+
+# gateway_log_dir WORK_DIR: the folder of the gateway's logs.
+gateway_log_dir() {
+  printf '%s/logs/gateway' "$1"
+}
+
+# utc_now: the current time in the format of the log names (a bash builtin, no `date`).
+utc_now() {
+  TZ=UTC0 printf '%(%Y%m%dT%H%M%SZ)T' -1
+}
+
+# gateway_script: the script that starts the gateway in the image, run as
+# `bash -c "$(gateway_script)" khai-gateway LOG_DIR`. The gateway's output goes to the console and
+# to a new log in LOG_DIR named by the start time; TERM and INT are passed on to the gateway, the log
+# gets up to 5 seconds to take the last lines, and the script exits with the gateway's status, so
+# stopping the gateway and its exit code work as without it. One line, so the command stays one
+# line wherever OpenShell or Docker lists it.
+gateway_script() {
+  local steps=(
+    'mkdir -p "$1" 2>/dev/null'
+    'exec > >(tee -a "$1/$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1'
+    'log_writer=$!'
+    'trap "kill -TERM \$gateway 2>/dev/null" TERM INT'
+    'uv run --no-sync khai gateway serve & gateway=$!'
+    'wait "$gateway"'
+    'status=$?'
+    'while kill -0 "$gateway" 2>/dev/null; do wait "$gateway"; status=$?; done'
+    'exec >&- 2>&-'
+    'for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$log_writer" 2>/dev/null || break; sleep 0.5; done'
+    'exit "$status"'
+  )
+  printf '%s; ' "${steps[@]}"
+}
+
+# newest_gateway_log LOG_DIR [SINCE]: the newest log in LOG_DIR, when it started at SINCE (utc_now)
+# or later; nothing when there is none.
+newest_gateway_log() {
+  local logs name
+  [ -n "$1" ] || return 0
+  logs=("$1"/[0-9]*Z.log)
+  [ -e "${logs[-1]}" ] || return 0
+  name=${logs[-1]##*/}
+  [[ ${name%.log} < ${2:-} ]] || printf '%s' "${logs[-1]}"
+}
+
+# show_gateway_log LOG: the last lines of the gateway's log LOG and where the whole log is.
+show_gateway_log() {
+  local line
+  info "The gateway's last output ($1):"
+  while IFS= read -r line || [ -n "$line" ]; do
+    info "  $line"
+  done < <(tail -n 20 "$1")
+  info "Full log: $1"
+}
+
+# wait_for_gateway PORT EXITED REPORT: wait until the gateway answers on loopback, for up to a
+# minute. EXITED and REPORT name functions of the calling script: EXITED succeeds once the gateway
+# has exited, which ends the wait; REPORT prints why it does not answer (its state and last output),
+# which goes to standard error before the script fails.
 wait_for_gateway() {
-  local url="http://127.0.0.1:$1/v1/user"
+  local url="http://127.0.0.1:$1/v1/user" exited=$2 report=$3
   if ! command -v curl >/dev/null 2>&1; then
     warn "curl is not installed; not waiting for the gateway at $url"
     return 0
@@ -298,7 +379,12 @@ wait_for_gateway() {
       info "The gateway answers at http://127.0.0.1:$1"
       return 0
     fi
+    if "$exited"; then
+      "$report" >&2
+      fail "the gateway exited before it answered at $url; its state and last output are above"
+    fi
     sleep 1
   done
-  fail "the gateway did not answer at $url within a minute; check its output"
+  "$report" >&2
+  fail "the gateway did not answer at $url within a minute; its state and last output are above"
 }

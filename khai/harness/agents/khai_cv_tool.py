@@ -5,14 +5,16 @@
 
 Roles: the CV agent proposes plans; Intake creates the proposed plan once the user approves it,
 resumes a plan its worker's preflight check failed once the user fixed the worker, reads a plan's
-state and posts the user's commands about a plan (plan commands); the plan
+state, posts the user's commands about a plan (plan commands) and lists the site's models to
+answer the user's questions about them; the plan
 supervisor judges each gear stage of an executing plan, decides the next step, and replaces or
 stops a plan when the user commands it.
 
 Each tool is an action of ``cv/loop/actions.py``, registered in the shared ``ToolRegistry``
 (``khai_cv_bindings``) and run by the ``ToolDispatcher``: its name is the action's with ``_`` for
 ``-`` (``task-draft`` is ``task_draft``), its JSON arguments are the action's parameters, and the
-read actions are read-only bindings. A role's tools are its allowlist (``khai_cv_tool_refs``). A
+actions that change nothing (``READ_ONLY_ACTIONS``) are read-only bindings. A role's tools are its
+allowlist (``khai_cv_tool_refs``). A
 call runs the action as a function call in this process (``run_action``), on a worker thread
 (``run_action_async``). The plan threads reach the actions through ``CvPlanBackend``.
 """
@@ -79,7 +81,11 @@ PLAN_COMMAND_ACTION = "plan-command"
 APPROVE_ACTION = "plan-approve"
 RESUME_ACTION = "plan-resume"
 PROPOSAL_ACTION = "plan-proposal"
+CATALOG_ACTION = "catalog"
 READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
+# The actions that change nothing, bound as read-only tools: a failed call is never an unknown
+# outcome to reconcile.
+READ_ONLY_ACTIONS = READ_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
 APPROVAL_PENDING = "approval_pending"
 
 # The CV agent proposes plans; it never creates one (only the user's approval does).
@@ -95,10 +101,11 @@ PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     instructions=PLAN_SUPERVISOR,
 )
 # Intake: creates the proposed plan the user approved, resumes a plan that failed its worker's
-# preflight check once the user fixed the worker, reads a plan's state and posts the user's commands
-# about a plan; never changes a plan.
+# preflight check once the user fixed the worker, reads a plan's state, posts the user's commands
+# about a plan and lists the site's models for the user's questions about them; never changes a plan.
 INTAKE_ROLE = KhaiCvRole(
-    actions=READ_ACTIONS | {PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION, RESUME_ACTION},
+    actions=READ_ACTIONS
+    | {CATALOG_ACTION, PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION, RESUME_ACTION},
     rules=(
         "- `plan_proposal` shows the plan proposal waiting for the user's approval. Only when the"
         " user approved it, call `plan_approve` with a new `idempotency_key`: it creates exactly"
@@ -116,6 +123,9 @@ INTAKE_ROLE = KhaiCvRole(
         " unchanged: only when the user says the worker is fixed and asks to run it again, call"
         " `plan_resume` with the `plan_id` and a new `idempotency_key`. The same plan continues"
         " where it stopped, its worker checked again first.\n"
+        "- `catalog` lists every model of the site (`models`: each one's `id`, `name`, `model`,"
+        " `task_profiles` and `metrics`). When the user asks which models there are, how many, or"
+        " whether one is supported, call it and answer from its result only.\n"
     ),
 )
 
@@ -201,9 +211,7 @@ def khai_cv_bindings(settings: KhaiCvToolSettings) -> tuple[BoundTool, ...]:
             definition=_definition(action),
             handler=KhaiCvActionHandler(settings, action),
             effect=(
-                ToolEffect.READ_ONLY
-                if action in READ_ACTIONS | {PROPOSAL_ACTION}
-                else ToolEffect.SIDE_EFFECTING
+                ToolEffect.READ_ONLY if action in READ_ONLY_ACTIONS else ToolEffect.SIDE_EFFECTING
             ),
             max_output_bytes=MAX_OUTPUT_BYTES,
         )

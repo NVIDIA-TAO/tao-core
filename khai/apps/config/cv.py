@@ -96,6 +96,6 @@ def cv_tool_settings(environment: Mapping[str, str]) -> KhaiCvToolSettings | Non
 
 
 def cv_knowledge_enabled(environment: Mapping[str, str]) -> bool:
-    """``KHAI_CV_KNOWLEDGE``: give Intake and the CV agent the CV catalog as knowledge (default on;
-    ``0``, ``false`` or ``no`` turn it off)."""
+    """``KHAI_CV_KNOWLEDGE``: give the CV agent the CV catalog as knowledge (default on; ``0``,
+    ``false`` or ``no`` turn it off). Intake lists the catalog with its ``catalog`` tool instead."""
     return environment.get("KHAI_CV_KNOWLEDGE", "1").strip().lower() not in ("0", "false", "no")

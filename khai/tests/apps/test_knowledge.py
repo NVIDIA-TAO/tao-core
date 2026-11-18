@@ -6,6 +6,7 @@
 import asyncio
 import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -14,14 +15,18 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.embeddings import EmbeddingResult, EmbeddingSpace
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ProviderError, ValidationError
+from khai.harness.agents.cv_agent import DELEGATE_TOOL
+from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
     RetrievalFailureMode,
     RetrievalPolicy,
     RetrievalQuery,
 )
+from khai.harness.context.retrieval import RetrievalPorts
+from khai.harness.cv.knowledge import CATALOG_COLLECTION, catalog_policy
 
-from khai.apps.bootstrap.factory import ApplicationFactory
+from khai.apps.bootstrap.factory import ApplicationFactory, _AgentSettings, _build_agents
 from khai.apps.bootstrap.knowledge import agent_knowledge_policy, open_knowledge
 from khai.apps.cli.main import main
 from khai.apps.config.app import AppConfig
@@ -155,6 +160,52 @@ def test_catalog_and_docs_have_independent_queries_and_failure_policy():
         .query.task_field
         == "text"
     )
+
+
+class CompositionKnowledge:
+    """A knowledge port for agents that are composed and never run."""
+
+    async def ingest(self, record):
+        raise AssertionError("composition ingests nothing")
+
+    async def retrieve(self, query):
+        raise AssertionError("composition retrieves nothing")
+
+
+@pytest.mark.parametrize(
+    "documents", [None, KnowledgeSettings(collections=("docs",), snapshots=("docs-v2",))]
+)
+def test_intake_lists_the_catalog_with_its_tool_and_only_the_cv_agent_retrieves_it(documents):
+    """Intake's `catalog` tool has every model, where the retrieved catalog records can be a
+    subset; the CV agent keeps them. Both retrieve the configured documents."""
+    agents = _build_agents(
+        _AgentSettings(
+            llm=LLMSettings(
+                model_name="fake",
+                max_context_tokens=8000,
+                max_output_tokens=100,
+                base_url="https://example.invalid/v1",
+                api_key_env_var="FAKE_KEY",
+            ),
+            cv=KhaiCvToolSettings(config_path=Path("/configured/cv.json")),
+            gateway=AgentRef(name="intake", version="1"),
+            knowledge=catalog_policy("catalog-v1"),
+            rag=documents,
+        ),
+        RetrievalPorts(knowledge=CompositionKnowledge()),
+    )
+
+    docs = [] if documents is None else [("docs",)]
+    intake = agents.intake.definition
+    sources = () if intake.retrieval is None else intake.retrieval.knowledge_sources
+    assert [source.collections for source in sources] == docs
+    assert "catalog" in [tool.name for tool in intake.allowed_tools]
+    binding = agents.intake._builder.dispatcher.registry.resolve(DELEGATE_TOOL)
+    cv_agent = binding.handler._agent._agent.definition
+    assert [source.collections for source in cv_agent.retrieval.knowledge_sources] == [
+        (CATALOG_COLLECTION,),
+        *docs,
+    ]
 
 
 def test_stage_publish_query_and_retire_use_explicit_generation_and_preserve_citations(

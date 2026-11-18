@@ -184,6 +184,7 @@ def test_each_action_of_a_role_is_its_own_tool(config):
     assert schema["properties"]["task"]["type"] == "object"
     assert "lease" not in tools["status"].input_schema["properties"]
     assert bindings["status"].effect is ToolEffect.READ_ONLY
+    assert bindings["catalog"].effect is ToolEffect.READ_ONLY  # a failure is never an unknown outcome
     assert bindings["plan_propose"].effect is ToolEffect.SIDE_EFFECTING
     assert "# Agent: CV agent" in khai_cv_instructions(CV_AGENT_ROLE)
 
@@ -199,6 +200,18 @@ def test_each_agent_has_packaged_instructions_without_skill_front_matter(agent):
 
 def test_a_role_without_instructions_gets_only_the_tool_rules():
     assert "# Agent:" not in khai_cv_instructions(INTAKE_ROLE)
+
+
+def test_intake_lists_every_model_of_the_site_with_the_catalog_tool(config):
+    """Intake answers which and how many models the site has from `catalog`, which lists them all
+    (it retrieves no catalog records: apps test_knowledge)."""
+    listed = _dispatch(_settings(config), INTAKE_ROLE, _call("catalog", {}), ToolContext(owner="s1"))
+
+    assert listed.ok
+    assert [model["id"] for model in listed.output["result"]["models"]] == catalog_models()
+    rules = khai_cv_instructions(INTAKE_ROLE)
+    assert "`catalog` lists every model of the site" in rules
+    assert "answer from its result only" in rules
 
 
 def test_a_tool_runs_its_action_in_process_and_records_the_created_plan(config):
@@ -339,6 +352,7 @@ def test_the_intake_plan_command_tool_posts_a_plan_command(config):
 
     assert [ref.name for ref in khai_cv_tool_refs(INTAKE_ROLE)] == [
         "attempt",
+        "catalog",
         "plan",
         "plan_approve",
         "plan_command",

@@ -4,7 +4,7 @@
 
 # Manage the gateway's NVIDIA OpenShell sandbox, configured by .env.
 #
-#   scripts/sandbox.sh create|start|stop|status|delete
+#   scripts/sandbox.sh create|start|stop|status|logs|delete
 #
 # The sandbox runs the image from scripts/build_image.sh. Two forwards connect it to this
 # machine: the gateway on 127.0.0.1:KHAI_GATEWAY_PORT, for the khai CLI, and the worker listener
@@ -19,6 +19,10 @@
 # is not changed). KHAI_SANDBOX_MOUNTS (optional): more comma-separated absolute host folders mounted
 # at the same path (append :ro for read-only); the policy must allow them. Host folders need the
 # OpenShell gateway to allow host bind mounts (README, "Gear-session Jobs under OpenShell").
+#
+# OpenShell keeps none of the gateway's output, so with a working folder the gateway also writes it
+# to a log per start in KHAI_WORK_DIR/logs/gateway (lib/common.sh, gateway_script). When the gateway
+# exits or does not answer, create and start print the sandbox's state and the end of that log.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -31,6 +35,7 @@ usage() {
   info "  start    start the stopped sandbox and restore both port forwards"
   info "  stop     remove the port forwards and stop the sandbox (its database is kept)"
   info "  status   show the sandbox phase and the port forwards"
+  info "  logs     follow the gateway's newest log (KHAI_WORK_DIR/logs/gateway)"
   info "  delete   delete the sandbox and its database"
 }
 
@@ -42,10 +47,44 @@ read_sandbox_settings() {
   LISTENER_ADDRESS=$(setting KHAI_WORKER_LISTENER_ADDRESS)
   LISTENER_PORT=$(setting KHAI_WORKER_LISTENER_PORT)
   WORK_DIR=${SETTINGS[KHAI_WORK_DIR]:-}
+  LOG_DIR=""
+  [ -z "$WORK_DIR" ] || LOG_DIR=$(gateway_log_dir "$WORK_DIR")
+  STARTED=""
 }
 
 sandbox_exists() {
   openshell sandbox get "$SANDBOX_NAME" >/dev/null 2>&1
+}
+
+# gateway_args ARRAY: append the sandbox's command: the gateway, with a log per start when there
+# is a working folder.
+gateway_args() {
+  local -n arguments=$1
+  if [ -n "$LOG_DIR" ]; then
+    arguments+=(bash -c "$(gateway_script)" khai-gateway "$LOG_DIR")
+  else
+    arguments+=(uv run --no-sync khai gateway serve)
+  fi
+}
+
+# Whether the gateway has exited: OpenShell then puts the sandbox in phase Error.
+gateway_exited() {
+  [[ $(openshell sandbox get "$SANDBOX_NAME" 2>/dev/null) == *"Phase: Error"* ]]
+}
+
+# Why the gateway does not answer: the sandbox's state and the end of the gateway's log of this start.
+report_gateway() {
+  local log
+  info "Sandbox $SANDBOX_NAME:"
+  openshell sandbox get "$SANDBOX_NAME" 2>/dev/null | grep -E "Phase:|Exit Code:|Ready:" || true
+  log=$(newest_gateway_log "$LOG_DIR" "$STARTED")
+  if [ -n "$log" ]; then
+    show_gateway_log "$log"
+  elif [ -n "$LOG_DIR" ]; then
+    info "The gateway wrote no log in $LOG_DIR (README, \"When the gateway does not start\")."
+  else
+    info "Without KHAI_WORK_DIR the gateway's output is not kept (README, \"When the gateway does not start\")."
+  fi
 }
 
 # The background forward keeps whatever output it inherits open, which would hang a caller that
@@ -103,7 +142,7 @@ mount_args() {
 }
 
 cmd_create() {
-  local env_arguments=() mount_arguments=() policy=$POLICY_FILE
+  local env_arguments=() mount_arguments=() gateway_arguments=() policy=$POLICY_FILE
   require_image
   [ -f "$POLICY_FILE" ] || fail "policy file $POLICY_FILE not found"
   if [ -n "$WORK_DIR" ]; then
@@ -121,6 +160,8 @@ cmd_create() {
   SETTINGS[KHAI_WORKER_LISTENER_ADDRESS]=$SANDBOX_LISTENER_ADDRESS
   gateway_env_args env_arguments
   mount_args mount_arguments
+  gateway_args gateway_arguments
+  STARTED=$(utc_now)
   openshell sandbox create \
     --name "$SANDBOX_NAME" \
     --from "$IMAGE_TAG" \
@@ -128,17 +169,28 @@ cmd_create() {
     "${mount_arguments[@]}" \
     "${env_arguments[@]}" \
     --detach \
-    -- uv run --no-sync khai gateway serve
+    -- "${gateway_arguments[@]}"
   start_forwards
-  wait_for_gateway "$GATEWAY_PORT"
+  wait_for_gateway "$GATEWAY_PORT" gateway_exited report_gateway
 }
 
 cmd_start() {
+  STARTED=$(utc_now)
   openshell sandbox start "$SANDBOX_NAME"
   # `sandbox start` does not restore the forwards; the gateway restarts as the main process.
   stop_forwards
   start_forwards
-  wait_for_gateway "$GATEWAY_PORT"
+  wait_for_gateway "$GATEWAY_PORT" gateway_exited report_gateway
+}
+
+# Follow the gateway's newest log.
+cmd_logs() {
+  local log
+  [ -n "$LOG_DIR" ] || fail "without KHAI_WORK_DIR the gateway's output is not kept in a log"
+  log=$(newest_gateway_log "$LOG_DIR")
+  [ -n "$log" ] || fail "no gateway log in $LOG_DIR yet"
+  info "Following $log; Ctrl-C stops following, not the gateway."
+  exec tail -n 100 -f "$log"
 }
 
 cmd_stop() {
@@ -161,7 +213,7 @@ main() {
       usage
       return 0
       ;;
-    create | start | stop | status | delete) ;;
+    create | start | stop | status | logs | delete) ;;
     *)
       usage >&2
       exit 2
@@ -174,6 +226,7 @@ main() {
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
+    logs) cmd_logs ;;
     delete) delete_sandbox ;;
   esac
 }
