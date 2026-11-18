@@ -11,6 +11,7 @@ uncertain work.
 
 import json
 import math
+import shutil
 import time
 from collections.abc import Callable, Hashable, Mapping
 from copy import deepcopy
@@ -426,6 +427,28 @@ class Runner:
                 run, {"event": EngineEvent.RETRY_REQUESTED, "step": step_id, "attempt": state["attempt"]}
             )
 
+    def reattach_step(self, run_id: str, step_id: str) -> None:
+        """Run an interrupted (``UNCERTAIN``) step again in the same attempt: its host stopped while
+        it ran, and its Job, keyed by the attempt, may still run or have ended. The next ``resume``
+        invokes it again, and its Job client re-attaches that Job (its status first, never a second
+        submit) instead of starting a new attempt. ``ValueError`` for a terminal run, a step in any
+        other state, or a committed receipt (``resume`` recovers it).
+        """
+        with self.runs.lock(run_id):
+            run = self.runs.get(run_id)
+            state = run["steps"].get(step_id)
+            if run["status"] in TERMINAL_STATES or not state or state["status"] != StepState.UNCERTAIN:
+                raise ValueError("Only an uncertain step can be re-attached")
+            workspace = self._workspace(run, step_id)
+            if (workspace / RECEIPT_FILE).exists():
+                raise ValueError("A committed receipt exists; use resume to recover it")
+            shutil.rmtree(workspace, ignore_errors=True)  # the attempt's scratch; its Job lives in the cache
+            state.update(status=StepState.PENDING)
+            run.update(status=RunState.READY, reason=None)
+            self.runs.save(
+                run, {"event": EngineEvent.RETRY_REQUESTED, "step": step_id, "attempt": state["attempt"]}
+            )
+
     def close(self) -> None:
         """Close the resources this runner created."""
         if self._owns_resources:
@@ -687,6 +710,9 @@ class Runner:
                 "message": str(error),
                 "retry": Retry.EXPLICIT_INSPECTION.value,
                 "step": key,
+                # a KhaiError's stable code and whether it says a new attempt may succeed
+                "error_code": getattr(error, "code", None),
+                "retryable": bool(getattr(error, "retryable", False)),
             },
         )
         if self._tolerated(run, key, error):

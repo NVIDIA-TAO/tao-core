@@ -96,9 +96,11 @@ from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.gear_models import prepare_models
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.runner.compose import default_registry, register_model
-from khai.harness.cv.runner.engine import Runner, RunnerOptions
+from khai.harness.cv.runner.engine import RecoveryRequired, Runner, RunnerOptions
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.operations import (
+    JOB_LOST,
+    RETRYABLE_JOB_CODES,
     DatasetOperations,
     OperationClient,
     OperationScope,
@@ -107,7 +109,7 @@ from khai.harness.cv.runner.operations import (
     job_usage,
     masked_tail,
 )
-from khai.harness.cv.runner.run_spec import run_key, run_revision
+from khai.harness.cv.runner.run_spec import revision_run_id, run_key, run_revision
 from khai.harness.cv.runner.staging import StagingContext, check_datasets, stage_datasets
 from khai.harness.cv.runner.workflows import round_of
 from khai.harness.cv.runner.workspace import WorkspaceProviders
@@ -126,6 +128,9 @@ IDLE_ARGV = (ENTRYPOINT, "idle")  # a gear container waits for its Jobs
 LOG_LINES, LOG_BYTES = 40, 16384  # the log read back for a failed Job
 CALL_SECONDS = 120.0  # one controller call, beyond a Job start's own waits
 UNCERTAIN = "uncertain"  # the controller cannot say whether it accepted a Job
+CONTAINER_FAILED = "container_failed"  # a Project's stop reason when its container died
+MAX_STEP_RECOVERIES = 3  # attempts of a step whose Job its worker lost (its first included)
+MAX_RUN_RECOVERIES = 10  # automatic recoveries of one session drive
 
 # How a worker gets the site's files (``GearSite.open``): the same folders mounted into its containers,
 # or objects moved through the S3 location ``data_gear.execution.transfers_url``.
@@ -977,14 +982,27 @@ class GearSite:
 
         async def snapshot(controller: Any) -> Any:
             handle = await self._find(controller, request)
-            return handle if handle in (None, UNCERTAIN) else (handle, await controller.get(handle))
+            if handle in (None, UNCERTAIN):
+                return handle
+            job = await controller.get(handle)
+            stopped = None  # why the Job's Project stopped, for a failed Job
+            if job.state is ComputeState.FAILED:
+                project = await controller.lookup_project(project_key(handle.key))
+                stopped = (await controller.get_project(project)).stop_reason if project is not None else None
+            return handle, job, stopped
 
         found = self.compute.call(snapshot)
         if found is None:
             return None
         if found == UNCERTAIN:
             return JobStatus(JobState.RUNNING)  # reconcile, never resubmit
-        handle, snapshot_ = found
+        handle, snapshot_, stopped = found
+        lost = snapshot_.state is ComputeState.UNKNOWN and snapshot_.error is not None and snapshot_.error.code == JOB_LOST
+        if lost or (snapshot_.state is ComputeState.FAILED and stopped == CONTAINER_FAILED):
+            # the worker restarted and cannot say how the Job's execution ended, or the Job's container
+            # died under it: the Job is lost (not running, not its work's failure)
+            reason = snapshot_.error.message if snapshot_.error is not None else "its container stopped"
+            return JobStatus(JobState.FAILED, f"{JOB_LOST}: {reason}", 0.0, JOB_LOST)
         if snapshot_.state is ComputeState.FAILED and snapshot_.exit_code == Exit.CANCELLED:
             state = JobState.CANCELLED  # khai-op's cancelled exit
         else:
@@ -1618,7 +1636,7 @@ class GearSessions:
             return {**record, "state": SessionState.CANCELLED, "error": "cancel requested"}
         record = {**record, "state": SessionState.RUNNING, "spec": spec}
         self._save(job_id, record)
-        run = run_revision(bound, spec)
+        run = self._run_recovering(job_id, bound, spec)
         record = {**record, "run_id": run["id"]}
         record["gpu_seconds"] = sum(job_usage(providers.work, run["id"]).values())
         if run["status"] == RunState.AWAITING_REVIEW:
@@ -1653,6 +1671,42 @@ class GearSessions:
             record.pop("opening", None)
             self._save(job_id, record)
         return record
+
+    def _run_recovering(self, job_id: str, bound: BoundRunner, spec: Mapping[str, Any]) -> dict[str, Any]:
+        """``run_revision``, continuing a run that its host or its worker interrupted by itself: a step the
+        gateway stopped while it ran (``UNCERTAIN``) re-attaches its Job in the same attempt; a step
+        whose Job was lost with its worker (``RETRYABLE_JOB_CODES``) runs as a new attempt, at most
+        ``MAX_STEP_RECOVERIES`` attempts. Any other failure stays the run's (re-raised)."""
+        for _ in range(MAX_RUN_RECOVERIES):
+            try:
+                return run_revision(bound, spec)
+            except (RecoveryRequired, KhaiError):
+                if not self._recover(job_id, bound.runner, revision_run_id(bound, spec)):
+                    raise
+        return run_revision(bound, spec)
+
+    def _recover(self, job_id: str, runner: Runner, run_id: str) -> bool:
+        """Re-arm the interrupted steps of a run that needs recovery (see ``_run_recovering``); whether
+        any was."""
+        run = runner.runs.get(run_id)
+        if run["status"] != RunState.NEEDS_RECOVERY:
+            return False
+        recovered = []
+        for step, state in run["steps"].items():
+            detail = state.get("error_detail") or {}
+            if state["status"] == StepState.UNCERTAIN:
+                runner.reattach_step(run_id, step)
+                recovered.append(f"{step}: re-attached")
+            elif (
+                state["status"] == StepState.FAILED
+                and detail.get("error_code") in RETRYABLE_JOB_CODES
+                and state["attempt"] + 1 < MAX_STEP_RECOVERIES
+            ):
+                runner.retry_step(run_id, step)
+                recovered.append(f"{step}: attempt {state['attempt'] + 1}")
+        if recovered:
+            log_event(_LOGGER, "gear.run_recovered", gear=self.part, job_id=job_id, run_id=run_id, steps=recovered)
+        return bool(recovered)
 
     def _prepared(self, job_id: str, record: dict[str, Any], control: "SessionCancel") -> dict[str, Any]:
         """The record with its job's model files prepared once (``gear_models``), saving ``preparing``."""

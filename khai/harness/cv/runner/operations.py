@@ -67,6 +67,10 @@ from khai.harness.cv.ids import new_id
 OPERATIONS_DIR = "operations"  # work/<run_id>/operations/<sha256(key)>.json: submission intents
 COMPONENT_OPTION, REQUEST_OPTION = "component", "request"  # PackJob.options of a component Job
 JOB_ID_DIGITS = 32  # hex digits of the key that name a Job
+# A failed Job's codes that are not the work's failure but its worker's: the Job was lost with a worker that
+# restarted, so a new attempt of its step may run it again (the gear session's recovery)
+JOB_LOST = "job_execution_uncertain"  # a restarted worker's Job whose execution outcome is unknown
+RETRYABLE_JOB_CODES = frozenset({JOB_LOST})
 
 # A failed Job's error ends with the last lines of its output (its traceback), bounded.
 LOG_TAIL_LINES = 12
@@ -424,6 +428,15 @@ class OperationClient:
         """The error of a Job that ended without succeeding: the worker's (``result.json``), else the
         backend's.
         """
+        if status.error_code in RETRYABLE_JOB_CODES:  # lost with its worker: run the step again
+            return OperationFailed(
+                ErrorInfo(
+                    code=status.error_code,
+                    message=f"Job {job_id(request)} {status.state.value}: {status.error}",
+                    category=ErrorCategory.PROVIDER,
+                    retryable=True,
+                )
+            )
         result = self.compute.outputs(request) / RESULT_FILE
         error = json.loads(result.read_text()).get("error") if result.is_file() else None
         if isinstance(error, Mapping) and error.get("code") and error.get("message"):
@@ -702,6 +715,8 @@ class DatasetOperations:
 
 
 __all__ = [
+    "JOB_LOST",
+    "RETRYABLE_JOB_CODES",
     "DatasetOperations",
     "Job",
     "OperationClient",
