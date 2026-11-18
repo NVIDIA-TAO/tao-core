@@ -26,10 +26,11 @@ from khai.core.cv.schema.common import (
     Text,
     Versioned,
 )
+from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.request import Decisions, Request
 from khai.core.cv.schema.workflow import Deployment, WorkflowRef
 from khai.core.cv.validation import digest
-from khai.core.cv.vocab import DecisionSource, Gear, Role
+from khai.core.cv.vocab import DecisionSource, Gear, Module, Role
 
 # Task scoring options (class vocabulary, ignore index, ...) per task profile, validated by that profile's
 # options_schema. The planner sets them once per plan, so every candidate is scored the same way.
@@ -76,6 +77,8 @@ class RunSpec(Document):
     checkpoint: Ref
     datasets: dict[Role, Ref]
     scoring: Optional[Scoring] = None  # {task_id: options}: the same for every run spec
+    # {module: {name, params}}: the request's methods over the CV defaults, the run's decision values
+    methods: Optional[dict[Module, MethodSpec]] = None
     kpi: Optional[Kpi] = None  # {objectives, guards}; met = every objective reached, every guard held
     gear: Optional[Gear] = None
     decisions: Optional[Decisions] = None
@@ -291,8 +294,11 @@ RUN_DIGEST_FIELDS = (
     "kpi",
     "scoring",
 )
+# Identifying when set: a spec without methods keeps the digest it had before the field existed.
+OPTIONAL_DIGEST_FIELDS = ("methods",)
 
 
 def run_digest(spec: Mapping[str, Any]) -> str:
     """The digest of a run spec's identifying fields (missing fields count as ``None``)."""
-    return digest({key: spec.get(key) for key in RUN_DIGEST_FIELDS})
+    optional = {key: spec[key] for key in OPTIONAL_DIGEST_FIELDS if spec.get(key) is not None}
+    return digest({**{key: spec.get(key) for key in RUN_DIGEST_FIELDS}, **optional})

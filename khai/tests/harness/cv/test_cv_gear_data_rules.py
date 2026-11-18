@@ -16,10 +16,9 @@ from khai.harness.cv.runner.gears import data_gear as gear
 from khai.harness.cv.runner.gears.data_gear.decisions import ITERATION_SETTINGS, IterationSettings
 from khai.harness.cv.runner.mining import hybrid_params
 
-SPACE = "space.v1"
 
 
-POLICY = {"embedding_space": SPACE, "top_k": 5, "max_samples": 100, "similarity_threshold": 0.0}
+POLICY = {"top_k": 5, "max_samples": 100, "similarity_threshold": 0.0}
 
 
 REPORT = {
@@ -86,7 +85,7 @@ class IterationSettingsTests(unittest.TestCase):
         self.assertEqual(ask.context["gap_shares"][0], {"kind": "hard", "share": 0.75})
         self.assertNotIn("report", ask.context)  # never the per-sample evidence
 
-    def test_the_answer_cannot_change_the_pinned_space_or_go_outside_the_contract(self):
+    def test_the_answer_cannot_name_a_space_or_go_outside_the_contract(self):
         with self.assertRaises(DecisionRequired) as raised:
             invoke(request())
         schema = raised.exception.ask.answer_schema
@@ -105,7 +104,7 @@ class IterationSettingsTests(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 validate_json(wrong, schema)
 
-    def test_the_answer_sets_the_iteration_and_keeps_the_space(self):
+    def test_the_answer_sets_the_iteration(self):
         answer = {
             "schema_version": 1,
             "mining": {"top_k": 3, "max_samples": 50, "similarity_threshold": 0.2},
@@ -113,7 +112,7 @@ class IterationSettingsTests(unittest.TestCase):
             "rationale": "few failures left",
         }
         result = invoke(request(), answer)
-        self.assertEqual(result["configuration"], {**answer["mining"], "embedding_space": SPACE})
+        self.assertEqual(result["configuration"], answer["mining"])
         self.assertEqual((result["epochs"], result["rationale"]), (2, "few failures left"))
 
     def test_a_model_without_an_epoch_count_decides_only_mining(self):
@@ -142,18 +141,17 @@ class HybridIterationSettingsTests(unittest.TestCase):
 
     @staticmethod
     def hybrid_request():
-        params = hybrid_params(load(), {"top_k": 5, "max_samples": 50}, prompts=False)
+        budget = {"mining": {"hybrid_mining": {"neighbors_per_query": 5, "max_samples": 50}}}
+        params = hybrid_params(load({"methods": budget}))
         return request(method="hybrid_mining", configuration=params)
 
     def setUp(self):
         self.request = self.hybrid_request()
         self.params = self.request["configuration"]
 
-    def test_the_site_params_take_the_plans_budget_and_explore_only_with_a_prompt_bank(self):
+    def test_the_runs_params_do_not_explore_by_default(self):
         self.assertEqual((self.params["max_samples"], self.params["neighbors_per_query"]), (50, 5))
-        self.assertEqual(self.params["exploration_fraction"], 0.0)
-        explored = hybrid_params(load(), {"max_samples": 50}, prompts=True)
-        self.assertEqual(explored["exploration_fraction"], 0.3)  # khai's default
+        self.assertEqual(self.params["exploration_fraction"], 0.0)  # khai's default: no prompt bank needed
 
     def test_the_agent_chooses_text_scale_similarities_within_the_contract(self):
         with self.assertRaises(DecisionRequired) as raised:
@@ -190,7 +188,7 @@ class PackageTests(unittest.TestCase):
             assert getattr(gear, name, None) is not None, name
         assert {"analyze", "check_pool", "route", "mine", "check", "augment", "generate",
                 "auto_label", "verify"} == set(gear.STEPS)
-        assert set(gear.PREPARE) == {"mine"}
+        assert gear.PREPARE == {}  # the model mines in its own space: no embeddings to check first
 
     def test_every_step_type_is_in_the_data_gear_catalog(self):
         catalog = {name for name, step in catalog_steps().items() if step.gear == "data_gear"}

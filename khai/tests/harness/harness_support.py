@@ -53,7 +53,7 @@ LATENCY_GUARD = {"task": "system", "metric": "latency_ms", "max": LATENCY_BUDGET
 TASK = {
     "schema_version": 1,
     "workflow": "deft_mining",
-    "deft_mining": {"selection_policy": POLICY},
+    "methods": {"mining": {"name": "knn_embedding", "params": POLICY}},
     "task": PROFILE,
     "model": {"candidates": [MODEL_A, MODEL_B], "max_candidates": 3},
     "data": {role: f"s3://data/{role}" for role in ("proxy", "mining_pool", "benchmark")},

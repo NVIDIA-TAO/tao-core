@@ -175,16 +175,28 @@ class RoutingTests(unittest.TestCase):
                 route_failures(bad, {}, self.registry)
 
 
+class ModelMine:
+    """A referring model's ``mine`` (the mining path's enhancer); routing never runs it."""
+
+    descriptor = ComponentDescriptor(
+        id="mine.referring-model", version="1.0.0", kind="enhancer", task_profiles=("segmentation.referring.v1",)
+    )
+
+    def invoke(self, request):
+        raise AssertionError("routing must not execute enhancement")
+
+
 class RoutingDecisionTests(unittest.TestCase):
     """The reviewed router parks a failure kind without a rule on a ``routing`` decision and routes it
     with the answer down the path the answer names."""
 
     def setUp(self):
         self.registry = default_registry()
+        self.registry.register(ModelMine())
         self.report = recorded_referring_analysis()
         self.kinds = sorted({failure["kind"] for failure in self.report["failures"]})
         self.mining = {
-            "component_id": "select.annotated.embedding-neighbors",
+            "component_id": ModelMine.descriptor.id,
             "version": "1.0.0",
             "configuration": {"top_k": 2, "max_samples": 1, "similarity_threshold": 0.9},
         }

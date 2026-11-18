@@ -7,6 +7,7 @@ workflow and the task profiles. Metadata only: it never touches GPUs or data.
 from collections.abc import Mapping
 from typing import Any
 
+from khai.core.cv.defaults import method_params
 from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ErrorCode, Role
 from khai.core.errors import KhaiError
@@ -108,7 +109,12 @@ def _task_profile_issues(request: Mapping[str, Any], tasks: TaskRegistry) -> lis
         for task in request["task"]
         if task not in tasks.ids()
     ]
-    return issues + _scoring_issues(request, tasks) + _check_kpi_filling_directions(request, tasks)
+    return (
+        issues
+        + _scoring_issues(request, tasks)
+        + _method_issues(request)
+        + _check_kpi_filling_directions(request, tasks)
+    )
 
 
 def _scoring_issues(request: Mapping[str, Any], tasks: TaskRegistry) -> list[Issue]:
@@ -130,6 +136,20 @@ def _scoring_issues(request: Mapping[str, Any], tasks: TaskRegistry) -> list[Iss
                 issues.append(
                     {"code": ErrorCode.INVALID_SCORING, "path": ["scoring", task], "message": str(error)}
                 )
+    return issues
+
+
+def _method_issues(request: Mapping[str, Any]) -> list[Issue]:
+    """Each method the request chooses is one khai.core knows, its params valid over its defaults
+    (``khai.core.cv.defaults.method_params``)."""
+    issues = []
+    for module, spec in (request.get("methods") or {}).items():
+        try:
+            method_params(module, spec["name"], spec.get("params"))
+        except ValueError as error:
+            issues.append(
+                {"code": ErrorCode.UNKNOWN_METHOD, "path": ["methods", module], "message": str(error)}
+            )
     return issues
 
 

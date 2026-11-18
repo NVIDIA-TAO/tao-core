@@ -79,11 +79,11 @@ class InputDeterminationTests(PortsCase):
         self.assertFalse([path for path in filled if path.startswith("data.")])  # given as locations
 
     def test_a_request_that_cannot_be_planned_names_its_issues(self):
-        partial = {**self.partial, "deft_mining": {"iterations": 3}}  # no selection_policy
+        partial = {**self.partial, "methods": {"mining": {"name": "no_such_method"}}}
         with self.assertRaises(KhaiError) as raised:
             RequestInputDetermination(self.context).complete(partial)
         issues = raised.exception.info.details["issues"]
-        self.assertEqual([issue["code"] for issue in issues], [ErrorCode.INVALID_SETTINGS])
+        self.assertEqual([issue["code"] for issue in issues], [ErrorCode.UNKNOWN_METHOD])
 
 
 class TeacherSelectionTests(PortsCase):

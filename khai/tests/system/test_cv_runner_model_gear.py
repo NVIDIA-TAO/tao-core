@@ -20,13 +20,6 @@ from cv_support import (
     mining_workflows,
     non_learning_mgd_fixture,
 )
-from khai.harness.cv.runner.gears.data_gear.decisions import (
-    PATHS,
-    check_answer,
-    check_routes,
-    default_routes,
-    failure_modes,
-)
 
 from khai.core.cv.schema import ComponentSchemas
 from khai.core.cv.vocab import COMPONENT_VERSION, Answerer, Branch, Comparison, Slot, StopCause
@@ -48,6 +41,13 @@ from khai.harness.cv.runner.gears.common.decisions import (
     next_branch,
 )
 from khai.harness.cv.runner.gears.common.decisions.checker import CHECKER, resolve_kpi
+from khai.harness.cv.runner.gears.data_gear.decisions import (
+    PATHS,
+    check_answer,
+    check_routes,
+    default_routes,
+    failure_modes,
+)
 from khai.harness.cv.runner.results import ResultScope, run_result
 from khai.harness.cv.runner.run_spec import run_graph
 
@@ -599,7 +599,6 @@ class RunOutcomeOnTheFixtureTests(unittest.TestCase):
         RunResult)."""
         settings = {
             "iterations": iterations,
-            "selection_policy": self.inputs["selection_policy"],
             "deployment": DEPLOYMENT,
         }
         inputs = RunInputs(

@@ -39,7 +39,6 @@ route:
     Route each failure kind to an allowed fix; a kind outside routed_kinds parks a routing decision (review), else
     stops the loop. Stops on no failures.
   options:
-    policy: {type: selection_policy, configurable: true, required: true}
     routed_kinds: {type: texts, nullable: true, configurable: true}   # null: every kind the task reports
   needs: [report]
   gives: [routing]
@@ -49,7 +48,6 @@ mine:
   operation: null
   summary: Select pool samples near the failures (embedding neighbours), never from held-out roles.
   options:
-    policy: {type: selection_policy, configurable: true, required: true}
     pool: {type: role, default: mining_pool}
     query: {type: role, default: proxy}
     heldout: {type: roles, default: [benchmark]}

@@ -145,6 +145,11 @@ class Baseline(Step):
         return {**self._pack_job(inputs, _start(inputs)), "dataset": _dataset(inputs, Role.PROXY)}
 
 
+def _mining_params(inputs: StageInputs) -> dict[str, Any]:
+    """The mining params the plan's request chose (none: the method's defaults)."""
+    return dict(((inputs.gears.get("methods") or {}).get("mining") or {}).get("params", {}))
+
+
 class Mine(Step):
     name, operation = "mine", "mine"
 
@@ -153,7 +158,7 @@ class Mine(Step):
             **self._pack_job(inputs, _start(inputs)),
             "dataset": _dataset(inputs, Role.PROXY),
             "pool": _dataset(inputs, Role.MINING_POOL),
-            "options": {"policy": dict(inputs.gears["data_gear"]["selection_policy"])},
+            "options": {"policy": _mining_params(inputs)},
         }
 
     def artifacts(self, output: StepOutput) -> dict[str, Any]:

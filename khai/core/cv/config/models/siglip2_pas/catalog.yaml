@@ -28,6 +28,9 @@ requirements:
   - PIL
   - sentencepiece
 supports_epochs: true
+# The model's own methods (a plan's request can still choose others): Astra reads PAS attributes.
+methods:
+  gap_analysis: astra_attribute
 license: Apache-2.0; see the SigLIP2/PAS pack's LICENSE and NOTICE
 family: siglip2
 variants:

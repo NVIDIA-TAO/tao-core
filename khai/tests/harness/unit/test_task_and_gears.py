@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,7 @@ from harness_support import (
     teacher,
 )
 
+from khai.core.cv.defaults import load, method_params, with_methods
 from khai.core.cv.schema.gears import DataGearRequest, ModelGearRequest
 from khai.core.errors import KhaiError, ValidationError
 from khai.harness.cv.data_gear import DataGearSession, run_job
@@ -27,7 +29,7 @@ from khai.harness.cv.gears import GearsContext, Teachers
 from khai.harness.cv.model_gear import ModelGearSession
 from khai.harness.cv.model_gear import run_job as run_model_gear_job
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
-from khai.harness.cv.recipes import StageInputs
+from khai.harness.cv.recipes import StageInputs, location
 from khai.harness.cv.task import COMPILER_VERSION, PlanCompiler, PlanHeader
 
 HEADER = PlanHeader(plan_id="plan-1", compiled_at="2026-10-22T00:00:00Z")
@@ -89,7 +91,6 @@ def test_site_defaults_fill_what_the_task_leaves_out_and_report_it(harness):
         {
             "request": {
                 "budget": {"gpu_hours": 4},
-                "deft_mining": {"selection_policy": POLICY},
                 "deployment": {"device": "local", "runtime": "trt"},
             },
             "profiles": {
@@ -126,9 +127,15 @@ def test_a_plan_needs_a_deployment_target(harness):
     assert any(issue.startswith("deployment:") for issue in _issues(refused))
 
 
+def host_binding(methods=None):
+    """A host binding whose catalog entry declares ``methods`` (none by default)."""
+    manifest = {"methods": methods} if methods else {}
+    return SimpleNamespace(binding=SimpleNamespace(config={}, spec=SimpleNamespace(manifest=manifest)))
+
+
 def test_the_data_gear_job_is_a_core_request_and_converts_back_to_the_run_settings(harness, tmp_path):
     gears = PlanCompiler(harness.context).draft(task())["first_gears"]
-    inputs = StageInputs(gears, None, tmp_path, "plan-1", 1)
+    inputs = StageInputs(gears, host_binding(), tmp_path, "plan-1", 1)
 
     envelope = DataGearSession().job(inputs, {})
     job = run_job(envelope)
@@ -138,11 +145,9 @@ def test_the_data_gear_job_is_a_core_request_and_converts_back_to_the_run_settin
     assert envelope["heldout"] == {"benchmark": gears["datasets"]["benchmark"]}
     mining = envelope["request"]["data_gear"]["methods"]["mining"]
     assert mining["name"] == "knn_embedding"
-    assert {key: mining["params"][key] for key in ("top_k", "max_samples", "similarity_threshold")} == {
-        key: gears["data_gear"]["selection_policy"][key]
-        for key in ("top_k", "max_samples", "similarity_threshold")
-    }
-    assert job["settings"]["selection_policy"] == gears["data_gear"]["selection_policy"]
+    assert {key: mining["params"][key] for key in POLICY} == POLICY  # the request's, over the defaults
+    assert job["methods"]["mining"] == mining
+    assert "selection_policy" not in job["settings"]
     assert (job["binding"], job["checkpoint"]) == (
         gears["model"]["model_id"],
         gears["model"]["checkpoint"],
@@ -150,30 +155,45 @@ def test_the_data_gear_job_is_a_core_request_and_converts_back_to_the_run_settin
     assert job["data"] == gears["datasets"]
 
 
-def test_a_hybrid_site_names_hybrid_mining_with_the_plans_budget(harness, tmp_path):
-    """With the site's ``hybrid_mining``, the request names it with the policy's budget and top_k
-    (exploration off without a prompt bank); the run gets them back as its selection policy."""
-    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
-    policy = gears["data_gear"]["selection_policy"]
-    binding = SimpleNamespace(binding=SimpleNamespace(config={}))
-    inputs = StageInputs(gears, binding, tmp_path, "plan-1", 1, mining_method="hybrid_mining")
+def test_a_request_that_chooses_hybrid_mining_names_it_with_its_params(harness, tmp_path):
+    """The request's ``hybrid_mining`` with the params it gives, the others the defaults' (exploration off
+    without a prompt bank); the run gets the same method."""
+    chosen = {"name": "hybrid_mining", "params": {"max_samples": 200, "neighbors_per_query": 4}}
+    gears = PlanCompiler(harness.context).draft(task(methods={"mining": chosen}))["first_gears"]
+    inputs = StageInputs(gears, host_binding(), tmp_path, "plan-1", 1)
 
     envelope = DataGearSession().job(inputs, {})
     job = run_job(envelope)
 
     mining = envelope["request"]["data_gear"]["methods"]["mining"]
     assert mining["name"] == "hybrid_mining"
-    assert (mining["params"]["max_samples"], mining["params"]["neighbors_per_query"]) == (
-        policy["max_samples"],
-        policy["top_k"],
-    )
-    assert mining["params"]["exploration_fraction"] == 0.0
-    assert job["settings"]["selection_policy"] == policy
+    assert mining["params"] == {"max_samples": 200, "neighbors_per_query": 4}  # only the request's
+    run = with_methods(load(), job["methods"])["methods"]["mining"]["hybrid_mining"]  # completed over the defaults
+    assert (run["max_samples"], run["min_similarity"]) == (200, method_params("mining", "hybrid_mining")["min_similarity"])
+    assert job["methods"]["mining"] == mining
     other = {**mining, "name": "uncertainty"}
     unknown = {**envelope["request"], "data_gear": {**envelope["request"]["data_gear"]}}
     unknown["data_gear"]["methods"] = {"mining": other}
     with pytest.raises(KhaiError):
         run_job({**envelope, "request": unknown})
+
+
+def test_the_teachers_catalog_methods_apply_unless_the_request_chooses_others(harness, tmp_path):
+    """A catalog entry's ``methods`` (siglip2-pas: Astra) are the plan's unless its request names another."""
+    own = host_binding({"gap_analysis": "astra_attribute"})
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    data_gear = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})["request"]["data_gear"]
+    methods, proxy = data_gear["methods"], location(gears["datasets"]["proxy"]).removeprefix("file://")
+    assert data_gear["config"]["gap_options"]["vocab_dir"] == str(Path(proxy).parent / "vocab")  # the dataset's
+    assert methods["gap_analysis"] == {"name": "astra_attribute", "params": {}}
+    # completed over the site's defaults: a gateway's VLM endpoint and key variable stay the site's
+    site = load({"methods": {"gap_analysis": {"astra_attribute": {"model": "gw", "api_key_env": "KHAI_LLM_API_KEY"}}}})
+    astra = with_methods(site, methods)["methods"]["gap_analysis"]["astra_attribute"]
+    assert (astra["model"], astra["api_key_env"]) == ("gw", "KHAI_LLM_API_KEY")
+    chosen = {"gap_analysis": {"name": "task_metrics"}}
+    gears = PlanCompiler(harness.context).draft(task(methods=chosen))["first_gears"]
+    methods = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})["request"]["data_gear"]["methods"]
+    assert methods["gap_analysis"]["name"] == "task_metrics"
 
 
 def test_the_model_gear_job_is_a_core_request_and_converts_back_to_the_run_settings(harness, tmp_path):
@@ -213,7 +233,7 @@ def test_a_given_value_is_never_replaced_by_a_default(harness):
         ({"model": {"id": "ghost"}}, "No site binding serves"),
         ({"model": {"id": WEAK}}, "does not permit every operation"),
         ({"budget": {"wall_clock_s": 600}}, "budget/gpu_hours"),
-        ({"deft_mining": {}}, "selection_policy"),
+        ({"methods": {"mining": {"name": "no_such_method"}}}, "methods"),
     ],
 )
 def test_invalid_tasks_list_their_issues(harness, changes, expected):
@@ -260,7 +280,8 @@ def test_the_plan_follows_the_plan_schema(harness):
     assert gears["workflow"] == "deft_mining"
     assert gears["kpi"] == plan["source_task"]["kpi"]
     assert gears["model_gear"] == {"deployment": task()["deployment"], "settings": {}}
-    assert gears["data_gear"] == {"selection_policy": POLICY, "config": {}}
+    assert gears["data_gear"] == {"config": {}}
+    assert gears["methods"] == task()["methods"]
     assert gears["budget"] == {"gpu_hours": 10}
 
 
@@ -277,7 +298,8 @@ def test_gears_copy_the_plan_fields_the_agent_cannot_change(harness):
     assert gears["datasets"] == context.task["data"]
     assert gears["kpi"] == context.task["kpi"]
     assert gears["budget"] == {"gpu_hours": 2}
-    assert gears["data_gear"] == {"selection_policy": POLICY, "epochs": 3, "config": {"seed": 7}}
+    assert gears["data_gear"] == {"epochs": 3, "config": {"seed": 7}}
+    assert gears["methods"] == context.task["methods"]
     assert gears["model"] == {"model_id": TEACHER_B, "checkpoint": checkpoint("b")}
 
 

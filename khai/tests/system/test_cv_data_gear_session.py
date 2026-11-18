@@ -70,8 +70,7 @@ class DataGearSessionTests(unittest.TestCase):
     def request(self, answerer, revision=1):
         """The loop's envelope around khai.core's ``DataGearRequest``."""
         roles = {role: {"uri": str(path)} for role, path in self.data.items()}
-        policy = dict(PAS_POLICY)
-        params = {key: policy.pop(key) for key in ("top_k", "max_samples", "similarity_threshold")}
+        params = dict(PAS_POLICY)  # the knn params with the fixture's embedding space
         return {
             "request": {
                 "schema_version": 1,
@@ -104,7 +103,7 @@ class DataGearSessionTests(unittest.TestCase):
             "revision": revision,
             "checkpoint": self.checkpoint,
             "decisions": {"answerer": answerer},
-            "settings": {"iterations": 2, **({"selection_policy": policy} if policy else {})},
+            "settings": {"iterations": 2},
             "heldout": {"benchmark": roles["benchmark"]},
         }
 
@@ -240,9 +239,8 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         patcher = mock.patch.object(session, "load_site", self.load_site)
         patcher.start()
         self.addCleanup(patcher.stop)
-        overrides = {"execution": {"poll_s": 0.02}, "runner": {"engine": {"process_poll_s": 0.02}}}
         stores = {"data": {"backend": "local", "root": "."}, "models": {"backend": "local", "root": "models"}}
-        (root / "site.json").write_text(json.dumps({"cv_defaults": overrides, "stores": stores}))
+        (root / "site.json").write_text(json.dumps({"stores": stores}))
         (root / "scenario.json").write_text("{}")
         self.config = root / "khai.op.json"
         self.config.write_text(
@@ -260,7 +258,8 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         self.task = {
             "schema_version": 1,
             "workflow": "deft_mining",
-            "deft_mining": {"iterations": 2, "selection_policy": dict(PAS_POLICY)},
+            "deft_mining": {"iterations": 2},
+            "methods": {"mining": {"name": "knn_embedding", "params": dict(PAS_POLICY)}},
             "task": TASK,
             "model": {"id": BINDING},
             "data": {role: str(path) for role, path in data.items()},

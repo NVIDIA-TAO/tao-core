@@ -11,8 +11,8 @@ fine-tune loop only starts the session, polls it and reads its final outcome.
 
 - ``DataGearSession`` is the stage's single step. Its job is khai.core's session request
   (``khai.core.cv.schema.gears.DataGearRequest``: the teacher, the unsealed datasets, the KPI, the
-  deployment, the site's mining method (``runner.mining``) with the workflow's selection policy as
-  its params, the epochs, the binding's configuration, the budget)
+  deployment, the request's methods over the CV defaults (its mining method, else the CV defaults',
+  ``runner.mining``), the epochs, the binding's configuration, the budget)
   inside the loop's envelope (``SESSION_JOB_SCHEMA``) with what that request does not carry: the plan
   and revision, the starting checkpoint as an artifact reference, the decision settings (who answers
   them, the no-gain patience), the workflow settings it has no field for and the sealed roles the
@@ -32,6 +32,7 @@ and resumes when it is answered (``answer_decision``, by the plan executor throu
 """
 
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 from typing import Any
 
 from khai.core.cv.container import JobState
@@ -40,19 +41,20 @@ from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import ErrorCode, Gear, Module
+from khai.core.cv.vocab import ErrorCode, Gear, Method, Module, Role
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
-from khai.harness.cv.recipes import StageInputs, Step, StepOutput, sealed
+from khai.harness.cv.recipes import StageInputs, Step, StepOutput, location, sealed
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
-from khai.harness.cv.runner.mining import FROM_POLICY, HYBRID, KNN, has_prompts
+from khai.harness.cv.runner.mining import HYBRID, KNN
 from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.runner.results import ResultScope, run_result
 from khai.harness.cv.runner.staging import (
     CheckInputs,
     check_experiment,
     objective,
+    stage_methods,
 )
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
@@ -60,8 +62,6 @@ from khai.harness.cv.schema import TEXT_SCHEMA
 PART = "Data Gear"
 
 WORKFLOW = "deft_mining"
-# The selection policy's fields that are the mining method's params (the rest stay workflow settings).
-MINING_PARAMS = ("top_k", "max_samples", "similarity_threshold")
 
 _OBJECT = {"type": "object"}
 SESSION_JOB_SCHEMA = {
@@ -98,22 +98,23 @@ class DataGearSession(Step):
         gears = inputs.gears
         settings = dict(gears["data_gear"])
         config = settings.pop("config", {})
-        policy = dict(settings.pop("selection_policy"))
-        method = inputs.mining_method
-        if method == HYBRID:  # the budget and neighbours per query; exploration needs a prompt bank
-            params = {FROM_POLICY[key]: policy.pop(key) for key in FROM_POLICY if key in policy}
-            if not has_prompts(inputs.binding.binding.config):
-                params["exploration_fraction"] = 0.0
-        else:
-            params = {key: policy.pop(key) for key in MINING_PARAMS if key in policy}
-        if policy:  # what the method's params do not hold, such as the embedding space
-            settings["selection_policy"] = policy
+        own = inputs.binding.binding.spec.manifest.get("methods") or {}  # the teacher's catalog methods
+        chosen = {
+            Module.MINING.value: {"name": inputs.mining_method},
+            **{module: {"name": name} for module, name in own.items()},
+            **(gears.get("methods") or {}),
+        }
+        if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") == Method.ASTRA_ATTRIBUTE:
+            vocab = {"vocab_dir": vocab_dir(gears["datasets"])}
+            config = {**config, "gap_options": {**vocab, **config.get("gap_options", {})}}
+        for module, spec in chosen.items():  # each valid over khai.core's params contract
+            method_params(module, spec["name"], spec.get("params"))
         data_gear: dict[str, Any] = {
+            # the request's methods over the teacher's, with only the params they give: the run
+            # completes them over the site's CV defaults (``with_methods``), e.g. the gateway's VLM for Astra
             "methods": {
-                Module.MINING.value: {
-                    "name": method,
-                    "params": method_params(Module.MINING, method, params),
-                }
+                module: {"name": spec["name"], "params": dict(spec.get("params") or {})}
+                for module, spec in chosen.items()
             },
             "config": config,
         }
@@ -198,8 +199,8 @@ class DataGearSessions(GearSessions):
         providers: WorkspaceProviders,
         control: SessionCancel,
     ) -> dict[str, Any]:
-        """The revision's run spec: the data staged and checked, the experiment checked (its mining
-        policy's embedding space pinned).
+        """The revision's run spec: the data staged and checked, the experiment and its methods checked
+        (Astra's vocabulary must be in the dataset).
         """
         context = self._site.context
         host = context.host(job["binding"])
@@ -211,9 +212,16 @@ class DataGearSessions(GearSessions):
             "workflow": job["workflow"],
             "settings": job["settings"],
         }
-        _, workflow, settings = check_experiment(
-            staging, experiment, CheckInputs(goal, datasets, snapshots)
-        )
+        inputs = CheckInputs(goal, datasets, snapshots)
+        _, workflow, settings = check_experiment(staging, experiment, inputs)
+        methods = stage_methods(staging, host, job.get("methods", {}), inputs)
+        vocab = (job.get("config") or {}).get("gap_options", {}).get("vocab_dir")
+        if vocab and not staging.datasets.probe(vocab)["reachable"]:
+            fail(
+                ErrorCode.DATASET,
+                f"The Astra gap analysis reads the dataset's PAS vocabulary at {vocab} (attribute_vocab.json, "
+                "accessory_vocab.json), which is not there: prepare it with the dataset",
+            )
         if job.get("deployment") and "deployment" in workflow.settings:
             settings = {**settings, "deployment": job["deployment"]}
         return {
@@ -223,6 +231,7 @@ class DataGearSessions(GearSessions):
             "workflow": workflow.id,
             "workflow_version": workflow.version,
             "settings": settings,
+            "methods": methods,
             "binding": host.id,
             "checkpoint": job["checkpoint"],
             "datasets": datasets,
@@ -232,26 +241,25 @@ class DataGearSessions(GearSessions):
         }
 
 
+def vocab_dir(datasets: Mapping[str, Any]) -> str:
+    """The PAS vocabulary a dataset carries: ``vocab/`` beside its proxy role's folder."""
+    return str(PurePosixPath(location(datasets[Role.PROXY.value]).removeprefix("file://")).parent / "vocab")
+
+
 def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
     """The run's job from a session envelope: khai.core's ``DataGearRequest`` in the runner's terms
-    (the workflow, its settings with the mining params as the selection policy, the binding), with
+    (the workflow, its settings, the methods, the binding), with
     the envelope's plan, revision, checkpoint, decisions and held-out roles.
     """
     request = DataGearRequest.check(envelope["request"], "Data Gear request")
     data_gear = request["data_gear"]
     mining = data_gear["methods"].get(Module.MINING.value) or {"name": KNN, "params": {}}
-    params = mining["params"]
-    if mining["name"] == KNN:
-        policy = {key: params[key] for key in MINING_PARAMS if key in params}
-    elif mining["name"] == HYBRID:
-        policy = {key: params[name] for key, name in FROM_POLICY.items() if name in params}
-    else:
+    if mining["name"] not in (KNN, HYBRID):
         fail(
             ErrorCode.INVALID_SETTINGS,
             f"The {WORKFLOW} workflow mines with {KNN} or {HYBRID}, not {mining['name']}",
         )
     settings = dict(envelope["settings"])
-    settings["selection_policy"] = {**settings.get("selection_policy", {}), **policy}
     if data_gear.get("epochs") is not None:
         settings["epochs"] = data_gear["epochs"]
     return {
@@ -261,6 +269,7 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "checkpoint": envelope["checkpoint"],
         "workflow": WORKFLOW,
         "settings": settings,
+        "methods": dict(data_gear["methods"]),
         "config": dict(data_gear.get("config", {})),
         "data": {**request["datasets"], **envelope["heldout"]},
         "kpi": request["kpi"],

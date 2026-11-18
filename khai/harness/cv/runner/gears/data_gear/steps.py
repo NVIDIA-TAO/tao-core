@@ -36,7 +36,7 @@ from khai.harness.cv.runner.gears.common.base import SETTINGS_SLOT, not_built
 from khai.harness.cv.runner.gears.common.decisions.checker import CHECKER, branch_stops
 from khai.harness.cv.runner.gears.data_gear.decisions.iteration import SETTINGS_COMPONENT
 from khai.harness.cv.runner.gears.data_gear.selections import ACCUMULATE_COMPONENT
-from khai.harness.cv.runner.mining import has_prompts, hybrid_params, is_hybrid, mining_method
+from khai.harness.cv.runner.mining import hybrid_params, is_hybrid, mining_method
 
 ACCUMULATED_SLOT = "accumulated_selection"  # every sample mined so far (the harness's own slot)
 
@@ -117,7 +117,7 @@ def iteration_settings(plan, step_id, options):
         "round": plan.round,
         "rounds": plan.rounds,
         "method": mining_method(plan.defaults),
-        "configuration": _policy(plan, options),
+        "configuration": _mining_configuration(plan),
         **({"epochs": epochs} if epochs is not None else {}),
         "previous": previous,
         "evidence": {key: value for key, value in evidence.items() if value is not None},
@@ -154,35 +154,17 @@ def route(plan, step_id, options):
     plan.give(Slot.ROUTING, step_id)
 
 
-def prepare_mine(plan, options):
-    """For the neighbour selector, every query and pool sample has an embedding in the policy's
-    space, all of one dimension, before any job (checked by a ``check_embeddings`` Job, which reads
-    the embeddings). ``hybrid_mining`` needs none.
-    """
-    if is_hybrid(plan.defaults):
-        return
-    plan.runner.operations.datasets().check_embeddings(
-        (plan.dataset(options["query"]), plan.dataset(options["pool"])),
-        options["policy"]["embedding_space"],
-    )
-
-
 def mine(plan, step_id, options):
-    """Mine the pool near the routed failures with the site's mining method (``runner/mining``):
-    the neighbour selector, or the bound model's ``mine`` from the accepted checkpoint; stop when
-    nothing unused is left.
+    """Mine the pool near the failures with the run's mining method (``runner/mining``): the bound
+    model's ``mine`` from the accepted checkpoint; stop when nothing unused is left.
     """
-    if is_hybrid(plan.defaults):
-        seeds = {"checkpoint": plan.slots[Slot.CHECKPOINT]}
-    else:
-        seeds = {"report": plan.slots[Slot.REPORT], "routing": plan.slots[Slot.ROUTING]}
     plan.add(
         step_id,
         (
             _miner(plan),
             {
                 "schema_version": SCHEMA_VERSION,
-                **seeds,
+                "checkpoint": plan.slots[Slot.CHECKPOINT],
                 "proxy": plan.dataset(options["query"]),
                 "pool": plan.dataset(options["pool"]),
                 "heldout": [plan.dataset(role) for role in options["heldout"]],
@@ -197,23 +179,24 @@ def mine(plan, step_id, options):
 
 
 def _miner(plan):
-    """The bound model's ``mine`` for ``hybrid_mining``, else the neighbour selector."""
-    if is_hybrid(plan.defaults):
-        return operation_component(Operation.MINE, plan.binding.model)
-    return ComponentId.NEIGHBOR_SELECTOR
+    """The bound model's ``mine``."""
+    return operation_component(Operation.MINE, plan.binding.model)
 
 
-def _policy(plan, options):
-    """The workflow's ``selection_policy``, or complete ``hybrid_mining`` params."""
+def _mining_configuration(plan):
+    """The mining method's params in the run's CV defaults (the request's methods over defaults.py):
+    complete ``hybrid_mining`` params, or ``knn_embedding``'s ``top_k``, ``max_samples`` and
+    ``similarity_threshold``."""
     if is_hybrid(plan.defaults):
-        return hybrid_params(plan.defaults, options["policy"], has_prompts(plan.binding.config))
-    return options["policy"]
+        return hybrid_params(plan.defaults)
+    params = plan.defaults["methods"]["mining"][mining_method(plan.defaults)]
+    return {key: params[key] for key in ("top_k", "max_samples", "similarity_threshold")}
 
 
 def _configuration(plan, options):
     """The iteration's settings when a route step settled them, else the workflow's."""
     settings = plan.slots.get(SETTINGS_SLOT)
-    return output_of(settings["$from"], "configuration") if settings else _policy(plan, options)
+    return output_of(settings["$from"], "configuration") if settings else _mining_configuration(plan)
 
 
 def check(plan, step_id, options):

@@ -10,6 +10,8 @@ import yaml
 from jsonschema import Draft202012Validator
 
 import khai.core.cv
+from khai.core.cv.catalog import reader
+from khai.core.cv.config.models.siglip2_pas.default_config import ExperimentConfig as PasExperimentConfig
 from khai.core.cv.defaults import default_method, load, method_params
 from khai.core.cv.request import normalize
 from khai.core.cv.schema import (
@@ -29,6 +31,7 @@ from khai.core.cv.schema import (
 )
 from khai.core.cv.schema.components import TrainRequest, TrialProposal, TrialProposalRequest
 from khai.core.cv.schema.methods import PARAMS
+from khai.core.cv.schema.request import Requirements
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import ComponentKind, Gear, TaskCategory
 from khai.core.cv.workflows.definitions import (
@@ -96,13 +99,15 @@ def test_predefined_workflows_are_the_gear_workflows_at_version_1():
     assert schema["properties"]["deployment"]["properties"]["runtime"]["enum"] == ["trt", "ort"]
 
 
-def test_a_selection_policy_may_leave_the_embedding_space_to_the_plan():
-    policy = settings_schema(predefined_workflows()["deft_mining"])["properties"]["selection_policy"]
-    validator = Draft202012Validator(policy)
-    assert validator.is_valid({"top_k": 10, "max_samples": 100, "similarity_threshold": 0.3})
-    limits = {"max_samples": 100, "similarity_threshold": 0.3}
-    assert not validator.is_valid({"embedding_space": None, "top_k": 10, **limits})
-    assert not validator.is_valid({"embedding_space": "siglip2.image.v1", **limits})
+def test_mining_is_a_requests_method_and_knn_names_no_embedding_space():
+    assert "selection_policy" not in settings_schema(predefined_workflows()["deft_mining"])["properties"]
+    chosen = {"mining": {"name": "knn_embedding", "params": {"top_k": 5}}}
+    request = Requirements.check({"methods": chosen}, "request")
+    assert request["methods"]["mining"]["params"] == {"top_k": 5}
+    knn = method_params("mining", "knn_embedding", {"max_samples": 500})
+    assert (knn["max_samples"], knn["top_k"], "embedding_space" in knn) == (500, 25, False)
+    with pytest.raises(ValueError):  # the model mines in its own space
+        method_params("mining", "knn_embedding", {"embedding_space": "s"})
 
 
 def test_deft_mining_is_deft_with_mining_as_the_only_fix():
@@ -580,3 +585,9 @@ def test_a_run_models_config_carries_tuned_values_into_a_revision():
         "budget": {"gpu_hours": 4},
     }
     Agreement.check(agreement)
+
+
+def test_siglip2_pas_names_astra_as_its_gap_analysis_and_saves_the_ranking_it_reads():
+    entries = {entry["id"]: entry for entry in reader.model_metadata().values()}
+    assert entries["siglip2-pas"]["methods"] == {"gap_analysis": "astra_attribute"}
+    assert PasExperimentConfig().task_options == {"trace_depth": 5}

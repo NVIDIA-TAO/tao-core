@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
-from khai.core.cv.defaults import load, method_params
+from khai.core.cv.defaults import load, method_params, with_methods
 from khai.core.cv.schema.methods.mining import HybridMiningParams
 from khai.core.cv.schema.mining import Exclusions, ImageMiningRequest, MiningResult, PredictionEvidence
 from khai.core.cv.vocab import Method, Module
@@ -46,6 +46,21 @@ def test_invalid_hybrid_policy(change):
     values = method_params(Module.MINING, Method.HYBRID_MINING)
     with pytest.raises(ValueError):
         HybridMiningParams.check(values | change)
+
+
+def test_a_requested_min_similarity_lowers_the_default_floor():
+    """A request's min_similarity below the default floor lowers the floor; a requested floor is kept."""
+    floor = method_params(Module.MINING, Method.HYBRID_MINING)["hard_min_similarity"]
+    lowered = method_params(Module.MINING, Method.HYBRID_MINING, {"min_similarity": floor - 0.4})
+    assert lowered["hard_min_similarity"] == lowered["min_similarity"] == floor - 0.4
+    above = method_params(Module.MINING, Method.HYBRID_MINING, {"min_similarity": floor + 0.1})
+    assert above["hard_min_similarity"] == floor
+    methods = {Module.MINING: {"name": Method.HYBRID_MINING, "params": {"min_similarity": floor - 0.4}}}
+    assert with_methods(load(), methods)["methods"]["mining"]["hybrid_mining"]["hard_min_similarity"] == floor - 0.4
+    with pytest.raises(ValueError):
+        method_params(
+            Module.MINING, Method.HYBRID_MINING, {"min_similarity": floor - 0.4, "hard_min_similarity": floor}
+        )
 
 
 def test_records_roundtrip_and_reject_unsupported_versions_and_bad_identities():

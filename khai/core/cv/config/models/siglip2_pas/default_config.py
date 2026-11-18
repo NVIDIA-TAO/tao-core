@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """PAS specializes SigLIP2 experiment defaults without duplicating its schema."""
 
+from typing import Any
+
 from pydantic import Field
 
+from khai.core.cv.config.common.peft import LoRAMergeTower
 from khai.core.cv.config.models.siglip2.default_config import (
     ExperimentConfig as SigLIP2ExperimentConfig,
 )
+from khai.core.cv.config.models.siglip2.model import SigLIP2LoRAMergeConfig, SigLIP2ModelConfig
 from khai.core.cv.config.models.siglip2_pas.dataset import SigLIP2PasDatasetConfig
 from khai.core.cv.config.models.siglip2_pas.train import SigLIP2PasTrainConfig
 from khai.core.cv.vocab import Name
@@ -20,9 +24,30 @@ class SigLIP2PasModelName(Name):
     CLIP = "clip"
 
 
+def tao_pas_model() -> SigLIP2ModelConfig:
+    """The catalog checkpoint's model (the NVIDIA TAO SigLIP 2 PAS v2.0 teacher): the so400m patch16-256
+    encoder at 256 px, read from its unmerged LoRA adapters (rank 64, alpha 128 in both towers)."""
+    adapters = LoRAMergeTower(rank=64, alpha=128.0)
+    return SigLIP2ModelConfig(
+        variant="siglip2-so400m-patch16-256",
+        image_size=256,
+        lora=SigLIP2LoRAMergeConfig(vision=adapters, text=adapters),
+    )
+
+
+TRACE_DEPTH = 5  # ranked ids per query predict saves: the Astra gap analysis reads each query's ranking
+
+
 class ExperimentConfig(SigLIP2ExperimentConfig):
     """PAS experiment on the base SigLIP2 runtime."""
 
+    task_options: dict[str, Any] = Field(
+        default_factory=lambda: {"trace_depth": TRACE_DEPTH},
+        description="Scoring options for the bound task (embedding.retrieval.v1's options_schema).",
+    )
+    model: SigLIP2ModelConfig = Field(
+        default_factory=tao_pas_model, description="The catalog checkpoint's architecture and adapters."
+    )
     model_name: SigLIP2PasModelName = Field(
         default=SigLIP2PasModelName.SIGLIP2_PAS, description="Model family the experiment runs."
     )

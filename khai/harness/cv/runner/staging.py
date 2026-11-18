@@ -7,28 +7,26 @@
 * ``check_datasets``, ``check_experiment``: the checks on staged data before the first Job. The role
   snapshots index and share no sample (one ``check_disjoint`` Job); one binding fits the ``objective``
   (the request's KPI with the task's metric identity), the data format, the checkpoint, the workflow's
-  operations, settings, embeddings (a ``check_embeddings`` Job) and dataset roles.
+  operations, settings and dataset roles.
 
 Every read of data is a Job through the dataset services (``DatasetReader``, implemented by
 ``runner.operations.DatasetOperations``); staging never opens data itself. Failures raise ``KhaiError``
 with a stable code.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from khai.core.cv.schema import SelectionPolicy
 from khai.core.cv.schema.packs import DATASET_MANIFEST_FILE
 from khai.core.cv.schema.plan import MetricIdentity
-from khai.core.cv.vocab import ArtifactSchema, ErrorCode, Operation, PoolSource, Role
-from khai.core.cv.workflows.definitions import typed_settings
+from khai.core.cv.vocab import ArtifactSchema, ErrorCode, Module, Operation, PoolSource, Role
 from khai.core.errors import ErrorCategory, KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import fail
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
-from khai.harness.cv.runner.mining import is_hybrid
+from khai.harness.cv.runner.mining import mining_method
 
 Issue = dict[str, Any]
 
@@ -52,8 +50,6 @@ class DatasetReader(Protocol):
     ) -> dict[str, Any]:
         """The role snapshots' profiles; fails when two roles share a sample or an image."""
 
-    def check_embeddings(self, datasets: tuple, space: str) -> dict[str, Any]:
-        """Fails unless every row of the snapshots carries a vector in ``space``."""
 
 
 @dataclass(frozen=True)
@@ -268,66 +264,12 @@ def _check_settings(workflow: Workflow, settings: Mapping[str, Any]) -> None:
         fail(ErrorCode.INVALID_SETTINGS, "; ".join(issue["message"] for issue in issues))
 
 
-def _embedding_spaces(workflow: Workflow, settings: Mapping[str, Any]) -> list[str]:
-    """The embedding space every mining policy the settings fill pins (an unpinned one has no data to
-    check yet).
-    """
-    policies = [
-        settings[name] for name in typed_settings(workflow.config, SelectionPolicy) if name in settings
-    ]
-    return [policy["embedding_space"] for policy in policies if policy.get("embedding_space")]
-
-
-def _unpinned(workflow: Workflow, settings: Mapping[str, Any]) -> list[str]:
-    """The mining policies the settings fill without an ``embedding_space``."""
-    return [
-        name
-        for name in typed_settings(workflow.config, SelectionPolicy)
-        if name in settings and not settings[name].get("embedding_space")
-    ]
-
-
-def _space_to_pin(
-    context: StagingContext, unpinned: list[str], snapshots: Mapping[str, Mapping[str, Any]]
-) -> str | None:
-    """The one embedding space every embedding role's snapshot carries, for the ``unpinned`` mining
-    policies; ``None`` when none is unpinned or no embedding role is staged (a dataset issue already
-    stands).
-    """
-    roles = set(context.cv.defaults["planner"]["datasets"]["embedding_roles"])
-    carried = {role: profile["embedding_spaces"] for role, profile in snapshots.items() if role in roles}
-    if not unpinned or not carried:
-        return None
-    common = set.intersection(*(set(spaces) for spaces in carried.values()))
-    if len(common) != 1:
-        fail(
-            ErrorCode.INVALID_SETTINGS,
-            f"settings.{unpinned[0]}.embedding_space: the data carries no single embedding "
-            f"space to pin ({carried}); name one, or add the embeddings",
-        )
-    return common.pop()
-
-
-def _check_embeddings(
-    context: StagingContext, spaces: Iterable[str], datasets: Mapping[str, Mapping[str, Any]]
-) -> None:
-    """Mining compares vectors in the pinned embedding space, so every embedding role must carry them
-    first.
-    """
-    roles = set(context.cv.defaults["planner"]["datasets"]["embedding_roles"])
-    for space in spaces:
-        context.datasets.check_embeddings(
-            tuple(ref for role, ref in datasets.items() if role in roles), space
-        )
-
-
 def check_experiment(
     context: StagingContext, experiment: Mapping[str, Any], inputs: CheckInputs
 ) -> tuple[HostBinding, Workflow, dict[str, Any]]:
     """(host binding, workflow, settings) for one feasible experiment (``{binding, checkpoint,
-    workflow, settings?}``) on staged data; raises ``KhaiError``/``ValueError`` otherwise. Each mining
-    policy that leaves ``embedding_space`` out is pinned to the one space the data carries;
-    ``hybrid_mining`` needs a binding that mines and no embeddings.
+    workflow, settings?}``) on staged data; raises ``KhaiError``/``ValueError`` otherwise. The run's
+    methods are staged by ``stage_methods``.
     """
     host = context.cv.host(experiment["binding"])
     context.cv.check_fresh(host)
@@ -341,20 +283,25 @@ def check_experiment(
         )
     settings = dict(experiment.get("settings", {}))
     _check_settings(workflow, settings)
-    if not is_hybrid(context.cv.defaults):
-        unpinned = _unpinned(workflow, settings)
-        space = _space_to_pin(context, unpinned, inputs.snapshots)
-        if space is not None:
-            settings |= {name: {**settings[name], "embedding_space": space} for name in unpinned}
-        _check_embeddings(context, _embedding_spaces(workflow, settings), inputs.datasets)
-    elif Operation.MINE not in host.binding.spec.manifest["operations"]:
-        fail(
-            ErrorCode.UNSUPPORTED_OPERATION,
-            f"Binding {host.id} cannot mine with hybrid_mining: its model has no mine operation",
-        )
     if not set(workflow.dataset_roles) <= set(inputs.datasets):
         fail(
             ErrorCode.MISSING_DATASETS,
             f"Workflow {workflow.id} requires dataset roles {list(workflow.dataset_roles)}",
         )
     return host, workflow, settings
+
+
+def stage_methods(
+    context: StagingContext, host: HostBinding, methods: Mapping[str, Any], inputs: CheckInputs
+) -> dict[str, Any]:
+    """The run's methods (``{module: {name, params}}``) for ``host``: every mining method runs the
+    binding's model's own ``mine``, which encodes the data itself, so the model must mine.
+    """
+    staged = {module: dict(spec) for module, spec in methods.items()}
+    mining = staged.get(Module.MINING.value) or {"name": mining_method(context.cv.defaults)}
+    if Operation.MINE not in host.binding.spec.manifest["operations"]:
+        fail(
+            ErrorCode.UNSUPPORTED_OPERATION,
+            f"Binding {host.id} cannot mine with {mining['name']}: its model has no mine operation",
+        )
+    return staged

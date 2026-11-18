@@ -121,18 +121,16 @@ the plan ends, go to the user through Intake.
 
       ```json
       {"model": {"model_id": "<id>"},
-       "data_gear": {"iterations": 2,
-                     "selection_policy": {"top_k": 5, "max_samples": 200, "similarity_threshold": 0.5},
-                     "config": {}},
+       "data_gear": {"iterations": 2, "config": {}},
        "budget": {"gpu_hours": 4}}
       ```
 
       `data_gear` and `budget` are optional. `budget.wall_clock_s` is the teacher's loop time (its
       loop starts no new round after it); left out, the site's per-teacher time applies. `data_gear` changes the plan workflow's settings (the
-      gears' `data_gear`; `iterations`, `epochs`, `selection_policy`, ...) and `config` overrides
+      gears' `data_gear`; `iterations`, `epochs`, ...) and `config` overrides
       the binding's configuration. `model.checkpoint` is optional: an artifact reference
       (`{uri, sha256, schema}`) to start from instead of the binding's checkpoint. The workflow,
-      datasets, KPI and deployment always come from the plan. Add `data_gear.epochs` only if
+      datasets, KPI, deployment and methods always come from the plan. Add `data_gear.epochs` only if
       `model` says `supports_epochs`.
    3. Call `revision_validate` with the `plan_id` and the `gears`, and fix every issue it lists.
    4. Call `propose` with the `plan_id`, a new `idempotency_key` and the `proposal`

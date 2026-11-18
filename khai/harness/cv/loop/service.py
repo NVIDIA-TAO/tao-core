@@ -65,7 +65,7 @@ from urllib.parse import urlparse
 from khai.core.cv.container import ExecutionPort
 from khai.core.cv.schema import workflow_id
 from khai.core.cv.validation import inline_refs
-from khai.core.cv.vocab import ErrorCode
+from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.context import CvContext
@@ -1311,7 +1311,8 @@ class CvService:
             plan_id=plan.plan_id,
             revision=self._stage_revision(plan, attempt, stage.gear),
             trained_teacher=trained_teacher,
-            mining_method=mining_method(self._context.defaults),
+            mining_method=((attempt.gears.get("methods") or {}).get(Module.MINING.value) or {}).get("name")
+            or mining_method(self._context.defaults),
         )
 
     def _stage_revision(self, plan: Plan, attempt: Attempt, gear: Gear) -> int:

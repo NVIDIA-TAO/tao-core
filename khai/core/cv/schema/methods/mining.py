@@ -5,7 +5,6 @@ defaults.py ``methods.mining``).
 """
 
 import math
-
 from pydantic import Field, model_validator
 
 from khai.core.cv.schema.common import Document, Positive, Similarity
@@ -13,7 +12,7 @@ from khai.core.cv.vocab import Method
 
 
 class KnnEmbedding(Document):
-    """Nearest pool neighbours of the failures in an embedding space."""
+    """Nearest pool neighbours of the failures in the bound model's own embedding space."""
 
     top_k: Positive  # neighbours kept per failure query
     max_samples: Positive  # samples selected per round

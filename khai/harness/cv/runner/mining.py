@@ -1,15 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Data Gear's mining method: the site's ``methods.mining.default`` (``khai.core.cv.defaults``, with
-the site's ``cv_defaults``), resolved into every mine Job's ``options.methods.mining``.
+"""The Data Gear's mining method: the run's ``methods.mining.default`` (``khai.core.cv.defaults`` with the
+request's ``methods`` on top), resolved into every mine Job's ``options.methods.mining``.
 
-* ``knn_embedding``: the annotated-pool neighbour selector on the embeddings the data carries.
-* ``hybrid_mining``: the bound model's own ``mine.<model>`` Job; no row needs an embedding.
+Both run as the bound model's own ``mine.<model>`` Job, which encodes the proxy and the pool itself:
 
-A hybrid iteration's params are the site's ``hybrid_mining`` defaults with the workflow's
-``selection_policy`` ``max_samples`` and ``top_k`` (as ``neighbors_per_query``) on top;
-``exploration_fraction`` is 0 unless the binding's configuration has a prompt bank
-(``mining.prompts``).
+* ``knn_embedding``: the nearest pool neighbours of the failures.
+* ``hybrid_mining``: failure-neighbour retrieval plus pool-wide uncertainty exploration.
+
+A hybrid iteration's params are the run's ``hybrid_mining`` params.
 """
 
 from collections.abc import Mapping
@@ -23,10 +22,8 @@ from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import ComponentKind, Method, Module
 
 KNN, HYBRID = Method.KNN_EMBEDDING.value, Method.HYBRID_MINING.value
-# selection_policy key -> hybrid_mining param it sets
-FROM_POLICY = {"max_samples": "max_samples", "top_k": "neighbors_per_query"}
 # configuration fields an iteration never changes, by method
-PINNED = {KNN: ("embedding_space",), HYBRID: ("chunk_size",)}
+PINNED = {KNN: (), HYBRID: ("chunk_size",)}
 
 
 def mining_method(defaults: Mapping[str, Any]) -> str:
@@ -39,19 +36,9 @@ def is_hybrid(defaults: Mapping[str, Any]) -> bool:
     return mining_method(defaults) == HYBRID
 
 
-def has_prompts(config: Mapping[str, Any]) -> bool:
-    """Whether a binding's configuration holds a prompt bank (``mining.prompts``) for exploration."""
-    return (config.get("mining") or {}).get("prompts") is not None
-
-
-def hybrid_params(
-    defaults: Mapping[str, Any], policy: Mapping[str, Any], prompts: bool
-) -> dict[str, Any]:
+def hybrid_params(defaults: Mapping[str, Any]) -> dict[str, Any]:
     """Complete ``hybrid_mining`` params (see the module); ``ValidationError`` when inconsistent."""
-    given = {FROM_POLICY[key]: value for key, value in policy.items() if key in FROM_POLICY}
-    if not prompts:
-        given["exploration_fraction"] = 0.0
-    request = {"method": {"name": HYBRID, "params": given}}
+    request = {"method": {"name": HYBRID}}
     return method_choice(defaults, Module.MINING, request)["params"]
 
 
@@ -61,16 +48,16 @@ def configuration_schema(method: str) -> dict[str, Any]:
     """
     if method == HYBRID:
         return json_schema(HybridMiningParams)
-    return deepcopy(kind_schemas(ComponentKind.ENHANCER)[0]["properties"]["configuration"])
+    configuration = deepcopy(kind_schemas(ComponentKind.ENHANCER)[0]["properties"]["configuration"])
+    configuration["properties"].pop("embedding_space")  # the model mines in its own space
+    return configuration
 
 
 __all__ = [
-    "FROM_POLICY",
     "HYBRID",
     "KNN",
     "PINNED",
     "configuration_schema",
-    "has_prompts",
     "hybrid_params",
     "is_hybrid",
     "mining_method",

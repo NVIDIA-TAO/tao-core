@@ -43,7 +43,7 @@ def deft(bound, inputs, **settings):
             datasets or inputs["datasets"],
             Answerer.POLICY,
             kpi,
-            settings={"selection_policy": inputs["selection_policy"], **settings},
+            settings=settings,
             patience=patience,
         ),
         mining_workflows(),
@@ -150,21 +150,13 @@ class DeftStepsTests(unittest.TestCase):
             {"iterations": True},
             {"kpi": {"objectives": [{"metric": "mean_expression_iou", "target": 1.5}]}},
             {"kpi": {"objectives": [{"metric": "miou", "target": 0.5}]}},
-            {"selection_policy": {"top_k": 1}},
             {"epochs": 0},
             {"epochs": 101},
             {"epochs": True},
             {"epochs": 2.0},
         ):
             kpi = change.pop("kpi", None) if "kpi" in change else None
-            inputs = {
-                **self.kwargs,
-                **(
-                    {"selection_policy": change.pop("selection_policy")}
-                    if "selection_policy" in change
-                    else {}
-                ),
-            }
+            inputs = dict(self.kwargs)
             with self.subTest(change=change, kpi=kpi), self.assertRaises((ValueError, KhaiError)):
                 deft(BoundRunner(self.runner, self.binding), inputs, kpi=kpi, **change)
         self.assertEqual(job_folders(self.root), jobs)
@@ -197,7 +189,7 @@ class DeftStepsTests(unittest.TestCase):
             self.kwargs["checkpoint"],
             self.kwargs["datasets"],
             Answerer.POLICY,
-            settings={"selection_policy": self.kwargs["selection_policy"]},
+            settings={},
         )
         with self.assertRaisesRegex(KhaiError, "Step augment") as raised:  # before any model job
             build(BoundRunner(self.runner, self.binding), inputs)

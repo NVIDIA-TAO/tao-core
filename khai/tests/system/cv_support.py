@@ -22,6 +22,7 @@ from compute_jobs import compute_site, require_compute
 
 from khai.core.cv.container import Stage
 from khai.core.cv.defaults import load as load_defaults
+from khai.core.cv.defaults import with_methods
 from khai.core.cv.payloads import REQUEST_TYPE
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.registries.packaged import model_manifests
@@ -46,7 +47,7 @@ SIMPLE = {
     "required": ["schema_version", "value"],
     "properties": {"schema_version": {"const": 1}, "value": {"type": "integer"}},
 }
-POLICY = {"embedding_space": "fixture-v1", "top_k": 2, "max_samples": 1, "similarity_threshold": 0.9}
+POLICY = {"top_k": 2, "max_samples": 1, "similarity_threshold": 0.9}
 # A 2x2 annotation whose uncompressed RLE (column-major) excludes pixel (0, 0).
 REGION = {"mask": {"size": [2, 2], "counts": [1, 3]}}
 TEST_PLAN, TEST_REVISION = "plan_test", 1
@@ -70,11 +71,9 @@ MINING_DEFT = {
     "settings": {
         "iterations": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1},
         "epochs": {"type": "integer", "minimum": 1, "maximum": 100},
-        "selection_policy": {"$type": "selection_policy"},
         "deployment": {"$type": "deployment"},
         "routed_kinds": {"$type": "texts"},
     },
-    "required_settings": ["selection_policy"],
     "baseline": [
         {"step": "evaluate", "id": "baseline", "role": "proxy", "stop_at_kpi": False},
         {"step": "check", "id": "baseline_check", "deployment": {"$setting": "deployment"}},
@@ -85,7 +84,6 @@ MINING_DEFT = {
         {"step": "analyze", "id": "gap"},
         {
             "step": "route",
-            "policy": {"$setting": "selection_policy"},
             "routed_kinds": {"$setting": "routed_kinds"},
         },
         {
@@ -94,7 +92,6 @@ MINING_DEFT = {
             "pool": "mining_pool",
             "query": "proxy",
             "heldout": ["benchmark"],
-            "policy": {"$setting": "selection_policy"},
         },
         {
             "step": "train",
@@ -161,7 +158,10 @@ def deft_runner(registry, root):
     return Runner(
         registry,
         providers,
-        RunnerOptions(operations=revision_operations(providers, compute, (TEST_PLAN, TEST_REVISION))),
+        RunnerOptions(
+            defaults=with_methods(load_defaults(), {"mining": {"name": "knn_embedding", "params": POLICY}}),
+            operations=revision_operations(providers, compute, (TEST_PLAN, TEST_REVISION)),
+        ),
     )
 
 
@@ -278,7 +278,11 @@ def _mgd_fixture(root, initial):
     return (
         runner,
         binding,
-        {"checkpoint": checkpoint, "datasets": roles, "selection_policy": dict(POLICY)},
+        {
+            "checkpoint": checkpoint,
+            "datasets": roles,
+            "methods": {"mining": {"name": "knn_embedding", "params": dict(POLICY)}},
+        },
     )
 
 
@@ -299,7 +303,8 @@ def pas_request(root, settings=None):
         "payload": {
             "schema_version": 1,
             "workflow": "deft_mining",
-            "deft_mining": {"iterations": 3, "selection_policy": dict(PAS_POLICY), **(settings or {})},
+            "deft_mining": {"iterations": 3, **(settings or {})},
+            "methods": {"mining": {"name": "knn_embedding", "params": dict(PAS_POLICY)}},
             "task": "segmentation.referring.v1",
             "model": {"candidates": [MODEL]},
             "data": {

@@ -105,18 +105,6 @@ class ComponentJobTests(unittest.TestCase):
     """The Job each component sends carries the values its work decides with, from the host's
     (overridden) defaults."""
 
-    def test_the_selector_job_carries_the_mining_method_with_the_override_and_the_policy(self):
-        defaults = load(OVERRIDES)
-        payload = sent(ComponentId.NEIGHBOR_SELECTOR, {"configuration": {"max_samples": 3}}, defaults)
-        mining = payload["options"]["methods"]["mining"]
-        self.assertEqual(
-            (mining["name"], mining["params"]["top_k"], mining["params"]["max_samples"]),
-            ("knn_embedding", 7, 3),
-        )
-        self.assertNotIn("scoring", payload)
-        # The component options stay
-        self.assertEqual(payload["options"]["component"], ComponentId.NEIGHBOR_SELECTOR)
-
     def test_the_pool_check_analyzer_and_model_gear_jobs_carry_their_values(self):
         defaults = load(OVERRIDES)
         self.assertEqual(
