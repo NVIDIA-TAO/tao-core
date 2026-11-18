@@ -472,3 +472,48 @@ def test_a_session_cancelled_before_its_driver_ran_opens_no_container(tmp_path):
         time.sleep(0.01)
     assert sessions.status("plan-a.3.data").state is JobState.CANCELLED
     assert (site.opened, site.released) == ([], [("plan-a", SessionState.CANCELLED)])
+
+
+class RecoveringRunner:
+    """A runner whose run needs recovery with the given step states (``retry_step`` / ``reattach_step``
+    record what the session asked)."""
+
+    def __init__(self, steps, status="needs_recovery"):
+        self.run = {"status": status, "steps": steps}
+        self.asked = []
+        self.runs = mock.Mock(get=lambda run_id: self.run)
+
+    def reattach_step(self, run_id, step):
+        self.asked.append(("reattach", step))
+
+    def retry_step(self, run_id, step):
+        self.asked.append(("retry", step))
+
+
+def recovered(steps, status="needs_recovery"):
+    """What the session's recovery asks of a run with ``steps``, and whether it recovered it."""
+    sessions = GearSessions.__new__(GearSessions)
+    sessions.part = "Data Gear"
+    runner = RecoveringRunner(steps, status)
+    return sessions._recover("job-1", runner, "run-1"), runner.asked
+
+
+def lost(attempt):
+    return {"status": "failed", "attempt": attempt, "error_detail": {"error_code": "job_execution_uncertain"}}
+
+
+def test_a_step_its_gateway_interrupted_re_attaches_and_one_its_worker_lost_runs_again():
+    """Gateway crash: the interrupted step re-attaches its Job. Worker crash: the lost Job's step gets a
+    new attempt, up to three attempts; completed steps are kept."""
+    steps = {"baseline": {"status": "completed", "attempt": 0}, "i1_predict": {"status": "uncertain", "attempt": 0}}
+    assert recovered(steps) == (True, [("reattach", "i1_predict")])
+    steps = {"baseline": {"status": "completed", "attempt": 0}, "i1_train": lost(0)}
+    assert recovered(steps) == (True, [("retry", "i1_train")])
+    assert recovered({"i1_train": lost(1)}) == (True, [("retry", "i1_train")])
+    assert recovered({"i1_train": lost(2)}) == (False, [])  # its third attempt was the last
+
+
+def test_a_failure_of_the_work_itself_or_a_run_that_needs_no_recovery_is_left_as_it_is():
+    oom = {"status": "failed", "attempt": 0, "error_detail": {"error_code": "op_failed", "retryable": False}}
+    assert recovered({"i1_train": oom}) == (False, [])
+    assert recovered({"i1_predict": {"status": "uncertain", "attempt": 0}}, status="failed") == (False, [])

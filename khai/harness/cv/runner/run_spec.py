@@ -156,10 +156,13 @@ def run_revision(bound: BoundRunner, spec: Mapping[str, Any]) -> dict[str, Any]:
             ErrorCode.INVALID_RUN_SPEC,
             "A revision's run spec names its plan_id and revision",
         )
+    return bound.runner.resume(revision_run_id(bound, spec))
+
+
+def revision_run_id(bound: BoundRunner, spec: Mapping[str, Any]) -> str:
+    """The id of the revision's one run (keyed by plan and revision), created when it does not exist."""
     limits = RunLimits(loop_seconds=(spec.get("budget") or {}).get("wall_clock_s"))
-    return bound.runner.resume(
-        bound.runner.create(run_graph(bound, spec), limits, idempotency_key=run_key(spec))
-    )
+    return bound.runner.create(run_graph(bound, spec), limits, idempotency_key=run_key(spec))
 
 
-__all__ = ["benchmark_graph", "bind_model", "localize", "run_graph", "run_key", "run_revision"]
+__all__ = ["benchmark_graph", "bind_model", "localize", "revision_run_id", "run_graph", "run_key", "run_revision"]

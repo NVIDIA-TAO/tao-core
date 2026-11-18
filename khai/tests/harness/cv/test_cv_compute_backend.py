@@ -71,7 +71,9 @@ PYTORCH = "registry.example/tao-pytorch@sha256:" + "a" * 64
 DATA_SERVICES = "registry.example/tao-data-services@sha256:" + "b" * 64
 SCOPE = AccessScope(user_id="worker-user", workspace_id="worker-space")
 TARGET = "gpu-server"
-FAST = ComputeTimings(poll_seconds=0.01, project_ready_seconds=2, worker_wait_seconds=1, submit_seconds=2)
+FAST = ComputeTimings(
+    poll_seconds=0.01, project_ready_seconds=2, worker_wait_seconds=1, submit_seconds=2, reconnect_seconds=0
+)
 PAYLOAD = {"contract_version": 1, "operation": "probe", "model": "", "pack": "", "checkpoint": ""}
 PAYLOAD |= {"config": {}, "output": ".", "options": {"uri": "s3://data/proxy"}}
 
@@ -145,6 +147,7 @@ class FakeProject:
     spec: object
     state: ProjectState = ProjectState.READY
     error: ErrorInfo | None = None
+    stop_reason: str | None = None
 
 
 def failed(code, exit_code=1):
@@ -628,6 +631,39 @@ class StatusTests(ComputeBackendTestCase):
         ):
             job.state = compute
             self.assertEqual(self.state(), expected, compute)
+
+
+class LostJobTests(ComputeBackendTestCase):
+    def test_a_job_its_restarted_worker_lost_fails_with_a_retryable_code_not_running_forever(self):
+        """A restarted worker that cannot say how a Job's execution ended reports it UNKNOWN with
+        ``job_execution_uncertain``: the Job is lost, its status failed with that code (a step runs it
+        again); any other UNKNOWN stays running."""
+        self.controller.hold = True
+        self.site.submit(request())
+        (job,) = self.controller.jobs.values()
+        job.state = ComputeState.UNKNOWN
+        self.assertEqual(self.state(), JobState.RUNNING)
+        job.error = ErrorInfo(
+            code="job_execution_uncertain",
+            message="Job execution requires reconciliation",
+            category=ErrorCategory.PROVIDER,
+        )
+        status = self.site.status(request())
+        self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_execution_uncertain"))
+
+    def test_a_job_whose_container_died_is_lost_but_a_job_that_failed_in_a_live_container_is_its_failure(self):
+        """The worker reports a Job whose container exited (a reboot, a killed container) failed, with
+        its Project stopped ``container_failed``: lost. Killed inside a live container (an OOM kill of
+        the work itself) it is the Job's own failure."""
+        self.controller.hold = True
+        self.site.submit(request())
+        (job,) = self.controller.jobs.values()
+        job.state, job.exit_code, job.error = failed("operation_failed", 137)
+        self.assertEqual(self.site.status(request()).error_code, None)
+        (project,) = self.controller.projects.values()
+        project.state, project.stop_reason = ProjectState.FAILED, "container_failed"
+        status = self.site.status(request())
+        self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_execution_uncertain"))
 
 
 class ProjectLifecycleTests(ComputeBackendTestCase):

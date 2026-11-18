@@ -169,6 +169,23 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.runner.retry_step(run_id, "first")
 
+    def test_an_interrupted_step_re_attaches_in_its_own_attempt(self):
+        """The host stopped while the step ran (its gateway crashed): ``reattach_step`` runs it again in
+        the same attempt, so its Job client finds that attempt's Job instead of submitting a new one;
+        its interrupted scratch workspace is cleared."""
+        run_id = self.runner.create(self.graph)
+        with patch.object(self.registry, "invoke", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.runner.resume(run_id)
+        with self.assertRaises(RecoveryRequired):
+            self.runner.resume(run_id)
+        self.runner.reattach_step(run_id, "first")
+        run = self.runner.resume(run_id)
+        self.assertEqual((run["status"], run["steps"]["first"]["attempt"]), ("succeeded", 0))
+        self.assertEqual(self.calls, [1, 2])
+        with self.assertRaises(ValueError):  # only an uncertain step re-attaches
+            self.runner.reattach_step(run_id, "first")
+
     def test_artifact_corruption_and_changed_binding_prevent_reuse(self):
         run = self.runner.run(self.graph)
         self.runner.artifacts.path(run["steps"]["first"]["result"]).write_text("changed")

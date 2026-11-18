@@ -13,7 +13,7 @@ from khai.core.errors import ProviderError
 from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
 
 JOURNALS = Path(tempfile.gettempdir()) / "journal"
-QUICK = ComputeTimings(worker_wait_seconds=0.05)
+QUICK = ComputeTimings(worker_wait_seconds=0.05, reconnect_seconds=0)
 
 
 class LoopThread:
@@ -71,6 +71,43 @@ class CallTests(unittest.TestCase):
         with self.assertRaises(ProviderError) as raised:
             self.compute(loop.loop).call(slow, 0.05)
         self.assertEqual(raised.exception.code, "compute_call_timeout")
+
+    def test_a_lost_worker_connection_is_waited_out_and_the_call_made_again(self):
+        """The worker or the gateway restarted: the call is made again until the worker is back, within
+        ``reconnect_seconds``; past it (or for another error) the error is the call's."""
+        loop = LoopThread()
+        self.addCleanup(loop.stop)
+        attempts = []
+
+        async def flaky(controller):
+            attempts.append(controller)
+            if len(attempts) < 3:
+                raise ProviderError("worker_connection_unavailable", "The worker is not connected")
+            return "done"
+
+        async def connect():
+            return "controller"
+
+        waiting = RegisteredCompute(connect, ComputeTimings(poll_seconds=0.01, reconnect_seconds=5))
+        waiting.start(loop.loop)
+        self.assertEqual(waiting.call(flaky), "done")
+        self.assertEqual(len(attempts), 3)
+
+        async def lost(controller):
+            raise ProviderError("worker_disconnected", "Worker connection is unavailable")
+
+        impatient = RegisteredCompute(connect, ComputeTimings(poll_seconds=0.01, reconnect_seconds=0))
+        impatient.start(loop.loop)
+        with self.assertRaises(ProviderError) as raised:
+            impatient.call(lost)
+        self.assertEqual(raised.exception.code, "worker_disconnected")
+
+        async def refused(controller):
+            raise ProviderError("project_not_found", "No such Project")
+
+        with self.assertRaises(ProviderError) as raised:
+            waiting.call(refused)  # not a connection loss: no waiting
+        self.assertEqual(raised.exception.code, "project_not_found")
 
 
     def test_no_registered_worker_is_compute_worker_unavailable(self):

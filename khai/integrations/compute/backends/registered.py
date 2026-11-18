@@ -12,6 +12,8 @@ exists the worker has already registered over its own WebSocket connection.
 import asyncio
 import concurrent.futures
 import ipaddress
+import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,6 +99,10 @@ def registered_controller(
 
 
 CALL_SECONDS = 120.0  # one controller call
+# Errors of a lost worker connection: the call is made again once the worker registers again (its accepted
+# operations survive the loss and are never replayed, so a repeated call re-attaches)
+RECONNECT_CODES = frozenset({"worker_connection_unavailable", "worker_disconnected", "compute_worker_unavailable"})
+_LOGGER = logging.getLogger(__name__)
 
 # Moves objects between this host's files and object URLs ({object URL: local file}) with this host's own
 # credentials: an upload puts each file at its URL, a download writes each object to its file.
@@ -111,6 +117,7 @@ class ComputeTimings:
     project_ready_seconds: float = 1800.0  # the first pull of an operation image can take many minutes
     worker_wait_seconds: float = 60.0
     submit_seconds: float = 3600.0  # how long a submit is retried while the worker is busy
+    reconnect_seconds: float = 900.0  # how long a call waits for a lost worker to register again
 
 
 class RegisteredCompute:
@@ -179,9 +186,23 @@ class RegisteredCompute:
             return self._controller
 
     def call(self, work: Callable[[Any], Awaitable[Any]], timeout_seconds: float = CALL_SECONDS) -> Any:
-        """``work(controller)`` run on the bound loop; its result. ``compute_not_started`` before
-        ``start``, ``compute_call_timeout`` (cancelled) past the timeout; refused on the loop's own
-        thread, which it would block."""
+        """``work(controller)`` run on the bound loop; its result. A lost worker connection
+        (``RECONNECT_CODES``: the worker or the gateway restarted, the link dropped) is not the call's
+        failure: it is made again every ``poll_seconds`` until the worker registers again, for at most
+        ``timings.reconnect_seconds``. ``compute_not_started`` before ``start``, ``compute_call_timeout``
+        (cancelled) past the timeout; refused on the loop's own thread, which it would block."""
+        deadline = time.monotonic() + self.timings.reconnect_seconds
+        while True:
+            try:
+                return self._call_once(work, timeout_seconds)
+            except ProviderError as error:
+                if error.code not in RECONNECT_CODES or time.monotonic() >= deadline:
+                    raise
+                _LOGGER.warning("Worker connection lost (%s); waiting for the worker to register again", error.code)
+                time.sleep(self.timings.poll_seconds)
+
+    def _call_once(self, work: Callable[[Any], Awaitable[Any]], timeout_seconds: float) -> Any:
+        """One ``call`` attempt."""
         loop = self._loop
         try:
             on_loop = asyncio.get_running_loop() is loop
