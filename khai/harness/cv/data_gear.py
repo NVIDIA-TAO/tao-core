@@ -185,7 +185,10 @@ class DataGearSessions(GearSessions):
             "metrics": metrics,
             "checkpoint": bound.runner.artifacts.path(best).as_uri(),
             "rounds": iteration_records(
-                results, bound.runner.artifacts.read_json, record.get("decisions", [])
+                results,
+                bound.runner.artifacts.read_json,
+                record.get("decisions", []),
+                record.get("gpu_by_step"),
             ),
             "report": f"{summary['stop_reason']}: {summary['stop_cause']}",
         }

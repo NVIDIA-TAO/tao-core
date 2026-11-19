@@ -67,12 +67,14 @@ from khai.core.cv.schema import workflow_id
 from khai.core.cv.validation import inline_refs
 from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
+from khai.core.interfaces.telemetry import ModelUsageReader
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
 from khai.harness.cv.documents import plain
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
+from khai.harness.cv.loop import run_record
 from khai.harness.cv.loop.records import (
     DEFAULT_OWNER,
     SECONDS_PER_HOUR,
@@ -91,7 +93,6 @@ from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
 from khai.harness.cv.runner.mining import mining_method
-from khai.harness.cv.runner.report import round_table
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
@@ -114,7 +115,6 @@ from khai.harness.runs.supervisor import (
 QUEUED_REASON = "waiting for the plan executor"
 DELIVERY_DIR = "delivery"
 MODEL_CARD = "model_card.json"
-REPORT = "report.md"
 MODEL_SUFFIX = ".model"
 LEASE_SECONDS = 120.0
 REPORT_EVENTS = ("submitted", "ended", "handled", "progress", "decision_overdue")
@@ -1004,8 +1004,7 @@ class CvService:
         finish: the deployable model (the candidate's, else the best Data Gear checkpoint; when it is
         a local file), its model card (``model_card.json``: the task, the deployed model, where it
         came from, every target with its judged value and ``met``, and the file's sha256) and
-        ``report.md`` (per attempt and Data Gear iteration: root causes -> actions -> metric; the
-        final values against the targets; why the plan ended).
+        the plan's run record (``report.json``, final) and ``report.md`` printed from it (``run_record``).
         """
         directory = self._workspace / plan.plan_id / DELIVERY_DIR
         directory.mkdir(parents=True, exist_ok=True)
@@ -1040,13 +1039,85 @@ class CvService:
             "source": candidate.get("checkpoint"),
         }
         (directory / MODEL_CARD).write_text(json.dumps(card, indent=2))
-        (directory / REPORT).write_text(self._report_md(plan, card, decision))
+        self._write_record(self._store.plan(plan.plan_id), card)
         return {
             "directory": str(directory),
             "model": str(delivered) if delivered else None,
             "model_card": str(directory / MODEL_CARD),
-            "report": str(directory / REPORT),
+            "report": str(directory / run_record.REPORT_FILE),
+            "record": str(directory / run_record.RECORD_FILE),
         }
+
+    def _write_record(self, plan: Plan, card: Mapping[str, Any] | None = None) -> None:
+        """The plan's run record and its report into the delivery folder: ``final`` with the delivered
+        model ``card``, else ``running`` (written each time a gear stage ends or its run finishes a step)."""
+        directory = self._workspace / plan.plan_id / DELIVERY_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        state = run_record.FINAL if card is not None else run_record.RUNNING
+        record = run_record.build(self._record_inputs(plan, card), state)
+        (directory / run_record.RECORD_FILE).write_text(json.dumps(record, indent=2))
+        (directory / run_record.REPORT_FILE).write_text(run_record.render(record))
+
+    def _record_inputs(self, plan: Plan, card: Mapping[str, Any] | None) -> dict[str, Any]:
+        """What ``run_record.build`` reads, from the store: the KPI (judged by the delivered stage, else
+        by the latest judged stage), the budget, every attempt's Data Gear rounds, the model card."""
+        stages = self._store.stages(plan.plan_id)
+        attempts = self._store.attempts(plan.plan_id)
+        kpi = targets(plan.spec["gears"])[ACCURACY]
+        judged = (card or {}).get("targets", {}).get(ACCURACY)
+        if judged is None:
+            latest = next((st.judgment for st in reversed(stages) if st.judgment), None) or {}
+            judged = latest.get("targets", {}).get(ACCURACY, {})
+        return {
+            "plan_id": plan.plan_id,
+            "status": plan.status.value,
+            "reason": plan.reason,
+            "generated_at": _timestamp(self._ports.clock()),
+            "data": plan.spec["source_task"]["data"],
+            "kpi": {**kpi, "value": judged.get("value"), "met": bool(judged.get("met"))},
+            "budget": self._budget_view(plan, len(attempts)),
+            "attempts": [
+                {
+                    "number": attempt.number,
+                    "teacher": attempt.model_id,
+                    "methods": self._data_gear_methods(stages, attempt.number),
+                    "rounds": [
+                        record
+                        for stage in stages
+                        if stage.attempt == attempt.number and stage.gear is Gear.DATA
+                        for record in ((stage.outcome or {}).get("signals") or {}).get("rounds") or []
+                    ],
+                }
+                for attempt in attempts
+            ],
+            "delivered": card,
+            "planning_model": self._model_usage(plan.plan_id),
+            "progress": self._live_progress(stages),
+            "wall_seconds": self._ports.clock() - plan.started_at if plan.started_at is not None else None,
+        }
+
+    def _data_gear_methods(self, stages: list[Stage], attempt: int) -> Mapping[str, Any]:
+        """The CV methods the attempt's Data Gear job ran with (``{module: {name, params}}``)."""
+        for stage in stages:
+            if stage.attempt == attempt and stage.gear is Gear.DATA:
+                for step in self._store.steps(stage):
+                    methods = (((step.job or {}).get("request") or {}).get("data_gear") or {}).get("methods")
+                    if methods:
+                        return methods
+        return {}
+
+    def _model_usage(self, plan_id: str) -> Mapping[str, int] | None:
+        """The plan's planning-model calls and tokens, when the telemetry collector can total them."""
+        recorder = self._ports.telemetry
+        sink = recorder.sink if recorder is not None else None
+        return sink.model_usage(recorder.scope, plan_id) if isinstance(sink, ModelUsageReader) else None
+
+    def _live_progress(self, stages: list[Stage]) -> Mapping[str, Any] | None:
+        """Where the running stage's run is (``progress``), or None when no stage runs."""
+        if not stages or stages[-1].status is not StageStatus.RUNNING:
+            return None
+        progress = self._runner.progress(stages[-1])
+        return dict(progress) if progress is not None else None
 
     def _judged(
         self, plan_id: str, candidate: Mapping[str, Any], judgment: Mapping[str, Any]
@@ -1060,37 +1131,6 @@ class CvService:
             return judgment["targets"]
         stage = self._stage(plan_id, candidate["attempt"], Gear(candidate["stage"]))
         return (stage.judgment or {}).get("targets", {})
-
-    def _report_md(self, plan: Plan, card: Mapping[str, Any], decision: Mapping[str, Any]) -> str:
-        """``report.md``: per attempt (teacher) and Data Gear iteration, root causes -> actions ->
-        metric (the Data Gear ``signals.rounds``); the final values against the targets; the end.
-        """
-        lines = [f"# Plan {plan.plan_id}", "", f"Task: {card['task']}", ""]
-        for attempt in self._store.attempts(plan.plan_id):
-            lines += [f"## Attempt {attempt.number}: teacher {attempt.model_id}", ""]
-            for stage in self._store.stages(plan.plan_id):
-                if stage.attempt != attempt.number:
-                    continue
-                rounds = ((stage.outcome or {}).get("signals") or {}).get("rounds")
-                lines.append(f"{stage.gear.value} gear: {stage.status.value}")
-                if rounds:
-                    lines += ["", *round_table(rounds)]
-                lines.append("")
-        lines += ["## Final values against the targets", "", "| Target | Value | Goal | Met |"]
-        lines.append("|---|---|---|---|")
-        for name, target in card["targets"].items():
-            goal = f"{target.get('direction', '')} {target.get('target', '')}".strip()
-            lines.append(f"| {name} | {target.get('value')} | {goal} | {target['met']} |")
-        lines += [
-            "",
-            "## Why the plan ended",
-            "",
-            f"{decision['kind']}: {decision['reason']}",
-            "",
-            f"Delivered: {card['file'] or 'no local model file'} (from {card['from']}).",
-            "",
-        ]
-        return "\n".join(lines)
 
     def _resume_plan(self, plan: Plan) -> dict[str, Any]:
         if plan.status is not LoopStatus.FAILED:
@@ -1187,6 +1227,16 @@ class CvService:
             status = self._runner.advance(stage, self._inputs(plan, stage))
         if status is not StageStatus.RUNNING:
             self._end_stage(plan, replace(stage, status=status), budget_reason)
+        else:
+            self._record_progress(plan, stage)
+
+    def _record_progress(self, plan: Plan, stage: Stage) -> None:
+        """Rewrite the plan's running record when its run finished another step since it was written."""
+        progress = self._runner.progress(stage) or {}
+        path = self._workspace / plan.plan_id / DELIVERY_DIR / run_record.RECORD_FILE
+        written = json.loads(path.read_text()).get("progress") if path.is_file() else None
+        if (written or {}).get("steps_done") != progress.get("steps_done"):
+            self._write_record(plan)
 
     def _end_stage(self, plan: Plan, stage: Stage, budget_reason: str | None) -> None:
         """Record the ended stage's outcome; the plan then waits for the plan supervisor's decision,
@@ -1207,6 +1257,7 @@ class CvService:
             else:
                 reason = budget_reason or _stage_ended_reason(stage)
                 self._store.update_plan(replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason))
+        self._write_record(self._store.plan(plan.plan_id))
         if self._ports.telemetry is not None:
             recorder = self._ports.telemetry
             recorder.record(
@@ -1380,9 +1431,7 @@ class CvService:
                 {**reference, "status": stage.status.value},
             )
         model_id = self._attempt(plan_id, stage.attempt).model_id
-        deploy = (
-            stage.outcome["artifacts"].get("student", model_id) if stage.gear is Gear.MODEL else model_id
-        )
+        deploy = stage.outcome["artifacts"].get("student", model_id) if stage.gear is Gear.MODEL else model_id
         return {
             **reference,
             "deploy_model": deploy,
@@ -1498,11 +1547,7 @@ class CvService:
 
 
 def _timestamp(seconds: float) -> str:
-    return (
-        datetime.fromtimestamp(seconds, timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _judgment_issues(latest: Stage, judgment: Mapping[str, Any]) -> list[str]:

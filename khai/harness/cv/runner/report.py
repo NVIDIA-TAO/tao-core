@@ -4,30 +4,41 @@
 
 Built from a finished run's step results (``Runner.result``) by step id: ``baseline``, and per
 iteration ``N`` the steps ``i<N>_evaluate``, ``i<N>_gap``, ``i<N>_select``, ``i<N>_train_accumulate``,
-``i<N>_train``, ``i<N>_best`` and ``i<N>_check``. Numbers are copied or counted, never judged; the
-records are bounded (counts and the top confusions, no sample id lists).
+``i<N>_train``, ``i<N>_best`` and ``i<N>_check``. Numbers are copied, counted or averaged, never
+judged; the records are bounded (counts, the top confusions, a few example query ids per failure group).
+
+A failure group (a gap analysis failure with a ``slice``, e.g. Astra's ``top outer type=shirt``) carries
+the mean average precision of the queries it failed, before and after the iteration, and the KPI change
+carries a 95% range from a paired bootstrap over the evaluable queries (fixed seed, so it is reproducible).
 """
 
+import random
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 TOP_CONFUSIONS = 5
+EXAMPLES = 3  # example query ids per failure group
+BOOTSTRAP_SAMPLES, BOOTSTRAP_SEED = 1000, 0
 _ITERATION = re.compile(r"^i(\d+)_")
 
 ReadJson = Callable[[Mapping[str, str]], Any]
 
 
 def iteration_records(
-    results: Mapping[str, Any], read_json: ReadJson, decisions: Sequence[Mapping[str, Any]] = ()
+    results: Mapping[str, Any],
+    read_json: ReadJson,
+    decisions: Sequence[Mapping[str, Any]] = (),
+    usage: Mapping[str, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """One record per iteration of the run: ``root_causes``, ``action``, ``effect`` and the gear
-    ``decisions`` answered in it (matched by their step's ``i<N>_`` prefix); decisions outside an
-    iteration (e.g. the baseline's) come first, as iteration 0.
+    """One record per iteration of the run: ``root_causes``, ``action``, ``effect``, ``cost`` (the
+    GPU-seconds of its steps, from ``usage`` by step id; None without it) and the gear ``decisions``
+    answered in it (matched by their step's ``i<N>_`` prefix); decisions outside an iteration (e.g. the
+    baseline's) come first, as iteration 0.
     """
     iterations = sorted({int(m.group(1)) for key in results if (m := _ITERATION.match(key))})
-    records = [_record(n, results, read_json, decisions) for n in iterations]
+    records = [{**_record(n, results, read_json, decisions), "cost": _cost(n, usage)} for n in iterations]
     outside = [dict(d) for d in decisions if not _ITERATION.match(str(d.get("step", "")))]
     return [{"iteration": 0, "decisions": outside}, *records] if outside else records
 
@@ -52,22 +63,23 @@ def _record(
     return {
         "iteration": n,
         "root_causes": {
-            "failures": [
-                {"kind": f["kind"], "failing": f.get("affected_count"), "of": f.get("support")}
-                for f in step("gap").get("failures", [])
-                if f.get("slice") is None
-            ],
+            "failures": [_failure(f, queries_before, queries_after) for f in step("gap").get("failures", [])],
+            "failed_queries": len(seeds),
+            "failed_map": {
+                "before": _mean_ap(seeds, queries_before),
+                "after": _mean_ap(seeds, queries_after),
+            },
+            "grouped_queries": len(_grouped(step("gap").get("failures", []))),
             "top_confusions": _confusions(queries_before),
         },
         "action": {
             "method": provenance.get("method"),
             "min_similarity": (provenance.get("policy") or {}).get("min_similarity"),
             "max_samples": (provenance.get("policy") or {}).get("max_samples"),
+            "top_k": (provenance.get("policy") or {}).get("top_k"),
             "seeds": len(seeds),
             "selected": step("select").get("count"),
-            "similarity": (
-                {"min": min(similarities), "max": max(similarities)} if similarities else None
-            ),
+            "similarity": ({"min": min(similarities), "max": max(similarities)} if similarities else None),
             "training_rows": step("train_accumulate").get("count"),
             "epochs": (step("train").get("provenance") or {}).get("epochs"),
         },
@@ -77,11 +89,71 @@ def _record(
             "miss_at_1_before": _misses(queries_before),
             "miss_at_1_after": _misses(queries_after),
             "seeds_fixed": _fixed(seeds, queries_after),
+            "map_change": _map_change(queries_before, queries_after),
             "kept": step("best").get("accepted"),
             "check": {"cause": check.get("cause"), "reasons": check.get("reasons", [])},
         },
         "decisions": [dict(d) for d in decisions if str(d.get("step", "")).startswith(f"i{n}_")],
     }
+
+
+def _failure(
+    failure: Mapping[str, Any], before: list[dict[str, Any]] | None, after: list[dict[str, Any]] | None
+) -> dict[str, Any]:
+    """A gap analysis failure: its kind and counts; a group's (``slice``) also its id, label, a few
+    example query ids and the mean AP of the queries it failed, before and after the iteration."""
+    entry = {"kind": failure["kind"], "failing": failure.get("affected_count"), "of": failure.get("support")}
+    if failure.get("slice") is None:
+        return entry
+    ids = list(failure.get("sample_ids") or [])
+    return {
+        **entry,
+        "id": failure.get("id"),
+        "group": failure["slice"],
+        "examples": ids[:EXAMPLES],
+        "group_map": {"before": _mean_ap(ids, before), "after": _mean_ap(ids, after), "of": len(ids)},
+    }
+
+
+def _grouped(failures: Sequence[Mapping[str, Any]]) -> set[str]:
+    """The query ids in any failure group (a failure with a ``slice``)."""
+    return {i for f in failures if f.get("slice") is not None for i in f.get("sample_ids") or ()}
+
+
+def _ap(queries: list[dict[str, Any]] | None) -> dict[str, float]:
+    """Average precision by query id, of the evaluable queries that report one."""
+    return {
+        q["sample_id"]: float(q["average_precision"])
+        for q in queries or ()
+        if q.get("evaluable") and isinstance(q.get("average_precision"), (int, float))
+    }
+
+
+def _mean_ap(ids: Sequence[str], queries: list[dict[str, Any]] | None) -> float | None:
+    by_id = _ap(queries)
+    values = [by_id[i] for i in ids if i in by_id]
+    return sum(values) / len(values) if values else None
+
+
+def _map_change(
+    before: list[dict[str, Any]] | None, after: list[dict[str, Any]] | None
+) -> dict[str, Any] | None:
+    """The mean AP change over the queries evaluated both times, with the half-width of its 95% range
+    (percentile bootstrap of the paired differences)."""
+    first, second = _ap(before), _ap(after)
+    diffs = [second[i] - first[i] for i in first if i in second]
+    if not diffs:
+        return None
+    draw = random.Random(BOOTSTRAP_SEED)
+    means = sorted(sum(draw.choices(diffs, k=len(diffs))) / len(diffs) for _ in range(BOOTSTRAP_SAMPLES))
+    low, high = means[int(0.025 * BOOTSTRAP_SAMPLES)], means[int(0.975 * BOOTSTRAP_SAMPLES) - 1]
+    return {"change": sum(diffs) / len(diffs), "ci95": (high - low) / 2, "of": len(diffs)}
+
+
+def _cost(n: int, usage: Mapping[str, float] | None) -> dict[str, float | None]:
+    if usage is None:
+        return {"gpu_seconds": None}
+    return {"gpu_seconds": sum(seconds for step, seconds in usage.items() if step.startswith(f"i{n}_"))}
 
 
 def _queries(evaluation: Mapping[str, Any], read_json: ReadJson) -> list[dict[str, Any]] | None:
@@ -130,44 +202,3 @@ def _similarities(reference: Any, read_json: ReadJson) -> list[float]:
     except (OSError, ValueError, AttributeError):
         return []
     return [m["similarity"] for m in matches if isinstance(m.get("similarity"), (int, float))]
-
-
-def round_table(records: Sequence[Mapping[str, Any]]) -> list[str]:
-    """The records as Markdown table lines: Root causes -> Actions -> Metric."""
-    lines = [
-        "| Iteration | Root causes | Actions | Metric (before -> after) | Kept |",
-        "|---|---|---|---|---|",
-    ]
-    for record in records:
-        if "root_causes" not in record:
-            continue
-        causes, action, effect = record["root_causes"], record["action"], record["effect"]
-        failing = "; ".join(f"{f['kind']} {f['failing']}/{f['of']}" for f in causes["failures"])
-        confused = ", ".join(
-            f"{c['identity']} -> {c['confused_with']} x{c['count']}" for c in causes["top_confusions"]
-        )
-        similarity = action["similarity"]
-        acted = (
-            f"{action['method']}: {action['seeds']} seeds, {action['selected']} selected"
-            f" (min_similarity {action['min_similarity']}, max {action['max_samples']}"
-            + (f", similarity {similarity['min']:.3f}..{similarity['max']:.3f}" if similarity else "")
-            + f"), {action['training_rows']} training rows, {action['epochs']} epochs"
-        )
-        metrics = ", ".join(
-            f"{name} {value:.4f} -> {effect['metric_after'].get(name, float('nan')):.4f}"
-            for name, value in sorted(effect["metric_before"].items())
-        )
-        miss_b, miss_a, fixed = (
-            effect["miss_at_1_before"],
-            effect["miss_at_1_after"],
-            effect["seeds_fixed"],
-        )
-        if miss_b and miss_a:
-            metrics += f"; miss@1 {miss_b['missed']}/{miss_b['of']} -> {miss_a['missed']}/{miss_a['of']}"
-        if fixed:
-            metrics += f"; seeds fixed {fixed['fixed']}/{fixed['of']}"
-        cause = " ".join(filter(None, [failing, f"(top confusions: {confused})" if confused else ""]))
-        lines.append(
-            f"| {record['iteration']} | {cause or '-'} | {acted} | {metrics or '-'} | {effect['kept']} |"
-        )
-    return lines

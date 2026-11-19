@@ -42,7 +42,7 @@ Paths are relative to `khai/core/`. The agent-facing and compute contracts marke
 | `interfaces/knowledge_collections.py` | KnowledgeCollectionPort: staged builds, atomic publication and retirement using expected generations and idempotent receipts. |
 | `interfaces/evidence.py` | EvidenceStore: preserve final outcomes and provenance; contract to be finalized. |
 | `interfaces/credentials.py` | CredentialResolver: resolve references at the use boundary without logging secrets. |
-| `interfaces/telemetry.py` | TelemetrySink: emit diagnostics; never substitute for durable execution state. |
+| `interfaces/telemetry.py` | TelemetrySink: emit diagnostics; never substitute for durable execution state. ModelUsageReader: a collector that totals the `llm.call` events tagged with one plan (the run record's planning-model cost). |
 | `llm/context.py` | Implemented shared TokenCounter protocol for complete LLMRequest input counting; provider tokenizer/template configuration stays outside core. |
 | `llm/retry.py` | Reusable bounded retry/backoff helpers; respect cancellation and caller budgets. |
 | `llm/structured_output.py` | Shared structured-output helpers; shared CV schema validation belongs in cv/, scientific decisions in khai.cv. |

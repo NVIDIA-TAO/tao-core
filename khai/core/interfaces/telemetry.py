@@ -3,8 +3,10 @@
 
 """Injected telemetry boundary; never an authoritative execution-state store."""
 
+from collections.abc import Mapping
 from typing import Protocol, runtime_checkable
 
+from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.telemetry import TelemetryEvent
 
 
@@ -19,4 +21,14 @@ class TelemetrySink(Protocol):
 
     def emit(self, event: TelemetryEvent) -> None:
         """Enqueue a bounded, content-free event or report collection failure."""
+        ...
+
+
+@runtime_checkable
+class ModelUsageReader(Protocol):
+    """A collector that can total the planning-model calls recorded for one plan."""
+
+    def model_usage(self, scope: AccessScope, plan_id: str) -> Mapping[str, int]:
+        """``calls``, ``input_tokens`` and ``output_tokens`` of the ``llm.call`` events tagged with
+        ``plan_id``. Blocking: call it off the event loop."""
         ...

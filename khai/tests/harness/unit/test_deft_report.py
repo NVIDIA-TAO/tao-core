@@ -3,16 +3,17 @@
 
 """The DEFT loop's per-iteration record: root causes, the action taken, its effect on the metric."""
 
-from khai.harness.cv.runner.report import iteration_records, round_table
+from khai.harness.cv.runner.report import iteration_records
 
 
-def _query(sample_id, identity, hit, nearest=None):
+def _query(sample_id, identity, hit, nearest=None, ap=None):
     return {
         "sample_id": sample_id,
         "identity": identity,
         "evaluable": True,
         "recall_at_1": hit,
         "nearest_identity": identity if hit else nearest,
+        **({"average_precision": ap} if ap is not None else {}),
     }
 
 
@@ -55,7 +56,21 @@ def test_an_iteration_record_traces_root_causes_actions_and_their_effect():
     (record,) = iteration_records(RESULTS, lambda ref: ARTIFACTS[ref["key"]])
 
     assert record["root_causes"] == {
-        "failures": [{"kind": "retrieval.miss_at_1", "failing": 2, "of": 3}],
+        "failures": [
+            {"kind": "retrieval.miss_at_1", "failing": 2, "of": 3},
+            {
+                "kind": "retrieval.miss_at_1",
+                "failing": 2,
+                "of": 2,
+                "id": None,
+                "group": "identity=a",
+                "examples": [],
+                "group_map": {"before": None, "after": None, "of": 0},
+            },
+        ],
+        "failed_queries": 2,
+        "failed_map": {"before": None, "after": None},
+        "grouped_queries": 0,
         "top_confusions": [{"identity": "a", "confused_with": "b", "count": 2}],
     }
     action = record["action"]
@@ -76,7 +91,7 @@ def test_an_iteration_record_traces_root_causes_actions_and_their_effect():
         {"missed": 1, "of": 3},
     )
     assert (effect["seeds_fixed"], effect["kept"]) == ({"fixed": 1, "of": 2}, True)
-    assert "retrieval_map 0.8000 -> 0.8500" in round_table([record])[2]
+    assert (effect["map_change"], record["cost"]) == (None, {"gpu_seconds": None})  # no AP, no usage
 
 
 def test_decisions_outside_an_iteration_are_kept_as_iteration_zero():
@@ -91,4 +106,50 @@ def test_decisions_outside_an_iteration_are_kept_as_iteration_zero():
         (0, ["next_branch"]),
         (1, ["routing"]),
     ]
-    assert len(round_table(records)) == 3  # header, separator and iteration 1 only
+    assert "effect" not in records[0]
+
+
+def test_a_failure_group_carries_its_failed_searches_map_and_the_change_its_range_and_cost():
+    gap = {
+        "failures": [
+            {
+                "kind": "attribute.violation",
+                "id": "failure_x",
+                "slice": "bottom color=grey",
+                "affected_count": 2,
+                "support": 4,
+                "sample_ids": ["q1", "q2"],
+            }
+        ]
+    }
+    artifacts = {
+        **ARTIFACTS,
+        "before": [
+            _query("q1", "a", False, "b", 0.1),
+            _query("q2", "a", False, "b", 0.3),
+            _query("q3", "c", True, ap=1.0),
+        ],
+        "after": [
+            _query("q1", "a", True, ap=0.5),
+            _query("q2", "a", False, "b", 0.5),
+            _query("q3", "c", True, ap=1.0),
+        ],
+    }
+    results = {**RESULTS, "i1_gap": gap}
+    usage = {"baseline": 60.0, "i1_select": 30.0, "i1_train": 90.0}
+
+    (record,) = iteration_records(results, lambda ref: artifacts[ref["key"]], (), usage)
+
+    (group,) = record["root_causes"]["failures"]
+    assert (group["id"], group["group"], group["examples"]) == (
+        "failure_x",
+        "bottom color=grey",
+        ["q1", "q2"],
+    )
+    assert group["group_map"] == {"before": 0.2, "after": 0.5, "of": 2}
+    assert record["root_causes"]["failed_map"] == {"before": 0.2, "after": 0.5}
+    assert record["root_causes"]["grouped_queries"] == 2
+    change = record["effect"]["map_change"]
+    assert (round(change["change"], 6), change["of"]) == (0.2, 3)  # (0.4 + 0.2 + 0) / 3
+    assert 0 < change["ci95"] <= 0.2 + 1e-9  # at most half the range of the differences (0 to 0.4)
+    assert record["cost"] == {"gpu_seconds": 120.0}  # the baseline is not round 1's

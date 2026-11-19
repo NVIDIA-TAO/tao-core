@@ -125,6 +125,8 @@ def test_a_plan_without_a_candidate_still_delivers_its_best_weights_and_a_report
     harness = Harness(tmp_path, scenario())
     plan_id = harness.create()
     status = harness.reconcile_until_decision(plan_id)
+    running = json.loads((tmp_path / "work" / plan_id / "delivery" / "report.json").read_text())
+    assert (running["header"]["record_state"], running["final"]) == ("running", None)  # saved at stage end
     trained = Path(tmp_path / "work" / plan_id / "attempt-1" / "data" / "train" / "model.ckpt")
     trained.parent.mkdir(parents=True, exist_ok=True)
     trained.write_bytes(b"weights")
@@ -135,8 +137,11 @@ def test_a_plan_without_a_candidate_still_delivers_its_best_weights_and_a_report
     assert Path(result["delivery"]["model"]).read_bytes() == b"weights"
     card = json.loads(Path(result["delivery"]["model_card"]).read_text())
     assert (card["from"], card["targets"]["kpi"]["met"]) == ({"attempt": 1, "stage": "data"}, False)
+    record = json.loads(Path(result["delivery"]["record"]).read_text())
+    assert (record["header"]["record_state"], record["header"]["status"]) == ("final", "exhausted")
+    assert record["final"]["model"]["sha256"] == card["sha256"]
     report = Path(result["delivery"]["report"]).read_text()
-    assert "## Why the plan ended" in report and "exhausted" in report
+    assert report.startswith(f"# KHAI run {plan_id}: short of the target")
 
 
 def test_a_teacher_that_meets_every_target_is_deployed_without_the_model_gear(tmp_path):

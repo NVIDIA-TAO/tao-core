@@ -277,3 +277,31 @@ async def test_corrupt_database_open_is_typed_and_closes_partial_connection(tmp_
     assert failure.value.code == "telemetry_unavailable"
     assert opened and all(connection.was_closed for connection in opened)
     assert path.read_bytes() == b"not a SQLite database"
+
+
+@run_async
+async def test_model_usage_totals_the_llm_calls_tagged_with_one_plan(tmp_path):
+    store = await SQLiteTelemetryStore.open(tmp_path / "telemetry.sqlite")
+    try:
+        call = dict(event_name="llm.call", category="llm", component="model_provider", job_id=None)
+        store.emit(
+            event("a", plan_id="plan-1", measurements={"input_tokens": 100, "output_tokens": 10}, **call)
+        )
+        store.emit(
+            event("b", plan_id="plan-1", measurements={"input_tokens": 50, "output_tokens": 5}, **call)
+        )
+        store.emit(
+            event("c", plan_id="plan-2", measurements={"input_tokens": 999, "output_tokens": 9}, **call)
+        )
+        store.emit(event("d", plan_id="plan-1"))  # not a model call
+        await store.flush()
+
+        totals = await asyncio.to_thread(store.model_usage, SCOPE, "plan-1")
+        other = await asyncio.to_thread(
+            store.model_usage, AccessScope(user_id="bob", workspace_id="work"), "plan-1"
+        )
+    finally:
+        await store.close()
+
+    assert totals == {"calls": 2, "input_tokens": 150, "output_tokens": 15}
+    assert other == {"calls": 0, "input_tokens": 0, "output_tokens": 0}  # another user's partition
