@@ -128,6 +128,8 @@ IDLE_ARGV = (ENTRYPOINT, "idle")  # a gear container waits for its Jobs
 LOG_LINES, LOG_BYTES = 40, 16384  # the log read back for a failed Job
 CALL_SECONDS = 120.0  # one controller call, beyond a Job start's own waits
 UNCERTAIN = "uncertain"  # the controller cannot say whether it accepted a Job
+UNCONFIRMED_FILE = "unconfirmed"  # in a Job folder: since when the worker has not confirmed the Job
+LOST_SUBMISSION_SECONDS = 30.0  # a Job its connected worker leaves unconfirmed this long is lost
 CONTAINER_FAILED = "container_failed"  # a Project's stop reason when its container died
 MAX_STEP_RECOVERIES = 3  # attempts of a step whose Job its worker lost (its first included)
 MAX_RUN_RECOVERIES = 10  # automatic recoveries of one session drive
@@ -975,7 +977,11 @@ class GearSite:
                 poll_seconds=timings.poll_seconds,
             )
 
-        self.compute.call(start, timings.project_ready_seconds + timings.submit_seconds + CALL_SECONDS)
+        try:
+            self.compute.call(start, timings.project_ready_seconds + timings.submit_seconds + CALL_SECONDS)
+        except ConflictError as error:  # the worker went away while the Job was sent: ``status`` decides
+            if error.code != "job_submission_unknown":
+                raise
 
     def status(self, request: Mapping[str, Any]) -> JobStatus | None:
         """The Job's state; ``None`` when the controller never accepted it."""
@@ -995,7 +1001,8 @@ class GearSite:
         if found is None:
             return None
         if found == UNCERTAIN:
-            return JobStatus(JobState.RUNNING)  # reconcile, never resubmit
+            return self._unconfirmed(request)
+        (self.folder(request) / UNCONFIRMED_FILE).unlink(missing_ok=True)
         handle, snapshot_, stopped = found
         lost = snapshot_.state is ComputeState.UNKNOWN and snapshot_.error is not None and snapshot_.error.code == JOB_LOST
         if lost or (snapshot_.state is ComputeState.FAILED and stopped == CONTAINER_FAILED):
@@ -1079,6 +1086,21 @@ class GearSite:
             return self._specs(controller, request, IDLE_ARGV)[0]
 
         return self.compute.call(project)
+
+    def _unconfirmed(self, request: Mapping[str, Any]) -> JobStatus:
+        """A Job whose acceptance the worker has not confirmed (sent as the worker or the gateway went
+        down) runs while the worker may still confirm it, and is never sent again. Once its connected
+        worker leaves it unconfirmed for ``LOST_SUBMISSION_SECONDS`` it is lost: the step runs again
+        as a new attempt, under a new Job id."""
+        since = self.folder(request) / UNCONFIRMED_FILE
+        if not since.is_file():  # first seen unconfirmed now; touching it again would restart the wait
+            since.parent.mkdir(parents=True, exist_ok=True)
+            since.touch()
+        if time.time() - since.stat().st_mtime < LOST_SUBMISSION_SECONDS:
+            return JobStatus(JobState.RUNNING)
+        return JobStatus(
+            JobState.FAILED, f"{JOB_LOST}: the worker never confirmed the Job's submission", 0.0, JOB_LOST
+        )
 
     def _submitted_as(self, request: Mapping[str, Any]) -> "GearSite":
         """The site as it submitted the Job: over S3 when its folder says where its outputs come back
