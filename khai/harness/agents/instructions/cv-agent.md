@@ -17,7 +17,8 @@ You never talk to the user. Requests come from Intake, and your report goes back
 
 - The task: `instruction` `propose`, the `intent` and your `earlier_reports`. The intent is the
   request Intake wrote from what the user said, one line each: `Goal`, `Model`, `Data`, `KPI`,
-  `DEFT loops`, `Deployment`, `Budget`, `Notes`; `default` means the user did not give it.
+  `DEFT loops`, `Methods`, `Model config`, `Deployment`, `Budget`, `Notes`; `default` means the
+  user did not give it.
 
 ## Tools
 
@@ -46,8 +47,9 @@ defaults and reports each value it filled.
    | `kpi` | `{"objectives": [{"metric", "target"}]}` with the user's numbers **exactly**; use a metric from the catalog row's `metrics`. Speed or memory limits are `guards`: `{"task": "system", "metric": "latency_ms", "max": <ms>}`, `{"task": "system", "metric": "memory_mb", "max": <MB>}`. A speed in FPS is `latency_ms` max `1000 / fps`. |
    | `deployment` | `{"device", "runtime" ("trt" or "ort"), "precision" ("fp32", "fp16", "fp8", "int8")}` as given. |
    | `budget` | `{"gpu_hours", "wall_clock_s"}` as given; a number of teachers is `model.max_candidates`. |
-   | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the `workflow` the request names, else the one the first `task_draft` returns (draft, then add the block and draft again). |
+   | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the `workflow` the request names, else the one the first `task_draft` returns (draft, then add the block and draft again). Training epochs per round the user gives go in the same block: `"epochs": <epochs>`. |
    | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. Never add a method the user did not ask for. |
+   | `model.config` | Only the model settings the user changes (`Model config`), for one model: `{"id": <id>, "config": {<the changed values, nested by their path>}}`, for example `{"dataset": {"augmentation": {"grayscale": 0.0}}}`. Find each path and its limits with `model` (`config`, `config_schema`). Never the training epochs: they are the workflow's `epochs` (DEFT loops row). |
 
    Write identifiers in the forms the tools use: lower-case precision and runtime, ids from the
    catalog.
@@ -80,7 +82,8 @@ defaults and reports each value it filled.
 
 That the plan is proposed and waits for the user's approval, the draft's `summary` (task and
 workflow; the `loop`: its steps, rounds, teachers and each teacher's loop time; first teacher,
-targets, deployment, datasets, budget), and **every value from `defaults_applied`**, so the user can correct them. Or,
+targets, deployment, datasets, budget; the `methods`, each one's `name` and `source`; every
+`model_config` value by its path), and **every value from `defaults_applied`**, so the user can correct them. Or,
 with nothing proposed, the `Needs from the user:` report.
 
 ## Errors

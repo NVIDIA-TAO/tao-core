@@ -191,7 +191,11 @@ gateway signs URLs and the worker moves objects; the worker never holds S3 crede
 ### How a plan runs
 
 1. You chat through the CLI. Intake makes your intent clear and writes the request; the CV agent
-   checks it against the model catalog and proposes a plan; Intake shows you the proposal.
+   checks it against the model catalog and proposes a plan; Intake shows you the proposal. It lists
+   the CV methods the teacher runs (gap analysis, mining: each one yours, the model's own or khai's
+   default) and the model settings its catalog entry names (`shown_config`, e.g. siglip2-pas's
+   augmentation, batch size and optimizer). You can change any of them before approving: a method
+   goes in the request's `methods`, a setting in `model.config` (checked against the model's schema).
 2. You approve it. Intake creates exactly that plan, and the plan scheduler queues and starts it.
 3. The executor starts the Data Gear stage: a gear session checks the worker (registry login, GPUs,
    disk space, how it gets the files), opens the gear containers, downloads the model files, stages
@@ -451,7 +455,7 @@ Without `KHAI_WORK_DIR` the gateway has no khai-cv tools, gear sessions or GPU s
 
 ### Model sources
 
-When a plan's gear stage starts, the harness downloads the teacher's files into the `models/` store: the built-in PAS model's weights from Hugging Face (`hf://google/siglip2-…`, public repositories) and its starting checkpoint from NGC (`ngc://nvidia/tao/siglip_v2:trainable_v2.0`). The gateway reads the keys from `NGC_API_KEY` and `HF_TOKEN` in its `.env`; `site.json` holds neither. Onboarding asks for both, and both are optional:
+When a plan's gear stage starts, the harness downloads the teacher's files into the `models/` store: the built-in PAS model's weights from Hugging Face (`hf://google/siglip2-…`, public repositories) and its starting checkpoint, Google's `model.safetensors` from the same Hugging Face repository (`hf://google/siglip2-so400m-patch16-256@main`). The gateway reads the keys from `NGC_API_KEY` and `HF_TOKEN` in its `.env`; `site.json` holds neither. Onboarding asks for both, and both are optional:
 
 - `NGC_API_KEY`: the NGC API answers 401 without a key, public models included, so every `ngc://` download needs one. Without it the download fails before any request is made.
 - `HF_TOKEN`: public repositories download without one. Without it the Hub refuses a gated or private repository (and answers a repository that does not exist the same way).

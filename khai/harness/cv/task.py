@@ -23,15 +23,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from khai.core.cv.schema import workflow_id
-from khai.core.cv.vocab import ErrorCode
+from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import KhaiError, ValidationError
 from khai.harness import __version__
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
-from khai.harness.cv.gears import GearsContext, Teachers, default_draft, render
+from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
 from khai.harness.cv.planner.input_determination import RequestInputDetermination
 from khai.harness.cv.registries.workflows import resolve_workflow
-from khai.harness.cv.schema import TEXT_SCHEMA, digest, require_schema
+from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import bound, targets
 
 COMPILER_VERSION = f"khai.harness {__version__}"
@@ -129,6 +129,9 @@ PLAN_SPEC_SCHEMA = {
     "else": {"required": ["decision", "revised_at"]},
 }
 
+# The modules whose method a Data Gear runs (gap analysis, then mining near the failures).
+DATA_GEAR_MODULES = (Module.GAP_ANALYSIS.value, Module.MINING.value)
+
 
 INVALID_PLAN_SPEC = "invalid_plan_spec"
 INVALID_PLAN_SPEC_MESSAGE = "The PlanSpec revision is invalid"
@@ -186,7 +189,11 @@ class PlanCompiler:
             "task": task,
             "defaults_applied": checked.applied,
             "digest": digest(task),
-            "summary": {**_summary(task, gears), "loop": self._loop(task)},
+            "summary": {
+                **_summary(task, gears),
+                **self._teacher_settings(gears),
+                "loop": self._loop(task),
+            },
             "first_gears": gears,
         }
 
@@ -240,8 +247,29 @@ class PlanCompiler:
 
     def _first_gears(self, task: Mapping[str, Any]) -> dict[str, Any]:
         """Revision 1's gears: the first teacher, with the whole plan budget."""
-        draft = default_draft(self._teachers.first(task))
+        draft = self._teachers.first_draft(task)
         return self._teachers.compile(draft, GearsContext(task, task["budget"]["gpu_hours"]))
+
+    def _teacher_settings(self, gears: Mapping[str, Any]) -> dict[str, Any]:
+        """What the first teacher's Data Gear runs with, for the user to check and change: its CV
+        ``methods`` (each one's ``name`` and ``source``: the ``request``, the ``model``'s own or khai's
+        ``default``) and the configuration its catalog shows (``model_config``, by path)."""
+        host = self._context.host(gears["model"]["model_id"])
+        manifest = host.binding.spec.manifest
+        sources = {
+            "request": {module: spec["name"] for module, spec in (gears.get("methods") or {}).items()},
+            "model": manifest.get("methods") or {},
+            "default": {module: own["default"] for module, own in self._context.defaults["methods"].items()},
+        }
+        methods = {}
+        for module in DATA_GEAR_MODULES:
+            source = next(name for name, chosen in sources.items() if module in chosen)
+            methods[module] = {"name": sources[source][module], "source": source}
+        config = merged(host.binding.config, gears["data_gear"].get(CONFIG_FIELD, {}))
+        return {
+            "methods": methods,
+            "model_config": {path: _at(config, path) for path in manifest.get("shown_config") or []},
+        }
 
     def _loop(self, task: Mapping[str, Any]) -> dict[str, Any]:
         """The loop the user approves: the Data Gear workflow each teacher runs, its steps, its
@@ -306,6 +334,14 @@ def _summary(task: Mapping[str, Any], gears: Mapping[str, Any]) -> dict[str, Any
             f"{deployment.get('precision', 'runtime default')})"
         )
     return summary
+
+
+def _at(config: Mapping[str, Any], path: str) -> Any:
+    """The value at a dotted ``path`` of ``config`` (``None`` when it is not there)."""
+    value: Any = config
+    for key in path.split("."):
+        value = value.get(key) if isinstance(value, Mapping) else None
+    return value
 
 
 def _location(dataset: Any) -> Any:

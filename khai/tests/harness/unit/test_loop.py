@@ -793,6 +793,18 @@ def test_plan_history_lists_every_attempt_and_plan_command(tmp_path):
     assert (command["kind"], command["text"], command["handled_at"]) == ("stop", "wrong data", None)
 
 
+def test_status_shows_the_cv_methods_each_attempts_data_gear_runs_with(harness):
+    plan_id = harness.create()
+    assert harness.service.status(plan_id)["attempts"][0]["methods"] == {}  # no Data Gear Job yet
+    service = harness.service
+    (stage,) = service._store.stages(plan_id)
+    step = service._store.steps(stage)[0]
+    methods = {"gap_analysis": {"name": "astra_attribute", "params": {}}, "mining": {"name": "knn_embedding"}}
+    service._store.update_step(replace(step, job={"request": {"data_gear": {"methods": methods}}}))
+
+    assert service.status(plan_id)["attempts"][0]["methods"] == methods
+
+
 def test_an_ended_plan_reports_its_end_not_its_stages(harness):
     plan_id = harness.create()
     status = harness.reconcile_until_decision(plan_id)

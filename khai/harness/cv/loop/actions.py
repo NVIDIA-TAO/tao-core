@@ -147,7 +147,7 @@ ACTIONS: dict[str, Action] = {
         True,
     ),
     "status": Action(
-        "Show the loop: state, targets, stage values, pending plan commands, budget and 'next'.",
+        "Show the loop: state, targets, stage values, CV methods, pending plan commands, budget and 'next'.",
         (
             Param("plan_id", "The plan id; omit to list plans", required=False),
             Param(

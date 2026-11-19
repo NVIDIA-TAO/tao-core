@@ -22,6 +22,9 @@ requirements:
   modules:
   - numpy
 supports_epochs: true
+shown_config:
+- model.variant
+- train.num_gpus
 # Where a plan's teacher starts: the catalog checkpoint source (the site names no models).
 sources:
   checkpoint:

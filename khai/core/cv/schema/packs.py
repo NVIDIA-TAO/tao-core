@@ -208,6 +208,8 @@ class ModelMetadata(Document):
     license: Optional[str] = None
     sources: Optional[ModelSources] = None  # where its base weights and starting checkpoint come from
     methods: Optional[dict[Module, Text]] = None  # the model's own method per module, over khai's defaults
+    # the config paths a plan proposal shows the user; a request's model.config may change them
+    shown_config: Optional[list[Text]] = None
 
     @model_validator(mode="after")
     def _no_repeats(self):

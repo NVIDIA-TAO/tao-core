@@ -31,6 +31,14 @@ supports_epochs: true
 # The model's own methods (a plan's request can still choose others): Astra reads PAS attributes.
 methods:
   gap_analysis: astra_attribute
+# What a plan proposal shows the user of the configuration (a request's model.config may change them).
+shown_config:
+- model.variant
+- model.image_size
+- model.lora
+- dataset.train.batch_size
+- dataset.augmentation
+- train.optim
 license: Apache-2.0; see the SigLIP2/PAS pack's LICENSE and NOTICE
 family: siglip2
 variants:
@@ -48,8 +56,8 @@ variants:
 parameter_count: null
 catalog: []
 # Where the model's files come from (prepared into the site's models store when a plan starts).
-# The PAS teacher checkpoint is the TAO SigLIP 2 trainable model on NGC (needs the user's NGC key; a site
-# can serve it from a local copy through stores.sources.mirror).
+# The PAS teacher starts from Google's SigLIP 2 checkpoint on Hugging Face (a site can serve it from a local
+# copy through stores.sources.mirror).
 sources:
   weights:
     config: model.snapshot
@@ -67,4 +75,5 @@ sources:
       siglip2-base-patch16-384: hf://google/siglip2-base-patch16-384@main
       siglip2-base-patch16-512: hf://google/siglip2-base-patch16-512@main
   checkpoint:
-    source: ngc://nvidia/tao/siglip_v2:trainable_v2.0
+    source: hf://google/siglip2-so400m-patch16-256@main
+    file: model.safetensors
