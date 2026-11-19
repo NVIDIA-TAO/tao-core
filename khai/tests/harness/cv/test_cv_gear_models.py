@@ -9,7 +9,7 @@ from dataclasses import replace
 import pytest
 
 from khai.core.cv.defaults import load as load_cv_defaults
-from khai.core.errors import ValidationError
+from khai.core.errors import ProviderError, ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions
 from khai.harness.cv.gear_models import prepare_models
@@ -20,6 +20,7 @@ from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.stores import Stores
 from khai.integrations.model_sources.base import Release, ReleaseFile
+from khai.integrations.model_sources.ngc import NgcSource
 from khai.integrations.model_sources.store import ModelFiles
 
 VARIANT = "fixture-so400m-256"
@@ -114,6 +115,25 @@ def test_preparing_downloads_the_weights_and_copies_the_checkpoint_into_the_arti
 
     prepare_models(context, store(context, by_scheme), providers, job, quiet)
     assert len(source.fetched) == 3  # the second preparation found every release in the store
+
+
+def test_a_teacher_checkpoint_from_ngc_without_its_key_fails_before_it_is_downloaded(tmp_path, monkeypatch):
+    monkeypatch.delenv("NGC_API_KEY", raising=False)  # onboarding skipped it
+    context = site(tmp_path)
+    providers = WorkspaceProviders(tmp_path / "runner", defaults=context.defaults)
+    weights = Source({WEIGHTS: {"config.json": b"{}"}})  # public Hugging Face weights need no token
+    sources = {"hf": weights, "ngc": NgcSource()}  # the gateway's NGC source, its key in NGC_API_KEY
+    job = {"binding": "pas", "config": {}, "checkpoint": {"source": CHECKPOINT}}
+
+    with pytest.raises(ProviderError) as raised:
+        prepare_models(context, store(context, sources), providers, job, quiet)
+
+    # The gear session fails with this code and message (GearSessions records both).
+    assert raised.value.code == "source_key_missing"
+    message = f"Downloading {CHECKPOINT} needs an NGC API key, and NGC_API_KEY is not set"
+    assert raised.value.message.startswith(message)
+    assert weights.fetched == [(WEIGHTS, "config.json")]
+    assert not (tmp_path / "models" / "ngc").exists()  # nothing of the checkpoint was written
 
 
 def test_a_job_that_needs_model_files_fails_without_stores_or_providers(tmp_path):

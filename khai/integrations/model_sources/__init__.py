@@ -15,12 +15,12 @@ from khai.integrations.model_sources.store import ModelFiles
 
 
 def model_store(root: Path, config: Mapping[str, Any]) -> ModelFiles:
-    """The models store under ``root``, filled from the providers of a site's ``stores.sources`` (keys
-    ``ngc.api_key_env``, ``hf.token_env``, ``mirror``) by URI scheme."""
+    """The models store under ``root``, filled by URI scheme from NGC (its API key in the gateway's
+    ``NGC_API_KEY``) and Hugging Face (its optional token in ``HF_TOKEN``), each behind the local
+    mirrors of a site's ``stores.sources`` (``mirror``)."""
     mirrors = config.get("mirror") or {}
-    ngc = NgcSource((config.get("ngc") or {}).get("api_key_env"))
-    hf = HuggingFaceSource((config.get("hf") or {}).get("token_env"))
-    return ModelFiles(root, {"ngc": MirrorSource(mirrors, ngc), "hf": MirrorSource(mirrors, hf)})
+    providers = {"ngc": NgcSource(), "hf": HuggingFaceSource()}
+    return ModelFiles(root, {scheme: MirrorSource(mirrors, source) for scheme, source in providers.items()})
 
 
 __all__ = ["HuggingFaceSource", "MirrorSource", "ModelFiles", "NgcSource", "model_store"]

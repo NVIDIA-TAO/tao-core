@@ -47,6 +47,24 @@ def test_the_site_file_declares_its_stores(tmp_path):
     assert load_site(site).stores is None
 
 
+def test_the_retired_key_settings_load_only_when_they_name_the_gateways_variables(tmp_path):
+    site, stores = tmp_path / "site.json", {"data": local("d"), "models": local("m")}
+    mirror = {"hf://org/repo@main": "/srv/repo"}
+    onboarded = {"ngc": {"api_key_env": "NGC_API_KEY"}, "hf": {"token_env": "HF_TOKEN"}, "mirror": mirror}
+    site.write_text(json.dumps({"stores": {**stores, "sources": onboarded}}))
+    assert load_site(site).stores.sources == {"mirror": mirror}  # what an earlier onboarding wrote
+    for source, setting, variable in (("ngc", "api_key_env", "NGC_API_KEY"), ("hf", "token_env", "HF_TOKEN")):
+        site.write_text(json.dumps({"stores": {**stores, "sources": {source: {setting: "TEAM_KEY"}}}}))
+        with pytest.raises(ValidationError) as raised:
+            load_site(site)  # the gateway would not read TEAM_KEY: refused rather than ignored
+        assert raised.value.code == "invalid_config"
+        assert raised.value.message == (
+            f"stores.sources.{source}.{setting} names TEAM_KEY, which is no longer read: the gateway reads"
+            f" {variable} from its .env. Put the key in {variable} and remove stores.sources.{source} from"
+            " the site file."
+        )
+
+
 def test_a_dataset_must_sit_under_the_data_store(tmp_path):
     context = CvContext(bindings={}, stores=Stores(tmp_path / "d", tmp_path / "m"))
     data = {

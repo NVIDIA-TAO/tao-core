@@ -8,7 +8,9 @@
 #   scripts/build_image.sh --rag-model-directory /path/to/exported/model
 #
 # The build context is this folder: the image installs the khai package from it (see the
-# Dockerfile and pyproject.toml).
+# Dockerfile and pyproject.toml). The image's user, sandbox, gets this account's uid (SANDBOX_UID,
+# lib/common.sh GATEWAY_UID), so build it as the account that runs scripts/sandbox.sh or
+# scripts/container.sh; they refuse an image built for another uid.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
@@ -62,8 +64,8 @@ main() {
     fi
   fi
   require_command docker
-  info "Building $IMAGE_TAG..."
-  docker "${build_args[@]}" -t "$IMAGE_TAG" -f "$ROOT_DIR/Dockerfile" "$ROOT_DIR"
+  info "Building $IMAGE_TAG (the gateway runs as uid $GATEWAY_UID)..."
+  docker "${build_args[@]}" --build-arg "SANDBOX_UID=$GATEWAY_UID" -t "$IMAGE_TAG" -f "$ROOT_DIR/Dockerfile" "$ROOT_DIR"
 }
 
 main "$@"

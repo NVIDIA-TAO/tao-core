@@ -65,6 +65,25 @@ ask_model_settings() {
   ask_setting KHAI_LLM_BASE_URL "OpenAI-compatible endpoint (KHAI_LLM_BASE_URL)"
 }
 
+# The model sources' keys, both optional (README, Model sources): a plan that downloads a teacher from a
+# source that needs a missing key fails with source_key_missing when its gear stage starts.
+ask_model_source_keys() {
+  local key
+  ask_secret key "NGC API key for ngc:// models, optional (NGC_API_KEY)" "$(default_for NGC_API_KEY)"
+  ANSWERS[NGC_API_KEY]=$key
+  if [ -z "$key" ]; then
+    warn "no NGC_API_KEY; a plan that downloads a model from NGC (the PAS teacher's checkpoint) fails" \
+      "with source_key_missing until it is set in .env"
+  fi
+  ask_secret key "Hugging Face token for gated or private hf:// models, optional (HF_TOKEN)" \
+    "$(default_for HF_TOKEN)"
+  ANSWERS[HF_TOKEN]=$key
+  if [ -z "$key" ]; then
+    info "No HF_TOKEN: public Hugging Face models download without one; a gated or private one fails" \
+      "with source_key_missing."
+  fi
+}
+
 ask_network_settings() {
   ask_setting KHAI_GATEWAY_PORT "Gateway port on 127.0.0.1 (KHAI_GATEWAY_PORT)" is_port "a port number"
   ask_setting KHAI_WORKER_LISTENER_ADDRESS \
@@ -160,6 +179,7 @@ main() {
   ANSWERS[KHAI_DEPLOY_MODE]=$1
 
   ask_model_settings
+  ask_model_source_keys
   ask_network_settings
   if [ $# -eq 2 ]; then
     check_work_dir "$2"

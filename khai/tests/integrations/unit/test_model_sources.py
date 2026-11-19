@@ -13,6 +13,13 @@ from khai.integrations.model_sources.base import ReleaseFile
 COMMIT = "a1b2c3"
 
 
+@pytest.fixture(autouse=True)
+def no_keys(monkeypatch):
+    """Neither of the gateway's key variables is set unless a test sets it."""
+    monkeypatch.delenv("NGC_API_KEY", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+
+
 def client(handler):
     return httpx.Client(transport=httpx.MockTransport(handler))
 
@@ -47,11 +54,56 @@ def test_a_hub_revision_is_pinned_to_its_commit_and_its_files_downloaded(tmp_pat
     assert (tmp_path / "config.json").read_bytes() == b"{}" and sum(chunks) == 2
 
 
-def test_a_gated_repo_needs_the_token_from_its_environment_variable(monkeypatch):
-    refused = error(lambda: HuggingFaceSource("HF_TOKEN", client=client(hub)).resolve("hf://org/gated@main"))
-    assert refused.code == "source_auth" and "hf-secret" not in str(refused)
+def test_a_gated_repo_needs_the_gateways_hf_token(monkeypatch):
+    gated = "hf://org/gated@main"
+    missing = error(lambda: HuggingFaceSource(client=client(hub)).resolve(gated))
+    assert missing.code == "source_key_missing"
+    assert missing.message == (
+        f"Hugging Face refused {gated} without a token: the repository is gated or private, or does not"
+        " exist, and HF_TOKEN is not set: set it in the gateway's .env and recreate the gateway"
+    )
+    assert dict(missing.detail) == {"uri": gated, "variable": "HF_TOKEN"}
+    monkeypatch.setenv("HF_TOKEN", "hf-wrong")
+    refused = error(lambda: HuggingFaceSource(client=client(hub)).resolve(gated))
+    assert refused.code == "source_auth" and "hf-wrong" not in str(refused)  # a token was sent and refused
     monkeypatch.setenv("HF_TOKEN", "hf-secret")
-    assert HuggingFaceSource("HF_TOKEN", client=client(hub)).resolve("hf://org/gated@main").pinned == COMMIT
+    assert HuggingFaceSource(client=client(hub)).resolve(gated).pinned == COMMIT
+
+
+def test_a_public_repo_downloads_without_a_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "")  # onboarding writes HF_TOKEN= when it is skipped
+    sent = []
+
+    def public(request):
+        sent.append(request.headers.get("authorization"))
+        return hub(request)
+
+    source = HuggingFaceSource(client=client(public))
+    release = source.resolve("hf://google/siglip@main")
+    source.fetch(release, release.files[0], tmp_path / "config.json", lambda count: None)
+    assert (tmp_path / "config.json").read_bytes() == b"{}" and sent == [None, None]
+
+
+def gated_files(request):
+    """A gated repo as the Hub serves it: its metadata to anyone, its files only with access."""
+    if request.url.path.endswith("/revision/main"):
+        siblings = [{"rfilename": "config.json", "size": 2}]
+        return httpx.Response(200, json={"sha": COMMIT, "siblings": siblings})
+    if request.headers.get("authorization") != "Bearer hf-secret":
+        return httpx.Response(403)
+    return httpx.Response(200, content=b"{}")
+
+
+def test_a_gated_file_refused_without_a_token_is_a_missing_key(tmp_path, monkeypatch):
+    source = HuggingFaceSource(client=client(gated_files))
+    release = source.resolve("hf://org/gated@main")
+    target = tmp_path / "config.json"
+    missing = error(lambda: source.fetch(release, release.files[0], target, lambda count: None))
+    assert missing.code == "source_key_missing" and "HF_TOKEN is not set" in missing.message
+    assert not target.exists()
+    monkeypatch.setenv("HF_TOKEN", "hf-secret")
+    source.fetch(release, release.files[0], target, lambda count: None)
+    assert target.read_bytes() == b"{}"
 
 
 def test_an_unknown_repo_and_a_failing_hub_are_reported():
@@ -88,7 +140,7 @@ def test_a_personal_key_is_the_bearer_token_itself(tmp_path, monkeypatch):
         assert request.url.host != "authn.nvidia.com", "a personal key needs no token exchange"
         return ngc(request, "nvapi-secret")
 
-    source = NgcSource("NGC_API_KEY", client=client(no_exchange))
+    source = NgcSource(client=client(no_exchange))
     release = source.resolve("ngc://nvidia/tao/siglip2_pas:v2.0")
     assert (release.pinned, release.files) == ("v2.0", (ReleaseFile("model.pth", 4),))
     source.fetch(release, release.files[0], tmp_path / "model.pth", lambda count: None)
@@ -97,17 +149,28 @@ def test_a_personal_key_is_the_bearer_token_itself(tmp_path, monkeypatch):
 
 def test_an_ngc_version_is_listed_and_downloaded_with_a_token_for_the_org(tmp_path, monkeypatch):
     monkeypatch.setenv("NGC_API_KEY", "legacy-secret")
-    source = NgcSource("NGC_API_KEY", client=client(ngc_stub("ngc-token")))
+    source = NgcSource(client=client(ngc_stub("ngc-token")))
     release = source.resolve("ngc://nvidia/tao/siglip2_pas:v2.0")
     assert (release.pinned, release.files) == ("v2.0", (ReleaseFile("model.pth", 4),))
     source.fetch(release, release.files[0], tmp_path / "model.pth", lambda count: None)
     assert (tmp_path / "model.pth").read_bytes() == b"pth!"
 
 
-def test_ngc_without_its_key_is_an_auth_error_that_names_no_secret(monkeypatch):
-    monkeypatch.delenv("NGC_API_KEY", raising=False)
-    source = NgcSource("NGC_API_KEY", client=client(ngc))
-    assert error(lambda: source.resolve("ngc://nvidia/tao/siglip2_pas:v2.0")).code == "source_auth"
+def test_ngc_without_its_key_fails_before_any_request_and_names_the_variable(monkeypatch):
+    def refuses(request):  # the NGC API answers 401 without a key, public models included
+        raise AssertionError(f"no request without a key: {request.url}")
+
+    uri = "ngc://nvidia/tao/siglip2_pas:v2.0"
+    for value in (None, ""):  # unset, or set to nothing (onboarding writes NGC_API_KEY= when skipped)
+        if value is not None:
+            monkeypatch.setenv("NGC_API_KEY", value)
+        missing = error(lambda: NgcSource(client=client(refuses)).resolve(uri))
+        assert missing.code == "source_key_missing"
+        assert missing.message == (
+            f"Downloading {uri} needs an NGC API key, and NGC_API_KEY is not set: set it in the gateway's"
+            " .env and recreate the gateway"
+        )
+        assert dict(missing.detail) == {"uri": uri, "variable": "NGC_API_KEY"}
 
 
 def test_a_mirror_serves_its_uris_from_local_paths_and_passes_the_rest_on(tmp_path):
@@ -132,7 +195,13 @@ def test_a_mirror_serves_its_uris_from_local_paths_and_passes_the_rest_on(tmp_pa
     assert error(lambda: gone.resolve("ngc://mock/tao/pas:v0")).code == "source_not_found"
 
 
-def test_the_models_store_has_a_provider_per_scheme(tmp_path):
-    store = model_store(tmp_path, {"ngc": {"api_key_env": "NGC_API_KEY"}, "mirror": {}})
+def test_the_models_store_has_a_provider_per_scheme_reading_the_gateways_keys(tmp_path):
+    store = model_store(tmp_path, {"mirror": {}})  # the site's sources name no key variable
     assert sorted(store._sources) == ["hf", "ngc"]
     assert all(isinstance(provider, MirrorSource) for provider in store._sources.values())
+    uri = "ngc://nvidia/tao/siglip2_pas:v2.0"
+    missing = error(lambda: store._sources["ngc"].resolve(uri))  # fails before any request
+    assert (missing.code, dict(missing.detail)) == (
+        "source_key_missing",
+        {"uri": uri, "variable": "NGC_API_KEY"},
+    )

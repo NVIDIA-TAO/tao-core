@@ -8,10 +8,22 @@ from pathlib import Path
 from typing import Any
 
 from khai.core.errors import ProviderError
-from khai.integrations.model_sources.base import SOURCE_AUTH, SOURCE_NOT_FOUND, SOURCE_UNAVAILABLE
+from khai.integrations.model_sources.base import (
+    SOURCE_AUTH,
+    SOURCE_KEY_MISSING,
+    SOURCE_NOT_FOUND,
+    SOURCE_UNAVAILABLE,
+)
 
 TIMEOUT_SECONDS = 60.0
 CHUNK_BYTES = 1 << 20
+
+
+def key_missing(uri: str, reason: str, variable: str) -> ProviderError:
+    """``source_key_missing``: ``reason`` (why downloading ``uri`` needs a key), and the gateway's
+    ``variable`` for it is unset or empty. Names the variable, never a value."""
+    message = f"{reason}, and {variable} is not set: set it in the gateway's .env and recreate the gateway"
+    return ProviderError(SOURCE_KEY_MISSING, message, {"uri": uri, "variable": variable})
 
 
 def checked(response: Any, uri: str) -> Any:

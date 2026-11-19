@@ -10,7 +10,8 @@
 # The container runs the image from scripts/build_image.sh on the host network: the gateway
 # listens on this machine's 127.0.0.1:KHAI_GATEWAY_PORT, for the khai CLI, and the worker
 # listener on KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT, for GPU workers. The
-# databases live in a named volume: replacement and delete preserve their state. KHAI_WORK_DIR, the
+# databases live in a named volume: replacement and delete preserve their state, and run gives the
+# volume's files to the image's user, whose uid follows the account that built the image. KHAI_WORK_DIR, the
 # gateway's working folder, is created (lib/common.sh, prepare_work_dir) and bind-mounted read-write
 # at the same path, with the gateway in the folder's group, so a worker of this machine shares it.
 #
@@ -110,7 +111,15 @@ cmd_run() {
     info "Replacing $CONTAINER_NAME; preserving state volume $STATE_VOLUME."
     docker rm -f "$CONTAINER_NAME" >/dev/null
   fi
-  docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1 || docker volume create "$STATE_VOLUME" >/dev/null
+  if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
+    # The volume's files keep the owner they had under the image that created them; give them to this
+    # image's user, whose uid is the account that built the image (build_image.sh).
+    docker run --rm --network none --user 0 --entrypoint chown \
+      --mount "type=volume,src=$STATE_VOLUME,dst=/var/lib/khai" "$IMAGE_TAG" -R sandbox:sandbox /var/lib/khai \
+      || fail "cannot give the state volume $STATE_VOLUME to the image's user"
+  else
+    docker volume create "$STATE_VOLUME" >/dev/null
+  fi
   # The settings include the model key, so they go through a private file rather than the
   # command line, and the file is removed as soon as Docker has read it.
   GATEWAY_ENV_FILE=$(mktemp)

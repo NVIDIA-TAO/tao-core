@@ -1,8 +1,8 @@
 # Modules of khai.core.cv, khai.op and khai.harness.cv that exactly one gear repo's
 # source names and no tao-core source names (khai/tests/checks/ownership.py "move out" list).
 # One line per module: name <TAB> owner repo <TAB> phase that moves it <TAB> reason.
-# The list may only shrink: when a module moves, delete its line; a new move-out must be
-# added here with its reason or test_ownership.py fails.
+# When a module moves, delete its line; add a new move-out here with its reason. No test
+# compares this list with the computed one: run khai/tests/checks/ownership.py to see it.
 khai.op.cli	tao-pytorch	S2	only the mask_grounding_dino pack's setup.py names it (cli.selfcheck); the module is the op service's entry point and stays — a later phase decides whether pack setup scripts keep importing selfcheck from it
 khai.op.vectors	tao-data-services	S2	the vector normalize/compare helpers only the data gear's mining and services use
 schema.deploy	tao-deploy	S2	engine.json (khai.engine.v1), HardwareProfile and the measurement types: only the deploy stack's compile.tensorrt and measure.trt_latency name them today; this line goes once a tao-core source (the harness reading engine.json or a measurement) names them

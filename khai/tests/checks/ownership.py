@@ -20,8 +20,9 @@ Besides the per-module table it prints two lists:
 - "not allowed": gear-repo source files that import another gear repo's package,
   except ``tao-pytorch``'s ops importing ``khai_data_services.ops``.
 
-``test_ownership.py`` consumes :func:`build_report` and fails when the computed
-move-out set differs from ``ownership_pending.txt`` or a gear-to-gear import appears.
+``test_ownership.py`` consumes :func:`build_report` and fails when a gear-to-gear import
+appears. ``ownership_pending.txt`` lists the move-out modules by hand, with their reasons; no test
+compares it with the computed list.
 """
 
 import argparse

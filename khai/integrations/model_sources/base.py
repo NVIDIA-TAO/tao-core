@@ -4,8 +4,10 @@
 """ModelSource: where model files are downloaded from (NGC, Hugging Face).
 
 A source URI (``khai.core.cv.schema.packs.SOURCE_PATTERN``) is ``ngc://<org>/[<team>/]<model>:<version>``
-or ``hf://<org>/<repo>@<revision>``. Credentials are read from the provider's configured environment
-variable, never part of a URI, a release or an error. Errors are ``ProviderError``: ``source_auth``,
+or ``hf://<org>/<repo>@<revision>``. Credentials are read from the gateway's environment
+(``NGC_API_KEY``, ``HF_TOKEN``), never part of a URI, a release or an error. Errors are
+``ProviderError``: ``source_key_missing`` (the download needs a key or token and the gateway's variable
+for it is unset or empty), ``source_auth`` (the source refused the key or token given),
 ``source_not_found`` and ``source_unavailable``.
 """
 
@@ -15,6 +17,7 @@ from pathlib import Path
 from typing import Protocol
 
 SOURCE_AUTH, SOURCE_NOT_FOUND, SOURCE_UNAVAILABLE = "source_auth", "source_not_found", "source_unavailable"
+SOURCE_KEY_MISSING = "source_key_missing"
 
 
 @dataclass(frozen=True)
