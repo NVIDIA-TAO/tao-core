@@ -61,7 +61,9 @@ state_path = root / "state.json"
 state = json.loads(state_path.read_text()) if state_path.exists() else {}
 with (root / "calls.jsonl").open("a") as stream:
     stream.write(json.dumps(args) + "\n")
-if args[:2] == ["container", "inspect"]:
+if args[:2] == ["image", "inspect"]:
+    print(os.geteuid() or 1000)  # built by this account (build_image.sh: SANDBOX_UID)
+elif args[:2] == ["container", "inspect"]:
     if not state.get("container"):
         sys.exit(1)
     if "--format" in args:
@@ -72,6 +74,8 @@ elif args[:2] == ["volume", "create"]:
     state["volume"] = args[2]
 elif args[0] == "rm":
     state["container"] = False
+elif args[0] == "run" and "--rm" in args:
+    pass  # a throwaway container: no gateway and no settings
 elif args[0] == "run":
     state["container"] = True
     env_file = Path(args[args.index("--env-file") + 1])
@@ -150,6 +154,8 @@ def test_default_build_uses_dockerfile_default_target(deployment):
     assert deployment.calls() == [
         [
             "build",
+            "--build-arg",
+            f"SANDBOX_UID={os.geteuid() or 1000}",  # the image's user runs as this account
             "-t",
             "khai-gateway:v1.0",
             "-f",
@@ -215,7 +221,11 @@ def test_custom_hub_model_and_revision_are_passed_as_literal_build_arguments(dep
     assert result.returncode == 0, result.stderr
     command = deployment.calls()[0]
     build_args = [command[index + 1] for index, value in enumerate(command) if value == "--build-arg"]
-    assert build_args == [f"RAG_MODEL_ID={model}", f"RAG_MODEL_REVISION={revision}"]
+    assert build_args == [
+        f"RAG_MODEL_ID={model}",
+        f"RAG_MODEL_REVISION={revision}",
+        f"SANDBOX_UID={os.geteuid() or 1000}",
+    ]
     assert "--build-context" not in command
 
 
@@ -258,8 +268,15 @@ def test_container_replacement_and_delete_keep_the_same_state_volume(deployment)
         result = deployment.execute("container.sh", "run", bash=bash)
         assert result.returncode == 0, result.stderr
     runs = [call for call in deployment.calls() if call[0] == "run"]
-    assert len(runs) == 2
-    for run in runs:
+    # The first run creates the volume. The second finds it and first gives its files to the image's
+    # user, whose uid follows the account that built the image, then runs the gateway.
+    assert ["--rm" in run for run in runs] == [False, True, False]
+    assert runs[1] == [
+        "run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "chown",
+        "--mount", "type=volume,src=rag-test-state,dst=/var/lib/khai", "khai-gateway:v1.0",
+        "-R", "sandbox:sandbox", "/var/lib/khai",
+    ]  # fmt: skip
+    for run in (runs[0], runs[2]):
         assert run[run.index("--mount") + 1] == "type=volume,src=rag-test-state,dst=/var/lib/khai"
     settings = (deployment.data / "container.env").read_text()
     assert "KHAI_RAG_DATABASE_PATH=/var/lib/khai/knowledge.db\n" in settings

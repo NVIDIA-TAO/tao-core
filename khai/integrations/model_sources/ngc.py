@@ -3,10 +3,11 @@
 
 """NGC model versions (``ngc://<org>/[<team>/]<model>:<version>``) over the NGC REST API.
 
-A version never changes, so it is its own pin. The API key is read from the configured environment
-variable and never logged: a personal key (``nvapi-...``) is sent as the bearer token itself; a legacy
-API key is first exchanged for a bearer token per org. Limits: only the first page of a file listing is
-read.
+A version never changes, so it is its own pin. The API key is the gateway's ``NGC_API_KEY``
+(``API_KEY_ENV``), never logged: a personal key (``nvapi-...``) is sent as the bearer token itself; a
+legacy API key is first exchanged for a bearer token per org. The NGC API answers 401 without a key,
+public models included, so a download without one fails with ``source_key_missing`` before any request.
+Limits: only the first page of a file listing is read.
 """
 
 import os
@@ -16,27 +17,21 @@ from typing import Any
 from urllib.parse import quote
 
 from khai.core.errors import ProviderError
-from khai.integrations.model_sources._http import HttpSource, stream_to
+from khai.integrations.model_sources._http import HttpSource, key_missing, stream_to
 from khai.integrations.model_sources.base import SOURCE_AUTH, Release, ReleaseFile, SourceName
 
 API_URL = "https://api.ngc.nvidia.com"
 PERSONAL_KEY_PREFIX = "nvapi-"  # personal keys authenticate the API directly; legacy keys need a token
 AUTH_URL = "https://authn.nvidia.com/token"
+API_KEY_ENV = "NGC_API_KEY"  # the gateway's environment variable holding the API key
 
 
 class NgcSource(HttpSource):
-    """``ModelSource`` for ``ngc://``; ``api_key_env`` names the API key's variable (None: public only)."""
+    """``ModelSource`` for ``ngc://``, with the API key in ``API_KEY_ENV``."""
 
-    def __init__(
-        self,
-        api_key_env: str | None = None,
-        *,
-        api_url: str = API_URL,
-        auth_url: str = AUTH_URL,
-        client: Any = None,
-    ) -> None:
+    def __init__(self, *, api_url: str = API_URL, auth_url: str = AUTH_URL, client: Any = None) -> None:
         super().__init__(client)
-        self._key_env, self._api, self._auth = api_key_env, api_url.rstrip("/"), auth_url
+        self._api, self._auth = api_url.rstrip("/"), auth_url
         self._tokens: dict[str, str] = {}
 
     def resolve(self, uri: str) -> Release:
@@ -67,13 +62,9 @@ class NgcSource(HttpSource):
         )
 
     def _headers(self, org: str, uri: str) -> dict[str, str]:
-        if not self._key_env:
-            return {}
-        key = os.environ.get(self._key_env)
+        key = os.environ.get(API_KEY_ENV)
         if not key:
-            raise ProviderError(
-                SOURCE_AUTH, f"No NGC API key in ${self._key_env} to download {uri}", {"uri": uri}
-            )
+            raise key_missing(uri, f"Downloading {uri} needs an NGC API key", API_KEY_ENV)
         if key.startswith(PERSONAL_KEY_PREFIX):
             return {"Authorization": f"Bearer {key}"}
         if org not in self._tokens:

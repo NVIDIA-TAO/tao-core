@@ -18,7 +18,8 @@ configurations (``khai/core/cv/config/models``), one binding per model with its 
 (``invalid_config``); an empty list, as onboarding wrote before, is accepted.
 The CV defaults are khai's own (``khai.core.cv.defaults``) and a plan's request chooses its methods
 (``methods``): a site file that still has ``cv_defaults`` is refused (``invalid_config``).
-``stores`` (optional) are the site's dataset and model stores and model sources (``cv/stores.py``);
+``stores`` (optional) are the site's dataset and model stores and the model sources' local mirrors
+(``cv/stores.py``; the sources' keys are the gateway's environment's, not the site's);
 ``data_gear`` (optional) holds this machine's values of the config's ``data_gear``: ``gpus`` and the
 execution's ``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` and ``min_free_gb``
 (``SITE_DATA_GEAR_SCHEMA``).

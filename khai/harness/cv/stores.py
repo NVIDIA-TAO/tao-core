@@ -5,9 +5,12 @@
 
 ``data`` holds the requests' datasets, ``models`` the releases downloaded from the catalog's sources;
 each names its backend (only ``local`` runs: else ``unsupported_store``) and a root (relative to the
-site file's folder). ``sources`` configures the model-source providers, naming credentials by their
-environment variable. ``ContainerPaths`` mounts the stores read-only at the container's ``data`` and
-``models`` roots and rewrites a Job request's host paths onto them (``path_outside_stores`` otherwise).
+site file's folder). ``sources`` holds the model sources' local mirrors (``mirror``); the providers
+read their keys from the gateway's environment, never from the site file. The retired ``ngc`` and
+``hf`` entries named those variables: one that names the variable the gateway reads (as onboarding
+wrote) is accepted and dropped, one that names another is refused (``invalid_config``).
+``ContainerPaths`` mounts the stores read-only at the container's ``data`` and ``models`` roots and
+rewrites a Job request's host paths onto them (``path_outside_stores`` otherwise).
 """
 
 import hashlib
@@ -25,6 +28,9 @@ from khai.core.errors import ValidationError
 LOCAL_BACKEND = "local"
 PACKS_FOLDER = "packs"  # research pack folders, read-only, beside the container's roots
 LINK_DEPTH = 2  # how deep a dataset folder is searched for absolute symlinks
+# The retired ``sources`` entries that named the model sources' key variables: source -> (setting, the
+# variable the gateway reads).
+RETIRED_KEY_SETTINGS = {"ngc": ("api_key_env", "NGC_API_KEY"), "hf": ("token_env", "HF_TOKEN")}
 _TEXT = {"type": "string", "minLength": 1}
 
 
@@ -40,9 +46,9 @@ STORES_SCHEMA = _closed(
         "models": _STORE,
         "sources": _closed(
             {
-                "ngc": _closed({"api_key_env": _TEXT}),
-                "hf": _closed({"token_env": _TEXT}),
                 "mirror": {"type": "object", "additionalProperties": _TEXT},
+                "ngc": _closed({"api_key_env": _TEXT}),  # retired: RETIRED_KEY_SETTINGS
+                "hf": _closed({"token_env": _TEXT}),  # retired: RETIRED_KEY_SETTINGS
             }
         ),
     },
@@ -61,7 +67,9 @@ class Stores:
 
     @classmethod
     def load(cls, raw: Mapping[str, Any], base: Path) -> "Stores":
-        """The stores of a (schema-checked) ``stores`` section, relative roots resolved against ``base``."""
+        """The stores of a (schema-checked) ``stores`` section, relative roots resolved against ``base``,
+        and its sources without the retired key settings (``invalid_config`` for one that names a
+        variable the gateway does not read)."""
         roots = {}
         for name in ("data", "models"):
             store = raw[name]
@@ -73,7 +81,18 @@ class Stores:
                     {"store": name, "backend": store["backend"]},
                 )
             roots[name] = (base / store["root"]).resolve()
-        return cls(roots["data"], roots["models"], dict(raw.get("sources") or {}))
+        sources = dict(raw.get("sources") or {})
+        for source, (setting, variable) in RETIRED_KEY_SETTINGS.items():
+            named = (sources.pop(source, None) or {}).get(setting, variable)
+            if named != variable:
+                raise ValidationError(
+                    "invalid_config",
+                    f"stores.sources.{source}.{setting} names {named}, which is no longer read: the gateway"
+                    f" reads {variable} from its .env. Put the key in {variable} and remove"
+                    f" stores.sources.{source} from the site file.",
+                    {"setting": f"stores.sources.{source}.{setting}", "variable": named},
+                )
+        return cls(roots["data"], roots["models"], sources)
 
     def absolute_links(self, location: str) -> list[str]:
         """The symlinks within ``LINK_DEPTH`` levels of a dataset folder that have an absolute target

@@ -19,7 +19,7 @@ TAO gear repositories. The code was moved and renamed; behaviour is unchanged.
 | `khai/op/` | The op service behind `khai-op`: the Job runner, the model interface, and each task's dataset format and scorer | khai-cv `src/khai_cv/core/`, `loader.py`, `tasks/` |
 | `khai/tests/core/`, `khai/tests/harness/cv/`, `khai/tests/op/` | The tests of the three folders; they need no gear package | the same repositories' tests |
 | `khai/tests/system/` | Tests that need every gear package installed and run real Jobs | khai-harness and khai-cv tests |
-| `khai/tests/checks/` | Checks of the layout: module ownership, imports at module top, no gear package named in this repository | new |
+| `khai/tests/checks/` | Checks of the layout: no gear repository's source importing another's package, no gear package named in this repository | new |
 
 ## What went to the gear repositories
 

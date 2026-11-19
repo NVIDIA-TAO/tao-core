@@ -219,6 +219,15 @@ install_worker() {
   info "The worker is installed in $WORKER_ROOT and registers with the gateway once it runs."
 }
 
+# Whether .env holds a value for the optional setting $1: "set" or "not set" (never the value).
+setting_state() {
+  if [ -n "${SETTINGS[$1]:-}" ]; then
+    printf 'set'
+  else
+    printf 'not set'
+  fi
+}
+
 print_next_steps() {
   local manage=scripts/container.sh work_dir port listener
   load_settings
@@ -233,6 +242,8 @@ print_next_steps() {
   info "Manage:      $manage status|logs|stop|start|delete"
   info "Logs:        $(gateway_log_dir "$work_dir")/, one per gateway start; '$manage logs' follows it."
   info "Working folder: $work_dir (see README, Working folder)."
+  info "Model keys:  NGC_API_KEY $(setting_state NGC_API_KEY), HF_TOKEN $(setting_state HF_TOKEN); a plan" \
+    "that needs a missing one fails with source_key_missing (README, Model sources)."
   if [ "$LOCAL_WORKER" = y ]; then
     info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
   else

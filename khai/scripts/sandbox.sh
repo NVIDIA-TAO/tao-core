@@ -16,7 +16,9 @@
 # bind-mounted read-write into the sandbox at the same path, so the gateway and a worker of this
 # machine see the same files. The sandbox gets the policy file with that folder added to its
 # writable paths and the folder's group as the gateway's group (a temporary copy; the file itself
-# is not changed). KHAI_SANDBOX_MOUNTS (optional): more comma-separated absolute host folders mounted
+# is not changed). The gateway runs as the image's user, whose uid is this account's
+# (scripts/build_image.sh), so it can change the files this account puts in the folder and this
+# account the files it writes. KHAI_SANDBOX_MOUNTS (optional): more comma-separated absolute host folders mounted
 # at the same path (append :ro for read-only); the policy must allow them. Host folders need the
 # OpenShell gateway to allow host bind mounts (README, "Gear-session Jobs under OpenShell").
 #

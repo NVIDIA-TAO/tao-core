@@ -148,9 +148,16 @@ repository_path() {
 # path in it names the same files for the gateway, the worker and the GPU containers. The built-in
 # khai-cv config's relative paths (site.json, the loop database, the gear folders) resolve against it.
 
-# The gateway image's user (Dockerfile: useradd --uid 1000 sandbox). The gateway writes the working
-# folder as this user with the folder's group; the GPU containers run as it to write the Job folders.
-GATEWAY_UID=1000
+# The uid of the gateway image's user (Dockerfile: useradd --uid SANDBOX_UID sandbox): build_image.sh
+# builds the image with this account's uid, and the GPU containers run as it too (site.json
+# container_user). This account, a worker of this machine, the gateway and the containers then write
+# the working folder as one account, so each can change what the others wrote whatever its mode
+# (khai writes some files 0600, SQLite its databases 0644). Root builds uid 1000: OpenShell does not
+# run sandboxes as root.
+GATEWAY_UID=$EUID
+[ "$GATEWAY_UID" != 0 ] || GATEWAY_UID=1000
+# The image label that records that uid (Dockerfile).
+SANDBOX_UID_LABEL=com.nvidia.khai.sandbox-uid
 
 default_work_dir() {
   printf '%s' "$HOME/.khai/working_directory"
@@ -182,7 +189,7 @@ check_work_dir() {
 
 # prepare_work_dir FOLDER: create the working folder, its stores (data/, models/) and the gateway's
 # log folder (logs/gateway/), owned by this account's group, group-writable and setgid, so this
-# account, a local worker, the gateway (GATEWAY_UID with that group) and the GPU containers share
+# account, a local worker, the gateway and the GPU containers (GATEWAY_UID with that group) share
 # them; write site.json when the folder has none.
 prepare_work_dir() {
   local folder=$1 group child
@@ -200,15 +207,15 @@ prepare_work_dir() {
 }
 
 # write_site_file FILE GROUP: the working folder's first site.json: the stores in data/ and models/
-# (NGC downloads with NGC_API_KEY) and the GPU containers as GATEWAY_UID with GROUP. The models are
-# khai's built-in model configurations, not the site's.
+# and the GPU containers as GATEWAY_UID with GROUP. The models are khai's built-in model
+# configurations, not the site's; the model sources' keys are the gateway's (.env: NGC_API_KEY,
+# HF_TOKEN).
 write_site_file() {
   cat >"$1" <<EOF || fail "cannot write $1"
 {
   "stores": {
     "data": {"backend": "local", "root": "data"},
-    "models": {"backend": "local", "root": "models"},
-    "sources": {"ngc": {"api_key_env": "NGC_API_KEY"}}
+    "models": {"backend": "local", "root": "models"}
   },
   "data_gear": {"execution": {"container_user": "$GATEWAY_UID:$2"}}
 }
@@ -297,12 +304,24 @@ restart_gateway_service() {
 
 # --- gateway ----------------------------------------------------------------------------------
 
-image_exists() {
-  docker image inspect "$IMAGE_TAG" >/dev/null 2>&1
+# image_uid: the uid the image runs the gateway as, from its label (Dockerfile, SANDBOX_UID); 1000
+# for an image built before the uid followed the account. Fails when there is no image.
+image_uid() {
+  local uid
+  uid=$(docker image inspect --format "{{ index .Config.Labels \"$SANDBOX_UID_LABEL\" }}" "$IMAGE_TAG" 2>/dev/null) \
+    || return 1
+  case "$uid" in
+    '' | '<no value>') uid=1000 ;;
+  esac
+  printf '%s' "$uid"
 }
 
+# require_image: fail unless the image exists and runs the gateway as this account (GATEWAY_UID).
 require_image() {
-  image_exists || fail "image $IMAGE_TAG not found; build it with scripts/build_image.sh"
+  local uid
+  uid=$(image_uid) || fail "image $IMAGE_TAG not found; build it with scripts/build_image.sh"
+  [ "$uid" = "$GATEWAY_UID" ] \
+    || fail "image $IMAGE_TAG runs the gateway as uid $uid, not as this account (uid $GATEWAY_UID); rebuild it with scripts/build_image.sh"
 }
 
 # --- gateway logs -----------------------------------------------------------------------------

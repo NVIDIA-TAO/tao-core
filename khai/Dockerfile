@@ -60,8 +60,14 @@ RUN apt-get update \
 
 # For Openshell, the docker image must have a non-root user named exactly "sandbox"
 
-# Non-root user named "sandbox" (OpenShell policies reject root and accept this name).
-RUN useradd --uid 1000 --user-group --create-home --shell /bin/bash sandbox \
+# Non-root user named "sandbox" (OpenShell policies reject root and accept this name). Its uid is
+# SANDBOX_UID: scripts/build_image.sh passes the uid of the account that builds the image, so the
+# gateway writes the working folder (KHAI_WORK_DIR) as that account and can change whatever the
+# account puts there, whatever the file's mode. The label tells the scripts which uid an image has.
+# --no-log-init: a large uid would otherwise grow /var/log/lastlog to gigabytes.
+ARG SANDBOX_UID=1000
+LABEL com.nvidia.khai.sandbox-uid="${SANDBOX_UID}"
+RUN useradd --uid "${SANDBOX_UID}" --no-log-init --user-group --create-home --shell /bin/bash sandbox \
     && install -d -o sandbox -g sandbox -m 0700 /var/lib/khai \
     && install -d -o sandbox -g sandbox -m 0755 /sandbox \
     && install -d -o root -g root -m 0755 /opt/khai/models
