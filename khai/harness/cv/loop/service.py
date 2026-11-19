@@ -1712,7 +1712,10 @@ class CvService:
             "reason": plan.reason,
             "targets": targets(gears),
             "budget": self._budget_view(plan, len(attempts)),
-            "attempts": [_attempt_view(attempt, stages) for attempt in attempts],
+            "attempts": [
+                {**_attempt_view(attempt, stages), "methods": self._data_gear_methods(stages, attempt.number)}
+                for attempt in attempts
+            ],
             "active": None,
             "commands": [
                 {

@@ -49,6 +49,35 @@ def test_draft_summarizes_what_the_user_confirms(harness):
     assert len(draft["digest"]) == 64
 
 
+def test_the_proposal_shows_the_teachers_methods_and_settings_and_the_request_changes_them(harness):
+    compiler = PlanCompiler(harness.context)
+    summary = compiler.draft(task())["summary"]
+    assert summary["methods"] == {
+        "gap_analysis": {"name": "task_metrics", "source": "default"},
+        "mining": {"name": "knn_embedding", "source": "request"},
+    }
+    assert summary["model_config"] == {"model.variant": "fixture-v1", "train.num_gpus": 1}  # its shown_config
+
+    changed = compiler.draft(task(model={"id": TEACHER_A, "config": {"model": {"variant": "fixture-v2"}}}))
+
+    assert changed["summary"]["model_config"]["model.variant"] == "fixture-v2"
+    assert changed["first_gears"]["data_gear"]["config"] == {"model": {"variant": "fixture-v2"}}
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ({"id": TEACHER_A, "config": {"train": {"num_gpus": "two"}}}, "model/config/train/num_gpus"),
+        ({"candidates": [MODEL_A], "config": {"seed": 1}}, "model.config changes one model's configuration"),
+    ],
+)
+def test_a_model_config_change_must_fit_the_models_schema_and_name_one_model(harness, model, expected):
+    with pytest.raises(ValidationError) as refused:
+        PlanCompiler(harness.context).draft(task(model=model))
+
+    assert any(expected in issue for issue in _issues(refused)), _issues(refused)
+
+
 def test_a_named_binding_is_the_first_teacher(harness):
     value = task(model={"id": TEACHER_B})
 

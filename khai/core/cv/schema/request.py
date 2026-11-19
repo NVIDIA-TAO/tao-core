@@ -99,12 +99,15 @@ class Model(Document):
     orientation: Optional[Orientation] = None
     checkpoint: Optional[Text] = None
     variant: Optional[str] = None
+    config: Optional[Object] = None  # the user's changes to the ``id`` model's configuration
 
     @model_validator(mode="after")
     def _one_way_to_choose(self):
         """A ``model`` block gives ``id`` or ``candidates``, not both; ``ValueError`` otherwise."""
         if self.id is not None and self.candidates is not None:
             raise ValueError("give model.id or model.candidates, not both")
+        if self.config is not None and self.id is None:
+            raise ValueError("model.config changes one model's configuration: give model.id")
         return self
 
 

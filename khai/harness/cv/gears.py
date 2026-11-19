@@ -109,7 +109,16 @@ class Teachers:
         issues = render(self._selection.task_issues(task))
         if issues:
             return issues
-        return [f"model/{issue}" for issue in self.draft_issues(default_draft(self.first(task)), task)]
+        issues = self.draft_issues(self.first_draft(task), task)
+        return [f"model/{issue.removeprefix('data_gear/')}" for issue in issues]
+
+    def first_draft(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        """Attempt 1's draft: the first teacher, with the request's changes to its configuration."""
+        draft = default_draft(self.first(task))
+        config = task.get("model", {}).get(CONFIG_FIELD)
+        if config:
+            draft["data_gear"] = {CONFIG_FIELD: dict(config)}
+        return draft
 
     def draft_issues(self, draft: Any, task: Mapping[str, Any]) -> list[str]:
         """Every reason ``draft`` cannot be the teacher of ``task``, budget aside."""
