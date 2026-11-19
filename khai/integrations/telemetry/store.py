@@ -140,6 +140,28 @@ class SQLiteTelemetryStore:
             raise ValidationError("invalid_telemetry_batch", "Expected at most 1000 telemetry events")
         await self._call(lambda connection: self._insert(connection, batch, strict=True))
 
+    def model_usage(self, scope: AccessScope, plan_id: str, *, timeout: float = 10) -> dict[str, int]:
+        """``calls``, ``input_tokens`` and ``output_tokens`` of the ``llm.call`` events tagged with
+        ``plan_id`` (``ModelUsageReader``). Blocking, on the collector's own thread: call it off the
+        event loop."""
+        self._require_scope(scope)
+        with self._lock:
+            if self._closed:
+                raise ProviderError("telemetry_closed", "Telemetry collector is closed")
+        future: Future[Any] = Future()
+        query = (
+            "SELECT COUNT(*), COALESCE(SUM(json_extract(payload, '$.measurements.input_tokens')), 0),"
+            " COALESCE(SUM(json_extract(payload, '$.measurements.output_tokens')), 0) FROM events"
+            " WHERE user_id=? AND workspace_id=? AND event_name='llm.call' AND plan_id=?"
+        )
+        values = (scope.user_id, scope.workspace_id, plan_id)
+        self._queue.put_nowait(_Command(lambda c: c.execute(query, values).fetchone(), future))
+        try:
+            calls, inputs, outputs = future.result(timeout)
+        except TimeoutError as error:
+            raise ProviderError("telemetry_unavailable", "Telemetry persistence did not complete") from error
+        return {"calls": int(calls), "input_tokens": int(inputs), "output_tokens": int(outputs)}
+
     async def snapshot(self, scope: AccessScope) -> int:
         """Capture a scoped upper insertion cursor for stable exports/deletion."""
         self._require_scope(scope)

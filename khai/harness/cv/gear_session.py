@@ -1638,7 +1638,8 @@ class GearSessions:
         self._save(job_id, record)
         run = self._run_recovering(job_id, bound, spec)
         record = {**record, "run_id": run["id"]}
-        record["gpu_seconds"] = sum(job_usage(providers.work, run["id"]).values())
+        record["gpu_by_step"] = job_usage(providers.work, run["id"])
+        record["gpu_seconds"] = sum(record["gpu_by_step"].values())
         if run["status"] == RunState.AWAITING_REVIEW:
             return {
                 **record,

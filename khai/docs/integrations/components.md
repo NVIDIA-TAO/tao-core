@@ -51,7 +51,7 @@ Paths are relative to `khai/integrations/`. SQLite agent persistence, model/toke
 | `environment/setup.py` | EnvironmentInitializer: explicit setup actions after readiness assessment, then recheck. |
 | `preflight/probes.py` | Bounded NVIDIA driver/inventory and toolkit prerequisites; Docker readiness is composed by `compute/workers/docker.py`. Other preflight checks remain reserved. |
 | `data/transfer.py` | DataTransferAdapter: stage user-machine datasets onto execution targets; enforce configured byte limits. |
-| `telemetry/store.py` | Persistent SQLite diagnostics, scoped export/deletion, bounded queue and replay deduplication. |
+| `telemetry/store.py` | Persistent SQLite diagnostics, scoped export/deletion, bounded queue and replay deduplication. `model_usage(scope, plan_id)` (khai.core `ModelUsageReader`, blocking) totals the `llm.call` events tagged with a plan: calls, input and output tokens. |
 | `telemetry/resource_monitoring.py` | ResourceMonitoring: aggregate CPU/RAM/GPU/filesystem measurements while worker Projects are active; publish one summary per activity window. |
 | `telemetry/resources.py`, `telemetry/host_resources.py` | Bounded raw GPU and native host probes used by ResourceMonitoring; no event emission or background sampling of their own. |
 | `local.py` | Reserved LocalProviders composition surface expected by CV prototype. Not implemented or exportable yet. |
