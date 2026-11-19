@@ -10,11 +10,12 @@ keeps the step SUBMITTING with the error recorded on it (the outcome is uncertai
 reconciled on the next advance, never retried in a loop, so the plan's wall-time and GPU budgets
 bound the retries. The GPU time a
 backend charges for a finished job is recorded on its step, and a failed job's error with its code
-(``error_code``) when the backend gives one.
+(``error_code``) and details (``error_details``) when the backend gives them.
 
 A gear session backend may park its job on a decision (``DecidingPort``): the stage reports it
 (``pending_decision``) and passes the answer on (``answer_decision``); the job then continues. It
-may also report where its run is (``ProgressPort``: ``progress``) for the plan's status.
+may also report where its run is (``ProgressPort``: ``progress``) for the plan's status, and what it
+saved about a job (``evidence``) for a diagnosis.
 """
 
 from collections.abc import Mapping
@@ -48,10 +49,15 @@ class DecidingPort(Protocol):
 
 @runtime_checkable
 class ProgressPort(Protocol):
-    """A gear backend that reports where its session's run is (``cv/gear_session.py``)."""
+    """A gear backend that reports where its session's run is and what it saved about it
+    (``cv/gear_session.py``)."""
 
     def progress(self, job_id: str) -> Mapping[str, Any] | None:
         """The session's live progress (state, run steps, round, evaluations), or None."""
+
+    def evidence(self, job_id: str) -> Mapping[str, Any] | None:
+        """What the session saved, for a diagnosis (state, error and details, model files, failed
+        run steps), or None."""
 
 
 _FINAL_STEP_STATUS = {
@@ -134,6 +140,19 @@ class StageRunner:
                 if progress is not None:
                     return progress
         return None
+
+    def evidence(self, stage: Stage) -> list[dict[str, Any]]:
+        """What the stage's backend saved about each job the stage submitted (``ProgressPort``), with
+        the step and job id; none from a backend that keeps no such record (the scripted ones)."""
+        found = []
+        for record, _ in self._pairs(stage):
+            backend = self._backend(record)
+            if record.job is None or not isinstance(backend, ProgressPort):
+                continue
+            evidence = backend.evidence(record.job_id)
+            if evidence is not None:
+                found.append({"step": record.name, "job_id": record.job_id, **evidence})
+        return found
 
     def answer_decision(
         self, stage: Stage, step: str, answer: Mapping[str, Any], answered_by: str
@@ -229,6 +248,7 @@ class StageRunner:
                 status=_FINAL_STEP_STATUS[status.state],
                 error=status.error,
                 error_code=status.error_code,
+                error_details=status.error_details,
                 gpu_seconds=status.gpu_seconds,
             )
         )

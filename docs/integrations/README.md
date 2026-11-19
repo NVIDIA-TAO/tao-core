@@ -161,4 +161,4 @@ MR titles: `[KHAI-<id>][<type>] <title>` with an actual issue ID.
 
 ## Implementation guidance
 
-See [AGENTS.md](../../AGENTS.md), the [component map](components.md), and [implementation considerations](decisions.md).
+See [AGENTS.md](../../khai/AGENTS.md), the [component map](components.md), and [implementation considerations](decisions.md).

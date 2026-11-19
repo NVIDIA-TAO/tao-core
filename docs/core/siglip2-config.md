@@ -9,8 +9,8 @@ listed until it is enabled.
 
 | Model ID | Metadata | Configuration |
 | --- | --- | --- |
-| `siglip2` (not enabled) | [catalog entry](../../core/cv/config/models/siglip2/catalog.yaml) | [base configuration](../../core/cv/config/models/siglip2) |
-| `siglip2-pas` | [catalog entry](../../core/cv/config/models/siglip2_pas/catalog.yaml) | [PAS configuration](../../core/cv/config/models/siglip2_pas) |
+| `siglip2` (not enabled) | [catalog entry](../../khai/core/cv/config/models/siglip2/catalog.yaml) | [base configuration](../../khai/core/cv/config/models/siglip2) |
+| `siglip2-pas` | [catalog entry](../../khai/core/cv/config/models/siglip2_pas/catalog.yaml) | [PAS configuration](../../khai/core/cv/config/models/siglip2_pas) |
 
 `siglip2/default_config.py` defines typed experiment sections inherited from
 `common/common_config.py`. `siglip2_pas/default_config.py` inherits those sections

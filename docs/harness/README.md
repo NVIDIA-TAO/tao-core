@@ -83,7 +83,7 @@ The four packages (khai.core, khai.harness, khai.integrations, khai.apps) are on
 
 ## Try it
 
-[`examples/demo`](../../examples/demo/README.md) runs the CV loop with a two-binding site and scripted
+[`examples/demo`](../../khai/examples/demo/README.md) runs the CV loop with a two-binding site and scripted
 backends through the khai-cv actions (`run_action`), as a test or step by step from Python. For
 the production Data Gear, a config sets `"domain": "production"` and a `data_gear` section (`root`:
 the gear sessions' folder, `execution`: `{"images": {...}, "default_image": ..., "worker_id"?, "container_user"?, "shm_size"?,
@@ -105,7 +105,7 @@ MR titles: `[KHAI-<id>][<type>] <title>` with an actual issue ID.
 
 ## Implementation guidance
 
-See [AGENTS.md](../../AGENTS.md), the [component map](components.md), and [implementation considerations](decisions.md).
+See [AGENTS.md](../../khai/AGENTS.md), the [component map](components.md), and [implementation considerations](decisions.md).
 
 See the [tool registry](tool-registry.md) and [tool dispatcher and loop](tool-dispatcher.md) for tool bindings, failures and limits.
 

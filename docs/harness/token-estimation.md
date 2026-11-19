@@ -38,7 +38,7 @@ heuristics checked against public tokenizer data, not published universal consta
 
 ## Evidence and limits
 
-The [reproducible benchmark](../../benchmarks/token_estimation/README.md) compares
+The [reproducible benchmark](../../khai/benchmarks/token_estimation/README.md) compares
 pinned Qwen3, NVIDIA Nemotron Nano and Mistral tokenizers and their published chat
 templates. Synthetic English, Vietnamese, Chinese, Japanese, Arabic, code, JSON,
 numbers, short messages, random ASCII and emoji fixtures cover different input shapes.

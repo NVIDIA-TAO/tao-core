@@ -70,11 +70,20 @@ def test_a_newer_store_schema_is_rejected(tmp_path):
         LoopStore(path)
 
 
-# A schema 9 store, made from a current one: steps without their error code.
-_AS_SCHEMA_9 = """
+# A schema 10 store, made from a current one: steps without their error details.
+_AS_SCHEMA_10 = """
+ALTER TABLE steps DROP COLUMN error_details;
+PRAGMA user_version = 10;
+"""
+
+# A schema 9 store, made from a schema 10 one: steps without their error code.
+_AS_SCHEMA_9 = (
+    _AS_SCHEMA_10
+    + """
 ALTER TABLE steps DROP COLUMN error_code;
 PRAGMA user_version = 9;
 """
+)
 
 # A schema 8 store, made from a schema 9 one: no plan proposals.
 _AS_SCHEMA_8 = (
@@ -146,7 +155,7 @@ def test_a_schema_6_store_gets_plan_commands_idempotency_keys_and_decision_actio
     assert store.stored_response("o", "key-1").action == "start"
     assert store.revision("p", 2)["decision"] == {"action": "propose", "attempt": 2}
     version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
-    assert version == SCHEMA_VERSION == 10
+    assert version == SCHEMA_VERSION == 11
 
 
 def test_a_schema_7_store_counts_its_ended_stages_as_reported(tmp_path):
@@ -240,6 +249,39 @@ def test_a_schema_9_store_gains_the_steps_error_code_none_for_its_failed_steps(t
     (step,) = store.steps(stage)
     assert (step.status, step.error, step.error_code) == (StepStatus.FAILED, "boom", None)
     assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def test_a_failed_steps_error_details_are_kept_and_a_schema_10_store_gains_them(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    store = LoopStore(path)
+    stage = _stage_with_steps(store)
+    (step,) = store.steps(stage)
+    details = {"uri": "ngc://nvidia/tao/m:v1", "files": ["a.pth", "b.pth"], "remediation": "Name it"}
+    failed = replace(
+        step,
+        status=StepStatus.FAILED,
+        error="holds 2 files",
+        error_code="model_source_missing",
+        error_details=details,
+    )
+    with store.transaction():
+        store.update_step(failed)
+    assert store.steps(stage) == [failed]
+    with store.transaction():  # a schema 10 store's failed step
+        store.update_step(replace(failed, error_details=None))
+    store.close()
+    connection = sqlite3.connect(path)
+    connection.executescript(_AS_SCHEMA_10)
+    connection.close()
+
+    store = LoopStore(path)
+
+    (step,) = store.steps(stage)
+    assert (step.error_code, step.error_details) == ("model_source_missing", None)
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    with store.transaction():
+        store.update_step(failed)
+    assert store.steps(stage)[0].error_details == details
 
 
 def test_each_owner_keeps_one_proposal_the_next_replaces(tmp_path):

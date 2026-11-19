@@ -188,6 +188,7 @@ class StepRecord:
     error: str | None = None
     gpu_seconds: float = 0.0
     error_code: str | None = None  # a failed job's error code, when its backend gave one
+    error_details: Mapping[str, Any] | None = None  # that error's JSON details (evidence, remediation)
 
     @property
     def job_id(self) -> str:

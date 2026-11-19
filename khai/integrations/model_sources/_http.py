@@ -39,9 +39,29 @@ def checked(response: Any, uri: str) -> Any:
 
 
 def unavailable(uri: str, error: Exception) -> ProviderError:
-    """A transport failure as ``source_unavailable`` (its type only: messages may name hosts)."""
+    """A transport failure as ``source_unavailable``: its type in the message (the exception's own
+    message may quote a URL), and in its details the host of the request that failed (``host``: a
+    download's redirect target when that is where it failed) and what to check (``remediation``)."""
     message = f"Could not reach the source of {uri} ({type(error).__name__})"
-    return ProviderError(SOURCE_UNAVAILABLE, message, {"uri": uri})
+    details: dict[str, Any] = {"uri": uri}
+    host = _failed_host(error)
+    if host is not None:
+        details["host"] = host
+        details["remediation"] = (
+            f"Check that the gateway can reach {host}: under OpenShell, the sandbox policy's model_sources"
+            " rule must list it"
+        )
+    return ProviderError(SOURCE_UNAVAILABLE, message, details)
+
+
+def _failed_host(error: Exception) -> str | None:
+    """The host of the request an ``httpx`` error is about, when it carries one."""
+    try:
+        request = error.request  # type: ignore[attr-defined]  # httpx raises RuntimeError when unset
+    except (AttributeError, RuntimeError):
+        return None
+    host = getattr(getattr(request, "url", None), "host", None)
+    return host if isinstance(host, str) and host else None
 
 
 class HttpSource:

@@ -69,7 +69,7 @@ from khai.harness.cv.data_gear import DATA_GEAR_STEPS, DataGearSessions
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
 from khai.harness.cv.execution.model_gear import UnavailableModelGear
-from khai.harness.cv.gear_session import GearSite
+from khai.harness.cv.gear_session import SESSIONS_DIR, GearSite
 from khai.harness.cv.loop.service import DECISION_OVERDUE_SECONDS, CvService, ServicePorts
 from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.model_gear import MODEL_GEAR_STEPS, ModelGearSessions
@@ -313,10 +313,12 @@ def service_session(
     model_store: Any = None,
     telemetry: TelemetryRecorder | None = None,
     llm_endpoint: Mapping[str, str] | None = None,
+    log_dir: Path | None = None,
 ) -> Iterator[CvService]:
     """``owner``'s service over the configured store and backends, under an exclusive file lock
     (``compute`` and ``model_store``: the composition root's injected providers; ``llm_endpoint``:
-    the gateway's LLM endpoint, ``ENDPOINT_PARAMS``)."""
+    the gateway's LLM endpoint, ``ENDPOINT_PARAMS``; ``log_dir``: the gateway's log folder, which a
+    diagnosis searches)."""
     config.db.parent.mkdir(parents=True, exist_ok=True)
     with open(f"{config.db}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -333,6 +335,12 @@ def service_session(
                 stages=PRODUCTION_STAGES if config.domain == PRODUCTION_DOMAIN else STAGES,
                 decision_overdue_seconds=config.decision_overdue_seconds,
                 telemetry=telemetry,
+                log_dir=log_dir,
+                session_records=(
+                    config.data_gear_root / SESSIONS_DIR
+                    if config.domain == PRODUCTION_DOMAIN and config.data_gear_root is not None
+                    else None
+                ),
             )
             yield CvService(ports, config.workspace, owner)
         finally:

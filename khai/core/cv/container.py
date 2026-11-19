@@ -157,12 +157,15 @@ class JobState(Name):
 class JobStatus:
     """A Job's state; ``gpu_seconds`` is the GPU time the backend charged once the Job is terminal;
     ``error_code``: the stable code of a failed Job's ``error``, when the backend knows it (for a gear
-    session, ``ErrorCode.WORKER_PREFLIGHT_FAILED`` when its worker failed the preflight check)."""
+    session, ``ErrorCode.WORKER_PREFLIGHT_FAILED`` when its worker failed the preflight check);
+    ``error_details``: that error's JSON details, when it has any (the evidence it was raised with and,
+    under ``remediation``, what fixes it)."""
 
     state: JobState
     error: Optional[str] = None
     gpu_seconds: float = 0.0
     error_code: Optional[str] = None
+    error_details: Optional[Mapping[str, Any]] = None
 
 
 class ExecutionPort(Protocol):

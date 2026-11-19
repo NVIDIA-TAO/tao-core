@@ -189,6 +189,49 @@ def test_each_action_of_a_role_is_its_own_tool(config):
     assert "# Agent: CV agent" in khai_cv_instructions(CV_AGENT_ROLE)
 
 
+def test_intake_and_the_plan_supervisor_read_the_evidence_of_a_failure_read_only(config):
+    registry = ToolRegistry(khai_cv_bindings(_settings(config)))
+    diagnosis = {"diagnose", "plan_history", "read_file", "search_logs"}
+    for role in (INTAKE_ROLE, PLAN_SUPERVISOR_ROLE):
+        bindings = {binding.ref.name: binding for binding in registry.select(khai_cv_tool_refs(role))}
+        assert diagnosis <= set(bindings)
+        assert {bindings[name].effect for name in diagnosis} == {ToolEffect.READ_ONLY}
+        assert "call `diagnose` with the `plan_id`" in khai_cv_instructions(role)
+    assert not diagnosis & {ref.name for ref in khai_cv_tool_refs(CV_AGENT_ROLE)}
+
+
+def test_the_diagnosis_actions_read_only_their_owners_plans(config, tmp_path):
+    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})["plan_id"]
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    line = f"2026-11-19 08:00:00,000 INFO actions action.run plan_id={plan_id}"
+    (logs / "20261119T080000Z.log").write_text(f"{line}\n2026-11-19 08:00:01,000 INFO actions other\n")
+    report = tmp_path / "state" / "work" / plan_id / "delivery" / "report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("# Report\n")
+    spec = tmp_path / "models" / "ngc" / "nvidia" / "tao" / "m" / "v1" / "experiment.yaml"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("model_name: clip\n")
+
+    found = run_action(config, "s1", "diagnose", {"plan_id": plan_id})
+    facts = (found["plan_id"], found["status"], found["attempt"], found["stages"])
+    assert facts == (plan_id, "queued", None, [])
+    assert run_action(config, "s1", "plan-history", {"plan_id": plan_id})["attempts"] == []
+    assert run_action(config, "s1", "search-logs", {}, log_dir=logs)["lines"] == [line]
+    assert run_action(config, "s1", "read-file", {"path": str(report)})["lines"] == ["# Report"]
+    # The models store is the site's: any conversation reads its text files.
+    assert run_action(config, "s2", "read-file", {"path": str(spec)})["lines"] == ["model_name: clip"]
+    for name, values in (
+        ("diagnose", {"plan_id": plan_id}),
+        ("plan-history", {"plan_id": plan_id}),
+        ("search-logs", {"plan_id": plan_id}),
+        ("read-file", {"path": str(report)}),
+    ):
+        with pytest.raises(NotFoundError):
+            run_action(config, "s2", name, values, log_dir=logs)
+    assert run_action(config, "s2", "search-logs", {}, log_dir=logs)["lines"] == []
+
+
 @pytest.mark.parametrize("agent", [INTAKE, CV_AGENT, PLAN_SUPERVISOR, GEAR_AGENT])
 def test_each_agent_has_packaged_instructions_without_skill_front_matter(agent):
     text = agent_instructions(agent)
@@ -353,12 +396,16 @@ def test_the_intake_plan_command_tool_posts_a_plan_command(config):
     assert [ref.name for ref in khai_cv_tool_refs(INTAKE_ROLE)] == [
         "attempt",
         "catalog",
+        "diagnose",
         "plan",
         "plan_approve",
         "plan_command",
+        "plan_history",
         "plan_proposal",
         "plan_resume",
+        "read_file",
         "runs",
+        "search_logs",
         "status",
     ]
     assert posted.ok and context.posted_command

@@ -168,7 +168,8 @@ class WeightSources(Document):
 
 
 class CheckpointSource(Document):
-    """A model's starting checkpoint: a source and, when it holds several files, the checkpoint's."""
+    """A model's starting checkpoint: a source and, when it holds several files but not exactly one
+    ``.pth``, the checkpoint's."""
 
     source: SourceUri
     file: Optional[Text] = None

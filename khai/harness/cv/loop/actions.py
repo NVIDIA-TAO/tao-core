@@ -23,7 +23,7 @@ from typing import Any
 from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.cv.loop.records import CommandKind
-from khai.harness.cv.loop.service import REPORT_EVENTS, CvService
+from khai.harness.cv.loop.service import DEFAULT_LOG_LINES, MAX_LOG_LINES, REPORT_EVENTS, CvService
 from khai.harness.cv.loop.session import SessionConfig, service_session
 from khai.harness.logs import elapsed_ms, log_event
 
@@ -260,6 +260,62 @@ ACTIONS: dict[str, Action] = {
         lambda service, v: service.attempt_result(v["plan_id"], v["number"]),
         True,
     ),
+    "diagnose": Action(
+        "Show the evidence of a plan's failure: one attempt's stages and steps with each error, its code"
+        " and details (their remediation says what fixes it), what its gear sessions saved (the model"
+        " files they downloaded, their run's failed steps) and their last gateway log lines. Reads"
+        " only; secrets are masked.",
+        (PLAN, Param("attempt", "The attempt number (default: the latest)", Kind.INTEGER, required=False)),
+        lambda service, v: service.diagnose(v["plan_id"], v.get("attempt")),
+        False,  # reads only what was saved: running stages are not advanced around it
+    ),
+    "plan-history": Action(
+        "Show the plan store's record of a plan: every attempt with its stages and steps (errors, codes,"
+        " details) and every plan command with its handling. Secrets are masked.",
+        (PLAN,),
+        lambda service, v: service.plan_history(v["plan_id"]),
+        False,
+    ),
+    "read-file": Action(
+        "Read a text file of this conversation's plan folders, its gear session records or the models"
+        " store (a release's file listing, a model's training spec) by its absolute path, a page of lines"
+        " at a time. Secrets are masked.",
+        (
+            Param("path", "The file's absolute path, as a tool result named it"),
+            Param(
+                "start",
+                "The first line to read (default 1; a result's next_start continues)",
+                Kind.INTEGER,
+                required=False,
+            ),
+        ),
+        lambda service, v: service.read_file(v["path"], v.get("start", 1)),
+        False,
+    ),
+    "search-logs": Action(
+        "Find the gateway log's latest lines about this conversation's plans, with their tracebacks."
+        " Secrets are masked.",
+        (
+            Param("text", "Text the lines contain (any case)", required=False),
+            Param("plan_id", "Only this plan's lines", required=False),
+            Param(
+                "since",
+                "From this log time: YYYY-MM-DD, YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS",
+                required=False,
+            ),
+            Param("until", "Up to this log time, in the same form", required=False),
+            Param(
+                "last",
+                f"How many lines (default {DEFAULT_LOG_LINES}, at most {MAX_LOG_LINES})",
+                Kind.INTEGER,
+                required=False,
+            ),
+        ),
+        lambda service, v: service.search_logs(
+            v.get("text"), v.get("plan_id"), v.get("since"), v.get("until"), v.get("last")
+        ),
+        False,
+    ),
     "revision-validate": Action(
         "Check a gears draft for the next revision.",
         (PLAN, Param("gears", "The gears draft", Kind.JSON)),
@@ -319,11 +375,13 @@ def run_action(
     base: Path | None = None,
     telemetry: TelemetryRecorder | None = None,
     llm_endpoint: Mapping[str, str] | None = None,
+    log_dir: Path | None = None,
 ) -> Any:
     """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
     ``model_store``: the composition root's injected providers; ``base``: the folder the config's
     relative paths resolve against, default the config file's own; ``llm_endpoint``: the gateway's
-    LLM endpoint, ``session.ENDPOINT_PARAMS``, which the methods that call one default to).
+    LLM endpoint, ``session.ENDPOINT_PARAMS``, which the methods that call one default to;
+    ``log_dir``: the gateway's log folder, which ``diagnose`` and ``search-logs`` read).
 
     Blocks while another action holds the loop lock. Returns the action's result; raises its
     error (``KhaiError``), ``unknown_action`` for a name that is not an action. Each run is logged
@@ -361,6 +419,7 @@ def run_action(
                 model_store=model_store,
                 telemetry=telemetry,
                 llm_endpoint=llm_endpoint,
+                log_dir=log_dir,
             )
         except KhaiError as error:
             log_event(

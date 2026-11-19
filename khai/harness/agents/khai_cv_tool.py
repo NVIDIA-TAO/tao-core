@@ -5,10 +5,10 @@
 
 Roles: the CV agent proposes plans; Intake creates the proposed plan once the user approves it,
 resumes a plan its worker's preflight check failed once the user fixed the worker, reads a plan's
-state, posts the user's commands about a plan (plan commands) and lists the site's models to
-answer the user's questions about them; the plan
-supervisor judges each gear stage of an executing plan, decides the next step, and replaces or
-stops a plan when the user commands it.
+state and the evidence of its failures (``DIAGNOSIS_ACTIONS``), posts the user's commands about a
+plan (plan commands) and lists the site's models to answer the user's questions about them; the plan
+supervisor judges each gear stage of an executing plan (reading the same evidence of a failure),
+decides the next step, and replaces or stops a plan when the user commands it.
 
 Each tool is an action of ``cv/loop/actions.py``, registered in the shared ``ToolRegistry``
 (``khai_cv_bindings``) and run by the ``ToolDispatcher``: its name is the action's with ``_`` for
@@ -83,10 +83,27 @@ RESUME_ACTION = "plan-resume"
 PROPOSAL_ACTION = "plan-proposal"
 CATALOG_ACTION = "catalog"
 READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
+# What explains a failure: a plan attempt's evidence, the plan store's record, the text files and the
+# gateway log lines of the conversation's plans (each scoped to them, secrets masked).
+DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-logs"})
 # The actions that change nothing, bound as read-only tools: a failed call is never an unknown
 # outcome to reconcile.
-READ_ONLY_ACTIONS = READ_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
+READ_ONLY_ACTIONS = READ_ACTIONS | DIAGNOSIS_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
 APPROVAL_PENDING = "approval_pending"
+DIAGNOSIS_RULES = (
+    "- When a plan, a stage or a step failed, call `diagnose` with the `plan_id` (and the `attempt`)"
+    " before you explain it. It returns each failed step's `error`, `error_code` and `error_details`"
+    " (their `remediation` says what fixes it), what the gear sessions saved (the model files they"
+    " downloaded, their run's failed steps) and their last gateway log lines. Explain the cause and"
+    " the fix from what it returned: name the exact file, setting or host it shows, and say so when"
+    " the evidence does not show the cause.\n"
+    "- To look further: `read_file` reads a text file a result named by its absolute path (this"
+    " conversation's plan folders, gear session records, the models store's files), a page of"
+    " lines at a time (`start`, `next_start`); `search_logs` finds the gateway log lines about this"
+    " conversation's plans (`text`, `plan_id`, `since`, `until`); `plan_history` lists every attempt,"
+    " stage and step of a plan with their errors, and its plan commands. They read nothing else, and"
+    " secrets come back masked.\n"
+)
 
 # The CV agent proposes plans; it never creates one (only the user's approval does).
 CV_AGENT_ROLE = KhaiCvRole(
@@ -96,15 +113,19 @@ CV_AGENT_ROLE = KhaiCvRole(
 )
 PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     actions=READ_ACTIONS
+    | DIAGNOSIS_ACTIONS
     | {"catalog", "model", "task-draft", "revision-validate", "propose", "model-gear", "finish"}
     | {"replan", "stop"},
     instructions=PLAN_SUPERVISOR,
+    rules=DIAGNOSIS_RULES,
 )
 # Intake: creates the proposed plan the user approved, resumes a plan that failed its worker's
-# preflight check once the user fixed the worker, reads a plan's state, posts the user's commands
-# about a plan and lists the site's models for the user's questions about them; never changes a plan.
+# preflight check once the user fixed the worker, reads a plan's state, explains a failure from its
+# evidence, posts the user's commands about a plan and lists the site's models for the user's
+# questions about them; never changes a plan.
 INTAKE_ROLE = KhaiCvRole(
     actions=READ_ACTIONS
+    | DIAGNOSIS_ACTIONS
     | {CATALOG_ACTION, PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION, RESUME_ACTION},
     rules=(
         "- `plan_proposal` shows the plan proposal waiting for the user's approval. Only when the"
@@ -126,7 +147,8 @@ INTAKE_ROLE = KhaiCvRole(
         "- `catalog` lists every model of the site (`models`: each one's `id`, `name`, `model`,"
         " `task_profiles` and `metrics`). When the user asks which models there are, how many, or"
         " whether one is supported, call it and answer from its result only.\n"
-    ),
+    )
+    + DIAGNOSIS_RULES,
 )
 
 
@@ -143,11 +165,13 @@ class KhaiCvToolSettings:
     ``model_store`` are the composition root's injected providers, not settings. ``llm_endpoint`` is the
     gateway's own LLM endpoint as the params a method that calls one takes (``model``, ``base_url``,
     ``api_key_env``; ``cv.loop.session.ENDPOINT_PARAMS``): those methods default to it, and their gear
-    Jobs get its API key as a credential. None: they keep the CV defaults' endpoint.
+    Jobs get its API key as a credential. None: they keep the CV defaults' endpoint. ``log_dir``
+    (absolute) is the gateway's log folder, which ``diagnose`` and ``search_logs`` read; None: no log.
     """
 
     config_path: Path
     work_dir: Path | None = None
+    log_dir: Path | None = None
     max_tool_rounds: int = DEFAULT_CV_MAX_TOOL_ROUNDS
     max_tool_calls: int = DEFAULT_CV_MAX_TOOL_CALLS
     tool_timeout_seconds: float = DEFAULT_CV_TOOL_TIMEOUT_SECONDS
@@ -160,8 +184,10 @@ class KhaiCvToolSettings:
     llm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
-        if self.work_dir is not None and not Path(self.work_dir).is_absolute():
-            raise ValidationError("invalid_cv_setting", "work_dir must be an absolute path")
+        for name in ("work_dir", "log_dir"):
+            value = getattr(self, name)
+            if value is not None and not Path(value).is_absolute():
+                raise ValidationError("invalid_cv_setting", f"{name} must be an absolute path")
         for name in ("max_tool_rounds", "max_tool_calls"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
@@ -287,6 +313,7 @@ async def run_action_async(
         "base": settings.work_dir,
         "telemetry": settings.telemetry,
         "llm_endpoint": settings.llm_endpoint,
+        "log_dir": settings.log_dir,
     }
     return await asyncio.to_thread(run_action, settings.config_path, owner, action, values, **providers)
 
