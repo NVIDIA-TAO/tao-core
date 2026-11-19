@@ -12,7 +12,7 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
 | `schema/` | every CV document as a pydantic model (request, experiment definition, workflow, plan revision / run spec, step graph, run events, reports, decisions, pack and job formats, components, experience-memory records and recall queries, gear sessions); `SCHEMAS` names the published ones |
 | `vocab.py` | every closed set of CV names as enums (roles, branches, run / execution states, stop reasons, events, operations, ...) |
 | `kpi.py` | the metric and KPI convention (objectives, guards, met / better) |
-| `catalog/` | task profiles as YAML plus `reader.py`, the one catalog reader (model manifests from the declared packages, task profiles); [layout and APIs](../../../docs/cv-configuration.md) |
+| `catalog/` | task profiles as YAML plus `reader.py`, the one catalog reader (model manifests from the declared packages, task profiles); [layout and APIs](../../../docs/core/cv-configuration.md) |
 | `config/` | `spec.py` the declarations (`BUILT_IN`: khai's own models; no gear repository's `khai.config` entry point is read), `models/` one package per model, as in tao-pytorch (`siglip2_pas`, the one `BUILT_IN` enables, and `siglip2`, the sections it extends) and `loader.py` recipe/default/override resolution over the enabled folders, `common/` their building blocks |
 | `workflows/` | predefined workflows under one folder per gear (`common/` shared), the step catalog (`steps/<gear>.yaml`) and their shared validation |
 | `defaults.py` | shared deployment defaults for host and worker callers (`planner.workflows`, per-gear budget splits, limits) |

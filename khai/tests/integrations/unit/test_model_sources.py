@@ -113,6 +113,26 @@ def test_an_unknown_repo_and_a_failing_hub_are_reported():
     assert error(lambda: down.resolve("hf://org/repo@main")).code == "source_unavailable"
 
 
+def test_a_download_refused_at_its_redirect_target_names_that_host(tmp_path):
+    """The Hub redirects a file to its CDN; a sandbox that does not allow the CDN refuses the
+    connection. The error names the CDN host (never the signed query) and what to check."""
+
+    def hub_then_blocked_cdn(request):
+        if request.url.host == "cdn.example.hf.co":
+            raise httpx.ConnectError("refused by the sandbox", request=request)
+        if request.url.path.endswith(f"/resolve/{COMMIT}/config.json"):
+            return httpx.Response(302, headers={"location": "https://cdn.example.hf.co/blob?Signature=s3cret"})
+        return hub(request)
+
+    source = HuggingFaceSource(client=client(hub_then_blocked_cdn))
+    release = source.resolve("hf://google/siglip@main")
+    failed = error(lambda: source.fetch(release, release.files[0], tmp_path / "config.json", lambda _: None))
+    assert failed.code == "source_unavailable"
+    assert failed.detail["host"] == "cdn.example.hf.co"
+    assert "cdn.example.hf.co" in failed.detail["remediation"]
+    assert "s3cret" not in str(failed.info.to_dict())
+
+
 def ngc_stub(bearer):
     """A stub of NGC: the auth service (a legacy key's token), then a team model's file listing and
     download, which take ``bearer``."""

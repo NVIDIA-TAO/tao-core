@@ -128,6 +128,45 @@ def test_the_checkpoint_file_of_a_release(tmp_path):
         release.file("missing")
 
 
+def test_without_a_named_file_the_checkpoint_is_the_only_pth_file(tmp_path):
+    files = {"experiment.yaml": b"spec", "siglip_v2.pth": b"w", "labels/classes.txt": b"c"}
+    release = ensure(tmp_path / "beside_its_spec", FakeSource(files))
+    assert release.file(None) == release.folder / "siglip_v2.pth"
+    single = ensure(tmp_path / "single", FakeSource({"model.safetensors": b"w"}))
+    assert single.file(None) == single.folder / "model.safetensors"  # an only file, whatever its name
+
+
+def test_several_pth_files_need_the_catalog_to_name_the_checkpoint(tmp_path):
+    release = ensure(tmp_path, FakeSource({"best.pth": b"1", "last.pth": b"2", "experiment.yaml": b"3"}))
+    with pytest.raises(ValidationError) as raised:
+        release.file(None)
+    assert raised.value.code == "model_source_missing"
+    assert "holds 3 files, 2 of them .pth" in raised.value.message
+    # The error carries the evidence a diagnosis shows: the release's files and what fixes it.
+    details = raised.value.info.details
+    assert sorted(details["files"]) == ["best.pth", "experiment.yaml", "last.pth"]
+    assert details["file_count"] == 3
+    assert "sources.checkpoint.file" in details["remediation"]
+    assert release.file("best.pth") == release.folder / "best.pth"
+    with pytest.raises(ValidationError) as missing:
+        release.file("final.pth")
+    assert missing.value.info.details["file_count"] == 3
+
+
+def test_a_held_release_is_found_without_asking_its_source(tmp_path):
+    stored = ensure(tmp_path, FakeSource({"model.pth": b"w"}))
+
+    class Unreachable:
+        def resolve(self, uri):
+            raise AssertionError("held must not ask the source")
+
+    store = ModelFiles(tmp_path, {"hf": Unreachable()})
+    held = store.held(URI)
+    assert (held.pinned, held.folder, held.files) == (COMMIT, stored.folder, stored.files)
+    assert store.held("hf://google/other@main") is None  # never downloaded
+
+
+
 def test_release_folders_follow_the_source_names():
     for uri, pinned, folder in [
         ("ngc://nvidia/tao/siglip2_pas:v2.0", "v2.0", "ngc/nvidia/tao/siglip2_pas/v2.0"),

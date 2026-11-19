@@ -603,6 +603,196 @@ def test_a_job_failing_with_another_code_waits_for_the_plan_supervisor(tmp_path)
     assert (status["status"], status["next"]) == ("awaiting_decision", "decide")
 
 
+class _FailsWithEvidence(_PreflightFails):
+    """A gear backend whose Job fails with its error's details and that keeps what a diagnosis reads
+    about it, as a gear session does (``progress`` and ``evidence``)."""
+
+    DETAILS = {
+        "uri": "ngc://nvidia/tao/teacher:trainable_v1",
+        "files": ["best.pth", "experiment.yaml", "last.pth"],
+        "file_count": 3,
+        "remediation": "Name the checkpoint among the release's files (sources.checkpoint.file)",
+    }
+
+    def __init__(self):
+        super().__init__("model_source_missing")
+
+    def status(self, job_id):
+        status = super().status(job_id)
+        return replace(status, error_details=self.DETAILS) if status.state is JobState.FAILED else status
+
+    def progress(self, job_id):
+        return None
+
+    def evidence(self, job_id):
+        models = [{"uri": self.DETAILS["uri"], "held": True}]
+        return {"state": "failed", "error_code": self.code, "models": models}
+
+
+def _gateway_log(folder, *lines):
+    folder.mkdir(exist_ok=True)
+    (folder / "20261119T080000Z.log").write_text("".join(f"{line}\n" for line in lines))
+    return folder
+
+
+def test_a_failed_steps_error_details_reach_attempt_and_the_diagnosis_with_its_log(tmp_path):
+    job = "plan-1.1.data.baseline"
+    logs = _gateway_log(
+        tmp_path / "logs",
+        f"2026-11-19 08:19:19,477 INFO httpx [khai-gear-{job}] HTTP Request: GET"
+        ' https://xfiles.example/blob?Signature=s3cret&ssec-key=k3y "HTTP/1.1 302 Found"',
+        f"2026-11-19 08:21:05,246 INFO khai.harness.cv.gear_session [khai-gear-{job}] gear.session"
+        " state=failed error_code=model_source_missing",
+        "2026-11-19 08:21:06,000 INFO khai.harness.cv.gear_session [khai-gear-plan-9.1.data.baseline]"
+        " gear.session state=failed",
+    )
+    harness = Harness(tmp_path)
+    harness.reopen(_FailsWithEvidence(), log_dir=logs)
+    plan_id = harness.create()
+    harness.reconcile_until_decision(plan_id)
+
+    (step, *_) = harness.service.attempt_result(plan_id, 1)["stages"][0]["steps"]
+    assert (step["error_code"], step["error_details"]) == ("model_source_missing", _FailsWithEvidence.DETAILS)
+    found = harness.service.diagnose(plan_id)
+    assert (found["plan_id"], found["attempt"], found["status"]) == (plan_id, 1, "awaiting_decision")
+    (stage,) = found["stages"]
+    assert stage["steps"][0]["error_details"]["files"] == ["best.pth", "experiment.yaml", "last.pth"]
+    (session,) = stage["sessions"]
+    facts = (session["step"], session["job_id"], session["error_code"])
+    assert facts == ("baseline", job, "model_source_missing")
+    assert session["models"] == [{"uri": "ngc://nvidia/tao/teacher:trainable_v1", "held": True}]
+    assert len(session["log"]) == 2  # this gear's lines only, oldest first
+    first = session["log"][0]
+    assert "302 Found" in first and "s3cret" not in first and "k3y" not in first
+    assert harness.service.diagnose(plan_id, 1) == found
+    with pytest.raises(NotFoundError):
+        harness.service.diagnose(plan_id, 2)
+
+
+def test_a_plan_without_attempts_has_nothing_to_diagnose(harness):
+    plan_id = harness.create_queued()
+    assert harness.service.diagnose(plan_id) == {
+        "plan_id": plan_id,
+        "status": "queued",
+        "reason": harness.service.status(plan_id)["reason"],
+        "attempt": None,
+        "stages": [],
+    }
+
+
+def _two_owners(tmp_path, **ports):
+    """A harness whose default owner has plan-1 and another owner plan-2, reopened as the default owner."""
+    harness = Harness(tmp_path)
+    harness.reopen(ScriptedExecution(SCENARIO, TASK_PROFILES), owner="someone-else", **ports)
+    assert harness.create() == "plan-1"
+    harness.reopen(ScriptedExecution(SCENARIO, TASK_PROFILES), **ports)
+    assert harness.create() == "plan-2"
+    return harness
+
+
+def test_read_file_reads_only_this_owners_plan_files_and_session_records_masked_and_paged(tmp_path):
+    records = tmp_path / "gears" / "sessions"
+    harness = _two_owners(tmp_path, session_records=records)
+    service = harness.service  # owns plan-2; plan-1 is someone else's
+    mine = tmp_path / "work" / "plan-2" / "delivery" / "report.md"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("".join(f"line {number}\n" for number in range(1, 451)) + "api_key=abc123 https://h/x?sig=1\n")
+    theirs = tmp_path / "work" / "plan-1" / "report.md"
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text("not yours\n")
+    (records / "data_gear").mkdir(parents=True)
+    record = records / "data_gear" / "plan-2.1.data.data_gear.json"
+    record.write_text('{"state": "failed", "error_code": "model_source_missing"}\n')
+    (records / "data_gear" / "plan-1.1.data.data_gear.json").write_text("{}\n")
+    (records / "data_gear" / "plan-2.1.data.data_gear.lock").write_text("")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret\n")
+    (mine.parent / "escape.txt").symlink_to(outside)
+    (mine.parent / "weights.pth").write_bytes(b"PK\x03\x04\x00\x00binary")
+
+    first = service.read_file(str(mine))
+    assert (len(first["lines"]), first["lines"][0], first["next_start"]) == (400, "line 1", 401)
+    rest = service.read_file(str(mine), first["next_start"])
+    assert (rest["lines"][0], rest["lines"][-1], rest["next_start"]) == (
+        "line 401",
+        "api_key=[redacted] https://h/x?[redacted]",
+        None,
+    )
+    (saved,) = service.read_file(str(record))["lines"]
+    assert saved == '{"state": "failed", "error_code": "model_source_missing"}'
+    refused = [
+        theirs,
+        records / "data_gear" / "plan-1.1.data.data_gear.json",
+        records / "data_gear" / "plan-2.1.data.data_gear.lock",
+        outside,
+        mine.parent / "escape.txt",
+        tmp_path / "work" / "plan-2" / "missing.txt",
+    ]
+    for path in refused:
+        with pytest.raises(NotFoundError) as unknown:
+            service.read_file(str(path))
+        assert unknown.value.code == "unknown_file", path
+    with pytest.raises(NotFoundError):
+        service.read_file("work/plan-2/delivery/report.md")  # only absolute paths
+    with pytest.raises(ValidationError) as binary:
+        service.read_file(str(mine.parent / "weights.pth"))
+    assert binary.value.code == "binary_file"
+
+
+def test_search_logs_finds_only_this_owners_plan_lines_masked_with_their_tracebacks(tmp_path):
+    logs = _gateway_log(
+        tmp_path / "logs",
+        "2026-11-19 08:00:00,000 INFO gear [khai-gear-plan-2.1.data.data_gear] gear.session_started",
+        "2026-11-19 08:05:00,000 ERROR gear [khai-gear-plan-2.1.data.data_gear] failed token=abc",
+        "Traceback (most recent call last):",
+        '  File "x.py", line 1, in <module>',
+        "2026-11-19 08:06:00,000 INFO gear [khai-gear-plan-1.1.data.data_gear] someone else's plan",
+        "2026-11-19 08:07:00,000 INFO gear [khai-gear-plan-21.1.data.data_gear] a longer id than ours",
+        "2026-11-19 09:00:00,000 INFO actions action.run plan_id=plan-2 https://h/x?sig=1",
+    )
+    service = _two_owners(tmp_path, log_dir=logs).service
+
+    found = service.search_logs()
+    assert found["log_dir"] == str(logs)
+    assert found["lines"] == [
+        "2026-11-19 08:00:00,000 INFO gear [khai-gear-plan-2.1.data.data_gear] gear.session_started",
+        "2026-11-19 08:05:00,000 ERROR gear [khai-gear-plan-2.1.data.data_gear] failed token=[redacted]",
+        "Traceback (most recent call last):",
+        '  File "x.py", line 1, in <module>',
+        "2026-11-19 09:00:00,000 INFO actions action.run plan_id=plan-2 https://h/x?[redacted]",
+    ]
+    assert service.search_logs(text="error")["lines"][0].startswith("2026-11-19 08:05:00,000 ERROR")
+    assert len(service.search_logs(text="error")["lines"]) == 3  # with its traceback
+    assert service.search_logs(since="2026-11-19 08:30")["lines"] == [found["lines"][-1]]
+    assert service.search_logs(until="2026-11-19 08:01")["lines"] == [found["lines"][0]]
+    assert service.search_logs(last=1)["lines"] == [found["lines"][-1]]
+    assert service.search_logs(plan_id="plan-2")["lines"] == found["lines"]
+    with pytest.raises(NotFoundError):
+        service.search_logs(plan_id="plan-1")  # another owner's plan
+    with pytest.raises(ValidationError):
+        service.search_logs(since="yesterday")
+    assert harness_without_logs(tmp_path).search_logs() == {"log_dir": None, "lines": []}
+
+
+def harness_without_logs(tmp_path):
+    (tmp_path / "other").mkdir()
+    return Harness(tmp_path / "other").service
+
+
+def test_plan_history_lists_every_attempt_and_plan_command(tmp_path):
+    harness = Harness(tmp_path)
+    plan_id = harness.create()
+    harness.reconcile_until_decision(plan_id)
+    harness.service.post_command("k1", plan_id, {"kind": "stop", "text": "wrong data"})
+
+    history = harness.service.plan_history(plan_id)
+
+    assert [attempt["attempt"] for attempt in history["attempts"]] == [1]
+    assert history["attempts"][0]["stages"][0]["stage"] == "data"
+    (command,) = history["commands"]
+    assert (command["kind"], command["text"], command["handled_at"]) == ("stop", "wrong data", None)
+
+
 def test_an_ended_plan_reports_its_end_not_its_stages(harness):
     plan_id = harness.create()
     status = harness.reconcile_until_decision(plan_id)

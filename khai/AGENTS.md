@@ -2,14 +2,16 @@
 
 KHAI lives in this `khai/` folder of the tao-khai repository (TAO Core). The folder is one Python distribution,
 `khai`, and it is also the import package `khai`, which holds four packages. KHAI and the TAO code
-elsewhere in this repository are independent: neither imports the other.
+elsewhere in this repository are independent: neither imports the other. KHAI's documentation is at
+the repository root: `../README.md` (deployment, architecture, reference) and `../docs/` (one folder
+per package); `README.md` here is the distribution's short readme.
 
 | Package | Folder | Tests | Docs |
 |---|---|---|---|
-| `khai.core` | `core/` | `tests/core/` | `docs/core/` |
-| `khai.harness` | `harness/` | `tests/harness/` | `docs/harness/` |
-| `khai.integrations` | `integrations/` | `tests/integrations/` | `docs/integrations/` |
-| `khai.apps` | `apps/` | `tests/apps/` | `docs/apps/`, `README.md` |
+| `khai.core` | `core/` | `tests/core/` | `../docs/core/` |
+| `khai.harness` | `harness/` | `tests/harness/` | `../docs/harness/` |
+| `khai.integrations` | `integrations/` | `tests/integrations/` | `../docs/integrations/` |
+| `khai.apps` | `apps/` | `tests/apps/` | `../docs/apps/`, `../README.md` |
 
 The CV operation package (formerly `khai.cv`: `khai-op` and the GPU operation image) is no longer in
 this folder; it is moving to the TAO repositories. The rules below still set its boundaries.
@@ -35,7 +37,7 @@ Own concrete model providers, state/session/memory/knowledge stores, credentials
 ## Working with the codebase
 
 - The user's task determines what to implement. Read the relevant code, tests and local component map; ask about material contract ambiguities rather than inventing requirements.
-- Update the package's documentation (`docs/<package>/`) when paths or public contracts change. Document actual behavior and limitations; never add successful no-op implementations to satisfy imports or tests.
+- Update the package's documentation (`../docs/<package>/`, at the repository root) when paths or public contracts change. Document actual behavior and limitations; never add successful no-op implementations to satisfy imports or tests.
 - Keep imports free of I/O, process startup and optional GPU/provider initialization. Use explicit configuration and dependency injection.
 
 ## Architecture and data boundaries
@@ -93,6 +95,6 @@ Own concrete model providers, state/session/memory/knowledge stores, credentials
 
 ## Module placement
 
-See each package's [components](docs/) map (`docs/<package>/components.md`) and implementation considerations (`docs/<package>/decisions.md`) for navigation. If an older map conflicts with the responsibilities above, follow these package boundaries and reconcile the affected guidance when touching that component.
+See each package's [components](../docs/) map (`../docs/<package>/components.md`) and implementation considerations (`../docs/<package>/decisions.md`) for navigation. If an older map conflicts with the responsibilities above, follow these package boundaries and reconcile the affected guidance when touching that component.
 
 - khai.harness: keep generic runtime/context/tool/session mechanisms distinct from host-side CV catalog, planning, runner, adapters, policies, recipes, results and Model Gear domain modules. Agent-role definitions belong under `harness/agents/`; the generic tool registry, dispatcher and tool loop are in `harness/tools/`; the context builder is in `harness/context/`; the generic plan threads (`harness/planning/`, `harness/projects/`) know plans only through the PlanBackend and PlanAgent ports, and CV implements them in `harness/cv/loop/`. Inspect the current source layout before creating modules; proposed domain paths are not evidence that a component already exists.

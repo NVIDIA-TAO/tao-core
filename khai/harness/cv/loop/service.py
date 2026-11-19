@@ -52,9 +52,11 @@ import hashlib
 import json
 import logging
 import math
+import re
 import shutil
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -93,6 +95,8 @@ from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
 from khai.harness.cv.runner.mining import mining_method
+from khai.harness.cv.runner.operations import mask_secrets
+from khai.harness.cv.runner.report import round_table
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
@@ -113,6 +117,19 @@ from khai.harness.runs.supervisor import (
 )
 
 QUEUED_REASON = "waiting for the plan executor"
+# The diagnosis reads' bounds (``diagnose``, ``read_file``, ``search_logs``).
+READ_LINES, READ_BYTES = 400, 64 * 1024  # most lines and bytes one read_file call returns
+READ_LINE_BYTES = 4096  # a longer line comes back in pieces
+READ_SCAN_BYTES = 64 * 1024 * 1024  # most bytes read_file passes over to reach its start line
+TEXT_PROBE_BYTES = 8192  # a file with a NUL byte in its first bytes is binary
+LOG_FILES = 10  # how many of the newest gateway logs a search reads
+LOG_SCAN_BYTES = 64 * 1024 * 1024  # most log bytes a search reads, the newest
+LOG_LINE_CHARS = 600
+DEFAULT_LOG_LINES, MAX_LOG_LINES = 50, 200
+GEAR_LOG_LINES = 40  # a diagnosed gear session's last log lines
+TRACEBACK_LINES = 30  # unstamped lines kept after a kept log line (its traceback)
+LOG_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?)?")  # a search's since / until
+LOG_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")  # how a gateway log line starts
 DELIVERY_DIR = "delivery"
 MODEL_CARD = "model_card.json"
 MODEL_SUFFIX = ".model"
@@ -297,6 +314,10 @@ class ServicePorts:
     new_plan_id: Callable[[], str] = field(default=_new_plan_id)
     decision_overdue_seconds: float = DECISION_OVERDUE_SECONDS
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
+    # What a diagnosis reads: the gateway's log folder and the gear sessions' records folder (None:
+    # this process keeps none).
+    log_dir: Path | None = None
+    session_records: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -513,6 +534,214 @@ class CvService:
             "reason": attempt.reason,
             "stages": [self._stage_detail(stage) for stage in stages],
         }
+
+    # --- diagnosis: read-only evidence for explaining a failure (Intake, the plan supervisor)
+
+    def diagnose(self, plan_id: str, attempt: int | None = None) -> dict[str, Any]:
+        """The evidence of one attempt of the plan (default: its latest), to explain a failure: the
+        plan's status and reason, the attempt's reason and, per stage, its outcome and steps (each
+        failed step's ``error``, ``error_code`` and ``error_details``, whose ``remediation`` says what
+        fixes it), what its gear sessions saved (``sessions``: state, error, the model files they
+        downloaded, their run's failed steps) and each session's last gateway log lines (``log``).
+        Reads only what was saved (no worker, Job or source is asked); secrets are masked."""
+        plan = self._owned_plan(plan_id)
+        found: dict[str, Any] = {"plan_id": plan_id, "status": plan.status.value, "reason": plan.reason}
+        number = attempt if attempt is not None else len(self._store.attempts(plan_id))
+        if number == 0:
+            return {**found, "attempt": None, "stages": []}
+        chosen = self._attempt(plan_id, number)
+        stages = []
+        for stage in self._store.stages(plan_id):
+            if stage.attempt != number:
+                continue
+            sessions = self._runner.evidence(stage)
+            for session in sessions:
+                session["log"] = self._log_lines([f"[khai-gear-{session['job_id']}]"], last=GEAR_LOG_LINES)
+            stages.append({**self._stage_detail(stage), "sessions": sessions})
+        attempt_facts = {"attempt": number, "revision": chosen.revision, "attempt_reason": chosen.reason}
+        return _masked({**found, **attempt_facts, "stages": stages})
+
+    def plan_history(self, plan_id: str) -> dict[str, Any]:
+        """The plan store's record of the plan: every attempt with its stages and steps (errors, codes,
+        details) and every plan command with its handling. A typed read of the plan store: no other
+        plan or owner can be reached through it. Secrets are masked."""
+        plan = self._owned_plan(plan_id)
+        stages = self._store.stages(plan_id)
+        return _masked(
+            {
+                "plan_id": plan_id,
+                "status": plan.status.value,
+                "reason": plan.reason,
+                "attempts": [
+                    {
+                        "attempt": attempt.number,
+                        "revision": attempt.revision,
+                        "reason": attempt.reason,
+                        "stages": [
+                            self._stage_detail(stage) for stage in stages if stage.attempt == attempt.number
+                        ],
+                    }
+                    for attempt in self._store.attempts(plan_id)
+                ],
+                "commands": [
+                    {
+                        "command_id": command.command_id,
+                        "kind": command.kind.value,
+                        "text": command.text,
+                        "created_at": _timestamp(command.created_at),
+                        "handled_at": None if command.handled_at is None else _timestamp(command.handled_at),
+                        "report": command.report,
+                    }
+                    for command in self._store.plan_commands(plan_id)
+                ],
+            }
+        )
+
+    def read_file(self, path: str, start: int = 1) -> dict[str, Any]:
+        """Lines of one text file a diagnosis may read, from line ``start`` (1-based): a file in one of
+        this owner's plan folders, a gear session record of one of its plans, or a text file of the
+        models store (a release's listing, a model's training spec). ``path`` is absolute, as a tool
+        result names it; links are followed only within those places. At most ``READ_LINES`` lines and
+        ``READ_BYTES`` bytes a call (``next_start``: where the next call continues, None at the end);
+        secrets are masked. ``unknown_file`` for any other path, ``binary_file`` for a binary file."""
+        target = self._readable(path)
+        lines: list[str] = []
+        size, scanned, number, next_start = 0, 0, 0, None
+        with target.open("rb") as stream:
+            if b"\0" in stream.read(TEXT_PROBE_BYTES):
+                raise ValidationError("binary_file", f"{path} is not a text file", {"path": path})
+            stream.seek(0)
+            while raw := stream.readline(READ_LINE_BYTES):
+                number += 1
+                scanned += len(raw)
+                if number < start:
+                    if scanned > READ_SCAN_BYTES:
+                        break
+                    continue
+                if len(lines) >= READ_LINES or size >= READ_BYTES:
+                    next_start = number
+                    break
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                lines.append(mask_secrets(line))
+                size += len(raw)
+        return {"path": str(target), "start": start, "lines": lines, "next_start": next_start}
+
+    def search_logs(
+        self,
+        text: str | None = None,
+        plan_id: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        last: int | None = None,
+    ) -> dict[str, Any]:
+        """The gateway log's latest lines about this conversation: lines naming one of its plans
+        (``plan_id``: only that one) or the conversation itself, with ``text`` in them (any case) when
+        given, logged from ``since`` to ``until`` when given (``YYYY-MM-DD[ HH:MM[:SS]]``, the log's
+        own clock); the ``last`` ones (default ``DEFAULT_LOG_LINES``, at most ``MAX_LOG_LINES``), oldest
+        first, with the traceback lines that follow them, each cut to ``LOG_LINE_CHARS`` and its secrets
+        masked. Only the newest ``LOG_FILES`` logs are read. ``log_dir`` is None when this gateway keeps
+        no log folder."""
+        if plan_id is not None:
+            self._owned_plan(plan_id)
+            scope = [plan_id]
+        else:
+            scope = [plan.plan_id for plan in self._store.plans(self._owner)]
+            if self._owner != DEFAULT_OWNER:
+                scope.append(self._owner)
+        for limit in (since, until):
+            if limit is not None and LOG_TIME.fullmatch(limit) is None:
+                raise ValidationError(
+                    "invalid_arguments",
+                    f"{limit!r} is not a log time: use YYYY-MM-DD, YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS",
+                    {"value": limit},
+                )
+        count = DEFAULT_LOG_LINES if last is None else max(1, min(last, MAX_LOG_LINES))
+        log_dir = self._ports.log_dir
+        lines = self._log_lines(scope, text=text, since=since, until=until, last=count) if scope else []
+        return {"log_dir": None if log_dir is None else str(log_dir), "lines": lines}
+
+    def _readable(self, path: str) -> Path:
+        """``path`` resolved, when ``read_file`` may read it (see there); ``unknown_file`` otherwise."""
+        unknown = NotFoundError(
+            "unknown_file",
+            f"No readable file {path}: only files of this conversation's plan folders, its gear session"
+            " records and the models store's text files can be read, by their absolute path",
+            {"path": path},
+        )
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            raise unknown
+        try:
+            target = candidate.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise unknown from None
+        if not target.is_file():
+            raise unknown
+        owned = [plan.plan_id for plan in self._store.plans(self._owner)]
+        if any(target.is_relative_to((self._workspace / plan_id).resolve()) for plan_id in owned):
+            return target
+        records = self._ports.session_records
+        if (
+            records is not None
+            and target.parent.parent == records.resolve()
+            and target.suffix == ".json"
+            and any(target.name.startswith(f"{plan_id}.") for plan_id in owned)
+        ):
+            return target
+        stores = self._context.stores
+        if stores is not None and target.is_relative_to(stores.models.resolve()):
+            return target
+        raise unknown
+
+    def _log_lines(
+        self,
+        tokens: list[str],
+        *,
+        text: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        last: int,
+    ) -> list[str]:
+        """The ``last`` gateway log lines naming one of ``tokens`` (see ``search_logs``)."""
+        log_dir = self._ports.log_dir
+        if log_dir is None or not log_dir.is_dir():
+            return []
+        logs = sorted(path for path in log_dir.glob("*.log") if path.is_file())[-LOG_FILES:]
+        chosen, budget = [], LOG_SCAN_BYTES
+        for log in reversed(logs):  # the newest bytes first, within the budget
+            if budget <= 0:
+                break
+            size = log.stat().st_size
+            chosen.append((log, max(0, size - budget)))
+            budget -= size
+        wanted = text.lower() if text else None
+        # A token is not part of a longer id: plan-2 does not match plan-21.
+        naming = re.compile("|".join(f"{re.escape(token)}(?![\\w-])" for token in tokens))
+        kept: deque[str] = deque(maxlen=last)
+        for log, offset in reversed(chosen):
+            follow = 0  # traceback lines still kept after a kept line
+            with log.open("rb") as stream:
+                if offset:
+                    stream.seek(offset)
+                    stream.readline()  # a partial line
+                for raw in stream:
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if LOG_STAMP.match(line) is None:
+                        if follow and line.strip():
+                            kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
+                            follow -= 1
+                        continue
+                    follow = 0
+                    stamp = line[:19]
+                    if (since and stamp[: len(since)] < since) or (until and stamp[: len(until)] > until):
+                        continue
+                    if naming.search(line) is None:
+                        continue
+                    if wanted is not None and wanted not in line.lower():
+                        continue
+                    kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
+                    follow = TRACEBACK_LINES
+        return list(kept)
 
     def create_plan(
         self, idempotency_key: str, task: Any, expected_digest: str | None = None
@@ -1151,7 +1380,7 @@ class CvService:
         for step in self._store.steps(stage):
             if step.status is StepStatus.FAILED and step.error_code == PREFLIGHT_FAILED:
                 self._store.update_step(
-                    replace(step, status=StepStatus.PENDING, error=None, error_code=None)
+                    replace(step, status=StepStatus.PENDING, error=None, error_code=None, error_details=None)
                 )
         self._store.update_stage(
             replace(
@@ -1532,6 +1761,7 @@ class CvService:
                 "status": step.status.value,
                 "error": step.error,
                 "error_code": step.error_code,
+                "error_details": step.error_details,
                 "output": step.job.get("output") if step.job else None,
                 "gpu_seconds": step.gpu_seconds,
             }
@@ -1544,6 +1774,17 @@ class CvService:
             "judgment": stage.judgment,
             "steps": steps,
         }
+
+
+def _masked(value: Any) -> Any:
+    """A JSON value with the secrets of each of its strings masked (``mask_secrets``)."""
+    if isinstance(value, str):
+        return mask_secrets(value)
+    if isinstance(value, Mapping):
+        return {key: _masked(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_masked(item) for item in value]
+    return value
 
 
 def _timestamp(seconds: float) -> str:

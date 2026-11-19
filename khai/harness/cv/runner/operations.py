@@ -76,15 +76,24 @@ RETRYABLE_JOB_CODES = frozenset({JOB_LOST})
 LOG_TAIL_LINES = 12
 LOG_TAIL_CHARS = 1500
 SECRET = re.compile(
-    r"(?i)((?:api[_-]?key|token|secret|password|authorization)\s*[=:]\s*)\S+|bearer\s+\S+|sk-[\w-]{8,}"
+    r"(?i)((?:api[_-]?key|token|secret|password|authorization)[\"']?\s*[=:]\s*)\S+|bearer\s+\S+"
+    r"|sk-[\w-]{8,}|nvapi-[\w-]{8,}|hf_[A-Za-z0-9]{8,}"
 )
+# A URL's query: a signed download URL carries its credentials there (NGC's, Hugging Face's, S3's).
+URL_QUERY = re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]*")
+
+
+def mask_secrets(text: str) -> str:
+    """``text`` with secret-looking values (``SECRET``) and every URL's query string masked."""
+    text = URL_QUERY.sub(r"\1?[redacted]", text)
+    return SECRET.sub(lambda match: f"{match.group(1) or ''}[redacted]", text)
 
 
 def masked_tail(text: str) -> str:
-    """The last non-empty lines of a Job's output joined by `` | ``, bounded, secret-looking values masked."""
+    """The last non-empty lines of a Job's output joined by `` | ``, bounded, secrets masked
+    (``mask_secrets``)."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    tail = " | ".join(lines[-LOG_TAIL_LINES:])[-LOG_TAIL_CHARS:]
-    return SECRET.sub(lambda match: f"{match.group(1) or ''}[redacted]", tail)
+    return mask_secrets(" | ".join(lines[-LOG_TAIL_LINES:])[-LOG_TAIL_CHARS:])
 
 
 class OperationFailed(KhaiError):
@@ -729,6 +738,7 @@ __all__ = [
     "failure",
     "job_id",
     "job_usage",
+    "mask_secrets",
     "masked_tail",
     "StepOperations",
     "Submission",

@@ -13,6 +13,7 @@ from typing import Any
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
+from khai.harness.cv.loop.records import DEFAULT_OWNER
 from khai.harness.cv.loop.service import CvService, ServicePorts
 from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.registries.bindings import BindingCatalog
@@ -137,19 +138,23 @@ class Harness:
         self._plan_numbers = itertools.count(1)  # plan-1, plan-2, ... across reopens
         self.reopen(ScriptedExecution(self.script, TASK_PROFILES))
 
-    def reopen(self, execution: Any, model_gear: Any = None) -> CvService:
-        """A new service on the same database, as after a process restart."""
+    def reopen(
+        self, execution: Any, model_gear: Any = None, owner: str = DEFAULT_OWNER, **ports: Any
+    ) -> CvService:
+        """A new service on the same database, as after a process restart: ``owner``'s, with any other
+        ``ServicePorts`` values in ``ports`` (the diagnosis folders)."""
         self.execution = execution
         self.model_gear = model_gear or self.model_gear
-        ports = ServicePorts(
+        service_ports = ServicePorts(
             store=LoopStore(self.root / "loop.sqlite"),
             execution=execution,
             model_gear=self.model_gear,
             context=self.context,
             clock=self.clock,
             new_plan_id=lambda: f"plan-{next(self._plan_numbers)}",
+            **ports,
         )
-        self.service = CvService(ports, self.root / "work")
+        self.service = CvService(service_ports, self.root / "work", owner)
         return self.service
 
     def create_queued(self, value: dict[str, Any] | None = None) -> str:

@@ -174,6 +174,8 @@ class AgentLimitSettingsTests(unittest.TestCase):
     def test_the_built_in_config_resolves_against_the_working_folder(self):
         config = AppConfig.from_environment(self.cv())
         self.assertEqual((config.cv.config_path, config.cv.work_dir), (BUILTIN_CV_CONFIG, Path("/x/work")))
+        # scripts/lib/common.sh writes the gateway's logs there; a diagnosis searches them
+        self.assertEqual(config.cv.log_dir, Path("/x/work/logs/gateway"))
         self.assertIsNone(AppConfig.from_environment(self.MODEL).cv)  # no working folder: no CV tools
 
     def test_a_working_folder_needs_no_chat_model(self):

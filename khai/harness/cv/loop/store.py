@@ -30,7 +30,7 @@ from khai.harness.cv.loop.records import (
 )
 from khai.harness.cv.targets import Gear
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _REVISIONS_TABLE = """
 CREATE TABLE plan_revisions (
@@ -77,7 +77,7 @@ CREATE TABLE stages (
 CREATE TABLE steps (
     plan_id TEXT NOT NULL, attempt INTEGER NOT NULL, gear TEXT NOT NULL, idx INTEGER NOT NULL,
     name TEXT NOT NULL, status TEXT NOT NULL, job TEXT, result TEXT, error TEXT,
-    gpu_seconds REAL NOT NULL DEFAULT 0, error_code TEXT,
+    gpu_seconds REAL NOT NULL DEFAULT 0, error_code TEXT, error_details TEXT,
     PRIMARY KEY (plan_id, attempt, gear, idx),
     FOREIGN KEY (plan_id, attempt, gear) REFERENCES stages(plan_id, attempt, gear));
 CREATE TABLE idempotency_keys (
@@ -211,9 +211,15 @@ _FROM_V9 = """
 ALTER TABLE steps ADD COLUMN error_code TEXT;
 """
 
+# Version 11 records a failed step's error details (``error_details``, JSON): the evidence its error
+# was raised with and what fixes it. Earlier failed steps have none.
+_FROM_V10 = """
+ALTER TABLE steps ADD COLUMN error_details TEXT;
+"""
+
 # The migration from each version to the next, from version 1.
 _MIGRATIONS = (
-    _FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8, _FROM_V9
+    _FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8, _FROM_V9, _FROM_V10
 )
 
 
@@ -428,6 +434,10 @@ class LoopStore:
         rows = self._commands("WHERE command_id = ?", (command_id,))
         return rows[0] if rows else None
 
+    def plan_commands(self, plan_id: str) -> list[PlanCommand]:
+        """Every plan command of the plan, handled or not, oldest first."""
+        return self._commands("WHERE plan_id = ?", (plan_id,))
+
     def pending_commands(self, plan_id: str | None = None) -> list[PlanCommand]:
         """Plan commands not handled yet, oldest first: the plan's, or every plan's."""
         if plan_id is None:
@@ -532,8 +542,8 @@ class LoopStore:
 
     def steps(self, stage: Stage) -> list[StepRecord]:
         rows = self._connection.execute(
-            "SELECT idx, name, status, job, result, error, gpu_seconds, error_code FROM steps"
-            " WHERE plan_id = ? AND attempt = ? AND gear = ? ORDER BY idx",
+            "SELECT idx, name, status, job, result, error, gpu_seconds, error_code, error_details"
+            " FROM steps WHERE plan_id = ? AND attempt = ? AND gear = ? ORDER BY idx",
             (stage.plan_id, stage.attempt, stage.gear.value),
         ).fetchall()
         return [
@@ -549,6 +559,7 @@ class LoopStore:
                 error=row[5],
                 gpu_seconds=row[6],
                 error_code=row[7],
+                error_details=_load(row[8]),
             )
             for row in rows
         ]
@@ -556,7 +567,7 @@ class LoopStore:
     def update_step(self, step: StepRecord) -> None:
         self._connection.execute(
             "UPDATE steps SET status = ?, job = ?, result = ?, error = ?, gpu_seconds = ?,"
-            " error_code = ? WHERE plan_id = ? AND attempt = ? AND gear = ? AND idx = ?",
+            " error_code = ?, error_details = ? WHERE plan_id = ? AND attempt = ? AND gear = ? AND idx = ?",
             (
                 step.status.value,
                 _dump(step.job),
@@ -564,6 +575,7 @@ class LoopStore:
                 step.error,
                 step.gpu_seconds,
                 step.error_code,
+                _dump(step.error_details),
                 step.plan_id,
                 step.attempt,
                 step.gear.value,

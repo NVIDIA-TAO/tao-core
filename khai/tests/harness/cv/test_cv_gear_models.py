@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import pytest
 
+from khai.core.cv.container import JobState
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ProviderError, ValidationError
 from khai.harness.cv.context import CvContext
@@ -117,6 +118,25 @@ def test_preparing_downloads_the_weights_and_copies_the_checkpoint_into_the_arti
     assert len(source.fetched) == 3  # the second preparation found every release in the store
 
 
+def test_a_checkpoint_beside_its_training_spec_is_the_releases_pth_file(tmp_path):
+    """An NGC version holds its training spec (``experiment.yaml``) beside the checkpoint. The catalog
+    names no file, so the checkpoint is the release's only ``.pth`` file."""
+    context = site(tmp_path)
+    providers = WorkspaceProviders(tmp_path / "runner", defaults=context.defaults)
+    source = Source(
+        {
+            WEIGHTS: {"config.json": b"{}"},
+            CHECKPOINT: {"experiment.yaml": b"model_name: clip", "siglip_v2.pth": CHECKPOINT_BYTES},
+        }
+    )
+    job = {"binding": "pas", "config": {}, "checkpoint": {"source": CHECKPOINT}}
+    models = store(context, {"hf": source, "ngc": source})
+
+    _, prepared = prepare_models(context, models, providers, job, quiet)
+
+    assert providers.artifacts.path(prepared["checkpoint"]).read_bytes() == CHECKPOINT_BYTES
+
+
 def test_a_teacher_checkpoint_from_ngc_without_its_key_fails_before_it_is_downloaded(tmp_path, monkeypatch):
     monkeypatch.delenv("NGC_API_KEY", raising=False)  # onboarding skipped it
     context = site(tmp_path)
@@ -172,6 +192,48 @@ def test_a_site_without_stores_downloads_no_weights_and_refuses_a_checkpoint_sou
     context = site(tmp_path, stores=False)
     assert prepare_models(context, None, None, STORED, quiet) == (STORED, {})
     assert teacher_codes(context) == ["model_source_missing"]
+
+
+def test_a_failed_session_keeps_its_error_details_and_its_evidence_lists_the_release(tmp_path, monkeypatch):
+    """The session record keeps the error's details (the release's files, what fixes it); its status
+    passes them on, and its evidence lists the release from the models store without asking a source."""
+    context = site(tmp_path)
+    source = Source({CHECKPOINT: {"best.pth": b"1", "last.pth": b"2", "experiment.yaml": b"spec"}})
+    models = store(context, {"ngc": source})
+    sessions = DataGearSessions(GearSite(context, tmp_path / "gears", model_store=models))
+    preparing = {"uri": CHECKPOINT, "bytes": 6, "total": 6}
+    sessions._save("j1", {"job": {"plan_id": "p"}, "state": "running", "preparing": preparing})
+    monkeypatch.setattr(sessions, "_run", lambda job_id, record: models.ensure(CHECKPOINT, quiet).file(None))
+
+    sessions._advance("j1")  # two .pth files and no file named: model_source_missing
+
+    status = sessions.status("j1")
+    assert (status.state, status.error_code) == (JobState.FAILED, "model_source_missing")
+    assert sorted(status.error_details["files"]) == ["best.pth", "experiment.yaml", "last.pth"]
+    assert "sources.checkpoint.file" in status.error_details["remediation"]
+    fetched = len(source.fetched)
+    evidence = sessions.evidence("j1")
+    assert (evidence["state"], evidence["error_details"], evidence["preparing"]) == (
+        "failed",
+        status.error_details,
+        preparing,
+    )
+    assert evidence["phase"] == f"downloading {CHECKPOINT} (0.0 / 0.0 GB)"
+    (release,) = evidence["models"]
+    facts = (release["uri"], release["held"], release["pinned"], release["file_count"])
+    assert facts == (CHECKPOINT, True, "pinned", 3)
+    assert {entry["path"]: entry["size"] for entry in release["files"]} == {
+        "best.pth": 1,
+        "last.pth": 1,
+        "experiment.yaml": 4,
+    }
+    assert len(source.fetched) == fetched  # the evidence asked no source
+    assert sessions.evidence("unknown") is None
+    # A session that found its checkpoint in the store saved no download: its job's source names it.
+    job = {"plan_id": "p", "checkpoint": {"source": CHECKPOINT}}
+    sessions._save("j2", {"job": job, "state": "failed", "error": "older record, no details"})
+    (needed,) = sessions.evidence("j2")["models"]
+    assert (needed["uri"], needed["held"], needed["file_count"]) == (CHECKPOINT, True, 3)
 
 
 def test_a_cancel_survives_the_drivers_record_saves(tmp_path):

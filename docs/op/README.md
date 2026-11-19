@@ -53,12 +53,12 @@ docs/  tests/
 
 | Read | For |
 |---|---|
-| [docs/components.md](docs/components.md) | the module map and how to add a model, task or method |
+| [docs/components.md](components.md) | the module map and how to add a model, task or method |
 | [docs/mining.md](docs/mining.md) | unified failure-neighbor/uncertainty mining, SigLIP2/PAS inference, local Python usage and integration boundaries |
-| [docs/decisions.md](docs/decisions.md) | the design decisions the code is built on |
-| [docs/integration-gaps.md](docs/integration-gaps.md) | what khai.op provides, what it needs from other repositories and what is still missing |
+| [docs/decisions.md](decisions.md) | the design decisions the code is built on |
+| [docs/integration-gaps.md](integration-gaps.md) | what khai.op provides, what it needs from other repositories and what is still missing |
 | [docs/PACKS.md](docs/PACKS.md) | model packs and tasks: layout, manifest, hooks, licensing |
-| [AGENTS.md](AGENTS.md) | contributor and dependency rules |
+| [AGENTS.md](../../khai/AGENTS.md) | contributor and dependency rules |
 
 ## CI
 

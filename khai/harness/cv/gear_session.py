@@ -126,6 +126,7 @@ RUNNER_DIR = "runner"  # the runner's workspace: the artifact cache, runs, work
 JOBS_DIR = "jobs"  # <execution.root>/jobs/<job id>: the Job folders, mounted at the jobs root
 IDLE_ARGV = (ENTRYPOINT, "idle")  # a gear container waits for its Jobs
 LOG_LINES, LOG_BYTES = 40, 16384  # the log read back for a failed Job
+EVIDENCE_FILES = 50  # how many of a model release's files a session's evidence lists
 CALL_SECONDS = 120.0  # one controller call, beyond a Job start's own waits
 UNCERTAIN = "uncertain"  # the controller cannot say whether it accepted a Job
 UNCONFIRMED_FILE = "unconfirmed"  # in a Job folder: since when the worker has not confirmed the Job
@@ -1474,7 +1475,8 @@ class GearSessions:
         error dropped, and driven again, so it checks the worker again and continues where it
         stopped (its prepared model files, its staged data, its saved run)."""
         state = SessionState.RUNNING if record.get("spec") is not None else SessionState.SUBMITTED
-        kept = {key: value for key, value in record.items() if key not in ("error", "error_code")}
+        dropped = ("error", "error_code", "error_details")
+        kept = {key: value for key, value in record.items() if key not in dropped}
         self._save(job_id, {**kept, "state": state})
         log_event(_LOGGER, "gear.session_resumed", gear=self.part, job_id=job_id, state=state)
         self._drive(job_id)
@@ -1490,6 +1492,7 @@ class GearSessions:
                 record.get("error"),
                 record.get("gpu_seconds", 0.0),
                 record.get("error_code"),
+                record.get("error_details"),
             )
         if state != SessionState.AWAITING_DECISION or _past_deadline(record["decision"]):
             self._drive(job_id)  # resume a session no driver of this process advances
@@ -1539,6 +1542,71 @@ class GearSessions:
         if run.get("loop_deadline"):
             progress["loop_ends_at"] = _iso(run["loop_deadline"])
         return progress
+
+    def evidence(self, job_id: str) -> dict[str, Any] | None:
+        """What a diagnosis of the session needs, from what it saved (no Job, worker or source is asked):
+        its ``state``; before its run, its ``phase``; its ``error``, ``error_code`` and ``error_details``;
+        the download it was making (``preparing``); each model release it used, was downloading or
+        needed (its job's checkpoint source, its error's ``uri``) as ``models``: the models store's
+        listing of its files, ``held: false`` when the store has none; its run's ``status`` and
+        ``reason`` and its failed or uncertain steps (``failed_steps``: each one's attempt, error and
+        error code). None for an unknown session."""
+        record = self._load(job_id)
+        if record is None:
+            return None
+        saved = ("state", "error", "error_code", "error_details", "preparing")
+        evidence: dict[str, Any] = {key: record[key] for key in saved if record.get(key) is not None}
+        if record.get("spec") is None:
+            evidence["phase"] = _preparation_phase(record)
+        checkpoint = (record.get("job") or {}).get("checkpoint")
+        uris = [
+            *((record.get("prepared") or {}).get("models") or {}),
+            (record.get("preparing") or {}).get("uri"),
+            checkpoint.get("source") if isinstance(checkpoint, Mapping) else None,
+            (record.get("error_details") or {}).get("uri"),
+        ]
+        uris = [uri for uri in dict.fromkeys(uris) if isinstance(uri, str) and "://" in uri]
+        if uris:
+            evidence["models"] = [self._release_files(uri) for uri in uris]
+        try:
+            run = self._run_of(record)
+        except (KhaiError, OSError, ValueError, KeyError):  # the run's record is unreadable
+            evidence["run"] = {"error": "the run's record cannot be read"}
+            return evidence
+        if run is not None:
+            evidence["run"] = {"id": run["id"], "status": run["status"], "reason": run.get("reason")}
+            evidence["failed_steps"] = [
+                {
+                    "step": step,
+                    "status": state["status"],
+                    "attempt": state.get("attempt"),
+                    "error": (state.get("error_detail") or {}).get("message"),
+                    "error_code": (state.get("error_detail") or {}).get("error_code"),
+                }
+                for step, state in run["steps"].items()
+                if state["status"] in (StepState.FAILED, StepState.UNCERTAIN)
+            ]
+        return evidence
+
+    def _release_files(self, uri: str) -> dict[str, Any]:
+        """The models store's listing of release ``uri`` (pinned version, folder, files with sizes), from
+        the store alone (``held``)."""
+        store = self._site.model_store
+        try:
+            held = store.held(uri) if store is not None and hasattr(store, "held") else None
+        except KhaiError as error:  # the store's copy was changed
+            return {"uri": uri, "held": False, "error_code": error.code}
+        if held is None:
+            return {"uri": uri, "held": False}
+        files = [{"path": entry["path"], "size": entry["size"]} for entry in held.files]
+        return {
+            "uri": uri,
+            "held": True,
+            "pinned": held.pinned,
+            "folder": str(held.folder),
+            "files": files[:EVIDENCE_FILES],
+            "file_count": len(files),
+        }
 
     def _run_of(self, record: Mapping[str, Any]) -> dict[str, Any] | None:
         """The session's run: the one it recorded when the run ended, else the live run its revision's
@@ -1633,12 +1701,22 @@ class GearSessions:
                 record = {**self._load(job_id), "state": SessionState.FAILED, "error": message}
                 if isinstance(error, KhaiError):
                     record["error_code"] = error.code
+                    details = error.info.to_dict().get("details")  # its evidence and remediation, as JSON
+                    if details:
+                        record["error_details"] = details
             except Exception as error:  # a defect: the session fails visibly instead of hanging
                 _LOGGER.exception("gear session %s failed unexpectedly", job_id)
                 message = f"{type(error).__name__}: {error}"
                 record = {**self._load(job_id), "state": SessionState.FAILED, "error": message}
             self._save(job_id, record)
-            log_event(_LOGGER, "gear.session", gear=self.part, job_id=job_id, state=record["state"])
+            log_event(
+                _LOGGER,
+                "gear.session",
+                gear=self.part,
+                job_id=job_id,
+                state=record["state"],
+                error_code=record.get("error_code"),
+            )
             if record["state"] in _JOB_STATE:
                 self._site.release(record["job"]["plan_id"], record["state"])
 

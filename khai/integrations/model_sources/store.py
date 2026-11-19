@@ -32,6 +32,11 @@ from khai.integrations.model_sources.base import ModelSource, Release, SourceNam
 RELEASE_FILE = "khai-release.json"
 REFS_DIR = "refs"
 LOCK_POLL_SECONDS = 1.0
+CHECKPOINT_SUFFIX = ".pth"  # a release's checkpoint, among several files, when the catalog names none
+LISTED_FILES = 50  # how many of a release's files an error lists
+PICK_CHECKPOINT = (
+    "Name the checkpoint among the release's files in the model's catalog entry (sources.checkpoint.file)"
+)
 
 Progress = Callable[[str, int, int | None], None]
 
@@ -46,20 +51,38 @@ class LocalRelease:
     files: tuple[dict[str, Any], ...]
 
     def file(self, name: str | None) -> Path:
-        """The path of file ``name`` (None: the only file); ``model_source_missing`` when not one."""
+        """The path of file ``name``. None: the only file, else the only ``CHECKPOINT_SUFFIX`` file (an
+        NGC version holds its checkpoint beside files such as its training spec, ``experiment.yaml``).
+        ``model_source_missing`` when not one: no such file, several, or none named ``name``. Its
+        details list the release's files (``files``, at most ``LISTED_FILES``; ``file_count``) and say
+        what fixes it (``remediation``)."""
         if name is None:
-            if len(self.files) != 1:
+            paths = [entry["path"] for entry in self.files]
+            if len(paths) != 1:
+                paths = [path for path in paths if path.endswith(CHECKPOINT_SUFFIX)]
+            if len(paths) != 1:
                 raise ValidationError(
                     ErrorCode.MODEL_SOURCE_MISSING.value,
-                    f"{self.uri} holds {len(self.files)} files; the catalog must name the checkpoint's",
-                    {"uri": self.uri},
+                    f"{self.uri} holds {len(self.files)} files, {len(paths)} of them {CHECKPOINT_SUFFIX}:"
+                    " the catalog must name the checkpoint's",
+                    self._listing(),
                 )
-            name = self.files[0]["path"]
+            name = paths[0]
         if not any(entry["path"] == name for entry in self.files):
             raise ValidationError(
-                ErrorCode.MODEL_SOURCE_MISSING.value, f"{self.uri} has no file {name}", {"uri": self.uri}
+                ErrorCode.MODEL_SOURCE_MISSING.value, f"{self.uri} has no file {name}", self._listing()
             )
         return self.folder / name
+
+    def _listing(self) -> dict[str, Any]:
+        """An error's details about this release: its URI, its files and what to do."""
+        paths = [entry["path"] for entry in self.files]
+        return {
+            "uri": self.uri,
+            "files": paths[:LISTED_FILES],
+            "file_count": len(paths),
+            "remediation": PICK_CHECKPOINT,
+        }
 
 
 class ModelFiles:
@@ -78,17 +101,30 @@ class ModelFiles:
                 f"No model source provider for {name.scheme}:// is configured",
                 {"uri": uri},
             )
-        ref = (self._root / release_path(uri, "_")).parent / REFS_DIR / quote(name.version, safe="")
-        if ref.is_file() and (stored := _held(self._root / release_path(uri, ref.read_text()), uri)):
+        stored = self.held(uri)
+        if stored is not None:
             return stored
         release = source.resolve(uri)
         folder = self._root / release_path(uri, release.pinned)
         folder.parent.mkdir(parents=True, exist_ok=True)
         with _locked(folder.with_name(folder.name + ".lock"), lambda: progress(uri, 0, _total(release))):
             held = _held(folder, uri) or _download(source, release, folder, progress)
+        ref = self._ref(uri)
         ref.parent.mkdir(exist_ok=True)
         ref.write_text(release.pinned)
         return held
+
+    def held(self, uri: str) -> LocalRelease | None:
+        """The release ``uri`` names when the store already holds it (the version it first resolved to),
+        else None; nothing is downloaded and no source is asked. ``checksum_mismatch`` when the store's
+        copy was changed."""
+        ref = self._ref(uri)
+        return _held(self._root / release_path(uri, ref.read_text()), uri) if ref.is_file() else None
+
+    def _ref(self, uri: str) -> Path:
+        """Where the version ``uri`` first resolved to is recorded: ``<model>/refs/<asked version>``."""
+        version = SourceName.parse(uri).version
+        return (self._root / release_path(uri, "_")).parent / REFS_DIR / quote(version, safe="")
 
 
 def _download(source: Any, release: Release, folder: Path, progress: Progress) -> LocalRelease:
