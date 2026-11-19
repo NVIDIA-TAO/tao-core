@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import subprocess
 import tarfile
 import tempfile
@@ -44,7 +45,9 @@ from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import RunCancelled
 from khai.harness.cv.gear_session import (
     _SHARING_LOCK,
+    LOST_SUBMISSION_SECONDS,
     PACK_SCRIPT,
+    UNCONFIRMED_FILE,
     GearSite,
     SessionCancel,
     _object_key,
@@ -650,6 +653,24 @@ class LostJobTests(ComputeBackendTestCase):
         )
         status = self.site.status(request())
         self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_execution_uncertain"))
+
+    def test_a_job_sent_as_its_worker_went_away_runs_until_it_stays_unconfirmed_then_is_lost(self):
+        """The worker restarted while a Job was sent and holds no record of it: the submit is not the
+        step's failure, the Job is never sent again, and once its worker leaves it unconfirmed for
+        ``LOST_SUBMISSION_SECONDS`` it is lost (the step runs again as a new attempt)."""
+        unknown = ConflictError("job_submission_unknown", "Reconcile the previous submission attempt")
+        with mock.patch.object(FakeController, "submit_when_dispatched", side_effect=unknown):
+            self.site.submit(request())
+        self.controller.uncertain = True
+        self.assertEqual(self.state(), JobState.RUNNING)
+        since = self.directory / f"compute/jobs/{JOB}/{UNCONFIRMED_FILE}"
+        first_seen = since.stat().st_mtime - LOST_SUBMISSION_SECONDS
+        os.utime(since, (first_seen, first_seen))
+        self.site.submit(request())
+        self.assertEqual(self.submitted(), [])
+        status = self.site.status(request())
+        self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_execution_uncertain"))
+        self.assertEqual(since.stat().st_mtime, first_seen)  # asking again does not restart the wait
 
     def test_a_job_whose_container_died_is_lost_but_a_job_that_failed_in_a_live_container_is_its_failure(self):
         """The worker reports a Job whose container exited (a reboot, a killed container) failed, with
