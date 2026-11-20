@@ -203,11 +203,20 @@ class Coco(Document):
         return ranges
 
 
+class RetrievalScoring(Document):
+    """The ``packs.scoring.retrieval`` section: how retrieval ranks the gallery for its searches."""
+
+    block_scores: Positive = Field(
+        description="Search x gallery scores ranked at once (8 bytes each): bounds the memory of one block."
+    )
+
+
 class Scoring(Document):
-    """The ``packs.scoring`` section: the metric tolerance and COCO-style matching."""
+    """The ``packs.scoring`` section: the metric tolerance, COCO-style matching and retrieval ranking."""
 
     tolerance: Tolerance
     coco: Coco
+    retrieval: RetrievalScoring
 
 
 class Execution(Document):
@@ -489,6 +498,7 @@ def default_values() -> dict[str, Any]:
                     "recall_points": 101,
                     "area_ranges": {"small": 1024, "medium": 9216, "large": None},
                 },
+                "retrieval": {"block_scores": 8_388_608},
             },
         },
         "methods": {

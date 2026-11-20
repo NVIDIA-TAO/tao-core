@@ -20,7 +20,7 @@ PACKS = Path(__file__).resolve().parents[3] / "op"
 DEFAULTS = "khai.core.cv.defaults"
 READERS = {"load", "method_params", "default_method"}
 WORKER_LOCAL = {"loader.py", "cli.py", "container.py", "environment.py"}   # may call load(), in functions
-SCHEMA_ONLY = {"resolved.py": {"Coco", "EmbeddingSpace", "Tolerance"}}              # may import these models only
+SCHEMA_ONLY = {"resolved.py": {"Coco", "EmbeddingSpace", "RetrievalScoring", "Tolerance"}}  # may import these models only
 
 
 def _imported(tree: ast.AST) -> dict[str, str]:
