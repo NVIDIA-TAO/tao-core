@@ -7,11 +7,12 @@ import asyncio
 import logging
 import math
 import os
+import re
 import shutil
 import stat
 import threading
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import wraps
@@ -109,6 +110,68 @@ def _shared_with_this_account(details: os.stat_result) -> bool:
         return True
     in_group = details.st_gid in {os.getegid(), *os.getgroups()}
     return in_group and bool(details.st_mode & stat.S_IWGRP)
+
+
+# A Job's output, written to this service's log (``ExecutionWorker.forward_output``): what
+# ``journalctl -u khai-worker`` shows of the operations, next to the Jobs' states.
+JOB_OUTPUT = logging.getLogger(f"{__name__}.job_output")
+MAX_OUTPUT_LINE_CHARS = 2000  # a longer line is cut
+MAX_OUTPUT_LINES_PER_MINUTE = 1200  # per Job; the lines past it are only counted, so a chatty Job
+# cannot crowd the worker's own records out of the journal (journald rate-limits the service)
+MAX_PENDING_OUTPUT_BYTES = 64 * 1024  # an unended line kept beyond this keeps its end only
+OUTPUT_MASK = "[masked]"
+_TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]")
+
+
+def _forwarded(handle: JobHandle, stream: Iterable[bytes], secrets: Iterable[str]) -> Iterator[bytes]:
+    """``stream``'s chunks, unchanged, each line of them written to ``JOB_OUTPUT`` on the way (see
+    ``ExecutionWorker``): ``Job <plan>/<project>/<run>/<job> output: <line>``, the ``secrets``
+    masked; the lines past ``MAX_OUTPUT_LINES_PER_MINUTE`` are counted and their number logged."""
+    execution = handle.key.execution
+    ids = (execution.plan_id, execution.project_id, execution.run_id, execution.job_id)
+    name = "/".join(str(part or "-") for part in ids)
+    masks = sorted({value for value in secrets if value}, key=len, reverse=True)
+    pending, window, sent, left_out = b"", time.monotonic(), 0, 0
+
+    def report_left_out() -> None:
+        if left_out:
+            JOB_OUTPUT.warning(
+                "Job %s output: %d lines left out of this log (more than %d a minute);"
+                " the Job's logs keep them",
+                name,
+                left_out,
+                MAX_OUTPUT_LINES_PER_MINUTE,
+            )
+
+    def write(raw: bytes) -> None:
+        nonlocal window, sent, left_out
+        text = raw.decode("utf-8", "replace").rstrip("\r").rsplit("\r", 1)[-1]
+        text = _TERMINAL_CODES.sub("", text).rstrip()
+        if not text:
+            return
+        for value in masks:
+            text = text.replace(value, OUTPUT_MASK)
+        now = time.monotonic()
+        if now - window >= 60:
+            report_left_out()
+            window, sent, left_out = now, 0, 0
+        if sent >= MAX_OUTPUT_LINES_PER_MINUTE:
+            left_out += 1
+            return
+        sent += 1
+        JOB_OUTPUT.info("Job %s output: %s", name, text[:MAX_OUTPUT_LINE_CHARS])
+
+    try:
+        for chunk in stream:
+            yield chunk
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                write(line)
+            if len(pending) > MAX_PENDING_OUTPUT_BYTES:
+                pending = pending.rsplit(b"\r", 1)[-1][-MAX_PENDING_OUTPUT_BYTES:]
+    finally:
+        write(pending)
+        report_left_out()
 
 
 # States an operator should look at: the outcome failed or is no longer known.
@@ -253,6 +316,13 @@ class ExecutionWorker:
     that operation's ``docker exec`` environment, never into a journal or a log; a refused or
     unanswered one fails the Job before its operation starts. A worker without ``credentials``
     refuses such Jobs (``credentials_unsupported``).
+
+    A container operation's output (its stdout and stderr) is kept with its Job, bounded (``logs``),
+    and with ``forward_output`` also written to this service's log line by line (``JOB_OUTPUT``,
+    ``_forwarded``), so ``journalctl -u khai-worker`` shows it next to the Job's states: each line
+    after the Job's ids, as a terminal would show it (a line a progress bar redrew, its last state;
+    no colour codes), cut at ``MAX_OUTPUT_LINE_CHARS``, at most ``MAX_OUTPUT_LINES_PER_MINUTE`` a
+    minute per Job (the rest counted), and the operation's credential values masked.
     """
 
     def __init__(
@@ -271,6 +341,7 @@ class ExecutionWorker:
         telemetry: TelemetryRecorder | None = None,
         resource_monitor: "ResourceMonitoring | None" = None,
         credentials: CredentialResolver | None = None,
+        forward_output: bool = True,
     ) -> None:
         if not isinstance(scope, AccessScope) or not isinstance(target_id, str) or not target_id.strip():
             raise ValidationError("invalid_worker_identity", "Worker scope and target are required")
@@ -291,6 +362,9 @@ class ExecutionWorker:
             )
         if not hasattr(os, "getuid"):
             raise CapabilityError("unsupported_execution_worker", "Execution worker requires a Unix target")
+        if type(forward_output) is not bool:
+            raise ValidationError("invalid_worker_configuration", "forward_output must be true or false")
+        self.forward_output = forward_output
         self.scope, self.target_id = scope, target_id
         try:
             self.state_dir = Path(state_dir)
@@ -1550,7 +1624,7 @@ class ExecutionWorker:
             stream = await _settle(self._launch(handle, owner, secrets))
             if stream is None:
                 return
-            await _settle(asyncio.to_thread(self._consume, handle, stream))
+            await _settle(asyncio.to_thread(self._consume, handle, stream, secrets))
             async with self._lock:
                 await self._get_job(handle)
                 await self._get_project(owner)
@@ -1687,7 +1761,13 @@ class ExecutionWorker:
             await self._job_update(handle, JobState.FAILED, error=error)
             await self._get_project(owner)
 
-    def _consume(self, handle: JobHandle, stream: Iterator[bytes]) -> None:
+    def _consume(
+        self, handle: JobHandle, stream: Iterator[bytes], secrets: Mapping[str, str] | None = None
+    ) -> None:
+        """Keep the operation's output with its Job, and with ``forward_output`` write it to this
+        service's log too, ``secrets``' values masked (``_forwarded``)."""
+        if self.forward_output:
+            stream = _forwarded(handle, stream, (secrets or {}).values())
         for chunk in stream:
             self.journal.append_logs(handle, chunk)
 

@@ -51,6 +51,7 @@ from khai.core.contracts.sessions import ConversationMessage
 from khai.core.contracts.tools import ToolDefinition
 from khai.core.errors import BudgetExceeded, CapabilityError, ValidationError
 from khai.core.interfaces.memory import MemoryPort
+from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.definitions import AgentDefinition
 from khai.harness.context.estimation import EstimatedTokenCounter
@@ -101,7 +102,12 @@ class ContextInput:
 
 
 class ContextBuilder:
-    """Assemble requests for every agent over one dispatcher, model capabilities and retrieval."""
+    """Assemble requests for every agent over one dispatcher, model capabilities and retrieval.
+
+    ``retries`` is how the model calls of the requests it builds are retried (the tool loop's and
+    compaction's, ``khai.core.llm.retry``); it is not part of an agent's definition, so changing it
+    changes no definition fingerprint.
+    """
 
     def __init__(
         self,
@@ -110,10 +116,12 @@ class ContextBuilder:
         retrieval: RetrievalPorts | None = None,
         token_counter: TokenCounter | EstimatedTokenCounter | None = None,
         telemetry: TelemetryRecorder | None = None,
+        retries: RetryPolicy | None = None,
     ) -> None:
         if retrieval is not None and not isinstance(retrieval, RetrievalPorts):
             raise ValidationError("invalid_retrieval_ports", "Retrieval ports must be typed")
         self.telemetry = telemetry
+        self.retries = retries if retries is not None else RetryPolicy()
         self._dispatcher = dispatcher
         self._capabilities = capabilities
         self._ports = retrieval if retrieval is not None else RetrievalPorts()

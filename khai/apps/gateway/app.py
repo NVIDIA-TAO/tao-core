@@ -15,7 +15,7 @@ from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatEvent, ChatService
 
 from khai.apps.config.storage import s3_config, s3_endpoint
-from khai.apps.gateway.service import API_VERSION, PLANS_NOT_IMPLEMENTED, SessionService
+from khai.apps.gateway.service import API_VERSION, PLANS_NOT_IMPLEMENTED, SessionService, plan_progress
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -330,6 +330,11 @@ def create_app(
     @app.get("/v1/sessions/{session_id}/plans")
     async def list_plans(session_id: str) -> Any:
         return await service.plans(session_id)
+
+    @app.get("/v1/sessions/{session_id}/progress")
+    async def plan_progress_view(session_id: str) -> Any:
+        # The plan threads' last view of the session's plans: no store read, so it can be polled.
+        return plan_progress(plans, session_id)
 
     @app.get("/v1/sessions/{session_id}/plans/{plan_id}")
     async def get_plan(session_id: str, plan_id: str) -> Any:

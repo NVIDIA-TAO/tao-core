@@ -4,6 +4,8 @@
 """Agent tasks: a typed result from the model, checked against its schema, else the default."""
 
 import asyncio
+import logging
+from dataclasses import replace
 
 from khai.core.contracts.llm import (
     AgentModelConfig,
@@ -14,6 +16,7 @@ from khai.core.contracts.llm import (
     TokenUsage,
 )
 from khai.core.errors import ProviderError
+from khai.core.llm.retry import RetryPolicy
 from khai.harness.agents.agent_tasks import (
     AgentTask,
     AnsweredBy,
@@ -122,6 +125,36 @@ def test_a_model_error_or_a_timeout_falls_back_to_the_default():
         AnsweredBy.DEFAULT,
         "TimeoutError",
     )
+
+
+def _rate_limited():
+    return ProviderError("provider_http_error", "429", {"status_code": 429}, retryable=True)
+
+
+FAST = RetryPolicy(max_retries=2, base_seconds=0.001, max_backoff_seconds=0.002)
+
+
+def test_a_rate_limited_call_is_retried_before_the_agent_answers(caplog):
+    llm = FakeLlm(_rate_limited(), '{"routes": {"occlusion": "augment"}}')
+    with caplog.at_level(logging.WARNING, logger="khai.harness.agents.agent_tasks"):
+        outcome = replace(_tasks(llm), retries=FAST).run(TASK)
+    assert (outcome.result, outcome.answered_by) == ({"routes": {"occlusion": "augment"}}, AnsweredBy.AGENT)
+    assert len(llm.requests) == 2
+    (retry,) = [record for record in caplog.records if record.getMessage() == "llm.retry"]
+    assert retry.khai_event_fields["task"] == "decide.routing"
+
+
+def test_a_call_still_rate_limited_after_its_retries_is_logged_and_the_default_answers(caplog):
+    llm = FakeLlm(*(_rate_limited() for _ in range(3)))
+    with caplog.at_level(logging.WARNING, logger="khai.harness.agents.agent_tasks"):
+        outcome = replace(_tasks(llm), retries=FAST).run(TASK)
+    assert (outcome.result, outcome.answered_by, outcome.error) == (
+        TASK.default,
+        AnsweredBy.DEFAULT,
+        "provider_http_error",
+    )
+    exhausted = [record for record in caplog.records if record.getMessage() == "llm.retries_exhausted"]
+    assert len(exhausted) == 1 and exhausted[0].levelno == logging.ERROR
 
 
 def test_the_scripted_flow_answers_every_task_with_its_default():

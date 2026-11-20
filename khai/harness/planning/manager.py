@@ -19,12 +19,17 @@ owner's plans (``PlanBackend.queue``), then:
    transactional outbox);
 2. has the executor handle the pending plan commands of plans no execution drives (queued or
    ended);
-3. while the executor has a free slot, submits the oldest started plan nobody drives (after a
+3. resumes each failed plan whose automatic resume is due (``resuming``: its gap analysis' VLM
+   endpoint rate-limited it; ``PlanBackend.resume``), logged as ``plan.auto_resumed``; the next
+   round submits it like any started plan nobody drives;
+4. while the executor has a free slot, submits the oldest started plan nobody drives (after a
    restart), then the oldest queued plan.
 
-The state of every plan is in the backend's store, so the scheduler keeps none of its own. A round
-runs when ``wake`` is called (a plan was created, an execution or a plan command's handling ended)
-and at least every ``poll_seconds``.
+The state of every plan is in the backend's store, so the scheduler keeps none of its own; it only
+remembers which plans its last round saw waiting (``waiting``: queued for a free executor slot, or
+failed until their automatic resume), for a live progress view. A round runs when ``wake`` is called
+(a plan was created, an execution or a plan command's handling ended) and at least every
+``poll_seconds``.
 """
 
 import asyncio
@@ -97,6 +102,17 @@ class PlanScheduler:
         self._thread: threading.Thread | None = None
         self._host: ChatHost | None = None
         self._chat_loop: asyncio.AbstractEventLoop | None = None
+        self._waiting_lock = threading.Lock()
+        self._waiting: dict[str, list[Mapping[str, Any]]] = {"queued": [], "resuming": []}
+
+    def waiting(self, owner: str) -> dict[str, list[Mapping[str, Any]]]:
+        """The plans of ``owner`` the last round saw waiting: ``queued`` (for a free executor slot)
+        and ``resuming`` (failed until their automatic resume, with its ``resume_at``). Thread-safe."""
+        with self._waiting_lock:
+            return {
+                kind: [dict(plan) for plan in plans if plan["owner"] == owner]
+                for kind, plans in self._waiting.items()
+            }
 
     def wake(self) -> None:
         """Run a round now. Thread-safe."""
@@ -118,6 +134,8 @@ class PlanScheduler:
         """One round: report, then submit (see the module docstring)."""
         with observe(self._telemetry, "plan.scheduler_tick", component="plan_scheduler", category="planning"):
             plans = self._backend.queue()
+            with self._waiting_lock:
+                self._waiting = {"queued": list(plans["queued"]), "resuming": list(plans.get("resuming", ()))}
             for item in plans["to_report"]:
                 if item["event"] == "ended" and self._executor.busy(item["plan_id"]):
                     continue  # the plan supervisor's last report is stored when its run ends
@@ -127,6 +145,9 @@ class PlanScheduler:
                     log_event(
                         _LOGGER, "plan.commands_handed", plan_id=plan["plan_id"], session_id=plan["owner"]
                     )
+            for plan in plans.get("resuming", ()):
+                if plan["due"] and self._resume(plan):
+                    self.wake()  # submit it in the next round, without waiting a poll
             waiting = [
                 plan
                 for plan in plans["executing"]
@@ -150,6 +171,27 @@ class PlanScheduler:
                 self._wake.get(timeout=self._poll_seconds)
             except queue.Empty:
                 pass
+
+    def _resume(self, plan: Mapping[str, Any]) -> bool:
+        """Resume the failed plan whose automatic resume is due; whether it was. Its key names the
+        failure (its ``resume_at``), so a retried round never resumes it twice, and a plan resumed or
+        stopped meanwhile is left as it is."""
+        key = f"auto-resume-{plan['plan_id']}-{plan['resume_at']}"
+        with bind(session_id=plan["owner"], plan_id=plan["plan_id"]):
+            try:
+                resumed = self._backend.resume(plan["owner"], plan["plan_id"], key)
+            except ConflictError as error:
+                code = error.info.code
+                log_event(_LOGGER, "plan.auto_resume_skipped", level=logging.DEBUG, error_code=code)
+                return False
+            log_event(
+                _LOGGER,
+                "plan.auto_resumed",
+                resume_at=plan["resume_at"],
+                auto_resumes=plan.get("auto_resumes", 0) + 1,
+                status=resumed.get("status"),
+            )
+            return True
 
     def _report(self, item: Mapping[str, Any]) -> None:
         """Tell the user about ``item`` and record it, logged as ``plan.reported``; a busy session is

@@ -27,6 +27,7 @@ from khai.core.contracts.llm import (
 )
 from khai.core.contracts.tools import ProviderToolInput, ToolCall, ToolInputStatus
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.llm.retry import parse_retry_after
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.core.validation import require_non_empty
 
@@ -330,14 +331,9 @@ def _http_failure(status: int, content: bytearray, retry_after: str | None) -> P
     }
     if code is not None:
         details["provider_code"] = code
-    if retry_after is not None and len(retry_after) <= 32 and retry_after.isascii():
-        seconds = None
-        try:
-            seconds = float(retry_after)
-        except ValueError:
-            pass
-        if seconds is not None and math.isfinite(seconds) and 0 <= seconds <= 86400:
-            details["retry_after_seconds"] = seconds
+    seconds = parse_retry_after(retry_after)  # seconds or an HTTP date, at most a day
+    if seconds is not None:
+        details["retry_after_seconds"] = seconds
     retryable = status in _RETRYABLE_STATUS_CODES or status >= _SERVER_ERROR_STATUS
     if code in {
         "insufficient_quota",

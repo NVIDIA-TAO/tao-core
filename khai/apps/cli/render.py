@@ -1,13 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""How the chat looks in a terminal: who speaks, plan updates, light Markdown, wrapping, a wait timer.
+"""How the chat looks in a terminal: who speaks, plan updates, light Markdown, wrapping, a wait timer
+and the live status of the session's plans.
 
 ``Renderer`` writes to one stream. On a terminal (without ``NO_COLOR``, and with ``TERM`` other than
 ``dumb``) it colours the speakers and renders the Markdown the agents write (headings, ``**bold**``,
 ``code``, bullets, code blocks); elsewhere (a pipe, a file, a test) it writes the same layout as
 plain text, so output stays easy to parse. A message the plan scheduler sent on its own
 (``[automatic] ...``) is shown as a plan update, not as something the user typed.
+
+On a terminal, while the user is at the prompt, the session's running plans are shown just above it
+(``set_live``, ``live_lines``): a spinner, each plan's status, run time and attempt, then its gear
+stage and the step it runs. The block is redrawn in place as it changes and as its spinner turns
+(``tick``), and taken away when the user sends a line, so it never stays in the conversation.
 """
 
 import re
@@ -15,7 +21,8 @@ import shutil
 import textwrap
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, TextIO
 
 # The mark of a turn the plan scheduler started (khai.harness ``planning/manager.py``
@@ -25,6 +32,11 @@ MAX_WIDTH = 100
 SPINNER_FRAMES = "|/-\\"
 SPINNER_SECONDS = 0.1
 WAITING_TEXT = "khai is working"
+LIVE_FRAMES = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"  # braille dots, on a UTF-8 terminal
+LIVE_TICK_SECONDS = 0.25  # how often the live status's spinner turns
+_GEARS = {"data": "Data Gear", "model": "Model Gear"}
+_LIVE_STATUS = {"awaiting_decision": "waiting for a decision"}
+_SAVE_CURSOR, _RESTORE_CURSOR = "\0337", "\0338"
 
 _RESET = "\033[0m"
 _CLEAR_LINE = "\r\033[2K"
@@ -65,6 +77,11 @@ class Renderer:
         self.width = width or min(shutil.get_terminal_size((80, 24)).columns, MAX_WIDTH)
         self.lock = threading.RLock()
         self.prompt_open = False
+        self.unicode = "utf" in str(getattr(out, "encoding", None) or "").lower()
+        self._live: list[Mapping[str, Any]] = []  # the session's plans, as last polled
+        self._live_at = 0.0  # when they were polled (monotonic)
+        self._frame = 0
+        self._drawn = 0  # live status lines on the screen, just above the open prompt
 
     @classmethod
     def for_streams(cls, out: TextIO, err: TextIO, environment: Mapping[str, str]) -> "Renderer":
@@ -93,12 +110,15 @@ class Renderer:
             flush()
 
     def clear_line(self) -> None:
-        """Clear the terminal's current line (nothing without colour)."""
+        """Clear the terminal's current line, and the live status just above it (nothing without
+        colour)."""
         if self.color:
-            self.out.write(_CLEAR_LINE)
+            self.out.write(f"\r\033[{self._drawn}A\033[J" if self._drawn else _CLEAR_LINE)
+            self._drawn = 0
 
     def read_line(self) -> str:
-        """Read one line at the prompt (readline editing and history when available)."""
+        """Read one line at the prompt (readline editing and history when available), the live
+        status above it while it is open."""
         try:
             # Imported for its effect: input() gets line editing and history.
             import readline  # noqa: F401  # pylint: disable=unused-import
@@ -106,26 +126,99 @@ class Renderer:
             pass
         with self.lock:
             self.prompt_open = True
+            self._draw_live()
+        text = None
         try:
-            return input(self.prompt())
+            text = input(self.prompt())
+            return text
         finally:
             with self.lock:
                 self.prompt_open = False
+                if text is not None:
+                    self._take_live_away(text)
+                self._drawn = 0
 
     def redraw_prompt(self) -> None:
-        """After printing above the open prompt, show it again with what the user typed so far."""
+        """After printing above the open prompt, show it again (after the live status) with what the
+        user typed so far."""
         if not self.color:
             return
-        try:
-            import readline
-
-            typed = readline.get_line_buffer()
-        except ImportError:  # pragma: no cover
-            typed = ""
-        if typed.endswith("\n"):
-            typed = ""  # readline keeps the line already sent, with its newline, until a key is typed
-        self.out.write(self.prompt(for_readline=False) + typed)
+        self._draw_live()
+        self.out.write(self.prompt(for_readline=False) + _typed())
         self.flush()
+
+    # -- live status of the session's plans --------------------------------------------------
+
+    def set_live(self, plans: Sequence[Mapping[str, Any]]) -> None:
+        """Show ``plans`` (``/v1/sessions/{id}/progress``'s) above the open prompt until the next
+        call; an empty list takes the status away. Nothing without colour."""
+        with self.lock:
+            self._live, self._live_at = list(plans), time.monotonic()
+            self._refresh_live()
+
+    def tick(self) -> None:
+        """Turn the live status's spinner one step (its run times move on too)."""
+        with self.lock:
+            if self._live:
+                self._frame += 1
+                self._refresh_live()
+
+    def animate(self, stop: threading.Event) -> None:
+        """``tick`` every ``LIVE_TICK_SECONDS`` until ``stop`` is set (a thread of the open chat)."""
+        while not stop.wait(LIVE_TICK_SECONDS):
+            self.tick()
+
+    def _live_lines(self) -> list[str]:
+        """The live status as styled lines, each cut to the terminal's width so none wraps."""
+        if not self.color or not self._live:
+            return []
+        frames, dot = (LIVE_FRAMES, "\u00b7") if self.unicode else (SPINNER_FRAMES, "-")
+        frame = frames[self._frame % len(frames)]
+        since = time.monotonic() - self._live_at
+        columns = max(shutil.get_terminal_size((80, 24)).columns - 1, 20)
+        lines = []
+        for line in live_lines(self._live, frame=frame, dot=dot, since=since):
+            line = line[:columns]
+            if line.startswith(frame):
+                lines.append(self.style(frame, "update") + self.style(line[len(frame) :], "bold"))
+            else:
+                lines.append(self.style(line, "dim"))
+        return lines
+
+    def _draw_live(self) -> None:
+        """Write the live status on fresh lines, where the prompt is about to be shown."""
+        lines = self._live_lines()
+        if lines:
+            self.out.write("".join(line + "\n" for line in lines))
+            self.flush()
+        self._drawn = len(lines)
+
+    def _refresh_live(self) -> None:
+        """Rewrite the live status above the open prompt: in place (the cursor saved and restored,
+        so typing goes on undisturbed) while it keeps its height; otherwise cleared with the prompt
+        and both shown again. Left alone while the typed line wraps, as its height is not known."""
+        if not self.prompt_open or not self.color or not self._fits(_typed()):
+            return
+        lines = self._live_lines()
+        if lines and len(lines) == self._drawn:
+            moves = "\033[1B".join(f"\r\033[2K{line}" for line in lines)
+            self.out.write(f"{_SAVE_CURSOR}\033[{self._drawn}A{moves}{_RESTORE_CURSOR}")
+            self.flush()
+        elif lines or self._drawn:
+            self.clear_line()
+            self.redraw_prompt()
+
+    def _take_live_away(self, text: str) -> None:
+        """Once the user sent ``text``, take the live status away from above it: the sent line is
+        written again where the status began (when it took one line; a longer one is left as is)."""
+        if self._drawn and self.color and self._fits(text):
+            sent = self.prompt(for_readline=False) + text
+            self.out.write(f"\033[{self._drawn + 1}A\r\033[J{sent}\n")
+            self.flush()
+
+    def _fits(self, typed: str) -> bool:
+        """Whether the prompt with ``typed`` takes one line of the terminal."""
+        return len(_strip_codes(self.prompt(for_readline=False))) + len(typed) < shutil.get_terminal_size((80, 24)).columns
 
     # -- whole lines -------------------------------------------------------------------------
 
@@ -231,6 +324,85 @@ class Renderer:
 
 def _strip_marks(text: str) -> str:
     return _CODE.sub(r"\1", _BOLD.sub(r"\1", text))
+
+
+_CODES = re.compile(r"\033\[[0-9;]*m")
+
+
+def _strip_codes(text: str) -> str:
+    return _CODES.sub("", text)
+
+
+def _typed() -> str:
+    """What the user has typed at the open prompt so far (readline's buffer)."""
+    try:
+        import readline
+
+        typed = readline.get_line_buffer()
+    except ImportError:  # pragma: no cover
+        typed = ""
+    return "" if typed.endswith("\n") else typed  # readline keeps a sent line until a key is typed
+
+
+def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, since: float = 0.0) -> list[str]:
+    """The live status of a session's plans (``/v1/sessions/{id}/progress``'s ``plans``), ``since``
+    seconds after the gateway gave it: for an executing plan, ``frame`` (the spinner), its status, run
+    time and attempt, then its gear stage, the step it runs of how many, the DEFT round and the next
+    step (or what it prepares); one line for a queued plan and for one waiting to resume."""
+    lines = []
+    for plan in plans:
+        plan_id, status = plan.get("plan_id"), plan.get("status")
+        if status == "queued":
+            lines.append(f"{dot} Plan {plan_id} is queued {dot} it starts when a plan slot is free")
+            continue
+        if status == "failed":
+            lines.append(
+                f"{dot} Plan {plan_id} is paused: its VLM endpoint rate-limited it"
+                f" {dot} resumes by itself at {_clock(plan.get('resume_at'))}"
+            )
+            continue
+        head = f"{_LIVE_STATUS.get(status, status)}"
+        if plan.get("elapsed_seconds") is not None:
+            head += f" {_duration(plan['elapsed_seconds'] + since)}"
+        parts = [f"{frame} Plan {plan_id}", head]
+        if plan.get("attempt"):
+            total = f" of {plan['max_attempts']}" if plan.get("max_attempts") else ""
+            parts.append(f"attempt {plan['attempt']}{total}")
+        lines.append(f" {dot} ".join(parts))
+        detail = [_GEARS.get(plan.get("stage"), plan.get("stage"))] if plan.get("stage") else []
+        if status == "awaiting_decision":
+            detail.append("the stage ended; the plan supervisor decides what runs next")
+        elif plan.get("steps_total"):
+            running, done, total = list(plan.get("running") or ()), plan.get("steps_done") or 0, plan["steps_total"]
+            step = f"step {min(done + 1, total) if running else done}/{total}"
+            detail.append(f"{step} {', '.join(running)}" if running else step)
+            if plan.get("round"):
+                detail.append(f"round {plan['round']}")
+            if plan.get("next_step"):
+                detail.append(f"next: {plan['next_step']}")
+        elif plan.get("phase"):
+            detail.append(str(plan["phase"]))
+        if detail:
+            lines.append(f"  {f' {dot} '.join(detail)}")
+    return lines
+
+
+def _duration(seconds: float) -> str:
+    """``42s``, ``14m 02s`` or ``1h 03m``."""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
+
+
+def _clock(stamp: Any) -> str:
+    """An ISO time as this machine's local ``HH:MM`` (the text itself when it is not one)."""
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+    except ValueError:
+        return str(stamp)
 
 
 class Waiting:

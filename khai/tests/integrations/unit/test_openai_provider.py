@@ -4,6 +4,8 @@
 """Protocol and resource tests without network calls or real credentials."""
 
 import asyncio
+import datetime
+import email.utils
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -653,10 +655,22 @@ def test_missing_optional_http_dependency_is_safe_before_dispatch(config, model_
         ("-1", None),
         ("999999999999", None),
         ("private arbitrary text", None),
-        ("Fri, 16 Oct 2026 00:00:00 GMT", None),
+        ("Fri, 16 Oct 2026 00:00:00 GMT", 0.0),  # an HTTP date already past: retry now
+        ("Fri, 16 Oct 2026 00:00:00", None),  # a date without its zone is not one
     ],
 )
 def test_retry_after_is_bounded_advisory_metadata(config, model_request, header, seconds):
+    assert _retry_after_of(config, model_request, header) == seconds
+
+
+def test_retry_after_as_a_future_http_date_is_the_seconds_until_then(config, model_request):
+    header = email.utils.format_datetime(
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=90), usegmt=True
+    )
+    assert 85 <= _retry_after_of(config, model_request, header) <= 90
+
+
+def _retry_after_of(config, model_request, header):
     async def run():
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(
@@ -669,7 +683,7 @@ def test_retry_after_is_bounded_advisory_metadata(config, model_request, header,
 
     with pytest.raises(ProviderError) as caught:
         asyncio.run(run())
-    assert caught.value.info.details.get("retry_after_seconds") == seconds
+    return caught.value.info.details.get("retry_after_seconds")
 
 
 def test_telemetry_records_usage_and_failure_without_prompt_or_credential(config, model_request):

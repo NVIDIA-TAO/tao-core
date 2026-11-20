@@ -31,6 +31,7 @@ from khai.core.contracts.scope import AccessScope, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage
 from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolResult
 from khai.core.errors import BudgetExceeded, CapabilityError, ProviderError, ValidationError
+from khai.core.llm.retry import RetryPolicy
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
 from khai.harness.context.builder import ContextBuilder, ContextInput
 from khai.harness.context.checkpoints import CheckpointPersistenceError
@@ -440,6 +441,44 @@ def test_summarization_timeout_and_external_cancellation_are_distinct():
     assert timeout.value.code == "compaction_timeout"
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(scenario(True))
+
+
+class RateLimitedSummarizer(ScriptedModel):
+    """Answers its first ``limited`` summary calls with 429, then summarizes."""
+
+    def __init__(self, limited, **kwargs):
+        super().__init__(**kwargs)
+        self.limited = limited
+
+    async def generate(self, request):
+        if request.messages[0].content == SUMMARIZER_INSTRUCTIONS and self.limited:
+            self.limited -= 1
+            self.requests.append(request)
+            raise ProviderError("provider_http_error", "429", {"status_code": 429}, retryable=True)
+        return await super().generate(request)
+
+
+def test_a_rate_limited_summary_call_is_retried_with_the_builders_retries(caplog):
+    context = ContextInput(
+        definition=definition(),
+        task={"text": "Continue"},
+        history=history(),
+        session=SESSION,
+        invocation_id="new",
+    )
+    instance = builder()
+    instance.retries = RetryPolicy(max_retries=2, base_seconds=0.001)
+    model = RateLimitedSummarizer(1)
+    with caplog.at_level(logging.WARNING, logger="khai.harness.context.compaction"):
+        compacted, _, _, _ = asyncio.run(collect_compaction(context, model, instance))
+    assert compacted.history_summary is not None
+    retries = [record for record in caplog.records if record.getMessage() == "llm.retry"]
+    assert len(retries) == 1 and retries[0].khai_event_fields["purpose"] == "compaction"
+
+    instance.retries = RetryPolicy(max_retries=1, base_seconds=0.001)
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(collect_compaction(context, RateLimitedSummarizer(5), instance))
+    assert caught.value.detail["status_code"] == 429
 
 
 def test_reported_summary_output_overflow_fails_with_output_budget_error():

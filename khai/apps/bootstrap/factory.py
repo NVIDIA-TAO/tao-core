@@ -15,6 +15,7 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import KhaiError, ProviderError
+from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
 from khai.core.interfaces.knowledge import KnowledgePort
@@ -488,12 +489,14 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     if llm.compaction is not None:
         policy = llm.compaction.policy()
         counter = EstimatedTokenCounter()
+    retries = RetryPolicy(max_retries=llm.max_retries)
     builder = ContextBuilder(
         ToolDispatcher(registry, telemetry=settings.telemetry),
         capabilities,
         retrieval,
         counter,
         telemetry=settings.telemetry,
+        retries=retries,
     )
     context = (llm.max_context_tokens, llm.context_reserve_tokens, llm.timeout_seconds)
     if cv is None:
@@ -544,7 +547,9 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     registry.register(cv_agent_binding(cv_agent))
     supervisor = PlanSupervisor(definitions.resolve(PLAN_SUPERVISOR), provider, builder)
     intake = IntakeAgent(definitions.resolve(settings.gateway), provider, builder)
-    gear = gear_agent_tasks(provider, agent_model, llm.turn_timeout_seconds, telemetry=settings.telemetry)
+    gear = gear_agent_tasks(
+        provider, agent_model, llm.turn_timeout_seconds, telemetry=settings.telemetry, retries=retries
+    )
     return _Agents(intake=intake, supervisor=supervisor, gear=gear)
 
 

@@ -20,10 +20,11 @@ class PlanBackend(Protocol):
     project supervisor on a worker thread); a refusal raises ``KhaiError``."""
 
     def queue(self) -> Mapping[str, Any]:
-        """Every owner's plans: ``queued``, ``executing``, ``commands`` and ``to_report`` (items
-        with ``owner``, ``plan_id``, ``event``, an optional ``ref``, the ``text`` the user is told
-        and an optional ``raw_error``, shown to the user as it is but kept out of the gateway agent's
-        later turns)."""
+        """Every owner's plans: ``queued``, ``executing``, ``commands``, ``resuming`` (failed plans
+        the scheduler resumes by itself: ``owner``, ``plan_id``, ``resume_at`` and whether it has come,
+        ``due``) and ``to_report`` (items with ``owner``, ``plan_id``, ``event``, an optional ``ref``,
+        the ``text`` the user is told and an optional ``raw_error``, shown to the user as it is but
+        kept out of the gateway agent's later turns)."""
         ...
 
     def start(self, owner: str, plan_id: str, executor: str) -> Mapping[str, Any]:
@@ -55,6 +56,11 @@ class PlanBackend(Protocol):
     ) -> Mapping[str, Any]:
         """Record that the user was told about a ``to_report`` item: its ``event`` and ``ref``
         (opaque, as the item carries it)."""
+        ...
+
+    def resume(self, owner: str, plan_id: str, idempotency_key: str) -> Mapping[str, Any]:
+        """Resume, by itself, a failed plan whose ``resuming`` item is due; ``ConflictError`` when
+        it no longer waits for that (resumed or stopped meanwhile, or replaced)."""
         ...
 
 

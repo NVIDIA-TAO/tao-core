@@ -76,6 +76,11 @@ class Plan:
     lease_until: float | None = None
     submitted_reported_at: float | None = None  # when the user was told it was submitted
     ended_reported_at: float | None = None  # when the user was told it ended
+    # A failed plan the plan scheduler resumes by itself at this time (its gap analysis was
+    # rate-limited by its VLM endpoint), and how many times it was resumed so since the user
+    # last did.
+    auto_resume_at: float | None = None
+    auto_resumes: int = 0
 
     @property
     def revision(self) -> int:

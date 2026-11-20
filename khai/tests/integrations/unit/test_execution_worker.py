@@ -12,6 +12,7 @@ import stat
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -35,6 +36,7 @@ from khai.core.contracts.workers import MAX_READINESS_ERROR_CHARS, MOUNT_CHECK_F
 from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.object_url_messages import CredentialReply
 from khai.integrations.compute.projects import project_identity
+from khai.integrations.compute.workers import entrypoint as entrypoint_module
 from khai.integrations.compute.workers.entrypoint import ExecutionWorker
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.runtime import ContainerObservation, ExecObservation
@@ -267,11 +269,88 @@ def test_project_and_job_lifecycles_are_logged_by_identifier(tmp_path, project, 
         "Job plan/project/run/job: submitted -> starting (exit_code=- error=-)",
         "Job plan/project/run/job: starting -> running (exit_code=- error=-)",
         "Project plan/project: ready -> running (container=container-1 stop_reason=- error=-)",
+        "Job plan/project/run/job output: completed",  # the operation's output, forwarded
         "Job plan/project/run/job: running -> succeeded (exit_code=0 error=-)",
         "Project plan/project: running -> ready (container=container-1 stop_reason=- error=-)",
         "Project plan/project: ready -> stop_requested (container=container-1 stop_reason=- error=-)",
         "Project plan/project: stop_requested -> closed (container=container-1 stop_reason=- error=-)",
     ]
+
+
+def _forwarded_lines(chunks, secrets=(), *, clock=None):
+    """What ``_forwarded`` logs of a Job's output ``chunks``; it passes every chunk on unchanged."""
+    handle = SimpleNamespace(key=SimpleNamespace(execution=SimpleNamespace(
+        plan_id="plan", project_id="project", run_id="run", job_id="job")))
+    records = []
+    def record(message, *arguments):
+        records.append(message % arguments)
+
+    with mock.patch.object(entrypoint_module.JOB_OUTPUT, "info", record), \
+            mock.patch.object(entrypoint_module.JOB_OUTPUT, "warning", record):
+        if clock is not None:
+            with mock.patch.object(entrypoint_module.time, "monotonic", clock):
+                passed = list(entrypoint_module._forwarded(handle, iter(chunks), secrets))
+        else:
+            passed = list(entrypoint_module._forwarded(handle, iter(chunks), secrets))
+    assert passed == list(chunks)
+    return [record.removeprefix("Job plan/project/run/job output: ") for record in records]
+
+
+def test_a_jobs_output_reaches_the_log_line_by_line_as_a_terminal_shows_it():
+    chunks = [
+        b"epoch 1: loss 0.5\nepo",
+        b"ch 2: loss 0.4\r\n",  # a line split across chunks, with a CRLF ending
+        b"  3%|#  | 1/30\r 50%|##### | 15/30\r100%|##########| 30/30\n",  # a progress bar redrawn
+        b"\x1b[32mgreen\x1b[0m text\n\n   \n",  # colour codes dropped, blank lines left out
+        b"no newline at the end",
+    ]
+    assert _forwarded_lines(chunks) == [
+        "epoch 1: loss 0.5",
+        "epoch 2: loss 0.4",
+        "100%|##########| 30/30",
+        "green text",
+        "no newline at the end",
+    ]
+
+
+def test_the_credentials_a_job_got_are_masked_in_its_forwarded_output():
+    output = f"env KHAI_LLM_API_KEY={SECRET}\nkey again {SECRET}{SECRET}\n".encode()
+    lines = _forwarded_lines([output], [SECRET, ""])
+    assert lines == ["env KHAI_LLM_API_KEY=[masked]", "key again [masked][masked]"]
+
+
+def test_a_long_line_is_cut_and_a_chatty_job_is_capped_per_minute():
+    (line,) = _forwarded_lines([b"x" * 5000 + b"\n"])
+    assert line == "x" * entrypoint_module.MAX_OUTPUT_LINE_CHARS
+    now = [0.0]
+    chunks = [b"line\n" * (entrypoint_module.MAX_OUTPUT_LINES_PER_MINUTE + 5)]
+    lines = _forwarded_lines(chunks, clock=lambda: now[0])
+    assert lines[:-1] == ["line"] * entrypoint_module.MAX_OUTPUT_LINES_PER_MINUTE
+    assert lines[-1] == (
+        "5 lines left out of this log (more than 1200 a minute); the Job's logs keep them"
+    )
+
+
+def test_a_worker_set_not_to_forward_keeps_job_output_out_of_its_log(tmp_path, project, caplog):
+    caplog.set_level(logging.INFO, logger="khai.integrations")
+    runtime = FakeRuntime()
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime, forward_output=False)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            handle = await executor.submit(job(project))
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            runtime.finish("exec-1", text=b"secret-looking output\n")
+            await terminal(executor, handle)
+            return (await executor.logs(handle, tail=10, max_bytes=1000)).text
+        finally:
+            await executor.shutdown()
+
+    kept = asyncio.run(scenario())
+    assert "secret-looking output" in kept  # still kept with the Job
+    assert "output:" not in caplog.text
 
 
 def test_multiple_runs_and_jobs_reuse_one_container_until_explicit_project_close(tmp_path, project):
