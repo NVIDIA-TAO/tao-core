@@ -9,7 +9,7 @@
       "images": {
         "pytorch": "nvcr.io/nvstaging/khai/khai-pytorch@sha256:032ce1fac51d276c02dcd14adf1e73b842a82d324f0c73cd36a5bb75ac889fe6",
         "deploy": "nvcr.io/nvstaging/khai/khai-deploy@sha256:c566d559b9696de0340ccca449c165bee7d6e3abf8ceb0a0be00910a38f4c112",
-        "data_services": "nvcr.io/nvstaging/khai/khai-data-services@sha256:641021996d318148a10cc036e94768bd55d481815aeb0ffdab4bf8029113b5e6"
+        "data_services": "nvcr.io/nvstaging/khai/khai-data-services@sha256:b7892dfeb94bfe3e748c9e5aa3f0b2c1146c5b85a61e7ad933f9fee81255c51d"
       },
       "default_image": "pytorch",
       "operation_images": {

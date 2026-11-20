@@ -86,6 +86,10 @@ class GatewayClient:
     def list_plans(self, session_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/sessions/{_segment(session_id)}/plans")
 
+    def plan_progress(self, session_id: str) -> dict[str, Any]:
+        """The live progress of the session's plans (``plans``), as the gateway's plan threads last saw it."""
+        return self._request("GET", f"/v1/sessions/{_segment(session_id)}/progress")
+
     def put_storage_endpoint(self, endpoint: dict[str, Any]) -> dict[str, Any]:
         """Add or replace one S3 endpoint's credentials on the gateway."""
         return self._request("PUT", "/v1/storage/endpoints", json=endpoint)

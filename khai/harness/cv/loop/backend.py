@@ -53,3 +53,7 @@ class CvPlanBackend:
     ) -> Mapping[str, Any]:
         values = {"plan_id": plan_id, "event": event, **({"ref": ref} if ref else {})}
         return self._run(self._config_path, owner, "reported", values)
+
+    def resume(self, owner: str, plan_id: str, idempotency_key: str) -> Mapping[str, Any]:
+        values = {"plan_id": plan_id, "idempotency_key": idempotency_key, "automatic": True}
+        return self._run(self._config_path, owner, "plan-resume", values)

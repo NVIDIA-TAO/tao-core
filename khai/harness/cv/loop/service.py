@@ -43,6 +43,15 @@ reason, without a decision of the plan supervisor: its ``ended`` item carries th
 ``raw_error``, which the user sees as it is. Once the user fixed the worker, ``resume_plan`` runs
 the same plan again from where it stopped.
 
+A gap analysis whose VLM endpoint still rate-limits it after its retries (a step failed with
+``vlm_rate_limited``) fails the plan the same way, with the step's error as its reason, but the
+plan resumes by itself: ``queue`` lists it under ``resuming`` with its ``resume_at``
+(``ServicePorts.rate_limit_resume_seconds`` after it failed), and the plan scheduler calls
+``resume_plan`` with ``automatic`` once that time has come. At most
+``ServicePorts.max_auto_resumes`` automatic resumes follow each other; after them the plan stays
+failed until the user resumes it (which starts the count again). Meanwhile the user can resume it
+at once, or stop it (``stop``: the automatic resume is cancelled and the plan is ``stopped``).
+
 One plan executor drives a started plan at a time: ``start`` and ``status`` with ``lease`` take or renew
 its lease (``LEASE_SECONDS``), and a plan leased to another executor is refused with
 ``plan_leased``.
@@ -158,8 +167,27 @@ REPORT_TEXTS = {
     "handled": (
         "The plan supervisor handled the user's command to {kind} plan {plan_id}. Its report:\n\n{report}"
     ),
+    # The end of a plan its rate-limited gap analysis failed, which resumes by itself.
+    "rate_limited": (
+        "Plan {plan_id} has failed for now: the VLM endpoint of its gap analysis still rate-limited it"
+        " (HTTP 429) after every retry, so nothing runs until it resumes by itself at {resume_at}"
+        " (automatic resume {number} of {most}) and continues where it stopped. Until then the user"
+        " can resume it at once, or stop it."
+    ),
+    # The same end once the automatic resumes are used up.
+    "rate_limited_final": (
+        "Plan {plan_id} has failed: the VLM endpoint of its gap analysis still rate-limited it"
+        " (HTTP 429) after every retry and {most} automatic resumes, so the plan stopped and nothing"
+        " more runs. Once the endpoint accepts requests again, the user can resume the plan, which"
+        " continues where it stopped."
+    ),
 }
 PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value  # a step's error code that fails its plan
+# A step's error code that fails its plan until the plan scheduler resumes it by itself.
+RATE_LIMITED = ErrorCode.VLM_RATE_LIMITED.value
+RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED)  # the failed steps resume_plan runs again
+RATE_LIMIT_RESUME_SECONDS = 600.0
+MAX_AUTO_RESUMES = 3
 # How long a plan may wait for the plan supervisor's decision after a stage ended before the user is
 # told (once per stage).
 DECISION_OVERDUE_SECONDS = 600.0
@@ -316,6 +344,10 @@ class ServicePorts:
     clock: Callable[[], float] = time.time
     new_plan_id: Callable[[], str] = field(default=_new_plan_id)
     decision_overdue_seconds: float = DECISION_OVERDUE_SECONDS
+    # A plan its rate-limited gap analysis failed resumes by itself this long after it failed, at
+    # most ``max_auto_resumes`` times in a row (a resume by the user starts the count again).
+    rate_limit_resume_seconds: float = RATE_LIMIT_RESUME_SECONDS
+    max_auto_resumes: int = MAX_AUTO_RESUMES
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
     # What a diagnosis reads: the gateway's log folder and the gear sessions' records folder (None:
     # this process keeps none).
@@ -424,9 +456,10 @@ class CvService:
         """Every owner's plans, for the plan scheduler, oldest first: ``queued`` (waiting to be
         started, with no pending plan command), ``executing`` (started and not ended, with their
         lease), ``commands`` (queued or ended plans with a pending plan command, which no
-        execution handles) and ``to_report`` (a start, a stage's end, an overdue decision, an
-        end or a handled plan command the user has not been told about; a failed plan's end with
-        its ``raw_error``)."""
+        execution handles), ``resuming`` (failed plans the scheduler resumes by itself, with their
+        ``resume_at`` and whether it has come: ``due``) and ``to_report`` (a start, a stage's end,
+        an overdue decision, an end or a handled plan command the user has not been told about; a
+        failed plan's end with its ``raw_error``)."""
         plans = self._store.plans()
         now = self._ports.clock()
         with_commands = {command.plan_id for command in self._store.pending_commands()}
@@ -452,6 +485,18 @@ class CvService:
                 for plan in plans
                 if plan.plan_id in with_commands
                 and (plan.status is LoopStatus.QUEUED or plan.status.terminal)
+            ],
+            "resuming": [
+                {
+                    **self._entry(plan),
+                    "resume_at": _timestamp(plan.auto_resume_at),
+                    "due": plan.auto_resume_at <= now,
+                    "auto_resumes": plan.auto_resumes,
+                }
+                for plan in plans
+                if plan.status is LoopStatus.FAILED
+                and plan.auto_resume_at is not None
+                and self._store.replaced_by(plan.plan_id) is None
             ],
             "to_report": [
                 *(item for plan in plans for item in self._unreported(plan)),
@@ -821,16 +866,21 @@ class CvService:
         call = WriteCall(idempotency_key, "answer_decision", {"plan_id": plan_id, "decision": decision})
         return self._once(call, lambda: self._answer_decision(plan_id, decision))
 
-    def resume_plan(self, idempotency_key: str, plan_id: str) -> dict[str, Any]:
+    def resume_plan(self, idempotency_key: str, plan_id: str, automatic: bool = False) -> dict[str, Any]:
         """Resume a plan that failed because its worker failed the preflight check, once the user fixed
-        the worker: the same plan (its revision, the proposal the user approved) runs again from where
-        it stopped. Its failed stage runs again, and its step is submitted again by the next reconcile:
-        the gear session continues its saved state, checking the worker again first. The plan's lease
-        is released for the plan executor, and the time it spent failed is not counted against its
-        wall-clock budget. ``plan_not_failed`` for a plan that did not fail, ``plan_replaced`` for one
-        that was replaced."""
-        call = WriteCall(idempotency_key, "resume_plan", {"plan_id": plan_id})
-        return self._once(call, lambda: self._resume_plan(self._owned_plan(plan_id)))
+        the worker, or because the VLM endpoint of its gap analysis rate-limited it: the same plan (its
+        revision, the proposal the user approved) runs again from where it stopped. Its failed stage
+        runs again, and its step is submitted again by the next reconcile: the gear session continues
+        its saved state, checking the worker again first, and runs its rate-limited step again. The
+        plan's lease is released for the plan executor, and the time it spent failed is not counted
+        against its wall-clock budget. ``automatic``: the plan scheduler's resume of a plan waiting
+        for it (``queue``'s ``resuming``), counted against ``max_auto_resumes``; a resume by the user
+        starts that count again. ``plan_not_failed`` for a plan that did not fail, ``plan_replaced``
+        for one that was replaced, ``no_automatic_resume`` for an automatic resume of a plan that
+        waits for none."""
+        arguments = {"plan_id": plan_id, **({"automatic": True} if automatic else {})}
+        call = WriteCall(idempotency_key, "resume_plan", arguments)
+        return self._once(call, lambda: self._resume_plan(self._owned_plan(plan_id), automatic))
 
     def stop(self, idempotency_key: str, plan_id: str, reason: str) -> dict[str, Any]:
         """Stop the loop; a running stage is cancelled by the next reconciles."""
@@ -996,7 +1046,7 @@ class CvService:
                 {"replaced_by": replaced_by},
             )
         kind = CommandKind(command["kind"])
-        if kind is CommandKind.STOP and plan.status.terminal:
+        if kind is CommandKind.STOP and plan.status.terminal and not _waits_to_resume(plan):
             raise ConflictError(
                 "loop_finished",
                 f"The loop already ended: {plan.status.value}",
@@ -1065,12 +1115,26 @@ class CvService:
             items.extend(self._unreported_stages(plan))
         elif plan.ended_reported_at is None and self._store.replaced_by(plan.plan_id) is None:
             if plan.status is LoopStatus.FAILED:
-                items.append({**self._report(plan, "ended", text="failed"), "raw_error": plan.reason})
+                items.append({**self._failed_report(plan), "raw_error": plan.reason})
                 return items
             runs = self._store.agent_runs(plan.plan_id, 1)
             report = (runs[0].report if runs else None) or plan.reason or "no report"
             items.append(self._report(plan, "ended", report=report))
         return items
+
+    def _failed_report(self, plan: Plan) -> dict[str, Any]:
+        """The ``ended`` item of a failed plan: its worker failed the preflight check (``failed``),
+        or its gap analysis was rate-limited and it resumes by itself (``rate_limited``) or no
+        more (``rate_limited_final``)."""
+        stages = self._store.stages(plan.plan_id)
+        most = self._ports.max_auto_resumes
+        if not stages or _rate_limited_failure(self._store.steps(stages[-1])) is None:
+            return self._report(plan, "ended", text="failed")
+        if plan.auto_resume_at is None:
+            return self._report(plan, "ended", text="rate_limited_final", most=most)
+        resume_at = _timestamp(plan.auto_resume_at)
+        number = plan.auto_resumes + 1
+        return self._report(plan, "ended", text="rate_limited", resume_at=resume_at, number=number, most=most)
 
     def _unreported_stages(self, plan: Plan) -> list[dict[str, Any]]:
         """The running plan's ended stages the user was not told about (``progress``), and its
@@ -1135,7 +1199,7 @@ class CvService:
             task.pop("data")  # new data replaces every dataset
         created = self._create_plan(merged(task, change), None, Replan(old.plan_id, reason))
         parent_status = old.status
-        if not old.status.terminal:
+        if not old.status.terminal or _waits_to_resume(old):
             stopped = self._stop(old, f"replanned as {created['plan_id']}: {reason}")
             parent_status = LoopStatus(stopped["status"])
         return {**created, "parent_plan_id": old.plan_id, "parent_status": parent_status.value}
@@ -1417,7 +1481,7 @@ class CvService:
         stage = self._stage(plan_id, candidate["attempt"], Gear(candidate["stage"]))
         return (stage.judgment or {}).get("targets", {})
 
-    def _resume_plan(self, plan: Plan) -> dict[str, Any]:
+    def _resume_plan(self, plan: Plan, automatic: bool = False) -> dict[str, Any]:
         if plan.status is not LoopStatus.FAILED:
             raise ConflictError(
                 "plan_not_failed",
@@ -1431,10 +1495,17 @@ class CvService:
                 f"Plan {plan.plan_id} was replaced by {replaced_by}; it does not resume",
                 {"replaced_by": replaced_by},
             )
+        if automatic and not _waits_to_resume(plan):
+            raise ConflictError(
+                "no_automatic_resume",
+                f"Plan {plan.plan_id} waits for no automatic resume",
+                {"auto_resumes": plan.auto_resumes},
+            )
         now = self._ports.clock()
         stage = self._store.stages(plan.plan_id)[-1]
+        rate_limited = _rate_limited_failure(self._store.steps(stage)) is not None
         for step in self._store.steps(stage):
-            if step.status is StepStatus.FAILED and step.error_code == PREFLIGHT_FAILED:
+            if step.status is StepStatus.FAILED and step.error_code in RESUMABLE_CODES:
                 self._store.update_step(
                     replace(step, status=StepStatus.PENDING, error=None, error_code=None, error_details=None)
                 )
@@ -1450,7 +1521,9 @@ class CvService:
             )
         )
         failed_for = now - (stage.ended_at if stage.ended_at is not None else now)
-        reason = f"resumed: attempt {stage.attempt} {stage.gear.value} gear checks its worker again"
+        what = "runs its rate-limited gap analysis again" if rate_limited else "checks its worker again"
+        by = f"by itself ({plan.auto_resumes + 1} of {self._ports.max_auto_resumes})" if automatic else ""
+        reason = f"resumed{' ' + by if by else ''}: attempt {stage.attempt} {stage.gear.value} gear {what}"
         plan = replace(
             plan,
             status=LoopStatus.RUNNING,
@@ -1459,6 +1532,8 @@ class CvService:
             executor_id=None,
             lease_until=None,
             ended_reported_at=None,
+            auto_resume_at=None,
+            auto_resumes=plan.auto_resumes + 1 if automatic else 0,
         )
         self._store.update_plan(plan)
         log_event(
@@ -1469,6 +1544,9 @@ class CvService:
             attempt=stage.attempt,
             gear=stage.gear.value,
             failed_for_s=round(failed_for, 1),
+            automatic=automatic,
+            rate_limited=rate_limited,
+            auto_resumes=plan.auto_resumes,
         )
         return {
             "plan_id": plan.plan_id,
@@ -1479,6 +1557,11 @@ class CvService:
         }
 
     def _stop(self, plan: Plan, reason: str) -> dict[str, Any]:
+        if _waits_to_resume(plan):  # its automatic resume is cancelled; nothing runs meanwhile
+            plan = replace(plan, status=LoopStatus.STOPPED, reason=reason, auto_resume_at=None)
+            self._store.update_plan(plan)
+            log_event(_LOGGER, "plan.auto_resume_cancelled", plan_id=plan.plan_id, revision=plan.revision)
+            return {"plan_id": plan.plan_id, "status": plan.status.value}
         if plan.status.terminal:
             raise ConflictError(
                 "loop_finished",
@@ -1525,20 +1608,42 @@ class CvService:
 
     def _end_stage(self, plan: Plan, stage: Stage, budget_reason: str | None) -> None:
         """Record the ended stage's outcome; the plan then waits for the plan supervisor's decision,
-        unless it was stopping (``stopped``) or the stage's worker failed its preflight check
-        (``failed``, the check's report as its reason: nothing is decided, the plan cannot run)."""
+        unless it was stopping (``stopped``), the stage's worker failed its preflight check
+        (``failed``, the check's report as its reason: nothing is decided, the plan cannot run) or
+        its gap analysis was rate-limited (``failed`` with the step's error as its reason, and an
+        automatic resume ``rate_limit_resume_seconds`` later while ``max_auto_resumes`` allows)."""
         attempt = self._attempt(plan.plan_id, stage.attempt)
         outcome = extract(
             self._runner.reports(stage), targets(attempt.gears), self._context.defaults["limits"]
         )
         outcome["gpu_hours_used"] = self._store.gpu_seconds(plan.plan_id, attempt.number) / SECONDS_PER_HOUR
         preflight = _preflight_failure(self._store.steps(stage))
+        rate_limited = _rate_limited_failure(self._store.steps(stage))
+        now = self._ports.clock()
         with self._store.transaction():
-            self._store.update_stage(replace(stage, outcome=outcome, ended_at=self._ports.clock()))
+            self._store.update_stage(replace(stage, outcome=outcome, ended_at=now))
             if plan.status is LoopStatus.STOPPING:
                 self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
             elif preflight is not None:
                 self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=preflight))
+            elif rate_limited is not None:
+                resumes = plan.auto_resumes < self._ports.max_auto_resumes
+                resume_at = now + self._ports.rate_limit_resume_seconds if resumes else None
+                failed = LoopStatus.FAILED
+                self._store.update_plan(
+                    replace(plan, status=failed, reason=rate_limited, auto_resume_at=resume_at)
+                )
+                log_event(
+                    _LOGGER,
+                    "plan.rate_limited",
+                    level=logging.WARNING,
+                    plan_id=plan.plan_id,
+                    attempt=stage.attempt,
+                    gear=stage.gear.value,
+                    resume_at=_timestamp(resume_at) if resume_at is not None else None,
+                    auto_resumes=plan.auto_resumes,
+                    max_auto_resumes=self._ports.max_auto_resumes,
+                )
             else:
                 reason = budget_reason or _stage_ended_reason(stage)
                 self._store.update_plan(replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason))
@@ -1755,6 +1860,8 @@ class CvService:
         }
         if plan.parent_plan_id is not None:
             brief["parent_plan_id"] = plan.parent_plan_id
+        if _waits_to_resume(plan):  # its gap analysis was rate-limited: the scheduler resumes it
+            brief["resume_at"] = _timestamp(plan.auto_resume_at)
         replaced_by = self._store.replaced_by(plan.plan_id)
         if replaced_by is not None:
             brief["replaced_by"] = replaced_by
@@ -1767,6 +1874,8 @@ class CvService:
         view = {
             **self._brief(plan),
             "reason": plan.reason,
+            # when the plan executor started it (shifted past any time it spent failed)
+            "started_at": None if plan.started_at is None else _timestamp(plan.started_at),
             "targets": targets(gears),
             "budget": self._budget_view(plan, len(attempts)),
             "attempts": [
@@ -1944,6 +2053,20 @@ def _next_action(status: LoopStatus) -> str:
 def _stage_ended_reason(stage: Stage) -> str:
     """Why a plan waits after a stage ended without running out of a budget."""
     return f"attempt {stage.attempt} {stage.gear.value} gear {stage.status.value}"
+
+
+def _rate_limited_failure(steps: list[StepRecord]) -> str | None:
+    """The error of a step failed with ``vlm_rate_limited`` (its gap analysis' VLM endpoint still
+    rate-limited it after its retries), or None."""
+    for step in steps:
+        if step.status is StepStatus.FAILED and step.error_code == RATE_LIMITED:
+            return step.error or "the VLM endpoint of the gap analysis rate-limited it (HTTP 429)"
+    return None
+
+
+def _waits_to_resume(plan: Plan) -> bool:
+    """Whether ``plan`` failed and the plan scheduler resumes it by itself."""
+    return plan.status is LoopStatus.FAILED and plan.auto_resume_at is not None
 
 
 def _preflight_failure(steps: list[StepRecord]) -> str | None:

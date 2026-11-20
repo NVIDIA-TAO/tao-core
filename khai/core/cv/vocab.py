@@ -611,6 +611,9 @@ class ErrorCode(Name):
     UNSUPPORTED_SPACE = "unsupported_space"
     UNSUPPORTED_TASK = "unsupported_task"
     USER_STAGING_REQUIRED = "user_staging_required"
+    # A gap analysis' VLM endpoint still answered 429 after its retries: the plan fails, and the plan
+    # scheduler resumes it by itself later (raised by the CV operation package's Astra client).
+    VLM_RATE_LIMITED = "vlm_rate_limited"
     WORKER_PREFLIGHT_FAILED = "worker_preflight_failed"  # a worker cannot run a plan Project: the plan fails
     WORKFLOW_CHANGED = "workflow_changed"
     WORKFLOW_ID_TAKEN = "workflow_id_taken"

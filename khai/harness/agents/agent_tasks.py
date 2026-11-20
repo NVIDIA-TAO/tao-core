@@ -21,7 +21,7 @@ import logging
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol
 
@@ -30,9 +30,10 @@ from jsonschema import Draft202012Validator
 from khai.core.contracts.llm import AgentModelConfig, LLMRequest, Message, Role
 from khai.core.errors import KhaiError
 from khai.core.interfaces.llm import LLMPort
+from khai.core.llm.retry import RetryPolicy, with_retries
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.instructions import GEAR_AGENT, agent_instructions
-from khai.harness.logs import elapsed_ms, log_event
+from khai.harness.logs import elapsed_ms, log_event, notice_logger
 
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -88,7 +89,9 @@ class LlmAgentTasks:
     task as JSON, and the result schema as the response schema, or, for a model without structured
     output (``ModelCapabilities.supports_structured_output``), inside the task message. An answer
     outside the schema is sent back with the errors, up to ``attempts`` calls; then, or on a model
-    error or ``timeout_seconds``, the default answers.
+    error or ``timeout_seconds``, the default answers. A rate-limited model call is retried as
+    ``retries`` says (``khai.core.llm.retry``) within ``timeout_seconds``; when its retries are
+    exhausted, that is logged and the default answers.
     """
 
     llm: LLMPort
@@ -97,6 +100,7 @@ class LlmAgentTasks:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     attempts: int = DEFAULT_ATTEMPTS
     telemetry: TelemetryRecorder | None = None
+    retries: RetryPolicy = field(default_factory=RetryPolicy)
 
     def run(self, task: AgentTask) -> AgentTaskResult:
         with observe(
@@ -140,13 +144,16 @@ class LlmAgentTasks:
         ]
         input_tokens = output_tokens = 0
         for _ in range(self.attempts):
-            turn = await self.llm.generate(
-                LLMRequest(
-                    request_id=uuid.uuid4().hex,
-                    model=self.model,
-                    messages=tuple(messages),
-                    response_schema=task.result_schema if structured else None,
-                )
+            request = LLMRequest(
+                request_id=uuid.uuid4().hex,
+                model=self.model,
+                messages=tuple(messages),
+                response_schema=task.result_schema if structured else None,
+            )
+            turn = await with_retries(
+                lambda request=request: self.llm.generate(request),
+                self.retries,
+                on_retry=notice_logger(_LOGGER, model=self.model.model.name, task=task.name),
             )
             input_tokens += turn.usage.input_tokens or 0
             output_tokens += turn.usage.output_tokens or 0
@@ -187,7 +194,19 @@ def _problems(text: str, schema: Mapping[str, Any]) -> list[str]:
 
 
 def gear_agent_tasks(
-    llm: LLMPort, model: AgentModelConfig, timeout_seconds: float, telemetry: TelemetryRecorder | None = None
+    llm: LLMPort,
+    model: AgentModelConfig,
+    timeout_seconds: float,
+    telemetry: TelemetryRecorder | None = None,
+    retries: RetryPolicy | None = None,
 ) -> LlmAgentTasks:
-    """The gear agent: agent tasks answered by ``llm`` with the gear agent's instructions."""
-    return LlmAgentTasks(llm, model, agent_instructions(GEAR_AGENT), timeout_seconds, telemetry=telemetry)
+    """The gear agent: agent tasks answered by ``llm`` with the gear agent's instructions, its
+    rate-limited model calls retried as ``retries`` says (default ``RetryPolicy()``)."""
+    return LlmAgentTasks(
+        llm,
+        model,
+        agent_instructions(GEAR_AGENT),
+        timeout_seconds,
+        telemetry=telemetry,
+        retries=retries if retries is not None else RetryPolicy(),
+    )

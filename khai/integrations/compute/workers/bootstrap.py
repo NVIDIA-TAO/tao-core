@@ -24,6 +24,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     PlainValidator,
+    StrictBool,
     StrictFloat,
     StrictInt,
     StrictStr,
@@ -77,6 +78,7 @@ class WorkerConfiguration:
     stop_timeout_seconds: int = 10
     data_dir: Path | None = None
     telemetry_sample_seconds: float = 5.0
+    forward_job_output: bool = True  # each Job's output is also written to the service's log (the journal)
 
     def __post_init__(self) -> None:
         resources = ResourceRequirements(gpu_devices=self.required_gpu_devices)
@@ -194,6 +196,7 @@ class WorkerDocument(BaseModel):
     stop_timeout_seconds: StrictInt = WorkerConfiguration.stop_timeout_seconds
     data_dir: Path | None = WorkerConfiguration.data_dir
     telemetry_sample_seconds: StrictFloat = WorkerConfiguration.telemetry_sample_seconds
+    forward_job_output: StrictBool = WorkerConfiguration.forward_job_output
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -224,6 +227,7 @@ class WorkerDocument(BaseModel):
             stop_timeout_seconds=self.stop_timeout_seconds,
             data_dir=self.data_dir,
             telemetry_sample_seconds=self.telemetry_sample_seconds,
+            forward_job_output=self.forward_job_output,
         )
 
 
@@ -380,6 +384,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 stop_timeout_seconds=configuration.stop_timeout_seconds,
                 host_disconnect_timeout_seconds=configuration.host_disconnect_timeout_seconds,
                 transfers=transfers,
+                forward_output=configuration.forward_job_output,
             )
         )
         try:
@@ -477,7 +482,9 @@ def configure_logging() -> None:
     """Send this package's INFO records, and other libraries' warnings, to stderr.
 
     systemd stores the service's stderr in its journal and adds timestamps. Records carry
-    identifiers and codes only, never configuration values or container output.
+    identifiers and codes, never configuration values; a Job's output (its operation's stdout and
+    stderr) is written too, a line per record after the Job's ids, while ``forward_job_output`` is
+    on (``KHAI_FORWARD_JOB_OUTPUT``), with the credential values the worker gave it masked.
     """
     logging.basicConfig(level=logging.WARNING, format=_LOG_FORMAT, stream=sys.stderr)
     logging.getLogger(_PACKAGE_LOGGER).setLevel(logging.INFO)

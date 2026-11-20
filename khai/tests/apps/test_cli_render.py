@@ -4,12 +4,14 @@
 """The chat's terminal layout (khai.apps.cli.render) and the live plan updates (ChatView)."""
 
 import io
+import os
 import threading
 import unittest
 from unittest import mock
 
+from khai.apps.cli.client import GatewayError
 from khai.apps.cli.main import ChatView
-from khai.apps.cli.render import Renderer, use_color
+from khai.apps.cli.render import Renderer, live_lines, use_color
 
 
 class Terminal(io.StringIO):
@@ -93,6 +95,110 @@ class RendererTests(unittest.TestCase):
         self.assertEqual((seen, renderer.prompt_open), ([True], False))
 
 
+PLAN = {
+    "plan_id": "plan-7f3a",
+    "status": "running",
+    "elapsed_seconds": 842,
+    "attempt": 2,
+    "max_attempts": 3,
+    "stage": "data",
+    "steps_done": 4,
+    "steps_total": 9,
+    "running": ["i1_gap"],
+    "next_step": "i1_route",
+    "round": 1,
+}
+
+
+class LiveStatusTests(unittest.TestCase):
+    def test_each_plan_shows_its_status_run_time_attempt_stage_and_step(self):
+        lines = live_lines(
+            [
+                PLAN,
+                {**PLAN, "plan_id": "plan-8a2b", "status": "awaiting_decision", "elapsed_seconds": 3725},
+                {"plan_id": "plan-5d0e", "status": "running", "stage": "model", "phase": "staging the data"},
+                {"plan_id": "plan-9b1c", "status": "queued"},
+                {"plan_id": "plan-2e8d", "status": "failed", "resume_at": "not a time"},
+            ],
+            frame="*",
+            dot="-",
+            since=3.4,
+        )
+        self.assertEqual(
+            lines,
+            [
+                "* Plan plan-7f3a - running 14m 05s - attempt 2 of 3",
+                "  Data Gear - step 5/9 i1_gap - round 1 - next: i1_route",
+                "* Plan plan-8a2b - waiting for a decision 1h 02m - attempt 2 of 3",
+                "  Data Gear - the stage ended; the plan supervisor decides what runs next",
+                "* Plan plan-5d0e - running",
+                "  Model Gear - staging the data",
+                "- Plan plan-9b1c is queued - it starts when a plan slot is free",
+                "- Plan plan-2e8d is paused: its VLM endpoint rate-limited it - resumes by itself at not a time",
+            ],
+        )
+
+    def renderer(self):
+        renderer = Renderer(Terminal(), io.StringIO(), color=True)
+        renderer.prompt_open = True
+        return renderer
+
+    def written(self, renderer, act, typed="stop it"):
+        renderer.out.seek(0)
+        renderer.out.truncate()
+        with mock.patch("khai.apps.cli.render._typed", return_value=typed), mock.patch(
+            "shutil.get_terminal_size", return_value=os.terminal_size((100, 30))
+        ):
+            act()
+        return renderer.out.getvalue()
+
+    def test_the_status_is_shown_above_the_open_prompt_and_redrawn_in_place_without_moving_the_cursor(self):
+        renderer = self.renderer()
+        first = self.written(renderer, lambda: renderer.set_live([PLAN]))
+        self.assertTrue(first.startswith("\r\033[2K"))  # the prompt's line, cleared and shown again under it
+        self.assertIn("Plan plan-7f3a", first)
+        self.assertTrue(first.endswith("\033[1;36myou>\033[0m stop it"))
+        self.assertEqual(first.count("\n"), 2)
+
+        moved = self.written(renderer, lambda: renderer.set_live([{**PLAN, "steps_done": 5}]))
+        self.assertTrue(moved.startswith("\0337\033[2A\r\033[2K"))  # cursor saved, up to the status
+        self.assertTrue(moved.endswith("\0338"))  # and back where the user types
+        self.assertIn("step 6/9", moved)
+        self.assertNotIn("\n", moved)
+
+    def test_a_status_that_changes_height_is_cleared_with_the_prompt_and_both_shown_again(self):
+        renderer = self.renderer()
+        self.written(renderer, lambda: renderer.set_live([PLAN]))
+        grown = self.written(renderer, lambda: renderer.set_live([PLAN, {"plan_id": "plan-9b1c", "status": "queued"}]))
+        self.assertTrue(grown.startswith("\r\033[2A\033[J"))
+        self.assertEqual(grown.count("\n"), 3)
+        gone = self.written(renderer, lambda: renderer.set_live([]))
+        self.assertEqual(gone, "\r\033[3A\033[J\033[1;36myou>\033[0m stop it")
+
+    def test_while_the_typed_line_wraps_the_status_is_left_alone(self):
+        renderer = self.renderer()
+        self.written(renderer, lambda: renderer.set_live([PLAN]))
+        self.assertEqual(self.written(renderer, renderer.tick, typed="x" * 120), "")
+
+    def test_the_sent_line_takes_the_status_away(self):
+        renderer = Renderer(Terminal(), io.StringIO(), color=True)
+        renderer.set_live([PLAN])  # polled while a turn ran: shown when the prompt opens
+        with mock.patch("builtins.input", return_value="stop it"), mock.patch(
+            "shutil.get_terminal_size", return_value=os.terminal_size((100, 30))
+        ):
+            self.assertEqual(renderer.read_line(), "stop it")
+        out = renderer.out.getvalue()
+        self.assertTrue(out.endswith("\033[3A\r\033[J\033[1;36myou>\033[0m stop it\n"))  # status and prompt rewritten
+        self.assertIn("Plan plan-7f3a", out)
+
+    def test_without_colour_there_is_no_live_status(self):
+        renderer, out, _ = plain()
+        renderer.prompt_open = True
+        renderer.set_live([PLAN])
+        renderer.tick()
+        self.assertEqual(out.getvalue(), "")
+
+
 class FakeClient:
     """A session whose stored messages the test appends to, as the gateway does."""
 
@@ -158,6 +264,27 @@ class ChatViewTests(unittest.TestCase):
             stop.set()
             watcher.join()
         self.assertIn("plan update> Progress on plan p1", out.getvalue())
+
+    def test_the_watcher_shows_the_plans_live_progress_and_stops_asking_a_gateway_without_it(self):
+        client = FakeClient()
+        client.plan_progress = mock.Mock(return_value={"plans": [PLAN]})
+        renderer = Renderer(Terminal(), io.StringIO(), color=True)
+        view = ChatView(client, "s", renderer, [])
+        with mock.patch.object(renderer, "set_live") as shown:
+            view.update_progress()
+            shown.assert_called_once_with([PLAN])
+            client.plan_progress.side_effect = GatewayError("not_found", "Not Found", 404)
+            view.update_progress()
+            view.update_progress()
+        self.assertEqual(client.plan_progress.call_count, 2)  # not asked again after the 404
+        self.assertFalse(view.progress)
+
+    def test_without_colour_the_watcher_never_asks_for_progress(self):
+        client = FakeClient()
+        client.plan_progress = mock.Mock()
+        renderer, _, _ = plain()
+        ChatView(client, "s", renderer, []).update_progress()
+        client.plan_progress.assert_not_called()
 
 
 if __name__ == "__main__":

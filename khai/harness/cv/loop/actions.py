@@ -217,10 +217,22 @@ ACTIONS: dict[str, Action] = {
         False,
     ),
     "plan-resume": Action(
-        "Resume a plan that failed because its worker failed the preflight check, once the user"
-        " fixed the worker: the same plan continues where it stopped, its worker checked again first.",
-        (PLAN, IDEMPOTENCY_KEY),
-        lambda service, v: service.resume_plan(v["idempotency_key"], v["plan_id"]),
+        "Resume a failed plan: one whose worker failed the preflight check, once the user fixed the"
+        " worker, or one whose gap analysis the VLM endpoint rate-limited (it also resumes by itself"
+        " at its resume_at). The same plan continues where it stopped, its worker checked again first.",
+        (
+            PLAN,
+            IDEMPOTENCY_KEY,
+            Param(
+                "automatic",
+                "The plan scheduler's own resume of a plan waiting for it (true)",
+                required=False,
+                internal=True,
+            ),
+        ),
+        lambda service, v: service.resume_plan(
+            v["idempotency_key"], v["plan_id"], v.get("automatic") in (True, "true")
+        ),
         True,
     ),
     "decision-answer": Action(

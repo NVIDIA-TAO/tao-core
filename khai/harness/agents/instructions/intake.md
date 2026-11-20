@@ -129,6 +129,12 @@ Model Gear then builds a smaller model for it.
    first; if the check fails again, you get a new failure message. `plan_not_failed`: the plan did
    not fail (read `status`); `plan_replaced`: it was replaced, so it does not resume.
 
+   A plan that **failed because the VLM endpoint of its gap analysis rate-limited it** (HTTP 429
+   after every retry; its `status` shows a `resume_at`) resumes by itself at that time, where it
+   stopped: tell the user when, and that nothing runs until then. Call `plan_resume` only when the
+   user asks to run it now; when they want it stopped instead, post a `stop` plan command. After
+   its automatic resumes are used up it stays failed until the user asks to resume it.
+
 6. **[TOOL — `status`, `runs`] Answer questions about a plan.** A plan runs without you. A new
    plan waits in a queue; the plan scheduler submits it for execution, and the plan supervisor
    drives it through the gears. You are told when each gear stage ends (step 7), and you never

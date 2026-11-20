@@ -6,6 +6,8 @@
 import asyncio
 import stat
 import unittest
+from datetime import datetime
+from unittest import mock
 
 from khai.core.contracts.requests import UserRequest
 from khai.core.contracts.scope import SessionKey
@@ -162,6 +164,99 @@ class GatewayTests(TemporaryDirectoryMixin, unittest.TestCase):
         for path in ("", f"/{session_id}", f"/{session_id}/messages", f"/{session_id}/plans"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(f"/v1/sessions{path}").json()["api_version"], 1)
+
+
+class FakePlanRuntime:
+    """What the plan threads last saw of each owner's plans (``PlanRuntime.progress``)."""
+
+    def __init__(self, progress):
+        self._progress, self.asked = progress, []
+
+    def progress(self, owner):
+        self.asked.append(owner)
+        return self._progress
+
+
+RUNNING = {
+    "plan_id": "plan-7f3a",
+    "status": "running",
+    "next": "wait",
+    "started_at": "2026-11-20T18:00:00Z",
+    "budget": {"max_teachers": 3, "teachers_used": 2, "seconds_left": 3000},
+    "active": {
+        "attempt": 2,
+        "stage": "data",
+        "steps": [{"step": "data_gear", "status": "submitted"}],
+        "progress": {
+            "state": "running",
+            "run": "running",
+            "steps_done": 4,
+            "steps_total": 9,
+            "round": 1,
+            "running": ["i1_gap"],
+            "next": "i1_route",
+        },
+    },
+}
+
+
+class PlanProgressTests(unittest.TestCase):
+    def view(self, progress, now):
+        from khai.apps.gateway.service import plan_progress
+
+        runtime = FakePlanRuntime(progress)
+        return plan_progress(runtime, "s-1", now=now), runtime.asked
+
+    def test_each_executing_queued_and_resuming_plan_of_the_session_is_shown(self):
+        started = datetime.fromisoformat("2026-11-20T18:00:00+00:00").timestamp()  # RUNNING's started_at
+        progress = {
+            "executing": [{"status": RUNNING, "read_at": started + 840}],
+            "queued": [{"plan_id": "plan-9b1c", "owner": "s-1"}],
+            "resuming": [{"plan_id": "plan-2e8d", "owner": "s-1", "resume_at": "2026-11-20T18:20:00Z", "due": False}],
+        }
+        view, asked = self.view(progress, now=started + 842)
+        self.assertEqual(asked, ["s-1"])
+        self.assertEqual(view["session_id"], "s-1")
+        self.assertEqual(
+            view["plans"],
+            [
+                {
+                    "plan_id": "plan-7f3a",
+                    "status": "running",
+                    "next": "wait",
+                    "elapsed_seconds": 842,
+                    "attempt": 2,
+                    "max_attempts": 3,
+                    "stage": "data",
+                    "phase": None,
+                    "steps_done": 4,
+                    "steps_total": 9,
+                    "running": ["i1_gap"],
+                    "next_step": "i1_route",
+                    "round": 1,
+                    "seconds_left": 3000,
+                    "updated_at": "2026-11-20T18:14:00+00:00",
+                },
+                {"plan_id": "plan-9b1c", "status": "queued"},
+                {"plan_id": "plan-2e8d", "status": "failed", "resume_at": "2026-11-20T18:20:00Z"},
+            ],
+        )
+
+    def test_a_plan_whose_run_is_prepared_shows_its_phase(self):
+        preparing = {**RUNNING, "active": {"attempt": 1, "stage": "data", "progress": {"phase": "staging the data"}}}
+        view, _ = self.view({"executing": [{"status": preparing, "read_at": 0.0}]}, now=0.0)
+        (plan,) = view["plans"]
+        self.assertEqual((plan["phase"], plan["steps_total"], plan["running"]), ("staging the data", None, []))
+
+    def test_the_route_serves_the_plan_runtimes_view_and_nothing_without_one(self):
+        from fastapi.testclient import TestClient
+
+        runtime = FakePlanRuntime({"executing": [], "queued": [{"plan_id": "plan-9b1c", "owner": "s-1"}]})
+        with TestClient(create_app(mock.Mock(), plans=runtime), base_url="http://127.0.0.1") as client:
+            body = client.get("/v1/sessions/s-1/progress").json()
+        self.assertEqual(body, {"api_version": 1, "session_id": "s-1", "plans": [{"plan_id": "plan-9b1c", "status": "queued"}]})
+        with TestClient(create_app(mock.Mock()), base_url="http://127.0.0.1") as client:
+            self.assertEqual(client.get("/v1/sessions/s-1/progress").json()["plans"], [])
 
 
 if __name__ == "__main__":

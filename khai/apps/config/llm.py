@@ -18,6 +18,7 @@ DEFAULT_LLM_OUTPUT_TOKEN_PARAMETER = "max_completion_tokens"
 DEFAULT_HISTORY_MESSAGES = 40
 DEFAULT_CONTEXT_RESERVE_TOKENS = 4096
 DEFAULT_TURN_TIMEOUT_SECONDS = 1200.0
+DEFAULT_LLM_MAX_RETRIES = 5  # khai.core.llm.retry DEFAULT_MAX_RETRIES
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -28,7 +29,9 @@ class LLMSettings:
     have no defaults (Intake's base prompt is its own, ``INTAKE_BASE_PROMPT``). Missing token limits are resolved from endpoint
     metadata at startup; explicit values always take precedence.
     ``context_reserve_tokens`` is kept free in every request besides the output (room for the next
-    round's tool results); ``turn_timeout_seconds`` bounds a whole chat turn.
+    round's tool results); ``turn_timeout_seconds`` bounds a whole chat turn. ``max_retries``
+    (``KHAI_LLM_MAX_RETRIES``) is how often an agent's rate-limited model call is retried, with
+    exponential backoff or the endpoint's ``Retry-After`` (``khai.core.llm.retry``), before it fails.
     """
 
     model_name: str
@@ -43,6 +46,7 @@ class LLMSettings:
     history_messages: int = DEFAULT_HISTORY_MESSAGES
     context_reserve_tokens: int = DEFAULT_CONTEXT_RESERVE_TOKENS
     turn_timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SECONDS
+    max_retries: int = DEFAULT_LLM_MAX_RETRIES
     compaction: CompactionSettings | None = None
 
     def __post_init__(self) -> None:
@@ -74,6 +78,8 @@ class LLMSettings:
                 raise ValidationError("invalid_llm_setting", f"{name} must be finite and positive")
         if type(self.history_messages) is not int or self.history_messages < 0:
             raise ValidationError("invalid_llm_setting", "history_messages must be zero or more")
+        if type(self.max_retries) is not int or self.max_retries < 0:
+            raise ValidationError("invalid_llm_setting", "KHAI_LLM_MAX_RETRIES must be zero or more")
         if self.output_token_parameter not in ("max_completion_tokens", "max_tokens"):
             raise ValidationError(
                 "invalid_llm_setting", "output_token_parameter must be max_completion_tokens or max_tokens"
@@ -119,6 +125,7 @@ class LLMSettings:
             turn_timeout_seconds=_float_from(
                 environment, "KHAI_CHAT_TURN_TIMEOUT_SECONDS", DEFAULT_TURN_TIMEOUT_SECONDS
             ),
+            max_retries=_int_from(environment, "KHAI_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES),
             compaction=compaction,
         )
 

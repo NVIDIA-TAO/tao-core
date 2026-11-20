@@ -3,13 +3,19 @@
 
 """SessionService: transport-independent session operations behind the gateway."""
 
+import time
 import uuid
-from typing import Any
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.sessions import ConversationMessage, SessionQuery, SessionState, SessionSummary
 from khai.core.errors import CapabilityError, ValidationError
 from khai.harness.runtime.engine import API_VERSION
 from khai.harness.sessions.lifecycle import SessionLifecycle
+
+if TYPE_CHECKING:
+    from khai.harness.planning.coordinator import PlanRuntime
 
 MAX_PAGE_SIZE = 200
 PLANS_NOT_IMPLEMENTED = "plans_not_implemented"
@@ -108,3 +114,56 @@ class SessionService:
 
 def _plans_not_implemented() -> CapabilityError:
     return CapabilityError(PLANS_NOT_IMPLEMENTED, "Plans are not implemented yet")
+
+
+def plan_progress(runtime: "PlanRuntime | None", session_id: str, now: float | None = None) -> dict[str, Any]:
+    """The live progress of the session's plans, as the plan threads last saw them (no backend call,
+    so an open chat may poll it every few seconds): each executing plan with its status, run time,
+    attempt, gear stage and steps (``_executing_view``), then each queued plan, then each failed
+    plan waiting for its automatic resume (``resume_at``). Empty without a plan runtime."""
+    progress = runtime.progress(session_id) if runtime is not None else {}
+    now = time.time() if now is None else now
+    plans = [_executing_view(item["status"], item["read_at"], now) for item in progress.get("executing", ())]
+    plans += [{"plan_id": item["plan_id"], "status": "queued"} for item in progress.get("queued", ())]
+    plans += [
+        {"plan_id": item["plan_id"], "status": "failed", "resume_at": item["resume_at"]}
+        for item in progress.get("resuming", ())
+    ]
+    return {"api_version": API_VERSION, "session_id": session_id, "plans": plans}
+
+
+def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> dict[str, Any]:
+    """An executing plan's progress from the status the plan executor last read (``read_at``):
+    ``elapsed_seconds`` since it started, the ``attempt`` of ``max_attempts`` (teachers) and the
+    gear ``stage`` running; while its run is prepared, the ``phase``; once it runs, ``steps_done`` of
+    ``steps_total``, the ``running`` steps, the ``next_step`` and the DEFT ``round``."""
+    active = status.get("active") or {}
+    progress = active.get("progress") or {}
+    budget = status.get("budget") or {}
+    started = _epoch(status.get("started_at"))
+    return {
+        "plan_id": status["plan_id"],
+        "status": status["status"],
+        "next": status.get("next"),
+        "elapsed_seconds": None if started is None else max(0, round(now - started)),
+        "attempt": active.get("attempt"),
+        "max_attempts": budget.get("max_teachers"),
+        "stage": active.get("stage"),
+        "phase": progress.get("phase"),
+        "steps_done": progress.get("steps_done"),
+        "steps_total": progress.get("steps_total"),
+        "running": list(progress.get("running") or ()),
+        "next_step": progress.get("next"),
+        "round": progress.get("round"),
+        "seconds_left": budget.get("seconds_left"),
+        "updated_at": datetime.fromtimestamp(read_at, timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def _epoch(text: Any) -> float | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None

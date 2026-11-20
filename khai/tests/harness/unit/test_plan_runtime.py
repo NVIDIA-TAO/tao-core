@@ -156,6 +156,34 @@ def test_without_an_agent_a_gear_decision_takes_its_recommendation(tmp_path):
     assert (decision["answer"], decision["answered_by"]) == (ROUTING["recommendation"], "default")
 
 
+def test_the_last_status_an_executing_plan_read_is_its_live_progress_until_it_ends(tmp_path):
+    running = {"plan_id": "p", "status": "running", "next": "wait", "commands": []}
+    actions = Actions({"status": running})
+    executor = _executor(tmp_path, actions)
+    executor._executing["p"] = None  # as submit() records it
+
+    asyncio.run(executor.step({"plan_id": "p", "owner": OWNER}))
+
+    (live,) = executor.live(OWNER)
+    assert live["status"] == running and live["read_at"] > 0
+    assert executor.live("another-session") == []
+    actions.outputs["status"] = {**running, "status": "candidate_found", "next": "done"}
+    asyncio.run(executor.step({"plan_id": "p", "owner": OWNER}))
+    assert executor.live(OWNER) == []  # an ended plan has no live progress
+
+
+def test_the_scheduler_remembers_each_owners_queued_and_resuming_plans(tmp_path, chat_loop):
+    queued = [{"plan_id": "p1", "owner": OWNER}, {"plan_id": "p2", "owner": "other"}]
+    resuming = [{"plan_id": "p3", "owner": OWNER, "resume_at": "2026-11-20T18:10:00Z", "due": False}]
+    actions = Actions({"queue": {**_queue(queued), "resuming": resuming}})
+    scheduler = _scheduler(tmp_path, actions, FakeExecutor(slots=0), FakeHost(), chat_loop)
+
+    scheduler.step()
+
+    assert scheduler.waiting(OWNER) == {"queued": [queued[0]], "resuming": resuming}
+    assert scheduler.waiting("other") == {"queued": [queued[1]], "resuming": []}
+
+
 def test_the_execution_is_over_when_the_plan_ended_or_another_executor_drives_it(tmp_path):
     executor = _executor(tmp_path, Actions({"status": {"next": "done", "commands": []}}))
     assert asyncio.run(executor.step({"plan_id": "p", "owner": OWNER})) is True
@@ -232,6 +260,41 @@ def test_the_scheduler_submits_one_plan_at_a_time_oldest_first(tmp_path, chat_lo
     scheduler.step()
 
     assert [plan["plan_id"] for plan in executor.submitted] == ["p1"]
+
+
+def test_a_due_automatic_resume_is_made_once_per_failure_and_one_not_due_waits(tmp_path, chat_loop):
+    resuming = [
+        {"plan_id": "due", "owner": OWNER, "resume_at": "2026-11-20T18:10:00Z", "due": True},
+        {"plan_id": "later", "owner": OWNER, "resume_at": "2026-11-20T18:20:00Z", "due": False},
+    ]
+    actions = Actions({"queue": {**_queue(), "resuming": resuming}, "plan-resume": {"status": "running"}})
+    scheduler = _scheduler(tmp_path, actions, FakeExecutor(), FakeHost(), chat_loop)
+
+    scheduler.step()
+
+    resumes = [call for call in actions.calls if call[1] == "plan-resume"]
+    assert resumes == [
+        (
+            OWNER,
+            "plan-resume",
+            {"plan_id": "due", "idempotency_key": "auto-resume-due-2026-11-20T18:10:00Z", "automatic": True},
+        )
+    ]
+    assert not scheduler._wake.empty()  # the resumed plan is submitted in the next round, at once
+
+
+def test_an_automatic_resume_the_plan_no_longer_waits_for_is_skipped(tmp_path, chat_loop):
+    resuming = [{"plan_id": "p1", "owner": OWNER, "resume_at": "2026-11-20T18:10:00Z", "due": True}]
+    refused = ConflictError("plan_not_failed", "Plan p1 is stopped: only a failed plan resumes")
+    queue = {**_queue([{"plan_id": "p2", "owner": OWNER}]), "resuming": resuming}
+    actions = Actions({"queue": queue, "plan-resume": refused})
+    executor = FakeExecutor()
+    scheduler = _scheduler(tmp_path, actions, executor, FakeHost(), chat_loop)
+
+    scheduler.step()  # the refusal does not end the round
+
+    assert [plan["plan_id"] for plan in executor.submitted] == ["p2"]
+    assert scheduler._wake.empty()
 
 
 def test_after_a_restart_unleased_executing_plans_come_first(tmp_path, chat_loop):
