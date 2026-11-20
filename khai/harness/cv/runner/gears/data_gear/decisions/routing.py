@@ -126,7 +126,9 @@ def route_failures(report, rules, registry):
     failure).
 
     ``ValueError`` when a rule names no registered enhancer at that version or one that does not serve
-    the report's task, when the report is not proxy evidence, or when its failure counts disagree.
+    the report's task, when the report is not proxy evidence, or when its failure counts disagree. A
+    failure may list fewer ``sample_ids`` than its ``affected_count`` (an analyzer can keep a sample
+    of a large group), never more.
     """
     inputs, outputs = kind_schemas(ComponentKind.ROUTING)
     check_json({"report": report, "rules": rules}, inputs, "routing request")
@@ -145,7 +147,7 @@ def route_failures(report, rules, registry):
             raise ValueError("duplicate failure identity")
         seen.add(failure["id"])
         if (
-            failure["affected_count"] != len(failure["sample_ids"])
+            len(failure["sample_ids"]) > failure["affected_count"]
             or failure["affected_count"] > failure["support"]
             or failure["support"] > report["sample_count"]
             or not math.isclose(
