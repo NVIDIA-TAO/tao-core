@@ -168,11 +168,20 @@ class RoutingTests(unittest.TestCase):
             lambda r: r["context"].update(dataset_role="benchmark"),
             lambda r: r["failures"][0].update(affected_count=20),
             lambda r: r["failures"].append(deepcopy(r["failures"][0])),
+            lambda r: r["failures"][0]["sample_ids"].append("another-sample"),
         ]:
             bad = deepcopy(self.report)
             mutation(bad)
             with self.assertRaises(ValueError):
                 route_failures(bad, {}, self.registry)
+
+    def test_a_failure_may_list_a_sample_of_its_affected_ids(self):
+        sampled = deepcopy(self.report)
+        failure = sampled["failures"][0]
+        failure.update(affected_count=failure["support"], affected_fraction=1.0)
+        self.assertLess(len(failure["sample_ids"]), failure["affected_count"])
+        result = route_failures(sampled, {}, self.registry)
+        self.assertEqual(result["decisions"][0]["query_sample_ids"], failure["sample_ids"])
 
 
 class ModelMine:
