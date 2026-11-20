@@ -44,92 +44,130 @@ def _unit_embeddings(predictions: Sequence[Record]) -> np.ndarray:
 
 @dataclass(frozen=True)
 class _Metadata:
-    """The gallery's PAS metadata: each row's image attributes (rows outside the gallery are unused) and, per row, the
-    accessory ids its image has (a row of the matrix by id).
+    """The gallery's PAS metadata, one row per gallery item in gallery order: its image attributes and the accessory
+    ids its image has (a row of the matrix by id).
     """
 
     attributes: np.ndarray
     accessories: np.ndarray
 
     @classmethod
-    def of(cls, rows: Sequence[Record], members: list[int]) -> "_Metadata | None":
-        """The gallery's metadata, or None unless every gallery row carries ``image_attr_values`` of one width."""
-        if not members or any("image_attr_values" not in rows[i] for i in members):
+    def of(cls, rows: Sequence[Record], members: np.ndarray) -> "_Metadata | None":
+        """The metadata of the gallery ``members`` (row indexes, in gallery order), or None unless every gallery row
+        carries ``image_attr_values`` of one width.
+        """
+        if not len(members) or any("image_attr_values" not in rows[i] for i in members):
             return None
         widths = {len(rows[i]["image_attr_values"]) for i in members}
         if len(widths) != 1:
             raise ValueError("Gallery rows must carry the same number of image attributes")
-        attributes = np.full((len(rows), widths.pop()), -1, dtype=np.int64)
-        ids = {i: [int(a) for a in rows[i].get("image_accessory_ids", ())] for i in members}
-        if any(a < 0 for values in ids.values() for a in values):
+        ids = [[int(a) for a in rows[i].get("image_accessory_ids", ())] for i in members]
+        if any(a < 0 for values in ids for a in values):
             raise ValueError("Accessory ids must be nonnegative")
-        accessories = np.zeros((len(rows), 1 + max((a for values in ids.values() for a in values), default=0)), bool)
-        for i in members:
-            attributes[i] = rows[i]["image_attr_values"]
-            accessories[i, ids[i]] = True
+        attributes = np.array([rows[i]["image_attr_values"] for i in members], dtype=np.int64)
+        accessories = np.zeros((len(members), 1 + max((a for values in ids for a in values), default=0)), bool)
+        for position, values in enumerate(ids):
+            accessories[position, values] = True
         return cls(attributes, accessories)
 
-    def relevant(self, query: Record, candidates: np.ndarray) -> np.ndarray:
-        """Which ``candidates`` (row indexes) are relevant to the PAS ``query`` row."""
+    def relevant(self, query: Record) -> np.ndarray:
+        """Which gallery items (by gallery position) are relevant to the PAS ``query`` row."""
         texts = np.asarray(query["text_attr_values"], dtype=np.int64)
         if texts.shape != (self.attributes.shape[1],):
             raise ValueError("A query must carry as many text attributes as the gallery has image attributes")
         needed = [int(a) for a in query.get("text_accessory_ids", ()) if int(a) != 0]
         if any(a < 0 for a in needed):
             raise ValueError("Accessory ids must be nonnegative")
-        mask = ((texts < 0) | (texts == self.attributes[candidates])).all(axis=1)
+        mask = ((texts < 0) | (texts == self.attributes)).all(axis=1)
         if needed:
             if max(needed) >= self.accessories.shape[1]:
-                return np.zeros(len(candidates), bool)  # an accessory no gallery image has
-            mask &= self.accessories[candidates][:, needed].all(axis=1)
+                return np.zeros(len(mask), bool)  # an accessory no gallery image has
+            mask &= self.accessories[:, needed].all(axis=1)
         return mask
 
 
 @dataclass(frozen=True)
 class _Gallery:
-    """Every row's identity and unit embedding, which rows the gallery holds and, for PAS rows, its metadata."""
+    """The gallery in sample id order (so a stable sort by score breaks ties by id): its row indexes, unit embeddings,
+    identities and, for PAS rows, its metadata; and every row's unit embedding, to rank the gallery for.
+    """
 
     rows: Sequence[Record]
     ids: list[str]
     vectors: np.ndarray
-    members: list[int]
+    members: np.ndarray
+    embeddings: np.ndarray
+    identities: np.ndarray
     metadata: "_Metadata | None" = None
     trace_depth: int = 0
 
-    def relevant_to(self, query: int, candidates: list[int]) -> set[int]:
-        """The candidates relevant to ``query``: by PAS metadata when the query row carries it and the gallery does,
-        else by identity.
+    @classmethod
+    def of(cls, rows: Sequence[Record], ids: list[str], vectors: np.ndarray, trace_depth: int) -> "_Gallery":
+        """The gallery of ``rows`` (their ``ids`` and unit ``vectors``): the rows whose role is a gallery role."""
+        members = np.array(sorted((i for i, row in enumerate(rows) if _role(row) in GALLERY_ROLES), key=ids.__getitem__),
+                           dtype=np.int64)
+        identities = np.array([str(rows[i]["identity"]) for i in members], dtype=object)
+        return cls(rows, ids, vectors, members, vectors[members], identities, _Metadata.of(rows, members), trace_depth)
+
+    def measure_all(self, block_scores: int) -> list[dict[str, Any]]:
+        """One measurement per row, in row order: the rows that search are ranked against the gallery in blocks, so
+        each block is one matrix product and one sort, holding at most about ``block_scores`` scores.
+        """
+        positions = {int(row): position for position, row in enumerate(self.members)}
+        measured = {i: self.not_evaluable(i) for i, row in enumerate(self.rows) if _role(row) == "gallery"}
+        searches = [i for i in range(len(self.rows)) if i not in measured]
+        size = max(1, block_scores // max(1, len(self.members)))
+        for start in range(0, len(searches), size):
+            block = searches[start:start + size]
+            scores = self.vectors[block] @ self.embeddings.T
+            ranks = np.argsort(-scores, axis=1, kind="stable")
+            for query, row_scores, ranked in zip(block, scores, ranks):
+                measured[query] = self.measure(query, row_scores, ranked, positions.get(query))
+        return [measured[i] for i in range(len(self.rows))]
+
+    def relevant(self, query: int) -> np.ndarray:
+        """Which gallery items (by gallery position) are relevant to ``query``: by PAS metadata when the query row
+        carries it and the gallery does, else by identity.
         """
         row = self.rows[query]
         if self.metadata is not None and "text_attr_values" in row:
-            found = np.asarray(candidates, dtype=np.int64)
-            return set(found[self.metadata.relevant(row, found)].tolist())
-        return {j for j in candidates if str(self.rows[j]["identity"]) == str(row["identity"])}
+            return self.metadata.relevant(row)
+        return self.identities == str(row["identity"])
 
-    def measure(self, query: int) -> dict[str, Any]:
-        """One query's cosine ranking of the gallery (itself excluded): AP, recall at 1 and 5, the margin and the
-        nearest identity; ``evaluable`` is False for a gallery-only row or a query without a relevant item. With
+    def not_evaluable(self, query: int) -> dict[str, Any]:
+        """A gallery-only row's measurement (its PAS metadata still checked, as for every row)."""
+        self.relevant(query)
+        row = self.rows[query]
+        return {"sample_id": self.ids[query], "identity": str(row["identity"]), "evaluable": False}
+
+    def measure(self, query: int, scores: np.ndarray, ranked: np.ndarray, own: int | None) -> dict[str, Any]:
+        """One query's cosine ranking of the gallery (itself, at gallery position ``own``, excluded), from its
+        ``scores`` against the gallery and the gallery positions ``ranked`` nearest first: AP, recall at 1 and 5, the
+        margin and the nearest identity; ``evaluable`` is False for a query without a relevant item. With
         ``trace_depth`` it also names the ranking: ``top_ids`` (the nearest gallery items, nearest first) and ``gt_ids``
         (the relevant items, in ranking order, so ``gt_ids[0]`` is the best-ranked correct answer).
         """
         row = self.rows[query]
         base = {"sample_id": self.ids[query], "identity": str(row["identity"])}
-        candidates = [j for j in self.members if j != query]
-        relevant = self.relevant_to(query, candidates)
-        if _role(row) == "gallery" or not relevant:
+        relevant = self.relevant(query)
+        if own is not None:
+            relevant[own] = False
+            ranked = ranked[ranked != own]
+        count = int(relevant.sum())
+        if not count:
             return {**base, "evaluable": False}
-        scores = self.vectors[candidates] @ self.vectors[query]
-        ranked = sorted(zip(scores.tolist(), candidates), key=lambda pair: (-pair[0], self.ids[pair[1]]))
-        hits = [j in relevant for _, j in ranked]
-        ap = sum(sum(hits[:k + 1]) / (k + 1) for k, hit in enumerate(hits) if hit) / len(relevant)
-        positives = [s for s, j in ranked if j in relevant]
-        negatives = [s for s, j in ranked if j not in relevant]
+        hits = relevant[ranked]
+        found = np.flatnonzero(hits).tolist()
+        ap = sum((k + 1) / (position + 1) for k, position in enumerate(found)) / count
+        ranked_scores = scores[ranked]
+        negatives = ranked_scores[~hits]
+        margin = float(ranked_scores[hits].max()) - float(negatives.max()) if negatives.size else None
         measurement = {**base, "evaluable": True, "average_precision": ap, "recall_at_1": bool(hits[0]),
-                       "recall_at_5": any(hits[:RECALL_DEPTH]), "margin": max(positives) - max(negatives) if negatives else None,
-                       "nearest_identity": str(self.rows[ranked[0][1]]["identity"])}
+                       "recall_at_5": bool(hits[:RECALL_DEPTH].any()), "margin": margin,
+                       "nearest_identity": str(self.rows[self.members[ranked[0]]]["identity"])}
         if self.trace_depth:
-            measurement["top_ids"] = [self.ids[j] for _, j in ranked[:self.trace_depth]]
-            measurement["gt_ids"] = [self.ids[j] for _, j in ranked if j in relevant][:self.trace_depth]
+            measurement["top_ids"] = [self.ids[i] for i in self.members[ranked[:self.trace_depth]]]
+            measurement["gt_ids"] = [self.ids[i] for i in self.members[ranked[found[:self.trace_depth]]]]
         return measurement
 
 
@@ -144,14 +182,15 @@ class RetrievalTask(Task):
 
     def score_all(self, rows: Sequence[Record], predictions: Sequence[Record],
                   context: ScoringContext = ScoringContext()) -> list[dict[str, Any]]:
-        """One measurement per row, in row order: each query ranked against the gallery (sample ids must be unique)."""
+        """One measurement per row, in row order: each query ranked against the gallery (sample ids must be unique),
+        in blocks of the Job's ``scoring.retrieval.block_scores``.
+        """
         ids = [self.sample_id(row) for row in rows]
         if len(set(ids)) != len(ids):
             raise ValueError("Retrieval needs unique sample ids")
-        members = [i for i, row in enumerate(rows) if _role(row) in GALLERY_ROLES]
         depth = self.options(context.options)[TRACE_DEPTH]
-        gallery = _Gallery(rows, ids, _unit_embeddings(predictions), members, _Metadata.of(rows, members), depth)
-        return [gallery.measure(i) for i in range(len(rows))]
+        block_scores = context.resolved.retrieval_block_scores()
+        return _Gallery.of(rows, ids, _unit_embeddings(predictions), depth).measure_all(block_scores)
 
     def metrics(self, measurements: Sequence[Record], context: ScoringContext = ScoringContext()) -> dict[str, float]:
         """``retrieval_map``, ``recall_at_1`` and ``recall_at_5`` over the evaluable queries (at least one)."""

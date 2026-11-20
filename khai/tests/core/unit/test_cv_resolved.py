@@ -66,7 +66,7 @@ def test_job_values_hold_every_modules_default_method_and_merge_into_a_job():
     assert set(values["options"]["methods"]) == {module.value for module in Module}
     assert values["options"]["methods"]["gap_analysis"]["name"] == Method.TASK_METRICS
     assert set(values["options"]) == {"methods", "embedding_space", "pool", "datasets"}
-    assert set(values["scoring"]) == {"tolerance", "coco"}
+    assert set(values["scoring"]) == {"tolerance", "coco", "retrieval"}
     job = with_values({"options": {"component": "x"}}, {"options": {"pool": {"identity_policy": "sha256"}}})
     assert job == {"options": {"component": "x", "pool": {"identity_policy": "sha256"}}}
 

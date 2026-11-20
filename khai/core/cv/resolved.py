@@ -19,6 +19,7 @@ PackJob key and value, and where it is resolved from:
 - ``options.datasets``: ``{image_extensions}``, from ``planner.datasets.image_extensions``.
 - ``scoring.tolerance``: ``{relative, absolute}``, from ``packs.scoring.tolerance``.
 - ``scoring.coco``: ``{iou_thresholds, recall_points, area_ranges}``, from ``packs.scoring.coco``.
+- ``scoring.retrieval``: ``{block_scores}``, from ``packs.scoring.retrieval``.
 
 A Job carries only what its work uses (``Uses``: the gear modules whose method it runs and the value groups);
 ``job_values`` resolves everything, for running a pack's scripts by hand.
@@ -36,7 +37,7 @@ from khai.core.errors import ValidationError
 # PackJob.options keys
 METHODS, EMBEDDING_SPACE, POOL, DATASETS = ("methods", "embedding_space", "pool", "datasets")
 SCORING = "scoring"  # the PackJob field
-TOLERANCE, COCO = "tolerance", "coco"  # PackJob.scoring keys
+TOLERANCE, COCO, RETRIEVAL = "tolerance", "coco", "retrieval"  # PackJob.scoring keys
 # Request fields that override a method: MethodSpec, a policy
 METHOD, CONFIGURATION = ("method", "configuration")
 
@@ -96,7 +97,8 @@ def _value_group(defaults: Mapping[str, Any], group: str) -> Any:
         return {"image_extensions": list(defaults["planner"]["datasets"]["image_extensions"])}
     if group == SCORING:
         scoring = defaults["packs"]["scoring"]
-        return {TOLERANCE: dict(scoring[TOLERANCE]), COCO: deepcopy(scoring[COCO])}
+        return {TOLERANCE: dict(scoring[TOLERANCE]), COCO: deepcopy(scoring[COCO]),
+                RETRIEVAL: dict(scoring[RETRIEVAL])}
     raise ValueError(f"Unknown decision value group {group!r}")
 
 
@@ -144,6 +146,7 @@ __all__ = [
     "EMBEDDING_SPACE",
     "METHODS",
     "POOL",
+    "RETRIEVAL",
     "SCORING",
     "TOLERANCE",
     "Uses",

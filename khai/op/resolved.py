@@ -17,6 +17,7 @@ host and the worker cannot disagree, and changing a value needs no image rebuild
 | ``options.datasets``         | ``{image_extensions}``                                  | ``probe``                              |
 | ``scoring.tolerance``        | ``{relative, absolute}``                                | re-verified metrics                    |
 | ``scoring.coco``             | ``{iou_thresholds, recall_points, area_ranges}``        | COCO matching and AP (``tasks``)       |
+| ``scoring.retrieval``        | ``{block_scores}``                                      | retrieval ranking (``tasks``)          |
 | ``scoring.options``          | the plan's task scoring options (a native Job; a        | the ``Evaluator``                      |
 |                              | component's request carries its own)                    |                                        |
 
@@ -30,6 +31,7 @@ from typing import Any
 
 from khai.core.cv.defaults import Coco as CocoValues  # schema models only
 from khai.core.cv.defaults import EmbeddingSpace
+from khai.core.cv.defaults import RetrievalScoring as RetrievalValues
 from khai.core.cv.defaults import Tolerance as ToleranceValues
 from khai.core.cv.schema.methods import params_model
 from khai.core.cv.vocab import ErrorCode, Module
@@ -37,7 +39,7 @@ from khai.core.errors import ValidationError
 
 METHODS, EMBEDDING_SPACE, POOL, DATASETS = "methods", "embedding_space", "pool", "datasets"   # PackJob.options keys
 DECISION_OPTIONS = (METHODS, EMBEDDING_SPACE, POOL, DATASETS)
-TOLERANCE, COCO, TASK_OPTIONS = "tolerance", "coco", "options"                                # PackJob.scoring keys
+TOLERANCE, COCO, RETRIEVAL, TASK_OPTIONS = "tolerance", "coco", "retrieval", "options"  # PackJob.scoring keys
 IDENTITY_POLICY, IMAGE_EXTENSIONS = "identity_policy", "image_extensions"
 
 
@@ -174,6 +176,10 @@ class Resolved:
         """The COCO matching and AP protocol (``scoring.coco``)."""
         values = _checked(CocoValues, self._scoring(COCO), f"scoring.{COCO}")
         return Coco(tuple(values["iou_thresholds"]), values["recall_points"], tuple(values["area_ranges"].items()))
+
+    def retrieval_block_scores(self) -> int:
+        """How many search x gallery scores retrieval ranks at once (``scoring.retrieval.block_scores``)."""
+        return _checked(RetrievalValues, self._scoring(RETRIEVAL), f"scoring.{RETRIEVAL}")["block_scores"]
 
     def task_options(self) -> Mapping[str, Any] | None:
         """The plan's task scoring options of a native Job (``None``: the binding's own)."""
