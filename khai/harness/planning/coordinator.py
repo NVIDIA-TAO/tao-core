@@ -10,6 +10,7 @@ backend's store and are submitted again by the next start once their lease has r
 """
 
 import asyncio
+from typing import Any
 
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.agent_tasks import AgentTasks
@@ -42,6 +43,12 @@ class PlanRuntime:
     def wake(self) -> None:
         """Let the scheduler look at the plans now. Thread-safe."""
         self.scheduler.wake()
+
+    def progress(self, owner: str) -> dict[str, Any]:
+        """What the plan threads last saw of ``owner``'s plans, without asking the backend:
+        ``executing`` (the last status each executing plan read, ``PlanExecutor.live``), ``queued``
+        and ``resuming`` (``PlanScheduler.waiting``). Thread-safe."""
+        return {"executing": self.executor.live(owner), **self.scheduler.waiting(owner)}
 
     def start(self, host: ChatHost, chat_loop: asyncio.AbstractEventLoop) -> None:
         self.executor.start(host, chat_loop)

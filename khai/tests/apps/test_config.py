@@ -3,11 +3,14 @@
 
 """AppConfig and its ServerConfig, DatabaseConfig children, validated at the environment boundary."""
 
+import io
 import json
+import logging
 import tempfile
 import unittest
 from fnmatch import fnmatch
 from pathlib import Path
+from unittest import mock
 
 try:
     import tomllib
@@ -18,6 +21,7 @@ from khai.core.errors import ValidationError
 from khai.harness.agents.intake import INTAKE_AGENT
 from khai.harness.cv.loop.session import SessionConfig
 
+from khai.apps.bootstrap.logs import ACCESS_LOGGER, PollAccessFilter, configure_logging
 from khai.apps.config.app import DUMMY_USER_ID, AppConfig
 from khai.apps.config.cv import BUILTIN_CV_CONFIG
 from khai.apps.config.database import DEFAULT_DATABASE_PATH, DatabaseConfig
@@ -159,6 +163,83 @@ class LogSettingsTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "invalid_log_setting")
 
 
+class PollAccessLogTests(unittest.TestCase):
+    """The access line of the chat's messages poll is written only at DEBUG."""
+
+    POLL = "/v1/sessions/27bb60e6-0a5e-4303-90c1-66f7035f5dfb/messages"
+
+    LOGGERS = ("", "uvicorn", ACCESS_LOGGER)  # the access line's way to the root handler
+
+    def setUp(self):
+        saved = [(name, *self._state(logging.getLogger(name))) for name in self.LOGGERS]
+        self.addCleanup(self._restore, saved)
+        uvicorn = logging.getLogger("uvicorn")  # as the gateway leaves it (uvicorn without a log config)
+        uvicorn.setLevel(logging.NOTSET)
+        uvicorn.handlers[:], uvicorn.filters[:], uvicorn.propagate, uvicorn.disabled = [], [], True, False
+        self.stream = io.StringIO()
+
+    @staticmethod
+    def _state(logger):
+        return logger.level, list(logger.handlers), list(logger.filters), logger.propagate, logger.disabled
+
+    @staticmethod
+    def _restore(saved):
+        for name, level, handlers, filters, propagate, disabled in saved:
+            logger = logging.getLogger(name)
+            logger.setLevel(level)
+            logger.handlers[:], logger.filters[:], logger.propagate, logger.disabled = handlers, filters, propagate, disabled
+
+    def _written(self, settings, *requests):
+        with mock.patch("sys.stderr", self.stream):
+            configure_logging(settings)
+        for method, path, status in requests:
+            logging.getLogger(ACCESS_LOGGER).info(
+                '%s - "%s %s HTTP/%s" %d', "127.0.0.1:59446", method, path, "1.1", status
+            )
+        return self.stream.getvalue()
+
+    def test_a_successful_poll_is_left_out_at_info(self):
+        written = self._written(
+            LogSettings(),
+            ("GET", self.POLL, 200),
+            ("GET", self.POLL + "?after=m-1", 304),
+            ("GET", "/v1/sessions/s-1/progress", 200),  # the live status of the session's plans
+            ("POST", "/v1/sessions/s-1/chat/stream", 200),
+            ("GET", "/v1/sessions/s-1", 200),
+        )
+        self.assertNotIn("/messages", written)
+        self.assertNotIn("/progress", written)
+        self.assertIn('"POST /v1/sessions/s-1/chat/stream HTTP/1.1" 200', written)
+        self.assertIn('"GET /v1/sessions/s-1 HTTP/1.1" 200', written)
+
+    def test_a_failed_poll_and_other_methods_on_the_route_are_still_logged(self):
+        written = self._written(
+            LogSettings(), ("GET", "/v1/sessions/gone/messages", 404), ("DELETE", self.POLL, 204)
+        )
+        self.assertIn('"GET /v1/sessions/gone/messages HTTP/1.1" 404', written)
+        self.assertIn(f'"DELETE {self.POLL} HTTP/1.1" 204', written)
+        self.assertNotIn("DEBUG", written)
+
+    def test_debug_on_the_access_logger_brings_polls_back_as_debug_lines(self):
+        written = self._written(LogSettings(levels={ACCESS_LOGGER: "DEBUG"}), ("GET", self.POLL, 200))
+        self.assertIn(f'DEBUG uvicorn.access [MainThread] 127.0.0.1:59446 - "GET {self.POLL} HTTP/1.1" 200', written)
+
+    def test_configuring_again_installs_the_filter_once(self):
+        self._written(LogSettings())
+        self._written(LogSettings(levels={ACCESS_LOGGER: "WARNING"}))
+        access = logging.getLogger(ACCESS_LOGGER)
+        self.assertEqual(sum(isinstance(item, PollAccessFilter) for item in access.filters), 1)
+        self.assertEqual(access.level, logging.WARNING)
+
+    def test_access_lines_reach_the_handler_whatever_the_logger_was_set_to_before(self):
+        access = logging.getLogger(ACCESS_LOGGER)  # as uvicorn's own logging config leaves it
+        access.propagate, access.handlers[:] = False, [logging.NullHandler()]
+        access.setLevel(logging.WARNING)
+        written = self._written(LogSettings(), ("GET", "/v1/sessions/s-1", 200))
+        self.assertIn('"GET /v1/sessions/s-1 HTTP/1.1" 200', written)
+        self.assertEqual((access.propagate, access.handlers, access.level), (True, [], logging.NOTSET))
+
+
 class AgentLimitSettingsTests(unittest.TestCase):
     MODEL = {
         **AGENT,
@@ -177,6 +258,14 @@ class AgentLimitSettingsTests(unittest.TestCase):
         # scripts/lib/common.sh writes the gateway's logs there; a diagnosis searches them
         self.assertEqual(config.cv.log_dir, Path("/x/work/logs/gateway"))
         self.assertIsNone(AppConfig.from_environment(self.MODEL).cv)  # no working folder: no CV tools
+
+    def test_model_call_retries_default_to_five_and_are_read_from_the_environment(self):
+        self.assertEqual(AppConfig.from_environment(self.MODEL).llm.max_retries, 5)
+        self.assertEqual(AppConfig.from_environment({**self.MODEL, "KHAI_LLM_MAX_RETRIES": "0"}).llm.max_retries, 0)
+        for value in ("-1", "many"):
+            with self.subTest(value=value), self.assertRaises(ValidationError) as caught:
+                AppConfig.from_environment({**self.MODEL, "KHAI_LLM_MAX_RETRIES": value})
+            self.assertEqual(caught.exception.code, "invalid_llm_setting")
 
     def test_a_working_folder_needs_no_chat_model(self):
         config = AppConfig.from_environment({**AGENT, "KHAI_WORK_DIR": "/x/work"})

@@ -30,7 +30,7 @@ from khai.harness.cv.loop.records import (
 )
 from khai.harness.cv.targets import Gear
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 _REVISIONS_TABLE = """
 CREATE TABLE plan_revisions (
@@ -63,7 +63,8 @@ _TABLES = f"""
 CREATE TABLE plans (
     plan_id TEXT PRIMARY KEY, spec TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
     created_at REAL NOT NULL, owner TEXT NOT NULL, parent_plan_id TEXT, started_at REAL,
-    executor_id TEXT, lease_until REAL, submitted_reported_at REAL, ended_reported_at REAL);
+    executor_id TEXT, lease_until REAL, submitted_reported_at REAL, ended_reported_at REAL,
+    auto_resume_at REAL, auto_resumes INTEGER NOT NULL DEFAULT 0);
 {_PARENT_INDEX}
 CREATE TABLE attempts (
     plan_id TEXT NOT NULL REFERENCES plans(plan_id), number INTEGER NOT NULL, revision INTEGER NOT NULL,
@@ -217,9 +218,17 @@ _FROM_V10 = """
 ALTER TABLE steps ADD COLUMN error_details TEXT;
 """
 
+# Version 12 records when the plan scheduler resumes a failed plan by itself (``auto_resume_at``: its
+# gap analysis was rate-limited by its VLM endpoint) and how often it did (``auto_resumes``).
+_FROM_V11 = """
+ALTER TABLE plans ADD COLUMN auto_resume_at REAL;
+ALTER TABLE plans ADD COLUMN auto_resumes INTEGER NOT NULL DEFAULT 0;
+"""
+
 # The migration from each version to the next, from version 1.
 _MIGRATIONS = (
-    _FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8, _FROM_V9, _FROM_V10
+    _FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8, _FROM_V9, _FROM_V10,
+    _FROM_V11,
 )
 
 
@@ -258,19 +267,22 @@ def _tracking(plan: Plan) -> tuple[Any, ...]:
         plan.lease_until,
         plan.submitted_reported_at,
         plan.ended_reported_at,
+        plan.auto_resume_at,
+        plan.auto_resumes,
     )
 
 
 _PLAN_COLUMNS = (
     "plan_id, spec, status, reason, created_at, owner, parent_plan_id, started_at, executor_id,"
-    " lease_until, submitted_reported_at, ended_reported_at"
+    " lease_until, submitted_reported_at, ended_reported_at, auto_resume_at, auto_resumes"
 )
 _PLAN_QUERY = f"SELECT {_PLAN_COLUMNS} FROM plans"
 
 
 def _plan(row: tuple[Any, ...]) -> Plan:
     plan_id, spec, status, reason, created_at, owner, parent_plan_id, *tracking = row
-    started_at, executor_id, lease_until, submitted_reported_at, ended_reported_at = tracking
+    started_at, executor_id, lease_until, submitted_reported_at, ended_reported_at, *resume = tracking
+    auto_resume_at, auto_resumes = resume
     return Plan(
         plan_id=plan_id,
         spec=_load(spec),
@@ -284,6 +296,8 @@ def _plan(row: tuple[Any, ...]) -> Plan:
         lease_until=lease_until,
         submitted_reported_at=submitted_reported_at,
         ended_reported_at=ended_reported_at,
+        auto_resume_at=auto_resume_at,
+        auto_resumes=auto_resumes,
     )
 
 
@@ -306,7 +320,7 @@ class LoopStore:
 
     def add_plan(self, plan: Plan) -> None:
         self._connection.execute(
-            f"INSERT INTO plans ({_PLAN_COLUMNS}) VALUES ({', '.join('?' * 12)})",
+            f"INSERT INTO plans ({_PLAN_COLUMNS}) VALUES ({', '.join('?' * 14)})",
             (
                 plan.plan_id,
                 _dump(plan.spec),
@@ -383,10 +397,12 @@ class LoopStore:
         )
 
     def update_plan(self, plan: Plan) -> None:
-        """Store the plan's status, reason, start, lease and report times (not its spec)."""
+        """Store the plan's status, reason, start, lease, report times and automatic resume (not
+        its spec)."""
         self._connection.execute(
             "UPDATE plans SET status = ?, reason = ?, started_at = ?, executor_id = ?,"
-            " lease_until = ?, submitted_reported_at = ?, ended_reported_at = ? WHERE plan_id = ?",
+            " lease_until = ?, submitted_reported_at = ?, ended_reported_at = ?, auto_resume_at = ?,"
+            " auto_resumes = ? WHERE plan_id = ?",
             (plan.status.value, plan.reason, *_tracking(plan), plan.plan_id),
         )
 

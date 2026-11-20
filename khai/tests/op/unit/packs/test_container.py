@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The operation container (``khai.op.container``): per-Job directories under injected mount
 roots, progress, cooperative cancel and deadline, usage, the path roots, ``describe`` and ``idle``."""
+import io
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -141,6 +143,18 @@ class ContainerTests(unittest.TestCase):
         models = Path(self.values["roots"][Root.MODELS])
         inside = container.native_job({**native, "checkpoint": str(models / "a" / "model.pth")}, paths)   # data: in --inputs
         container.require_inside(inside, container.places(paths, JobRequest.parse(json.loads(paths.job.read_text())), self.values["roots"]))
+
+    def test_the_operations_log_records_also_go_to_the_jobs_stderr_for_its_worker(self):
+        paths, operation, stderr = self.job(SERVICE_JOB), FakeOperation(steps=1), io.StringIO()
+        with mock.patch.object(sys, "__stderr__", stderr):
+            self.assertEqual(self.run_fake(paths, operation), Exit.SUCCEEDED)
+        echoed = stderr.getvalue().splitlines()
+        self.assertIn("INFO khai.op.container: operation profile (run), key job_1", echoed)
+        self.assertEqual(echoed[-1], "INFO khai.op.container: exit 0")
+        logged = (paths.outputs / container.LOG_FILE).read_text().splitlines()
+        self.assertEqual([line.split(": ", 1)[1] for line in echoed], logged)  # the same records as operation.log
+        self.assertFalse(any(isinstance(item, logging.StreamHandler) and item.stream is stderr
+                             for item in logging.getLogger().handlers))  # removed once the Job ended
 
     def test_khai_stack_refuses_operations_outside_the_active_plugins_before_any_work(self):
         paths = self.job({**SERVICE_JOB, "operation": "train"})

@@ -70,11 +70,21 @@ def test_a_newer_store_schema_is_rejected(tmp_path):
         LoopStore(path)
 
 
-# A schema 10 store, made from a current one: steps without their error details.
-_AS_SCHEMA_10 = """
+# A schema 11 store, made from a current one: plans without their automatic resume.
+_AS_SCHEMA_11 = """
+ALTER TABLE plans DROP COLUMN auto_resume_at;
+ALTER TABLE plans DROP COLUMN auto_resumes;
+PRAGMA user_version = 11;
+"""
+
+# A schema 10 store, made from a schema 11 one: steps without their error details.
+_AS_SCHEMA_10 = (
+    _AS_SCHEMA_11
+    + """
 ALTER TABLE steps DROP COLUMN error_details;
 PRAGMA user_version = 10;
 """
+)
 
 # A schema 9 store, made from a schema 10 one: steps without their error code.
 _AS_SCHEMA_9 = (
@@ -155,7 +165,26 @@ def test_a_schema_6_store_gets_plan_commands_idempotency_keys_and_decision_actio
     assert store.stored_response("o", "key-1").action == "start"
     assert store.revision("p", 2)["decision"] == {"action": "propose", "attempt": 2}
     version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
-    assert version == SCHEMA_VERSION == 11
+    assert version == SCHEMA_VERSION == 12
+
+
+def test_a_schema_11_store_gets_plans_without_an_automatic_resume(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    store = LoopStore(path)
+    with store.transaction():
+        store.add_plan(PLAN)
+    store.close()
+    connection = sqlite3.connect(path)
+    connection.executescript(_AS_SCHEMA_11)
+    connection.close()
+
+    store = LoopStore(path)
+    plan = store.plan("p")
+    assert (plan.auto_resume_at, plan.auto_resumes) == (None, 0)
+    with store.transaction():
+        store.update_plan(replace(plan, auto_resume_at=5.0, auto_resumes=2))
+    assert (store.plan("p").auto_resume_at, store.plan("p").auto_resumes) == (5.0, 2)
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_a_schema_7_store_counts_its_ended_stages_as_reported(tmp_path):

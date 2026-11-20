@@ -819,6 +819,18 @@ def test_the_project_capacity_reaches_the_worker_and_keeps_its_default_when_unse
     assert load_configuration(write(tmp_path / "worker.json", document)).max_active_projects == 4
 
 
+def test_job_output_is_forwarded_to_the_log_unless_the_worker_is_set_not_to(tmp_path):
+    assert "forward_job_output" not in worker_document(ENV, hostname="h")
+    default = worker_document(ENV, hostname="h")
+    assert load_configuration(write(tmp_path / "default.json", default)).forward_job_output is True
+    document = worker_document({**ENV, "KHAI_FORWARD_JOB_OUTPUT": " False "}, hostname="h")
+    assert document["forward_job_output"] is False
+    assert load_configuration(write(tmp_path / "worker.json", document)).forward_job_output is False
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, "KHAI_FORWARD_JOB_OUTPUT": "sometimes"}, hostname="h")
+    assert "KHAI_FORWARD_JOB_OUTPUT must be true or false" in error.value.info.message
+
+
 @pytest.mark.parametrize("capacity", ["0", "1001", "two", "1.5"])
 def test_an_unusable_project_capacity_is_refused_by_name(capacity):
     with pytest.raises(ValidationError) as error:

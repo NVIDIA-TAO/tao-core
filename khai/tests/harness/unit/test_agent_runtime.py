@@ -4,6 +4,7 @@
 """Agent definitions, the context builder and the tool loop: limits, budgets and context rules."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from khai.core.contracts.scope import AccessScope, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage
 from khai.core.contracts.tools import ToolCall, ToolDefinition
 from khai.core.errors import BudgetExceeded, CapabilityError, ProviderError, ValidationError
+from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.cv_agent import HANDOFFS_EXHAUSTED, CvAgentHandler
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
@@ -131,6 +133,81 @@ def test_a_run_past_its_deadline_fails_with_run_timeout():
     with pytest.raises(BudgetExceeded) as error:
         _loop(_Model(sleep=1), _definition(invocation_timeout_seconds=0.05))
     assert error.value.code == "run_timeout"
+
+
+FAST_RETRIES = RetryPolicy(max_retries=5, base_seconds=0.001, max_backoff_seconds=0.002)
+
+
+def _rate_limited(**details):
+    return ProviderError(
+        "provider_http_error",
+        "Model endpoint did not return a completion",
+        {"status_code": 429, "phase": "response_headers", "outcome": "rejected", **details},
+        retryable=True,
+    )
+
+
+class _RateLimitedModel:
+    """Fails with the given errors in order, then answers without tool calls."""
+
+    def __init__(self, *errors, sleep=0.0):
+        self.errors, self.calls, self.sleep = list(errors), 0, sleep
+
+    async def generate(self, request):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        await asyncio.sleep(self.sleep)
+        usage = TokenUsage(input_tokens=10, output_tokens=2)
+        return LLMTurn(text="done", finish_reason=FinishReason.END_TURN, usage=usage)
+
+
+def _retrying_loop(model, definition, retries=FAST_RETRIES):
+    builder = _builder()
+    builder.retries = retries
+    context = ContextInput(definition=definition, task={"instruction": "go"})
+    return asyncio.run(run_tool_loop(model, builder, context, ToolContext(owner="s")))
+
+
+def test_a_rate_limited_model_call_is_retried_and_each_retry_is_logged(caplog):
+    model = _RateLimitedModel(_rate_limited(), _rate_limited(retry_after_seconds=0.001))
+    with caplog.at_level(logging.INFO, logger="khai.harness.tools.loop"):
+        result = _retrying_loop(model, _definition())
+    assert result.turn.text == "done" and model.calls == 3
+    retries = [record for record in caplog.records if record.getMessage() == "llm.retry"]
+    assert [record.levelno for record in retries] == [logging.WARNING, logging.WARNING]
+    assert [record.khai_event_fields["wait"] for record in retries] == ["backoff", "retry_after"]
+    assert retries[0].khai_event_fields["status_code"] == 429
+    attempts = [r.khai_event_fields for r in caplog.records if r.getMessage() == "llm.call"]
+    assert [fields.get("status_code") for fields in attempts] == [429, 429, None]
+    assert attempts[-1]["attempt"] == 3
+
+
+def test_a_model_call_still_rate_limited_after_its_retries_fails_and_is_logged_as_an_error(caplog):
+    model = _RateLimitedModel(*(_rate_limited() for _ in range(3)))
+    policy = RetryPolicy(max_retries=2, base_seconds=0.001)
+    logged = caplog.at_level(logging.INFO, logger="khai.harness.tools.loop")
+    with logged, pytest.raises(ProviderError) as error:
+        _retrying_loop(model, _definition(), policy)
+    assert error.value.detail["status_code"] == 429 and model.calls == 3
+    exhausted = [r for r in caplog.records if r.getMessage() == "llm.retries_exhausted"]
+    assert len(exhausted) == 1 and exhausted[0].levelno == logging.ERROR
+    assert exhausted[0].khai_event_fields["reason"] == "no retries left after 2"
+
+
+def test_each_retry_of_a_model_call_gets_the_whole_model_timeout():
+    # Two retries and the answer take longer than one model_timeout, but no attempt does.
+    model = _RateLimitedModel(_rate_limited(), _rate_limited(), sleep=0.15)
+    policy = RetryPolicy(max_retries=2, base_seconds=0.2, max_backoff_seconds=0.2)
+    result = _retrying_loop(model, _definition(model_timeout_seconds=0.3), policy)
+    assert result.turn.text == "done"
+
+
+def test_a_model_timeout_is_not_retried():
+    model = _RateLimitedModel(sleep=1)
+    with pytest.raises(ProviderError) as error:
+        _retrying_loop(model, _definition(model_timeout_seconds=0.05))
+    assert error.value.code == "model_timeout" and model.calls == 1
 
 
 def test_every_request_carries_instructions_task_and_the_whole_exchange():

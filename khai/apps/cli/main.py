@@ -38,7 +38,8 @@ _EXIT_INTERRUPTED = 130
 # How a passed GPU smoke test says the worker got the gear's files, by its mode.
 _SMOKE_SHARING = {"mounts": "shares the gear's folders", "transfers": "gets the gear's files through S3"}
 # How often an open chat on a terminal checks the session for messages it did not send (the plan
-# updates the plan scheduler posts, and khai's answers to them). KHAI_CHAT_WATCH_SECONDS overrides
+# updates the plan scheduler posts, and khai's answers to them) and the live progress of its plans,
+# shown above the prompt. KHAI_CHAT_WATCH_SECONDS overrides
 # it; 0 turns the check off.
 DEFAULT_WATCH_SECONDS = 3.0
 _HELP = """Commands:
@@ -443,6 +444,7 @@ class ChatView:
     def __init__(self, client: GatewayClient, session_id: str, renderer: Renderer, shown: list[Mapping[str, Any]]) -> None:
         self.client, self.session_id, self.renderer = client, session_id, renderer
         self.shown = {message["message_id"] for message in shown}
+        self.progress = renderer.color  # the live status is shown on a terminal only
 
     def fetch(self) -> list[Mapping[str, Any]]:
         """The session's stored messages, oldest first."""
@@ -473,16 +475,32 @@ class ChatView:
                 self.renderer.redraw_prompt()
 
     def watch(self, seconds: float, stop: threading.Event) -> None:
-        """Print what arrives while the user is at the prompt, every ``seconds``.
+        """Print what arrives while the user is at the prompt, and keep the session's plans' live
+        status above it, every ``seconds``.
 
         A failed check is skipped (the gateway may be restarting) and tried again.
         """
+        self.update_progress()
         while not stop.wait(seconds):
+            self.update_progress()
             try:
                 messages = self.fetch()
             except GatewayError:
                 continue
             self.show(messages, at_prompt=True)
+
+    def update_progress(self) -> None:
+        """Show the live progress of the session's plans (``GatewayClient.plan_progress``) above the
+        prompt. A gateway without it (404) is not asked again; any other failure keeps the last one."""
+        if not self.progress:
+            return
+        try:
+            plans = self.client.plan_progress(self.session_id)["plans"]
+        except GatewayError as error:
+            if error.status == 404:
+                self.progress = False
+            return
+        self.renderer.set_live(plans)
 
 
 def _chat_loop(
@@ -502,6 +520,8 @@ def _chat_loop(
     stop = threading.Event()
     if watch_seconds > 0:
         threading.Thread(target=view.watch, args=(watch_seconds, stop), name="khai-cli-watch", daemon=True).start()
+        if renderer.color:
+            threading.Thread(target=renderer.animate, args=(stop,), name="khai-cli-live", daemon=True).start()
     try:
         return _read_and_send(view, renderer)
     finally:

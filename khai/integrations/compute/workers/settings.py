@@ -111,6 +111,15 @@ def _refuse_retired(environment: Mapping[str, str]) -> None:
             raise SettingsError(f"{name} is no longer read: {replacement}")
 
 
+def _switch(value: str, name: str) -> bool:
+    text = value.strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise SettingsError(f"{name} must be true or false")
+
+
 def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
     """Build a complete version-2 worker.json from environment settings and defaults.
 
@@ -156,4 +165,7 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
     capacity = (environment.get("KHAI_MAX_ACTIVE_PROJECTS") or "").strip()
     if capacity:
         document["max_active_projects"] = _project_capacity(capacity)
+    forward = (environment.get("KHAI_FORWARD_JOB_OUTPUT") or "").strip()
+    if forward:  # unset: the worker forwards its Jobs' output to its own log
+        document["forward_job_output"] = _switch(forward, "KHAI_FORWARD_JOB_OUTPUT")
     return document

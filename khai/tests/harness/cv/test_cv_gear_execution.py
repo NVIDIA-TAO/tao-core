@@ -490,12 +490,38 @@ class RecoveringRunner:
         self.asked.append(("retry", step))
 
 
-def recovered(steps, status="needs_recovery"):
+def recovered(steps, status="needs_recovery", retry_rate_limited=False):
     """What the session's recovery asks of a run with ``steps``, and whether it recovered it."""
     sessions = GearSessions.__new__(GearSessions)
     sessions.part = "Data Gear"
     runner = RecoveringRunner(steps, status)
-    return sessions._recover("job-1", runner, "run-1"), runner.asked
+    return sessions._recover("job-1", runner, "run-1", retry_rate_limited), runner.asked
+
+
+def test_a_step_its_vlm_endpoint_rate_limited_runs_again_only_once_its_plan_was_resumed():
+    """The first time it fails the session (the plan waits for its automatic resume); after the
+    resume it gets a new attempt, whatever attempt it is on."""
+    detail = {"error_code": "vlm_rate_limited", "retryable": True}
+    limited = {"status": "failed", "attempt": 4, "error_detail": detail}
+    steps = {"baseline": {"status": "completed", "attempt": 0}, "i1_gap": limited}
+    assert recovered(steps) == (False, [])
+    assert recovered(steps, retry_rate_limited=True) == (True, [("retry", "i1_gap")])
+
+
+def test_a_session_a_rate_limited_gap_analysis_ended_resumes_with_its_step_retried_once(tmp_path):
+    sessions = GearSessions.__new__(GearSessions)
+    sessions.part = "Data Gear"
+    failed = {"state": SessionState.FAILED, "error_code": "vlm_rate_limited", "error": "429", "spec": {}}
+    records = {"job-1": failed}
+    sessions._load = lambda job_id: records.get(job_id)
+    sessions._save = lambda job_id, record: records.__setitem__(job_id, record)
+    driven = []
+    sessions._drive = driven.append
+
+    sessions.submit("job-1", {"plan_id": "plan-a", "revision": 1})
+
+    assert driven == ["job-1"]
+    assert records["job-1"] == {"state": SessionState.RUNNING, "spec": {}, "retry_rate_limited": True}
 
 
 def lost(attempt):

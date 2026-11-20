@@ -103,6 +103,7 @@ VERSIONS = "versions"                          # Describe.capabilities: khai.cor
 EXIT_STATUS = {Exit.SUCCEEDED: OpStatus.SUCCEEDED, Exit.CANCELLED: OpStatus.CANCELLED}   # else: failed
 ALL_DEVICES, NO_DEVICES = "all", frozenset({"", "none", "void", "-1"})   # *_VISIBLE_DEVICES: every GPU / none
 LOG = logging.getLogger(__name__)
+LOG_FORMAT = "%(levelname)s %(name)s: %(message)s"  # a Job's log records on its stderr (the worker adds the time)
 
 
 @dataclass(frozen=True)
@@ -314,7 +315,8 @@ def run(paths: JobPaths, values: Mapping[str, Any]) -> Exit:
 
     Returns the exit code. Any failure becomes a typed ``result.json`` (``JobFailure``); a job file that cannot be read
     or parsed exits ``Exit.USAGE`` before any progress or manifest is written. The root logger writes
-    ``operation.log`` while the operation runs.
+    ``operation.log`` while the operation runs, and the same records to the process's own stderr (``LOG_FORMAT``), which
+    the worker reads as the Job's output and writes to its log (``journalctl -u khai-worker``).
     """
     paths.outputs.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -329,6 +331,11 @@ def run(paths: JobPaths, values: Mapping[str, Any]) -> Exit:
     progress = Progress(paths.directory, _pace(request, values))
     handler, root = logging.FileHandler(paths.outputs / LOG_FILE), logging.getLogger()
     root.addHandler(handler)
+    # sys.__stderr__: a native operation redirects sys.stderr into its own log while it runs
+    echo = logging.StreamHandler(sys.__stderr__) if sys.__stderr__ is not None else None
+    if echo is not None:
+        echo.setFormatter(logging.Formatter(LOG_FORMAT))
+        root.addHandler(echo)
     root.setLevel(logging.INFO)                   # one Job per process: its log is the operation's
     objects, code = {}, Exit.SUCCEEDED
     try:
@@ -350,6 +357,8 @@ def run(paths: JobPaths, values: Mapping[str, Any]) -> Exit:
         LOG.info("exit %s", int(code))
         root.removeHandler(handler)
         handler.close()
+        if echo is not None:
+            root.removeHandler(echo)
     progress.finish(EXIT_STATUS.get(code, OpStatus.FAILED).value)
     write_manifest(paths, request, JobOutcome(code, objects))
     return code

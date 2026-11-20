@@ -20,12 +20,12 @@ Records never carry prompts, tool arguments, tool results or keys.
 import json
 import logging
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol
 
 FIELDS_ATTRIBUTE = "khai_fields"
 _EVENT_FIELDS_ATTRIBUTE = "khai_event_fields"
@@ -49,6 +49,30 @@ def log_event(
     """Log the fact ``event`` with its ``fields`` (None values are skipped)."""
     facts = {name: value for name, value in fields.items() if value is not None}
     logger.log(level, event, extra={_EVENT_FIELDS_ATTRIBUTE: facts})
+
+
+class Notice(Protocol):
+    """A fact to log that names its own event and level (``khai.core.llm.retry.RetryNotice``)."""
+
+    @property
+    def event(self) -> str: ...
+
+    @property
+    def level(self) -> int: ...
+
+    @property
+    def fields(self) -> Mapping[str, Any]: ...
+
+
+def notice_logger(logger: logging.Logger, /, **fields: Any) -> Callable[[Notice], None]:
+    """A callback that logs each notice it gets (``log_event`` with the notice's event, level and
+    fields) together with ``fields``: for example ``with_retries``' ``on_retry``, which logs a
+    model call's ``llm.retry`` and ``llm.retries_exhausted``."""
+
+    def log(notice: Notice) -> None:
+        log_event(logger, notice.event, level=notice.level, **fields, **notice.fields)
+
+    return log
 
 
 def elapsed_ms(started: float) -> int:

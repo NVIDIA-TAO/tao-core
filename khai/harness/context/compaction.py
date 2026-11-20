@@ -14,10 +14,11 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from khai.core.contracts.llm import FinishReason, LLMRequest, Message, Role, pending_tool_calls
+from khai.core.contracts.llm import FinishReason, LLMRequest, LLMTurn, Message, Role, pending_tool_calls
 from khai.core.contracts.sessions import ConversationMessage
 from khai.core.errors import BudgetExceeded, ProviderError
 from khai.core.interfaces.llm import LLMPort
+from khai.core.llm.retry import with_retries
 from khai.core.telemetry import observe
 from khai.harness.context.summaries import (
     ContextSummary,
@@ -25,7 +26,7 @@ from khai.harness.context.summaries import (
     completed_history_boundaries,
     digest_messages,
 )
-from khai.harness.logs import log_event
+from khai.harness.logs import log_event, notice_logger
 
 if TYPE_CHECKING:
     from khai.harness.context.builder import ContextBuilder, ContextInput
@@ -140,10 +141,11 @@ class ContextCompactor:
                     self.calls += 1
                     await checkpoint(context)  # Record attempted summary work before the provider call.
                     started = time.monotonic()
-                    try:
-                        turn = await asyncio.wait_for(self._llm.generate(request), policy.timeout_seconds)
-                    except asyncio.TimeoutError:
-                        raise ProviderError("compaction_timeout", "Context summarization timed out") from None
+                    turn = await with_retries(
+                        lambda request=request: self._summarize(request, policy.timeout_seconds),
+                        builder.retries,
+                        on_retry=notice_logger(_LOGGER, model=request.model.model.name, purpose="compaction"),
+                    )
                     if (
                         turn.finish_reason is not FinishReason.END_TURN
                         or turn.tool_calls
@@ -222,6 +224,14 @@ class ContextCompactor:
                     {"input_tokens": used, "max_input_tokens": budget},
                 )
             return context
+
+    async def _summarize(self, request: LLMRequest, timeout_seconds: float) -> LLMTurn:
+        """One summary call within ``timeout_seconds`` (``compaction_timeout`` past it); ``compact``
+        retries a rate-limited one with the builder's ``retries``."""
+        try:
+            return await asyncio.wait_for(self._llm.generate(request), timeout_seconds)
+        except asyncio.TimeoutError:
+            raise ProviderError("compaction_timeout", "Context summarization timed out") from None
 
     async def _measure(self, context: ContextInput) -> int:
         return await asyncio.to_thread(lambda: self._builder.count(self._builder.unpacked(context)))

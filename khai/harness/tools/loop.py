@@ -13,10 +13,11 @@ from khai.core.contracts.invocations import AgentPhase
 from khai.core.contracts.llm import LLMRequest, LLMTurn, Message, pending_tool_calls
 from khai.core.errors import BudgetExceeded, CapabilityError, KhaiError, ProviderError
 from khai.core.interfaces.llm import LLMPort
+from khai.core.llm.retry import RetryPolicy, with_retries
 from khai.core.telemetry import observe
 from khai.harness.context.checkpoints import CheckpointPersistenceError, LoopCheckpoint
 from khai.harness.context.compaction import ContextCompactor
-from khai.harness.logs import elapsed_ms, log_event
+from khai.harness.logs import elapsed_ms, log_event, notice_logger
 from khai.harness.tools.dispatcher import DispatchContext
 from khai.harness.tools.registry import ToolContext
 
@@ -153,7 +154,7 @@ async def _run(
             request = prepared.request
         model_turns += 1
         await save(context)
-        turn = await _generate(llm, request, limits.model_timeout_seconds)
+        turn = await _generate(llm, request, limits.model_timeout_seconds, builder.retries)
         if not turn.tool_calls or not definition.allowed_tools:
             return ToolLoopResult(
                 turn=turn,
@@ -182,38 +183,53 @@ async def _run(
     )
 
 
-async def _generate(llm: LLMPort, request: LLMRequest, timeout_seconds: float) -> LLMTurn:
-    """One model call within ``timeout_seconds`` (``model_timeout``), logged as ``llm.call`` with
-    its duration and token counts."""
+async def _generate(
+    llm: LLMPort, request: LLMRequest, timeout_seconds: float, retries: RetryPolicy
+) -> LLMTurn:
+    """One model call, each attempt within ``timeout_seconds`` (``model_timeout``); a rate-limited
+    or overloaded endpoint is retried as ``retries`` says (``khai.core.llm.retry``: exponential
+    backoff, the endpoint's ``Retry-After`` first). Each attempt is logged as ``llm.call`` with its
+    duration and token counts or its error, each retry as ``llm.retry`` and the failure that ends
+    the retries as ``llm.retries_exhausted``, which is then raised."""
     model = request.model.model.name
-    started = time.monotonic()
-    try:
+    attempts = 0
+
+    async def attempt() -> LLMTurn:
+        nonlocal attempts
+        attempts += 1
+        started = time.monotonic()
         try:
-            turn = await asyncio.wait_for(llm.generate(request), timeout_seconds)
-        except asyncio.TimeoutError:
-            raise ProviderError(
-                "model_timeout",
-                f"The model call exceeded {timeout_seconds:g} s",
-                {"model_timeout_seconds": timeout_seconds},
-            ) from None
-    except KhaiError as error:
+            try:
+                turn = await asyncio.wait_for(llm.generate(request), timeout_seconds)
+            except asyncio.TimeoutError:
+                raise ProviderError(
+                    "model_timeout",
+                    f"The model call exceeded {timeout_seconds:g} s",
+                    {"model_timeout_seconds": timeout_seconds},
+                ) from None
+        except KhaiError as error:
+            log_event(
+                _LOGGER,
+                "llm.call",
+                level=logging.WARNING,
+                model=model,
+                attempt=attempts,
+                duration_ms=elapsed_ms(started),
+                error_code=error.info.code,
+                status_code=error.detail.get("status_code"),
+            )
+            raise
         log_event(
             _LOGGER,
             "llm.call",
-            level=logging.WARNING,
             model=model,
+            attempt=attempts if attempts > 1 else None,
             duration_ms=elapsed_ms(started),
-            error_code=error.info.code,
+            finish_reason=turn.finish_reason.value,
+            input_tokens=turn.usage.input_tokens,
+            output_tokens=turn.usage.output_tokens,
+            tool_calls=[call.name for call in turn.tool_calls] or None,
         )
-        raise
-    log_event(
-        _LOGGER,
-        "llm.call",
-        model=model,
-        duration_ms=elapsed_ms(started),
-        finish_reason=turn.finish_reason.value,
-        input_tokens=turn.usage.input_tokens,
-        output_tokens=turn.usage.output_tokens,
-        tool_calls=[call.name for call in turn.tool_calls] or None,
-    )
-    return turn
+        return turn
+
+    return await with_retries(attempt, retries, on_retry=notice_logger(_LOGGER, model=model))

@@ -4,6 +4,7 @@
 import hashlib
 import json
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +40,8 @@ from khai.harness.cv.loop.records import Stage, StageStatus
 from khai.harness.cv.loop.service import (
     DECISION_OVERDUE_SECONDS,
     LEASE_SECONDS,
+    MAX_AUTO_RESUMES,
+    RATE_LIMIT_RESUME_SECONDS,
     CvService,
     _overdue_summary,
 )
@@ -387,7 +390,13 @@ def test_a_queued_plan_is_stopped_at_once_and_never_reported(harness):
     plan_id = harness.create_queued()
 
     assert harness.service.stop("stop-1", plan_id, "wrong data")["status"] == "stopped"
-    assert harness.service.queue() == {"queued": [], "executing": [], "commands": [], "to_report": []}
+    assert harness.service.queue() == {
+        "queued": [],
+        "executing": [],
+        "commands": [],
+        "resuming": [],
+        "to_report": [],
+    }
 
 
 def test_only_the_executor_holding_the_lease_drives_a_plan(harness):
@@ -601,6 +610,110 @@ def test_only_a_failed_plan_resumes(tmp_path):
 def test_a_job_failing_with_another_code_waits_for_the_plan_supervisor(tmp_path):
     _, _, status = _failed_plan(tmp_path, code="op_failed")
     assert (status["status"], status["next"]) == ("awaiting_decision", "decide")
+
+
+def _rate_limited_plan(tmp_path):
+    return _failed_plan(tmp_path, code="vlm_rate_limited")
+
+
+def _iso(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def test_a_rate_limited_gap_analysis_fails_the_plan_until_it_resumes_by_itself(tmp_path):
+    harness, plan_id, status = _rate_limited_plan(tmp_path)
+    resume_at = _iso(harness.clock.now + RATE_LIMIT_RESUME_SECONDS)
+    assert (status["status"], status["next"], status["reason"]) == ("failed", "done", REPORT)
+    assert status["resume_at"] == resume_at
+    queue = harness.service.queue()
+    assert queue["executing"] == []  # nothing runs meanwhile
+    assert queue["resuming"] == [
+        {
+            "plan_id": plan_id,
+            "owner": "local",
+            "revision": 1,
+            "resume_at": resume_at,
+            "due": False,
+            "auto_resumes": 0,
+        }
+    ]
+    (ended,) = queue["to_report"]
+    assert (ended["event"], ended["raw_error"]) == ("ended", REPORT)
+    assert ended["text"] == (
+        f"Plan {plan_id} has failed for now: the VLM endpoint of its gap analysis still rate-limited it"
+        f" (HTTP 429) after every retry, so nothing runs until it resumes by itself at {resume_at}"
+        " (automatic resume 1 of 3) and continues where it stopped. Until then the user can resume it"
+        " at once, or stop it."
+    )
+    harness.clock.now += RATE_LIMIT_RESUME_SECONDS
+    assert harness.service.queue()["resuming"][0]["due"] is True
+
+
+def test_the_automatic_resume_runs_the_rate_limited_step_again_where_it_stopped(tmp_path):
+    harness, plan_id, _ = _rate_limited_plan(tmp_path)
+    harness.service.reported(plan_id, "ended")
+    harness.clock.now += RATE_LIMIT_RESUME_SECONDS
+    harness.execution.fixed = True  # the endpoint accepts requests again
+
+    resumed = harness.service.resume_plan("auto-resume-1", plan_id, automatic=True)
+
+    assert resumed["status"] == "running"
+    plan = harness.service.status(plan_id)
+    assert plan["reason"] == (
+        "resumed by itself (1 of 3): attempt 1 data gear runs its rate-limited gap analysis again"
+    )
+    assert "resume_at" not in plan
+    assert harness.service.queue()["resuming"] == []
+    status = harness.reconcile_until_decision(plan_id)
+    assert (status["status"], _stage(status, 1, "data")["status"]) == ("awaiting_decision", "succeeded")
+    assert harness.execution.resumed == ["plan-1.1.data.baseline"]  # the same gear session resumed
+    with pytest.raises(ConflictError) as again:  # a plan that no longer waits is not resumed twice
+        harness.service.resume_plan("auto-resume-2", plan_id, automatic=True)
+    assert again.value.code == "plan_not_failed"
+
+
+def test_after_its_automatic_resumes_a_rate_limited_plan_waits_for_the_user(tmp_path):
+    harness, plan_id, _ = _rate_limited_plan(tmp_path)
+    for number in range(1, MAX_AUTO_RESUMES + 1):
+        harness.service.reported(plan_id, "ended")
+        harness.service.resume_plan(f"auto-resume-{number}", plan_id, automatic=True)
+        status = harness.reconcile_until_decision(plan_id)  # still rate-limited: fails again
+        assert status["status"] == "failed"
+    assert "resume_at" not in status
+    queue = harness.service.queue()
+    assert queue["resuming"] == []
+    (ended,) = queue["to_report"]
+    assert ended["text"] == (
+        f"Plan {plan_id} has failed: the VLM endpoint of its gap analysis still rate-limited it"
+        " (HTTP 429) after every retry and 3 automatic resumes, so the plan stopped and nothing"
+        " more runs. Once the endpoint accepts requests again, the user can resume the plan, which"
+        " continues where it stopped."
+    )
+    with pytest.raises(ConflictError) as refused:
+        harness.service.resume_plan("auto-resume-4", plan_id, automatic=True)
+    assert refused.value.code == "no_automatic_resume"
+
+    harness.service.resume_plan("resume-1", plan_id)  # the user's resume starts the count again
+    status = harness.reconcile_until_decision(plan_id)
+    assert (status["status"], status["resume_at"]) == ("failed", _iso(harness.clock.now + 600))
+
+
+def test_stopping_a_plan_waiting_for_its_automatic_resume_cancels_the_resume(tmp_path):
+    harness, plan_id, _ = _rate_limited_plan(tmp_path)
+    command = harness.service.post_command("command-1", plan_id, {"kind": "stop", "text": "not needed"})
+    assert command["status"] == "pending"  # the user may ask for a stop while the plan waits
+
+    assert harness.service.stop("stop-1", plan_id, "not needed") == {"plan_id": plan_id, "status": "stopped"}
+
+    assert harness.service.queue()["resuming"] == []
+    assert harness.service.status(plan_id)["status"] == "stopped"
+
+
+def test_a_replaced_plan_no_longer_waits_for_its_automatic_resume(tmp_path):
+    harness, plan_id, _ = _rate_limited_plan(tmp_path)
+    replaced = harness.service.replan("replan-1", plan_id, {"budget": {"gpu_hours": 5}}, "more GPU")
+    assert replaced["parent_status"] == "stopped"
+    assert [item["plan_id"] for item in harness.service.queue()["resuming"]] == []
 
 
 class _FailsWithEvidence(_PreflightFails):

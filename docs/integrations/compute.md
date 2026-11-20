@@ -53,6 +53,7 @@ Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST` and `KHAI_HOST_PORT` are
 | `KHAI_DOCKER_ENDPOINT` | `unix:///var/run/docker.sock`. |
 | `KHAI_REQUIRED_GPU_DEVICES` | Comma-separated `all`, indices or GPU UUIDs; omitted means CPU-only readiness. |
 | `KHAI_MAX_ACTIVE_PROJECTS` | How many Projects (containers) may be open at once, 1 to 1000; defaults to 100, so it rarely needs setting. A gear session opens one per image of the khai-cv config's `data_gear.execution`. The unit's stop timeout grows with it (see below). |
+| `KHAI_FORWARD_JOB_OUTPUT` | `true`: each Job's output (its operation's stdout and stderr, `khai-op`'s log records among them) is also written to the service's log, so `journalctl -u khai-worker.service` shows it next to the Job's states, with the credential values the worker gave the Job masked. `false` keeps it only with the Job. |
 | `KHAI_PYTHON` | `python3`. |
 
 Settings are validated after the launcher's OS and Docker checks and before the virtual environment is built or any unit is installed, including identities the host listener would refuse at registration. Setup reports only a reason code (`invalid_worker_settings`) for a bad value, not which variable is wrong.
@@ -120,7 +121,7 @@ This disables and stops `khai-worker.service`, removes its unit and the receipt,
 
 The launcher creates `<root>/setup.log` (mode `0660`, readable by the root's group) before anything can fail and announces it on stderr as `KHAI_SETUP_LOG:<path>`. A failure prints one `KHAI_SETUP_ERROR:<reason_code>` line. Package-manager, pip and driver output goes only to the log, never to the terminal. Installer exceptions record their type and stack locations without exception values or configuration locals. The log is kept after a successful run; copy it privately if you need to share it.
 
-The running service writes `LEVEL logger: message` lines to stderr, which systemd keeps in its journal with timestamps: `journalctl -u khai-worker.service -f`. KHAI components log at `INFO`; other libraries log only warnings and errors. Lines carry identifiers, host addresses, states and reason codes, never configuration values, command arguments or container output.
+The running service writes `LEVEL logger: message` lines to stderr, which systemd keeps in its journal with timestamps: `journalctl -u khai-worker.service -f`. KHAI components log at `INFO`; other libraries log only warnings and errors. Lines carry identifiers, host addresses, states and reason codes, never configuration values or command arguments. Unless `KHAI_FORWARD_JOB_OUTPUT` is `false`, each Job's output follows too, one record per line: `Job <plan>/<project>/<run>/<job> output: <line>` (a progress bar redrawn on one line shows its last state, colour codes are dropped, a line is cut at 2000 characters, at most 1200 lines a minute per Job reach the journal and the rest are counted in one warning, and the credential values the worker gave that Job are masked as `[masked]`). `khai-op` writes its own log records to that output as well (`LEVEL logger: message`), the same records it keeps in the Job's `operation.log`; images built before this change write only what their operations print. To follow one Job: `journalctl -u khai-worker.service -f | grep '<job id>'`.
 
 | Event | Level | Example |
 | --- | --- | --- |

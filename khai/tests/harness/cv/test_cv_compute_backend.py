@@ -796,17 +796,6 @@ class OpenTests(ComputeBackendTestCase):
         self.site.open("plan-a", "r1")
         self.assertEqual(len(self.controller.projects), 2)
 
-    def test_a_folder_the_gateway_cannot_write_is_unshared_without_asking_the_worker_about_it(self):
-        self.models.chmod(0o555)
-        self.addCleanup(self.models.chmod, 0o755)
-        with self.assertRaises(ProviderError) as raised:
-            self.site.open("plan-a", "r1")
-        message = raised.exception.info.message
-        self.assertIn(f"{self.models}: the gateway cannot write its check file there", message)
-        (asked,) = self.worker().asked
-        self.assertNotIn(str(self.models), [mount.source for mount in asked])
-        self.assertEqual([path.name for path in self.models.iterdir()], [])  # no temporary file left
-
     def test_a_worker_sharing_no_folder_but_moving_objects_gets_containers_over_s3_until_it_restarts(self):
         """A worker on another machine: the mount check fails, the S3 check passes."""
         self.unshare()

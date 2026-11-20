@@ -20,6 +20,9 @@ It runs its own event loop on its own thread. ``submit`` (called by the plan sch
 3. when the plan has ended, or another executor holds its lease, the execution ends and
    ``on_done`` tells the scheduler.
 
+The last status each executing plan read (2.) is kept until its execution ends: ``live`` serves
+it to a live progress view without another backend call.
+
 ``handle_commands`` wakes the plan agent for the pending plan commands of a plan no
 execution drives (queued, or ended); it takes no execution slot.
 
@@ -30,6 +33,7 @@ A failed plan agent run is logged and retried on the next poll; the plan keeps w
 import asyncio
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError, Future
@@ -71,6 +75,8 @@ class PlanExecutor:
         self._lock = threading.Lock()  # guards _executing: thread 2 submits, thread 3 finishes
         self._executing: dict[str, Future[None]] = {}
         self._handling: dict[str, Future[None]] = {}  # plans whose commands handle_commands handles
+        # The last status each executing plan read: its owner, the status and when (epoch seconds).
+        self._latest: dict[str, tuple[str, Mapping[str, Any], float]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._host: ChatHost | None = None
@@ -114,6 +120,16 @@ class PlanExecutor:
         with self._lock:
             return plan_id in self._executing or plan_id in self._handling
 
+    def live(self, owner: str) -> list[dict[str, Any]]:
+        """The last status (``status``) each plan of ``owner`` executing here read, and when
+        (``read_at``, epoch seconds), oldest plan first; a plan that ended is left out. Thread-safe."""
+        with self._lock:
+            return [
+                {"status": status, "read_at": read_at}
+                for plan_id, (who, status, read_at) in self._latest.items()
+                if who == owner and plan_id in self._executing
+            ]
+
     def submit(self, plan: Mapping[str, Any]) -> bool:
         """Execute ``plan`` (a ``queue`` entry) on thread 3; False when it is already
         executing here or there is no free slot. Thread-safe."""
@@ -152,6 +168,11 @@ class PlanExecutor:
             if error.info.code == LEASED:
                 return True
             raise
+        with self._lock:
+            if status["next"] == "done":
+                self._latest.pop(plan_id, None)
+            else:
+                self._latest[plan_id] = (owner, status, time.time())
         if status["commands"]:
             await self._supervise(owner, plan_id, status["commands"][0])
             return False
@@ -291,6 +312,7 @@ class PlanExecutor:
     def _finished(self, plan_id: str, done: Future[None]) -> None:
         with self._lock:
             self._executing.pop(plan_id, None)
+            self._latest.pop(plan_id, None)
         if not done.cancelled() and done.exception() is not None:
             _LOGGER.error("plan %s execution failed", plan_id, exc_info=done.exception())
         self.on_done()
