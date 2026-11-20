@@ -1,12 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Resolve the effective model limits before composing agents or opening application resources."""
+"""Resolve the effective model limits before composing agents or opening application resources,
+and check the VLM models plans choose at the same endpoint."""
 
+import asyncio
 import logging
+import math
+import time
+from collections.abc import Callable
 from dataclasses import replace
 
-from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 
 from khai.apps.config.llm import LLMSettings
 
@@ -16,6 +21,41 @@ _LIMIT_SETTINGS = (
     ("max_context_tokens", "KHAI_LLM_MAX_CONTEXT_TOKENS"),
     ("max_output_tokens", "KHAI_LLM_MAX_OUTPUT_TOKENS"),
 )
+# How long a VLM model that passed its check is not checked again: one proposal's drafts, and the
+# user's next changes to it, cost one check.
+VLM_CHECK_PASSED_SECONDS = 600.0
+
+
+def vlm_check(settings: LLMSettings, clock: Callable[[], float] = time.monotonic) -> Callable[[str], None]:
+    """The CV planner's check of a VLM model a plan's request chooses, at the gateway's own LLM
+    endpoint with its key (``khai.integrations.llm.discovery.check_responses_model``):
+    ``check(model)`` raises the check's failure. It runs on the action's worker thread, which has no
+    event loop. A model that passed is not checked again for ``VLM_CHECK_PASSED_SECONDS``; a failure
+    is never kept, so the next draft checks again."""
+    passed: dict[str, float] = {}
+
+    def check(model: str) -> None:
+        from khai.integrations.llm.discovery import ModelDiscoveryConfig, check_responses_model
+
+        if clock() - passed.get(model, -math.inf) < VLM_CHECK_PASSED_SECONDS:
+            return
+        config = ModelDiscoveryConfig(
+            model_name=model,
+            base_url=settings.base_url,
+            api_key_env_var=settings.api_key_env_var,
+            timeout_seconds=settings.timeout_seconds,
+            max_response_bytes=settings.max_response_bytes,
+            allow_http=settings.allow_http,
+        )
+        try:
+            asyncio.run(check_responses_model(config))
+        except KhaiError as error:
+            _LOGGER.warning("VLM model %r failed its check at %s: %s", model, settings.base_url, error.code)
+            raise
+        passed[model] = clock()
+        _LOGGER.info("VLM model %r passed its check at %s", model, settings.base_url)
+
+    return check
 
 
 async def resolve_llm_settings(settings: LLMSettings) -> LLMSettings:

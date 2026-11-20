@@ -376,12 +376,14 @@ def run_action(
     telemetry: TelemetryRecorder | None = None,
     llm_endpoint: Mapping[str, str] | None = None,
     log_dir: Path | None = None,
+    vlm_check: Callable[[str], None] | None = None,
 ) -> Any:
     """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
     ``model_store``: the composition root's injected providers; ``base``: the folder the config's
     relative paths resolve against, default the config file's own; ``llm_endpoint``: the gateway's
-    LLM endpoint, ``session.ENDPOINT_PARAMS``, which the methods that call one default to;
-    ``log_dir``: the gateway's log folder, which ``diagnose`` and ``search-logs`` read).
+    LLM endpoint, ``context.ENDPOINT_PARAMS``, which the methods that call one default to;
+    ``log_dir``: the gateway's log folder, which ``diagnose`` and ``search-logs`` read;
+    ``vlm_check``: the composition root's check of a VLM model a request chooses, which a draft runs).
 
     Blocks while another action holds the loop lock. Returns the action's result; raises its
     error (``KhaiError``), ``unknown_action`` for a name that is not an action. Each run is logged
@@ -420,6 +422,7 @@ def run_action(
                 telemetry=telemetry,
                 llm_endpoint=llm_endpoint,
                 log_dir=log_dir,
+                vlm_check=vlm_check,
             )
         except KhaiError as error:
             log_event(

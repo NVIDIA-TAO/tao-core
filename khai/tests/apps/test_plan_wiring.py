@@ -27,7 +27,7 @@ class PlanWiringTests(unittest.TestCase):
         self.assertIs(runtime.executor._tasks, gear)
 
     def test_the_plans_actions_run_on_the_injected_compute_backend_and_model_store(self):
-        compute, store = object(), object()
+        compute, store, check = object(), object(), object()
         endpoint = {"model": "vlm", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
         cv = KhaiCvToolSettings(
             config_path=Path("khai-cv.json"),
@@ -35,6 +35,7 @@ class PlanWiringTests(unittest.TestCase):
             compute=compute,
             model_store=store,
             llm_endpoint=endpoint,
+            vlm_check=check,
         )
         agents = _Agents(intake=object(), supervisor=object())
         calls = []
@@ -52,6 +53,7 @@ class PlanWiringTests(unittest.TestCase):
                     "base": Path("/work"),
                     "telemetry": None,
                     "llm_endpoint": endpoint,
+                    "vlm_check": check,
                 }
             ],
         )

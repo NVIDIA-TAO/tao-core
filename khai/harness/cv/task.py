@@ -18,10 +18,11 @@ Earlier gears stay in earlier revisions; each attempt names the revision it ran.
 another (a goal change) records ``parent_plan_id`` and ``replan_reason``.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from khai.core.cv.defaults import with_methods
 from khai.core.cv.schema import workflow_id
 from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import KhaiError, ValidationError
@@ -166,11 +167,21 @@ class _Checked:
 
 
 class PlanCompiler:
-    """Completes, checks and compiles TaskSpecs into PlanSpecs against the site (``CvContext``)."""
+    """Completes, checks and compiles TaskSpecs into PlanSpecs against the site (``CvContext``).
 
-    def __init__(self, context: CvContext, defaults: SiteDefaults | None = None) -> None:
+    ``vlm_check`` (the composition root's: ``model`` -> None, raising a ``KhaiError`` that says why
+    the model cannot be used) checks each VLM model a TaskSpec's methods choose when it is drafted, at
+    the gateway's LLM endpoint; None: drafts check none."""
+
+    def __init__(
+        self,
+        context: CvContext,
+        defaults: SiteDefaults | None = None,
+        vlm_check: Callable[[str], None] | None = None,
+    ) -> None:
         self._context = context
         self._defaults = defaults or SiteDefaults()
+        self._vlm_check = vlm_check
         self._completion = RequestInputDetermination(context)
         self._teachers = Teachers(
             context, self._defaults.model_gear, self._defaults.teacher_wall_clock_s
@@ -181,9 +192,11 @@ class PlanCompiler:
         self._checked(partial)
 
     def draft(self, partial: Any) -> dict[str, Any]:
-        """Complete and check ``partial``; return the TaskSpec, its defaults, summary and digest."""
+        """Complete and check ``partial``, each VLM model its methods choose included
+        (``_check_vlms``); return the TaskSpec, its defaults, summary and digest."""
         checked = self._checked(partial)
         task = checked.task
+        self._check_vlms(task, checked.applied)
         gears = self._first_gears(task)
         return {
             "task": task,
@@ -245,19 +258,68 @@ class PlanCompiler:
             _invalid(issues, applied)
         return _Checked(task, applied)
 
+    def _check_vlms(self, task: Mapping[str, Any], applied: list[str]) -> None:
+        """``invalid_task`` naming each VLM model the task's methods choose (``CvContext.vlm``: the
+        ``request``'s, not the gateway's own) that fails ``vlm_check``, with the check's reason."""
+        if self._vlm_check is None:
+            return
+        issues = []
+        for module, method in (task.get("methods") or {}).items():
+            vlm = self._context.vlm(module, method)
+            if vlm is None or vlm["source"] != "request":
+                continue
+            try:
+                self._vlm_check(vlm["model"])
+            except KhaiError as error:
+                issues.append(f"methods/{module}/params/model: {error.message}")
+        if issues:
+            _invalid(issues, applied)
+
     def _first_gears(self, task: Mapping[str, Any]) -> dict[str, Any]:
         """Revision 1's gears: the first teacher, with the whole plan budget."""
         draft = self._teachers.first_draft(task)
         return self._teachers.compile(draft, GearsContext(task, task["budget"]["gpu_hours"]))
 
+    def resolved(self, gears: Mapping[str, Any]) -> dict[str, Any]:
+        """What the teacher of ``gears`` runs with beyond its gears, resolved from the site's CV
+        defaults now (a plan's record keeps it): its Data Gear ``methods``, each one's ``name``,
+        ``source``, ``vlm`` (``_teacher_methods``) and complete ``params`` (the defaults' with the
+        request's on top, ``with_methods``), and its whole ``config`` (the catalog's, with the
+        request's changes)."""
+        methods = self._teacher_methods(gears)
+        requested = gears.get("methods") or {}
+        chosen = {
+            module: {"name": spec["name"], "params": (requested.get(module) or {}).get("params") or {}}
+            for module, spec in methods.items()
+        }
+        complete = with_methods(self._context.defaults, chosen)["methods"]
+        return {
+            "methods": {
+                module: {**spec, "params": complete[module][spec["name"]]} for module, spec in methods.items()
+            },
+            "config": self._teacher_config(gears),
+        }
+
     def _teacher_settings(self, gears: Mapping[str, Any]) -> dict[str, Any]:
         """What the first teacher's Data Gear runs with, for the user to check and change: its CV
-        ``methods`` (each one's ``name`` and ``source``: the ``request``, the ``model``'s own or khai's
-        ``default``) and the configuration its catalog shows (``model_config``, by path)."""
-        host = self._context.host(gears["model"]["model_id"])
-        manifest = host.binding.spec.manifest
+        ``methods`` (``_teacher_methods``) and the configuration its catalog shows (``model_config``,
+        by path)."""
+        manifest = self._context.host(gears["model"]["model_id"]).binding.spec.manifest
+        config = self._teacher_config(gears)
+        return {
+            "methods": self._teacher_methods(gears),
+            "model_config": {path: _at(config, path) for path in manifest.get("shown_config") or []},
+        }
+
+    def _teacher_methods(self, gears: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        """The CV method of each Data Gear module of the teacher of ``gears``: its ``name`` and
+        ``source`` (the ``request``, the ``model``'s own or khai's ``default``), and for one that asks a
+        VLM its ``vlm`` (``CvContext.vlm``: the model and whether the ``request``, the ``gateway`` or
+        the ``default`` chose it)."""
+        manifest = self._context.host(gears["model"]["model_id"]).binding.spec.manifest
+        requested = gears.get("methods") or {}
         sources = {
-            "request": {module: spec["name"] for module, spec in (gears.get("methods") or {}).items()},
+            "request": {module: spec["name"] for module, spec in requested.items()},
             "model": manifest.get("methods") or {},
             "default": {module: own["default"] for module, own in self._context.defaults["methods"].items()},
         }
@@ -265,11 +327,15 @@ class PlanCompiler:
         for module in DATA_GEAR_MODULES:
             source = next(name for name, chosen in sources.items() if module in chosen)
             methods[module] = {"name": sources[source][module], "source": source}
-        config = merged(host.binding.config, gears["data_gear"].get(CONFIG_FIELD, {}))
-        return {
-            "methods": methods,
-            "model_config": {path: _at(config, path) for path in manifest.get("shown_config") or []},
-        }
+            vlm = self._context.vlm(module, requested.get(module) or methods[module])
+            if vlm is not None:
+                methods[module]["vlm"] = vlm
+        return methods
+
+    def _teacher_config(self, gears: Mapping[str, Any]) -> dict[str, Any]:
+        """The configuration of the teacher of ``gears``: its catalog's, with the request's changes."""
+        host = self._context.host(gears["model"]["model_id"])
+        return merged(host.binding.config, gears["data_gear"].get(CONFIG_FIELD, {}))
 
     def _loop(self, task: Mapping[str, Any]) -> dict[str, Any]:
         """The loop the user approves: the Data Gear workflow each teacher runs, its steps, its

@@ -12,10 +12,13 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 from khai.integrations.llm.discovery import (
+    PROBE_IMAGE,
+    PROBE_OUTPUT_TOKENS,
     DiscoveredModelLimits,
     ModelDiscoveryConfig,
+    check_responses_model,
     discover_model_limits,
 )
 
@@ -586,3 +589,146 @@ def test_discovered_limits_value_object_preserves_the_positive_integer_contract(
     with pytest.raises(ValidationError) as caught:
         DiscoveredModelLimits(**{field: value})
     assert caught.value.code == "invalid_model_metadata"
+
+
+# The check of a VLM model a plan's request chooses (``check_responses_model``).
+
+RESPONSE = {"object": "response", "status": "completed", "output": []}
+
+
+def _vlm_endpoint(requests, catalog=(200, _catalog()), answer=(200, RESPONSE)):
+    """An endpoint whose ``GET /models`` answers ``catalog`` and ``POST /responses`` ``answer``
+    (``(status, JSON body)`` each), recording every request."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        status, body = catalog if request.url.path.endswith("/models") else answer
+        return httpx.Response(status, json=body)
+
+    return handle
+
+
+def _check(config: ModelDiscoveryConfig, handle) -> None:
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            await check_responses_model(config, client)
+            assert not client.is_closed
+
+    asyncio.run(run())
+
+
+def _check_failure(config: ModelDiscoveryConfig, handle) -> KhaiError:
+    with pytest.raises(KhaiError) as caught:
+        _check(config, handle)
+    _assert_safe_failure(caught.value, "discovery-test-credential")
+    return caught.value
+
+
+def test_the_vlm_check_finds_the_model_listed_then_sends_it_the_gap_analysis_request(config) -> None:
+    requests = []
+    _check(replace(config, base_url=config.base_url + "/"), _vlm_endpoint(requests))
+
+    assert [(request.method, str(request.url)) for request in requests] == [
+        ("GET", "https://model.example.invalid/v1/models"),
+        ("POST", "https://model.example.invalid/v1/responses"),
+    ]
+    assert all(request.headers["Authorization"] == "Bearer discovery-test-credential" for request in requests)
+    body = json.loads(requests[1].content)
+    # The Astra gap analysis' request, cut to its shape: one user message with a text and an image.
+    assert (body["model"], body["max_output_tokens"]) == ("configured-model", PROBE_OUTPUT_TOKENS)
+    (message,) = body["input"]
+    assert message["role"] == "user"
+    assert [part["type"] for part in message["content"]] == ["input_text", "input_image"]
+    assert message["content"][1]["image_url"] == PROBE_IMAGE
+
+
+def test_a_model_the_catalog_does_not_list_is_refused_with_close_matches_and_never_asked(config) -> None:
+    names = ["gcp/google/gemini-3.5-flash", "gcp/google/gemini-3.5-flash-lite", "azure/openai/gpt-6-astra"]
+    requests = []
+    catalog = (200, {"data": [{"id": name} for name in names]})
+    failure = _check_failure(replace(config, model_name="gemini-3.5-flash"), _vlm_endpoint(requests, catalog))
+
+    assert failure.code == "vlm_model_not_found"
+    assert failure.detail["close_matches"][0] == "gcp/google/gemini-3.5-flash"  # named without its prefix
+    assert "azure/openai/gpt-6-astra" not in failure.detail["close_matches"]
+    assert "serves no model 'gemini-3.5-flash'; close matches: gcp/google/gemini-3.5-flash" in failure.message
+    assert [request.method for request in requests] == ["GET"]
+
+
+@pytest.mark.parametrize("status", [404, 405, 501])
+def test_an_endpoint_without_a_catalog_is_checked_by_the_models_answer_alone(config, status) -> None:
+    requests = []
+    _check(config, _vlm_endpoint(requests, catalog=(status, {})))
+    assert [request.method for request in requests] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    ("catalog", "answer", "code", "retryable"),
+    [
+        ((401, {}), (200, RESPONSE), "vlm_credential_refused", False),
+        ((200, _catalog()), (403, {}), "vlm_credential_refused", False),
+        ((200, _catalog()), (404, {}), "vlm_responses_unavailable", False),
+        ((200, _catalog()), (307, {}), "vlm_responses_unavailable", False),  # redirects are not followed
+        ((302, {}), (200, RESPONSE), "vlm_responses_unavailable", False),
+        ((200, _catalog()), (400, {}), "vlm_request_refused", False),
+        ((200, _catalog()), (422, {}), "vlm_request_refused", False),
+        ((200, _catalog()), (429, {}), "vlm_check_unavailable", True),
+        ((200, _catalog()), (503, {}), "vlm_check_unavailable", True),
+        ((500, {}), (200, RESPONSE), "vlm_check_unavailable", True),
+        ((400, {}), (200, RESPONSE), "vlm_check_unavailable", False),
+        ((200, {"data": "not a list"}), (200, RESPONSE), "vlm_check_unavailable", False),
+    ],
+)
+def test_each_failure_of_the_vlm_check_says_why_without_the_key(config, catalog, answer, code, retryable):
+    failure = _check_failure(config, _vlm_endpoint([], catalog, answer))
+    assert (failure.code, failure.info.retryable) == (code, retryable)
+    assert "https://model.example.invalid/v1" in failure.message
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        ({"choices": []}, "vlm_responses_unavailable"),  # a Chat Completions answer
+        ({"object": "response", "status": "failed", "output": []}, "vlm_request_refused"),
+        ({"object": "response", "output": [], "error": {"code": "server_error"}}, "vlm_request_refused"),
+    ],
+)
+def test_an_answer_that_is_not_a_responses_api_answer_fails_the_check(config, answer, code) -> None:
+    assert _check_failure(config, _vlm_endpoint([], answer=(200, answer))).code == code
+
+
+def test_an_incomplete_answer_passes_the_check(config) -> None:
+    """A reasoning model may spend the probe's few output tokens before it answers: it still answered."""
+    incomplete = {"object": "response", "status": "incomplete", "output": []}
+    _check(config, _vlm_endpoint([], answer=(200, incomplete)))
+
+
+def test_the_responses_error_body_is_never_read(config) -> None:
+    stream = _Chunks(b"private-response-body discovery-test-credential")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json=_catalog())
+        return httpx.Response(400, stream=stream)
+
+    failure = _check_failure(config, handle)
+    assert failure.code == "vlm_request_refused"
+    _assert_safe_failure(failure, "private-response-body")
+    assert (stream.reads, stream.closed) == (0, True)
+
+
+@pytest.mark.parametrize("exception", [httpx.ConnectError, httpx.ReadError, httpx.ReadTimeout])
+def test_vlm_check_transport_failures_are_retryable_and_sanitized(config, exception) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise exception("private-response-body discovery-test-credential", request=request)
+
+    failure = _check_failure(config, handle)
+    assert (failure.code, failure.info.retryable) == ("vlm_check_unavailable", True)
+    _assert_safe_failure(failure, "private-response-body")
+
+
+def test_the_vlm_check_needs_the_key_before_it_sends_anything(config, monkeypatch) -> None:
+    monkeypatch.delenv("KHAI_TEST_DISCOVERY_KEY")
+    requests = []
+    assert _check_failure(config, _vlm_endpoint(requests)).code == "credential_unavailable"
+    assert requests == []

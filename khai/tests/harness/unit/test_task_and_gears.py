@@ -22,10 +22,11 @@ from harness_support import (
 
 from khai.core.cv.defaults import load, method_params, with_methods
 from khai.core.cv.schema.gears import DataGearRequest, ModelGearRequest
-from khai.core.errors import KhaiError, ValidationError
+from khai.core.errors import CapabilityError, KhaiError, ValidationError
 from khai.harness.cv.data_gear import DataGearSession, run_job
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.gears import GearsContext, Teachers
+from khai.harness.cv.loop.session import endpoint_defaults
 from khai.harness.cv.model_gear import ModelGearSession
 from khai.harness.cv.model_gear import run_job as run_model_gear_job
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
@@ -62,6 +63,109 @@ def test_the_proposal_shows_the_teachers_methods_and_settings_and_the_request_ch
 
     assert changed["summary"]["model_config"]["model.variant"] == "fixture-v2"
     assert changed["first_gears"]["data_gear"]["config"] == {"model": {"variant": "fixture-v2"}}
+
+
+GATEWAY = {"model": "gateway-vlm", "base_url": "https://llm.example/v1/", "api_key_env": "KHAI_LLM_API_KEY"}
+
+
+def gateway_site(harness):
+    """The fixture site with the gateway's LLM endpoint: the methods that call one default to it."""
+    return replace(harness.context, defaults=load(endpoint_defaults(GATEWAY)), llm_endpoint=GATEWAY)
+
+
+def astra(**params):
+    """The fixture task's methods with the Astra gap analysis, with ``params``."""
+    method = {"name": "astra_attribute", **({"params": params} if params else {})}
+    return {**task()["methods"], "gap_analysis": method}
+
+
+def gap_analysis(compiler, methods):
+    return compiler.draft(task(methods=methods))["summary"]["methods"]["gap_analysis"]
+
+
+def test_the_proposal_names_the_vlm_its_gap_analysis_asks_and_whose_choice_it_is(harness):
+    compiler = PlanCompiler(gateway_site(harness))
+    assert gap_analysis(compiler, astra()) == {
+        "name": "astra_attribute",
+        "source": "request",
+        "vlm": {"model": "gateway-vlm", "source": "gateway"},  # the model KHAI's own agents use
+    }
+    chosen = gap_analysis(compiler, astra(model="user-vlm"))
+    assert chosen["vlm"] == {"model": "user-vlm", "source": "request"}
+    # Without the gateway's endpoint: the CV defaults' own VLM.
+    shipped = load()["methods"]["gap_analysis"]["astra_attribute"]["model"]
+    default = gap_analysis(PlanCompiler(harness.context), astra())
+    assert default["vlm"] == {"model": shipped, "source": "default"}
+    # A gap analysis that asks no VLM names none: the task's metrics, or Astra with its verification off.
+    assert "vlm" not in gap_analysis(compiler, task()["methods"])
+    assert "vlm" not in gap_analysis(compiler, astra(verify=False))
+
+
+@pytest.mark.parametrize(
+    ("params", "path"),
+    [
+        ({"model": "user-vlm", "base_url": "https://other.example/v1"}, "base_url"),
+        ({"api_key_env": "OTHER_KEY"}, "api_key_env"),
+    ],
+)
+def test_a_vlm_away_from_the_gateways_endpoint_is_refused_before_it_is_proposed(harness, params, path):
+    with pytest.raises(ValidationError) as refused:
+        PlanCompiler(gateway_site(harness)).draft(task(methods=astra(**params)))
+
+    issues = _issues(refused)
+    assert any(issue.startswith(f"methods/gap_analysis/params/{path}: ") for issue in issues), issues
+
+
+class VlmCheck:
+    """The gateway's check of a VLM model: records each model it is asked, refuses those in
+    ``refused`` as the endpoint would."""
+
+    def __init__(self, refused=()):
+        self.asked, self.refused = [], set(refused)
+
+    def __call__(self, model):
+        self.asked.append(model)
+        if model in self.refused:
+            raise CapabilityError(
+                "vlm_model_not_found",
+                f"https://llm.example/v1 serves no model {model!r}; close matches: gcp/google/{model}",
+            )
+
+
+def test_a_draft_checks_the_vlm_model_the_user_chose_and_no_other(harness):
+    check = VlmCheck()
+    compiler = PlanCompiler(gateway_site(harness), vlm_check=check)
+    compiler.draft(task(methods=astra(model="user-vlm")))
+    compiler.draft(task(methods=astra()))  # the gateway's own model
+    compiler.draft(task(methods=astra(model="unused-vlm", verify=False)))  # asks no VLM
+    compiler.draft(task())  # the task's metrics
+    assert check.asked == ["user-vlm"]
+
+
+def test_a_vlm_model_that_fails_its_check_is_an_issue_of_the_draft(harness):
+    compiler = PlanCompiler(gateway_site(harness), vlm_check=VlmCheck(refused={"gemini-3.5-flash"}))
+    with pytest.raises(ValidationError) as refused:
+        compiler.draft(task(methods=astra(model="gemini-3.5-flash")))
+
+    assert refused.value.code == "invalid_task"
+    assert _issues(refused) == [
+        "methods/gap_analysis/params/model: https://llm.example/v1 serves no model 'gemini-3.5-flash';"
+        " close matches: gcp/google/gemini-3.5-flash"
+    ]
+
+
+def test_compiling_the_approved_task_does_not_check_its_vlm_model_again(harness):
+    check = VlmCheck(refused={"user-vlm"})
+    compiler = PlanCompiler(gateway_site(harness), vlm_check=check)
+    compiler.compile(task(methods=astra(model="user-vlm")), None, HEADER)
+    assert check.asked == []
+
+
+def test_a_vlm_at_the_gateways_endpoint_and_key_is_accepted_and_none_is_checked_without_one(harness):
+    same = astra(model="user-vlm", base_url="https://llm.example/v1", api_key_env="KHAI_LLM_API_KEY")
+    assert gap_analysis(PlanCompiler(gateway_site(harness)), same)["vlm"]["model"] == "user-vlm"
+    elsewhere = astra(base_url="https://other.example/v1", api_key_env="OTHER_KEY")
+    assert gap_analysis(PlanCompiler(harness.context), elsewhere)["vlm"]["source"] == "default"
 
 
 @pytest.mark.parametrize(

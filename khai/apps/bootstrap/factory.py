@@ -58,7 +58,7 @@ from khai.apps.bootstrap.knowledge import (
     agent_knowledge_policy,
     open_knowledge,
 )
-from khai.apps.bootstrap.llm import resolve_llm_settings
+from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
 from khai.apps.config.app import AppConfig
 from khai.apps.config.cv import PlanRuntimeSettings
 from khai.apps.config.knowledge import KnowledgeSettings
@@ -196,8 +196,10 @@ class ApplicationFactory:
 
                 config = replace(config, cv=replace(config.cv, model_store=model_store, telemetry=recorder))
             if config.cv is not None and config.llm is not None:
-                # The CV methods that call an LLM (the Astra gap analysis) use the gateway's own.
-                config = replace(config, cv=replace(config.cv, llm_endpoint=_llm_endpoint(config.llm)))
+                # The CV methods that call an LLM (the Astra gap analysis) use the gateway's own, and a
+                # VLM model a plan's request chooses instead is checked there before it is proposed.
+                cv = replace(config.cv, llm_endpoint=_llm_endpoint(config.llm), vlm_check=vlm_check(config.llm))
+                config = replace(config, cv=cv)
             execution = _gear_execution(config.cv) if worker_listener is not None else None
             if execution is not None:
                 from khai.integrations.compute.backends.registered import RegisteredCompute
@@ -402,6 +404,7 @@ def _plan_runtime(
                 base=cv.work_dir,
                 telemetry=cv.telemetry,
                 llm_endpoint=cv.llm_endpoint,
+                vlm_check=cv.vlm_check,
             ),
         ),
         agents.supervisor,

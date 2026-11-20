@@ -11,7 +11,7 @@ from harness_support import SCENARIO, task, write_site
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.defaults import with_methods
-from khai.core.errors import KhaiError, NotFoundError, ValidationError
+from khai.core.errors import CapabilityError, KhaiError, NotFoundError, ValidationError
 from khai.harness.agents.instructions import (
     CV_AGENT,
     GEAR_AGENT,
@@ -315,6 +315,35 @@ def test_approving_creates_exactly_the_proposed_plan_once(config):
         run_action(config, "s2", "plan-approve", {"idempotency_key": "a1"})
 
 
+def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(config):
+    methods = {**task()["methods"], "gap_analysis": {"name": "astra_attribute"}}
+    arguments = {"task": task(methods=methods), "idempotency_key": "p1"}
+    proposed = run_action(config, "s1", "plan-propose", arguments, llm_endpoint=ENDPOINT)
+    approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, llm_endpoint=ENDPOINT)
+
+    plan_id = approved["plan_id"]
+    record = json.loads((config.parent / "state" / "work" / plan_id / "plan.json").read_text())
+    spec = run_action(config, "s1", "plan", {"plan_id": plan_id})["spec"]
+    assert (record["plan_id"], record["origin"], record["plan"]) == (plan_id, "approved", spec)
+    # What the user was shown and approved.
+    assert record["approved"]["summary"] == proposed["summary"]
+    assert record["approved"]["digest"] == proposed["digest"] == spec["task_digest"]
+    # What the PlanSpec leaves to the site, resolved when it was approved: the gap analysis asks the
+    # gateway's own model (its URL and key variable; never the key), the mining is the request's.
+    resolved = record["resolved"]
+    gap_analysis, mining = resolved["methods"]["gap_analysis"], resolved["methods"]["mining"]
+    assert gap_analysis["name"] == "astra_attribute"
+    assert gap_analysis["vlm"] == {"model": "gpt-vision", "source": "gateway"}
+    assert {name: gap_analysis["params"][name] for name in ENDPOINT} == ENDPOINT
+    shipped = load_cv_defaults()["methods"]["gap_analysis"]["astra_attribute"]
+    assert gap_analysis["params"]["max_calls"] == shipped["max_calls"]  # complete: every param
+    requested = task()["methods"]["mining"]["params"]
+    assert (mining["source"], mining["params"]["max_samples"]) == ("request", requested["max_samples"])
+    assert resolved["llm_endpoint"] == ENDPOINT
+    assert resolved["cv_defaults"]["methods"]["gap_analysis"]["astra_attribute"]["model"] == "gpt-vision"
+    assert resolved["config"]  # the teacher's whole configuration
+
+
 def test_a_new_proposal_replaces_the_one_before(config):
     run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"})
     changed = {**task(), "budget": {"gpu_hours": 3}}
@@ -456,11 +485,14 @@ ENDPOINT = {"model": "gpt-vision", "base_url": "https://llm.example/v1", "api_ke
 
 def test_the_gateways_llm_endpoint_is_what_the_methods_calling_an_llm_default_to(tmp_path):
     (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
-    astra = load_site(tmp_path / "site.json", ENDPOINT).defaults["methods"]["gap_analysis"]["astra_attribute"]
+    context = load_site(tmp_path / "site.json", ENDPOINT)
+    astra = context.defaults["methods"]["gap_analysis"]["astra_attribute"]
     assert {name: astra[name] for name in ENDPOINT} == ENDPOINT
     assert astra["selection"] == "budget"  # Its other params keep their defaults.
-    shipped = load_site(tmp_path / "site.json").defaults["methods"]["gap_analysis"]["astra_attribute"]
-    assert shipped["api_key_env"] == "NVIDIA_API_KEY"  # Without an endpoint, the CV defaults' own.
+    assert context.llm_endpoint == ENDPOINT  # what a proposal names as the gateway's VLM
+    shipped = load_site(tmp_path / "site.json")
+    assert shipped.defaults["methods"]["gap_analysis"]["astra_attribute"]["api_key_env"] == "NVIDIA_API_KEY"
+    assert shipped.llm_endpoint is None  # Without an endpoint, the CV defaults' own.
 
 
 def test_a_site_file_with_cv_defaults_is_refused_the_cv_defaults_are_khais(tmp_path):
@@ -483,6 +515,59 @@ def test_a_requests_method_params_choose_over_the_gateways_endpoint():
         "user-vlm",
         ENDPOINT["base_url"],
     )
+
+
+def test_the_proposal_names_the_gateways_vlm_and_the_user_can_choose_another(config):
+    def propose(methods, key):
+        arguments = {"task": task(methods=methods), "idempotency_key": key}
+        return run_action(config, "s1", "plan-propose", arguments, llm_endpoint=ENDPOINT)
+
+    astra = {**task()["methods"], "gap_analysis": {"name": "astra_attribute"}}
+    gap_analysis = propose(astra, "p1")["summary"]["methods"]["gap_analysis"]
+    assert gap_analysis["vlm"] == {"model": ENDPOINT["model"], "source": "gateway"}
+
+    astra["gap_analysis"]["params"] = {"model": "user-vlm"}  # the user asks for another VLM model
+    propose(astra, "p2")
+    waiting = run_action(config, "s1", "plan-proposal", {}, llm_endpoint=ENDPOINT)["proposal"]
+    assert waiting["summary"]["methods"]["gap_analysis"]["vlm"] == {"model": "user-vlm", "source": "request"}
+    assert waiting["task"]["methods"]["gap_analysis"]["params"] == {"model": "user-vlm"}
+
+
+def test_a_vlm_model_the_user_chooses_is_checked_before_the_plan_is_proposed(config):
+    asked = []
+
+    def check(model):
+        asked.append(model)
+        if model == "missing-vlm":
+            raise CapabilityError("vlm_model_not_found", f"https://llm.example/v1 serves no model {model!r}")
+
+    def propose(model, key):
+        astra = {**task()["methods"], "gap_analysis": {"name": "astra_attribute", "params": {"model": model}}}
+        arguments = {"task": task(methods=astra), "idempotency_key": key}
+        return run_action(config, "s1", "plan-propose", arguments, llm_endpoint=ENDPOINT, vlm_check=check)
+
+    propose("user-vlm", "p1")
+    with pytest.raises(ValidationError) as refused:
+        propose("missing-vlm", "p2")
+
+    assert asked == ["user-vlm", "missing-vlm"]
+    assert refused.value.code == "invalid_task"
+    issue = "methods/gap_analysis/params/model: https://llm.example/v1 serves no model 'missing-vlm'"
+    assert issue in refused.value.detail["issues"]
+    # The proposal waiting is still the one whose VLM passed.
+    waiting = run_action(config, "s1", "plan-proposal", {})["proposal"]
+    assert waiting["summary"]["methods"]["gap_analysis"]["vlm"]["model"] == "user-vlm"
+
+
+def test_the_tools_pass_the_gateways_vlm_check_to_the_actions(config, monkeypatch):
+    from khai.harness.agents import khai_cv_tool
+
+    seen = []
+    monkeypatch.setattr(khai_cv_tool, "run_action", lambda *arguments, **providers: seen.append(providers))
+    check = object()
+    settings = KhaiCvToolSettings(config_path=config, llm_endpoint=ENDPOINT, vlm_check=check)
+    asyncio.run(khai_cv_tool.run_action_async(settings, "s1", "task-draft", {"task": task()}))
+    assert seen[0]["vlm_check"] is check
 
 
 @pytest.mark.parametrize(
