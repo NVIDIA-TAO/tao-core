@@ -9,6 +9,7 @@ the CV defaults document (``khai.core.cv.defaults``) with the composition root's
 tunable value is read from it.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,10 @@ from khai.harness.cv.registries.models import ModelRegistry
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks
 from khai.harness.cv.registries.workflows import WorkflowRegistry, default_workflows
 from khai.harness.cv.stores import Stores
+
+# The params of a method that calls an LLM endpoint (``gap_analysis.astra_attribute``, whose VLM checks
+# the failures): the model, the OpenAI-compatible base URL and the environment variable holding the API key.
+ENDPOINT_PARAMS = ("model", "base_url", "api_key_env")
 
 
 @dataclass
@@ -30,6 +35,9 @@ class CvContext:
     the predefined workflows. ``defaults``: a loaded defaults document
     (``khai.core.cv.defaults.load(overrides)``); the shipped one if omitted. ``stores``: where the site
     keeps its datasets and model files (``stores.Stores``); None when the site declares none.
+    ``llm_endpoint``: the gateway's own LLM endpoint (``ENDPOINT_PARAMS``), which ``defaults`` point
+    every method that calls one at (``loop.session.endpoint_defaults``); None when those methods keep
+    the CV defaults' endpoint.
     """
 
     bindings: BindingCatalog
@@ -37,11 +45,28 @@ class CvContext:
     workflows: WorkflowRegistry = field(default_factory=default_workflows)
     defaults: dict[str, Any] = field(default_factory=load_defaults)
     stores: Stores | None = None
+    llm_endpoint: Mapping[str, str] | None = None
 
     @property
     def models(self) -> ModelRegistry:
         """The model registry the site's bindings are registered against."""
         return self.bindings.models
+
+    def vlm(self, module: str, method: Mapping[str, Any]) -> dict[str, str] | None:
+        """The VLM that ``method`` (``{name, params}``, with only the params a request gives) of
+        ``module`` asks, for the user to check: ``{"model", "source"}``. The model is the one the
+        params name, else the defaults' (``source``: ``request``; ``gateway`` when the defaults are the
+        gateway's own LLM, ``llm_endpoint``; else ``default``). None for a method that calls no LLM
+        endpoint (its params do not name one, ``ENDPOINT_PARAMS``) or whose ``verify`` is off."""
+        given = method.get("params") or {}
+        params = {**self.defaults["methods"].get(module, {}).get(method["name"], {}), **given}
+        if not set(ENDPOINT_PARAMS) <= set(params) or params.get("verify") is False:
+            return None
+        if "model" in given:
+            source = "request"
+        else:
+            source = "default" if self.llm_endpoint is None else "gateway"
+        return {"model": params["model"], "source": source}
 
     def host(self, key: str) -> HostBinding:
         """The site binding ``key``: an exact id or a display name (``BindingCatalog.host``)."""

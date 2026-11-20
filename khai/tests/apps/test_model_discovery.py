@@ -14,7 +14,7 @@ from khai.core.errors import CapabilityError, ProviderError, ValidationError
 from khai.integrations.llm.discovery import DiscoveredModelLimits, ModelDiscoveryConfig
 
 from khai.apps.bootstrap.factory import ApplicationFactory
-from khai.apps.bootstrap.llm import resolve_llm_settings
+from khai.apps.bootstrap.llm import VLM_CHECK_PASSED_SECONDS, resolve_llm_settings, vlm_check
 from khai.apps.config.compaction import CompactionSettings
 from khai.apps.config.llm import LLMSettings
 from apps_support import make_config
@@ -218,3 +218,47 @@ def test_factory_binds_resolved_limits_and_exposes_effective_configuration(tmp_p
         assert definition.limits.context_reserve_tokens == 4096
     finally:
         asyncio.run(application.close_resources())
+
+
+# The check of a VLM model a plan's request chooses (``vlm_check``).
+
+CHECK = "khai.integrations.llm.discovery.check_responses_model"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_the_vlm_check_asks_the_gateways_endpoint_with_its_key_and_remembers_a_model_that_passed():
+    clock = Clock()
+    check = vlm_check(settings(api_key_env_var="CUSTOM_MODEL_KEY", timeout_seconds=7), clock)
+    with patch(CHECK, new_callable=AsyncMock) as probe:
+        check("user-vlm")
+        check("user-vlm")  # remembered: no second request
+        clock.now += VLM_CHECK_PASSED_SECONDS
+        check("user-vlm")  # remembered no longer
+    assert probe.await_count == 2
+    sent = probe.await_args.args[0]
+    assert sent == ModelDiscoveryConfig(
+        model_name="user-vlm",
+        base_url="https://models.example/v1",
+        api_key_env_var="CUSTOM_MODEL_KEY",
+        timeout_seconds=7,
+        max_response_bytes=settings().max_response_bytes,
+    )
+
+
+def test_a_vlm_model_that_fails_its_check_raises_the_failure_and_is_checked_again(caplog):
+    check = vlm_check(settings(), Clock())
+    failure = CapabilityError("vlm_model_not_found", "https://models.example/v1 serves no model 'x'")
+    with patch(CHECK, new_callable=AsyncMock, side_effect=failure) as probe, caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            with pytest.raises(CapabilityError) as caught:
+                check("x")
+            assert caught.value is failure
+    assert probe.await_count == 2
+    assert "vlm_model_not_found" in caplog.text

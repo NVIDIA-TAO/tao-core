@@ -48,7 +48,7 @@ defaults and reports each value it filled.
    | `deployment` | `{"device", "runtime" ("trt" or "ort"), "precision" ("fp32", "fp16", "fp8", "int8")}` as given. |
    | `budget` | `{"gpu_hours", "wall_clock_s"}` as given; a number of teachers is `model.max_candidates`. |
    | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the `workflow` the request names, else the one the first `task_draft` returns (draft, then add the block and draft again). Training epochs per round the user gives go in the same block: `"epochs": <epochs>`. |
-   | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. Never add a method the user did not ask for. |
+   | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. A VLM model the user names for the gap analysis is that method's `model`, exactly as given: `{"gap_analysis": {"name": "astra_attribute", "params": {"model": "<model>"}}}` (only the Astra gap analysis asks a VLM). Never write its `base_url` or `api_key_env`: the gateway serves the VLM from its own model endpoint, so when the user names another endpoint or key, propose without it and say so in your report. Never add a method the user did not ask for. |
    | `model.config` | Only the model settings the user changes (`Model config`), for one model: `{"id": <id>, "config": {<the changed values, nested by their path>}}`, for example `{"dataset": {"augmentation": {"grayscale": 0.0}}}`. Find each path and its limits with `model` (`config`, `config_schema`). Never the training epochs: they are the workflow's `epochs` (DEFT loops row). |
 
    Write identifiers in the forms the tools use: lower-case precision and runtime, ids from the
@@ -65,6 +65,14 @@ defaults and reports each value it filled.
      report with `Needs from the user:` and list exactly what is missing, in plain words the user
      understands, for example "where the training data is stored" (no field names, JSON or tool
      names). Intake asks the user and hands you the completed intent.
+   - An issue at `methods/gap_analysis/params/model` is the gateway's check of the VLM model the
+     user chose: one small request to the gateway's model endpoint, like the gap analysis' own. It
+     says why the model cannot be used: the endpoint serves no such model (and its close matches),
+     the model refused the request, the endpoint refused the gateway's key, or the endpoint could
+     not be checked now. When the user's model is clearly a misspelling of one close match, use that
+     model and draft again; when it could not be checked now, draft once more. Otherwise do not
+     propose: start your report with `Needs from the user:` and give the reason and any close
+     matches in plain words.
 
 3. **[TOOL — `plan_propose`] Propose the plan.** Call `plan_propose` with the same `task` you
    drafted, the draft's `digest` and a new `idempotency_key`:
@@ -82,7 +90,8 @@ defaults and reports each value it filled.
 
 That the plan is proposed and waits for the user's approval, the draft's `summary` (task and
 workflow; the `loop`: its steps, rounds, teachers and each teacher's loop time; first teacher,
-targets, deployment, datasets, budget; the `methods`, each one's `name` and `source`; every
+targets, deployment, datasets, budget; the `methods`, each one's `name` and `source` and, for one
+that asks a VLM, its `vlm` (`model` and `source`); every
 `model_config` value by its path), and **every value from `defaults_applied`**, so the user can correct them. Or,
 with nothing proposed, the `Needs from the user:` report.
 

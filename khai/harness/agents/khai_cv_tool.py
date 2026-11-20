@@ -20,7 +20,7 @@ call runs the action as a function call in this process (``run_action``), on a w
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -137,7 +137,8 @@ INTAKE_ROLE = KhaiCvRole(
         " `next` one, `steps_done` of `steps_total`, when the teacher's loop time ends and each"
         " finished evaluation's `metrics`), `plan` for its revisions, `runs` for the plan"
         " supervisor's reports. Each of its `attempts` has the `methods` its Data Gear runs with"
-        " (`gap_analysis`, `mining`: each one's `name`); answer which method a plan uses from them"
+        " (`gap_analysis`, `mining`: each one's `name` and, for one that asks a VLM, its `vlm`: the"
+        " `model` and whose choice it is); answer which method or VLM model a plan uses from them"
         " (empty: its Data Gear has not started).\n"
         "- You never change a plan yourself. When the user wants to change or stop one, post it"
         " for the plan supervisor with `plan_command`: the `plan_id`, `kind` (`change` or `stop`),"
@@ -166,8 +167,10 @@ class KhaiCvToolSettings:
     supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
     ``model_store`` are the composition root's injected providers, not settings. ``llm_endpoint`` is the
     gateway's own LLM endpoint as the params a method that calls one takes (``model``, ``base_url``,
-    ``api_key_env``; ``cv.loop.session.ENDPOINT_PARAMS``): those methods default to it, and their gear
-    Jobs get its API key as a credential. None: they keep the CV defaults' endpoint. ``log_dir``
+    ``api_key_env``; ``cv.context.ENDPOINT_PARAMS``): those methods default to it, and their gear
+    Jobs get its API key as a credential. None: they keep the CV defaults' endpoint. ``vlm_check`` is
+    the composition root's check of a VLM model a request chooses at that endpoint (``model`` -> None,
+    raising the failure), which a draft runs (``PlanCompiler``); None: no check. ``log_dir``
     (absolute) is the gateway's log folder, which ``diagnose`` and ``search_logs`` read; None: no log.
     """
 
@@ -184,6 +187,7 @@ class KhaiCvToolSettings:
     model_store: Any = field(default=None, compare=False, repr=False)
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
     llm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
+    vlm_check: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         for name in ("work_dir", "log_dir"):
@@ -315,6 +319,7 @@ async def run_action_async(
         "base": settings.work_dir,
         "telemetry": settings.telemetry,
         "llm_endpoint": settings.llm_endpoint,
+        "vlm_check": settings.vlm_check,
         "log_dir": settings.log_dir,
     }
     return await asyncio.to_thread(run_action, settings.config_path, owner, action, values, **providers)
