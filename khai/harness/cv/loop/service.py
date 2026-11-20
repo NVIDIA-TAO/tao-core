@@ -66,7 +66,7 @@ from urllib.parse import urlparse
 
 from khai.core.cv.container import ExecutionPort
 from khai.core.cv.schema import workflow_id
-from khai.core.cv.validation import inline_refs
+from khai.core.cv.validation import atomic_json, inline_refs
 from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
 from khai.core.interfaces.telemetry import ModelUsageReader
@@ -130,6 +130,9 @@ TRACEBACK_LINES = 30  # unstamped lines kept after a kept log line (its tracebac
 LOG_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?)?")  # a search's since / until
 LOG_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")  # how a gateway log line starts
 DELIVERY_DIR = "delivery"
+# A plan's record, written when it is created: ``<workspace>/<plan>/plan.json`` (``_write_plan_record``).
+PLAN_FILE = "plan.json"
+PLAN_RECORD_VERSION = 1
 MODEL_CARD = "model_card.json"
 MODEL_SUFFIX = ".model"
 LEASE_SECONDS = 120.0
@@ -301,7 +304,8 @@ class ServicePorts:
     """``execution`` runs operation Jobs; ``model_gear`` runs Model Gear requests. ``context`` is
     the site the plans are made against (its bindings are the teachers), ``defaults`` the site's task
     defaults and ``stages`` the Data Gear and Model Gear stages (the scripted recipes of
-    ``cv/recipes.py`` by default, or the gear sessions)."""
+    ``cv/recipes.py`` by default, or the gear sessions). ``vlm_check`` checks a VLM model a request
+    chooses when it is drafted (``PlanCompiler``); None: not checked."""
 
     store: LoopStore
     execution: ExecutionPort
@@ -317,6 +321,7 @@ class ServicePorts:
     # this process keeps none).
     log_dir: Path | None = None
     session_records: Path | None = None
+    vlm_check: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -341,7 +346,7 @@ class CvService:
             ports.context, ports.defaults.model_gear, ports.defaults.teacher_wall_clock_s
         )
         self._stages = ports.stages
-        self._compiler = PlanCompiler(ports.context, ports.defaults)
+        self._compiler = PlanCompiler(ports.context, ports.defaults, ports.vlm_check)
         self._runner = StageRunner(
             ports.store,
             {Gear.DATA: ports.execution, Gear.MODEL: ports.model_gear},
@@ -860,8 +865,14 @@ class CvService:
         return response
 
     def _create_plan(
-        self, task: Any, expected_digest: str | None, replan: "Replan | None" = None
+        self,
+        task: Any,
+        expected_digest: str | None,
+        replan: "Replan | None" = None,
+        approved: Proposal | None = None,
     ) -> dict[str, Any]:
+        """Compile ``task`` into a new queued plan and keep its record (``_write_plan_record``;
+        ``approved``: the proposal the user approved, when the plan is one)."""
         now = self._ports.clock()
         header = PlanHeader(
             plan_id=self._ports.new_plan_id(), compiled_at=_timestamp(now), replan=replan
@@ -877,12 +888,49 @@ class CvService:
             parent_plan_id=replan.parent_plan_id if replan else None,
         )
         self._store.add_plan(plan)
+        self._write_plan_record(plan, approved)
         return {
             "plan_id": plan.plan_id,
             "status": plan.status.value,
             "task": spec["source_task"],
             "defaults_applied": spec["defaults_applied"],
         }
+
+    def _write_plan_record(self, plan: Plan, approved: Proposal | None) -> Path:
+        """The new plan's record, ``<workspace>/<plan>/plan.json`` (``PLAN_FILE``, canonical JSON
+        written atomically), the evidence of what it was created to run with: how it came to be
+        (``origin``: ``approved`` from a proposal, ``replan`` of another plan, or ``created``), the
+        proposal the user approved (``approved``: when it was proposed, its digest and the summary
+        shown), the PlanSpec (``plan``), and what the PlanSpec leaves to the site, resolved now
+        (``resolved``: the first teacher's CV methods with their complete params and its whole
+        configuration, ``PlanCompiler.resolved``; the gateway's LLM endpoint without its key; the CV
+        defaults). It is written in the plan's transaction: a plan whose record cannot be written is
+        not created. Later revisions are not added to it."""
+        if approved is not None:
+            origin = "approved"
+        else:
+            origin = "replan" if plan.parent_plan_id is not None else "created"
+        record = {
+            "schema_version": PLAN_RECORD_VERSION,
+            "plan_id": plan.plan_id,
+            "owner": plan.owner,
+            "created_at": _timestamp(plan.created_at),
+            "origin": origin,
+            "approved": None
+            if approved is None
+            else {
+                "proposed_at": _timestamp(approved.created_at),
+                "digest": approved.digest,
+                "summary": approved.draft["summary"],
+            },
+            "plan": plan.spec,
+            "resolved": {
+                **self._compiler.resolved(plan.spec["gears"]),
+                "llm_endpoint": self._ports.context.llm_endpoint,
+                "cv_defaults": self._ports.context.defaults,
+            },
+        }
+        return atomic_json(self._workspace / plan.plan_id / PLAN_FILE, record)
 
     def _propose_plan(self, task: Any, expected_digest: str | None) -> dict[str, Any]:
         draft = self._compiler.draft(task)
@@ -900,7 +948,7 @@ class CvService:
         stored = self._store.proposal(self._owner)
         if stored is None:
             raise NotFoundError("no_proposal", "There is no plan proposal to approve", {})
-        created = self._create_plan(stored.task, stored.digest)
+        created = self._create_plan(stored.task, stored.digest, approved=stored)
         self._store.delete_proposal(self._owner)
         return created
 
@@ -1334,6 +1382,15 @@ class CvService:
                         return methods
         return {}
 
+    def _methods_view(self, methods: Mapping[str, Any]) -> dict[str, Any]:
+        """``methods`` (``_data_gear_methods``), each one that asks a VLM with its ``vlm``: the model
+        its next Job asks and whose choice it is (``CvContext.vlm``)."""
+        view = {}
+        for module, spec in methods.items():
+            vlm = self._ports.context.vlm(module, spec)
+            view[module] = {**spec, "vlm": vlm} if vlm is not None else dict(spec)
+        return view
+
     def _model_usage(self, plan_id: str) -> Mapping[str, int] | None:
         """The plan's planning-model calls and tokens, when the telemetry collector can total them."""
         recorder = self._ports.telemetry
@@ -1713,7 +1770,10 @@ class CvService:
             "targets": targets(gears),
             "budget": self._budget_view(plan, len(attempts)),
             "attempts": [
-                {**_attempt_view(attempt, stages), "methods": self._data_gear_methods(stages, attempt.number)}
+                {
+                    **_attempt_view(attempt, stages),
+                    "methods": self._methods_view(self._data_gear_methods(stages, attempt.number)),
+                }
                 for attempt in attempts
             ],
             "active": None,

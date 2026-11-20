@@ -12,7 +12,7 @@ from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ErrorCode, Role
 from khai.core.errors import KhaiError
 from khai.core.validation import validate_json
-from khai.harness.cv.context import CvContext
+from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
 from khai.harness.cv.registries.tasks import TaskRegistry
 from khai.harness.cv.registries.workflows import resolve_workflow
 
@@ -55,6 +55,7 @@ def validate_request(request: Mapping[str, Any], context: CvContext) -> dict[str
     issues += workflow.settings_issues(request[workflow.id], [workflow.id])
     issues += _task_profile_issues(request, context.tasks)
     issues += _direction_issues(request, given_directions)
+    issues += _endpoint_issues(request, context)
     return {"valid": not issues, "workflow": workflow.id, "issues": issues, "request": request}
 
 
@@ -150,6 +151,34 @@ def _method_issues(request: Mapping[str, Any]) -> list[Issue]:
             issues.append(
                 {"code": ErrorCode.UNKNOWN_METHOD, "path": ["methods", module], "message": str(error)}
             )
+    return issues
+
+
+def _endpoint_issues(request: Mapping[str, Any], context: CvContext) -> list[Issue]:
+    """With the gateway's own LLM endpoint (``CvContext.llm_endpoint``), each method the request
+    chooses that calls one (its params name an endpoint, ``ENDPOINT_PARAMS``) leaves that endpoint's
+    ``base_url`` and ``api_key_env`` as they are: the gateway gives a Job its key only for that base URL
+    (``GearSite.credentials``), so the request chooses the method's model there, nothing else."""
+    endpoint = context.llm_endpoint
+    if endpoint is None:
+        return []
+    issues = []
+    for module, spec in (request.get("methods") or {}).items():
+        given = spec.get("params") or {}
+        params = {**context.defaults["methods"].get(module, {}).get(spec["name"], {}), **given}
+        if not set(ENDPOINT_PARAMS) <= set(params):
+            continue
+        for name in ("base_url", "api_key_env"):
+            if name in given and str(given[name]).rstrip("/") != endpoint[name].rstrip("/"):
+                issues.append(
+                    {
+                        "code": ErrorCode.INVALID_ARGUMENTS,
+                        "path": ["methods", module, "params", name],
+                        "message": f"{module}.{spec['name']} asks the gateway's model endpoint"
+                        f" ({endpoint['base_url']}, key {endpoint['api_key_env']}): leave {name} out and"
+                        " choose a model that endpoint serves with params.model",
+                    }
+                )
     return issues
 
 

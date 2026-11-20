@@ -59,7 +59,7 @@ Model Gear then builds a smaller model for it.
    Data: <one location, or "<role>: <location>" for each role the user gave>
    KPI: <metric> <target>
    DEFT loops: <number>
-   Methods: <the gap analysis or mining method the user chose, or "default">
+   Methods: <the gap analysis or mining method the user chose, and the VLM model they named for the gap analysis, or "default">
    Model config: <each model setting the user changed and its new value, or "default">
    Deployment: <device, runtime, precision, latency or FPS, memory, or "default">
    Budget: <GPU hours, time, number of teachers, or "default">
@@ -85,8 +85,11 @@ Model Gear then builds a smaller model for it.
      may run before the next teacher starts) and, with a deployment target, the Model Gear;
    - the targets, the datasets, the deployment target and the budget;
    - the CV methods (the gap analysis and the mining method, and whether each is the user's, the
-     model's own or khai's default) and the model's settings the proposal lists (`model_config`,
-     such as its augmentation, batch size and learning rates), each with its value;
+     model's own or khai's default). A gap analysis that asks a VLM has a `vlm`: name its `model`
+     and whose choice it is (`request`: the user's; `gateway`: the default, the model KHAI's own
+     agents use; `default`: khai's default), so the user can ask for another VLM model;
+   - the model's settings the proposal lists (`model_config`, such as its augmentation, batch size
+     and learning rates), each with its value;
    - **which values are defaults**, so the user can correct them.
 
    End with one question: **"Do you approve this plan?"** Nothing runs before the user approves.
@@ -94,7 +97,7 @@ Model Gear then builds a smaller model for it.
    | The user | Do |
    | --- | --- |
    | approves (yes, go, approve, run it) | `plan_approve` with a new `idempotency_key`, then tell them the plan id and that it is queued for execution |
-   | changes something (a method or a model setting too) | write the request again with the change and propose again (step 3); the new proposal replaces the old one; ask again |
+   | changes something (a method, the gap analysis' VLM model or a model setting too) | write the request again with the change and propose again (step 3); the new proposal replaces the old one; ask again |
    | declines | tell them no plan was created |
 
    - `approval_pending`: you proposed in this turn; show the proposal and wait for the user.
@@ -132,8 +135,9 @@ Model Gear then builds a smaller model for it.
    move or change a plan yourself. When the user asks how a plan is going, read it with `status`
    (and the plan supervisor's reports with `runs`) and tell them, in plain words, the plan's status (queued,
    running, ended, failed: it can be resumed), the teacher being tried, the stage running and the last
-   values measured. When the user asks which gap analysis or mining method a plan uses, answer
-   from the attempt's `methods` in `status`.
+   values measured. When the user asks which gap analysis or mining method a plan uses, or which
+   VLM model its gap analysis asks, answer from the attempt's `methods` in `status` (a method's
+   `vlm`).
 
 7. **[INLINE] Answer `[automatic]` messages.**
    - **submitted for execution**: tell the user in one short sentence that the plan is running now

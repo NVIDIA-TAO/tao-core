@@ -698,7 +698,7 @@ def test_read_file_reads_only_this_owners_plan_files_and_session_records_masked_
     mine.parent.mkdir(parents=True)
     mine.write_text("".join(f"line {number}\n" for number in range(1, 451)) + "api_key=abc123 https://h/x?sig=1\n")
     theirs = tmp_path / "work" / "plan-1" / "report.md"
-    theirs.parent.mkdir(parents=True)
+    theirs.parent.mkdir(parents=True, exist_ok=True)  # plan-1's record is already there
     theirs.write_text("not yours\n")
     (records / "data_gear").mkdir(parents=True)
     record = records / "data_gear" / "plan-2.1.data.data_gear.json"
@@ -720,8 +720,11 @@ def test_read_file_reads_only_this_owners_plan_files_and_session_records_masked_
     )
     (saved,) = service.read_file(str(record))["lines"]
     assert saved == '{"state": "failed", "error_code": "model_source_missing"}'
+    own = service.read_file(str(tmp_path / "work" / "plan-2" / "plan.json"))  # its own record, in pieces
+    assert json.loads("".join(own["lines"]))["plan_id"] == "plan-2"
     refused = [
         theirs,
+        tmp_path / "work" / "plan-1" / "plan.json",
         records / "data_gear" / "plan-1.1.data.data_gear.json",
         records / "data_gear" / "plan-2.1.data.data_gear.lock",
         outside,
@@ -802,7 +805,49 @@ def test_status_shows_the_cv_methods_each_attempts_data_gear_runs_with(harness):
     methods = {"gap_analysis": {"name": "astra_attribute", "params": {}}, "mining": {"name": "knn_embedding"}}
     service._store.update_step(replace(step, job={"request": {"data_gear": {"methods": methods}}}))
 
-    assert service.status(plan_id)["attempts"][0]["methods"] == methods
+    # Astra asks a VLM: the CV defaults' own here (no gateway endpoint), the request's when it names one.
+    vlm = {"model": service._ports.context.defaults["methods"]["gap_analysis"]["astra_attribute"]["model"]}
+    assert service.status(plan_id)["attempts"][0]["methods"] == {
+        "gap_analysis": {**methods["gap_analysis"], "vlm": {**vlm, "source": "default"}},
+        "mining": methods["mining"],
+    }
+    methods["gap_analysis"]["params"] = {"model": "user-vlm"}
+    service._store.update_step(replace(step, job={"request": {"data_gear": {"methods": methods}}}))
+    shown = service.status(plan_id)["attempts"][0]["methods"]["gap_analysis"]
+    assert shown["vlm"] == {"model": "user-vlm", "source": "request"}
+
+
+def plan_record(harness, plan_id):
+    """The plan's record, ``<workspace>/<plan>/plan.json``."""
+    return json.loads((harness.root / "work" / plan_id / "plan.json").read_text())
+
+
+def test_a_created_and_a_replanned_plan_are_kept_with_how_they_came_to_be(harness):
+    plan_id = harness.create()
+    replaced = harness.service.replan("replan-1", plan_id, {"budget": {"gpu_hours": 5}}, "more GPU")
+
+    created, replan = plan_record(harness, plan_id), plan_record(harness, replaced["plan_id"])
+    assert (created["origin"], created["approved"]) == ("created", None)
+    assert created["plan"] == harness.service._store.plan(plan_id).spec
+    assert replan["origin"] == "replan"
+    assert (replan["plan"]["parent_plan_id"], replan["plan"]["budget"]["gpu_hours"]) == (plan_id, 5)
+
+
+def test_a_plan_whose_record_cannot_be_written_is_not_created(harness):
+    service = harness.service
+    service.propose_plan("propose-1", task())
+    blocked = harness.root / "work" / "plan-1"  # the next plan's folder cannot be made
+    blocked.parent.mkdir(parents=True, exist_ok=True)
+    blocked.write_text("not a folder")
+
+    with pytest.raises(OSError):
+        service.approve_plan("approve-1")
+
+    assert service.status()["plans"] == []
+    assert service.proposal()["proposal"] is not None  # still waiting: the approval can be retried
+    blocked.unlink()
+    approved = service.approve_plan("approve-1")
+    assert plan_record(harness, approved["plan_id"])["origin"] == "approved"
 
 
 def test_an_ended_plan_reports_its_end_not_its_stages(harness):

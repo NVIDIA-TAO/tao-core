@@ -193,10 +193,19 @@ gateway signs URLs and the worker moves objects; the worker never holds S3 crede
 1. You chat through the CLI. Intake makes your intent clear and writes the request; the CV agent
    checks it against the model catalog and proposes a plan; Intake shows you the proposal. It lists
    the CV methods the teacher runs (gap analysis, mining: each one yours, the model's own or khai's
-   default) and the model settings its catalog entry names (`shown_config`, e.g. siglip2-pas's
-   augmentation, batch size and optimizer). You can change any of them before approving: a method
-   goes in the request's `methods`, a setting in `model.config` (checked against the model's schema).
+   default), the VLM model a VLM gap analysis asks (the gateway's own model unless you chose
+   another; see [Sessions and chat](#sessions-and-chat-quick-start)) and the model settings its
+   catalog entry names (`shown_config`, e.g. siglip2-pas's augmentation, batch size and optimizer).
+   You can change any of them before approving: a method or its VLM model goes in the request's
+   `methods`, a setting in `model.config` (checked against the model's schema).
 2. You approve it. Intake creates exactly that plan, and the plan scheduler queues and starts it.
+   The plan is kept as its record, `<KHAI_WORK_DIR>/state/work/<plan id>/plan.json` (canonical JSON:
+   `jq . plan.json` prints it): the proposal you approved, the whole plan, and what the plan leaves
+   to the site, as resolved when you approved it: each CV method of the first teacher with every
+   param (the gap analysis' VLM model, base URL and key variable, never the key), the teacher's
+   whole configuration, the gateway's model endpoint and the CV defaults. The plan's revisions for
+   later teachers are not added to it, and each gear Job's `job.json` still records what that Job
+   ran with (`<KHAI_WORK_DIR>/gears/compute/jobs/<plan id>.*/job.json`).
 3. The executor starts the Data Gear stage: a gear session checks the worker (registry login, GPUs,
    disk space, how it gets the files), opens the gear containers, downloads the model files, stages
    the data and runs the DEFT loop's Jobs on the worker.
@@ -494,7 +503,7 @@ khai session resume <id-or-prefix>   # shows history, then continues the chat
 khai session new --no-chat           # create only
 ```
 
-The same model is what the Astra gap analysis (`gap_analysis.astra_attribute`) asks to verify failures: with `KHAI_LLM_MODEL` set, the method's `model`, `base_url` and `api_key_env` default to `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL` and the key's variable name (a request's `methods` can still choose others). Its Jobs get the key's value from the gateway when they start on the worker, through the worker channel and only into that Job's environment. The gateway sends the key only to `KHAI_LLM_BASE_URL`: a plan whose method sends it elsewhere is refused (`credential_endpoint_mismatch`). The model must accept images through the OpenAI Responses API (`<KHAI_LLM_BASE_URL>/responses`); `azure/openai/gpt-6-astra` on `https://inference-api.nvidia.com/v1` does.
+The same model is what the Astra gap analysis (`gap_analysis.astra_attribute`) asks to verify failures: with `KHAI_LLM_MODEL` set, the method's `model`, `base_url` and `api_key_env` default to `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL` and the key's variable name. A plan can ask another model at that endpoint: the plan proposal names the VLM model and whose choice it is (`summary.methods.gap_analysis.vlm`: `gateway` for this default, `request` for yours), and when you ask Intake for another one, it goes in the request as `methods: {gap_analysis: {name: astra_attribute, params: {model: <model id>}}}` and the plan is proposed again. Before it is proposed, the gateway checks that model at the endpoint with its key: the endpoint's model list (`GET <KHAI_LLM_BASE_URL>/models`) has it, and it answers one small request shaped like the gap analysis' own (a text and a 32x32 image to `<KHAI_LLM_BASE_URL>/responses`, at most 16 output tokens). A model the endpoint does not list (the CV agent is told the close matches), a request the model refuses or a key the endpoint refuses stops the proposal with the reason; a model that passed is not checked again for 10 minutes. A plan's `status` names the VLM model too. Its Jobs get the key's value from the gateway when they start on the worker, through the worker channel and only into that Job's environment. The gateway sends the key only to `KHAI_LLM_BASE_URL`: a request whose method names another `base_url` or `api_key_env` is refused when it is drafted (`invalid_task`), and a Job that would send the key elsewhere is refused before it is submitted (`credential_endpoint_mismatch`). The model must accept images through the OpenAI Responses API (`<KHAI_LLM_BASE_URL>/responses`); `azure/openai/gpt-6-astra` on `https://inference-api.nvidia.com/v1` does, and not every model an endpoint lists does: the check above catches a model you choose, and for the gateway's own model Astra's first VLM call runs alone, so a model that refuses it stops the analysis before the others. A reasoning model spends the method's `max_output_tokens` (1024) on its reasoning too, and an answer cut short counts as undecided: raise it with the model (`params: {model: ..., max_output_tokens: ...}`).
 
 Astra is a gap analysis for person attribute search (PAS) data: its queries ask for attributes, and its images have them. It is the siglip2-pas model's own gap analysis: its catalog entry (`khai/core/cv/config/models/siglip2_pas/catalog.yaml`) declares `methods: {gap_analysis: astra_attribute}`, so a plan on that teacher uses it without being asked (a request's `methods` can still choose another). What it reads:
 

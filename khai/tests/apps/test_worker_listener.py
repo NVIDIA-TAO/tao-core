@@ -166,6 +166,15 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
             application.config.cv.llm_endpoint,
             {"model": "vision-model", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_TEST_LLM_KEY"},
         )
+        # A VLM model a plan's request chooses is checked at that same endpoint when it is drafted.
+        check = mock.AsyncMock()
+        with mock.patch("khai.integrations.llm.discovery.check_responses_model", check):
+            application.config.cv.vlm_check("user-vlm")
+        (sent,), _ = check.call_args
+        self.assertEqual(
+            (sent.model_name, sent.base_url, sent.api_key_env_var),
+            ("user-vlm", "https://llm.example/v1", "KHAI_TEST_LLM_KEY"),
+        )
 
 
 class FakeListener:

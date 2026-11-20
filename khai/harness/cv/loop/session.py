@@ -53,7 +53,7 @@ placeholder that fails every request.
 """
 
 import fcntl
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,7 +64,7 @@ from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.vocab import Operation
 from khai.core.errors import ValidationError
 from khai.core.telemetry import TelemetryRecorder
-from khai.harness.cv.context import CvContext
+from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
 from khai.harness.cv.data_gear import DATA_GEAR_STEPS, DataGearSessions
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
@@ -85,9 +85,6 @@ SCRIPTED_BACKEND = "scripted"
 SCRIPTED_DOMAIN = "scripted"
 PRODUCTION_DOMAIN = "production"
 PRODUCTION_STAGES = {Gear.DATA: DATA_GEAR_STEPS, Gear.MODEL: MODEL_GEAR_STEPS}
-# The params of a method that calls an LLM endpoint (``gap_analysis.astra_attribute``): the model, the
-# OpenAI-compatible base URL and the environment variable holding the API key.
-ENDPOINT_PARAMS = ("model", "base_url", "api_key_env")
 
 # ``data_gear.execution``: how the gear Jobs run on a worker through ComputeController: the images and
 # which one each operation uses, the worker (None: the first to register), the containers' user and
@@ -314,11 +311,13 @@ def service_session(
     telemetry: TelemetryRecorder | None = None,
     llm_endpoint: Mapping[str, str] | None = None,
     log_dir: Path | None = None,
+    vlm_check: Callable[[str], None] | None = None,
 ) -> Iterator[CvService]:
     """``owner``'s service over the configured store and backends, under an exclusive file lock
     (``compute`` and ``model_store``: the composition root's injected providers; ``llm_endpoint``:
     the gateway's LLM endpoint, ``ENDPOINT_PARAMS``; ``log_dir``: the gateway's log folder, which a
-    diagnosis searches)."""
+    diagnosis searches; ``vlm_check``: the check of a VLM model a request chooses, which a draft
+    runs)."""
     config.db.parent.mkdir(parents=True, exist_ok=True)
     with open(f"{config.db}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -341,6 +340,7 @@ def service_session(
                     if config.domain == PRODUCTION_DOMAIN and config.data_gear_root is not None
                     else None
                 ),
+                vlm_check=vlm_check,
             )
             yield CvService(ports, config.workspace, owner)
         finally:
@@ -349,8 +349,9 @@ def service_session(
 
 def load_site(path: Path, llm_endpoint: Mapping[str, str] | None = None) -> CvContext:
     """The site a khai.op config names: the model catalog's bindings (``catalog_bindings``: one per
-    built-in model), khai's CV defaults over ``llm_endpoint``'s (``endpoint_defaults``), and the site's
-    stores. ``invalid_config`` for a malformed file or one that still lists bindings or ``cv_defaults``.
+    built-in model), khai's CV defaults over ``llm_endpoint``'s (``endpoint_defaults``), that endpoint
+    (``CvContext.llm_endpoint``) and the site's stores. ``invalid_config`` for a malformed file or one
+    that still lists bindings or ``cv_defaults``.
     """
     raw = read_json(path, "site")
     if isinstance(raw, Mapping) and "cv_defaults" in raw:
@@ -373,7 +374,8 @@ def load_site(path: Path, llm_endpoint: Mapping[str, str] | None = None) -> CvCo
     models = ModelRegistry(catalog_specs(), defaults=defaults)
     stores = Stores.load(raw["stores"], path.parent) if "stores" in raw else None
     catalog = BindingCatalog(models, catalog_bindings(models), defaults=defaults)
-    return CvContext(catalog, defaults=defaults, stores=stores)
+    endpoint = dict(llm_endpoint) if llm_endpoint is not None else None
+    return CvContext(catalog, defaults=defaults, stores=stores, llm_endpoint=endpoint)
 
 
 def endpoint_defaults(llm_endpoint: Mapping[str, str] | None) -> dict[str, Any]:
