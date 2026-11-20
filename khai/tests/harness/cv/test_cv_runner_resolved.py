@@ -98,7 +98,7 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(set(values["options"]["methods"]), {module.value for module in Module})
         self.assertEqual(values["options"]["methods"]["gap_analysis"]["name"], Method.TASK_METRICS)
         self.assertEqual(set(values["options"]), {"methods", "embedding_space", "pool", "datasets"})
-        self.assertEqual(set(values["scoring"]), {"tolerance", "coco"})
+        self.assertEqual(set(values["scoring"]), {"tolerance", "coco", "retrieval"})
 
 
 class ComponentJobTests(unittest.TestCase):
@@ -128,7 +128,7 @@ class ComponentJobTests(unittest.TestCase):
         ):
             payload = sent(component, {"checkpoint": {"sha256": "c" * 64}}, load(overrides), registry)
             self.assertEqual(payload["scoring"]["coco"]["recall_points"], points)
-            self.assertEqual(set(payload["scoring"]), {"tolerance", "coco"})
+            self.assertEqual(set(payload["scoring"]), {"tolerance", "coco", "retrieval"})
 
     def test_a_probe_job_carries_the_hosts_image_extensions(self):
         client = SimpleNamespace(defaults=load(OVERRIDES), cache=None, run=None)

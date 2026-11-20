@@ -215,13 +215,15 @@ class ScoringBoundaryTests(unittest.TestCase):
         retrieval = tasks.get("embedding.retrieval.v1")
         rows = [{"sample_id": "a", "file_name": "x", "identity": 1}, {"sample_id": "b", "file_name": "x", "identity": 1}]
         with self.assertRaisesRegex(ValueError, "unique"):
-            retrieval.score_all([rows[0], rows[0]], [{"embedding": [1, 0]}] * 2)
+            retrieval.score_all([rows[0], rows[0]], [{"embedding": [1, 0]}] * 2, SCORED)
         with self.assertRaisesRegex(ValueError, "nonzero"):
-            retrieval.score_all(rows, [{"embedding": [1, 0]}, {"embedding": [0, 0]}])
-        alone = retrieval.score_all([rows[0]], [{"embedding": [1, 0]}])
+            retrieval.score_all(rows, [{"embedding": [1, 0]}, {"embedding": [0, 0]}], SCORED)
+        alone = retrieval.score_all([rows[0]], [{"embedding": [1, 0]}], SCORED)
         self.assertEqual(alone, [{"sample_id": "a", "identity": "1", "evaluable": False}])
         with self.assertRaisesRegex(ValueError, "No query"):
             retrieval.metrics(alone)
+        with self.assertRaisesRegex(ValueError, "scoring.retrieval"):   # the block size is the Job's, never a default
+            retrieval.score_all(rows, [{"embedding": [1, 0]}, {"embedding": [0, 1]}])
 
     def test_grounding_no_target_decisions_and_labels(self):
         grounding = tasks.get("detection.grounding.v1")

@@ -4,10 +4,13 @@
 unchanged when not."""
 import unittest
 
+from op_support import resolved
+
 from khai.op import tasks
 from khai.op.context import ScoringContext
 
 RETRIEVAL = tasks.get("embedding.retrieval.v1")
+RESOLVED = resolved()
 KEYS = {"sample_id", "identity", "evaluable", "average_precision", "recall_at_1", "recall_at_5", "margin", "nearest_identity"}
 
 
@@ -28,13 +31,13 @@ def pas_dataset():
 
 def scored(rows, predictions, depth):
     options = RETRIEVAL.options({"trace_depth": depth})
-    return RETRIEVAL.score_all(rows, predictions, ScoringContext(options=options))
+    return RETRIEVAL.score_all(rows, predictions, ScoringContext(options=options, resolved=RESOLVED))
 
 
 class RankingTraceTests(unittest.TestCase):
     def test_without_the_option_a_measurement_is_exactly_what_it_was(self):
         rows, predictions = identity_dataset()
-        for context in (ScoringContext(), ScoringContext(options=RETRIEVAL.options(None))):
+        for context in (ScoringContext(resolved=RESOLVED), ScoringContext(options=RETRIEVAL.options(None), resolved=RESOLVED)):
             for measurement in RETRIEVAL.score_all(rows, predictions, context):
                 self.assertEqual(set(measurement), KEYS)
 
@@ -43,7 +46,7 @@ class RankingTraceTests(unittest.TestCase):
         measurement = scored(rows, predictions, 3)[0]            # query a: nearest b (same identity), then d, then c
         self.assertEqual(measurement["top_ids"], ["b", "d", "c"])
         self.assertEqual(measurement["gt_ids"], ["b"])           # b is the only item of identity 1 besides a itself
-        self.assertEqual({k: v for k, v in measurement.items() if k in KEYS}, {k: v for k, v in RETRIEVAL.score_all(rows, predictions)[0].items()})
+        self.assertEqual({k: v for k, v in measurement.items() if k in KEYS}, {k: v for k, v in RETRIEVAL.score_all(rows, predictions, ScoringContext(resolved=RESOLVED))[0].items()})
 
     def test_the_depth_limits_both_lists(self):
         rows, predictions = identity_dataset()
