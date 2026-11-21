@@ -7,9 +7,9 @@
     "root": "gears",
     "execution": {
       "images": {
-        "pytorch": "nvcr.io/nvstaging/khai/khai-pytorch@sha256:032ce1fac51d276c02dcd14adf1e73b842a82d324f0c73cd36a5bb75ac889fe6",
+        "pytorch": "nvcr.io/nvstaging/khai/khai-pytorch@sha256:277b5541f429efb76dc9dba3389a1f77581323370768904536cdd073915d7f74",
         "deploy": "nvcr.io/nvstaging/khai/khai-deploy@sha256:c566d559b9696de0340ccca449c165bee7d6e3abf8ceb0a0be00910a38f4c112",
-        "data_services": "nvcr.io/nvstaging/khai/khai-data-services@sha256:b7892dfeb94bfe3e748c9e5aa3f0b2c1146c5b85a61e7ad933f9fee81255c51d"
+        "data_services": "nvcr.io/nvstaging/khai/khai-data-services@sha256:ccd33c7d19722c96f4b7bffd62f65b5b910e4ae7e7f0b9365674916bfd220699"
       },
       "default_image": "pytorch",
       "operation_images": {
