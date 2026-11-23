@@ -76,9 +76,7 @@ class ProjectPlugin:
         self.calls.append(kind)
         assert self.projects.load(handle).stop_kind == kind
         prior = self.snapshots[handle]
-        self.snapshots[handle] = replace(
-            prior, state=ProjectState.STOP_REQUESTED, version=prior.version + 1
-        )
+        self.snapshots[handle] = replace(prior, state=ProjectState.STOP_REQUESTED, version=prior.version + 1)
         if self.stop_error:
             raise self.stop_error
         return self.snapshots[handle]
@@ -460,9 +458,7 @@ def test_failed_close_does_not_retire_reservations_before_stop_intent(setup):
     reserved = controller.journal.reserve_submission(job_spec(spec))
     active_spec = replace(
         job_spec(spec),
-        key=replace(
-            job_spec(spec).key, execution=replace(job_spec(spec).key.execution, job_id="active")
-        ),
+        key=replace(job_spec(spec).key, execution=replace(job_spec(spec).key.execution, job_id="active")),
         submission_key="active-submission",
     )
     active = controller.journal.reserve(active_spec)
@@ -481,9 +477,7 @@ def test_project_cancel_retires_only_reserved_jobs_after_persisting_intent(setup
     reserved = controller.journal.reserve_submission(job_spec(spec))
     attempted_spec = replace(
         job_spec(spec),
-        key=replace(
-            job_spec(spec).key, execution=replace(job_spec(spec).key.execution, job_id="attempted")
-        ),
+        key=replace(job_spec(spec).key, execution=replace(job_spec(spec).key.execution, job_id="attempted")),
         submission_key="attempted-submission",
     )
     attempted = controller.journal.reserve_submission(attempted_spec)
@@ -614,13 +608,9 @@ def test_non_delivery_reset_after_project_stop_retires_the_new_reservation(setup
     failure = RequestNotSentError("not_connected", "Request never entered the channel", retryable=True)
 
     async def stop_then_prove_not_sent(received):
-        assert (
-            controller.journal.load(job_handle(received)).submission_state is SubmissionState.ATTEMPTED
-        )
+        assert controller.journal.load(job_handle(received)).submission_state is SubmissionState.ATTEMPTED
         await other.cancel_project(project)
-        assert (
-            controller.journal.load(job_handle(received)).submission_state is SubmissionState.ATTEMPTED
-        )
+        assert controller.journal.load(job_handle(received)).submission_state is SubmissionState.ATTEMPTED
         raise failure
 
     monkeypatch.setattr(plugin, "submit", stop_then_prove_not_sent)
@@ -836,3 +826,32 @@ def test_submit_when_dispatched_raises_other_errors_and_gives_up_at_its_deadline
         return raised.value
 
     assert asyncio.run(scenario()).code == "bad_image"
+
+
+def test_session_usage_includes_all_images_and_generations_but_excludes_other_plans(setup):
+    controller, plugin, spec = setup
+
+    async def scenario():
+        owners = []
+        for name, plan, seconds, state in [
+            ("project.image", "plan", 2.0, ProjectState.CLOSED),
+            ("project.image.2", "plan", 7.0, ProjectState.RUNNING),
+            ("project.other-image", "plan", 11.0, ProjectState.CLOSED),
+            ("project2.image", "plan", 100.0, ProjectState.RUNNING),
+            ("project.image", "another-plan", 1000.0, ProjectState.RUNNING),
+        ]:
+            owner = await controller.prepare_project(
+                replace(spec, key=replace(spec.key, project_id=name, plan_id=plan))
+            )
+            plugin.snapshots[owner] = replace(
+                plugin.snapshots[owner], version=2, state=state, execution_seconds=seconds
+            )
+            owners.append(owner)
+        assert await controller.execution_usage("plan", "project") == 20.0
+        assert not await controller.execution_settled("plan", "project")
+        owner = owners[1]
+        plugin.snapshots[owner] = replace(plugin.snapshots[owner], state=ProjectState.CLOSED, version=3)
+        assert await controller.execution_settled("plan", "project")
+        assert await controller.execution_usage("plan", "project") == 20.0  # repeat reads never double charge
+
+    asyncio.run(scenario())

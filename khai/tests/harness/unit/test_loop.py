@@ -193,9 +193,7 @@ def test_repeating_a_write_returns_the_first_response_and_reusing_its_id_conflic
     plan_id = harness.create()
     compiler_draft = harness.service.draft_task(task())
 
-    assert (
-        harness.service.create_plan("create-1", task(), compiler_draft["digest"])["plan_id"] == plan_id
-    )
+    assert harness.service.create_plan("create-1", task(), compiler_draft["digest"])["plan_id"] == plan_id
     assert len(harness.service.status()["plans"]) == 1
     other = task(model={"candidates": ["segformer", "oneformer"], "max_candidates": 2})
     with pytest.raises(ConflictError) as error:
@@ -297,9 +295,7 @@ def test_a_failed_step_ends_the_stage_with_no_values(tmp_path):
     status = harness.reconcile_until_decision(plan_id)
 
     assert _stage(status, 1, "data")["values"] == {"kpi": None, "latency": None}
-    steps = {
-        step["step"]: step for step in harness.service.attempt_result(plan_id, 1)["stages"][0]["steps"]
-    }
+    steps = {step["step"]: step for step in harness.service.attempt_result(plan_id, 1)["stages"][0]["steps"]}
     assert steps["train"]["error"] == "CUDA out of memory"
     assert steps["evaluate"]["status"] == "pending"
 
@@ -429,8 +425,7 @@ def test_the_start_and_the_end_are_reported_once_with_the_last_agent_report(harn
     assert (ended["event"], ended["status"], ended["text"]) == (
         "ended",
         "exhausted",
-        f"Plan {plan_id} has ended (exhausted). The plan supervisor's final report:\n\n"
-        "nothing left to try",
+        f"Plan {plan_id} has ended (exhausted). The plan supervisor's final report:\n\nnothing left to try",
     )
     harness.service.reported(plan_id, "ended")
     assert harness.service.queue()["to_report"] == []
@@ -632,6 +627,8 @@ def test_a_rate_limited_gap_analysis_fails_the_plan_until_it_resumes_by_itself(t
             "plan_id": plan_id,
             "owner": "local",
             "revision": 1,
+            "execution_constraints": status["execution_constraints"],
+            "execution_disclosure": status["execution_disclosure"],
             "resume_at": resume_at,
             "due": False,
             "auto_resumes": 0,
@@ -809,7 +806,9 @@ def test_read_file_reads_only_this_owners_plan_files_and_session_records_masked_
     service = harness.service  # owns plan-2; plan-1 is someone else's
     mine = tmp_path / "work" / "plan-2" / "delivery" / "report.md"
     mine.parent.mkdir(parents=True)
-    mine.write_text("".join(f"line {number}\n" for number in range(1, 451)) + "api_key=abc123 https://h/x?sig=1\n")
+    mine.write_text(
+        "".join(f"line {number}\n" for number in range(1, 451)) + "api_key=abc123 https://h/x?sig=1\n"
+    )
     theirs = tmp_path / "work" / "plan-1" / "report.md"
     theirs.parent.mkdir(parents=True, exist_ok=True)  # plan-1's record is already there
     theirs.write_text("not yours\n")
@@ -1053,8 +1052,7 @@ def test_a_plan_command_waits_for_the_plan_supervisor_and_is_reported_once_handl
     [told] = [item for item in harness.service.queue()["to_report"] if item["event"] == "handled"]
     assert (told["ref"], told["text"]) == (
         command["command_id"],
-        f"The plan supervisor handled the user's command to change plan {plan_id}. Its report:"
-        "\n\nreplanned",
+        f"The plan supervisor handled the user's command to change plan {plan_id}. Its report:\n\nreplanned",
     )
     harness.service.reported(plan_id, "handled", command["command_id"])
     assert all(item["event"] != "handled" for item in harness.service.queue()["to_report"])
@@ -1160,3 +1158,51 @@ def test_deft_telemetry_reports_measured_kpis_and_step_states(harness):
     assert any(event.outcome == "submitting" for event in states)
     assert any(event.outcome == "succeeded" for event in states)
     assert all("checkpoint" not in event.measurements for event in events)
+
+
+def test_active_session_usage_is_monotonic_and_stops_the_plan_before_another_job(tmp_path):
+    class ActiveUsage(ScriptedExecution):
+        used = 0.0
+        cancelled = []
+
+        def status(self, job_id):
+            status = super().status(job_id)
+            if status is None:
+                return None
+            return JobStatus(status.state, status.error, self.used)
+
+        def cancel(self, job_id):
+            self.cancelled.append(job_id)
+            super().cancel(job_id)
+
+    harness = Harness(tmp_path, scenario(polls_to_finish=100))
+    backend = ActiveUsage(harness.script, TASK_PROFILES)
+    harness.reopen(backend)
+    plan_id = harness.create(task(budget={"gpu_hours": 1.0}))
+    harness.service.reconcile()
+    backend.used = 1800.0
+    harness.service.reconcile()
+    assert harness.service.status(plan_id)["budget"]["gpu_hours_used"] == 0.5
+    backend.used = 0.0  # a stale observation cannot buy the allowance back
+    harness.service.reconcile()
+    assert harness.service.status(plan_id)["budget"]["gpu_hours_used"] == 0.5
+    backend.used = 3601.0
+    harness.service.reconcile()
+    assert backend.cancelled
+    status = harness.reconcile_until_decision(plan_id)
+    assert status["reason"] == PLAN_GPU_REASON
+    assert status["budget"]["gpu_hours_used"] == 3601.0 / 3600
+
+
+def test_new_session_receives_plan_and_teacher_remainder_without_changing_approval(harness):
+    plan_id = harness.create()
+    store = harness.service._store
+    plan = store.plan(plan_id)
+    stage = store.stages(plan_id)[-1]
+    attempt = store.attempts(plan_id)[-1]
+    step = store.steps(stage)[0]
+    with store.transaction():
+        store.update_step(replace(step, gpu_seconds=3600.0))
+    inputs = harness.service._inputs(plan, stage)
+    assert inputs.gears["budget"]["gpu_hours"] == min(plan.gpu_seconds, attempt.gpu_seconds) / 3600 - 1
+    assert store.attempts(plan_id)[-1].gears["budget"] == attempt.gears["budget"]

@@ -252,9 +252,7 @@ class Runner:
             "wall_time_seconds": wall_time_seconds,
             **({"deadline": deadline} if deadline is not None else {}),
             **({"loop_seconds": limits.loop_seconds} if limits.loop_seconds is not None else {}),
-            "steps": {
-                step["id"]: {"status": StepState.PENDING, "attempt": 0} for step in graph["steps"]
-            },
+            "steps": {step["id"]: {"status": StepState.PENDING, "attempt": 0} for step in graph["steps"]},
         }
         return self.runs.create(value, idempotency_key=idempotency_key)["id"]
 
@@ -266,9 +264,7 @@ class Runner:
         """The run's events after sequence ``after``, one page (``limit``; default
         ``runner.engine.event_page``).
         """
-        return self.runs.events(
-            run_id, after, limit or self.defaults["runner"]["engine"]["event_page"]
-        )
+        return self.runs.events(run_id, after, limit or self.defaults["runner"]["engine"]["event_page"])
 
     def pause(self, run_id: str) -> dict[str, Any]:
         """Request a pause at the next safe point; the run's status."""
@@ -316,10 +312,18 @@ class Runner:
         self.runs.control(run_id, ControlRequest.CONTINUE)
         return self.resume(run_id)
 
-    def answer_decision(self, run_id: str, step_id: str, answer: Mapping[str, Any]) -> dict[str, Any]:
+    def answer_decision(
+        self,
+        run_id: str,
+        step_id: str,
+        answer: Mapping[str, Any],
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Give the step parked on a decision its answer (valid under the parked schema); the next
         ``resume`` runs the step again with it. ``ValueError`` when the step is not parked or the
-        answer is invalid.
+        answer is invalid. Optional opaque ``metadata`` is saved atomically with the answer;
+        consumers can reconstruct their receipt after a crash without replaying the decision.
         """
         with self.runs.lock(run_id):
             run = self.runs.get(run_id)
@@ -336,6 +340,13 @@ class Runner:
             self.artifacts.verify_tree(answer)
             reference = self.artifacts.put_json(answer, ArtifactSchema.REQUEST)
             state.setdefault("decisions", []).append(reference)
+            if metadata is not None:
+                state.setdefault("decision_metadata", []).append(
+                    {
+                        "decision": reference,
+                        "metadata": dict(metadata),
+                    }
+                )
             state.update(status=StepState.PENDING, attempt=state["attempt"] + 1, decision=reference)
             run.update(status=RunState.READY, reason=None)
             self.runs.save(
@@ -384,9 +395,7 @@ class Runner:
         Raises ``RecoveryRequired`` for an interrupted step without a receipt, and re-raises a step's
         failure.
         """
-        control = RunControl(
-            self.runs, run_id, heartbeat_s=self.defaults["runner"]["engine"]["heartbeat_s"]
-        )
+        control = RunControl(self.runs, run_id, heartbeat_s=self.defaults["runner"]["engine"]["heartbeat_s"])
         with self.runs.lock(run_id), control.observing():
             run = self.runs.get(run_id)
             self._check_unchanged(run)
@@ -480,9 +489,7 @@ class Runner:
         """
         if "loop_seconds" in run and "loop_deadline" not in run:
             run["loop_deadline"] = time.time() + run["loop_seconds"]
-            self.runs.save(
-                run, {"event": EngineEvent.BUDGET_STARTED, "loop_deadline": run["loop_deadline"]}
-            )
+            self.runs.save(run, {"event": EngineEvent.BUDGET_STARTED, "loop_deadline": run["loop_deadline"]})
         control.loop_deadline = run.get("loop_deadline")
         if run.get("wall_time_seconds") is None and "deadline" not in run:
             return
@@ -528,9 +535,7 @@ class Runner:
         state = run["steps"][key]
         receipt = self._workspace(run, key) / RECEIPT_FILE
         if not receipt.is_file():
-            state["status"] = (
-                StepState.UNCERTAIN if state["status"] == StepState.RUNNING else state["status"]
-            )
+            state["status"] = StepState.UNCERTAIN if state["status"] == StepState.RUNNING else state["status"]
             run.update(
                 status=RunState.NEEDS_RECOVERY,
                 reason=f"Step {key} requires explicit retry; inspect its workspace first",
@@ -574,9 +579,7 @@ class Runner:
             request_digest=digest(request),
         )
         run.update(status=RunState.RUNNING, reason=None)
-        self.runs.save(
-            run, {"event": EngineEvent.STEP_STARTED, "step": key, "attempt": state["attempt"]}
-        )
+        self.runs.save(run, {"event": EngineEvent.STEP_STARTED, "step": key, "attempt": state["attempt"]})
         try:
             current.results[key] = self._invoke(current, step, request)
         except DecisionRequired as error:
@@ -751,12 +754,8 @@ class Runner:
                 and round_of(step_id) == failed_round
                 and run["steps"][step_id]["status"] == StepState.PENDING
             ):
-                run["steps"][step_id].update(
-                    status=StepState.SKIPPED, finished_at=time.time()
-                )
-                self.runs.save(
-                    run, {"event": EngineEvent.STEP_SKIPPED, "step": step_id}
-                )
+                run["steps"][step_id].update(status=StepState.SKIPPED, finished_at=time.time())
+                self.runs.save(run, {"event": EngineEvent.STEP_SKIPPED, "step": step_id})
         run.update(status=RunState.RUNNING, reason=None)
         self.runs.save(
             run,

@@ -27,6 +27,7 @@ from khai.core.contracts.llm import (
 )
 from khai.core.contracts.tools import ProviderToolInput, ToolCall, ToolInputStatus
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.llm.diagnostics import PROVIDER_CODES, safe_failure_details
 from khai.core.llm.retry import parse_retry_after
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.core.validation import require_non_empty
@@ -35,23 +36,6 @@ if TYPE_CHECKING:
     import httpx
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 429})
-_SAFE_HTTP_CODES = frozenset(
-    {
-        "insufficient_quota",
-        "rate_limit_exceeded",
-        "context_length_exceeded",
-        "invalid_api_key",
-        "model_not_found",
-        "unsupported_parameter",
-        "invalid_request_error",
-        "credit_balance_exhausted",
-        "organization_spend_limit_exceeded",
-        "project_spend_limit_exceeded",
-        "organization_usage_limit_exceeded",
-        "slow_down",
-        "server_is_overloaded",
-    }
-)
 _SERVER_ERROR_STATUS = 500
 _SUCCESS_STATUS_MIN = 200
 _SUCCESS_STATUS_MAX = 300
@@ -108,9 +92,7 @@ class OpenAICompatibleConfig:
         if type(self.output_token_parameter) is not OutputTokenParameter:
             raise ValidationError("invalid_provider_config", "Output-token dialect must be explicit")
         if self.capabilities.supports_images:
-            raise CapabilityError(
-                "unsupported_images", "This adapter does not implement image transport"
-            )
+            raise CapabilityError("unsupported_images", "This adapter does not implement image transport")
 
     def _validate_url(self) -> None:
         try:
@@ -185,6 +167,11 @@ class OpenAICompatibleProvider:
                 status = error.detail.get("status_code")
                 observation.measurements["http_status_code"] = status if type(status) is int else None
                 observation.attributes["retryable"] = error.info.retryable
+                details = safe_failure_details(error.detail)
+                details.pop("status_code", None)  # numeric status is already a measurement
+                if "outcome" in details:
+                    details["provider_outcome"] = details.pop("outcome")
+                observation.attributes.update(details)
                 raise
             observation.measurements.update(
                 input_tokens=turn.usage.input_tokens,
@@ -313,11 +300,20 @@ class OpenAICompatibleProvider:
 def _http_failure(status: int, content: bytearray, retry_after: str | None) -> ProviderError:
     """Expose only allowlisted semantic codes, never arbitrary provider messages."""
     code = None
+    diagnostic = {}
     try:
         document = json.loads(content)
         error = document.get("error") if type(document) is dict else None
+        if type(error) is dict:
+            diagnostic = safe_failure_details(
+                {
+                    "provider_code": error.get("code"),
+                    "provider_type": error.get("type"),
+                    "provider_parameter": error.get("param"),
+                }
+            )
         candidate = error.get("code") if type(error) is dict else None
-        if type(candidate) is str and candidate in _SAFE_HTTP_CODES:
+        if type(candidate) is str and candidate in PROVIDER_CODES:
             code = candidate
         elif type(error) is dict and error.get("type") == "insufficient_quota":
             code = "insufficient_quota"
@@ -325,6 +321,7 @@ def _http_failure(status: int, content: bytearray, retry_after: str | None) -> P
         pass
     unknown = status == 408 or status >= _SERVER_ERROR_STATUS
     details = {
+        **diagnostic,
         "status_code": status,
         "phase": "response_headers",
         "outcome": "unknown" if unknown else "rejected",
@@ -358,7 +355,6 @@ def _request_payload(request: LLMRequest, token_parameter: OutputTokenParameter)
         "messages": [_encode_message(message) for message in request.messages],
         token_parameter.value: request.model.max_output_tokens,
         "stream": False,
-        "n": 1,
     }
     if request.model.reasoning_effort is not None:
         payload["reasoning_effort"] = request.model.reasoning_effort
@@ -457,9 +453,7 @@ def _parse_turn(document: dict[str, Any], binding: ModelRef) -> LLMTurn:
     if message.get("role") != "assistant":
         raise ValueError("Expected assistant role")
     if any(message.get(field) is not None for field in ("reasoning_content", "reasoning", "thinking")):
-        raise CapabilityError(
-            "unsupported_reasoning_payload", "Provider reasoning replay is not implemented"
-        )
+        raise CapabilityError("unsupported_reasoning_payload", "Provider reasoning replay is not implemented")
     if message.get("function_call") is not None:
         raise CapabilityError(
             "unsupported_legacy_function", "Legacy function-call translation is not implemented"

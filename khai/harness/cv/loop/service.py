@@ -80,6 +80,8 @@ from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
 from khai.core.interfaces.telemetry import ModelUsageReader
 from khai.core.telemetry import TelemetryRecorder
+from khai.harness.agents.decision_provenance import PROVENANCE_SCHEMA, disclosure, summarize
+from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
 from khai.harness.cv.documents import plain
@@ -317,6 +319,7 @@ ANSWER_SCHEMA = {
         "step": TEXT_SCHEMA,
         "answer": {"type": "object"},
         "answered_by": {"enum": list(ANSWERED_BY)},
+        "provenance": PROVENANCE_SCHEMA,
     },
 }
 
@@ -396,6 +399,7 @@ class CvService:
             "models": self._catalog.summaries(task_profile),
             "recipe_version": RECIPE_VERSION,
             "recipes": recipes,
+            "planning": self._compiler.input_requirements(task_profile),
         }
 
     def model(self, model_id: str) -> dict[str, Any]:
@@ -836,9 +840,7 @@ class CvService:
         the new plan records ``parent_plan_id`` and is queued like any new plan. A plan can be
         replaced once.
         """
-        call = WriteCall(
-            idempotency_key, "replan", {"plan_id": plan_id, "change": change, "reason": reason}
-        )
+        call = WriteCall(idempotency_key, "replan", {"plan_id": plan_id, "change": change, "reason": reason})
         return self._once(call, lambda: self._replan(self._owned_plan(plan_id), change, reason))
 
     def start(self, idempotency_key: str, plan_id: str, executor: str) -> dict[str, Any]:
@@ -924,9 +926,7 @@ class CvService:
         """Compile ``task`` into a new queued plan and keep its record (``_write_plan_record``;
         ``approved``: the proposal the user approved, when the plan is one)."""
         now = self._ports.clock()
-        header = PlanHeader(
-            plan_id=self._ports.new_plan_id(), compiled_at=_timestamp(now), replan=replan
-        )
+        header = PlanHeader(plan_id=self._ports.new_plan_id(), compiled_at=_timestamp(now), replan=replan)
         spec = self._compiler.compile(task, expected_digest, header)
         plan = Plan(
             plan_id=header.plan_id,
@@ -944,6 +944,7 @@ class CvService:
             "status": plan.status.value,
             "task": spec["source_task"],
             "defaults_applied": spec["defaults_applied"],
+            **self._execution_facts(plan),
         }
 
     def _write_plan_record(self, plan: Plan, approved: Proposal | None) -> Path:
@@ -1083,8 +1084,21 @@ class CvService:
             plan, "handled", command.command_id, kind=command.kind.value, report=command.report
         )
 
+    def _execution_facts(self, plan: Plan) -> dict[str, Any]:
+        """Carry the saved approval conditions; old records never gain an invented enforcement claim."""
+        constraints = plan.spec.get("execution_constraints") or {}
+        return {
+            "execution_constraints": constraints,
+            "execution_disclosure": execution_disclosure(constraints),
+        }
+
     def _entry(self, plan: Plan) -> dict[str, Any]:
-        return {"plan_id": plan.plan_id, "owner": plan.owner, "revision": plan.revision}
+        return {
+            "plan_id": plan.plan_id,
+            "owner": plan.owner,
+            "revision": plan.revision,
+            **self._execution_facts(plan),
+        }
 
     def _report(
         self, plan: Plan, event: str, ref: str | None = None, text: str | None = None, **fields: Any
@@ -1092,6 +1106,11 @@ class CvService:
         """A ``to_report`` item: whose plan, the event, its ``ref`` (what ``reported`` names) and the
         ``text`` the user is told (``REPORT_TEXTS[text or event]``, filled from ``fields``)."""
         text = REPORT_TEXTS[text or event].format(plan_id=plan.plan_id, status=plan.status.value, **fields)
+        if event == "submitted":
+            text += "\n\n" + self._execution_facts(plan)["execution_disclosure"]
+        provenance = self._decision_provenance(self._store.stages(plan.plan_id))
+        if event in ("progress", "ended", "decision_overdue") and (notice := disclosure(provenance)):
+            text += "\n\n" + notice
         return {
             **self._entry(plan),
             "event": event,
@@ -1141,9 +1160,7 @@ class CvService:
         decision when it is overdue (``decision_overdue``)."""
         stages = self._store.stages(plan.plan_id)
         ended = [
-            stage
-            for stage in stages
-            if stage.ended_at is not None and stage.progress_reported_at is None
+            stage for stage in stages if stage.ended_at is not None and stage.progress_reported_at is None
         ]
         items = []
         if ended:
@@ -1213,8 +1230,13 @@ class CvService:
                 "decision_not_pending", "No gear stage of the plan is running", {"plan_id": plan_id}
             )
         stage = stages[-1]
+        provenance = decision.get("provenance")
+        if provenance is not None and provenance["source"] != (
+            "llm" if decision["answered_by"] == "agent" else "default"
+        ):
+            raise ValidationError("invalid_decision", "Answer source contradicts its provenance")
         self._runner.answer_decision(
-            stage, decision["step"], decision["answer"], decision["answered_by"]
+            stage, decision["step"], decision["answer"], decision["answered_by"], provenance
         )
         return {
             "plan_id": plan_id,
@@ -1364,15 +1386,10 @@ class CvService:
             "workflow": task["workflow"],
             "deployment": task.get("deployment"),
             "model": candidate.get("deploy_model"),
-            "from": {"attempt": candidate["attempt"], "stage": candidate["stage"]}
-            if candidate
-            else None,
-            "teacher": (
-                self._attempt(plan.plan_id, candidate["attempt"]).model_id if candidate else None
-            ),
+            "from": {"attempt": candidate["attempt"], "stage": candidate["stage"]} if candidate else None,
+            "teacher": (self._attempt(plan.plan_id, candidate["attempt"]).model_id if candidate else None),
             "targets": {
-                name: {**target, "met": False, **judged.get(name, {})}
-                for name, target in targets.items()
+                name: {**target, "met": False, **judged.get(name, {})} for name, target in targets.items()
             },
             "file": delivered.name if delivered else None,
             "sha256": _sha256(delivered) if delivered else None,
@@ -1433,6 +1450,7 @@ class CvService:
             "delivered": card,
             "planning_model": self._model_usage(plan.plan_id),
             "progress": self._live_progress(stages),
+            "decision_provenance": self._decision_provenance(stages),
             "wall_seconds": self._ports.clock() - plan.started_at if plan.started_at is not None else None,
         }
 
@@ -1460,6 +1478,16 @@ class CvService:
         recorder = self._ports.telemetry
         sink = recorder.sink if recorder is not None else None
         return sink.model_usage(recorder.scope, plan_id) if isinstance(sink, ModelUsageReader) else None
+
+    def _decision_provenance(self, stages: list[Stage]) -> dict[str, Any]:
+        """Count every accepted gear decision from durable session records, including ended stages."""
+        return summarize(
+            [
+                {**item, "attempt": stage.attempt, "stage": stage.gear.value}
+                for stage in stages
+                for item in self._runner.decision_history(stage)
+            ]
+        )
 
     def _live_progress(self, stages: list[Stage]) -> Mapping[str, Any] | None:
         """Where the running stage's run is (``progress``), or None when no stage runs."""
@@ -1592,7 +1620,12 @@ class CvService:
         if plan.status is LoopStatus.STOPPING or budget_reason:
             status = self._runner.drain(stage)
         else:
-            status = self._runner.advance(stage, self._inputs(plan, stage))
+            status = self._runner.advance(
+                stage, self._inputs(plan, stage), lambda: bool(self._gpu_exhausted(plan, stage))
+            )
+            budget_reason = self._gpu_exhausted(plan, stage)
+            if budget_reason and status is StageStatus.RUNNING:
+                status = self._runner.drain(stage)
         if status is not StageStatus.RUNNING:
             self._end_stage(plan, replace(stage, status=status), budget_reason)
         else:
@@ -1715,9 +1748,7 @@ class CvService:
         )
 
     def _attempt_gpu_spent(self, attempt: Attempt) -> bool:
-        return budget_spent(
-            self._store.gpu_seconds(attempt.plan_id, attempt.number), attempt.gpu_seconds
-        )
+        return budget_spent(self._store.gpu_seconds(attempt.plan_id, attempt.number), attempt.gpu_seconds)
 
     def _start_attempt(self, plan: Plan, reason: str) -> int:
         """Start the next attempt with the gears of the plan's current revision."""
@@ -1745,8 +1776,16 @@ class CvService:
             data_stage = self._stage(plan.plan_id, attempt.number, Gear.DATA)
             trained_teacher = data_stage.outcome["artifacts"]["checkpoint"]
         output_root = self._workspace / plan.plan_id / f"attempt-{attempt.number}" / stage.gear.value
+        remaining = min(
+            plan.gpu_seconds - self._store.gpu_seconds(plan.plan_id),
+            attempt.gpu_seconds - self._store.gpu_seconds(plan.plan_id, attempt.number),
+        )
+        gears = {
+            **attempt.gears,
+            "budget": {**attempt.gears["budget"], "gpu_hours": remaining / SECONDS_PER_HOUR},
+        }
         return StageInputs(
-            gears=attempt.gears,
+            gears=gears,
             binding=self._catalog.get(attempt.model_id),
             output_root=output_root,
             plan_id=plan.plan_id,
@@ -1852,9 +1891,7 @@ class CvService:
         brief = {
             "plan_id": plan.plan_id,
             "status": plan.status.value,
-            "next": (
-                "command" if self._store.pending_commands(plan.plan_id) else _next_action(plan.status)
-            ),
+            "next": ("command" if self._store.pending_commands(plan.plan_id) else _next_action(plan.status)),
             "task": plan.spec["source_task"]["task"],
             "revision": plan.revision,
         }
@@ -1873,10 +1910,12 @@ class CvService:
         gears = plan.spec["gears"]
         view = {
             **self._brief(plan),
+            **self._execution_facts(plan),
             "reason": plan.reason,
             # when the plan executor started it (shifted past any time it spent failed)
             "started_at": None if plan.started_at is None else _timestamp(plan.started_at),
             "targets": targets(gears),
+            "decision_provenance": self._decision_provenance(stages),
             "budget": self._budget_view(plan, len(attempts)),
             "attempts": [
                 {
@@ -1905,8 +1944,7 @@ class CvService:
                 "attempt": stages[-1].attempt,
                 "stage": stages[-1].gear.value,
                 "steps": [
-                    {"step": step.name, "status": step.status.value}
-                    for step in self._store.steps(stages[-1])
+                    {"step": step.name, "status": step.status.value} for step in self._store.steps(stages[-1])
                 ],
             }
             progress = self._runner.progress(stages[-1])

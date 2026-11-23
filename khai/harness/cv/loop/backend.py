@@ -38,19 +38,19 @@ class CvPlanBackend:
     def record_run(self, owner: str, plan_id: str, run: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._run(self._config_path, owner, "record-run", {"plan_id": plan_id, "run": run})
 
-    def answer_decision(
-        self, owner: str, plan_id: str, decision: Mapping[str, Any]
-    ) -> Mapping[str, Any]:
+    def answer_decision(self, owner: str, plan_id: str, decision: Mapping[str, Any]) -> Mapping[str, Any]:
         values = {
             "plan_id": plan_id,
-            "decision": {key: decision[key] for key in ("step", "answer", "answered_by")},
+            "decision": {
+                key: decision[key]
+                for key in ("step", "answer", "answered_by", "provenance")
+                if key in decision
+            },
             "idempotency_key": f"decide-{plan_id}-{decision['attempt']}-{decision['step']}",
         }
         return self._run(self._config_path, owner, "decision-answer", values)
 
-    def reported(
-        self, owner: str, plan_id: str, event: str, ref: str | None = None
-    ) -> Mapping[str, Any]:
+    def reported(self, owner: str, plan_id: str, event: str, ref: str | None = None) -> Mapping[str, Any]:
         values = {"plan_id": plan_id, "event": event, **({"ref": ref} if ref else {})}
         return self._run(self._config_path, owner, "reported", values)
 

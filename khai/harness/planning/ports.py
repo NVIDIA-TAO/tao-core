@@ -44,16 +44,13 @@ class PlanBackend(Protocol):
         """Store an agent's report about the plan; with ``command_id``, the plan command is handled."""
         ...
 
-    def answer_decision(
-        self, owner: str, plan_id: str, decision: Mapping[str, Any]
-    ) -> Mapping[str, Any]:
+    def answer_decision(self, owner: str, plan_id: str, decision: Mapping[str, Any]) -> Mapping[str, Any]:
         """Answer the decision the plan's running stage is parked on (``status`` ``decision``):
-        ``{attempt, step, answer, answered_by}``.
+        ``{attempt, step, answer, answered_by, provenance?}``; provenance preserves the
+        configured model, source and sanitized reason when a deterministic default answered.
         """
 
-    def reported(
-        self, owner: str, plan_id: str, event: str, ref: str | None = None
-    ) -> Mapping[str, Any]:
+    def reported(self, owner: str, plan_id: str, event: str, ref: str | None = None) -> Mapping[str, Any]:
         """Record that the user was told about a ``to_report`` item: its ``event`` and ``ref``
         (opaque, as the item carries it)."""
         ...

@@ -226,7 +226,10 @@ def test_the_site_file_sets_this_machines_gear_values(tmp_path):
         "1000:1001",
         "s3://khai-bucket/transfers/",
     )
-    assert (execution.min_free_gb, execution.shm_size) == (50, "8g")  # the config's value where the site has none
+    assert (execution.min_free_gb, execution.shm_size) == (
+        50,
+        "8g",
+    )  # the config's value where the site has none
     assert dict(execution.images) == COMPUTE["images"]
 
 
@@ -531,7 +534,10 @@ def lost(attempt):
 def test_a_step_its_gateway_interrupted_re_attaches_and_one_its_worker_lost_runs_again():
     """Gateway crash: the interrupted step re-attaches its Job. Worker crash: the lost Job's step gets a
     new attempt, up to three attempts; completed steps are kept."""
-    steps = {"baseline": {"status": "completed", "attempt": 0}, "i1_predict": {"status": "uncertain", "attempt": 0}}
+    steps = {
+        "baseline": {"status": "completed", "attempt": 0},
+        "i1_predict": {"status": "uncertain", "attempt": 0},
+    }
     assert recovered(steps) == (True, [("reattach", "i1_predict")])
     steps = {"baseline": {"status": "completed", "attempt": 0}, "i1_train": lost(0)}
     assert recovered(steps) == (True, [("retry", "i1_train")])
@@ -543,3 +549,79 @@ def test_a_failure_of_the_work_itself_or_a_run_that_needs_no_recovery_is_left_as
     oom = {"status": "failed", "attempt": 0, "error_detail": {"error_code": "op_failed", "retryable": False}}
     assert recovered({"i1_train": oom}) == (False, [])
     assert recovered({"i1_predict": {"status": "uncertain", "attempt": 0}}, status="failed") == (False, [])
+
+
+def test_running_session_reports_saved_active_usage_and_new_sessions_keep_their_allowance(tmp_path):
+    sessions = OpeningGear(GearSite(CvContext(None), tmp_path))
+    sessions._drive = lambda job_id: None
+    request = {"plan_id": "plan", "revision": 1, "budget": {"gpu_hours": 2.0}}
+    sessions.submit("session", request)
+    saved = sessions._load("session")
+    assert saved["job"]["execution_budget_seconds"] == 7200.0
+    assert saved["job"]["execution_budget_group"] == "r1"
+    sessions._save("session", {**saved, "state": SessionState.RUNNING, "gpu_seconds": 3601.0})
+    sessions.submit("session", {**request, "budget": {"gpu_hours": 8.0}})
+    assert sessions.status("session").gpu_seconds == 3601.0
+    assert sessions._load("session")["job"]["execution_budget_seconds"] == 7200.0
+
+
+def test_session_live_usage_includes_worker_duration_and_waits_for_stop_confirmation(tmp_path):
+    class UsageCompute(FakeCompute):
+        used = 3601.0
+        settled = False
+
+        async def execution_usage(self, plan_id, project_id):
+            assert (plan_id, project_id) == ("plan", "r1")
+            return self.used
+
+        async def execution_settled(self, plan_id, project_id):
+            return self.settled
+
+    compute = UsageCompute()
+    sessions = OpeningGear(GearSite(CvContext(None), tmp_path, compute))
+    sessions._drive = lambda job_id: None
+    sessions.submit("session", {"plan_id": "plan", "revision": 1, "budget": {"gpu_hours": 2.0}})
+    record = sessions._load("session")
+    assert sessions.status("session").gpu_seconds == 3601.0
+    sessions._save("session", {**record, "state": SessionState.CANCELLED, "gpu_seconds": 3601.0})
+    assert sessions.status("session").state is JobState.RUNNING
+    assert compute.cancelled == ["plan"]
+    compute.settled, compute.used = True, 3602.0
+    assert sessions.status("session").state is JobState.CANCELLED
+    assert sessions.status("session").gpu_seconds == 3602.0
+
+
+def test_legacy_budget_session_keeps_profile_but_fences_new_jobs(tmp_path):
+    from khai.core.errors import ConflictError
+
+    compute = mock.Mock()
+    compute.call.return_value = None  # the prospective Job was never accepted
+    sessions = OpeningGear(GearSite(CvContext(None), tmp_path, compute))
+    site = sessions._budget_site({"budget": {"gpu_hours": 8.0}})
+    assert site.execution_budget_seconds is None  # old immutable profile remains replayable
+    with pytest.raises(ConflictError, match="saved session predates"):
+        site.submit({})
+    compute.call.return_value = object()  # an accepted old Job is reattached, never repeated
+    site.submit({})
+
+
+def test_each_image_project_receives_the_same_persisted_session_allowance(tmp_path):
+    from khai.core.contracts.compute_projects import ProjectKey
+    from khai.core.contracts.jobs import ContainerSpec
+    from khai.core.contracts.scope import AccessScope
+
+    sessions = OpeningGear(GearSite(CvContext(None), tmp_path))
+    sessions._drive = lambda job_id: None
+    sessions.submit("session", {"plan_id": "plan", "revision": 2, "budget": {"gpu_hours": 0.5}})
+    site = sessions._budget_site(sessions._load("session")["job"])
+    key = ProjectKey(
+        scope=AccessScope(user_id="user", workspace_id="workspace"),
+        target_id="target",
+        plan_id="plan",
+        project_id="r2",
+    )
+    container = ContainerSpec(image=PYTORCH, argv=("idle",))
+    with mock.patch.object(GearSite, "_container", return_value=container):
+        profiles = [site.project(key, image) for image in ("pytorch", "data_services")]
+    assert [profile.execution_budget_seconds for profile in profiles] == [1800.0, 1800.0]
+    assert [profile.execution_budget_group for profile in profiles] == ["r2", "r2"]

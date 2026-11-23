@@ -18,7 +18,7 @@ may also report where its run is (``ProgressPort``: ``progress``) for the plan's
 saved about a job (``evidence``) for a diagnosis.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -42,9 +42,22 @@ class DecidingPort(Protocol):
         """The decision the job is parked on (with the session's ``step``), or None."""
 
     def answer_decision(
-        self, job_id: str, step: str, answer: Mapping[str, Any], answered_by: str
+        self,
+        job_id: str,
+        step: str,
+        answer: Mapping[str, Any],
+        answered_by: str,
+        provenance: Mapping[str, Any] | None = None,
     ) -> None:
         """Answer the job's parked decision of ``step``; the job continues."""
+
+
+@runtime_checkable
+class DecisionProvenancePort(Protocol):
+    """A backend retaining the source and failure reason of every accepted decision."""
+
+    def decision_history(self, job_id: str) -> list[dict[str, Any]]:
+        """Read accepted decisions without advancing the job or contacting its worker."""
 
 
 @runtime_checkable
@@ -82,11 +95,15 @@ class StageRunner:
         self._backends = backends
         self._stages = stages
 
-    def advance(self, stage: Stage, inputs: StageInputs) -> StageStatus:
+    def advance(
+        self, stage: Stage, inputs: StageInputs, should_stop: Callable[[], bool] | None = None
+    ) -> StageStatus:
         """Move the stage forward as far as it can go now; RUNNING while a job is in flight."""
         done: dict[str, StepOutput] = {}
         for record, step in self._pairs(stage):
             if record.status is StepStatus.PENDING:
+                if should_stop is not None and should_stop():
+                    return StageStatus.RUNNING
                 try:
                     record = self._submit(record, step.job(inputs, done))
                 except KhaiError as error:
@@ -154,15 +171,32 @@ class StageRunner:
                 found.append({"step": record.name, "job_id": record.job_id, **evidence})
         return found
 
+    def decision_history(self, stage: Stage) -> list[dict[str, Any]]:
+        """Read the saved answers from every provenance-capable job of a stage."""
+        decisions = []
+        for record, _ in self._pairs(stage):
+            backend = self._backend(record)
+            if record.job is not None and isinstance(backend, DecisionProvenancePort):
+                decisions.extend(backend.decision_history(record.job_id))
+        return decisions
+
     def answer_decision(
-        self, stage: Stage, step: str, answer: Mapping[str, Any], answered_by: str
+        self,
+        stage: Stage,
+        step: str,
+        answer: Mapping[str, Any],
+        answered_by: str,
+        provenance: Mapping[str, Any] | None = None,
     ) -> None:
         """Pass the answer to the stage's job parked on a decision of ``step``."""
         for record, _ in self._pairs(stage):
             backend = self._backend(record)
             if record.status is StepStatus.SUBMITTED and isinstance(backend, DecidingPort):
                 if (backend.pending_decision(record.job_id) or {}).get("step") == step:
-                    backend.answer_decision(record.job_id, step, answer, answered_by)
+                    if provenance is None:
+                        backend.answer_decision(record.job_id, step, answer, answered_by)
+                    else:
+                        backend.answer_decision(record.job_id, step, answer, answered_by, provenance)
                     return
         raise ConflictError(
             "decision_not_pending",
@@ -208,8 +242,9 @@ class StageRunner:
         status = self._backend(record).status(record.job_id)
         if status is None:
             return self._save(replace(record, status=StepStatus.SUBMITTING))
+        record = replace(record, gpu_seconds=max(record.gpu_seconds, status.gpu_seconds))
         if not status.state.terminal:
-            return record
+            return self._save(record)
         if status.state is not JobState.SUCCEEDED:
             return self._finish(record, status)
         result = dict(self._backend(record).result(record.job_id))
@@ -220,24 +255,23 @@ class StageRunner:
                     record,
                     status=StepStatus.FAILED,
                     error=f"invalid result: {issues[0]}",
-                    gpu_seconds=status.gpu_seconds,
+                    gpu_seconds=record.gpu_seconds,
                 )
             )
         return self._save(
-            replace(record, status=StepStatus.SUCCEEDED, result=result, gpu_seconds=status.gpu_seconds)
+            replace(record, status=StepStatus.SUCCEEDED, result=result, gpu_seconds=record.gpu_seconds)
         )
 
     def _cancel(self, record: StepRecord, step: Step) -> bool:
         """Request cancellation of an in-flight job; True while it has not stopped yet."""
         status = self._backend(record).status(record.job_id)
         if status is None:
-            self._save(
-                replace(record, status=StepStatus.CANCELLED, error="stopped before the job started")
-            )
+            self._save(replace(record, status=StepStatus.CANCELLED, error="stopped before the job started"))
             return False
         if status.state.terminal:
             self._poll(replace(record, status=StepStatus.SUBMITTED), step)
             return False
+        self._save(replace(record, gpu_seconds=max(record.gpu_seconds, status.gpu_seconds)))
         self._backend(record).cancel(record.job_id)
         return True
 
@@ -249,7 +283,7 @@ class StageRunner:
                 error=status.error,
                 error_code=status.error_code,
                 error_details=status.error_details,
-                gpu_seconds=status.gpu_seconds,
+                gpu_seconds=max(record.gpu_seconds, status.gpu_seconds),
             )
         )
 
@@ -265,7 +299,7 @@ class StageRunner:
                 plan_id=record.plan_id,
                 job_id=record.job_id,
                 attributes={"gear": record.gear.value, "attempt": record.attempt, "step_id": record.name},
-                measurements={"execution_seconds": record.gpu_seconds if record.status.terminal else None},
+                measurements={"execution_seconds": record.gpu_seconds},
             )
         return record
 

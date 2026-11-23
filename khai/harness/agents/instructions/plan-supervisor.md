@@ -147,6 +147,12 @@ the plan ends, go to the user through Intake.
      a lower KPI target, more GPU hours or teachers, other data, or another deployment target or
      precision. Intake asks the user, and their answer comes back to you as a `change` plan
      command.
+   - **Decision provenance**: read `status.decision_provenance`. When any gear decision used a
+     default, disclose its `default_decisions` count, every affected step, the configured model
+     and the recorded safe reason (HTTP status/type/parameter when available). Name the
+     `use_default` policy and distinguish those deterministic defaults from the `llm_decisions`
+     answered by the LLM. Missing legacy reasons are unavailable, never inferred. Carry this
+     disclosure into progress reports as well as the final explanation.
    - **Always**: the `finish` result's `delivery` folder (the best weights and `report.md`), and per
      Data Gear iteration the root causes -> actions -> metric, numbers only from `signals.rounds`.
 

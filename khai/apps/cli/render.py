@@ -32,7 +32,9 @@ MAX_WIDTH = 100
 SPINNER_FRAMES = "|/-\\"
 SPINNER_SECONDS = 0.1
 WAITING_TEXT = "khai is working"
-LIVE_FRAMES = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"  # braille dots, on a UTF-8 terminal
+LIVE_FRAMES = (
+    "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"  # braille dots, on a UTF-8 terminal
+)
 LIVE_TICK_SECONDS = 0.25  # how often the live status's spinner turns
 _GEARS = {"data": "Data Gear", "model": "Model Gear"}
 _LIVE_STATUS = {"awaiting_decision": "waiting for a decision"}
@@ -169,7 +171,7 @@ class Renderer:
             self.tick()
 
     def _live_lines(self) -> list[str]:
-        """The live status as styled lines, each cut to the terminal's width so none wraps."""
+        """Fit live lines to the terminal; wrap required disclosures so their evidence stays visible."""
         if not self.color or not self._live:
             return []
         frames, dot = (LIVE_FRAMES, "\u00b7") if self.unicode else (SPINNER_FRAMES, "-")
@@ -177,12 +179,15 @@ class Renderer:
         since = time.monotonic() - self._live_at
         columns = max(shutil.get_terminal_size((80, 24)).columns - 1, 20)
         lines = []
+        disclosures = {line for plan in self._live for line in _disclosure_lines(plan)}
         for line in live_lines(self._live, frame=frame, dot=dot, since=since):
-            line = line[:columns]
-            if line.startswith(frame):
-                lines.append(self.style(frame, "update") + self.style(line[len(frame) :], "bold"))
+            if line in disclosures:
+                wrapped = textwrap.wrap(line, width=columns, subsequent_indent="  ", break_on_hyphens=False)
+                lines.extend(self.style(part, "dim") for part in wrapped)
+            elif line.startswith(frame):
+                lines.append(self.style(frame, "update") + self.style(line[len(frame) : columns], "bold"))
             else:
-                lines.append(self.style(line, "dim"))
+                lines.append(self.style(line[:columns], "dim"))
         return lines
 
     def _draw_live(self) -> None:
@@ -218,7 +223,10 @@ class Renderer:
 
     def _fits(self, typed: str) -> bool:
         """Whether the prompt with ``typed`` takes one line of the terminal."""
-        return len(_strip_codes(self.prompt(for_readline=False))) + len(typed) < shutil.get_terminal_size((80, 24)).columns
+        return (
+            len(_strip_codes(self.prompt(for_readline=False))) + len(typed)
+            < shutil.get_terminal_size((80, 24)).columns
+        )
 
     # -- whole lines -------------------------------------------------------------------------
 
@@ -354,6 +362,7 @@ def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, sinc
         plan_id, status = plan.get("plan_id"), plan.get("status")
         if status == "queued":
             lines.append(f"{dot} Plan {plan_id} is queued {dot} it starts when a plan slot is free")
+            lines.extend(_disclosure_lines(plan))
             continue
         if status == "failed":
             lines.append(
@@ -373,7 +382,11 @@ def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, sinc
         if status == "awaiting_decision":
             detail.append("the stage ended; the plan supervisor decides what runs next")
         elif plan.get("steps_total"):
-            running, done, total = list(plan.get("running") or ()), plan.get("steps_done") or 0, plan["steps_total"]
+            running, done, total = (
+                list(plan.get("running") or ()),
+                plan.get("steps_done") or 0,
+                plan["steps_total"],
+            )
             step = f"step {min(done + 1, total) if running else done}/{total}"
             detail.append(f"{step} {', '.join(running)}" if running else step)
             if plan.get("round"):
@@ -384,7 +397,13 @@ def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, sinc
             detail.append(str(plan["phase"]))
         if detail:
             lines.append(f"  {f' {dot} '.join(detail)}")
+        lines.extend(_disclosure_lines(plan))
     return lines
+
+
+def _disclosure_lines(plan: Mapping[str, Any]) -> list[str]:
+    """The service's mandatory facts, kept separate from the live activity line."""
+    return [f"  {plan[key]}" for key in ("execution_disclosure", "decision_disclosure") if plan.get(key)]
 
 
 def _duration(seconds: float) -> str:

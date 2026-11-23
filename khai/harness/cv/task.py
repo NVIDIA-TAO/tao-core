@@ -27,6 +27,7 @@ from khai.core.cv.schema import workflow_id
 from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import KhaiError, ValidationError
 from khai.harness import __version__
+from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
@@ -119,6 +120,7 @@ PLAN_SPEC_SCHEMA = {
         "budget": BUDGET_SCHEMA,
         "compiled_at": _TEXT,
         "compiler_version": _TEXT,
+        "execution_constraints": _OBJECT,
         "parent_plan_id": _TEXT,
         "replan_reason": _TEXT,
         "decision": _OBJECT,
@@ -183,9 +185,41 @@ class PlanCompiler:
         self._defaults = defaults or SiteDefaults()
         self._vlm_check = vlm_check
         self._completion = RequestInputDetermination(context)
-        self._teachers = Teachers(
-            context, self._defaults.model_gear, self._defaults.teacher_wall_clock_s
-        )
+        self._teachers = Teachers(context, self._defaults.model_gear, self._defaults.teacher_wall_clock_s)
+
+    def input_requirements(self, task_profile: str | None = None) -> dict[str, Any]:
+        """Discover configured planning inputs without needing an already valid TaskSpec.
+
+        Exposes only planning values, not method credentials or arbitrary site configuration.
+        A profile selects its actual defaults; unknown/missing profile supplies global defaults.
+        """
+        partial = {"task": task_profile} if task_profile else {}
+        completed = self._defaults.complete(partial, self._context).task
+        fields = ("schema_version", "workflow", "deployment", "budget")
+        defaults = {key: completed[key] for key in fields if key in completed}
+        workflow = completed.get("workflow")
+        if isinstance(workflow, str):
+            key = workflow_id(completed)
+            if key in completed:
+                defaults[key] = completed[key]
+        required = []
+        for field in ("deployment.device", "deployment.runtime", "budget.gpu_hours"):
+            if _at(completed, field) is None:
+                required.append(field)
+        return {
+            "defaults": defaults,
+            "required_without_default": required,
+            "workflows": [
+                {
+                    "id": name,
+                    "title": self._context.workflows.get(name).title,
+                    "description": self._context.workflows.get(name).description,
+                    "settings_schema": self._context.workflows.get(name).settings_schema(),
+                }
+                for name in self._context.workflows.ids()
+            ],
+            "data_locations": "Use user-supplied paths or URIs unchanged; never invent a scheme.",
+        }
 
     def check(self, partial: Any) -> None:
         """Raise ``invalid_task`` listing every issue that blocks compiling the completed TaskSpec."""
@@ -198,6 +232,7 @@ class PlanCompiler:
         task = checked.task
         self._check_vlms(task, checked.applied)
         gears = self._first_gears(task)
+        constraints = self.execution_constraints(task)
         return {
             "task": task,
             "defaults_applied": checked.applied,
@@ -206,6 +241,8 @@ class PlanCompiler:
                 **_summary(task, gears),
                 **self._teacher_settings(gears),
                 "loop": self._loop(task),
+                "execution_constraints": constraints,
+                "execution_disclosure": execution_disclosure(constraints),
             },
             "first_gears": gears,
         }
@@ -234,12 +271,17 @@ class PlanCompiler:
             "budget": task["budget"],
             "compiled_at": header.compiled_at,
             "compiler_version": COMPILER_VERSION,
+            "execution_constraints": self.execution_constraints(task),
         }
         if header.replan is not None:
             spec["parent_plan_id"] = header.replan.parent_plan_id
             spec["replan_reason"] = header.replan.reason
         require_plan_spec(spec)
         return spec
+
+    def execution_constraints(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        """Approval facts from a checked TaskSpec, not evidence of worker admission or delivery."""
+        return _execution_constraints(task, self._loop(task))
 
     def _checked(self, partial: Any) -> _Checked:
         """Complete ``partial``; raise ``invalid_task`` listing every issue that blocks compiling it."""
@@ -347,6 +389,8 @@ class PlanCompiler:
             "workflow": workflow.title,
             "steps": workflow.description,
             "rounds": workflow.rounds(settings),
+            "rounds_are_maximum": True,
+            "early_stop_reasons": list(workflow.stops),
             "max_teachers": self._max_teachers(task),
         }
         if self._defaults.teacher_wall_clock_s is not None:
@@ -425,3 +469,32 @@ def _budget_text(task: Mapping[str, Any]) -> str:
     if budget.get("wall_clock_s"):
         parts.append(f"{budget['wall_clock_s']:g} seconds")
     return ", ".join(parts)
+
+
+def _execution_constraints(task: Mapping[str, Any], loop: Mapping[str, Any]) -> dict[str, Any]:
+    """Approval facts derived from the checked task; targets are not promised outcomes."""
+    return {
+        "budget": {
+            "limit_hours": task["budget"]["gpu_hours"],
+            "accounting": "active_job_elapsed_time",
+            "multiplied_by_gpu_count": False,
+            "idle_between_jobs_counted": False,
+            "action_at_limit": "request_stop_and_block_new_jobs",
+            "enforcement_status": "unverified",
+            "enforcement_reason": "worker_enforcement_not_observed",
+            "exact_cutoff_guaranteed": False,
+            "stop_latency": "Detection and confirmed worker shutdown can overshoot the limit.",
+        },
+        "rounds": {
+            "basis": "initial_approved_task",
+            "maximum": loop["rounds"],
+            "all_rounds_guaranteed": False,
+            "early_stop_reasons": loop["early_stop_reasons"],
+        },
+        "deployment": {
+            "target": dict(task["deployment"]),
+            "model_gear": "conditional_on_stage_results_policy_and_remaining_budget",
+            "artifact_guaranteed": False,
+            "evidence_required": "Delivered artifact and measured validation results, not target settings.",
+        },
+    }

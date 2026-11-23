@@ -124,9 +124,7 @@ def test_a_retried_write_returns_the_first_response(config):
 
 def test_a_refused_action_raises_its_error(config):
     with pytest.raises(KhaiError) as refused:
-        run_action(
-            config, "s1", "plan-create", {"task": task(), "digest": "0" * 64, "idempotency_key": "c1"}
-        )
+        run_action(config, "s1", "plan-create", {"task": task(), "digest": "0" * 64, "idempotency_key": "c1"})
     with pytest.raises(ValidationError) as missing:
         run_action(config.parent / "missing.json", "s1", "status", {})
 
@@ -327,6 +325,9 @@ def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(con
     assert (record["plan_id"], record["origin"], record["plan"]) == (plan_id, "approved", spec)
     # What the user was shown and approved.
     assert record["approved"]["summary"] == proposed["summary"]
+    assert approved["execution_constraints"] == proposed["summary"]["execution_constraints"]
+    assert approved["execution_disclosure"] == proposed["summary"]["execution_disclosure"]
+    assert spec["execution_constraints"] == approved["execution_constraints"]
     assert record["approved"]["digest"] == proposed["digest"] == spec["task_digest"]
     # What the PlanSpec leaves to the site, resolved when it was approved: the gap analysis asks the
     # gateway's own model (its URL and key variable; never the key), the mining is the request's.
@@ -414,9 +415,7 @@ def test_a_given_direction_must_match_the_metric(config):
 
 
 def test_the_intake_plan_command_tool_posts_a_plan_command(config):
-    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})[
-        "plan_id"
-    ]
+    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})["plan_id"]
     context = ToolContext(owner="s1")
     arguments = {"plan_id": plan_id, "kind": "stop", "text": "wrong data", "idempotency_key": "k1"}
 
@@ -444,9 +443,7 @@ def test_the_intake_plan_command_tool_posts_a_plan_command(config):
 def test_the_intake_plan_resume_tool_resumes_only_a_failed_plan(config):
     """The service resumes a plan its worker's preflight check failed (``test_loop``); here the tool
     refuses one that did not fail, and the other roles have no such tool."""
-    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})[
-        "plan_id"
-    ]
+    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})["plan_id"]
     context = ToolContext(owner="s1")
     arguments = {"plan_id": plan_id, "idempotency_key": "r1"}
 

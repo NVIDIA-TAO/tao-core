@@ -83,9 +83,7 @@ class ComputeController:
             or not plugins
             or not isinstance(journal, JobJournal)
         ):
-            raise ValidationError(
-                "invalid_compute_config", "Compute scope and target plugins are required"
-            )
+            raise ValidationError("invalid_compute_config", "Compute scope and target plugins are required")
         if any(
             not isinstance(name, str)
             or not name.strip()
@@ -102,9 +100,7 @@ class ComputeController:
                 project_path.exists() and journal.path.samefile(project_path)
             )
         except OSError:
-            raise ValidationError(
-                "invalid_compute_config", "Cannot verify journal file identities"
-            ) from None
+            raise ValidationError("invalid_compute_config", "Cannot verify journal file identities") from None
         if shared_file:
             raise ValidationError(
                 "shared_compute_journal", "Job and Project journals require separate database files"
@@ -134,16 +130,12 @@ class ComputeController:
 
     def _plugin(self, key: JobKey | ProjectKey) -> ComputePort:
         if not isinstance(key, (JobKey, ProjectKey)) or key.scope != self.scope:
-            raise ValidationError(
-                "compute_scope_mismatch", "Job does not belong to the configured scope"
-            )
+            raise ValidationError("compute_scope_mismatch", "Job does not belong to the configured scope")
         if key.target_id not in self.plugins:
             raise ValidationError("unknown_compute_target", "Execution target is not configured")
         return self.plugins[key.target_id]
 
-    async def _project_observe(
-        self, handle: ProjectHandle, observed: ProjectSnapshot
-    ) -> ProjectSnapshot:
+    async def _project_observe(self, handle: ProjectHandle, observed: ProjectSnapshot) -> ProjectSnapshot:
         if not isinstance(observed, ProjectSnapshot) or observed.handle != handle:
             raise ConflictError("worker_project_mismatch", "Worker returned another Project identity")
 
@@ -294,6 +286,28 @@ class ComputeController:
         while (handle := await self.lookup_project(_generation(key, len(handles) + 1))) is not None:
             handles.append(handle)
         return handles
+
+    async def execution_settled(self, plan_id: str, project_id: str) -> bool:
+        """Whether every image/generation is terminal, so its usage is final."""
+        for entry in await asyncio.to_thread(self.projects.entries):
+            key = entry.handle.key
+            if key.scope != self.scope or key.plan_id != plan_id:
+                continue
+            if key.project_id == project_id or key.project_id.startswith(project_id + "."):
+                if not (await self.get_project(entry.handle)).state.terminal:
+                    return False
+        return True
+
+    async def execution_usage(self, plan_id: str, project_id: str) -> float:
+        """Active Job seconds of a base Project, its images and every retained generation."""
+        total = 0.0
+        for entry in await asyncio.to_thread(self.projects.entries):
+            key = entry.handle.key
+            if key.scope != self.scope or key.plan_id != plan_id:
+                continue
+            if key.project_id == project_id or key.project_id.startswith(project_id + "."):
+                total += (await self.get_project(entry.handle)).execution_seconds
+        return total
 
     async def _open_plan_projects(self, plan_id: str) -> list[ProjectHandle]:
         entries = await asyncio.to_thread(self.projects.entries)
@@ -456,8 +470,7 @@ class ComputeController:
                 return await self.submit(spec)
             except KhaiError as error:
                 not_dispatched = isinstance(error, (RequestNotSentError, RequestNotAdmittedError)) or (
-                    error.info.retryable
-                    and error.info.details.get("request_admission") == "not_dispatched"
+                    error.info.retryable and error.info.details.get("request_admission") == "not_dispatched"
                 )
                 if not not_dispatched or loop.time() + delay > deadline:
                     raise
@@ -550,9 +563,7 @@ class ComputeController:
         if entry.submission_state is SubmissionState.ACCEPTED:
             return JobAdmission(handle=handle, state=JobAdmissionState.ACCEPTED)
         if entry.submission_state is SubmissionState.REJECTED:
-            return JobAdmission(
-                handle=handle, state=JobAdmissionState.REJECTED, error=entry.snapshot.error
-            )
+            return JobAdmission(handle=handle, state=JobAdmissionState.REJECTED, error=entry.snapshot.error)
         return None
 
     async def lookup(self, key: JobKey, submission_key: str) -> JobHandle | None:
@@ -667,9 +678,7 @@ class ComputeController:
         try:
             size = len(logs.text.encode("utf-8"))
         except UnicodeError:
-            raise ProviderError(
-                "invalid_worker_logs", "Worker returned invalid Unicode log text"
-            ) from None
+            raise ProviderError("invalid_worker_logs", "Worker returned invalid Unicode log text") from None
         if size > max_bytes or len(logs.text.splitlines()) > tail:
             raise ProviderError("worker_log_limit", "Worker exceeded the requested log limit")
         return logs

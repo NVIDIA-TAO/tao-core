@@ -41,6 +41,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -283,6 +284,9 @@ class GearSite:
     sharing: str = SHARE_BY_MOUNTS
     telemetry: TelemetryRecorder | None = None
     credentials: Mapping[str, str] = field(default_factory=dict)
+    execution_budget_seconds: float | None = None
+    execution_budget_group: str | None = None
+    legacy_budget: bool = False
 
     @property
     def providers(self) -> WorkspaceProviders:
@@ -698,7 +702,12 @@ class GearSite:
         """The compute Project of an image's container in the plan Project ``plan_project``:
         ``<project_id>.<image key>``, running ``khai-op idle``."""
         key = replace(plan_project, project_id=f"{plan_project.project_id}.{image_key}")
-        return ProjectSpec(key=key, container=self._container(image_key, IDLE_ARGV))
+        return ProjectSpec(
+            key=key,
+            container=self._container(image_key, IDLE_ARGV),
+            execution_budget_seconds=self.execution_budget_seconds,
+            execution_budget_group=self.execution_budget_group,
+        )
 
     # --- over S3: what the worker gets before a Job
 
@@ -763,7 +772,9 @@ class GearSite:
             stat, known = path.stat(), cached.get(str(path), {})
             if (known.get("size"), known.get("mtime_ns")) != (stat.st_size, stat.st_mtime_ns):
                 known = fresh[str(path)] = {
-                    "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": file_sha256(path)
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "sha256": file_sha256(path),
                 }
             files[path] = (known["sha256"], known["size"])
         if fresh:
@@ -955,6 +966,12 @@ class GearSite:
         the run's cancel, checked meanwhile)."""
         if self.compute.call(lambda controller: self._find(controller, request)) is not None:
             return
+        if self.legacy_budget:
+            raise ConflictError(
+                "execution_budget_upgrade_required",
+                "This saved session predates shared worker budgets; existing Jobs can be reconciled, "
+                "but new work requires a new approved Plan/session using its saved checkpoint",
+            )
         credentials = self._credentials(request)
         site = replace(self, sharing=self._decided(self._worker(), request["plan_id"], request["project_id"]))
         folder = site.folder(request)
@@ -1010,7 +1027,11 @@ class GearSite:
             return self._unconfirmed(request)
         (self.folder(request) / UNCONFIRMED_FILE).unlink(missing_ok=True)
         handle, snapshot_, stopped = found
-        lost = snapshot_.state is ComputeState.UNKNOWN and snapshot_.error is not None and snapshot_.error.code == JOB_LOST
+        lost = (
+            snapshot_.state is ComputeState.UNKNOWN
+            and snapshot_.error is not None
+            and snapshot_.error.code == JOB_LOST
+        )
         if lost or (snapshot_.state is ComputeState.FAILED and stopped == CONTAINER_FAILED):
             # the worker restarted and cannot say how the Job's execution ended, or the Job's container
             # died under it: the Job is lost (not running, not its work's failure)
@@ -1472,7 +1493,12 @@ class GearSessions:
         issues = schema_issues(self.request_schema, job)
         if issues:
             fail(ErrorCode.INVALID_ARGUMENTS, f"Invalid {self.part} session request: {issues[0]}")
-        self._save(job_id, {"job": self.job(job), "state": SessionState.SUBMITTED})
+        request = self.job(job)
+        hours = (request.get("budget") or {}).get("gpu_hours")
+        if hours is not None:
+            request["execution_budget_seconds"] = hours * 3600
+            request["execution_budget_group"] = execution_project_id(request["revision"], Stage.RUN)
+        self._save(job_id, {"job": request, "state": SessionState.SUBMITTED})
         self._drive(job_id)
 
     def _resume(self, job_id: str, record: Mapping[str, Any]) -> None:
@@ -1502,18 +1528,71 @@ class GearSessions:
         record = self._load(job_id)
         if record is None:
             return None
+        if record["state"] == SessionState.AWAITING_DECISION:
+            record = self._recover_answer(job_id, record)
         state = record["state"]
+        seconds = self._usage(record)
         if state in _JOB_STATE:
+            if not self._settled(record):
+                self._site.release(record["job"]["plan_id"], state)
+                return JobStatus(JobState.RUNNING, gpu_seconds=seconds)
+            seconds = self._usage(record)  # stop confirmation may have finalized another interval
             return JobStatus(
                 _JOB_STATE[state],
                 record.get("error"),
-                record.get("gpu_seconds", 0.0),
+                seconds,
                 record.get("error_code"),
                 record.get("error_details"),
             )
         if state != SessionState.AWAITING_DECISION or _past_deadline(record["decision"]):
             self._drive(job_id)  # resume a session no driver of this process advances
-        return JobStatus(JobState.RUNNING)
+        return JobStatus(JobState.RUNNING, gpu_seconds=seconds)
+
+    def _budget_site(self, job: Mapping[str, Any]) -> GearSite:
+        """The immutable allowance saved before the session starts any external work."""
+        if not (job.get("budget") or {}).get("gpu_hours"):
+            return self._site
+        return replace(
+            self._site,
+            execution_budget_seconds=job.get("execution_budget_seconds"),
+            execution_budget_group=job.get("execution_budget_group"),
+            legacy_budget=bool((job.get("budget") or {}).get("gpu_hours"))
+            and "execution_budget_seconds" not in job,
+        )
+
+    def _settled(self, record: Mapping[str, Any]) -> bool:
+        """A session's terminal state waits for its worker stop confirmation."""
+        job = record["job"]
+        if not (job.get("budget") or {}).get("gpu_hours") or self._site.compute is None:
+            return True
+        try:
+            return self._site.compute.call(
+                lambda controller: controller.execution_settled(
+                    job["plan_id"], execution_project_id(job["revision"], Stage.RUN)
+                )
+            )
+        except KhaiError:
+            return False
+
+    def _usage(self, record: Mapping[str, Any]) -> float:
+        """Worker duration across every image/generation, including active and failed Jobs."""
+        saved = float(record.get("gpu_seconds", 0.0))
+        job = record["job"]
+        if (
+            not (job.get("budget") or {}).get("gpu_hours")
+            or self._site.compute is None
+            or "revision" not in job
+        ):
+            return saved
+        project = execution_project_id(job["revision"], Stage.RUN)
+        try:
+            measured = self._site.compute.call(
+                lambda controller: controller.execution_usage(job["plan_id"], project)
+            )
+        except KhaiError:
+            # Preserve known usage while disconnected; the worker still owns the bound.
+            return saved
+        return max(saved, measured)
 
     def progress(self, job_id: str) -> dict[str, Any] | None:
         """Where the session's run is, for a status view: ``state``; before the run exists, its
@@ -1527,6 +1606,8 @@ class GearSessions:
         if record is None:
             return None
         progress: dict[str, Any] = {"state": record["state"]}
+        if record.get("decisions"):
+            progress["decisions"] = list(record["decisions"])
         spec = record.get("spec")
         if spec is None:
             progress["phase"] = _preparation_phase(record)
@@ -1571,7 +1652,7 @@ class GearSessions:
         record = self._load(job_id)
         if record is None:
             return None
-        saved = ("state", "error", "error_code", "error_details", "preparing")
+        saved = ("state", "error", "error_code", "error_details", "preparing", "decisions")
         evidence: dict[str, Any] = {key: record[key] for key in saved if record.get(key) is not None}
         if record.get("spec") is None:
             evidence["phase"] = _preparation_phase(record)
@@ -1659,10 +1740,53 @@ class GearSessions:
         record = self._load(job_id)
         if record is None or record["state"] != SessionState.AWAITING_DECISION:
             return None
-        return record["decision"]
+        record = self._recover_answer(job_id, record)
+        return record["decision"] if record["state"] == SessionState.AWAITING_DECISION else None
+
+    def decision_history(self, job_id: str) -> list[dict[str, Any]]:
+        """Read the durable history, including compatible pre-provenance decision records."""
+        record = self._load(job_id) or {}
+        return self._answer_history(record)
+
+    def _answer_history(self, record: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Merge legacy session receipts with the engine's atomic answer metadata."""
+        history = [dict(item) for item in record.get("decisions", [])]
+        represented = Counter(json.dumps(item, sort_keys=True) for item in history)
+        run = self._run_of(record) if record.get("run_id") else None
+        for state in (run or {}).get("steps", {}).values():
+            for entry in state.get("decision_metadata", []):
+                item = dict(entry["metadata"])
+                key = json.dumps(item, sort_keys=True)
+                if represented[key]:
+                    represented[key] -= 1
+                else:
+                    history.append(item)
+        return history
+
+    def _recover_answer(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
+        """Restore a receipt only when the engine proves it accepted that parked step's answer."""
+        run = self._run_of(record)
+        step = record["decision"]["step"]
+        state = (run or {}).get("steps", {}).get(step, {})
+        entries = state.get("decision_metadata", [])
+        if (
+            state.get("status") == StepState.AWAITING_REVIEW
+            or not entries
+            or entries[-1]["decision"] != state.get("decision")
+            or entries[-1]["metadata"].get("step") != step
+        ):
+            return record
+        record = {**record, "state": SessionState.RUNNING, "decisions": self._answer_history(record)}
+        self._save(job_id, record)
+        return record
 
     def answer_decision(
-        self, job_id: str, step: str, answer: Mapping[str, Any], answered_by: str
+        self,
+        job_id: str,
+        step: str,
+        answer: Mapping[str, Any],
+        answered_by: str,
+        provenance: Mapping[str, Any] | None = None,
     ) -> None:
         """Answer the parked decision of ``step`` and resume the session; ``decision_not_pending``
         when the session is not parked on it (a repeated answer included).
@@ -1678,13 +1802,15 @@ class GearSessions:
                 f"Session {job_id} is not parked on a decision of {step}",
                 {"job_id": job_id, "step": step},
             )
+        answered = {"step": step, "point": record["decision"]["point"], "answered_by": answered_by}
+        if provenance is not None:
+            answered["provenance"] = dict(provenance)
         try:
             self._runner(record["job"], record.get("spec"))[0].runner.answer_decision(
-                record["run_id"], step, answer
+                record["run_id"], step, answer, metadata=answered
             )
         except ValueError as error:
             fail(ErrorCode.INVALID_ARGUMENTS, str(error))
-        answered = {"step": step, "point": record["decision"]["point"], "answered_by": answered_by}
         decisions = [*record.get("decisions", []), answered]
         self._save(job_id, {**record, "state": SessionState.RUNNING, "decisions": decisions})
         self._drive(job_id)
@@ -1725,6 +1851,9 @@ class GearSessions:
                 _LOGGER.exception("gear session %s failed unexpectedly", job_id)
                 message = f"{type(error).__name__}: {error}"
                 record = {**self._load(job_id), "state": SessionState.FAILED, "error": message}
+            if record["state"] in _JOB_STATE:
+                self._site.release(record["job"]["plan_id"], record["state"])
+            record["gpu_seconds"] = self._usage(record)
             self._save(job_id, record)
             log_event(
                 _LOGGER,
@@ -1734,8 +1863,6 @@ class GearSessions:
                 state=record["state"],
                 error_code=record.get("error_code"),
             )
-            if record["state"] in _JOB_STATE:
-                self._site.release(record["job"]["plan_id"], record["state"])
 
     def _run(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
         control = self._cancel_control(job_id)
@@ -1758,7 +1885,9 @@ class GearSessions:
         run = self._run_recovering(job_id, bound, spec, retry_rate_limited)
         record = {**record, "run_id": run["id"]}
         record["gpu_by_step"] = job_usage(providers.work, run["id"])
-        record["gpu_seconds"] = sum(record["gpu_by_step"].values())
+        record["gpu_seconds"] = (
+            self._usage(record) if self._site.compute is not None else sum(record["gpu_by_step"].values())
+        )
         if run["status"] == RunState.AWAITING_REVIEW:
             return {
                 **record,
@@ -1785,7 +1914,7 @@ class GearSessions:
         try:
             checked = self._site.preflight(plan_id, project_id)
             self._save(job_id, {**self._load(job_id), "preflight": checked, "opening": OPENING_CONTAINERS})
-            self._site.open(plan_id, project_id)
+            self._budget_site(job).open(plan_id, project_id)
         finally:
             record = self._load(job_id)
             record.pop("opening", None)
@@ -1839,7 +1968,9 @@ class GearSessions:
                 runner.retry_step(run_id, step)
                 recovered.append(f"{step}: attempt {state['attempt'] + 1} after the VLM rate limit")
         if recovered:
-            log_event(_LOGGER, "gear.run_recovered", gear=self.part, job_id=job_id, run_id=run_id, steps=recovered)
+            log_event(
+                _LOGGER, "gear.run_recovered", gear=self.part, job_id=job_id, run_id=run_id, steps=recovered
+            )
         return bool(recovered)
 
     def _prepared(self, job_id: str, record: dict[str, Any], control: "SessionCancel") -> dict[str, Any]:
@@ -1875,9 +2006,7 @@ class GearSessions:
         the staging Jobs)."""
         raise NotImplementedError
 
-    def finished(
-        self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]
-    ) -> dict[str, Any]:
+    def finished(self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]) -> dict[str, Any]:
         """The session record once its run ended: succeeded with the gear's ``result``, or failed."""
         raise NotImplementedError
 
@@ -1900,7 +2029,7 @@ class GearSessions:
             context.defaults["runner"]["default_run_id"],
             Stage.PLANNING,
         )
-        services = DatasetOperations(self._site.client(providers), scope, control)
+        services = DatasetOperations(self._budget_site(job).client(providers), scope, control)
         staging = StagingContext(context, services, bound.runner.artifacts, self._site.gpus)
         datasets, issues = stage_datasets(staging, job["data"], host.binding.format)
         snapshots, found = check_datasets(staging, datasets) if not issues else ({}, [])
@@ -1928,7 +2057,7 @@ class GearSessions:
         providers = self._site.providers
         methods = (spec or {}).get("methods") or job.get("methods") or {}
         defaults = with_methods(context.defaults, methods)
-        client = self._site.client(providers, defaults)
+        client = self._budget_site(job).client(providers, defaults)
         operations = RevisionOperations(client, job["plan_id"], job["revision"])
         runner = Runner(registry, providers, RunnerOptions(defaults=defaults, operations=operations))
         return BoundRunner(runner, binding), providers
