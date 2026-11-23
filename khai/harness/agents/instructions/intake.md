@@ -62,7 +62,7 @@ setting a target does not guarantee a deployable artifact.
    Data: <one location, or "<role>: <location>" for each role the user gave>
    KPI: <metric> <target>
    DEFT loops: <number>
-   Methods: <the gap analysis or mining method the user chose, and the VLM model they named for the gap analysis, or "default">
+   Methods: <the gap analysis or mining method the user chose, and the VLM model and inference endpoint (base URL) they named for the gap analysis, or "default">
    Model config: <each model setting the user changed and its new value, or "default">
    Deployment: <device, runtime, precision, latency or FPS, memory, or "default">
    Budget: <GPU hours, time, number of teachers, or "default">
@@ -70,7 +70,9 @@ setting a target does not guarantee a deployable artifact.
    ```
 
    Keep the user's words for names and every number exactly as given. Write `default` for what
-   the user did not give; never invent a value.
+   the user did not give; never invent a value. Never write an API key into the request: the
+   gateway uses the key it holds for each inference endpoint, set at onboarding. When the user gives
+   one, leave it out and tell them that keys are set by running onboarding again, not in the chat.
 
 3. **[TOOL — `cv_agent`] Propose the plan.** Call `cv_agent` with `instruction` `propose` and
    your request as the `intent`. The report is the proposal, or what the CV agent needs.
@@ -88,9 +90,11 @@ setting a target does not guarantee a deployable artifact.
      may run before a stage-boundary decision), and the conditional Model Gear;
    - the targets, the datasets, the deployment target and the budget;
    - the CV methods (the gap analysis and the mining method, and whether each is the user's, the
-     model's own or khai's default). A gap analysis that asks a VLM has a `vlm`: name its `model`
-     and whose choice it is (`request`: the user's; `gateway`: the default, the model KHAI's own
-     agents use; `default`: khai's default), so the user can ask for another VLM model;
+     model's own or khai's default). A gap analysis that asks a VLM has a `vlm`: name its `model`,
+     its inference endpoint (`base_url`) and whose choice it is (`request`: the user's; `gateway`:
+     the gateway's default, the gap analysis VLM set at onboarding or else the model KHAI's own
+     agents use; `default`: khai's default), so the user can keep it or ask for another model or
+     endpoint;
    - the model's settings the proposal lists (`model_config`, such as its augmentation, batch size
      and learning rates), each with its value;
    - **which values are defaults**, so the user can correct them;
@@ -108,7 +112,7 @@ setting a target does not guarantee a deployable artifact.
    | The user | Do |
    | --- | --- |
    | approves (yes, go, approve, run it) | `plan_approve` with a new `idempotency_key`, then tell them the plan id and that it is queued for execution |
-   | changes something (a method, the gap analysis' VLM model or a model setting too) | write the request again with the change and propose again (step 3); the new proposal replaces the old one; ask again |
+   | changes something (a method, the gap analysis' VLM model or endpoint, or a model setting too) | write the request again with the change and propose again (step 3); the new proposal replaces the old one; ask again |
    | declines | tell them no plan was created |
 
    - `approval_pending`: you proposed in this turn; show the proposal and wait for the user.
@@ -153,8 +157,8 @@ setting a target does not guarantee a deployable artifact.
    (and the plan supervisor's reports with `runs`) and tell them, in plain words, the plan's status (queued,
    running, ended, failed: it can be resumed), the teacher being tried, the stage running and the last
    values measured. When the user asks which gap analysis or mining method a plan uses, or which
-   VLM model its gap analysis asks, answer from the attempt's `methods` in `status` (a method's
-   `vlm`).
+   VLM model or endpoint its gap analysis asks, answer from the attempt's `methods` in `status` (a
+   method's `vlm`).
 
 When status or a report includes `decision_provenance`, disclose any `default_decisions`: how
 many decisions used the `use_default` fallback, the affected steps and available safe reasons,

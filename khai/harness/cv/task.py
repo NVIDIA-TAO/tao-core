@@ -171,15 +171,16 @@ class _Checked:
 class PlanCompiler:
     """Completes, checks and compiles TaskSpecs into PlanSpecs against the site (``CvContext``).
 
-    ``vlm_check`` (the composition root's: ``model`` -> None, raising a ``KhaiError`` that says why
-    the model cannot be used) checks each VLM model a TaskSpec's methods choose when it is drafted, at
-    the gateway's LLM endpoint; None: drafts check none."""
+    ``vlm_check`` (the composition root's: ``model, base_url`` -> None, raising a ``KhaiError`` that
+    says why the model cannot be used there) checks each VLM model a TaskSpec's methods choose when it
+    is drafted, at the gateway endpoint the method asks, with that endpoint's key; None: drafts check
+    none."""
 
     def __init__(
         self,
         context: CvContext,
         defaults: SiteDefaults | None = None,
-        vlm_check: Callable[[str], None] | None = None,
+        vlm_check: Callable[[str, str], None] | None = None,
     ) -> None:
         self._context = context
         self._defaults = defaults or SiteDefaults()
@@ -302,7 +303,8 @@ class PlanCompiler:
 
     def _check_vlms(self, task: Mapping[str, Any], applied: list[str]) -> None:
         """``invalid_task`` naming each VLM model the task's methods choose (``CvContext.vlm``: the
-        ``request``'s, not the gateway's own) that fails ``vlm_check``, with the check's reason."""
+        ``request``'s, not the gateway's own) that fails ``vlm_check`` at the endpoint it asks, with
+        the check's reason."""
         if self._vlm_check is None:
             return
         issues = []
@@ -311,7 +313,7 @@ class PlanCompiler:
             if vlm is None or vlm["source"] != "request":
                 continue
             try:
-                self._vlm_check(vlm["model"])
+                self._vlm_check(vlm["model"], vlm["base_url"])
             except KhaiError as error:
                 issues.append(f"methods/{module}/params/model: {error.message}")
         if issues:
@@ -356,8 +358,8 @@ class PlanCompiler:
     def _teacher_methods(self, gears: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         """The CV method of each Data Gear module of the teacher of ``gears``: its ``name`` and
         ``source`` (the ``request``, the ``model``'s own or khai's ``default``), and for one that asks a
-        VLM its ``vlm`` (``CvContext.vlm``: the model and whether the ``request``, the ``gateway`` or
-        the ``default`` chose it)."""
+        VLM its ``vlm`` (``CvContext.vlm``: the model, its endpoint and whether the ``request``, the
+        ``gateway`` or the ``default`` chose it)."""
         manifest = self._context.host(gears["model"]["model_id"]).binding.spec.manifest
         requested = gears.get("methods") or {}
         sources = {

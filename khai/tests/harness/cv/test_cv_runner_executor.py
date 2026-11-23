@@ -90,6 +90,52 @@ class RunnerTests(unittest.TestCase):
         self.runner.close()
         self.directory.cleanup()
 
+    def test_each_step_logs_its_start_and_its_end(self):
+        with self.assertLogs("khai.harness.cv.runner.engine.runner", "INFO") as logs:
+            run_id = self.runner.create(self.graph)
+            self.runner.resume(run_id)
+        events = [(record.getMessage(), record.khai_event_fields["step"]) for record in logs.records]
+        self.assertEqual(
+            events,
+            [
+                ("step.started", "first"),
+                ("step.completed", "first"),
+                ("step.started", "second"),
+                ("step.completed", "second"),
+            ],
+        )
+        started, completed = logs.records[0].khai_event_fields, logs.records[1].khai_event_fields
+        self.assertEqual((started["run_id"], started["component"]), (run_id, "increment@1"))
+        self.assertEqual(started["attempt"], completed["attempt"])
+        workspace = Path(started["workspace"])  # <work>/<run>/<step>/<attempt>
+        self.assertEqual((workspace.parent.parent.name, workspace.parent.name), (run_id, "first"))
+        self.assertGreaterEqual(completed["seconds"], 0)
+
+    def test_a_failed_step_logs_its_error_with_secrets_masked(self):
+        def broken(request):
+            raise ValueError("upload refused: api_key=hunter2")
+
+        self.registry.register_function(
+            ComponentDescriptor(id="broken", version="1", kind="checker"),
+            broken,
+            ComponentSchemas(SIMPLE, SIMPLE),
+        )
+        graph = {**self.graph, "steps": [{**self.graph["steps"][0], "component": "broken"}]}
+        run_id = self.runner.create(graph)
+        with (
+            self.assertLogs("khai.harness.cv.runner.engine.runner", "INFO") as logs,
+            self.assertRaises(ValueError),
+        ):
+            self.runner.resume(run_id)
+        (failed,) = [record for record in logs.records if record.getMessage() == "step.failed"]
+        fields = failed.khai_event_fields
+        self.assertEqual(failed.levelname, "WARNING")
+        self.assertEqual(
+            (fields["step"], fields["outcome"], fields["error_code"], fields["tolerated"]),
+            ("first", "failed", "ValueError", False),
+        )
+        self.assertEqual(fields["error"], "upload refused: api_key=[redacted]")
+
     def test_restart_resumes_the_same_saved_graph_without_replay(self):
         run_id = self.runner.create(self.graph)
         run = deft_runner(self.registry, self.root).resume(run_id)

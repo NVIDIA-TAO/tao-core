@@ -65,6 +65,77 @@ ask_model_settings() {
   ask_setting KHAI_LLM_BASE_URL "OpenAI-compatible endpoint (KHAI_LLM_BASE_URL)"
 }
 
+# Empty, or an http(s) URL; the gateway checks it exactly at startup.
+is_endpoint_or_empty() {
+  [ -z "$1" ] || [[ $1 =~ ^https?://[^[:space:]?#@/]+(/[^[:space:]?#]*)?$ ]]
+}
+
+is_nonempty() {
+  [ -n "$1" ]
+}
+
+no_vlm_endpoint() {
+  ANSWERS[KHAI_VLM_BASE_URL]=
+  ANSWERS[KHAI_VLM_MODEL]=
+  ANSWERS[KHAI_VLM_API_KEY]=
+  ANSWERS[KHAI_VLM_ALLOW_HTTP]=false
+}
+
+# The gap analysis' own VLM endpoint, optional (README, Gap analysis VLM): an OpenAI-compatible
+# endpoint that answers the Responses API with images, its model and its key, which may be empty for
+# an endpoint that needs none. Empty (or none, which clears the current one): the gap analysis asks
+# the chat model's endpoint. In the chat a plan can ask either; the key goes with the endpoint. Plain
+# http:// needs a yes, which sets KHAI_VLM_ALLOW_HTTP.
+ask_vlm_settings() {
+  local key url current default question plain=n needs_key=y
+  if [ -z "${ANSWERS[KHAI_LLM_MODEL]}" ]; then
+    no_vlm_endpoint  # without chat no plan is made, so the gap analysis has no endpoint to choose
+    return 0
+  fi
+  current=$(default_for KHAI_VLM_BASE_URL)
+  default=$current
+  while true; do
+    question="Gap analysis VLM endpoint, optional (KHAI_VLM_BASE_URL, empty: the chat model's endpoint)"
+    [ -z "$default" ] || question="Gap analysis VLM endpoint (KHAI_VLM_BASE_URL, none: the chat model's endpoint)"
+    ask url "$question" "$default"
+    [ "$url" != none ] || url=
+    if ! is_endpoint_or_empty "$url"; then
+      warn "$url is not an http(s):// URL without query or credentials"
+      continue
+    fi
+    [[ $url == http://* ]] || break
+    # Plain HTTP once allowed for this same endpoint stays allowed by default.
+    plain=n
+    [ "$url" != "$current" ] || [ "$(default_for KHAI_VLM_ALLOW_HTTP)" != true ] || plain=y
+    confirm "$url is plain HTTP: send the gap analysis' images and key to it unencrypted?" "$plain" && break
+    default=
+  done
+  if [ -z "$url" ]; then
+    no_vlm_endpoint
+    info "The gap analysis asks the chat model's endpoint (KHAI_LLM_BASE_URL)."
+    return 0
+  fi
+  ANSWERS[KHAI_VLM_BASE_URL]=$url
+  if [[ $url == http://* ]]; then
+    ANSWERS[KHAI_VLM_ALLOW_HTTP]=true
+  else
+    ANSWERS[KHAI_VLM_ALLOW_HTTP]=false
+  fi
+  ask_setting KHAI_VLM_MODEL "VLM model name at that endpoint (KHAI_VLM_MODEL)" is_nonempty "a model name"
+  # An endpoint that needed no key before still needs none by default.
+  [ "$url" != "$current" ] || [ -n "$(default_for KHAI_VLM_API_KEY)" ] || needs_key=n
+  if confirm "Does that endpoint need an API key?" "$needs_key"; then
+    ask_secret key "VLM API key (KHAI_VLM_API_KEY)" "$(default_for KHAI_VLM_API_KEY)"
+    ANSWERS[KHAI_VLM_API_KEY]=$key
+    if [ -z "$key" ]; then
+      warn "no KHAI_VLM_API_KEY; the gap analysis asks $url without a key until it is set in .env"
+    fi
+  else
+    ANSWERS[KHAI_VLM_API_KEY]=
+    info "No VLM key: the gap analysis asks $url without one."
+  fi
+}
+
 # The model sources' keys, both optional (README, Model sources): a plan that downloads a teacher from a
 # source that needs a missing key fails with source_key_missing when its gear stage starts.
 ask_model_source_keys() {
@@ -179,6 +250,7 @@ main() {
   ANSWERS[KHAI_DEPLOY_MODE]=$1
 
   ask_model_settings
+  ask_vlm_settings
   ask_model_source_keys
   ask_network_settings
   if [ $# -eq 2 ]; then

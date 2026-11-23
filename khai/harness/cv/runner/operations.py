@@ -34,10 +34,16 @@ client's defaults (``khai.core.cv.resolved``): the worker decides nothing from i
 Every Job runs on a GPU worker through ComputeController, in a container of the gear site
 (``gear_session.GearSite``, over the gateway's injected khai.integrations ``RegisteredCompute``): the
 client never starts a process.
+
+The gateway log shows each Job: the gear site logs its submission (``job.submitted``: the ``khai-op``
+command, its image and its arguments, ``loggable``), the client a re-attached one (``job.reattached``)
+and its end (``job.finished``: its state, time since submission, GPU time and, when it did not succeed,
+its error).
 """
 
 import hashlib
 import json
+import logging
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -63,6 +69,9 @@ from khai.core.cv.vocab import ErrorCode, IdPrefix, Operation, StopCause
 from khai.core.errors import ErrorCategory, ErrorInfo, KhaiError
 from khai.harness.cv.errors import RunCancelled
 from khai.harness.cv.ids import new_id
+from khai.harness.logs import log_event
+
+_LOGGER = logging.getLogger(__name__)
 
 OPERATIONS_DIR = "operations"  # work/<run_id>/operations/<sha256(key)>.json: submission intents
 COMPONENT_OPTION, REQUEST_OPTION = "component", "request"  # PackJob.options of a component Job
@@ -75,12 +84,18 @@ RETRYABLE_JOB_CODES = frozenset({JOB_LOST})
 # A failed Job's error ends with the last lines of its output (its traceback), bounded.
 LOG_TAIL_LINES = 12
 LOG_TAIL_CHARS = 1500
-SECRET = re.compile(
-    r"(?i)((?:api[_-]?key|token|secret|password|authorization)[\"']?\s*[=:]\s*)\S+|bearer\s+\S+"
+SECRET = re.compile(  # an ``Authorization: Bearer <token>`` header loses its token, not just "Bearer"
+    r"(?i)((?:api[_-]?key|token|secret|password|authorization)[\"']?\s*[=:]\s*)(?:bearer\s+)?\S+|bearer\s+\S+"
     r"|sk-[\w-]{8,}|nvapi-[\w-]{8,}|hf_[A-Za-z0-9]{8,}"
 )
 # A URL's query: a signed download URL carries its credentials there (NGC's, Hugging Face's, S3's).
 URL_QUERY = re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]*")
+# A Job's arguments in its log line (``loggable``): a longer string is cut, a longer list keeps its first
+# items and counts the rest, and a nested value still longer as JSON is replaced by its size. Most
+# Jobs' arguments are a few kilobytes; a component Job's inline request can be megabytes.
+LOGGED_STRING_CHARS = 500
+LOGGED_LIST_ITEMS = 10
+LOGGED_VALUE_CHARS = 8000
 
 
 def mask_secrets(text: str) -> str:
@@ -94,6 +109,32 @@ def masked_tail(text: str) -> str:
     (``mask_secrets``)."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     return mask_secrets(" | ".join(lines[-LOG_TAIL_LINES:])[-LOG_TAIL_CHARS:])
+
+
+def loggable(value: Any) -> Any:
+    """A Job's JSON arguments bounded for its log line, each string's secrets masked (``mask_secrets``):
+    a string cut at ``LOGGED_STRING_CHARS``, a list cut to its first ``LOGGED_LIST_ITEMS`` items and a
+    count of the rest, and a nested value still longer than ``LOGGED_VALUE_CHARS`` as JSON replaced by
+    its size. A mapping at the top keeps every key. The Job's ``job.json`` keeps the whole value."""
+    return _bounded(value, nested=False)
+
+
+def _bounded(value: Any, nested: bool = True) -> Any:
+    if isinstance(value, str):
+        value = mask_secrets(value)
+        if len(value) <= LOGGED_STRING_CHARS:
+            return value
+        return f"{value[:LOGGED_STRING_CHARS]}…<{len(value)} chars>"
+    if isinstance(value, Mapping):
+        bounded: Any = {str(key): _bounded(item) for key, item in value.items()}
+    elif isinstance(value, (list, tuple)):
+        bounded = [_bounded(item) for item in value[:LOGGED_LIST_ITEMS]]
+        if len(value) > LOGGED_LIST_ITEMS:
+            bounded.append(f"<{len(value) - LOGGED_LIST_ITEMS} more items>")
+    else:
+        return value
+    size = len(json.dumps(bounded, default=str))
+    return bounded if not nested or size <= LOGGED_VALUE_CHARS else f"<{size} chars>"
 
 
 class OperationFailed(KhaiError):
@@ -222,13 +263,49 @@ class OperationClient:
             submission.control.check_cancelled()  # a cancelled run submits no new Job
         self._handle(request, staged, submission.control)
         record = json.loads(_key_file(self.work, request).read_text())
-        status = self._wait(request, submission.control, job.timeout_s, record.get("submitted_at"))
+        try:
+            status = self._wait(request, submission.control, job.timeout_s, record.get("submitted_at"))
+        except KhaiError as stopped:  # a timeout or a run cancel, or a stop the worker did not confirm
+            state = "cancelled" if isinstance(stopped, RunCancelled) else "failed"
+            self._log_end(request, record, state, stopped)
+            raise
         self._record_usage(request, status)
         if status.state is JobState.CANCELLED:
-            raise RunCancelled(StopCause.CANCEL_REQUESTED.value, f"Job {job_id(request)} was cancelled")
+            cancelled = RunCancelled(StopCause.CANCEL_REQUESTED.value, f"Job {job_id(request)} was cancelled")
+            self._log_end(request, record, status.state.value, cancelled)
+            raise cancelled
         if status.state is not JobState.SUCCEEDED:
-            raise self._failed(request, status)
+            error = self._failed(request, status)
+            self._log_end(request, record, status.state.value, error, status.gpu_seconds)
+            raise error
+        self._log_end(request, record, status.state.value, gpu_seconds=status.gpu_seconds)
         return self._collect(request)
+
+    def _log_end(
+        self,
+        request: Mapping[str, Any],
+        record: Mapping[str, Any],
+        state: str,
+        error: KhaiError | None = None,
+        gpu_seconds: float | None = None,
+    ) -> None:
+        """Log the Job's end (``job.finished``): its state, the seconds since it was submitted, its GPU
+        seconds and, when it did not succeed, its error (secrets masked). Its folder is in its
+        ``job.submitted`` line."""
+        submitted = record.get("submitted_at")
+        log_event(
+            _LOGGER,
+            "job.finished",
+            level=logging.INFO if error is None else logging.WARNING,
+            job_id=job_id(request),
+            step=request["step_id"],
+            operation=request["operation"],
+            state=state,
+            seconds=round(time.time() - submitted, 1) if submitted is not None else None,
+            gpu_seconds=gpu_seconds,
+            error_code=error.code if error is not None else None,
+            error=mask_secrets(error.info.message) if error is not None else None,
+        )
 
     def _attempt(self, submission: Submission, job: Job) -> tuple[dict[str, Any], dict[str, Path]]:
         """The request to run. A planning Job whose earlier attempt ended without succeeding runs
@@ -315,6 +392,13 @@ class OperationClient:
         """
         path = _key_file(self.work, request)
         if path.is_file() and self.compute.status(request) is not None:
+            log_event(
+                _LOGGER,
+                "job.reattached",
+                job_id=job_id(request),
+                step=request["step_id"],
+                operation=request["operation"],
+            )
             return
         atomic_json(
             path,

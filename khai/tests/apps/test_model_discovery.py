@@ -237,10 +237,10 @@ def test_the_vlm_check_asks_the_gateways_endpoint_with_its_key_and_remembers_a_m
     clock = Clock()
     check = vlm_check(settings(api_key_env_var="CUSTOM_MODEL_KEY", timeout_seconds=7), clock)
     with patch(CHECK, new_callable=AsyncMock) as probe:
-        check("user-vlm")
-        check("user-vlm")  # remembered: no second request
+        check("user-vlm", "https://models.example/v1")
+        check("user-vlm", "https://models.example/v1/")  # remembered: no second request
         clock.now += VLM_CHECK_PASSED_SECONDS
-        check("user-vlm")  # remembered no longer
+        check("user-vlm", "https://models.example/v1")  # remembered no longer
     assert probe.await_count == 2
     sent = probe.await_args.args[0]
     assert sent == ModelDiscoveryConfig(
@@ -258,7 +258,39 @@ def test_a_vlm_model_that_fails_its_check_raises_the_failure_and_is_checked_agai
     with patch(CHECK, new_callable=AsyncMock, side_effect=failure) as probe, caplog.at_level(logging.WARNING):
         for _ in range(2):
             with pytest.raises(CapabilityError) as caught:
-                check("x")
+                check("x", "https://models.example/v1")
             assert caught.value is failure
     assert probe.await_count == 2
     assert "vlm_model_not_found" in caplog.text
+
+
+VLM_ENDPOINT = {"vlm_base_url": "http://10.0.0.5:8000/v1", "vlm_model": "qwen3-vl", "vlm_allow_http": True}
+
+
+@pytest.mark.parametrize(("key_set", "key"), [(True, "KHAI_VLM_API_KEY"), (False, None)])
+def test_the_vlm_check_sends_each_gateway_endpoint_its_own_key(key_set, key):
+    """The gap analysis' VLM endpoint is asked with KHAI_VLM_API_KEY, or with no key when that is empty;
+    the chat model's endpoint with the LLM's key. A model is remembered per endpoint."""
+    check = vlm_check(settings(**VLM_ENDPOINT, vlm_api_key_set=key_set), Clock())
+    with patch(CHECK, new_callable=AsyncMock) as probe:
+        check("qwen3-vl", "http://10.0.0.5:8000/v1/")
+        check("same-model", "http://10.0.0.5:8000/v1")
+        check("same-model", "https://models.example/v1")
+    sent = [call.args[0] for call in probe.await_args_list]
+    assert [(config.model_name, config.base_url, config.api_key_env_var, config.allow_http) for config in sent] == [
+        ("qwen3-vl", "http://10.0.0.5:8000/v1", key, True),
+        ("same-model", "http://10.0.0.5:8000/v1", key, True),
+        ("same-model", "https://models.example/v1", "KHAI_LLM_API_KEY", False),
+    ]
+
+
+def test_the_vlm_check_fails_at_once_on_an_endpoint_the_gateway_has_no_key_for():
+    check = vlm_check(settings(**VLM_ENDPOINT, vlm_api_key_set=True), Clock())
+    with patch(CHECK, new_callable=AsyncMock) as probe, pytest.raises(CapabilityError) as refused:
+        check("qwen3-vl", "http://10.0.0.9:8000/v1")
+    assert probe.await_count == 0  # nothing is sent there, no key above all
+    assert refused.value.code == "vlm_endpoint_unknown"
+    message = refused.value.info.message
+    assert "unknown inference endpoint http://10.0.0.9:8000/v1" in message
+    assert "http://10.0.0.5:8000/v1 and https://models.example/v1" in message
+    assert "run onboarding again" in message

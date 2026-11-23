@@ -108,6 +108,7 @@ from khai.harness.cv.runner.operations import (
     RevisionOperations,
     job_id,
     job_usage,
+    loggable,
     masked_tail,
 )
 from khai.harness.cv.runner.run_spec import revision_run_id, run_key, run_revision
@@ -116,7 +117,7 @@ from khai.harness.cv.runner.workflows import round_of
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import merged, schema_issues
 from khai.harness.cv.stores import ContainerPaths
-from khai.harness.logs import log_event
+from khai.harness.logs import bind, log_event
 
 if TYPE_CHECKING:
     from khai.harness.cv.loop.session import GearExecution
@@ -239,7 +240,8 @@ class GearSite:
     Jobs can use (None: not configured); ``model_store``: the site's injected models store;
     ``sharing``: how the worker gets the site's files (``open`` decides); ``credentials``: the
     secrets the gateway gives the worker for a Job, by the environment variable that holds each,
-    with the endpoint (base URL) each may be sent to: the gateway's LLM API key.
+    with the endpoint (base URL) each may be sent to: the API keys of the gateway's LLM and of its gap
+    analysis' VLM (none for a VLM endpoint whose key is empty: its Jobs ask it without one).
 
     A Job whose method params name one of ``credentials`` as their ``api_key_env``
     (``gap_analysis.astra_attribute``) declares it (``ContainerSpec.credentials``): the worker asks
@@ -404,13 +406,15 @@ class GearSite:
                 " runs there and run its setup again",
                 {"worker_id": worker.worker_id, "images": images},
             ) from None
+        images = dict(sorted(self.execution.images.items()))  # image key -> its pinned reference
         log_event(
             _LOGGER,
             "gear.containers_opened",
             plan_id=plan_id,
             project_id=project_id,
             worker_id=worker.worker_id,
-            images=sorted(self.execution.images),
+            images=images,
+            digests={key: reference.rsplit("@", 1)[1] for key, reference in images.items()},
             sharing=site.sharing,
         )
         return site
@@ -1000,11 +1004,38 @@ class GearSite:
                 poll_seconds=timings.poll_seconds,
             )
 
+        unconfirmed = False
         try:
             self.compute.call(start, timings.project_ready_seconds + timings.submit_seconds + CALL_SECONDS)
         except ConflictError as error:  # the worker went away while the Job was sent: ``status`` decides
             if error.code != "job_submission_unknown":
                 raise
+            unconfirmed = True
+        site._log_submitted(request, argv, folder, unconfirmed)
+
+    def _log_submitted(
+        self, request: Mapping[str, Any], argv: tuple[str, ...], folder: Path, unconfirmed: bool
+    ) -> None:
+        """Log the Job just sent (``job.submitted``): its step, the ``khai-op`` command it runs, the
+        pinned image and digest it runs in, its folder (``job.json``, ``inputs``, ``outputs``), how many
+        input files it reads and its arguments (``loggable``: bounded, secrets masked; the whole
+        ``payload`` is its ``job.json``'s)."""
+        image = self.execution.images[self.execution.key_for(request["operation"])]
+        log_event(
+            _LOGGER,
+            "job.submitted",
+            job_id=folder.name,
+            step=request["step_id"],
+            stage=request["stage"],
+            operation=request["operation"],
+            command=" ".join(argv[argv.index(ENTRYPOINT):]),
+            image=image,
+            digest=image.rsplit("@", 1)[1],
+            folder=str(folder),
+            inputs=len(request.get("inputs") or ()),
+            arguments=loggable(request["payload"]),
+            unconfirmed=unconfirmed or None,
+        )
 
     def status(self, request: Mapping[str, Any]) -> JobStatus | None:
         """The Job's state; ``None`` when the controller never accepted it."""
@@ -1836,7 +1867,10 @@ class GearSessions:
                 return
             record = self._load(job_id)
             try:
-                record = self._run(job_id, record)
+                # Every line the session's steps and Jobs log names its gear and plan: this thread
+                # carries none of the executor's bound ids.
+                with bind(gear=self.part, plan_id=record["job"].get("plan_id")):
+                    record = self._run(job_id, record)
             except (KhaiError, ValueError, OSError, RuntimeError) as error:  # RecoveryRequired too
                 if not isinstance(error, KhaiError):  # where a plain error came from is not in its text
                     _LOGGER.warning("gear session %s failed", job_id, exc_info=True)

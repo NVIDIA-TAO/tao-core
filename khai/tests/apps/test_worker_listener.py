@@ -166,15 +166,61 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
             application.config.cv.llm_endpoint,
             {"model": "vision-model", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_TEST_LLM_KEY"},
         )
+        self.assertIsNone(application.config.cv.vlm_endpoint)
+        self.assertEqual(application.config.cv.credentials, {"KHAI_TEST_LLM_KEY": "https://llm.example/v1"})
         # A VLM model a plan's request chooses is checked at that same endpoint when it is drafted.
         check = mock.AsyncMock()
         with mock.patch("khai.integrations.llm.discovery.check_responses_model", check):
-            application.config.cv.vlm_check("user-vlm")
+            application.config.cv.vlm_check("user-vlm", "https://llm.example/v1")
         (sent,), _ = check.call_args
         self.assertEqual(
             (sent.model_name, sent.base_url, sent.api_key_env_var),
             ("user-vlm", "https://llm.example/v1", "KHAI_TEST_LLM_KEY"),
         )
+
+    def test_with_a_gap_analysis_vlm_the_listener_gives_its_key_too_unless_it_is_empty(self):
+        for key_set in (True, False):
+            with self.subTest(key_set=key_set):
+                llm = LLMSettings(
+                    model_name="chat-model",
+                    max_context_tokens=8000,
+                    max_output_tokens=256,
+                    base_url="https://llm.example/v1",
+                    api_key_env_var="KHAI_TEST_LLM_KEY",
+                    vlm_base_url="http://10.0.0.5:8000/v1",
+                    vlm_model="qwen3-vl",
+                    vlm_api_key_set=key_set,
+                    vlm_allow_http=True,
+                )
+                config = dataclasses.replace(
+                    make_config(self.directory),
+                    worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+                    llm=llm,
+                    cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory),
+                )
+                with mock.patch(
+                    "khai.integrations.llm.discovery.discover_model_limits",
+                    new_callable=mock.AsyncMock,
+                    return_value=DiscoveredModelLimits(),
+                ):
+                    application = asyncio.run(ApplicationFactory(config).open())
+                served = {"KHAI_TEST_LLM_KEY": "https://llm.example/v1"}
+                if key_set:  # an empty key is never given out: its Jobs ask the endpoint without one
+                    served["KHAI_VLM_API_KEY"] = "http://10.0.0.5:8000/v1"
+                self.assertEqual(application.worker_listener.credentials, frozenset(served))
+                self.assertEqual(application.config.cv.credentials, served)
+                self.assertEqual(
+                    application.config.cv.vlm_endpoint,
+                    {"model": "qwen3-vl", "base_url": "http://10.0.0.5:8000/v1", "api_key_env": "KHAI_VLM_API_KEY"},
+                )
+                check = mock.AsyncMock()
+                with mock.patch("khai.integrations.llm.discovery.check_responses_model", check):
+                    application.config.cv.vlm_check("qwen3-vl", "http://10.0.0.5:8000/v1")
+                (sent,), _ = check.call_args
+                self.assertEqual(
+                    (sent.base_url, sent.api_key_env_var, sent.allow_http),
+                    ("http://10.0.0.5:8000/v1", "KHAI_VLM_API_KEY" if key_set else None, True),
+                )
 
 
 class FakeListener:
