@@ -98,15 +98,21 @@ then constructs the provider with resolved capabilities. The existing synchronou
 
 `llm/discovery.py` also exposes async `check_responses_model(ModelDiscoveryConfig)`,
 the CV planner's check of a VLM model a plan's request chooses for the Astra gap
-analysis, at the gateway's endpoint with its key (the application's `vlm_check`).
+analysis, at the gateway endpoint the plan asks with that endpoint's key (the
+application's `vlm_check`: the gap analysis' own VLM endpoint, `KHAI_VLM_*`, or the
+chat model's).
 
+- A config without a credential reference (`api_key_env_var=None`, an endpoint that
+  needs no key: an empty `KHAI_VLM_API_KEY`) sends both requests without an
+  `Authorization` header; a refusal then says that no key was sent.
 - Send the bounded `GET {base_url}/models` and require the exact model ID; an
   unsupported catalog (HTTP 404/405/501) skips this step. A missing ID fails with
   `vlm_model_not_found` and up to three listed IDs like it (`close_matches`: those
   that end in `/<the given name>` first, then the most similar).
 - Then send one `POST {base_url}/responses` shaped like the gap analysis' own
   request: one user message with a text and an image (`PROBE_IMAGE`, a 32x32 gray
-  PNG), `max_output_tokens` 16 (`PROBE_OUTPUT_TOKENS`). Any 2xx Responses API answer
+  PNG, with `detail: "auto"`: the API reference requires it, and a vLLM build refuses
+  an image without it), `max_output_tokens` 16 (`PROBE_OUTPUT_TOKENS`). Any 2xx Responses API answer
   passes, an incomplete one (the cap reached) included; the answer is not read.
   This is the only request in the module that sends a completion.
 - Failures name the endpoint and the model, never the key, the endpoint's own words

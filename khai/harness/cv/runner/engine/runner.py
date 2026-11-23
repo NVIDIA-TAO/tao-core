@@ -7,9 +7,13 @@ A graph is configuration, not code: a list of steps naming registered components
 references to earlier outputs (``output_of``), and optional stop conditions (``graph``). Every step
 result is content-addressed and receipted, so a restarted host resumes without silently replaying
 uncertain work.
+
+Each step's start and end is a log line too (``step.started``, ``step.completed``, ``step.failed``,
+``step.awaiting_decision``, ``step.cancelled``), beside the run's own events.
 """
 
 import json
+import logging
 import math
 import shutil
 import time
@@ -49,6 +53,10 @@ from khai.harness.cv.runner.engine.graph import (
     round_of,
 )
 from khai.harness.cv.runner.gears.common.decisions.parking import check_answer, parked
+from khai.harness.cv.runner.operations import mask_secrets
+from khai.harness.logs import log_event
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class RunBusy(RuntimeError):
@@ -580,12 +588,29 @@ class Runner:
         )
         run.update(status=RunState.RUNNING, reason=None)
         self.runs.save(run, {"event": EngineEvent.STEP_STARTED, "step": key, "attempt": state["attempt"]})
+        log_event(
+            _LOGGER,
+            "step.started",
+            run_id=run["id"],
+            step=key,
+            attempt=state["attempt"],
+            component=f"{step['component']}@{step['version']}",
+            workspace=str(self._workspace(run, key)),
+        )
         try:
             current.results[key] = self._invoke(current, step, request)
         except DecisionRequired as error:
             return self._park(run, key, error)
         except RunCancelled as error:
             state.update(status=StepState.CANCELLED, finished_at=time.time())
+            log_event(
+                _LOGGER,
+                "step.cancelled",
+                run_id=run["id"],
+                step=key,
+                attempt=state["attempt"],
+                reason=error.code,
+            )
             return self._cancelled(run, error, step=key)
         except BaseException as error:
             if not self._fail(run, key, error):
@@ -631,6 +656,14 @@ class Runner:
             duration_seconds=time.time() - state["started_at"],
         )
         self.runs.save(run, {"event": EngineEvent.STEP_COMPLETED, "step": key})
+        log_event(
+            _LOGGER,
+            "step.completed",
+            run_id=run["id"],
+            step=key,
+            attempt=state["attempt"],
+            seconds=round(state["duration_seconds"], 1),
+        )
         return result
 
     def _park(self, run: dict[str, Any], key: str, error: DecisionRequired) -> dict[str, Any]:
@@ -661,6 +694,14 @@ class Runner:
                 "decision_deadline": deadline,
                 **request,
             },
+        )
+        log_event(
+            _LOGGER,
+            "step.awaiting_decision",
+            run_id=run["id"],
+            step=key,
+            attempt=state["attempt"],
+            question=request["question"],
         )
         return run
 
@@ -718,7 +759,20 @@ class Runner:
                 "retryable": bool(getattr(error, "retryable", False)),
             },
         )
-        if self._tolerated(run, key, error):
+        tolerated = self._tolerated(run, key, error)
+        log_event(
+            _LOGGER,
+            "step.failed",
+            level=logging.WARNING,
+            run_id=run["id"],
+            step=key,
+            attempt=state["attempt"],
+            outcome=state["status"],  # failed, or uncertain for an interruption
+            error_code=state["error_detail"]["error_code"] or state["error_detail"]["code"],
+            error=mask_secrets(state["error_detail"]["message"]),
+            tolerated=tolerated,  # a failed round the run goes on from
+        )
+        if tolerated:
             return True
         run.update(status=RunState.NEEDS_RECOVERY, reason=f"Step {key}: {state['error']}")
         self.runs.save(run, {"event": EngineEvent.STEP_FAILED, "step": key, "error": state["error"]})

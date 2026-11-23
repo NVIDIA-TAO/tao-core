@@ -917,8 +917,10 @@ def test_status_shows_the_cv_methods_each_attempts_data_gear_runs_with(harness):
     methods = {"gap_analysis": {"name": "astra_attribute", "params": {}}, "mining": {"name": "knn_embedding"}}
     service._store.update_step(replace(step, job={"request": {"data_gear": {"methods": methods}}}))
 
-    # Astra asks a VLM: the CV defaults' own here (no gateway endpoint), the request's when it names one.
-    vlm = {"model": service._ports.context.defaults["methods"]["gap_analysis"]["astra_attribute"]["model"]}
+    # Astra asks a VLM: the CV defaults' own here (no gateway endpoint), the request's when it names one;
+    # the user sees the endpoint it is asked at too.
+    shipped = service._ports.context.defaults["methods"]["gap_analysis"]["astra_attribute"]
+    vlm = {"model": shipped["model"], "base_url": shipped["base_url"]}
     assert service.status(plan_id)["attempts"][0]["methods"] == {
         "gap_analysis": {**methods["gap_analysis"], "vlm": {**vlm, "source": "default"}},
         "mining": methods["mining"],
@@ -926,7 +928,7 @@ def test_status_shows_the_cv_methods_each_attempts_data_gear_runs_with(harness):
     methods["gap_analysis"]["params"] = {"model": "user-vlm"}
     service._store.update_step(replace(step, job={"request": {"data_gear": {"methods": methods}}}))
     shown = service.status(plan_id)["attempts"][0]["methods"]["gap_analysis"]
-    assert shown["vlm"] == {"model": "user-vlm", "source": "request"}
+    assert shown["vlm"] == {"model": "user-vlm", "base_url": shipped["base_url"], "source": "request"}
 
 
 def plan_record(harness, plan_id):

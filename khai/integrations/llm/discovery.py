@@ -12,6 +12,9 @@ interprets a context window as an independent output limit.
 ``check_responses_model`` checks a VLM model the CV planner is asked to use: the catalog lists it,
 and it answers one small request shaped like the Astra gap analysis' own (a text and an image
 through the Responses API). It is the only call here that sends a completion.
+
+A config without a credential reference (``api_key_env_var`` None) is for an endpoint that needs no
+key: its requests carry no ``Authorization`` header.
 """
 
 from __future__ import annotations
@@ -34,6 +37,8 @@ if TYPE_CHECKING:
 # The check's request: what the Astra gap analysis sends its VLM, cut to its shape (one user message
 # with a text and an image, through the Responses API), with a 32x32 gray PNG and the API's smallest
 # output cap. Its answer is not read: an answer at all shows the endpoint, the model and the key work.
+# The image names its ``detail`` ("auto", the API's default), which the API reference requires and
+# some OpenAI-compatible servers enforce: a vLLM build refuses an image without it (HTTP 400).
 PROBE_IMAGE = (
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR42u3NQQEAAAQEMCS/"
     "6Erw2wqsk9SnqWcCgUAgEAgEAoHgygK+PQHAs0oJIwAAAABJRU5ErkJggg=="
@@ -44,21 +49,25 @@ _CLOSE_MATCHES = 3
 
 @dataclass(frozen=True, kw_only=True)
 class ModelDiscoveryConfig:
-    """Use the same model, endpoint and credential reference as generation."""
+    """Use the same model, endpoint and credential reference as generation. ``api_key_env_var`` None:
+    the endpoint needs no key, and no ``Authorization`` header is sent."""
 
     model_name: str
     base_url: str
-    api_key_env_var: str
+    api_key_env_var: str | None
     timeout_seconds: float
     max_response_bytes: int
     allow_http: bool = False
 
     def __post_init__(self) -> None:
-        for name in ("model_name", "base_url", "api_key_env_var"):
+        for name in ("model_name", "base_url"):
             value = getattr(self, name)
             if type(value) is not str or not value.strip():
                 raise ValidationError("invalid_discovery_config", f"{name} must be non-empty text")
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.api_key_env_var) is None:
+        if self.api_key_env_var is not None and (
+            type(self.api_key_env_var) is not str
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.api_key_env_var) is None
+        ):
             raise ValidationError(
                 "invalid_discovery_config", "Credential reference must name an environment variable"
             )
@@ -158,13 +167,13 @@ async def check_responses_model(
     config: ModelDiscoveryConfig, client: httpx.AsyncClient | None = None
 ) -> None:
     """Check that the endpoint serves ``config.model_name`` the request the Astra gap analysis sends
-    its VLM, with the configured key: ``GET base_url/models`` lists the model (an endpoint without a
-    catalog, 404/405/501, skips this), then one ``POST base_url/responses`` with a text and an image
-    (``PROBE_IMAGE``, at most ``PROBE_OUTPUT_TOKENS`` output tokens) is answered as the Responses API
-    answers.
+    its VLM, with the configured key (none without a credential reference): ``GET base_url/models``
+    lists the model (an endpoint without a catalog, 404/405/501, skips this), then one
+    ``POST base_url/responses`` with a text and an image (``PROBE_IMAGE``, at most
+    ``PROBE_OUTPUT_TOKENS`` output tokens) is answered as the Responses API answers.
 
     Each failure names the endpoint and the model, never the key or the endpoint's own words:
-    ``credential_unavailable`` (no key to send), ``vlm_credential_refused`` (401/403),
+    ``credential_unavailable`` (the key's variable is unset), ``vlm_credential_refused`` (401/403),
     ``vlm_model_not_found`` (not in the catalog; ``details.close_matches``: up to three listed
     models like it), ``vlm_responses_unavailable`` (``/responses`` answers 404 or not as the Responses
     API, or either path redirects: redirects are not followed), ``vlm_request_refused`` (another 4xx:
@@ -204,7 +213,7 @@ async def check_responses_model(
     raise failure
 
 
-async def _check(client: httpx.AsyncClient, config: ModelDiscoveryConfig, credential: str) -> None:
+async def _check(client: httpx.AsyncClient, config: ModelDiscoveryConfig, credential: str | None) -> None:
     """The model in the catalog, then its answer to the probe request (``check_responses_model``)."""
     where, model = config.base_url.rstrip("/"), config.model_name
     listed, failure = None, None
@@ -232,7 +241,7 @@ async def _check(client: httpx.AsyncClient, config: ModelDiscoveryConfig, creden
         "POST",
         where + "/responses",
         json=_probe(model),
-        headers={"Authorization": "Bearer " + credential, "Accept": "application/json"},
+        headers=_headers(credential),
         timeout=config.timeout_seconds,
         follow_redirects=False,
     ) as response:
@@ -260,7 +269,7 @@ def _probe(model: str) -> dict[str, Any]:
     """The check's request body: the shape of the Astra gap analysis' request to its VLM."""
     content = [
         {"type": "input_text", "text": "Is this image gray? Answer yes or no."},
-        {"type": "input_image", "image_url": PROBE_IMAGE},
+        {"type": "input_image", "image_url": PROBE_IMAGE, "detail": "auto"},
     ]
     message = {"role": "user", "content": content}
     return {"model": model, "max_output_tokens": PROBE_OUTPUT_TOKENS, "input": [message]}
@@ -270,11 +279,12 @@ def _check_failure(config: ModelDiscoveryConfig, status: int, path: str) -> Khai
     """The check's failure for an HTTP ``status`` from ``path`` (``/models`` or ``/responses``)."""
     where, model, details = config.base_url.rstrip("/"), config.model_name, {"status_code": status}
     if status in (401, 403):
-        return ProviderError(
-            "vlm_credential_refused",
-            f"{where} refused the gateway's key ({config.api_key_env_var}): HTTP {status}",
-            details,
+        sent = (
+            f"the gateway's key ({config.api_key_env_var})"
+            if config.api_key_env_var is not None
+            else "a request without a key (the endpoint's key is empty)"
         )
+        return ProviderError("vlm_credential_refused", f"{where} refused {sent}: HTTP {status}", details)
     if status in (408, 429) or status >= 500:
         return ProviderError(
             "vlm_check_unavailable",
@@ -317,9 +327,11 @@ def _close_matches(model: str, names: list[str]) -> list[str]:
     return list(dict.fromkeys(prefixed + similar))[:_CLOSE_MATCHES]
 
 
-def _credential(config: ModelDiscoveryConfig) -> str:
-    """The key in ``config.api_key_env_var``; ``credential_unavailable`` when it is unset or not a
-    header value."""
+def _credential(config: ModelDiscoveryConfig) -> str | None:
+    """The key in ``config.api_key_env_var`` (None without a credential reference: no key is sent);
+    ``credential_unavailable`` when it is unset or not a header value."""
+    if config.api_key_env_var is None:
+        return None
     credential = os.environ.get(config.api_key_env_var)
     if (
         not credential
@@ -331,6 +343,14 @@ def _credential(config: ModelDiscoveryConfig) -> str:
     ):
         raise ProviderError("credential_unavailable", "Configured provider credential is unavailable")
     return credential
+
+
+def _headers(credential: str | None) -> dict[str, str]:
+    """A request's headers: JSON, with the key as a bearer token when there is one."""
+    headers = {"Accept": "application/json"}
+    if credential is not None:
+        headers["Authorization"] = "Bearer " + credential
+    return headers
 
 
 def _httpx() -> Any:
@@ -348,20 +368,20 @@ def _httpx() -> Any:
 
 
 async def _fetch(
-    client: httpx.AsyncClient, config: ModelDiscoveryConfig, credential: str
+    client: httpx.AsyncClient, config: ModelDiscoveryConfig, credential: str | None
 ) -> DiscoveredModelLimits:
     content = await _catalog(client, config, credential)
     return DiscoveredModelLimits() if content is None else _decode(content, config.model_name)
 
 
 async def _catalog(
-    client: httpx.AsyncClient, config: ModelDiscoveryConfig, credential: str
+    client: httpx.AsyncClient, config: ModelDiscoveryConfig, credential: str | None
 ) -> bytearray | None:
     """``GET base_url/models``'s body; None when the endpoint has no catalog (404/405/501)."""
     async with client.stream(
         "GET",
         config.base_url.rstrip("/") + "/models",
-        headers={"Authorization": "Bearer " + credential, "Accept": "application/json"},
+        headers=_headers(credential),
         timeout=config.timeout_seconds,
         follow_redirects=False,
     ) as response:

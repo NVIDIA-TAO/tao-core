@@ -640,6 +640,8 @@ def test_the_vlm_check_finds_the_model_listed_then_sends_it_the_gap_analysis_req
     assert message["role"] == "user"
     assert [part["type"] for part in message["content"]] == ["input_text", "input_image"]
     assert message["content"][1]["image_url"] == PROBE_IMAGE
+    # The API reference requires the image's detail, and a vLLM build refuses an image without it.
+    assert message["content"][1]["detail"] == "auto"
 
 
 def test_a_model_the_catalog_does_not_list_is_refused_with_close_matches_and_never_asked(config) -> None:
@@ -732,3 +734,26 @@ def test_the_vlm_check_needs_the_key_before_it_sends_anything(config, monkeypatc
     requests = []
     assert _check_failure(config, _vlm_endpoint(requests)).code == "credential_unavailable"
     assert requests == []
+
+
+def test_an_endpoint_that_needs_no_key_is_checked_without_one(config, monkeypatch) -> None:
+    """No credential reference: neither request carries an Authorization header, and a refusal says
+    that no key was sent."""
+    monkeypatch.delenv("KHAI_TEST_DISCOVERY_KEY")
+    local = "http://vlm.example.invalid:8000/v1"
+    keyless = replace(config, api_key_env_var=None, base_url=local, allow_http=True)
+    requests = []
+    _check(keyless, _vlm_endpoint(requests))
+    assert [request.method for request in requests] == ["GET", "POST"]
+    assert all("Authorization" not in request.headers for request in requests)
+
+    refused = _check_failure(keyless, _vlm_endpoint([], catalog=(401, {})))
+    assert refused.code == "vlm_credential_refused"
+    assert "refused a request without a key" in refused.message
+
+
+@pytest.mark.parametrize("name", ["", "1BAD", "has space", 3])
+def test_a_credential_reference_names_an_environment_variable_or_is_none(config, name) -> None:
+    with pytest.raises(ValidationError) as refused:
+        replace(config, api_key_env_var=name)
+    assert refused.value.code == "invalid_discovery_config"

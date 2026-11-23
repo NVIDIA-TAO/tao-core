@@ -271,9 +271,9 @@ class PlanOnTheRunnerTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
-    def load_site(self, path, llm_endpoint=None, load=session.load_site):
+    def load_site(self, path, llm_endpoint=None, vlm_endpoint=None, load=session.load_site):
         """The site file's context with the fake pack's binding as its catalog."""
-        context = load(path, llm_endpoint)
+        context = load(path, llm_endpoint, vlm_endpoint)
         bindings = BindingCatalog(context.models, [self.binding], defaults=context.defaults)
         return replace(context, bindings=bindings)
 

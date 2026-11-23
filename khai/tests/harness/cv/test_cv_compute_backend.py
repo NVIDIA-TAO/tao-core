@@ -537,6 +537,32 @@ class SubmissionTests(ComputeBackendTestCase):
         projects = self.controller.projects.values()
         self.assertTrue(all(not project.spec.container.credentials for project in projects))
 
+    def test_each_gateway_endpoint_key_goes_only_to_the_jobs_that_ask_that_endpoint(self):
+        """With the gap analysis' own VLM endpoint, a Job gets the key of the endpoint its method asks;
+        a VLM endpoint whose key is empty is not among the credentials, and its Jobs get none."""
+        vlm = {"model": "qwen3-vl", "base_url": "http://vlm.local:8000/v1", "api_key_env": "KHAI_VLM_API_KEY"}
+        llm = {"model": "gpt", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
+        both = {"KHAI_LLM_API_KEY": "https://llm.example/v1", "KHAI_VLM_API_KEY": "http://vlm.local:8000/v1"}
+        cases = [
+            (both, vlm, "d", ("KHAI_VLM_API_KEY",)),
+            (both, llm, "e", ("KHAI_LLM_API_KEY",)),
+            ({"KHAI_LLM_API_KEY": "https://llm.example/v1"}, vlm, "f", ()),  # the VLM's key is empty
+        ]
+        for credentials, params, key, expected in cases:
+            site = replace(self.site, credentials=credentials)
+            job = request("analyze", key=key * 64, methods={"gap_analysis": astra_method(params)})
+            site.submit(job)
+            submitted = {found.spec.submission_key: found.spec for found in self.controller.jobs.values()}
+            self.assertEqual(submitted[job_id(job)].container.credentials, expected)
+        # The LLM's key never goes to the VLM endpoint, nor the VLM's to the LLM's.
+        swapped = replace(self.site, credentials=both)
+        swaps = ({**vlm, "api_key_env": "KHAI_LLM_API_KEY"}, {**llm, "api_key_env": "KHAI_VLM_API_KEY"})
+        for params in swaps:
+            mixed = request("analyze", key="9" * 64, methods={"gap_analysis": astra_method(params)})
+            with self.assertRaises(ValidationError) as raised:
+                swapped.submit(mixed)
+            self.assertEqual(raised.exception.code, "credential_endpoint_mismatch")
+
     def test_a_job_that_would_send_the_gateways_key_elsewhere_is_refused_before_it_is_submitted(self):
         site = replace(self.site, credentials={"KHAI_LLM_API_KEY": "https://llm.example/v1"})
         astra = {"model": "vlm", "base_url": "https://other.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
@@ -742,6 +768,16 @@ class OpenTests(ComputeBackendTestCase):
             self.assertEqual((len(token.read_text()), token.stat().st_mode & 0o777), (64, 0o644))
         self.site.submit(request())
         self.assertEqual(len(self.controller.projects), 2)  # the Job ran in an open container
+
+    def test_opening_logs_the_pinned_reference_and_digest_of_each_image(self):
+        with self.assertLogs("khai.harness.cv.gear_session", "INFO") as logs:
+            self.site.open("plan-a", "r1")
+        (opened,) = [record for record in logs.records if record.getMessage() == "gear.containers_opened"]
+        fields = opened.khai_event_fields
+        self.assertEqual(fields["images"], {"data_services": DATA_SERVICES, "pytorch": PYTORCH})
+        self.assertEqual(
+            fields["digests"], {"data_services": "sha256:" + "b" * 64, "pytorch": "sha256:" + "a" * 64}
+        )
 
     def test_opening_again_keeps_the_containers_and_the_decided_mode_until_the_worker_restarts(self):
         self.site.open("plan-a", "r1")
@@ -1309,6 +1345,41 @@ class OperationClientTests(ComputeBackendTestCase):
         with self.assertRaises(OperationFailed) as raised:
             self.client.run(self.submission, Job(PAYLOAD))
         self.assertIn("Traceback: boom", raised.exception.info.message)
+
+    def test_a_jobs_submission_and_end_are_logged_with_its_command_image_and_arguments(self):
+        bundle = self.workspace.artifacts.put_json({"rows": 3})
+        request_, _ = self.client.request(self.submission, Job(PAYLOAD, (bundle,)))
+        with self.assertLogs("khai.harness.cv", "INFO") as logs:
+            self.client.run(self.submission, Job(PAYLOAD, (bundle,)))
+        events = {record.getMessage(): record for record in logs.records}
+        submitted, finished = events["job.submitted"].khai_event_fields, events["job.finished"]
+        name = job_id(request_)
+        self.assertEqual(
+            (submitted["job_id"], submitted["step"], submitted["operation"]),
+            (name, "planning.probe", "probe"),
+        )
+        self.assertEqual((submitted["image"], submitted["digest"]), (DATA_SERVICES, "sha256:" + "b" * 64))
+        self.assertTrue(submitted["command"].startswith("khai-op run --job "), submitted["command"])
+        self.assertIn(f"/{name}/job.json", submitted["command"])
+        self.assertEqual(submitted["folder"], str(self.directory / "compute" / "jobs" / name))
+        self.assertEqual((submitted["inputs"], submitted["arguments"]["options"]), (1, PAYLOAD["options"]))
+        self.assertEqual(finished.levelname, "INFO")
+        fields = finished.khai_event_fields
+        self.assertEqual(
+            (fields["job_id"], fields["state"], fields["gpu_seconds"]), (name, "succeeded", 12.5)
+        )
+        self.assertNotIn("error", fields)
+
+    def test_a_failed_jobs_end_is_logged_as_a_warning_with_its_error(self):
+        self.controller.outcome = "fail"
+        with (
+            self.assertLogs("khai.harness.cv.runner.operations", "INFO") as logs,
+            self.assertRaises(OperationFailed),
+        ):
+            self.client.run(self.submission, Job(PAYLOAD))
+        (finished,) = [record for record in logs.records if record.getMessage() == "job.finished"]
+        self.assertEqual((finished.levelname, finished.khai_event_fields["state"]), ("WARNING", "failed"))
+        self.assertIn("Traceback: boom", finished.khai_event_fields["error"])
 
 
 if __name__ == "__main__":

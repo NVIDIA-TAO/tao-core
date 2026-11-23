@@ -14,7 +14,8 @@ Bound ids follow the work into ``asyncio`` tasks, ``asyncio.to_thread`` and
 scheduler's automatic chat turn carries its plan's ids). A plan reaches the plan executor as data
 through the scheduler's round, so the executor binds the plan's ids itself.
 
-Records never carry prompts, tool arguments, tool results or keys.
+Records never carry prompts, tool arguments, tool results or keys. The CV service logs an approved
+plan's record and each Job's arguments (bounded), with secret-looking text masked.
 """
 
 import json

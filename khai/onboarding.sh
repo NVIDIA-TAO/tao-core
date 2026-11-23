@@ -244,6 +244,13 @@ print_next_steps() {
   info "Working folder: $work_dir (see README, Working folder)."
   info "Model keys:  NGC_API_KEY $(setting_state NGC_API_KEY), HF_TOKEN $(setting_state HF_TOKEN); a plan" \
     "that needs a missing one fails with source_key_missing (README, Model sources)."
+  if [ -n "${SETTINGS[KHAI_VLM_BASE_URL]:-}" ]; then
+    info "Gap analysis VLM: ${SETTINGS[KHAI_VLM_MODEL]:-} at ${SETTINGS[KHAI_VLM_BASE_URL]}, KHAI_VLM_API_KEY" \
+      "$(setting_state KHAI_VLM_API_KEY); a plan can ask it or the chat model's endpoint (README, Gap analysis VLM)."
+    if [ "$DEPLOY_MODE" = openshell ]; then
+      info "             The sandbox policy must allow that endpoint first (see README)."
+    fi
+  fi
   if [ "$LOCAL_WORKER" = y ]; then
     info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
   else

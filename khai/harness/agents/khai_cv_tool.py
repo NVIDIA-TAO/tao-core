@@ -138,8 +138,8 @@ INTAKE_ROLE = KhaiCvRole(
         " finished evaluation's `metrics`), `plan` for its revisions, `runs` for the plan"
         " supervisor's reports. Each of its `attempts` has the `methods` its Data Gear runs with"
         " (`gap_analysis`, `mining`: each one's `name` and, for one that asks a VLM, its `vlm`: the"
-        " `model` and whose choice it is); answer which method or VLM model a plan uses from them"
-        " (empty: its Data Gear has not started).\n"
+        " `model`, its endpoint `base_url` and whose choice it is); answer which method, VLM model or"
+        " endpoint a plan uses from them (empty: its Data Gear has not started).\n"
         "- You never change a plan yourself. When the user wants to change or stop one, post it"
         " for the plan supervisor with `plan_command`: the `plan_id`, `kind` (`change` or `stop`),"
         " the `text` in your words and a new `idempotency_key`.\n"
@@ -170,11 +170,15 @@ class KhaiCvToolSettings:
     supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
     ``model_store`` are the composition root's injected providers, not settings. ``llm_endpoint`` is the
     gateway's own LLM endpoint as the params a method that calls one takes (``model``, ``base_url``,
-    ``api_key_env``; ``cv.context.ENDPOINT_PARAMS``): those methods default to it, and their gear
-    Jobs get its API key as a credential. None: they keep the CV defaults' endpoint. ``vlm_check`` is
-    the composition root's check of a VLM model a request chooses at that endpoint (``model`` -> None,
-    raising the failure), which a draft runs (``PlanCompiler``); None: no check. ``log_dir``
-    (absolute) is the gateway's log folder, which ``diagnose`` and ``search_logs`` read; None: no log.
+    ``api_key_env``; ``cv.context.ENDPOINT_PARAMS``), and ``vlm_endpoint`` the gap analysis' own VLM
+    endpoint (onboarding's KHAI_VLM_*), the same way: those methods default to the VLM endpoint, else
+    to the LLM's, and a request may ask either (``CvContext.endpoints``). None for both: they keep the
+    CV defaults' endpoint. ``credentials`` are the API keys the gateway gives their gear Jobs, by the
+    variable holding each, with the base URL each may be sent to (``GearSite.credentials``).
+    ``vlm_check`` is the composition root's check of a VLM model a request chooses at one of those
+    endpoints (``model, base_url`` -> None, raising the failure), which a draft runs
+    (``PlanCompiler``); None: no check. ``log_dir`` (absolute) is the gateway's log folder, which
+    ``diagnose`` and ``search_logs`` read; None: no log.
     """
 
     config_path: Path
@@ -190,7 +194,9 @@ class KhaiCvToolSettings:
     model_store: Any = field(default=None, compare=False, repr=False)
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
     llm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
-    vlm_check: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
+    vlm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
+    credentials: Mapping[str, str] = field(default_factory=dict, compare=False)
+    vlm_check: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         for name in ("work_dir", "log_dir"):
@@ -316,6 +322,8 @@ async def run_action_async(
         "base": settings.work_dir,
         "telemetry": settings.telemetry,
         "llm_endpoint": settings.llm_endpoint,
+        "vlm_endpoint": settings.vlm_endpoint,
+        "credentials": settings.credentials,
         "vlm_check": settings.vlm_check,
         "log_dir": settings.log_dir,
     }
