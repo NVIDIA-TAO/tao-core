@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """A plan's run record (``report.json``) and the report printed from it (``report.md``).
 
-One record per plan, rebuilt from the loop store each time a gear stage ends (``record_state``
-``running``) and when the plan ends (``final``). Every number is copied from the plan's records (the
-Data Gear rounds, the judged targets, the budget, the delivered model card) or computed here by a fixed
+One record per plan, rebuilt from the loop and gear-session records each time a gear stage ends
+(``record_state`` ``running``) and when the plan ends (``final``). Every number is copied from the
+plan's records (Data Gear rounds, judged targets, budget, delivered model card) or computed here by a fixed
 rule; the plan supervisor's own words appear only as its labelled ``planner_note``. The stop case,
 each root cause's status and the next steps come from the rules in ``VOCABULARY``, never from a model.
 ``check`` refuses a record that contradicts itself; ``render`` prints ``report.md`` from the record
@@ -16,6 +16,8 @@ planning-model tokens per plan, and a root cause status outside the model.
 
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+from khai.harness.agents.decision_provenance import disclosure, summarize
 
 SCHEMA_VERSION = "khai.run-record.v0.1"
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -174,6 +176,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             "how": f"ask KHAI to resume {plan['plan_id']}" if plan["status"] == "failed" else None,
         },
         "provenance": {
+            "decision_provenance": plan.get("decision_provenance", summarize([])),
             "teachers": [attempt["teacher"] for attempt in plan["attempts"]],
             "checkpoint_source": (plan.get("delivered") or {}).get("source"),
         },
@@ -243,6 +246,8 @@ def render(record: Mapping[str, Any]) -> str:
         f"- **Model to use:** {_model_text(final)}",
         f"- **Main caveat:** {header['main_caveat']}",
     ]
+    if notice := disclosure(record.get("provenance", {}).get("decision_provenance", {})):
+        lines.append(f"- **Decision fallbacks:** {notice}")
     actions = record["next_actions"]
     shown = "; ".join(f"{a['what']} ({a['who']})" for a in actions[:FIRST_SCREEN_ACTIONS])
     more = len(actions) - FIRST_SCREEN_ACTIONS

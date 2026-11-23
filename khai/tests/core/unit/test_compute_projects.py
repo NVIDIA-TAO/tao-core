@@ -174,6 +174,7 @@ def test_project_digest_is_canonical_and_preserves_startup_settings(spec):
     second = replace(spec, container=replace(spec.container, environment={"A": "first", "Z": "cuối"}))
     handle = project_handle(first)
     payload = first.to_dict()
+    del payload["execution_budget_group"]  # Preserve pre-group request identities.
     del payload["container"]["data_dir_mount"]  # Left out while unset.
     del payload["container"]["credentials"]  # Left out while empty.
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
@@ -452,3 +453,21 @@ def test_active_project_snapshot_cannot_claim_committed_stop_reason(snapshot, st
     with pytest.raises(ValidationError) as error:
         replace(snapshot, state=state, container_id=container, stop_reason="requested")
     assert error.value.code == "invalid_stop_reason"
+
+
+def test_budget_group_is_optional_immutable_and_shared_in_the_wire_contract(spec):
+    legacy = spec.to_dict()
+    del legacy["execution_budget_group"]
+    assert ProjectSpec.from_dict(legacy) == spec
+    grouped = replace(spec, execution_budget_seconds=3600, execution_budget_group="revision-1")
+    assert ProjectSpec.from_dict(grouped.to_dict()) == grouped
+    assert project_handle(grouped) != project_handle(replace(grouped, execution_budget_group="revision-2"))
+    assert project_handle(grouped) != project_handle(replace(grouped, execution_budget_seconds=7200))
+
+
+@pytest.mark.parametrize("group", ["", " ", "group\x00suffix", 1, True])
+def test_budget_group_requires_valid_identity_and_a_finite_allowance(spec, group):
+    with pytest.raises(ValidationError):
+        replace(spec, execution_budget_seconds=3600, execution_budget_group=group)
+    with pytest.raises(ValidationError):
+        replace(spec, execution_budget_group="revision-1")

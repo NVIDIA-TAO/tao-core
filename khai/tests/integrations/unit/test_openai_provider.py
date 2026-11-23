@@ -122,6 +122,7 @@ def test_explicit_binding_roles_settings_and_unknown_usage(config, model_request
     assert payload["max_completion_tokens"] == 256
     assert payload["reasoning_effort"] == "low"
     assert payload["stream"] is False
+    assert "n" not in payload  # redundant optional fields can be rejected by compatible endpoints
     assert turn.finish_reason is FinishReason.END_TURN
     assert turn.effective_model.name == "reported-resolved-model"
     assert turn.effective_model.endpoint_ref is None
@@ -132,9 +133,7 @@ def test_explicit_binding_roles_settings_and_unknown_usage(config, model_request
 def test_tools_and_structured_failure_are_preserved(config, model_request) -> None:
     captured = []
     call = ToolCall(call_id="call-previous", name="lookup", arguments={"value": 1})
-    result = ToolResult.failed(
-        call.call_id, ToolFailure(kind=ToolFailureKind.NOT_ALLOWED, message="Denied")
-    )
+    result = ToolResult.failed(call.call_id, ToolFailure(kind=ToolFailureKind.NOT_ALLOWED, message="Denied"))
     schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
     configured_request = replace(
         model_request,
@@ -144,9 +143,7 @@ def test_tools_and_structured_failure_are_preserved(config, model_request) -> No
             Message.from_tool_result(result),
         ),
         tools=(
-            ToolDefinition(
-                name="lookup", version="1", description="Lookup", input_schema={"type": "object"}
-            ),
+            ToolDefinition(name="lookup", version="1", description="Lookup", input_schema={"type": "object"}),
         ),
         response_schema=schema,
     )
@@ -205,9 +202,7 @@ def test_malformed_tool_arguments_remain_correlated(config, model_request, argum
 
 
 def test_partial_tool_call_is_never_executable_even_when_json_parses(config, model_request) -> None:
-    response = _completion(
-        {"role": "assistant", "tool_calls": [_tool_call("{}")], "content": None}, "length"
-    )
+    response = _completion({"role": "assistant", "tool_calls": [_tool_call("{}")], "content": None}, "length")
     turn = asyncio.run(_generate(config, model_request, response))
     assert turn.provider_finish_reason == "length"
     assert turn.tool_calls[0].parse_error == "incomplete_arguments"
@@ -279,9 +274,7 @@ def test_http_errors_are_redacted_and_never_retried(config, model_request, case)
         )
 
     async def run():
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), follow_redirects=True
-        ) as client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle), follow_redirects=True) as client:
             await OpenAICompatibleProvider(config, client).generate(model_request)
 
     with pytest.raises(ProviderError) as failure:
@@ -364,9 +357,7 @@ def test_bound_continuation_is_rejected_before_dispatch(config, model_request) -
 
 def test_unsupported_role_or_model_does_not_dispatch(config, model_request) -> None:
     provider = OpenAICompatibleProvider(
-        replace(
-            config, capabilities=replace(config.capabilities, supported_roles=frozenset({Role.USER}))
-        )
+        replace(config, capabilities=replace(config.capabilities, supported_roles=frozenset({Role.USER})))
     )
     with pytest.raises(CapabilityError) as failure:
         asyncio.run(provider.generate(model_request))
@@ -539,9 +530,7 @@ def test_429_semantic_codes_preserve_safe_retry_distinction(config, model_reques
     async def run():
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(
-                lambda _: httpx.Response(
-                    429, json={"error": {"code": code, "message": "private user data"}}
-                )
+                lambda _: httpx.Response(429, json={"error": {"code": code, "message": "private user data"}})
             )
         ) as client:
             await OpenAICompatibleProvider(config, client).generate(model_request)
@@ -563,9 +552,7 @@ def test_429_semantic_codes_preserve_safe_retry_distinction(config, model_reques
         ({"code": "private-url-or-key", "message": "private"}, None),
     ],
 )
-def test_error_code_allowlist_never_echoes_arbitrary_server_values(
-    config, model_request, error, expected
-):
+def test_error_code_allowlist_never_echoes_arbitrary_server_values(config, model_request, error, expected):
     async def run():
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _: httpx.Response(400, json={"error": error}))
@@ -769,17 +756,20 @@ def test_turn_usage_accumulates_actual_provider_attempts_with_partial_usage(conf
     )
     first = _completion()
     first["usage"] = {
-        "prompt_tokens": 12, "completion_tokens": 7,
+        "prompt_tokens": 12,
+        "completion_tokens": 7,
         "prompt_tokens_details": {"cached_tokens": 3},
         "completion_tokens_details": {"reasoning_tokens": 2},
     }
     third = _completion()
     third["usage"] = {"prompt_tokens": 4}
-    responses = iter([
-        httpx.Response(200, json=first),
-        httpx.Response(429, text="provider error body"),
-        httpx.Response(200, json=third),
-    ])
+    responses = iter(
+        [
+            httpx.Response(200, json=first),
+            httpx.Response(429, text="provider error body"),
+            httpx.Response(200, json=third),
+        ]
+    )
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(responses))) as client:
@@ -798,3 +788,24 @@ def test_turn_usage_accumulates_actual_provider_attempts_with_partial_usage(conf
     assert values["llm_calls_missing_input_tokens"] == 1
     assert values["llm_calls_missing_output_tokens"] == 2
     assert not complete and recorder.failed_events == 0
+
+
+@pytest.mark.parametrize("value", ["PRIVATE_KEY", {"body": "PRIVATE_PROMPT"}, ["n"]])
+def test_rejection_metadata_only_keeps_known_parameter_and_type(config, model_request, value):
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    400,
+                    json={
+                        "error": {"type": value, "param": value, "message": "PRIVATE_PROMPT PRIVATE_KEY"},
+                    },
+                )
+            )
+        ) as client:
+            await OpenAICompatibleProvider(config, client).generate(model_request)
+
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(run())
+    assert "provider_parameter" not in caught.value.detail and "provider_type" not in caught.value.detail
+    assert "PRIVATE_" not in repr(caught.value.info.to_dict())

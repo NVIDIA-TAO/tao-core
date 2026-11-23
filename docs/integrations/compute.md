@@ -228,7 +228,7 @@ Framework-managed fields—image, command, mounts, GPU/resource selection, conta
 
 ### Project execution-time budget
 
-`ProjectSpec.execution_budget_seconds` optionally limits cumulative GPU Job execution time. `ProjectSnapshot.execution_seconds` reports usage; `accounting_uncertain` identifies incomplete timing evidence and `stop_reason` records a stop decision.
+`ProjectSpec.execution_budget_seconds` optionally limits cumulative GPU Job execution time. A non-null `execution_budget_group` makes the allowance shared by all image Projects and recovery generations within the same scope, target and Plan. Worker admission and the watchdog use the durable aggregate, including closed Projects; all active members are fenced before stop effects, and exhausted groups cannot admit new Projects or Jobs. `ProjectSnapshot.execution_seconds` reports usage; `accounting_uncertain` identifies incomplete timing evidence and `stop_reason` records a stop decision.
 
 - A 10-minute Job using two GPUs consumes **10 minutes**, not 20 GPU-minutes.
 - Count wall time while a GPU Job executes, including CPU/I/O waits within that Job. Exclude CPU-only Jobs, image pulling, container startup and idle gaps between Jobs.

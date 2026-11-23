@@ -76,7 +76,9 @@ class RendererTests(unittest.TestCase):
     def test_errors_go_to_the_error_stream(self):
         renderer, out, err = plain()
         renderer.error("provider_timeout", "Model request timed out")
-        self.assertEqual((out.getvalue(), err.getvalue()), ("", "error [provider_timeout]: Model request timed out\n"))
+        self.assertEqual(
+            (out.getvalue(), err.getvalue()), ("", "error [provider_timeout]: Model request timed out\n")
+        )
 
     def test_the_redrawn_prompt_keeps_new_typing_but_not_the_line_already_sent(self):
         renderer = Renderer(Terminal(), io.StringIO(), color=True)
@@ -90,7 +92,9 @@ class RendererTests(unittest.TestCase):
     def test_the_prompt_is_open_only_while_a_line_is_read(self):
         renderer, _, _ = plain()
         seen = []
-        with mock.patch("builtins.input", side_effect=lambda prompt: seen.append(renderer.prompt_open) or "hi"):
+        with mock.patch(
+            "builtins.input", side_effect=lambda prompt: seen.append(renderer.prompt_open) or "hi"
+        ):
             self.assertEqual(renderer.read_line(), "hi")
         self.assertEqual((seen, renderer.prompt_open), ([True], False))
 
@@ -146,8 +150,9 @@ class LiveStatusTests(unittest.TestCase):
     def written(self, renderer, act, typed="stop it"):
         renderer.out.seek(0)
         renderer.out.truncate()
-        with mock.patch("khai.apps.cli.render._typed", return_value=typed), mock.patch(
-            "shutil.get_terminal_size", return_value=os.terminal_size((100, 30))
+        with (
+            mock.patch("khai.apps.cli.render._typed", return_value=typed),
+            mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((100, 30))),
         ):
             act()
         return renderer.out.getvalue()
@@ -169,7 +174,9 @@ class LiveStatusTests(unittest.TestCase):
     def test_a_status_that_changes_height_is_cleared_with_the_prompt_and_both_shown_again(self):
         renderer = self.renderer()
         self.written(renderer, lambda: renderer.set_live([PLAN]))
-        grown = self.written(renderer, lambda: renderer.set_live([PLAN, {"plan_id": "plan-9b1c", "status": "queued"}]))
+        grown = self.written(
+            renderer, lambda: renderer.set_live([PLAN, {"plan_id": "plan-9b1c", "status": "queued"}])
+        )
         self.assertTrue(grown.startswith("\r\033[2A\033[J"))
         self.assertEqual(grown.count("\n"), 3)
         gone = self.written(renderer, lambda: renderer.set_live([]))
@@ -183,12 +190,15 @@ class LiveStatusTests(unittest.TestCase):
     def test_the_sent_line_takes_the_status_away(self):
         renderer = Renderer(Terminal(), io.StringIO(), color=True)
         renderer.set_live([PLAN])  # polled while a turn ran: shown when the prompt opens
-        with mock.patch("builtins.input", return_value="stop it"), mock.patch(
-            "shutil.get_terminal_size", return_value=os.terminal_size((100, 30))
+        with (
+            mock.patch("builtins.input", return_value="stop it"),
+            mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((100, 30))),
         ):
             self.assertEqual(renderer.read_line(), "stop it")
         out = renderer.out.getvalue()
-        self.assertTrue(out.endswith("\033[3A\r\033[J\033[1;36myou>\033[0m stop it\n"))  # status and prompt rewritten
+        self.assertTrue(
+            out.endswith("\033[3A\r\033[J\033[1;36myou>\033[0m stop it\n")
+        )  # status and prompt rewritten
         self.assertIn("Plan plan-7f3a", out)
 
     def test_without_colour_there_is_no_live_status(self):
@@ -289,3 +299,24 @@ class ChatViewTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_required_disclosures_wrap_in_the_actual_terminal_instead_of_being_cut():
+    import re
+
+    renderer = Renderer(Terminal(), io.StringIO(), color=True)
+    renderer._live = [
+        {
+            "plan_id": "p",
+            "status": "queued",
+            "execution_disclosure": "Up to 5 rounds; early stop may occur. Configured budget; worker enforcement unverified. Deployment is conditional.",
+            "decision_disclosure": "Decision provenance: 4 deterministic defaults. routing1 provider_timeout; routing2 provider_timeout; routing3 provider_timeout; routing4 provider_timeout.",
+        }
+    ]
+    with mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((48, 24))):
+        lines = renderer._live_lines()
+    plain_lines = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines]
+    assert all(len(line) <= 47 for line in plain_lines)
+    text = " ".join(line.strip() for line in plain_lines)
+    assert "worker enforcement unverified" in text and "Deployment is conditional." in text
+    assert all(f"routing{number}" in text for number in range(1, 5))
