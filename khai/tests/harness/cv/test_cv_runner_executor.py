@@ -361,7 +361,11 @@ class RuntimeControlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             # Not the parked step
             second.answer_decision(key, "first", {"schema_version": 1, "value": 42})
-        second.answer_decision(key, "second", {"schema_version": 1, "value": 42})
+        metadata = {"schema_version": 1, "source": "default", "reason": "provider_timeout"}
+        second.answer_decision(key, "second", {"schema_version": 1, "value": 42}, metadata=metadata)
+        restarted = deft_runner(self.registry, self.root)
+        state = restarted.status(key)["steps"]["second"]
+        self.assertEqual(state["decision_metadata"], [{"decision": state["decision"], "metadata": metadata}])
         self.assertEqual(second.resume(key)["status"], "succeeded")
         self.assertEqual(second.result(key, "second")["value"], 42)
         self.assertEqual(self.calls, [1])

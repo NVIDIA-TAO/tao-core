@@ -87,9 +87,7 @@ class PlanExecutor:
         """Start thread 3 and its event loop."""
         self._host, self._chat_loop = host, chat_loop
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(
-            target=self._loop.run_forever, name="khai-plan-executor", daemon=True
-        )
+        self._thread = threading.Thread(target=self._loop.run_forever, name="khai-plan-executor", daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float) -> None:
@@ -200,6 +198,8 @@ class PlanExecutor:
             "answer": outcome.result,
             "answered_by": outcome.answered_by.value,
         }
+        if outcome.provenance is not None:
+            answer["provenance"] = dict(outcome.provenance)
         await self._call(self._backend.answer_decision, owner, plan_id, answer)
         log_event(
             _LOGGER,
@@ -297,9 +297,7 @@ class PlanExecutor:
         """Store the run's private history on the chat thread; a failure is only logged."""
         if self._host is None or self._chat_loop is None:
             return
-        future = asyncio.run_coroutine_threadsafe(
-            self._host.store_agent_run(owner, run), self._chat_loop
-        )
+        future = asyncio.run_coroutine_threadsafe(self._host.store_agent_run(owner, run), self._chat_loop)
         try:
             await asyncio.wrap_future(future)
         except KhaiError as error:

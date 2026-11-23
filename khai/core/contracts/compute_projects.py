@@ -43,6 +43,9 @@ class ProjectSpec(WireRecord):
     Jobs execute their own argv/env/workdir against this prepared container.
     execution_budget_seconds bounds cumulative GPU Job duration across Runs,
     excluding between-Job idle time and without multiplying by GPU count.
+    execution_budget_group optionally shares that allowance across every Project
+    and generation with the same scope, target, Plan and group. Group members
+    must declare the same allowance; closed Projects retain their usage.
     The startup container declares no credentials: only a Job's operation gets
     secrets (``ContainerSpec.credentials``).
     """
@@ -50,12 +53,17 @@ class ProjectSpec(WireRecord):
     key: ProjectKey
     container: ContainerSpec
     execution_budget_seconds: float | None = None
+    execution_budget_group: str | None = None
 
     def _validate(self) -> None:
         if self.execution_budget_seconds is not None and (
             not isfinite(self.execution_budget_seconds) or self.execution_budget_seconds <= 0
         ):
             raise ValidationError("invalid_project_budget", "Execution budget must be positive and finite")
+        if self.execution_budget_group is not None:
+            require_non_empty("execution_budget_group", self.execution_budget_group)
+            if "\x00" in self.execution_budget_group or self.execution_budget_seconds is None:
+                raise ValidationError("invalid_project_budget", "A budget group needs a finite budget")
         if self.container.credentials:
             raise ValidationError(
                 "invalid_project_credentials", "A Project's startup container declares no credentials"
@@ -170,6 +178,8 @@ def project_handle(spec: ProjectSpec) -> ProjectHandle:
     if not isinstance(spec, ProjectSpec):
         raise ValidationError("invalid_project_spec", "Expected a validated ProjectSpec")
     canonical = spec.to_dict()
+    if canonical.get("execution_budget_group") is None:
+        canonical.pop("execution_budget_group", None)  # preserve pre-group Project identities
     canonical["container"] = canonical_container(canonical["container"])
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return ProjectHandle(key=spec.key, request_digest=hashlib.sha256(encoded.encode("utf-8")).hexdigest())

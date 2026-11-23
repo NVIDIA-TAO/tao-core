@@ -25,6 +25,7 @@ from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.cv.loop.records import CommandKind
 from khai.harness.cv.loop.service import DEFAULT_LOG_LINES, MAX_LOG_LINES, REPORT_EVENTS, CvService
 from khai.harness.cv.loop.session import SessionConfig, service_session
+from khai.harness.cv.task_schema import draft_input_schema
 from khai.harness.logs import elapsed_ms, log_event
 
 DEFAULT_RUNS = 5
@@ -67,6 +68,7 @@ class Param:
     required: bool = True
     choices: tuple[str, ...] = ()
     internal: bool = False
+    schema: Callable[[], Mapping[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -100,7 +102,14 @@ ACTIONS: dict[str, Action] = {
     ),
     "task-draft": Action(
         "Fill defaults and validate a TaskSpec; return it with its summary and digest.",
-        (Param("task", "The TaskSpec, a CV request (may be partial)", Kind.JSON),),
+        (
+            Param(
+                "task",
+                "Partial TaskSpec; use catalog.planning for defaults and missing fields",
+                Kind.JSON,
+                schema=draft_input_schema,
+            ),
+        ),
         lambda service, v: service.draft_task(v["task"]),
         False,
     ),
@@ -240,7 +249,11 @@ ACTIONS: dict[str, Action] = {
         " plan executor).",
         (
             PLAN,
-            Param("decision", "{step, answer, answered_by: agent | default}", Kind.JSON),
+            Param(
+                "decision",
+                "{step, answer, answered_by: agent | default, provenance?: versioned source/model/reason}",
+                Kind.JSON,
+            ),
             IDEMPOTENCY_KEY,
         ),
         lambda service, v: service.answer_decision(v["idempotency_key"], v["plan_id"], v["decision"]),

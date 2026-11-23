@@ -92,8 +92,7 @@ def test_the_executor_only_advances_a_plan_that_has_nothing_to_decide(tmp_path, 
     supervisor = FakeSupervisor()
 
     assert (
-        asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "p", "owner": OWNER}))
-        is False
+        asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "p", "owner": OWNER})) is False
     )
     assert supervisor.tasks == []
 
@@ -349,8 +348,7 @@ def test_a_failed_plans_raw_error_follows_its_text_for_the_user(tmp_path, chat_l
     _scheduler(tmp_path, actions, FakeExecutor(), host, chat_loop).step()
     ((_, text),) = host.turns
     assert text == (
-        "[automatic] Plan p1 has failed: its worker did not pass the preflight check.\n\n"
-        f"Raw error:\n{RAW}"
+        f"[automatic] Plan p1 has failed: its worker did not pass the preflight check.\n\nRaw error:\n{RAW}"
     )
     assert actions.calls[-1][1:] == ("reported", {"plan_id": "p1", "event": "ended"})
 
@@ -396,9 +394,7 @@ def test_a_pending_plan_command_wakes_the_plan_supervisor_before_any_decision(tm
     )
     supervisor = FakeSupervisor()
 
-    ended = asyncio.run(
-        _executor(tmp_path, actions, supervisor).step({"plan_id": "plan-1", "owner": OWNER})
-    )
+    ended = asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "plan-1", "owner": OWNER}))
 
     assert ended is False
     assert supervisor.inputs == [
@@ -476,3 +472,19 @@ def test_the_user_is_told_what_the_plan_supervisor_did_about_a_plan_command(tmp_
         "reported",
         {"plan_id": "p1", "event": "handled", "ref": "command-1"},
     )
+
+
+def test_executor_forwards_safe_fallback_provenance_to_the_plan_backend(tmp_path):
+    from khai.harness.agents.agent_tasks import DefaultAnswers
+
+    actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
+    executor = PlanExecutor(_backend(tmp_path, actions), FakeSupervisor(), 0.0, 1, DefaultAnswers())
+    asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER}))
+    decision = actions.calls[1][2]["decision"]
+    assert decision["answered_by"] == "default"
+    assert decision["provenance"] == {
+        "schema_version": 1,
+        "source": "default",
+        "fallback_policy": "use_default",
+        "reason": {"code": "agent_not_configured"},
+    }

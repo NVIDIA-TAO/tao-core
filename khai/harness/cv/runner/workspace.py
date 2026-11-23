@@ -48,7 +48,7 @@ from khai.core.cv.runs import (
     ControlRequest,
 )
 from khai.core.cv.validation import atomic_json, canonical_json, digest
-from khai.core.cv.vocab import IdPrefix, StepState, engine_event, event_type
+from khai.core.cv.vocab import EngineEvent, IdPrefix, StepState, engine_event, event_type
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.ids import id_pattern, new_id
@@ -142,9 +142,9 @@ class WorkspaceRunStore:
         """
         if idempotency_key is not None and self._key(idempotency_key).is_file():
             saved = self.get(self._key(idempotency_key).read_text().strip())
-            if saved.get("graph_digest") != value.get("graph_digest") or saved.get(
+            if saved.get("graph_digest") != value.get("graph_digest") or saved.get("bindings") != value.get(
                 "bindings"
-            ) != value.get("bindings"):
+            ):
                 raise ValueError("Idempotency key is bound to a different graph or binding")
             return saved
         value = {**value, "id": new_id(IdPrefix.RUN), "created_at": time.time()}
@@ -200,7 +200,14 @@ class WorkspaceRunStore:
                 occurred_at=datetime.fromtimestamp(value["updated_at"], timezone.utc).isoformat(),
                 run_id=value["id"],
                 outcome=str(value.get("status", "unknown")),
-                attributes={"event_type": event["event"], "step_id": event.get("step")},
+                attributes={
+                    # Normalize the producer's known enum, leaving telemetry validation strict
+                    # for arbitrary objects and preserving the engine's public event name.
+                    "event_type": (
+                        event["event"].value if isinstance(event["event"], EngineEvent) else event["event"]
+                    ),
+                    "step_id": event.get("step"),
+                },
                 measurements={
                     "sequence": sequence,
                     "failed_steps": sum(
@@ -267,11 +274,7 @@ class WorkspaceRunStore:
     def _write_heartbeat(self, run_id: str, owner_pid: int | None) -> None:
         """Stamp ``control.json`` with the time now and ``owner_pid``, keeping its request."""
         path = self._dir(run_id) / CONTROL_FILE
-        state = (
-            json.loads(path.read_text())
-            if path.is_file()
-            else {"request": ControlRequest.CONTINUE.value}
-        )
+        state = json.loads(path.read_text()) if path.is_file() else {"request": ControlRequest.CONTINUE.value}
         state.update(heartbeat=time.time(), owner_pid=owner_pid)
         atomic_json(path, state)
 
@@ -306,9 +309,7 @@ def _event_line(
         "type": event_type(event["event"]),
         "payload": payload,
         "usage": {
-            "failures": sum(
-                1 for s in run.get("steps", {}).values() if s.get("status") == StepState.FAILED
-            ),
+            "failures": sum(1 for s in run.get("steps", {}).values() if s.get("status") == StepState.FAILED),
             "wall_s": round(
                 run["updated_at"] - run.get("created_at", run["updated_at"]),
                 decimals,

@@ -140,3 +140,11 @@ Limitations:
 - The messages endpoint returns only message ID, request ID, task ID, role and text. Attachments and source agent/invocation fields are omitted, so an attachment-only message shows empty content. Session `project_ids` are not exposed.
 - The CLI does not restart a session listing if the store reports `session_page_changed`; it fails with that error.
 - `session delete` without `--yes` needs a terminal and otherwise cancels. The SQLite provider refuses to delete sessions that have invocations or published events until a retention policy exists; the CLI reports that as a 409 error.
+
+### Execution disclosures
+
+Gear decision fallback disclosure is preserved by `gateway/service.py` in the live progress API:
+`decision_provenance` contains the saved LLM/default counts and decision records;
+`decision_disclosure` names every default answer, its configured model and safe failure reason.
+`cli/render.py` prints that disclosure in the live plan view. Old progress responses without these
+optional fields remain supported.

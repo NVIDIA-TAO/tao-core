@@ -227,9 +227,7 @@ class KhaiCvToolSettings:
             context_reserve_tokens=context_reserve_tokens,
             model_timeout_seconds=model_timeout_seconds,
             tool_timeout_seconds=float(self.tool_timeout_seconds),
-            invocation_timeout_seconds=(
-                self.turn_timeout_seconds if gateway else self.run_timeout_seconds
-            ),
+            invocation_timeout_seconds=(self.turn_timeout_seconds if gateway else self.run_timeout_seconds),
         )
 
 
@@ -245,9 +243,7 @@ def khai_cv_bindings(settings: KhaiCvToolSettings) -> tuple[BoundTool, ...]:
         BoundTool(
             definition=_definition(action),
             handler=KhaiCvActionHandler(settings, action),
-            effect=(
-                ToolEffect.READ_ONLY if action in READ_ONLY_ACTIONS else ToolEffect.SIDE_EFFECTING
-            ),
+            effect=(ToolEffect.READ_ONLY if action in READ_ONLY_ACTIONS else ToolEffect.SIDE_EFFECTING),
             max_output_bytes=MAX_OUTPUT_BYTES,
         )
         for action in sorted(agent_actions)
@@ -256,9 +252,7 @@ def khai_cv_bindings(settings: KhaiCvToolSettings) -> tuple[BoundTool, ...]:
 
 def khai_cv_tool_refs(role: KhaiCvRole) -> tuple[ToolRef, ...]:
     """The role's allowlist: its actions' tools, sorted by name."""
-    return tuple(
-        ToolRef(name=tool_name(action), version=TOOL_VERSION) for action in sorted(role.actions)
-    )
+    return tuple(ToolRef(name=tool_name(action), version=TOOL_VERSION) for action in sorted(role.actions))
 
 
 def khai_cv_instructions(role: KhaiCvRole) -> str:
@@ -350,8 +344,10 @@ def _input_schema(action: Action) -> dict[str, Any]:
 
 
 def _property(param: Param) -> dict[str, Any]:
-    if param.kind is Kind.JSON:
-        schema: dict[str, Any] = {"type": "object"}
+    if param.schema is not None:
+        schema: dict[str, Any] = dict(param.schema())
+    elif param.kind is Kind.JSON:
+        schema = {"type": "object"}
     elif param.kind is Kind.INTEGER:
         schema = {"type": "integer", "minimum": 1}
     elif param.choices:

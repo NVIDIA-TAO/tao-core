@@ -27,9 +27,10 @@ from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
 
-from khai.core.contracts.llm import AgentModelConfig, LLMRequest, Message, Role
+from khai.core.contracts.llm import AgentModelConfig, LLMRequest, Message, ModelRef, Role
 from khai.core.errors import KhaiError
 from khai.core.interfaces.llm import LLMPort
+from khai.core.llm.diagnostics import failure_reason
 from khai.core.llm.retry import RetryPolicy, with_retries
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.instructions import GEAR_AGENT, agent_instructions
@@ -61,13 +62,14 @@ class AgentTask:
 
 @dataclass(frozen=True)
 class AgentTaskResult:
-    """The result (valid under the task's schema), who answered it and, for the agent, its usage."""
+    """The schema-valid answer, source, usage and optional versioned model/fallback provenance."""
 
     result: dict[str, Any]
     answered_by: AnsweredBy
     input_tokens: int | None = None
     output_tokens: int | None = None
     error: str | None = None
+    provenance: Mapping[str, Any] | None = None
 
 
 class AgentTasks(Protocol):
@@ -80,7 +82,16 @@ class DefaultAnswers:
     """Every task answered with its default: the scripted flow."""
 
     def run(self, task: AgentTask) -> AgentTaskResult:
-        return AgentTaskResult(dict(task.default), AnsweredBy.DEFAULT)
+        return AgentTaskResult(
+            dict(task.default),
+            AnsweredBy.DEFAULT,
+            provenance={
+                "schema_version": 1,
+                "source": "default",
+                "fallback_policy": "use_default",
+                "reason": {"code": "agent_not_configured"},
+            },
+        )
 
 
 @dataclass(frozen=True)
@@ -91,7 +102,10 @@ class LlmAgentTasks:
     outside the schema is sent back with the errors, up to ``attempts`` calls; then, or on a model
     error or ``timeout_seconds``, the default answers. A rate-limited model call is retried as
     ``retries`` says (``khai.core.llm.retry``) within ``timeout_seconds``; when its retries are
-    exhausted, that is logged and the default answers.
+    exhausted, that is logged and the default answers. This fixed ``use_default`` policy is
+    recorded in each result's versioned provenance along with the configured model and, when
+    available, the reported effective model. Default answers carry only an allowlisted reason;
+    no model substitution or raw provider message is permitted.
     """
 
     llm: LLMPort
@@ -114,12 +128,26 @@ class LlmAgentTasks:
             try:
                 outcome = asyncio.run(asyncio.wait_for(self._ask(task), self.timeout_seconds))
             except (KhaiError, asyncio.TimeoutError, OSError) as error:
+                reason = failure_reason(error)
                 outcome = AgentTaskResult(
                     dict(task.default),
                     AnsweredBy.DEFAULT,
-                    error=getattr(error, "code", type(error).__name__),
+                    error=reason["code"],
+                    provenance=self._provenance("default", reason=reason),
                 )
-            observation.attributes.update(answered_by=outcome.answered_by.value, error_code=outcome.error)
+            observation.attributes.update(
+                answered_by=outcome.answered_by.value,
+                error_code=outcome.error,
+                fallback_policy="use_default",
+            )
+            if outcome.provenance and outcome.provenance.get("reason"):
+                reason = dict(outcome.provenance["reason"])
+                reason.pop("code", None)  # error_code above is the stable failure label
+                if "status_code" in reason:
+                    observation.measurements["http_status_code"] = reason.pop("status_code")
+                if "outcome" in reason:
+                    reason["provider_outcome"] = reason.pop("outcome")
+                observation.attributes.update(reason)
             observation.outcome = "fallback" if outcome.answered_by is AnsweredBy.DEFAULT else "success"
             log_event(
                 _LOGGER,
@@ -132,6 +160,25 @@ class LlmAgentTasks:
                 error_code=outcome.error,
             )
             return outcome
+
+    def _provenance(
+        self,
+        source: str,
+        *,
+        reason: Mapping[str, Any] | None = None,
+        effective_model: ModelRef | None = None,
+    ) -> dict[str, Any]:
+        record = {
+            "schema_version": 1,
+            "source": source,
+            "fallback_policy": "use_default",
+            "requested_model": {"provider": self.model.model.provider, "name": self.model.model.name},
+        }
+        if reason is not None:
+            record["reason"] = reason
+        if effective_model is not None:
+            record["effective_model"] = {"provider": effective_model.provider, "name": effective_model.name}
+        return record
 
     async def _ask(self, task: AgentTask) -> AgentTaskResult:
         structured = self.llm.capabilities(self.model.model).supports_structured_output
@@ -166,9 +213,20 @@ class LlmAgentTasks:
                 ]
                 continue
             result = json.loads(text)
-            return AgentTaskResult(result, AnsweredBy.AGENT, input_tokens, output_tokens)
+            return AgentTaskResult(
+                result,
+                AnsweredBy.AGENT,
+                input_tokens,
+                output_tokens,
+                provenance=self._provenance("llm", effective_model=turn.effective_model),
+            )
         return AgentTaskResult(
-            dict(task.default), AnsweredBy.DEFAULT, input_tokens, output_tokens, "invalid_answer"
+            dict(task.default),
+            AnsweredBy.DEFAULT,
+            input_tokens,
+            output_tokens,
+            "invalid_answer",
+            provenance=self._provenance("default", reason={"code": "invalid_answer"}),
         )
 
 

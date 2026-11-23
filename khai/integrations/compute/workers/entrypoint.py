@@ -758,6 +758,7 @@ class ExecutionWorker:
         await self._require_fresh_contact()
         existing = await asyncio.to_thread(self.projects.lookup, spec.key)
         if existing is None:
+            await self._require_budget(spec)
             await asyncio.to_thread(self.launch_policy.validate, spec.container)
             active = [
                 p for p in await asyncio.to_thread(self.projects.entries) if not p.snapshot.state.terminal
@@ -918,9 +919,7 @@ class ExecutionWorker:
         )
         return tokens, errors
 
-    def _read_mount_tokens(
-        self, mounts: tuple[BindMount, ...]
-    ) -> tuple[dict[str, str], dict[str, str]]:
+    def _read_mount_tokens(self, mounts: tuple[BindMount, ...]) -> tuple[dict[str, str], dict[str, str]]:
         tokens, errors = {}, {}
         for mount in mounts:
             try:
@@ -1379,6 +1378,8 @@ class ExecutionWorker:
                 permanent = error.code in {
                     "project_profile_mismatch",
                     "project_stopping",
+                    "execution_budget_exhausted",
+                    "execution_budget_mismatch",
                     "image_not_allowed",
                     "unsafe_mount_source",
                     "mount_source_not_allowed",
@@ -1435,6 +1436,7 @@ class ExecutionWorker:
         if project.stop_kind or project.snapshot.state.terminal:
             raise ConflictError("project_stopping", "Project no longer accepts Jobs")
         await self._enforce_safeguards()
+        await self._require_budget(project.spec)
         current = await self._get_project(owner)
         if current.state is ProjectState.RUNNING:
             raise ConflictError("project_job_busy", "Only one active Job is permitted per Project")
@@ -1569,8 +1571,9 @@ class ExecutionWorker:
                 )
                 return None
             try:
+                await self._require_budget(project.spec)
                 await asyncio.to_thread(self.launch_policy.validate, entry.spec.container)
-            except ValidationError as error:
+            except (ValidationError, ConflictError) as error:
                 # Admission is already durable; a newly disallowed launch fails
                 # this accepted Job without creating an exec or changing its receipt.
                 await self._job_update(handle, JobState.FAILED, error=error.info)
@@ -1896,6 +1899,47 @@ class ExecutionWorker:
             error=entry.snapshot.error,
         )
 
+    async def _budget_usage(self, spec: ProjectSpec) -> float:
+        """Read one durable allowance across a group's Projects and generations."""
+        entries = await asyncio.to_thread(self.projects.entries)
+        if spec.execution_budget_group is None:
+            members = [entry for entry in entries if entry.handle.key == spec.key]
+        else:
+            members = [
+                entry
+                for entry in entries
+                if entry.spec is not None
+                and entry.handle.key.scope == spec.key.scope
+                and entry.handle.key.target_id == spec.key.target_id
+                and entry.handle.key.plan_id == spec.key.plan_id
+                and entry.spec.execution_budget_group == spec.execution_budget_group
+            ]
+            if any(entry.spec.execution_budget_seconds != spec.execution_budget_seconds for entry in members):
+                raise ConflictError("execution_budget_mismatch", "A shared execution allowance is immutable")
+        try:
+            now, _, _ = await asyncio.to_thread(self.accounting.tick, self.clock())
+            total = 0.0
+            for member in members:
+                elapsed, _ = await asyncio.to_thread(
+                    self.accounting.totals, project_identity(member.handle.key), now
+                )
+                total += elapsed
+        except KhaiError as error:
+            # Closed members remain part of the allowance: corrupt historical timing
+            # must fence live siblings just as corrupt active timing does.
+            self.accounting = None
+            self._accounting_error = error
+            await self._stop_without_accounting()
+        return total
+
+    async def _require_budget(self, spec: ProjectSpec) -> None:
+        """Fence later admission even after all earlier group Projects closed."""
+        if spec.execution_budget_seconds is not None:
+            if await self._budget_usage(spec) >= spec.execution_budget_seconds:
+                raise ConflictError(
+                    "execution_budget_exhausted", "The shared execution allowance is exhausted"
+                )
+
     async def _require_fresh_contact(self) -> None:
         """Recheck admission after any slow readiness or container operation."""
         now, contact, expired = await asyncio.to_thread(self.accounting.tick, self.clock())
@@ -1955,13 +1999,14 @@ class ExecutionWorker:
                         durable_failure = durable_failure or error
             entry = await self._account_project(entry.handle)
             budget = entry.spec.execution_budget_seconds if entry.spec else None
-            if budget is not None and entry.snapshot.execution_seconds >= budget and not entry.stop_kind:
+            used = await self._budget_usage(entry.spec) if budget is not None else 0.0
+            if budget is not None and used >= budget and not entry.stop_kind:
                 key = entry.handle.key
                 _LOGGER.warning(
                     "Project %s/%s used its execution budget (%.0fs of %.0fs); stopping it",
                     key.plan_id,
                     key.project_id,
-                    entry.snapshot.execution_seconds,
+                    used,
                     budget,
                 )
                 await asyncio.to_thread(self.projects.request_stop, entry.handle, "cancel")

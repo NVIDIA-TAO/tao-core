@@ -19,7 +19,10 @@ Importing integration modules remains possible without the HTTP extra.
 The adapter preserves system/developer/user/assistant/tool roles, exact call IDs,
 tool definitions, reasoning-effort settings and output schemas. Structured tool
 results become JSON containing `ok` and the exact typed `result`, retaining error
-semantics even though Chat Completions has no separate tool-error field.
+semantics even though Chat Completions has no separate tool-error field. The request omits the
+redundant optional `n=1`; one completion is still required when decoding the response. No tools,
+reasoning effort or structured-output fields are sent unless the request explicitly requires them.
+The requested model binding and output-token dialect remain unchanged.
 
 Completed malformed arguments retain raw text and correlated parse failures.
 Blank arguments are malformed, not silently treated as `{}`. Calls returned with
@@ -53,7 +56,7 @@ and an externally configured LLM credential; GitLab tokens are not LLM credentia
 ## Safe failure and measurement semantics
 
 - Diagnostics include safe `phase` and `outcome` labels. `before_dispatch/not_started` identifies local preflight failures. HTTP rejection uses `response_headers/rejected`; 408, 5xx and transport failures use `unknown` because processing may already have occurred. An invalid or unsupported successful response uses `response_body` or `response_decode` with `response_received`. These labels never promise absent billing or authorize an automatic retry.
-- HTTP failures retain status and a small allowlist of semantic codes. Credit/spend/usage limits and `insufficient_quota` are nonretryable even on 429; throttling remains retryable advisory metadata. Numeric Retry-After values from 0 to 86400 seconds are retained as advisory metadata; unsupported/date-form headers are omitted. Arbitrary provider codes/messages, response bodies and transport/JSON exception contexts are excluded.
+- HTTP failures retain status and allowlisted `provider_code`, `provider_type` and `provider_parameter` labels. Parameter/type values outside the fixed allowlist are discarded; raw messages are never retained or parsed into user-facing text. Credit/spend/usage limits and `insufficient_quota` are nonretryable even on 429; throttling remains retryable advisory metadata. Numeric Retry-After values from 0 to 86400 seconds are retained as advisory metadata; unsupported/date-form headers are omitted. Arbitrary provider codes/messages, response bodies and transport/JSON exception contexts are excluded.
 - Invalid optional usage fields become unknown independently, preserving a valid completion and valid remaining counts. Counts are never coerced from booleans/floats; impossible cached/reasoning subsets become unknown.
 - Standard Chat Completions does not report effective reasoning effort; this adapter returns `None` rather than treating an undocumented echo as proof. Requested effort is still sent exactly. A reported model alias remains observed metadata, separate from the exact requested binding.
 

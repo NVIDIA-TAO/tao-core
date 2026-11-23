@@ -15,7 +15,7 @@ from khai.core.contracts.llm import (
     ModelRef,
     TokenUsage,
 )
-from khai.core.errors import ProviderError
+from khai.core.errors import CapabilityError, ProviderError
 from khai.core.llm.retry import RetryPolicy
 from khai.harness.agents.agent_tasks import (
     AgentTask,
@@ -160,3 +160,44 @@ def test_a_call_still_rate_limited_after_its_retries_is_logged_and_the_default_a
 def test_the_scripted_flow_answers_every_task_with_its_default():
     assert DefaultAnswers().run(TASK).result == TASK.default
     assert DefaultAnswers().run(TASK).answered_by is AnsweredBy.DEFAULT
+
+
+def test_untrusted_provider_detail_never_reaches_fallback_provenance():
+    error = ProviderError(
+        "PRIVATE_CODE",
+        "PRIVATE_MESSAGE",
+        {
+            "provider_code": "PRIVATE_CODE",
+            "provider_type": "PRIVATE_TYPE",
+            "provider_parameter": "PRIVATE_PARAM",
+            "status_code": "PRIVATE_STATUS",
+            "phase": "PRIVATE_PHASE",
+            "message": "PRIVATE_MESSAGE",
+        },
+    )
+    outcome = _tasks(FakeLlm(error)).run(TASK)
+    assert outcome.error == "model_error"
+    assert outcome.provenance["reason"] == {"code": "model_error", "retryable": False}
+    assert "PRIVATE_" not in repr(outcome)
+
+
+def test_unsupported_model_configuration_is_disclosed_without_substitution():
+    llm = FakeLlm(
+        CapabilityError(
+            "unsupported_model_setting",
+            "PRIVATE_MODEL_ERROR",
+            {
+                "phase": "before_dispatch",
+                "outcome": "not_started",
+            },
+        )
+    )
+    outcome = _tasks(llm).run(TASK)
+    assert len(llm.requests) == 1 and outcome.answered_by is AnsweredBy.DEFAULT
+    assert outcome.provenance["reason"] == {
+        "code": "unsupported_model_setting",
+        "phase": "before_dispatch",
+        "outcome": "not_started",
+        "retryable": False,
+    }
+    assert "PRIVATE_" not in repr(outcome)

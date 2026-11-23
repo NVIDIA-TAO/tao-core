@@ -279,14 +279,20 @@ def test_project_and_job_lifecycles_are_logged_by_identifier(tmp_path, project, 
 
 def _forwarded_lines(chunks, secrets=(), *, clock=None):
     """What ``_forwarded`` logs of a Job's output ``chunks``; it passes every chunk on unchanged."""
-    handle = SimpleNamespace(key=SimpleNamespace(execution=SimpleNamespace(
-        plan_id="plan", project_id="project", run_id="run", job_id="job")))
+    handle = SimpleNamespace(
+        key=SimpleNamespace(
+            execution=SimpleNamespace(plan_id="plan", project_id="project", run_id="run", job_id="job")
+        )
+    )
     records = []
+
     def record(message, *arguments):
         records.append(message % arguments)
 
-    with mock.patch.object(entrypoint_module.JOB_OUTPUT, "info", record), \
-            mock.patch.object(entrypoint_module.JOB_OUTPUT, "warning", record):
+    with (
+        mock.patch.object(entrypoint_module.JOB_OUTPUT, "info", record),
+        mock.patch.object(entrypoint_module.JOB_OUTPUT, "warning", record),
+    ):
         if clock is not None:
             with mock.patch.object(entrypoint_module.time, "monotonic", clock):
                 passed = list(entrypoint_module._forwarded(handle, iter(chunks), secrets))
@@ -326,9 +332,7 @@ def test_a_long_line_is_cut_and_a_chatty_job_is_capped_per_minute():
     chunks = [b"line\n" * (entrypoint_module.MAX_OUTPUT_LINES_PER_MINUTE + 5)]
     lines = _forwarded_lines(chunks, clock=lambda: now[0])
     assert lines[:-1] == ["line"] * entrypoint_module.MAX_OUTPUT_LINES_PER_MINUTE
-    assert lines[-1] == (
-        "5 lines left out of this log (more than 1200 a minute); the Job's logs keep them"
-    )
+    assert lines[-1] == ("5 lines left out of this log (more than 1200 a minute); the Job's logs keep them")
 
 
 def test_a_worker_set_not_to_forward_keeps_job_output_out_of_its_log(tmp_path, project, caplog):
@@ -412,9 +416,7 @@ def test_a_project_that_asks_for_the_data_directory_gets_it_mounted(tmp_path, pr
             await executor.shutdown()
 
     asyncio.run(scenario())
-    assert runtime.launched.mounts == (
-        BindMount(source=str(data_dir), target="/khai/data", read_only=False),
-    )
+    assert runtime.launched.mounts == (BindMount(source=str(data_dir), target="/khai/data", read_only=False),)
 
 
 def test_project_requires_prepare_profile_match_and_one_active_job(tmp_path, project):
@@ -490,9 +492,7 @@ def test_unknown_exec_ack_cannot_become_success_from_unstarted_exit_zero(tmp_pat
     asyncio.run(scenario())
 
 
-def test_worker_restart_observes_existing_exec_without_container_restart_or_job_replay(
-    tmp_path, project
-):
+def test_worker_restart_observes_existing_exec_without_container_restart_or_job_replay(tmp_path, project):
     runtime = FakeRuntime()
 
     async def scenario():
@@ -522,9 +522,7 @@ def test_worker_restart_observes_existing_exec_without_container_restart_or_job_
     asyncio.run(scenario())
 
 
-def test_lost_start_ack_reconciles_existing_verified_container_without_duplicate_effect(
-    tmp_path, project
-):
+def test_lost_start_ack_reconciles_existing_verified_container_without_duplicate_effect(tmp_path, project):
     runtime = FakeRuntime()
     runtime.fail_start_reply = True
     executor = worker(tmp_path, project, runtime)
@@ -652,9 +650,7 @@ def test_stop_requires_confirmation_and_only_affects_selected_project(tmp_path, 
             assert (await executor.get(handle)).state is JobState.CANCELLED
             assert (await executor.get_project(second)).state is ProjectState.READY
             assert all(
-                identity == "container-1"
-                for action, identity in runtime.calls
-                if action == "stop_container"
+                identity == "container-1" for action, identity in runtime.calls if action == "stop_container"
             )
         finally:
             await executor.shutdown()
@@ -745,9 +741,7 @@ def test_capacity_and_exclusive_worker_lock_are_explicit(tmp_path, project):
             assert error.value.code == "worker_already_running"
             await first.prepare_project(project)
             with pytest.raises(ConflictError):
-                await first.prepare_project(
-                    replace(project, key=replace(project.key, project_id="another"))
-                )
+                await first.prepare_project(replace(project, key=replace(project.key, project_id="another")))
             assert count(runtime, "create_container") == 1
         finally:
             await first.shutdown()
@@ -1042,9 +1036,7 @@ def test_rejected_job_identity_cannot_be_reused_with_different_content_or_scope(
                 await executor.reject_submission(
                     replace(request, key=foreign.key), ProviderError("capacity", "Busy").info
                 )
-            assert (
-                await executor.admission(job_handle(request))
-            ).error.code == "project_profile_mismatch"
+            assert (await executor.admission(job_handle(request))).error.code == "project_profile_mismatch"
             assert await executor.admission(job_handle(job(project, "absent"))) is None
             assert not runtime.execs
         finally:
@@ -1087,9 +1079,7 @@ def test_submission_and_capacity_rejection_are_serialized_with_first_decision_pr
                 assert count(runtime, "create_exec") == 1
             # Later refusals cannot replace either the original rejection or acceptance.
             assert (
-                await executor.reject_submission(
-                    request, ProviderError("different", "A later refusal").info
-                )
+                await executor.reject_submission(request, ProviderError("different", "A later refusal").info)
                 == receipt
             )
         finally:
@@ -1098,9 +1088,7 @@ def test_submission_and_capacity_rejection_are_serialized_with_first_decision_pr
     asyncio.run(scenario())
 
 
-def test_policy_revoked_after_admission_fails_job_without_changing_admission(
-    tmp_path, project, monkeypatch
-):
+def test_policy_revoked_after_admission_fails_job_without_changing_admission(tmp_path, project, monkeypatch):
     runtime = FakeRuntime()
     executor = worker(tmp_path, project, runtime)
 
@@ -1376,9 +1364,7 @@ def gpu_project(project, budget=1000.0):
     )
 
 
-def test_project_budget_counts_job_duration_once_and_excludes_between_job_idle(
-    tmp_path, project, caplog
-):
+def test_project_budget_counts_job_duration_once_and_excludes_between_job_idle(tmp_path, project, caplog):
     caplog.set_level(logging.INFO, logger="khai.integrations")
     project = gpu_project(project)
     clock, runtime = Clock(), FakeRuntime()
@@ -1505,9 +1491,7 @@ def test_host_contact_expiry_and_restoration_are_logged_once_each(tmp_path, proj
         "Project plan/project: ready -> stop_requested "
         "(container=container-1 stop_reason=host_contact_expired error=-)"
     ) in caplog.messages
-    assert any(
-        m.startswith("Project plan/project: stop_requested -> cancelled") for m in caplog.messages
-    )
+    assert any(m.startswith("Project plan/project: stop_requested -> cancelled") for m in caplog.messages)
 
 
 def test_expired_host_deadline_survives_restart_and_late_ack_cannot_revive_project(tmp_path, project):
@@ -1636,9 +1620,7 @@ def test_cancel_during_image_pull_is_responsive_and_never_starts_late_container(
             owner = await executor.prepare_project(project)
             assert (await executor.get_project(owner)).state is ProjectState.PULLING
             await wait_for(runtime.pulling.is_set)
-            assert (
-                await asyncio.wait_for(executor.cancel_project(owner), 1)
-            ).state is ProjectState.CANCELLED
+            assert (await asyncio.wait_for(executor.cancel_project(owner), 1)).state is ProjectState.CANCELLED
             runtime.release.set()
             await wait_for(lambda: not executor._preparing)
             assert count(runtime, "create_container") == count(runtime, "start_container") == 0
@@ -1931,9 +1913,7 @@ def test_transient_image_pull_can_retry_same_project_without_early_container_cre
         def pull_image(self, profile):
             self.pulls += 1
             if self.pulls == 1:
-                raise ProviderError(
-                    "image_pull_interrupted", "Image registry unavailable", retryable=True
-                )
+                raise ProviderError("image_pull_interrupted", "Image registry unavailable", retryable=True)
             self.loaded = True
 
     runtime = RetryPull()
@@ -2443,9 +2423,7 @@ def test_late_contact_cannot_erase_expiration_before_safeguards_run(tmp_path, pr
             assert executor.projects.load(owner).snapshot.stop_reason == "host_contact_expired"
             assert executor.projects.load(owner).snapshot.state is ProjectState.CANCELLED
             assert not executor.accounting.tick(clock())[2]
-            new = await executor.prepare_project(
-                replace(project, key=replace(project.key, project_id="new"))
-            )
+            new = await executor.prepare_project(replace(project, key=replace(project.key, project_id="new")))
             assert (await executor.get_project(new)).state is ProjectState.READY
         finally:
             await executor.shutdown()
@@ -2924,9 +2902,7 @@ class PhasedTransfers:
                     raise
         if self.failing in transfers:
             raise ProviderError("storage_unavailable", "Object storage could not be reached")
-        return tuple(
-            stored(item.url) for item in transfers if item.direction is TransferDirection.UPLOAD
-        )
+        return tuple(stored(item.url) for item in transfers if item.direction is TransferDirection.UPLOAD)
 
 
 async def run_staged(executor, runtime, spec, exit_code=0):
@@ -3411,6 +3387,7 @@ def test_worker_recovers_and_supervises_existing_container_with_unavailable_diag
     monkeypatch.setattr(connections, "WorkerConnection", Connection)
     monkeypatch.setattr(ExecutionWorker, "enforce_safeguards", enforce)
     if diagnostic_failure == "resource_monitor":
+
         def broken_monitor(*args, **kwargs):
             raise OSError("private resource diagnostic path")
 
@@ -3909,3 +3886,104 @@ def test_a_worker_that_cannot_ask_for_credentials_refuses_the_jobs_that_need_the
     error = asyncio.run(scenario())
     assert error.code == "credentials_unsupported"
     assert count(runtime, "create_exec") == 0
+
+
+def test_shared_budget_counts_closed_images_stops_active_siblings_and_blocks_recovery(tmp_path, project):
+    """An image/generation switch cannot reset a session's remaining Plan allowance."""
+    project = replace(gpu_project(project, 20.0), execution_budget_group="revision-1")
+    sibling = replace(project, key=replace(project.key, project_id="another-image"))
+    idle = replace(project, key=replace(project.key, project_id="idle-image"))
+    clock, runtime = Clock(), FakeRuntime()
+
+    async def scenario():
+        first = worker(tmp_path, project, runtime, clock=clock, max_active_projects=3)
+        await first.start()
+        owner = await first.prepare_project(project)
+        operation = await first.submit(job(project))
+        await wait_for(lambda: len(runtime.outputs) == 1)
+        clock.value += 12
+        runtime.finish("exec-1")
+        await terminal(first, operation)
+        await first.close_project(owner)
+        await first.shutdown()
+        # Recovery reads durable history, including the image whose Project closed.
+        recovered = worker(tmp_path, project, runtime, clock=clock, max_active_projects=3)
+        await recovered.start()
+        try:
+            owner2 = await recovered.prepare_project(sibling)
+            idle_owner = await recovered.prepare_project(idle)
+            clock.value += 50  # idle is free, even with two persistent image containers
+            operation2 = await recovered.submit(job(sibling, "second"))
+            await wait_for(lambda: len(runtime.outputs) == 2)
+            clock.value += 8
+            await recovered.enforce_safeguards()
+            assert (await recovered.get_project(owner2)).execution_seconds == 8.0
+            assert (await recovered.get_project(owner2)).stop_reason == "budget_exhausted"
+            assert (await recovered.get_project(idle_owner)).stop_reason == "budget_exhausted"
+            assert (await recovered.get(operation2)).state is JobState.CANCELLED
+            generation = replace(project, key=replace(project.key, project_id="project.2"))
+            with pytest.raises(ConflictError, match="allowance is exhausted"):
+                await recovered.prepare_project(generation)
+            assert count(runtime, "create_exec") == 2
+        finally:
+            await recovered.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_a_shared_worker_allowance_cannot_change_or_leak_across_plans(tmp_path, project):
+    project = replace(gpu_project(project, 1.0), execution_budget_group="revision-1")
+    clock, runtime = Clock(), FakeRuntime()
+    executor = worker(tmp_path, project, runtime, clock=clock, max_active_projects=3)
+
+    async def scenario():
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            different = replace(
+                project, key=replace(project.key, project_id="image-2"), execution_budget_seconds=2.0
+            )
+            with pytest.raises(ConflictError, match="immutable"):
+                await executor.prepare_project(different)
+            another_plan = replace(different, key=replace(different.key, plan_id="another-plan"))
+            assert await executor.prepare_project(another_plan)
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_corrupt_closed_member_accounting_fences_live_budget_siblings(tmp_path, project):
+    import sqlite3
+
+    project = replace(gpu_project(project, 20.0), execution_budget_group="revision-1")
+    sibling = replace(project, key=replace(project.key, project_id="another-image"))
+    clock, runtime = Clock(), FakeRuntime()
+    executor = worker(tmp_path, project, runtime, clock=clock, max_active_projects=2)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            first = await executor.submit(job(project))
+            await wait_for(lambda: len(runtime.outputs) == 1)
+            clock.value += 2
+            runtime.finish("exec-1")
+            await terminal(executor, first)
+            await executor.close_project(owner)
+            other = await executor.prepare_project(sibling)
+            await executor.submit(job(sibling, "second"))
+            await wait_for(lambda: len(runtime.outputs) == 2)
+            with sqlite3.connect(executor.accounting.path) as db:
+                db.execute("UPDATE intervals SET started='corrupt' WHERE ended IS NOT NULL")
+            with pytest.raises(ProviderError) as error:
+                await executor.enforce_safeguards()
+            assert error.value.code == "worker_accounting_corrupt"
+            saved = executor.projects.load(other)
+            assert saved.stop_kind == "cancel"
+            assert saved.snapshot.stop_reason == "accounting_unavailable"
+            assert not any(container.running for container in runtime.containers.values())
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())

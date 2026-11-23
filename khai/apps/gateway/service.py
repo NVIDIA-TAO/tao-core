@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.sessions import ConversationMessage, SessionQuery, SessionState, SessionSummary
+from khai.harness.agents.decision_provenance import disclosure
+
 from khai.core.errors import CapabilityError, ValidationError
 from khai.harness.runtime.engine import API_VERSION
 from khai.harness.sessions.lifecycle import SessionLifecycle
@@ -124,7 +126,10 @@ def plan_progress(runtime: "PlanRuntime | None", session_id: str, now: float | N
     progress = runtime.progress(session_id) if runtime is not None else {}
     now = time.time() if now is None else now
     plans = [_executing_view(item["status"], item["read_at"], now) for item in progress.get("executing", ())]
-    plans += [{"plan_id": item["plan_id"], "status": "queued"} for item in progress.get("queued", ())]
+    plans += [
+        {"plan_id": item["plan_id"], "status": "queued", **_execution_fields(item)}
+        for item in progress.get("queued", ())
+    ]
     plans += [
         {"plan_id": item["plan_id"], "status": "failed", "resume_at": item["resume_at"]}
         for item in progress.get("resuming", ())
@@ -157,7 +162,21 @@ def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> di
         "round": progress.get("round"),
         "seconds_left": budget.get("seconds_left"),
         "updated_at": datetime.fromtimestamp(read_at, timezone.utc).isoformat(timespec="seconds"),
+        **_execution_fields(status),
+        **(
+            {
+                "decision_provenance": status["decision_provenance"],
+                "decision_disclosure": disclosure(status["decision_provenance"]),
+            }
+            if "decision_provenance" in status
+            else {}
+        ),
     }
+
+
+def _execution_fields(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Preserve the service's configured constraints and observed-enforcement disclosure verbatim."""
+    return {key: item[key] for key in ("execution_constraints", "execution_disclosure") if key in item}
 
 
 def _epoch(text: Any) -> float | None:

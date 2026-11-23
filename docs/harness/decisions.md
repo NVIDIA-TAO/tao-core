@@ -336,8 +336,15 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
 - **The scripted Data Gear recipe's `mine` and `profile` steps are not pack operations.** A site
   binding permits only `predict`, `evaluate` and `train`; the real Data Gear mines and measures
   through the workflow runner's modules.
-- **GPU time is charged when a job finishes.** The budget is checked between steps, so one step
-  can overshoot it.
+- **Execution budget is charged while Jobs run.** The Plan ledger stores monotonic accrued
+  duration across sessions and attempts. Every new session receives the smaller of its remaining
+  Plan and teacher allowances. All image Projects and recovery generations share that immutable
+  worker allowance; active, failed and cancelled GPU Jobs count, without multiplying by GPU count.
+  Between-Job idle time does not count. Exhaustion fences new work and stops active work; physical
+  stop can overshoot by the worker watchdog interval and container stop latency. Terminal session
+  status waits for worker termination confirmation. A pre-upgrade session can reconcile existing
+  Jobs and retain its checkpoint, but new Job admission fails with
+  `execution_budget_upgrade_required`; use its checkpoint in a new approved Plan/session.
 - **The run bridge is CV-specific.** `runs/bridge.py` (`StageRunner`) works on the CV loop's
   records and `LoopStore` directly, not through a generic run port.
 - **Request size is known only after a call.** Without a `TokenCounter`, nothing counts tokens

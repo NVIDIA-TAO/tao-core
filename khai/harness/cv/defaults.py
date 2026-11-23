@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from khai.core.cv.vocab import Role
+from khai.core.cv.vocab import Gear, Role
 from khai.core.cv.workflows.definitions import workflow_names
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.schema import read_json, require_schema
@@ -74,7 +74,7 @@ class Completion:
 
 @dataclass(frozen=True)
 class SiteDefaults:
-    """Configured defaults; the empty instance fills nothing."""
+    """Configured task defaults, followed by the context's declared Data Gear workflow."""
 
     values: Mapping[str, Any] = field(default_factory=dict)
 
@@ -103,8 +103,22 @@ class SiteDefaults:
         _expand_data_root(task, applied)
         _infer_task(task, context, applied)
         profile = self.values.get("profiles", {}).get(_primary_task(task), {})
+        request = self.values.get("request", {})
+        # Resolve the selected workflow before filtering its settings; retain the same
+        # explicit > profile > site > context precedence for both identity and settings.
+        for source, why in (
+            (profile, f"default for {_primary_task(task)}"),
+            (request, "default"),
+            (
+                {"workflow": context.defaults["planner"]["workflows"][Gear.DATA_GEAR.value]},
+                "planner.workflows.data_gear",
+            ),
+        ):
+            if "workflow" in source:
+                _fill(task, {"workflow": source["workflow"]}, why, applied)
         _fill(task, profile, f"default for {_primary_task(task)}", applied)
-        _fill(task, self.values.get("request", {}), "default", applied)
+        _fill(task, request, "default", applied)
+        _fill(task, {"schema_version": 1}, "request schema", applied)
         return Completion(task, applied)
 
 
@@ -149,9 +163,7 @@ def _fill(task: dict[str, Any], defaults: Mapping[str, Any], why: str, applied: 
         _note(applied, path, value, why)
 
 
-def _missing(
-    target: dict[str, Any], defaults: Mapping[str, Any], path: str = ""
-) -> list[tuple[str, Any]]:
+def _missing(target: dict[str, Any], defaults: Mapping[str, Any], path: str = "") -> list[tuple[str, Any]]:
     """Copy into ``target`` every default it lacks; ``(path, value)`` of each one copied. A
     ``WHOLE_BLOCKS`` block the TaskSpec gives is kept as it is.
     """

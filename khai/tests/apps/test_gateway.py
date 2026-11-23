@@ -68,17 +68,13 @@ class GatewayTests(TemporaryDirectoryMixin, unittest.TestCase):
 
     def test_sessions_and_history_survive_reopening_the_database(self):
         session_id = self.create_session()
-        request = UserRequest(
-            request_id="r1", task_id="t1", session=self.key(session_id), text="hello there"
-        )
+        request = UserRequest(request_id="r1", task_id="t1", session=self.key(session_id), text="hello there")
         asyncio.run(self.application.sessions.accept(request))
 
         reopened = asyncio.run(ApplicationFactory(self.config).open())
         from fastapi.testclient import TestClient
 
-        with TestClient(
-            create_app(SessionService(reopened.sessions)), base_url="http://127.0.0.1"
-        ) as client:
+        with TestClient(create_app(SessionService(reopened.sessions)), base_url="http://127.0.0.1") as client:
             messages = client.get(f"/v1/sessions/{session_id}/messages").json()["messages"]
             listed = client.get("/v1/sessions").json()["sessions"]
         self.assertEqual([(m["role"], m["content"]) for m in messages], [("user", "hello there")])
@@ -212,7 +208,9 @@ class PlanProgressTests(unittest.TestCase):
         progress = {
             "executing": [{"status": RUNNING, "read_at": started + 840}],
             "queued": [{"plan_id": "plan-9b1c", "owner": "s-1"}],
-            "resuming": [{"plan_id": "plan-2e8d", "owner": "s-1", "resume_at": "2026-11-20T18:20:00Z", "due": False}],
+            "resuming": [
+                {"plan_id": "plan-2e8d", "owner": "s-1", "resume_at": "2026-11-20T18:20:00Z", "due": False}
+            ],
         }
         view, asked = self.view(progress, now=started + 842)
         self.assertEqual(asked, ["s-1"])
@@ -243,10 +241,15 @@ class PlanProgressTests(unittest.TestCase):
         )
 
     def test_a_plan_whose_run_is_prepared_shows_its_phase(self):
-        preparing = {**RUNNING, "active": {"attempt": 1, "stage": "data", "progress": {"phase": "staging the data"}}}
+        preparing = {
+            **RUNNING,
+            "active": {"attempt": 1, "stage": "data", "progress": {"phase": "staging the data"}},
+        }
         view, _ = self.view({"executing": [{"status": preparing, "read_at": 0.0}]}, now=0.0)
         (plan,) = view["plans"]
-        self.assertEqual((plan["phase"], plan["steps_total"], plan["running"]), ("staging the data", None, []))
+        self.assertEqual(
+            (plan["phase"], plan["steps_total"], plan["running"]), ("staging the data", None, [])
+        )
 
     def test_the_route_serves_the_plan_runtimes_view_and_nothing_without_one(self):
         from fastapi.testclient import TestClient
@@ -254,10 +257,71 @@ class PlanProgressTests(unittest.TestCase):
         runtime = FakePlanRuntime({"executing": [], "queued": [{"plan_id": "plan-9b1c", "owner": "s-1"}]})
         with TestClient(create_app(mock.Mock(), plans=runtime), base_url="http://127.0.0.1") as client:
             body = client.get("/v1/sessions/s-1/progress").json()
-        self.assertEqual(body, {"api_version": 1, "session_id": "s-1", "plans": [{"plan_id": "plan-9b1c", "status": "queued"}]})
+        self.assertEqual(
+            body,
+            {"api_version": 1, "session_id": "s-1", "plans": [{"plan_id": "plan-9b1c", "status": "queued"}]},
+        )
         with TestClient(create_app(mock.Mock()), base_url="http://127.0.0.1") as client:
             self.assertEqual(client.get("/v1/sessions/s-1/progress").json()["plans"], [])
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_live_progress_and_cli_disclose_every_default_decision():
+    from khai.apps.gateway.service import _executing_view
+    from khai.apps.cli.render import live_lines
+    from khai.harness.agents.decision_provenance import summarize
+
+    decisions = [
+        {
+            "attempt": 1,
+            "stage": "data",
+            "step": f"routing{number}",
+            "answered_by": "default",
+            "provenance": {
+                "schema_version": 1,
+                "source": "default",
+                "fallback_policy": "use_default",
+                "reason": {"code": "provider_timeout"},
+            },
+        }
+        for number in range(1, 5)
+    ]
+    summary = summarize(decisions)
+    view = _executing_view({"plan_id": "p", "status": "running", "decision_provenance": summary}, 0, 0)
+    assert view["decision_provenance"] == summary
+    assert "4 gear decision(s) used deterministic defaults" in view["decision_disclosure"]
+    rendered = "\n".join(live_lines([view], frame="*", dot="-"))
+    assert "provider_timeout" in rendered and "0 used LLM answers" in rendered
+    assert all(f"routing{number}" in rendered for number in range(1, 5))
+
+
+def test_progress_preserves_configured_constraints_without_inventing_worker_verification():
+    from types import SimpleNamespace
+    from khai.apps.gateway.service import plan_progress
+    from khai.apps.cli.render import live_lines
+
+    constraints = {
+        "budget": {
+            "limit_hours": 2,
+            "enforcement_status": "unverified",
+            "reason": "worker_enforcement_not_observed",
+        },
+        "rounds": {"maximum": 5, "all_rounds_guaranteed": False},
+        "deployment": {"artifact_guaranteed": False},
+    }
+    notice = "Up to 5 rounds; early stop may occur. Budget configured; worker enforcement unverified. Deployment is conditional."
+    fields = {"execution_constraints": constraints, "execution_disclosure": notice}
+    runtime = SimpleNamespace(
+        progress=lambda _: {
+            "queued": [{"plan_id": "queued", **fields}],
+            "executing": [{"status": {"plan_id": "running", "status": "running", **fields}, "read_at": 0}],
+        }
+    )
+    plans = plan_progress(runtime, "session", now=0)["plans"]
+    assert len(plans) == 2
+    for plan in plans:
+        assert plan["execution_constraints"] == constraints and plan["execution_disclosure"] == notice
+        assert notice in "\n".join(live_lines([plan], frame="*", dot="-"))
