@@ -139,8 +139,64 @@ class LLMSettingsTests(unittest.TestCase):
         self.assertEqual(AppConfig.from_environment({**agent, **LLM}).llm.model_name, "gpt-test")
 
     def test_the_api_key_itself_is_never_part_of_settings(self):
-        settings = LLMSettings.from_environment({**LLM, "KHAI_LLM_API_KEY": "sk-secret"})
+        settings = LLMSettings.from_environment(
+            {**LLM, "KHAI_LLM_API_KEY": "sk-secret", **VLM, "KHAI_VLM_API_KEY": "vlm-secret"}
+        )
         self.assertNotIn("sk-secret", repr(settings))
+        self.assertNotIn("vlm-secret", repr(settings))
+
+
+VLM = {"KHAI_VLM_BASE_URL": "https://vlm.example/v1", "KHAI_VLM_MODEL": "qwen3-vl"}
+
+
+class VlmSettingsTests(unittest.TestCase):
+    """The gap analysis' own VLM endpoint (KHAI_VLM_*), which onboarding asks."""
+
+    def test_without_one_the_gap_analysis_has_no_endpoint_of_its_own(self):
+        for environment in (LLM, {**LLM, "KHAI_VLM_BASE_URL": " ", "KHAI_VLM_MODEL": "", "KHAI_VLM_API_KEY": "k"}):
+            with self.subTest(environment=environment):
+                settings = LLMSettings.from_environment(environment)
+                self.assertEqual((settings.vlm_base_url, settings.vlm_model), (None, None))
+
+    def test_its_endpoint_model_and_whether_its_key_has_a_value_are_read(self):
+        settings = LLMSettings.from_environment({**LLM, **VLM, "KHAI_VLM_API_KEY": "vlm-secret"})
+        self.assertEqual(
+            (settings.vlm_base_url, settings.vlm_model, settings.vlm_api_key_set, settings.vlm_allow_http),
+            ("https://vlm.example/v1", "qwen3-vl", True, False),
+        )
+        # An endpoint that needs no key: its key may be empty (or missing).
+        for empty in ({"KHAI_VLM_API_KEY": ""}, {"KHAI_VLM_API_KEY": "  "}, {}):
+            with self.subTest(key=empty):
+                self.assertFalse(LLMSettings.from_environment({**LLM, **VLM, **empty}).vlm_api_key_set)
+
+    def test_a_plain_http_endpoint_needs_its_opt_in(self):
+        local = {**LLM, "KHAI_VLM_BASE_URL": "http://10.0.0.5:8000/v1", "KHAI_VLM_MODEL": "qwen3-vl"}
+        with self.assertRaises(ValidationError) as refused:
+            LLMSettings.from_environment(local)
+        self.assertEqual(refused.exception.code, "insecure_provider_endpoint")
+        self.assertIn("KHAI_VLM_ALLOW_HTTP", refused.exception.info.message)
+        allowed = LLMSettings.from_environment({**local, "KHAI_VLM_ALLOW_HTTP": "true"})
+        self.assertEqual((allowed.vlm_base_url, allowed.vlm_allow_http), ("http://10.0.0.5:8000/v1", True))
+
+    def test_an_endpoint_without_its_model_or_one_that_is_no_http_url_is_refused(self):
+        refused = [
+            ({"KHAI_VLM_BASE_URL": "https://vlm.example/v1"}, "missing_llm_setting"),
+            ({"KHAI_VLM_MODEL": "qwen3-vl"}, "missing_llm_setting"),
+            ({**VLM, "KHAI_VLM_BASE_URL": "ftp://vlm.example/v1"}, "invalid_llm_setting"),
+            ({**VLM, "KHAI_VLM_BASE_URL": "https://user:pass@vlm.example/v1"}, "invalid_llm_setting"),
+            ({**VLM, "KHAI_VLM_BASE_URL": "https://vlm.example/v1?key=1"}, "invalid_llm_setting"),
+            ({**VLM, "KHAI_VLM_BASE_URL": "vlm.example/v1"}, "invalid_llm_setting"),
+            ({**VLM, "KHAI_LLM_API_KEY_ENV": "KHAI_VLM_API_KEY"}, "invalid_llm_setting"),
+        ]
+        for override, code in refused:
+            with self.subTest(override=override), self.assertRaises(ValidationError) as caught:
+                LLMSettings.from_environment({**LLM, **override})
+            self.assertEqual(caught.exception.code, code)
+
+    def test_it_needs_the_chat_model_plans_are_made_in_the_chat(self):
+        with self.assertRaises(ValidationError) as refused:
+            LLMSettings.from_environment(VLM)
+        self.assertEqual(refused.exception.code, "missing_llm_setting")
 
 
 if __name__ == "__main__":

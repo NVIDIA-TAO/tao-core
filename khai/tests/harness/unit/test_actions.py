@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import logging
 
 import harness_support
 import pytest
@@ -313,6 +314,29 @@ def test_approving_creates_exactly_the_proposed_plan_once(config):
         run_action(config, "s2", "plan-approve", {"idempotency_key": "a1"})
 
 
+def test_an_approved_plan_is_logged_as_json_with_where_its_record_is(config, caplog):
+    proposal = {"task": task(), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", proposal, llm_endpoint=ENDPOINT)
+    with caplog.at_level(logging.INFO, logger="khai.harness.cv.loop.service"):
+        approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, llm_endpoint=ENDPOINT)
+        # A repeat of the same approval returns the first response and logs nothing more.
+        run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, llm_endpoint=ENDPOINT)
+
+    lines = [record for record in caplog.records if record.getMessage() == "plan.approved"]
+    (logged,) = [record.khai_event_fields for record in lines]
+    path = config.parent / "state" / "work" / approved["plan_id"] / "plan.json"
+    record = json.loads(path.read_text())
+    plan_id = approved["plan_id"]
+    assert (logged["plan_id"], logged["session_id"], logged["origin"]) == (plan_id, "s1", "approved")
+    assert logged["record"] == str(path)
+    shown = json.loads(json.dumps(logged["plan"]))  # the line's JSON
+    # The plan as recorded, without the CV defaults, which only its record keeps.
+    defaults = record["resolved"]["cv_defaults"]
+    assert {**shown, "resolved": {**shown["resolved"], "cv_defaults": defaults}} == record
+    assert "cv_defaults" not in shown["resolved"]
+    assert shown["resolved"]["llm_endpoint"] == ENDPOINT
+
+
 def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(config):
     methods = {**task()["methods"], "gap_analysis": {"name": "astra_attribute"}}
     arguments = {"task": task(methods=methods), "idempotency_key": "p1"}
@@ -334,15 +358,32 @@ def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(con
     resolved = record["resolved"]
     gap_analysis, mining = resolved["methods"]["gap_analysis"], resolved["methods"]["mining"]
     assert gap_analysis["name"] == "astra_attribute"
-    assert gap_analysis["vlm"] == {"model": "gpt-vision", "source": "gateway"}
+    assert gap_analysis["vlm"] == {"model": "gpt-vision", "base_url": LLM_URL, "source": "gateway"}
     assert {name: gap_analysis["params"][name] for name in ENDPOINT} == ENDPOINT
     shipped = load_cv_defaults()["methods"]["gap_analysis"]["astra_attribute"]
     assert gap_analysis["params"]["max_calls"] == shipped["max_calls"]  # complete: every param
     requested = task()["methods"]["mining"]["params"]
     assert (mining["source"], mining["params"]["max_samples"]) == ("request", requested["max_samples"])
-    assert resolved["llm_endpoint"] == ENDPOINT
+    assert (resolved["llm_endpoint"], resolved["vlm_endpoint"]) == (ENDPOINT, None)
     assert resolved["cv_defaults"]["methods"]["gap_analysis"]["astra_attribute"]["model"] == "gpt-vision"
     assert resolved["config"]  # the teacher's whole configuration
+
+
+def test_a_plans_record_keeps_the_endpoint_its_gap_analysis_asks_and_the_key_variable_never_the_key(config):
+    endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT}
+    astra = {"name": "astra_attribute", "params": {"base_url": LLM_URL}}
+    arguments = {"task": task(methods={**task()["methods"], "gap_analysis": astra}), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", arguments, **endpoints)
+    approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, **endpoints)
+
+    record = json.loads((config.parent / "state" / "work" / approved["plan_id"] / "plan.json").read_text())
+    resolved = record["resolved"]
+    # The plan asked the chat model's endpoint: its model and its key's variable, filled when drafted.
+    params = resolved["methods"]["gap_analysis"]["params"]
+    assert {name: params[name] for name in ENDPOINT} == {**ENDPOINT, "base_url": LLM_URL}
+    requested = record["plan"]["source_task"]["methods"]["gap_analysis"]["params"]
+    assert requested["api_key_env"] == "KHAI_LLM_API_KEY"
+    assert (resolved["llm_endpoint"], resolved["vlm_endpoint"]) == (ENDPOINT, VLM_ENDPOINT)
 
 
 def test_a_new_proposal_replaces_the_one_before(config):
@@ -478,6 +519,10 @@ def test_a_site_that_still_lists_bindings_is_refused(tmp_path):
 
 
 ENDPOINT = {"model": "gpt-vision", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
+LLM_URL = ENDPOINT["base_url"]
+# The gap analysis' own VLM endpoint (onboarding's KHAI_VLM_*).
+VLM_URL = "http://vlm.local:8000/v1"
+VLM_ENDPOINT = {"model": "qwen3-vl", "base_url": VLM_URL, "api_key_env": "KHAI_VLM_API_KEY"}
 
 
 def test_the_gateways_llm_endpoint_is_what_the_methods_calling_an_llm_default_to(tmp_path):
@@ -487,9 +532,23 @@ def test_the_gateways_llm_endpoint_is_what_the_methods_calling_an_llm_default_to
     assert {name: astra[name] for name in ENDPOINT} == ENDPOINT
     assert astra["selection"] == "budget"  # Its other params keep their defaults.
     assert context.llm_endpoint == ENDPOINT  # what a proposal names as the gateway's VLM
+    assert context.endpoints == (ENDPOINT,)
     shipped = load_site(tmp_path / "site.json")
     assert shipped.defaults["methods"]["gap_analysis"]["astra_attribute"]["api_key_env"] == "NVIDIA_API_KEY"
     assert shipped.llm_endpoint is None  # Without an endpoint, the CV defaults' own.
+    assert shipped.endpoints == ()
+
+
+def test_the_gap_analysis_vlm_endpoint_is_what_they_default_to_and_either_endpoint_may_be_asked(tmp_path):
+    (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
+    context = load_site(tmp_path / "site.json", ENDPOINT, VLM_ENDPOINT)
+    astra = context.defaults["methods"]["gap_analysis"]["astra_attribute"]
+    assert {name: astra[name] for name in VLM_ENDPOINT} == VLM_ENDPOINT
+    assert (context.llm_endpoint, context.vlm_endpoint) == (ENDPOINT, VLM_ENDPOINT)
+    assert context.endpoints == (VLM_ENDPOINT, ENDPOINT)  # the default first
+    assert context.endpoint("http://vlm.local:8000/v1/") == VLM_ENDPOINT  # a trailing slash aside
+    assert context.endpoint(LLM_URL) == ENDPOINT
+    assert context.endpoint("http://other.local:8000/v1") is None
 
 
 def test_a_site_file_with_cv_defaults_is_refused_the_cv_defaults_are_khais(tmp_path):
@@ -521,20 +580,53 @@ def test_the_proposal_names_the_gateways_vlm_and_the_user_can_choose_another(con
 
     astra = {**task()["methods"], "gap_analysis": {"name": "astra_attribute"}}
     gap_analysis = propose(astra, "p1")["summary"]["methods"]["gap_analysis"]
-    assert gap_analysis["vlm"] == {"model": ENDPOINT["model"], "source": "gateway"}
+    assert gap_analysis["vlm"] == {"model": ENDPOINT["model"], "base_url": LLM_URL, "source": "gateway"}
 
     astra["gap_analysis"]["params"] = {"model": "user-vlm"}  # the user asks for another VLM model
     propose(astra, "p2")
     waiting = run_action(config, "s1", "plan-proposal", {}, llm_endpoint=ENDPOINT)["proposal"]
-    assert waiting["summary"]["methods"]["gap_analysis"]["vlm"] == {"model": "user-vlm", "source": "request"}
+    shown = waiting["summary"]["methods"]["gap_analysis"]["vlm"]
+    assert shown == {"model": "user-vlm", "base_url": LLM_URL, "source": "request"}
     assert waiting["task"]["methods"]["gap_analysis"]["params"] == {"model": "user-vlm"}
+
+
+def test_the_user_can_choose_the_other_endpoint_and_a_model_there_in_the_chat(config):
+    """With the gap analysis' own VLM endpoint, the proposal names it; the user may ask the chat
+    model's endpoint instead, and the plan then asks it with that endpoint's key and model."""
+    asked = []
+    endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT}
+
+    def propose(params, key):
+        method = {"name": "astra_attribute", **({"params": params} if params else {})}
+        methods = {**task()["methods"], "gap_analysis": method}
+        arguments = {"task": task(methods=methods), "idempotency_key": key}
+        check = lambda model, base_url: asked.append((model, base_url))  # noqa: E731
+        return run_action(config, "s1", "plan-propose", arguments, vlm_check=check, **endpoints)
+
+    default = propose({}, "p1")["summary"]["methods"]["gap_analysis"]["vlm"]
+    assert default == {"model": "qwen3-vl", "base_url": "http://vlm.local:8000/v1", "source": "gateway"}
+    chosen = propose({"base_url": LLM_URL, "model": "gpt-other"}, "p2")
+    assert chosen["summary"]["methods"]["gap_analysis"]["vlm"] == {
+        "model": "gpt-other",
+        "base_url": LLM_URL,
+        "source": "request",
+    }
+    assert chosen["task"]["methods"]["gap_analysis"]["params"]["api_key_env"] == "KHAI_LLM_API_KEY"
+    assert asked == [("gpt-other", LLM_URL)]
+    with pytest.raises(ValidationError) as unknown:
+        propose({"base_url": "http://elsewhere.local:9000/v1", "model": "x"}, "p3")
+    (issue,) = unknown.value.detail["issues"]
+    assert issue.startswith("methods/gap_analysis/params/base_url: The VLM check failed: unknown inference")
+    assert "run onboarding again" in issue
+    assert asked == [("gpt-other", LLM_URL)]  # nothing was sent to the unknown endpoint
 
 
 def test_a_vlm_model_the_user_chooses_is_checked_before_the_plan_is_proposed(config):
     asked = []
 
-    def check(model):
+    def check(model, base_url):
         asked.append(model)
+        assert base_url == LLM_URL  # at the gateway's endpoint the default asks
         if model == "missing-vlm":
             raise CapabilityError("vlm_model_not_found", f"https://llm.example/v1 serves no model {model!r}")
 
@@ -562,9 +654,17 @@ def test_the_tools_pass_the_gateways_vlm_check_to_the_actions(config, monkeypatc
     seen = []
     monkeypatch.setattr(khai_cv_tool, "run_action", lambda *arguments, **providers: seen.append(providers))
     check = object()
-    settings = KhaiCvToolSettings(config_path=config, llm_endpoint=ENDPOINT, vlm_check=check)
+    credentials = {"KHAI_LLM_API_KEY": LLM_URL}
+    settings = KhaiCvToolSettings(
+        config_path=config,
+        llm_endpoint=ENDPOINT,
+        vlm_endpoint=VLM_ENDPOINT,
+        credentials=credentials,
+        vlm_check=check,
+    )
     asyncio.run(khai_cv_tool.run_action_async(settings, "s1", "task-draft", {"task": task()}))
     assert seen[0]["vlm_check"] is check
+    assert (seen[0]["vlm_endpoint"], seen[0]["credentials"]) == (VLM_ENDPOINT, credentials)
 
 
 @pytest.mark.parametrize(
@@ -577,21 +677,24 @@ def test_the_tools_pass_the_gateways_vlm_check_to_the_actions(config, monkeypatc
 )
 def test_an_llm_endpoint_is_exactly_its_three_params(tmp_path, endpoint):
     (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
-    with pytest.raises(ValidationError) as error:
-        load_site(tmp_path / "site.json", endpoint)
-    assert error.value.code == "invalid_llm_endpoint"
+    for endpoints in ((endpoint,), (ENDPOINT, endpoint)):  # the LLM's, or the gap analysis VLM's
+        with pytest.raises(ValidationError) as error:
+            load_site(tmp_path / "site.json", *endpoints)
+        assert error.value.code == "invalid_llm_endpoint"
 
 
-def test_actions_pass_the_gateways_llm_endpoint_into_the_session(config, monkeypatch):
+def test_actions_pass_the_gateways_endpoints_and_keys_into_the_session(config, monkeypatch):
     from khai.harness.cv.loop import actions
 
     seen = []
     opened = actions.service_session
 
     def recording(*arguments, **providers):
-        seen.append(providers.get("llm_endpoint"))
+        seen.append({name: providers.get(name) for name in ("llm_endpoint", "vlm_endpoint", "credentials")})
         return opened(*arguments, **providers)
 
     monkeypatch.setattr(actions, "service_session", recording)
-    assert run_action(config, "owner", "status", {}, llm_endpoint=ENDPOINT)["plans"] == []
-    assert seen == [ENDPOINT]
+    credentials = {"KHAI_LLM_API_KEY": LLM_URL}
+    endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT, "credentials": credentials}
+    assert run_action(config, "owner", "status", {}, **endpoints)["plans"] == []
+    assert seen == [endpoints]

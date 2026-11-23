@@ -21,7 +21,9 @@ Issue = dict[str, Any]
 
 def validate_request(request: Mapping[str, Any], context: CvContext) -> dict[str, Any]:
     """``{valid, workflow, issues, request}``: the normalized request (``None`` when it does not
-    normalize; each KPI objective of a known metric gets its ``direction``) and every issue found: the
+    normalize; each KPI objective of a known metric gets its ``direction``, and a method that names one
+    of the gateway's inference endpoints by its ``base_url`` that endpoint's key variable and, without a
+    ``model``, its model: ``_check_endpoints_filling_keys``) and every issue found: the
     schema, the workflow, missing dataset roles, the settings and the task profiles. ``workflow`` is
     absent when the request stops at the schema or the workflow. An objective may already carry the
     ``direction`` a completed request has; it must match its metric's.
@@ -55,7 +57,7 @@ def validate_request(request: Mapping[str, Any], context: CvContext) -> dict[str
     issues += workflow.settings_issues(request[workflow.id], [workflow.id])
     issues += _task_profile_issues(request, context.tasks)
     issues += _direction_issues(request, given_directions)
-    issues += _endpoint_issues(request, context)
+    issues += _check_endpoints_filling_keys(request, context)
     return {"valid": not issues, "workflow": workflow.id, "issues": issues, "request": request}
 
 
@@ -154,13 +156,18 @@ def _method_issues(request: Mapping[str, Any]) -> list[Issue]:
     return issues
 
 
-def _endpoint_issues(request: Mapping[str, Any], context: CvContext) -> list[Issue]:
-    """With the gateway's own LLM endpoint (``CvContext.llm_endpoint``), each method the request
-    chooses that calls one (its params name an endpoint, ``ENDPOINT_PARAMS``) leaves that endpoint's
-    ``base_url`` and ``api_key_env`` as they are: the gateway gives a Job its key only for that base URL
-    (``GearSite.credentials``), so the request chooses the method's model there, nothing else."""
-    endpoint = context.llm_endpoint
-    if endpoint is None:
+def _check_endpoints_filling_keys(request: Mapping[str, Any], context: CvContext) -> list[Issue]:
+    """With the gateway's own inference endpoints (``CvContext.endpoints``: the gap analysis' VLM
+    endpoint, then the LLM's), each method the request chooses that calls one (its params name an
+    endpoint, ``ENDPOINT_PARAMS``) asks one of them, with that endpoint's key: the gateway gives a Job
+    each key only for its own base URL (``GearSite.credentials``). A ``base_url`` the request gives
+    must be one of theirs; for any other the VLM check fails: an unknown inference endpoint. The key
+    follows the endpoint: an ``api_key_env`` the request gives must be the key variable of the
+    endpoint it asks (the default one without a ``base_url``). Fills (in ``request``) the method's
+    ``api_key_env`` from the endpoint its ``base_url`` names, and its ``model`` with that endpoint's
+    own when the request names none."""
+    endpoints = context.endpoints
+    if not endpoints:
         return []
     issues = []
     for module, spec in (request.get("methods") or {}).items():
@@ -168,18 +175,43 @@ def _endpoint_issues(request: Mapping[str, Any], context: CvContext) -> list[Iss
         params = {**context.defaults["methods"].get(module, {}).get(spec["name"], {}), **given}
         if not set(ENDPOINT_PARAMS) <= set(params):
             continue
-        for name in ("base_url", "api_key_env"):
-            if name in given and str(given[name]).rstrip("/") != endpoint[name].rstrip("/"):
-                issues.append(
-                    {
-                        "code": ErrorCode.INVALID_ARGUMENTS,
-                        "path": ["methods", module, "params", name],
-                        "message": f"{module}.{spec['name']} asks the gateway's model endpoint"
-                        f" ({endpoint['base_url']}, key {endpoint['api_key_env']}): leave {name} out and"
-                        " choose a model that endpoint serves with params.model",
-                    }
-                )
+        path = ["methods", module, "params"]
+        endpoint = context.endpoint(given["base_url"]) if "base_url" in given else endpoints[0]
+        if endpoint is None:
+            issues.append(
+                {
+                    "code": ErrorCode.INVALID_ARGUMENTS,
+                    "path": path + ["base_url"],
+                    "message": f"The VLM check failed: unknown inference endpoint {given['base_url']}. The"
+                    f" gateway's endpoints are {_endpoint_names(context)}: choose one of them, or run"
+                    " onboarding again to set this endpoint and its key",
+                }
+            )
+        elif "api_key_env" in given and given["api_key_env"] != endpoint["api_key_env"]:
+            issues.append(
+                {
+                    "code": ErrorCode.INVALID_ARGUMENTS,
+                    "path": path + ["api_key_env"],
+                    "message": f"{module}.{spec['name']} asks {endpoint['base_url']}, whose key the gateway"
+                    f" holds in {endpoint['api_key_env']}: leave api_key_env out, the key follows the"
+                    " endpoint (base_url)",
+                }
+            )
+        elif "base_url" in given:
+            spec["params"] = {"model": endpoint["model"], **given, "api_key_env": endpoint["api_key_env"]}
     return issues
+
+
+def _endpoint_names(context: CvContext) -> str:
+    """The gateway's endpoints in words, each with its model, for the user to choose from."""
+    names = []
+    if context.vlm_endpoint is not None:
+        vlm = context.vlm_endpoint
+        names.append(f"{vlm['base_url']} (the gap analysis' VLM endpoint, model {vlm['model']})")
+    if context.llm_endpoint is not None:
+        llm = context.llm_endpoint
+        names.append(f"{llm['base_url']} (KHAI's chat model endpoint, model {llm['model']})")
+    return " and ".join(names)
 
 
 def _check_kpi_filling_directions(request: Mapping[str, Any], tasks: TaskRegistry) -> list[Issue]:

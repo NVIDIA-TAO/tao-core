@@ -88,14 +88,15 @@ def test_the_proposal_names_the_vlm_its_gap_analysis_asks_and_whose_choice_it_is
     assert gap_analysis(compiler, astra()) == {
         "name": "astra_attribute",
         "source": "request",
-        "vlm": {"model": "gateway-vlm", "source": "gateway"},  # the model KHAI's own agents use
+        # the model KHAI's own agents use, at their endpoint
+        "vlm": {"model": "gateway-vlm", "base_url": GATEWAY["base_url"], "source": "gateway"},
     }
     chosen = gap_analysis(compiler, astra(model="user-vlm"))
-    assert chosen["vlm"] == {"model": "user-vlm", "source": "request"}
+    assert chosen["vlm"] == {"model": "user-vlm", "base_url": GATEWAY["base_url"], "source": "request"}
     # Without the gateway's endpoint: the CV defaults' own VLM.
-    shipped = load()["methods"]["gap_analysis"]["astra_attribute"]["model"]
+    shipped = load()["methods"]["gap_analysis"]["astra_attribute"]
     default = gap_analysis(PlanCompiler(harness.context), astra())
-    assert default["vlm"] == {"model": shipped, "source": "default"}
+    assert default["vlm"] == {"model": shipped["model"], "base_url": shipped["base_url"], "source": "default"}
     # A gap analysis that asks no VLM names none: the task's metrics, or Astra with its verification off.
     assert "vlm" not in gap_analysis(compiler, task()["methods"])
     assert "vlm" not in gap_analysis(compiler, astra(verify=False))
@@ -117,14 +118,14 @@ def test_a_vlm_away_from_the_gateways_endpoint_is_refused_before_it_is_proposed(
 
 
 class VlmCheck:
-    """The gateway's check of a VLM model: records each model it is asked, refuses those in
-    ``refused`` as the endpoint would."""
+    """The gateway's check of a VLM model at an endpoint: records each ``(model, base_url)`` it is
+    asked, refuses the models in ``refused`` as the endpoint would."""
 
     def __init__(self, refused=()):
         self.asked, self.refused = [], set(refused)
 
-    def __call__(self, model):
-        self.asked.append(model)
+    def __call__(self, model, base_url):
+        self.asked.append((model, base_url))
         if model in self.refused:
             raise CapabilityError(
                 "vlm_model_not_found",
@@ -139,7 +140,97 @@ def test_a_draft_checks_the_vlm_model_the_user_chose_and_no_other(harness):
     compiler.draft(task(methods=astra()))  # the gateway's own model
     compiler.draft(task(methods=astra(model="unused-vlm", verify=False)))  # asks no VLM
     compiler.draft(task())  # the task's metrics
-    assert check.asked == ["user-vlm"]
+    assert check.asked == [("user-vlm", GATEWAY["base_url"])]
+
+
+# The gap analysis' own VLM endpoint (onboarding's KHAI_VLM_*), beside the gateway's LLM endpoint.
+VLM = {"model": "site-vlm", "base_url": "http://vlm.local:8000/v1", "api_key_env": "KHAI_VLM_API_KEY"}
+
+
+def vlm_site(harness):
+    """The fixture site with both gateway endpoints: the methods that call one default to the VLM's."""
+    return replace(
+        harness.context, defaults=load(endpoint_defaults(VLM)), llm_endpoint=GATEWAY, vlm_endpoint=VLM
+    )
+
+
+def test_with_its_own_vlm_endpoint_the_gap_analysis_asks_it_by_default_and_is_not_checked(harness):
+    check = VlmCheck()
+    draft = PlanCompiler(vlm_site(harness), vlm_check=check).draft(task(methods=astra()))
+    gap = draft["summary"]["methods"]["gap_analysis"]
+    assert gap["vlm"] == {"model": "site-vlm", "base_url": VLM["base_url"], "source": "gateway"}
+    assert "params" not in draft["task"]["methods"]["gap_analysis"]  # nothing filled: the defaults ask it
+    assert check.asked == []  # as before: only the request's choice is checked
+
+
+@pytest.mark.parametrize(
+    ("params", "filled", "applied"),
+    [
+        # The chat model's endpoint, by its base URL alone: its own model and its own key.
+        (
+            {"base_url": "https://llm.example/v1"},
+            {"model": "gateway-vlm", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"},
+            ["model = gateway-vlm", "api_key_env = KHAI_LLM_API_KEY"],
+        ),
+        # Another model at the VLM endpoint, named with it: the VLM endpoint's key.
+        (
+            {"model": "other-vl", "base_url": "http://vlm.local:8000/v1/"},
+            {"model": "other-vl", "base_url": "http://vlm.local:8000/v1/", "api_key_env": "KHAI_VLM_API_KEY"},
+            ["api_key_env = KHAI_VLM_API_KEY"],
+        ),
+        # Another model, no endpoint: the default endpoint keeps it (nothing filled).
+        ({"model": "other-vl"}, {"model": "other-vl"}, []),
+    ],
+)
+def test_a_plan_may_ask_either_gateway_endpoint_and_the_key_follows_it(harness, params, filled, applied):
+    check = VlmCheck()
+    draft = PlanCompiler(vlm_site(harness), vlm_check=check).draft(task(methods=astra(**params)))
+
+    assert draft["task"]["methods"]["gap_analysis"]["params"] == filled
+    asked = filled.get("base_url", VLM["base_url"])  # the default endpoint without one
+    shown = {"model": filled["model"], "base_url": asked, "source": "request"}
+    assert draft["summary"]["methods"]["gap_analysis"]["vlm"] == shown
+    assert check.asked == [(shown["model"], shown["base_url"])]  # checked where it is asked, with that key
+    prefix = "methods.gap_analysis.params."
+    assert [line for line in draft["defaults_applied"] if line.startswith(prefix)] == [
+        f"{prefix}{value} (default)" for value in applied
+    ]
+
+
+def test_an_unknown_endpoint_fails_the_vlm_check_before_anything_is_sent(harness):
+    check = VlmCheck()
+    with pytest.raises(ValidationError) as refused:
+        PlanCompiler(vlm_site(harness), vlm_check=check).draft(
+            task(methods=astra(model="other-vl", base_url="http://new.example:8000/v1"))
+        )
+
+    assert refused.value.code == "invalid_task"
+    assert _issues(refused) == [
+        "methods/gap_analysis/params/base_url: The VLM check failed: unknown inference endpoint"
+        " http://new.example:8000/v1. The gateway's endpoints are http://vlm.local:8000/v1 (the gap"
+        " analysis' VLM endpoint, model site-vlm) and https://llm.example/v1/ (KHAI's chat model endpoint,"
+        " model gateway-vlm): choose one of them, or run onboarding again to set this endpoint and its key"
+    ]
+    assert check.asked == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"base_url": "http://vlm.local:8000/v1", "api_key_env": "KHAI_LLM_API_KEY"},
+        {"model": "other-vl", "api_key_env": "KHAI_LLM_API_KEY"},  # the default endpoint is the VLM's
+    ],
+)
+def test_a_request_cannot_pair_an_endpoint_with_another_endpoints_key(harness, params):
+    with pytest.raises(ValidationError) as refused:
+        PlanCompiler(vlm_site(harness)).draft(task(methods=astra(**params)))
+
+    (issue,) = _issues(refused)
+    assert issue.startswith(
+        "methods/gap_analysis/params/api_key_env: gap_analysis.astra_attribute asks http://vlm.local:8000/v1,"
+        " whose key the gateway holds in KHAI_VLM_API_KEY"
+    ), issue
+    assert "the key follows the endpoint" in issue
 
 
 def test_a_vlm_model_that_fails_its_check_is_an_issue_of_the_draft(harness):

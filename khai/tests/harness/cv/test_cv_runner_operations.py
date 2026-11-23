@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The runner's operation request identity: job ids, execution projects and run-result revisions.
-The client tests that run real Jobs live in the system tier (``tests/system``)."""
+"""The runner's operation request identity: job ids, execution projects and run-result revisions, and a
+Job's arguments as its log line shows them. The client tests that run real Jobs live in the system tier
+(``tests/system``)."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,11 +13,15 @@ from harness_cv_support import local_defaults
 
 from khai.core.cv.container import Stage
 from khai.harness.cv.runner.operations import (
+    LOGGED_LIST_ITEMS,
+    LOGGED_STRING_CHARS,
+    LOGGED_VALUE_CHARS,
     Job,
     OperationClient,
     OperationScope,
     Submission,
     job_id,
+    loggable,
 )
 from khai.harness.cv.runner.results import ResultScope, run_result
 from khai.harness.cv.runner.workspace import WorkspaceProviders
@@ -30,6 +36,38 @@ SLEEPER_PAYLOAD = {
     "output": ".",
     "options": {"uri": "/nowhere"},
 }
+
+
+class LoggableTests(unittest.TestCase):
+    """A Job's arguments in its log line: bounded, secrets masked, every top-level key kept."""
+
+    def test_small_arguments_are_logged_as_they_are(self):
+        self.assertEqual(loggable(SLEEPER_PAYLOAD), SLEEPER_PAYLOAD)
+
+    def test_long_strings_and_lists_are_cut_and_secrets_masked(self):
+        logged = loggable(
+            {
+                "options": {
+                    "rows": list(range(LOGGED_LIST_ITEMS + 5)),
+                    "note": "x" * (LOGGED_STRING_CHARS + 100),
+                    "header": "Authorization: Bearer abc.def",
+                    "uri": "https://store.example/data.tar?X-Amz-Signature=abc",
+                }
+            }
+        )["options"]
+        self.assertEqual(logged["rows"], [*range(LOGGED_LIST_ITEMS), "<5 more items>"])
+        self.assertEqual(logged["note"], "x" * LOGGED_STRING_CHARS + f"…<{LOGGED_STRING_CHARS + 100} chars>")
+        self.assertEqual(logged["header"], "Authorization: [redacted]")  # the token too, not just "Bearer"
+        self.assertEqual(logged["uri"], "https://store.example/data.tar?[redacted]")
+
+    def test_a_nested_value_still_too_long_is_replaced_by_its_size_and_the_top_keeps_its_keys(self):
+        request = {str(key): "z" * LOGGED_STRING_CHARS for key in range(LOGGED_LIST_ITEMS)}
+        request |= {f"more{key}": "z" * LOGGED_STRING_CHARS for key in range(2 * LOGGED_LIST_ITEMS)}
+        size = len(json.dumps(request))
+        self.assertGreater(size, LOGGED_VALUE_CHARS)
+        logged = loggable({"operation": "analyze", "options": {"request": request, "component": "gap"}})
+        self.assertEqual(logged["operation"], "analyze")
+        self.assertEqual(logged["options"], {"request": f"<{size} chars>", "component": "gap"})
 
 
 class JobIdTests(unittest.TestCase):

@@ -41,7 +41,8 @@ from khai.harness.context.retrieval import RetrievalPorts
 from khai.harness.cv.knowledge import catalog_policy, ingest_catalog
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.backend import CvPlanBackend
-from khai.harness.cv.loop.session import model_catalog
+from khai.harness.cv.loop.session import SessionConfig, model_catalog, storage_paths
+from khai.harness.logs import log_event
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatService
 from khai.harness.sessions.lifecycle import (
@@ -63,7 +64,7 @@ from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
 from khai.apps.config.app import AppConfig
 from khai.apps.config.cv import PlanRuntimeSettings
 from khai.apps.config.knowledge import KnowledgeSettings
-from khai.apps.config.llm import LLMSettings
+from khai.apps.config.llm import VLM_API_KEY_ENV_VAR, LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     from khai.integrations.compute.connections import HostWorkerListener
 
 _LOGGER = logging.getLogger(__name__)
+JOURNAL_DIR = "journal"  # <execution root>/journal: the compute controller's journal of its Projects and Jobs
 
 PROVIDER_NAME = "openai-compatible"
 
@@ -197,9 +199,17 @@ class ApplicationFactory:
 
                 config = replace(config, cv=replace(config.cv, model_store=model_store, telemetry=recorder))
             if config.cv is not None and config.llm is not None:
-                # The CV methods that call an LLM (the Astra gap analysis) use the gateway's own, and a
-                # VLM model a plan's request chooses instead is checked there before it is proposed.
-                cv = replace(config.cv, llm_endpoint=_llm_endpoint(config.llm), vlm_check=vlm_check(config.llm))
+                # The CV methods that call an LLM (the Astra gap analysis) ask the gap analysis' own VLM
+                # endpoint (KHAI_VLM_*), else the gateway's LLM; a plan may ask either, each with its own
+                # key, and a VLM model or endpoint a plan's request chooses is checked there before it is
+                # proposed.
+                cv = replace(
+                    config.cv,
+                    llm_endpoint=_llm_endpoint(config.llm),
+                    vlm_endpoint=_vlm_endpoint(config.llm),
+                    credentials=_job_credentials(config.llm),
+                    vlm_check=vlm_check(config.llm),
+                )
                 config = replace(config, cv=cv)
             execution = _gear_execution(config.cv) if worker_listener is not None else None
             if execution is not None:
@@ -207,13 +217,14 @@ class ApplicationFactory:
 
                 cv_compute = RegisteredCompute.on_listener(
                     worker_listener,
-                    execution.root / "journal",
+                    execution.root / JOURNAL_DIR,
                     execution.worker_id,
                     uploads=uploads,
                     downloads=downloads,
                     telemetry=recorder,
                 )
                 config = replace(config, cv=replace(config.cv, compute=cv_compute))
+            _log_paths(config, execution)
             if worker_listener is not None:
                 gpu_smoke = GpuSmokeRunner(
                     worker_listener,
@@ -300,8 +311,9 @@ def _build_worker_listener(
     """Create the worker listener with open enrollment; constructing it opens no socket.
 
     It signs the object URLs its workers ask for while running transfers, with ``endpoints``, and
-    gives them the value of the LLM's API key variable (``llm.api_key_env_var``) for the Jobs that
-    call the LLM (their ``ContainerSpec.credentials``); no credential without ``llm``.
+    gives them the API keys of the gateway's inference endpoints (``_job_credentials``: the LLM's,
+    and the gap analysis VLM's unless it is empty) for the Jobs that call one (their
+    ``ContainerSpec.credentials``); no credential without ``llm``.
     """
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.compute.object_urls import ObjectUrlSigner
@@ -312,7 +324,7 @@ def _build_worker_listener(
         settings.port,
         object_urls=signer,
         telemetry_store=telemetry_store,
-        credentials=(llm.api_key_env_var,) if llm is not None else (),
+        credentials=tuple(_job_credentials(llm)) if llm is not None else (),
     )
 
 
@@ -321,6 +333,49 @@ def _llm_endpoint(llm: LLMSettings) -> dict[str, str]:
     ``base_url``, ``api_key_env``: KHAI_LLM_MODEL, KHAI_LLM_BASE_URL and the name of the API key's
     variable, KHAI_LLM_API_KEY unless KHAI_LLM_API_KEY_ENV renames it)."""
     return {"model": llm.model_name, "base_url": llm.base_url, "api_key_env": llm.api_key_env_var}
+
+
+def _vlm_endpoint(llm: LLMSettings) -> dict[str, str] | None:
+    """The gap analysis' own VLM endpoint as the same params (KHAI_VLM_MODEL, KHAI_VLM_BASE_URL and
+    KHAI_VLM_API_KEY, the variable its Jobs name even when it is empty); None when onboarding set
+    none."""
+    if llm.vlm_base_url is None:
+        return None
+    return {"model": llm.vlm_model, "base_url": llm.vlm_base_url, "api_key_env": VLM_API_KEY_ENV_VAR}
+
+
+def _job_credentials(llm: LLMSettings) -> dict[str, str]:
+    """The API keys the gateway gives gear Jobs, by the variable holding each, with the base URL each
+    may be sent to (``GearSite.credentials``): the LLM's, and the gap analysis VLM's when it has a
+    value (an endpoint that needs no key is asked without one)."""
+    credentials = {llm.api_key_env_var: llm.base_url}
+    if llm.vlm_base_url is not None and llm.vlm_api_key_set:
+        credentials[VLM_API_KEY_ENV_VAR] = llm.vlm_base_url
+    return credentials
+
+
+def _log_paths(config: AppConfig, execution: Any) -> None:
+    """Log where the gateway keeps its state (``gateway.paths``), once at start: the conversation
+    database (sessions, requests, invocations, memory), the telemetry and knowledge databases when they
+    are on and, with the CV service, its work folder (``KHAI_WORK_DIR``), the gateway's logs, the
+    khai-cv config, the CV service's state (``storage_paths``: its database, the plans' records and
+    deliveries, the Job folders, the runner's artifacts, the gear sessions, the site's stores) and the
+    compute journal."""
+    paths: dict[str, Any] = {"database": config.database.path}
+    if config.telemetry.enabled:
+        paths["telemetry"] = config.telemetry.database_path(config.database.path)
+    if config.knowledge is not None:
+        paths["knowledge"] = config.knowledge.path
+    cv = config.cv
+    if cv is not None:
+        paths |= {"work_dir": cv.work_dir, "logs": cv.log_dir, "cv_config": cv.config_path}
+        try:
+            paths |= storage_paths(SessionConfig.load(cv.config_path, cv.work_dir))
+        except KhaiError as error:  # the CV service reports it where it loads its config
+            paths["cv_state"] = f"unknown ({error.code})"
+        if execution is not None:
+            paths["compute_journal"] = execution.root / JOURNAL_DIR
+    log_event(_LOGGER, "gateway.paths", **{name: str(path) for name, path in paths.items()})
 
 
 async def _move_objects(
@@ -405,6 +460,8 @@ def _plan_runtime(
                 base=cv.work_dir,
                 telemetry=cv.telemetry,
                 llm_endpoint=cv.llm_endpoint,
+                vlm_endpoint=cv.vlm_endpoint,
+                credentials=cv.credentials,
                 vlm_check=cv.vlm_check,
             ),
         ),
@@ -434,7 +491,7 @@ async def _catalog_knowledge(
     is not implemented yet)."""
     try:
         snapshot = await ingest_catalog(
-            knowledge, model_catalog(cv.config_path, cv.work_dir, cv.llm_endpoint), scope
+            knowledge, model_catalog(cv.config_path, cv.work_dir, cv.llm_endpoint, cv.vlm_endpoint), scope
         )
     except KhaiError as error:
         _LOGGER.warning("CV catalog knowledge not available: %s", error.info.message)

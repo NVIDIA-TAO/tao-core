@@ -57,6 +57,24 @@ network_policies:
       # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
       - path: /usr/local/bin/python3.*
 
+  # The gap analysis' own VLM endpoint (KHAI_VLM_BASE_URL), when onboarding set one: the gateway
+  # checks there a VLM model or endpoint a plan chooses before it is proposed (the gap analysis
+  # itself runs on the worker). To allow it, uncomment the rule below and set `host` and `port` to
+  # the endpoint's, then apply it to a running sandbox with
+  #   openshell policy set --policy <this file> <KHAI_SANDBOX_NAME>
+  # A private (RFC 1918) address also needs `allowed_ips` with its /32, and a plain http:// endpoint
+  # is relayed as it is; for an https:// one add `tls: skip` as for the model endpoint above.
+  # vlm_endpoint:
+  #   name: vlm_endpoint
+  #   endpoints:
+  #     - host: 10.0.0.5
+  #       port: 8000
+  #       allowed_ips:
+  #         - 10.0.0.5/32
+  #   binaries:
+  #     # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
+  #     - path: /usr/local/bin/python3.*
+
   # Teacher weights the harness downloads into the models store when a plan is approved
   # (khai.integrations model_sources), with NGC_API_KEY / HF_TOKEN from .env. Downloads follow
   # redirects to the providers' file hosts, listed here too.

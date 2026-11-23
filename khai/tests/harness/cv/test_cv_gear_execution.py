@@ -7,6 +7,7 @@ ends."""
 
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,7 @@ from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSessions, GearSite, SessionState, _preparation_phase
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.session import GearExecution, SessionConfig
+from khai.harness.logs import FIELDS_ATTRIBUTE, CorrelationFilter
 
 PYTORCH = "registry.example/tao-pytorch@sha256:" + "a" * 64
 DATA_SERVICES = "registry.example/tao-data-services@sha256:" + "b" * 64
@@ -350,6 +352,25 @@ def test_a_session_opens_its_containers_first_and_a_refusal_fails_it_with_the_re
     assert site.checked == site.opened == [("plan-a", "r3")]
     assert site.released == [("plan-a", SessionState.FAILED)]
     assert sessions.progress("plan-a.3.data")["phase"] == "preparing the model files"  # no longer opening
+
+
+class BoundSite(UnsharedSite):
+    """An ``UnsharedSite`` that keeps the ids bound to the lines logged while it opens the containers: what
+    the session's driver thread binds for its steps and Jobs."""
+
+    def open(self, plan_id: str, project_id: str) -> None:
+        record = logging.LogRecord("khai.harness.cv", logging.INFO, __file__, 0, "opened", None, None)
+        CorrelationFilter().filter(record)
+        self.bound = getattr(record, FIELDS_ATTRIBUTE)
+        super().open(plan_id, project_id)
+
+
+def test_the_lines_a_session_logs_name_its_gear_and_plan(tmp_path):
+    site = BoundSite(tmp_path)
+    sessions = OpeningGear(site)
+    sessions.submit("plan-a.3.data", {"plan_id": "plan-a", "revision": 3})
+    assert wait_ended(sessions, "plan-a.3.data").state == JobState.FAILED  # the site shares no folder
+    assert site.bound == {"gear": "Opening Gear", "plan_id": "plan-a"}
 
 
 class FailingPreflightSite(UnsharedSite):

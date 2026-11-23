@@ -356,7 +356,7 @@ class ServicePorts:
     # this process keeps none).
     log_dir: Path | None = None
     session_records: Path | None = None
-    vlm_check: Callable[[str], None] | None = field(default=None, compare=False, repr=False)
+    vlm_check: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -954,9 +954,13 @@ class CvService:
         proposal the user approved (``approved``: when it was proposed, its digest and the summary
         shown), the PlanSpec (``plan``), and what the PlanSpec leaves to the site, resolved now
         (``resolved``: the first teacher's CV methods with their complete params and its whole
-        configuration, ``PlanCompiler.resolved``; the gateway's LLM endpoint without its key; the CV
-        defaults). It is written in the plan's transaction: a plan whose record cannot be written is
-        not created. Later revisions are not added to it."""
+        configuration, ``PlanCompiler.resolved``; the gateway's LLM endpoint and its gap analysis' VLM
+        endpoint, without their keys; the CV defaults). It is written in the plan's transaction: a plan
+        whose record cannot be written is not created. Later revisions are not added to it.
+
+        The gateway log gets the record too (``plan.approved``, or ``plan.created`` for a replan or a
+        direct create): the plan as JSON, its strings' secrets masked, without the CV defaults (its
+        ``plan.json`` keeps them), with where the record is."""
         if approved is not None:
             origin = "approved"
         else:
@@ -978,10 +982,22 @@ class CvService:
             "resolved": {
                 **self._compiler.resolved(plan.spec["gears"]),
                 "llm_endpoint": self._ports.context.llm_endpoint,
+                "vlm_endpoint": self._ports.context.vlm_endpoint,
                 "cv_defaults": self._ports.context.defaults,
             },
         }
-        return atomic_json(self._workspace / plan.plan_id / PLAN_FILE, record)
+        path = atomic_json(self._workspace / plan.plan_id / PLAN_FILE, record)
+        resolved = {name: value for name, value in record["resolved"].items() if name != "cv_defaults"}
+        log_event(
+            _LOGGER,
+            "plan.approved" if origin == "approved" else "plan.created",
+            plan_id=plan.plan_id,
+            session_id=plan.owner,
+            origin=origin,
+            record=str(path),
+            plan=_masked({**record, "resolved": resolved}),
+        )
+        return path
 
     def _propose_plan(self, task: Any, expected_digest: str | None) -> dict[str, Any]:
         draft = self._compiler.draft(task)
@@ -1466,7 +1482,7 @@ class CvService:
 
     def _methods_view(self, methods: Mapping[str, Any]) -> dict[str, Any]:
         """``methods`` (``_data_gear_methods``), each one that asks a VLM with its ``vlm``: the model
-        its next Job asks and whose choice it is (``CvContext.vlm``)."""
+        and endpoint its next Job asks and whose choice it is (``CvContext.vlm``)."""
         view = {}
         for module, spec in methods.items():
             vlm = self._ports.context.vlm(module, spec)

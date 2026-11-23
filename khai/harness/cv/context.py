@@ -22,6 +22,7 @@ from khai.harness.cv.stores import Stores
 
 # The params of a method that calls an LLM endpoint (``gap_analysis.astra_attribute``, whose VLM checks
 # the failures): the model, the OpenAI-compatible base URL and the environment variable holding the API key.
+# The gateway's own endpoints (``CvContext.endpoints``) are these params too, the model being their default.
 ENDPOINT_PARAMS = ("model", "base_url", "api_key_env")
 
 
@@ -35,9 +36,11 @@ class CvContext:
     the predefined workflows. ``defaults``: a loaded defaults document
     (``khai.core.cv.defaults.load(overrides)``); the shipped one if omitted. ``stores``: where the site
     keeps its datasets and model files (``stores.Stores``); None when the site declares none.
-    ``llm_endpoint``: the gateway's own LLM endpoint (``ENDPOINT_PARAMS``), which ``defaults`` point
-    every method that calls one at (``loop.session.endpoint_defaults``); None when those methods keep
-    the CV defaults' endpoint.
+    ``llm_endpoint``: the gateway's own LLM endpoint (``ENDPOINT_PARAMS``); ``vlm_endpoint``: the gap
+    analysis' own VLM endpoint (the gateway's KHAI_VLM_* settings, from onboarding), the same way.
+    ``defaults`` point every method that calls one at the VLM endpoint, else at the LLM's
+    (``loop.session.endpoint_defaults``), and a request may ask either (``endpoints``). None for both:
+    those methods keep the CV defaults' endpoint.
     """
 
     bindings: BindingCatalog
@@ -46,18 +49,32 @@ class CvContext:
     defaults: dict[str, Any] = field(default_factory=load_defaults)
     stores: Stores | None = None
     llm_endpoint: Mapping[str, str] | None = None
+    vlm_endpoint: Mapping[str, str] | None = None
 
     @property
     def models(self) -> ModelRegistry:
         """The model registry the site's bindings are registered against."""
         return self.bindings.models
 
+    @property
+    def endpoints(self) -> tuple[Mapping[str, str], ...]:
+        """The gateway's inference endpoints a method that calls one may ask, its default first: the gap
+        analysis' VLM endpoint, then the LLM's (those it has)."""
+        return tuple(endpoint for endpoint in (self.vlm_endpoint, self.llm_endpoint) if endpoint is not None)
+
+    def endpoint(self, base_url: Any) -> Mapping[str, str] | None:
+        """The gateway's endpoint (``endpoints``) at ``base_url``, a trailing slash aside: the first
+        when both have it; None for any other."""
+        wanted = str(base_url).rstrip("/")
+        return next((found for found in self.endpoints if found["base_url"].rstrip("/") == wanted), None)
+
     def vlm(self, module: str, method: Mapping[str, Any]) -> dict[str, str] | None:
         """The VLM that ``method`` (``{name, params}``, with only the params a request gives) of
-        ``module`` asks, for the user to check: ``{"model", "source"}``. The model is the one the
-        params name, else the defaults' (``source``: ``request``; ``gateway`` when the defaults are the
-        gateway's own LLM, ``llm_endpoint``; else ``default``). None for a method that calls no LLM
-        endpoint (its params do not name one, ``ENDPOINT_PARAMS``) or whose ``verify`` is off."""
+        ``module`` asks, for the user to check: ``{"model", "base_url", "source"}``. The model and its
+        endpoint are those the params name, else the defaults' (``source``: ``request`` when the params
+        name the model; ``gateway`` when the defaults are the gateway's own endpoints, ``endpoints``;
+        else ``default``). None for a method that calls no LLM endpoint (its params do not name one,
+        ``ENDPOINT_PARAMS``) or whose ``verify`` is off."""
         given = method.get("params") or {}
         params = {**self.defaults["methods"].get(module, {}).get(method["name"], {}), **given}
         if not set(ENDPOINT_PARAMS) <= set(params) or params.get("verify") is False:
@@ -65,8 +82,8 @@ class CvContext:
         if "model" in given:
             source = "request"
         else:
-            source = "default" if self.llm_endpoint is None else "gateway"
-        return {"model": params["model"], "source": source}
+            source = "gateway" if self.endpoints else "default"
+        return {"model": params["model"], "base_url": params["base_url"], "source": source}
 
     def host(self, key: str) -> HostBinding:
         """The site binding ``key``: an exact id or a display name (``BindingCatalog.host``)."""

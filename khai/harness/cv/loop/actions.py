@@ -401,12 +401,16 @@ def run_action(
     telemetry: TelemetryRecorder | None = None,
     llm_endpoint: Mapping[str, str] | None = None,
     log_dir: Path | None = None,
-    vlm_check: Callable[[str], None] | None = None,
+    vlm_check: Callable[[str, str], None] | None = None,
+    vlm_endpoint: Mapping[str, str] | None = None,
+    credentials: Mapping[str, str] | None = None,
 ) -> Any:
     """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
     ``model_store``: the composition root's injected providers; ``base``: the folder the config's
-    relative paths resolve against, default the config file's own; ``llm_endpoint``: the gateway's
-    LLM endpoint, ``context.ENDPOINT_PARAMS``, which the methods that call one default to;
+    relative paths resolve against, default the config file's own; ``llm_endpoint`` and
+    ``vlm_endpoint``: the gateway's LLM endpoint and its gap analysis' VLM endpoint,
+    ``context.ENDPOINT_PARAMS``, which the methods that call one may ask (the VLM's by default);
+    ``credentials``: the API keys the gateway gives their Jobs, ``GearSite.credentials``;
     ``log_dir``: the gateway's log folder, which ``diagnose`` and ``search-logs`` read;
     ``vlm_check``: the composition root's check of a VLM model a request chooses, which a draft runs).
 
@@ -446,6 +450,8 @@ def run_action(
                 model_store=model_store,
                 telemetry=telemetry,
                 llm_endpoint=llm_endpoint,
+                vlm_endpoint=vlm_endpoint,
+                credentials=credentials,
                 log_dir=log_dir,
                 vlm_check=vlm_check,
             )
