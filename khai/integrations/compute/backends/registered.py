@@ -12,7 +12,9 @@ exists the worker has already registered over its own WebSocket connection.
 import asyncio
 import concurrent.futures
 import ipaddress
+import json
 import logging
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -29,6 +31,9 @@ from khai.integrations.compute.controller import ComputeController
 from khai.integrations.compute.journal import JobJournal
 from khai.integrations.compute.projects import ProjectJournal
 from khai.integrations.compute.transport import WorkerTransport
+
+JOBS_JOURNAL, PROJECTS_JOURNAL = "jobs.sqlite", "projects.sqlite"  # in the controller's journals folder
+PLAN_OF_JOB = "json_extract(record, '$.handle.key.execution.plan_id')"  # a Job journal record's plan
 
 
 class RegisteredComputePlugin(TransportComputePlugin):
@@ -92,10 +97,48 @@ def registered_controller(
     return ComputeController(
         scope=registration.scope,
         plugins={registration.target_id: plugin},
-        journal=JobJournal(journals / "jobs.sqlite"),
-        projects=ProjectJournal(journals / "projects.sqlite"),
+        journal=JobJournal(journals / JOBS_JOURNAL),
+        projects=ProjectJournal(journals / PROJECTS_JOURNAL),
         telemetry=telemetry,
     )
+
+
+def journal_job_records(journals: Path, plan_id: str) -> list[dict[str, Any]]:
+    """The Job journal's record of each Job of ``plan_id`` (``journals/jobs.sqlite``), read from the file
+    alone (opened read-only: no controller, worker or write): its ``job_id``, ``project_id`` and
+    ``run_id``, its latest ``state``, ``exit_code`` and ``error``, its ``submission_state`` and when it
+    was ``created_at`` and ``updated_at``, oldest first. The journal keeps a Job's latest snapshot only,
+    not its transitions. Empty when there is no journal or it cannot be read."""
+    path = journals / JOBS_JOURNAL
+    if not path.is_file():
+        return []
+    try:
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = db.execute(f"SELECT record FROM compute_jobs WHERE {PLAN_OF_JOB} = ?", (plan_id,)).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        db.close()
+    found = []
+    for (raw,) in rows:
+        try:
+            record = json.loads(raw)
+            execution = record["handle"]["key"]["execution"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        snapshot = record.get("snapshot") or {}
+        shown = ("state", "exit_code", "error", "created_at", "updated_at")
+        found.append(
+            {
+                **{key: execution.get(key) for key in ("job_id", "project_id", "run_id")},
+                **{key: snapshot.get(key) for key in shown},
+                "submission_state": record.get("submission_state"),
+            }
+        )
+    return sorted(found, key=lambda job: str(job.get("created_at") or ""))
 
 
 CALL_SECONDS = 120.0  # one controller call
@@ -127,7 +170,8 @@ class RegisteredCompute:
     worker, else the first to register). ``start`` binds the event loop every ``call`` runs on.
     ``timings`` are the callers' waits (Job starts) and the worker wait. ``uploads`` and ``downloads``
     (None: none) move objects between local files and object URLs with this host's credentials, for
-    callers that check the worker's transfers or run its Jobs over S3.
+    callers that check the worker's transfers or run its Jobs over S3. ``journals`` is the folder of the
+    controller's journals, which ``job_records`` reads for a diagnosis (None: not known).
     """
 
     def __init__(
@@ -136,11 +180,20 @@ class RegisteredCompute:
         timings: ComputeTimings = ComputeTimings(),
         uploads: ObjectMoves | None = None,
         downloads: ObjectMoves | None = None,
+        *,
+        journals: Path | None = None,
     ) -> None:
         self.timings, self.uploads, self.downloads, self._connect = timings, uploads, downloads, connect
+        self.journals = journals
         self._loop: asyncio.AbstractEventLoop | None = None
         self._controller: ComputeController | None = None
         self._connecting: asyncio.Lock | None = None
+
+    def job_records(self, plan_id: str) -> list[dict[str, Any]]:
+        """The Job journal's record of each Job of ``plan_id`` (``journal_job_records``), read from its
+        file without the controller or a worker, so a diagnosis has it while no worker is connected;
+        empty when the journals' folder is not known."""
+        return [] if self.journals is None else journal_job_records(self.journals, plan_id)
 
     @classmethod
     def on_listener(
@@ -171,7 +224,7 @@ class RegisteredCompute:
                 ) from None
             return await asyncio.to_thread(registered_controller, listener, registration, journals, telemetry)
 
-        return cls(connect, timings, uploads, downloads)
+        return cls(connect, timings, uploads, downloads, journals=journals)
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop

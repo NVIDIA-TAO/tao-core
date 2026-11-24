@@ -1,0 +1,152 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The KHAI Feedback agent, which explains a failure or a plan's history from its evidence.
+
+The Feedback agent never talks to the user and runs only inside Intake's turns. Each run gets one
+structured task, a ``FeedbackTask``, handed over by Intake through the ``feedback_agent`` tool: the
+user's ``question`` in Intake's words, the ``plan_id`` it is about and the ``report`` Intake got about
+the failure (the CV agent's, when it could not propose), each when there is one.
+
+It gathers the evidence with the read-only khai-cv tools of ``FEEDBACK_ROLE`` (``diagnose``: the
+conversation's refused calls, or one plan attempt's stages, steps, gear sessions and Jobs;
+``plan_history``, ``read_file``, ``search_logs``; a plan's state, the proposal, the catalog), finds the
+cause and reports it with that evidence; Intake tells the user. Nothing it can call changes anything.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from khai.core.contracts.agents import AgentRef
+from khai.core.contracts.llm import AgentModelConfig, Role
+from khai.core.contracts.tools import ToolDefinition
+from khai.harness import __version__
+from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
+from khai.harness.agents.khai_cv_tool import (
+    FEEDBACK_ROLE,
+    REPORTS_SCHEMA,
+    TEXT_SCHEMA,
+    khai_cv_instructions,
+    khai_cv_tool_refs,
+)
+from khai.harness.agents.retrieval import RetrievalPolicy
+from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
+from khai.harness.tools.registry import BoundTool, ToolEffect
+
+FEEDBACK_AGENT = AgentRef(name="khai-feedback-agent", version=__version__)
+FEEDBACK_TASK_NAME = "feedback"
+FEEDBACK_TOOL_NAME = "feedback_agent"
+FEEDBACK_TOOL = ToolRef(name=FEEDBACK_TOOL_NAME, version="1")
+
+FEEDBACK_AGENT_RULES = """\
+You are the KHAI Feedback agent. You explain what went wrong, or what happened to a plan, from its
+evidence, with the read-only khai-cv tools, following your instructions below. You never create,
+change or stop anything.
+
+You are woken with a JSON task: the user's `question` (in Intake's words), the `plan_id` it is
+about and the `report` Intake got about the failure, when there are, and your `earlier_reports`.
+Answer the question from the evidence (the Execution Contract below).
+
+You never talk to the user and never ask questions. End with your report (the Output below).
+"""
+
+FEEDBACK_DELEGATE_RULES = f"""\
+## The `{FEEDBACK_TOOL_NAME}` tool
+
+Hand a question about a failure or a plan's history to the Feedback agent with one
+`{FEEDBACK_TOOL_NAME}` call: the `question` in your words (what the user wants explained), the
+`plan_id` when it is about one plan, and the `report` you got about the failure, as you got it
+(for example the CV agent's report that it could not propose), when there is one.
+
+The Feedback agent reads the evidence (the gateway log, the plan store, the gear sessions' records,
+the Jobs' files) and changes nothing. It returns its `report`: what failed and when, why and whose
+cause it is (the request, the site or KHAI), the evidence, and what the user can do.
+"""
+
+DELEGATE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["question"],
+    "properties": {
+        "question": {
+            **TEXT_SCHEMA,
+            "description": (
+                "What the user wants explained, in your words: what failed or which plan's history, "
+                "and what they asked about it."
+            ),
+        },
+        "plan_id": {**TEXT_SCHEMA, "description": "The plan the question is about, when it is about one."},
+        "report": {
+            **TEXT_SCHEMA,
+            "description": "The report you got about the failure, as you got it, when there is one.",
+        },
+    },
+}
+
+# A Feedback agent run's task input: the hand-over (``DELEGATE_SCHEMA``) and the agent's earlier reports.
+TASK_SCHEMA = {
+    **DELEGATE_SCHEMA,
+    "required": [*DELEGATE_SCHEMA["required"], "earlier_reports"],
+    "properties": {**DELEGATE_SCHEMA["properties"], "earlier_reports": REPORTS_SCHEMA},
+}
+
+
+@dataclass(frozen=True)
+class FeedbackTask:
+    """The structured input of one Feedback agent run: the question Intake wrote, the plan it is
+    about and the failure report Intake got (each when there is one)."""
+
+    question: str
+    plan_id: str | None = None
+    report: str | None = None
+
+    def to_input(self) -> dict[str, Any]:
+        given = {"plan_id": self.plan_id, "report": self.report}
+        return {
+            "question": self.question,
+            **{key: value for key, value in given.items() if value is not None},
+        }
+
+
+def feedback_task(arguments: Mapping[str, Any]) -> FeedbackTask:
+    """The Feedback agent's task from a ``feedback_agent`` call's arguments (``DELEGATE_SCHEMA``)."""
+    return FeedbackTask(
+        question=arguments["question"], plan_id=arguments.get("plan_id"), report=arguments.get("report")
+    )
+
+
+def feedback_agent_definition(
+    model: AgentModelConfig, limits: ExecutionLimits, retrieval: RetrievalPolicy | None = None
+) -> AgentDefinition:
+    """The Feedback agent: its rules, then the khai.cv tool rules and its agent instructions
+    (``instructions/feedback.md``); the Feedback-role khai.cv tools, which only read."""
+    return AgentDefinition(
+        ref=FEEDBACK_AGENT,
+        task_name=FEEDBACK_TASK_NAME,
+        instructions=f"{FEEDBACK_AGENT_RULES}\n{khai_cv_instructions(FEEDBACK_ROLE)}",
+        instruction_role=Role.SYSTEM,
+        model=model,
+        limits=limits,
+        allowed_tools=khai_cv_tool_refs(FEEDBACK_ROLE),
+        input_schema=TASK_SCHEMA,
+        retrieval=retrieval,
+    )
+
+
+def feedback_agent_binding(agent: SubAgent) -> BoundTool:
+    """The gateway's ``feedback_agent`` tool as a registry binding (``agent``: the Feedback agent):
+    the agent only reads, so the tool is read-only; its deadline is the toolset's (a whole Feedback
+    agent run). Its call rules are ``FEEDBACK_DELEGATE_RULES``, part of Intake's system prompt."""
+    definition = ToolDefinition(
+        name=FEEDBACK_TOOL.name,
+        version=FEEDBACK_TOOL.version,
+        description=(
+            "Ask the KHAI Feedback agent why something failed or what happened to a plan. It reads "
+            "the evidence (the gateway log, the plan store, gear sessions, Jobs) and reports the "
+            "cause with that evidence."
+        ),
+        input_schema=DELEGATE_SCHEMA,
+    )
+    handler = SubAgentHandler(agent, "Feedback agent", feedback_task)
+    return BoundTool(definition=definition, handler=handler, effect=ToolEffect.READ_ONLY)

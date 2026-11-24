@@ -10,6 +10,7 @@ import json
 import logging
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -496,6 +497,92 @@ def test_a_session_cancelled_before_its_driver_ran_opens_no_container(tmp_path):
         time.sleep(0.01)
     assert sessions.status("plan-a.3.data").state is JobState.CANCELLED
     assert (site.opened, site.released) == ([], [("plan-a", SessionState.CANCELLED)])
+
+
+class ParkingGear(GearSessions):
+    """A gear whose driver records each run of the session (``drives``) and leaves it as it was, whose
+    run is parked on its ``baseline_check`` step, and whose runner records each decision answer it
+    takes (``answers``)."""
+
+    part = "Parking Gear"
+    request_schema = {"type": "object"}
+
+    def __init__(self, site) -> None:
+        super().__init__(site)
+        self.drives, self.answers = [], []
+
+    def _run(self, job_id, record):
+        self.drives.append(job_id)
+        return dict(record)
+
+    def _run_of(self, record):
+        return {"steps": {"baseline_check": {"status": "awaiting_review"}}}
+
+    def _runner(self, job, spec=None):
+        def answer_decision(run_id, step, answer, metadata):
+            self.answers.append((step, answer))
+
+        return SimpleNamespace(runner=SimpleNamespace(answer_decision=answer_decision)), None
+
+
+SESSION = {"job": {"plan_id": "plan-a"}, "run_id": "run-a"}
+
+
+def parked(deadline_in: float = 3600.0) -> dict:
+    """A session parked on its run's decision, which is open for ``deadline_in`` seconds more."""
+    decision = {
+        "step": "baseline_check",
+        "point": "next_branch",
+        "decision_deadline": time.time() + deadline_in,
+    }
+    return {**SESSION, "state": SessionState.AWAITING_DECISION, "decision": decision}
+
+
+def test_a_status_read_from_before_the_session_parked_does_not_run_it_again(tmp_path, monkeypatch):
+    """A ``status`` read saw the session running, then waited for the worker's GPU usage while the
+    session's driver parked it on a decision and ended. The driver the read started then ran the parked
+    session again, saved running meanwhile, so the decision's answer was refused (``decision_not_pending``),
+    and each such read started the next one. The session now waits for its answer, which runs it."""
+    sessions = ParkingGear(UnsharedSite(tmp_path))
+    session = parked()
+    sessions._save("plan-a.1.data", {**session, "state": SessionState.RUNNING})  # its driver runs it
+    sessions._drive = sessions._advance  # the driver a status read starts, run here
+
+    def usage(record):  # meanwhile, its driver parks the session on the decision and ends
+        sessions._save("plan-a.1.data", session)
+        return 0.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sessions, "_usage", usage)
+        assert sessions.status("plan-a.1.data").state is JobState.RUNNING  # as the read saw it
+    assert sessions.drives == []
+    assert sessions.pending_decision("plan-a.1.data") == session["decision"]
+    sessions.answer_decision("plan-a.1.data", "baseline_check", {"branch": "data_gear"}, "agent")
+    assert sessions.answers == [("baseline_check", {"branch": "data_gear"})]
+    assert sessions.drives == ["plan-a.1.data"]
+
+
+@pytest.mark.parametrize(
+    ("state", "deadline_in", "cancel", "driven"),
+    [
+        (SessionState.SUBMITTED, None, False, True),
+        (SessionState.RUNNING, None, False, True),  # after a gateway restart, the next status resumes it
+        (SessionState.AWAITING_DECISION, 3600.0, False, False),  # it waits for its answer
+        (SessionState.AWAITING_DECISION, -1.0, False, True),  # past its deadline: its run stops unanswered
+        (SessionState.AWAITING_DECISION, 3600.0, True, True),  # asked to stop
+        (SessionState.SUCCEEDED, None, False, False),
+        (SessionState.FAILED, None, False, False),  # only a resume (``submit`` again) runs it again
+        (SessionState.CANCELLED, None, False, False),
+    ],
+)
+def test_a_driver_runs_only_a_session_with_work_to_do(tmp_path, state, deadline_in, cancel, driven):
+    sessions = ParkingGear(UnsharedSite(tmp_path))
+    record = parked(deadline_in) if deadline_in is not None else {**SESSION, "state": state}
+    sessions._save("plan-a.1.data", record)
+    if cancel:
+        sessions._cancel_marker("plan-a.1.data").touch()
+    sessions._advance("plan-a.1.data")
+    assert sessions.drives == (["plan-a.1.data"] if driven else [])
 
 
 class RecoveringRunner:

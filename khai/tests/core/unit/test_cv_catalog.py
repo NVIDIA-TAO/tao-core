@@ -344,7 +344,8 @@ def test_normalize_canonicalizes_roles_settings_and_kpi():
 
 def test_the_canonical_form_is_itself_a_valid_request_and_normalizing_is_idempotent():
     evaluate = {**{k: v for k, v in REQUEST.items() if k != "deft"}, "workflow": "evaluation"}
-    for request in (REQUEST, evaluate, {**evaluate, "evaluation": {}}):
+    changed = {**REQUEST, "model": {"id": "segformer", "config": {"train": {"batch_size": 32}}}}
+    for request in (REQUEST, evaluate, {**evaluate, "evaluation": {}}, changed):
         value = normalize(request)
         assert Request.check(value) is value
         assert normalize(value) == value
@@ -360,6 +361,25 @@ def test_normalize_returns_a_copy_and_treats_null_blocks_as_omitted():
     value = normalize({**REQUEST, "model": None, "kpi": None})
     assert value["model"] == {}
     assert "kpi" not in value
+
+
+def test_model_config_changes_the_one_model_given_by_id_or_by_its_canonical_form():
+    config = {"train": {"batch_size": 32}}
+    # model.id's canonical form: the id as the one candidate, max_candidates 1, the config kept.
+    canonical = {"candidates": ["segformer"], "max_candidates": 1, "config": config}
+    assert normalize({**REQUEST, "model": {"id": "segformer", "config": config}})["model"] == canonical
+    assert normalize({**REQUEST, "model": canonical})["model"] == canonical
+    # A block that may choose another model, or names none, cannot change one model's configuration.
+    for model in (
+        {"config": config},
+        {"candidates": ["segformer", "oneformer"], "config": config},
+        {"candidates": ["segformer", "oneformer"], "max_candidates": 1, "config": config},
+        {"candidates": ["segformer"], "config": config},
+        {"candidates": ["segformer"], "max_candidates": 2, "config": config},
+        {"candidates": {"ids": ["segformer"]}, "max_candidates": 1, "config": config},
+    ):
+        with pytest.raises(ValueError, match="give model.id"):
+            normalize({**REQUEST, "model": model})
 
 
 def test_a_null_model_id_or_candidates_counts_as_omitted():

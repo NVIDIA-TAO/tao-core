@@ -4,17 +4,21 @@
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 
 import harness_support
 import pytest
-from harness_support import SCENARIO, task, write_site
+from harness_support import MODEL_A, SCENARIO, task, write_site
 
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.defaults import with_methods
 from khai.core.errors import CapabilityError, KhaiError, NotFoundError, ValidationError
+from khai.harness.agents.cv_agent import CV_AGENT as CV_AGENT_REF
+from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
 from khai.harness.agents.instructions import (
     CV_AGENT,
+    FEEDBACK,
     GEAR_AGENT,
     INTAKE,
     PLAN_SUPERVISOR,
@@ -22,6 +26,7 @@ from khai.harness.agents.instructions import (
 )
 from khai.harness.agents.khai_cv_tool import (
     CV_AGENT_ROLE,
+    FEEDBACK_ROLE,
     INTAKE_ROLE,
     PLAN_SUPERVISOR_ROLE,
     KhaiCvToolSettings,
@@ -32,6 +37,7 @@ from khai.harness.agents.khai_cv_tool import (
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.session import endpoint_defaults, load_site
 from khai.harness.cv.registries.packaged import model_manifests
+from khai.harness.logs import CorrelationFilter, TextFormatter
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
 from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
 
@@ -188,15 +194,21 @@ def test_each_action_of_a_role_is_its_own_tool(config):
     assert "# Agent: CV agent" in khai_cv_instructions(CV_AGENT_ROLE)
 
 
-def test_intake_and_the_plan_supervisor_read_the_evidence_of_a_failure_read_only(config):
+def test_the_feedback_agent_and_the_plan_supervisor_read_the_evidence_of_a_failure_read_only(config):
     registry = ToolRegistry(khai_cv_bindings(_settings(config)))
     diagnosis = {"diagnose", "plan_history", "read_file", "search_logs"}
-    for role in (INTAKE_ROLE, PLAN_SUPERVISOR_ROLE):
+    for role in (FEEDBACK_ROLE, PLAN_SUPERVISOR_ROLE):
         bindings = {binding.ref.name: binding for binding in registry.select(khai_cv_tool_refs(role))}
         assert diagnosis <= set(bindings)
         assert {bindings[name].effect for name in diagnosis} == {ToolEffect.READ_ONLY}
         assert "call `diagnose` with the `plan_id`" in khai_cv_instructions(role)
-    assert not diagnosis & {ref.name for ref in khai_cv_tool_refs(CV_AGENT_ROLE)}
+        assert "call `diagnose` without a `plan_id`" in khai_cv_instructions(role)
+    # The Feedback agent only reads; Intake and the CV agent hand failures to it.
+    feedback = registry.select(khai_cv_tool_refs(FEEDBACK_ROLE))
+    assert {binding.effect for binding in feedback} == {ToolEffect.READ_ONLY}
+    assert "# Agent: Feedback agent" in khai_cv_instructions(FEEDBACK_ROLE)
+    for role in (INTAKE_ROLE, CV_AGENT_ROLE):
+        assert not diagnosis & {ref.name for ref in khai_cv_tool_refs(role)}
 
 
 def test_the_diagnosis_actions_read_only_their_owners_plans(config, tmp_path):
@@ -231,7 +243,7 @@ def test_the_diagnosis_actions_read_only_their_owners_plans(config, tmp_path):
     assert run_action(config, "s2", "search-logs", {}, log_dir=logs)["lines"] == []
 
 
-@pytest.mark.parametrize("agent", [INTAKE, CV_AGENT, PLAN_SUPERVISOR, GEAR_AGENT])
+@pytest.mark.parametrize("agent", [INTAKE, CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, GEAR_AGENT])
 def test_each_agent_has_packaged_instructions_without_skill_front_matter(agent):
     text = agent_instructions(agent)
 
@@ -282,7 +294,9 @@ def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(con
     proposed = _dispatch(
         settings, CV_AGENT_ROLE, _call("plan_propose", {"task": task(), "idempotency_key": "p1"}), turn
     )
-    turn.agent_runs.append(object())  # the CV agent ran in this turn: the user has not seen it yet
+    turn.agent_runs.append(
+        SimpleNamespace(agent=CV_AGENT_REF)
+    )  # it ran in this turn: the user has not seen it
 
     create = _dispatch(
         settings, CV_AGENT_ROLE, _call("plan_create", {"task": task(), "idempotency_key": "c1"}), turn
@@ -294,6 +308,18 @@ def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(con
     assert create.failure.kind is ToolFailureKind.NOT_ALLOWED
     assert same_turn.failure.details["error"]["code"] == "approval_pending"
     assert waiting.output["result"]["proposal"]["digest"] == proposed.output["result"]["digest"]
+
+
+def test_a_feedback_agent_run_in_the_turn_does_not_hold_back_the_approval(config):
+    run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"})
+    turn = ToolContext(owner="s1")
+    turn.agent_runs.append(SimpleNamespace(agent=FEEDBACK_AGENT))  # the user asked why something failed
+
+    approved = _dispatch(
+        _settings(config), INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), turn
+    )
+
+    assert approved.ok and approved.output["result"]["status"] == "queued"
 
 
 def test_approving_creates_exactly_the_proposed_plan_once(config):
@@ -335,6 +361,165 @@ def test_an_approved_plan_is_logged_as_json_with_where_its_record_is(config, cap
     assert {**shown, "resolved": {**shown["resolved"], "cv_defaults": defaults}} == record
     assert "cv_defaults" not in shown["resolved"]
     assert shown["resolved"]["llm_endpoint"] == ENDPOINT
+
+
+def _logged(caplog, event: str) -> list[tuple[int, dict]]:
+    """The level and the JSON fields of each ``event`` line the CV service logged."""
+    lines = [record for record in caplog.records if record.getMessage() == event]
+    return [(record.levelno, json.loads(json.dumps(record.khai_event_fields))) for record in lines]
+
+
+# A KPI metric the task profile does not report: the task cannot be planned (``invalid_task``).
+UNKNOWN_METRIC = {"kpi": {"objectives": [{"metric": "no_such_metric", "target": 0.5}]}}
+
+
+def test_a_drafted_task_is_logged_at_info_as_given_and_as_completed(config, caplog):
+    given = task()
+    with caplog.at_level(logging.INFO, logger="khai.harness.cv.loop.service"):
+        draft = run_action(config, "s1", "task-draft", {"task": given})
+
+    ((level, logged),) = _logged(caplog, "task.drafted")
+    assert level == logging.INFO
+    assert (logged["session_id"], logged["digest"]) == ("s1", draft["digest"])
+    assert logged["task"] == given
+    assert logged["completed"] == json.loads(json.dumps(draft["task"]))
+    assert _logged(caplog, "task.draft_failed") == []
+
+
+def test_a_refused_draft_or_proposal_is_logged_with_why_and_its_task(config, caplog):
+    invalid = task(**UNKNOWN_METRIC)
+    # The same refusal with secret-looking text in the task, which the log masks.
+    secret = task(kpi={"objectives": [{"metric": "no_such_metric_token=abc12345", "target": 0.5}]})
+    digest = run_action(config, "s1", "task-draft", {"task": task()})["digest"]
+    # That draft's task.drafted line is captured too when INFO is already on (pytest's --log-level, or
+    # another test's logging setup): only the refused calls' lines are checked.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="khai.harness.cv.loop.service"):
+        with pytest.raises(ValidationError):
+            run_action(config, "s1", "task-draft", {"task": secret})
+        with pytest.raises(ValidationError):
+            run_action(config, "s1", "plan-propose", {"task": invalid, "idempotency_key": "p1"})
+        with pytest.raises(ValidationError):
+            unconfirmed = {"task": task(), "digest": "0" * 64, "idempotency_key": "p2"}
+            run_action(config, "s1", "plan-propose", unconfirmed)
+
+    ((level, drafted),) = _logged(caplog, "task.draft_failed")
+    (first, unplannable), (second, unconfirmed) = _logged(caplog, "plan.propose_failed")
+    assert level == first == second == logging.WARNING
+    assert drafted["session_id"] == "s1"
+    assert drafted["task"]["kpi"]["objectives"][0]["metric"] == "no_such_metric_token=[redacted]"
+    assert "abc12345" not in json.dumps(drafted)
+    for refused in (drafted, unplannable):
+        assert (refused["error_code"], refused["reason"]) == ("invalid_task", "The task cannot be planned")
+        assert any("no_such_metric" in issue for issue in refused["issues"])
+        assert "details" not in refused  # its defaults_applied is not why it was refused
+    assert (unplannable["idempotency_key"], unplannable["task"]) == ("p1", invalid)
+    assert unconfirmed["error_code"] == "unconfirmed_task"
+    assert unconfirmed["reason"] == "The task differs from the draft with that digest"
+    assert (unconfirmed["digest"], unconfirmed["details"]) == ("0" * 64, {"expected_digest": digest})
+    assert _logged(caplog, "task.drafted") == []
+
+
+def test_a_conversations_diagnosis_reads_back_the_refusals_the_service_logged(config, tmp_path):
+    """What the service logs (``task.drafted``, ``plan.propose_failed``) the diagnosis reads back from the
+    gateway log: this conversation's refusal, why, and the draft whose completed task it refused."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    handler = logging.FileHandler(logs / "20261124T080000Z.log")
+    handler.setFormatter(TextFormatter())
+    handler.addFilter(CorrelationFilter())
+    service = logging.getLogger("khai.harness.cv.loop.service")
+    level = service.level
+    service.setLevel(logging.INFO)
+    service.addHandler(handler)
+    try:
+        draft = run_action(config, "s1", "task-draft", {"task": task()})
+        with pytest.raises(ValidationError):
+            unconfirmed = {"task": draft["task"], "digest": "0" * 64, "idempotency_key": "p1"}
+            run_action(config, "s1", "plan-propose", unconfirmed)
+        with pytest.raises(ValidationError):  # another conversation's
+            run_action(
+                config, "s2", "plan-propose", {"task": task(**UNKNOWN_METRIC), "idempotency_key": "p1"}
+            )
+    finally:
+        service.removeHandler(handler)
+        service.setLevel(level)
+        handler.close()
+
+    found = run_action(config, "s1", "diagnose", {}, log_dir=logs)
+
+    (refusal,) = found["refusals"]
+    assert (refusal["event"], refusal["error_code"]) == ("plan.propose_failed", "unconfirmed_task")
+    assert refusal["details"] == {"expected_digest": draft["digest"]}
+    assert (refusal["from_draft"]["digest"], refusal["from_draft"]["refused"]) == (
+        draft["digest"],
+        "completed",
+    )
+    profile = task()["task"]
+    assert {"path": "task", "given": profile, "completed": [profile]} in refusal["from_draft"]["changed"]
+    assert (
+        run_action(config, "s2", "diagnose", {}, log_dir=logs)["refusals"][0]["error_code"] == "invalid_task"
+    )
+
+
+def test_a_refused_plan_approval_replan_or_revision_is_logged_with_why(config, caplog):
+    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})["plan_id"]
+    run_action(config, "s1", "start", {"plan_id": plan_id, "executor": "e1", "idempotency_key": "s1"})
+    run_action(config, "s1", "status", {"plan_id": plan_id})  # the stage ends: awaiting a decision
+    with caplog.at_level(logging.INFO, logger="khai.harness.cv.loop.service"):
+        with pytest.raises(NotFoundError):
+            run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"})
+        with pytest.raises(ValidationError):
+            run_action(config, "s1", "plan-create", {"task": task(**UNKNOWN_METRIC), "idempotency_key": "c2"})
+        with pytest.raises(KhaiError):
+            change = {"plan_id": plan_id, "change": UNKNOWN_METRIC, "reason": "r", "idempotency_key": "r1"}
+            run_action(config, "s1", "replan", change)
+        checked = run_action(config, "s1", "revision-validate", {"plan_id": plan_id, "gears": {}})
+        with pytest.raises(KhaiError):
+            run_action(config, "s1", "propose", {"plan_id": plan_id, "proposal": {}, "idempotency_key": "x1"})
+
+    events = ("plan.approve_failed", "plan.create_failed", "plan.replan_failed", "revision.invalid")
+    lines = [_logged(caplog, event) for event in (*events, "revision.propose_failed")]
+    assert [len(logged) for logged in lines] == [1] * 5
+    assert {level for ((level, _),) in lines} == {logging.WARNING}
+    approval, creation, replan, revision, proposal = (fields for ((_, fields),) in lines)
+    assert (approval["error_code"], approval["idempotency_key"]) == ("no_proposal", "a1")
+    assert approval["reason"] == "There is no plan proposal to approve"
+    assert any("no_such_metric" in issue for issue in creation["issues"])
+    assert (replan["plan_id"], replan["change"]) == (plan_id, UNKNOWN_METRIC)
+    assert replan["error_code"] and replan["reason"]
+    assert (revision["plan_id"], revision["issues"]) == (plan_id, checked["issues"])
+    assert not checked["valid"] and checked["issues"]
+    assert (proposal["plan_id"], proposal["idempotency_key"]) == (plan_id, "x1")
+    assert proposal["error_code"] and proposal["reason"]
+
+
+def test_a_draft_that_changes_the_model_settings_is_proposed_and_approved_as_drafted(config):
+    change = {"model": {"variant": "fixture-v2"}}
+    draft = run_action(config, "s1", "task-draft", {"task": task(model={"id": MODEL_A, "config": change})})
+    # The agent proposes the draft's completed task, whose model is the id's canonical form.
+    proposal = {"task": draft["task"], "digest": draft["digest"], "idempotency_key": "p1"}
+    proposed = run_action(config, "s1", "plan-propose", proposal)
+    approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"})
+    plan = run_action(config, "s1", "plan", {"plan_id": approved["plan_id"]})["spec"]
+
+    assert draft["task"]["model"] == {"candidates": [MODEL_A], "max_candidates": 1, "config": change}
+    assert proposed["digest"] == plan["task_digest"] == draft["digest"]
+    assert plan["gears"]["model"]["model_id"] == MODEL_A
+    assert plan["gears"]["data_gear"]["config"] == change
+
+
+def test_a_plan_that_changes_the_model_settings_can_be_replanned(config):
+    change = {"model": {"variant": "fixture-v2"}}
+    created = {"task": task(model={"id": MODEL_A, "config": change}), "idempotency_key": "c1"}
+    old = run_action(config, "s1", "plan-create", created)
+    # The new task is the old plan's task, whose model is the id's canonical form, with the change.
+    replan = {"plan_id": old["plan_id"], "change": {"budget": {"gpu_hours": 20}}, "reason": "r"}
+    new = run_action(config, "s1", "replan", {**replan, "idempotency_key": "r1"})
+    plan = run_action(config, "s1", "plan", {"plan_id": new["plan_id"]})["spec"]
+
+    assert (plan["parent_plan_id"], plan["budget"]["gpu_hours"]) == (old["plan_id"], 20)
+    assert plan["gears"]["data_gear"]["config"] == change
 
 
 def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(config):
@@ -465,16 +650,12 @@ def test_the_intake_plan_command_tool_posts_a_plan_command(config):
     assert [ref.name for ref in khai_cv_tool_refs(INTAKE_ROLE)] == [
         "attempt",
         "catalog",
-        "diagnose",
         "plan",
         "plan_approve",
         "plan_command",
-        "plan_history",
         "plan_proposal",
         "plan_resume",
-        "read_file",
         "runs",
-        "search_logs",
         "status",
     ]
     assert posted.ok and context.posted_command

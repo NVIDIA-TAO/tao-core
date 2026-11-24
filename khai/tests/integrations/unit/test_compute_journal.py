@@ -28,6 +28,7 @@ from khai.core.errors import (
     SchemaVersionError,
     ValidationError,
 )
+from khai.integrations.compute.backends.registered import RegisteredCompute, journal_job_records
 from khai.integrations.compute.journal import JobJournal, SubmissionState
 
 
@@ -536,3 +537,24 @@ def test_not_sent_reset_and_stop_retirement_commit_together(journal, spec, monke
     assert retired.submission_attempt is None
     assert retired.snapshot.error == error
     assert JobJournal(journal.path).load(handle) == retired
+
+
+def test_a_diagnosis_reads_a_plans_jobs_from_the_journal_file_alone(journal, spec, tmp_path):
+    async def never_connects():
+        raise AssertionError("a diagnosis connects no controller")
+
+    entry = journal.reserve(spec)
+    error = ProviderError("operation_failed", "khai-op exited with 137").info
+    journal.observe(replace(entry.snapshot, state=JobState.FAILED, exit_code=137, error=error, version=1))
+    other = replace(spec.key.execution, plan_id="other", job_id="job-2")
+    journal.reserve(replace(spec, key=replace(spec.key, execution=other), submission_key="submit-2"))
+
+    (record,) = journal_job_records(tmp_path, "plan")  # the journal's folder: jobs.sqlite in it
+
+    assert (record["job_id"], record["project_id"], record["run_id"]) == ("job", "project", "run")
+    assert (record["state"], record["exit_code"]) == ("failed", 137)
+    assert record["error"]["code"] == "operation_failed"
+    assert journal_job_records(tmp_path, "unknown") == []
+    assert journal_job_records(tmp_path / "missing", "plan") == []
+    assert RegisteredCompute(never_connects, journals=tmp_path).job_records("plan") == [record]
+    assert RegisteredCompute(never_connects).job_records("plan") == []

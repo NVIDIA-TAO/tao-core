@@ -175,7 +175,7 @@ Three KHAI programs:
    gateway over REST and server-sent events on loopback (`127.0.0.1:8650`).
 2. **The gateway** (`khai gateway serve`, one per deployment) runs in the `khai-gateway:v1.0` image,
    in an OpenShell sandbox or a plain Docker container. It keeps the sessions (SQLite), runs the
-   agents (Intake, the CV agent, the plan supervisor) against the LLM endpoint, and runs the plan
+   agents (Intake, the CV agent, the Feedback agent, the plan supervisor) against the LLM endpoint, and runs the plan
    scheduler and executor threads, which drive each plan's gear sessions on the host. It downloads
    the teacher's files into the models store and sends every Job to a worker through its compute
    controller and its worker listener (WebSocket, `0.0.0.0:2333`, open enrollment).
@@ -218,7 +218,11 @@ the worker never holds S3 credentials).
    Model Gear, or the end. Rules in code, not in prompts, enforce the budgets, the deadline and
    stop requests.
 5. Intake tells you in the chat when the plan is submitted, when a stage ends, when a decision waits
-   too long and when the plan ends, and explains a failure from its evidence (the `diagnose` tool).
+   too long and when the plan ends. When you ask why something failed or what happened to a plan,
+   or the CV agent could not propose one, Intake asks the Feedback agent. It gathers the evidence
+   with read-only tools and explains the failure from it. The evidence comes from the gateway log
+   (refused calls, the drafted tasks, each plan's execution facts), the plan store, the gear
+   sessions' records and the Jobs' files and journal.
 
 The component maps go further: [apps](docs/apps/components.md), [harness](docs/harness/components.md),
 [integrations](docs/integrations/components.md), and the
@@ -438,6 +442,9 @@ What a plan does can be followed in that log, one line per fact:
 | Line | Says |
 | --- | --- |
 | `gateway.paths` | Once at start: where the gateway keeps its state. `database` (conversations), `telemetry`, `work_dir`, `logs`, `cv_config`, `cv_database` (`state/loop.sqlite`: plans, proposals, attempts), `plans` (`state/work/<plan>/`: `plan.json` and `delivery/`), `site`, `jobs` (`gears/compute/jobs/<job>/`: `job.json`, `inputs/`, `outputs/`), `runner` (`gears/runner`: the artifact cache, runs, step work), `gear_sessions`, `datasets`, `models`, `compute_journal`. |
+| `task.drafted` | Each task an agent drafts (`task_draft`), at INFO: the task as the agent gave it (`task`), as khai completed it (`completed`) and its `digest`. |
+| `task.draft_failed`, `plan.propose_failed`, `plan.approve_failed`, `plan.create_failed`, `plan.replan_failed`, `revision.propose_failed` | A refused draft, proposal, approval, plan, replan or revision, at WARNING. Why comes first: `error_code`, `reason`, each of the `issues` and any other `details`. Then the task or change the call was given. |
+| `revision.invalid` | A gears draft for a plan's next revision that `revision_validate` found invalid, with its `issues` (WARNING). |
 | `plan.approved` | The approved plan as JSON (`plan.created` for a replan): its record without the CV defaults, and where `plan.json` is. |
 | `gear.containers_opened` | Each gear image's pinned reference (`nvcr.io/...@sha256:...`) and digest. |
 | `step.started`, `step.completed`, `step.failed`, `step.awaiting_decision`, `step.cancelled` | Each step of a gear run (`i1_gap`, `i1_select`...) as it starts and ends, with its gear, plan, run, attempt and, on failure, its error. |

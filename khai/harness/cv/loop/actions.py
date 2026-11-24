@@ -286,12 +286,18 @@ ACTIONS: dict[str, Action] = {
         True,
     ),
     "diagnose": Action(
-        "Show the evidence of a plan's failure: one attempt's stages and steps with each error, its code"
-        " and details (their remediation says what fixes it), what its gear sessions saved (the model"
-        " files they downloaded, their run's failed steps) and their last gateway log lines. Reads"
-        " only; secrets are masked.",
-        (PLAN, Param("attempt", "The attempt number (default: the latest)", Kind.INTEGER, required=False)),
-        lambda service, v: service.diagnose(v["plan_id"], v.get("attempt")),
+        "Show the evidence of a failure. Without plan_id, this conversation's: its latest refused calls"
+        " from the gateway log (a draft, proposal, approval, plan, replan or revision), each with why"
+        " (error code, reason, issues) and, when its task is one a draft completed, what that draft"
+        " changed; its waiting proposal and its plans. With plan_id, one attempt's stages and steps"
+        " with each error, its code and details (their remediation says what fixes it), what its gear"
+        " sessions saved (the model files they downloaded, their run's failed steps), their last"
+        " gateway log lines and the plan's refused calls. Reads only; secrets are masked.",
+        (
+            Param("plan_id", "The plan id; omit it for this conversation's refused calls", required=False),
+            Param("attempt", "The attempt number (default: the latest)", Kind.INTEGER, required=False),
+        ),
+        lambda service, v: service.diagnose(v.get("plan_id"), v.get("attempt")),
         False,  # reads only what was saved: running stages are not advanced around it
     ),
     "plan-history": Action(
