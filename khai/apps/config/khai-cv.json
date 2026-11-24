@@ -7,9 +7,9 @@
     "root": "gears",
     "execution": {
       "images": {
-        "pytorch": "nvcr.io/nvstaging/tao/tao-pytorch@sha256:ac1b896437b48122453d9be3fed030710e81a6443b0d3eec0b72975a01886cea",
-        "deploy": "nvcr.io/nvstaging/tao/tao-deploy@sha256:ec9b7c30223c62af11f097db5a587470deb2ea6d8ba44563e10cb249bd039bc9",
-        "data_services": "nvcr.io/nvstaging/tao/tao-data-services@sha256:30dd72610d1f5df0608a69c742762b1148dbb8c6ea3c2bf1c51ddaaefff502d9"
+        "pytorch": "nvcr.io/nvstaging/tao/tao-pytorch@sha256:7e592c664865ba75549709ec1e6b633b3218c41e82b9bf0415f24f45ce768a47",
+        "deploy": "nvcr.io/nvstaging/tao/tao-deploy@sha256:ac07c8123d531d021e043e5ee6c016d96e2e81f220a8e899d62cddd5801d4f8f",
+        "data_services": "nvcr.io/nvstaging/tao/tao-data-services@sha256:7b02230b9b96a65e3518cd2019ba359910d00b45584fc45b3ed6e2b52d37de4d"
       },
       "default_image": "pytorch",
       "operation_images": {
