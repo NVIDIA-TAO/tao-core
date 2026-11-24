@@ -22,11 +22,15 @@ from khai.core.interfaces.knowledge import KnowledgePort
 from khai.harness.agents.agent_tasks import AgentTasks, gear_agent_tasks
 from khai.harness.agents.cv_agent import (
     CV_AGENT,
-    CvAgent,
     cv_agent_binding,
     cv_agent_definition,
 )
 from khai.harness.agents.definitions import AgentCatalog, ExecutionLimits
+from khai.harness.agents.feedback_agent import (
+    FEEDBACK_AGENT,
+    feedback_agent_binding,
+    feedback_agent_definition,
+)
 from khai.harness.agents.intake import IntakeAgent, intake_definition
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, khai_cv_bindings
 from khai.harness.agents.plan_supervisor import (
@@ -35,6 +39,7 @@ from khai.harness.agents.plan_supervisor import (
     plan_supervisor_definition,
 )
 from khai.harness.agents.retrieval import RetrievalPolicy
+from khai.harness.agents.task_agent import SubAgent
 from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.context.retrieval import RetrievalPorts
@@ -502,10 +507,12 @@ async def _catalog_knowledge(
 def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agents:
     """Compose the OpenAI-compatible provider and the khai.harness agents on it, each from its
     definition, over one context builder. With the khai.cv settings, one tool registry holds every
-    khai.cv action binding and the ``cv_agent`` binding, and one dispatcher runs them for all
-    agents, each limited to its role's tools: Intake (its agent instructions, the ``cv_agent`` tool
-    and the Intake-role khai.cv tools), the CV agent, the plan supervisor (run in the plan
-    executor) and the gear agent (the agent tasks that answer the gears' decisions). The CV agent
+    khai.cv action binding and the ``cv_agent`` and ``feedback_agent`` bindings, and one dispatcher
+    runs them for all agents, each limited to its role's tools: Intake (its agent instructions, the
+    ``cv_agent`` and ``feedback_agent`` tools and the Intake-role khai.cv tools), the CV agent, the
+    Feedback agent (it explains a failure or a plan's history from its evidence, with read-only
+    tools), the plan supervisor (run in the plan executor) and the gear agent (the agent tasks that
+    answer the gears' decisions). The CV agent
     gets the CV catalog knowledge when it was ingested; Intake retrieves only the configured
     documents and lists the catalog with its ``catalog`` tool, which has every model, where the
     retrieved records can be a subset. All agents use the same provider and model.
@@ -585,6 +592,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
                 internal,
                 agent_knowledge_policy(settings.rag, settings.knowledge, "intent"),
             ),
+            feedback_agent_definition(agent_model, internal),
             plan_supervisor_definition(agent_model, internal),
             intake_definition(
                 settings.gateway,
@@ -600,8 +608,8 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         definitions = AgentCatalog(
             definitions=tuple(replace(item, compaction=policy) for item in definitions.definitions)
         )
-    cv_agent = CvAgent(definitions.resolve(CV_AGENT), provider, builder)
-    registry.register(cv_agent_binding(cv_agent))
+    registry.register(cv_agent_binding(SubAgent(definitions.resolve(CV_AGENT), provider, builder)))
+    registry.register(feedback_agent_binding(SubAgent(definitions.resolve(FEEDBACK_AGENT), provider, builder)))
     supervisor = PlanSupervisor(definitions.resolve(PLAN_SUPERVISOR), provider, builder)
     intake = IntakeAgent(definitions.resolve(settings.gateway), provider, builder)
     gear = gear_agent_tasks(

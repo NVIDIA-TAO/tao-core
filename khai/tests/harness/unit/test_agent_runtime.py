@@ -25,9 +25,11 @@ from khai.core.contracts.tools import ToolCall, ToolDefinition
 from khai.core.errors import BudgetExceeded, CapabilityError, ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
-from khai.harness.agents.cv_agent import HANDOFFS_EXHAUSTED, CvAgentHandler
+from khai.harness.agents.cv_agent import cv_task
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
+from khai.harness.agents.feedback_agent import feedback_task
 from khai.harness.agents.retrieval import MemoryRetrieval, RetrievalPolicy, RetrievalQuery
+from khai.harness.agents.task_agent import HANDOFFS_EXHAUSTED, SubAgentHandler
 from khai.harness.context.builder import ContextBuilder, ContextInput, next_window
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.loop import run_tool_loop
@@ -299,16 +301,42 @@ def test_the_window_never_grows_past_the_definition_or_below_zero():
     assert next_window(definition, 2, 1_500) == 0
 
 
-def test_the_cv_agent_tool_refuses_more_handoffs_than_the_run_allows():
+def test_a_sub_agent_tool_refuses_more_handoffs_than_the_run_allows():
     class _NeverRuns:
         async def run(self, task, context):
-            raise AssertionError("no CV agent run past the limit")
+            raise AssertionError("no agent run past the limit")
 
     context = ToolContext(owner="s", max_handoffs=0)
-    failure = asyncio.run(
-        CvAgentHandler(_NeverRuns())({"instruction": "propose", "intent": "x"}, context)
+    handovers = (
+        ("CV agent", cv_task, {"instruction": "propose", "intent": "x"}),
+        ("Feedback agent", feedback_task, {"question": "Why did it fail?"}),
     )
-    assert failure.details == {"code": HANDOFFS_EXHAUSTED}
+    for label, task, arguments in handovers:
+        failure = asyncio.run(SubAgentHandler(_NeverRuns(), label, task)(arguments, context))
+        assert failure.details == {"code": HANDOFFS_EXHAUSTED}
+        assert failure.message == f"No more {label} runs in this turn (at most 0)"
+
+
+def test_the_feedback_agent_tool_hands_over_the_question_and_returns_the_report():
+    class _Explains:
+        def __init__(self):
+            self.tasks = []
+
+        async def run(self, task, context):
+            self.tasks.append(task)
+            return SimpleNamespace(error=None, report="The proposal was refused: …")
+
+    agent = _Explains()
+    context = ToolContext(owner="s", max_handoffs=2)
+    question = {"question": "Why could the plan not be proposed?", "report": "I couldn't save a proposal"}
+    handler = SubAgentHandler(agent, "Feedback agent", feedback_task)
+    result = asyncio.run(handler(question, context))
+    planned = asyncio.run(handler({"question": "Why?", "plan_id": "p1"}, context))
+
+    assert result == planned == {"report": "The proposal was refused: …"}
+    assert [task.to_input() for task in agent.tasks] == [question, {"question": "Why?", "plan_id": "p1"}]
+    assert [task.plan_id for task in agent.tasks] == [None, "p1"]
+    assert len(context.agent_runs) == 2
 
 
 def test_agent_context_telemetry_keeps_correlation_and_budget_failures():

@@ -10,11 +10,12 @@ from importlib.resources import files
 
 INTAKE = "intake"
 CV_AGENT = "cv-agent"
+FEEDBACK = "feedback"
 PLAN_SUPERVISOR = "plan-supervisor"
 GEAR_AGENT = "gear-agent"
 
 
 def agent_instructions(agent: str) -> str:
-    """The instructions of ``agent`` (``INTAKE``, ``CV_AGENT``, ``PLAN_SUPERVISOR`` or
+    """The instructions of ``agent`` (``INTAKE``, ``CV_AGENT``, ``FEEDBACK``, ``PLAN_SUPERVISOR`` or
     ``GEAR_AGENT``)."""
     return (files(__name__) / f"{agent}.md").read_text(encoding="utf-8").strip()

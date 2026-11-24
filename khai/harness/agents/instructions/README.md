@@ -8,6 +8,7 @@ directory has to be configured.
 | --- | --- | --- |
 | `intake.md` | Intake | `agents/intake.py` `intake_definition` |
 | `cv-agent.md` | CV agent | `agents/khai_cv_tool.py` `CV_AGENT_ROLE` |
+| `feedback.md` | Feedback agent | `agents/khai_cv_tool.py` `FEEDBACK_ROLE` |
 | `plan-supervisor.md` | plan supervisor | `agents/khai_cv_tool.py` `PLAN_SUPERVISOR_ROLE` |
 | `gear-agent.md` | gear agent | `agents/agent_tasks.py` `gear_agent_tasks` |
 

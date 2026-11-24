@@ -69,8 +69,10 @@ from khai.core.cv.container import (
     IMAGE_DIGEST_ENV,
     INPUTS_DIR,
     JOB_FILE,
+    LOG_FILE,
     MANIFEST_FILE,
     OUTPUTS_DIR,
+    PROGRESS_FILE,
     RESULT_FILE,
     Exit,
     JobState,
@@ -101,6 +103,7 @@ from khai.harness.cv.runner.engine import RecoveryRequired, Runner, RunnerOption
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.operations import (
     JOB_LOST,
+    OPERATIONS_DIR,
     RETRYABLE_JOB_CODES,
     DatasetOperations,
     OperationClient,
@@ -129,6 +132,9 @@ JOBS_DIR = "jobs"  # <execution.root>/jobs/<job id>: the Job folders, mounted at
 IDLE_ARGV = (ENTRYPOINT, "idle")  # a gear container waits for its Jobs
 LOG_LINES, LOG_BYTES = 40, 16384  # the log read back for a failed Job
 EVIDENCE_FILES = 50  # how many of a model release's files a session's evidence lists
+EVIDENCE_JOBS = 3  # how many of a failed step's latest Jobs a session's evidence shows
+EVIDENCE_OUTPUT_LINES = 30  # how many of the last lines of a Job's operation.log it shows
+EVIDENCE_TAIL_BYTES = 64 * 1024  # how much of the end of a Job's file is read for its last lines
 CALL_SECONDS = 120.0  # one controller call, beyond a Job start's own waits
 UNCERTAIN = "uncertain"  # the controller cannot say whether it accepted a Job
 UNCONFIRMED_FILE = "unconfirmed"  # in a Job folder: since when the worker has not confirmed the Job
@@ -1679,7 +1685,8 @@ class GearSessions:
         needed (its job's checkpoint source, its error's ``uri``) as ``models``: the models store's
         listing of its files, ``held: false`` when the store has none; its run's ``status`` and
         ``reason`` and its failed or uncertain steps (``failed_steps``: each one's attempt, error and
-        error code). None for an unknown session."""
+        error code, and its latest Jobs: their result, the end of their log, their last progress and
+        the compute journal's record, ``_step_jobs``). None for an unknown session."""
         record = self._load(job_id)
         if record is None:
             return None
@@ -1704,6 +1711,7 @@ class GearSessions:
             return evidence
         if run is not None:
             evidence["run"] = {"id": run["id"], "status": run["status"], "reason": run.get("reason")}
+            journal: dict[str, dict[str, Any]] = {}
             evidence["failed_steps"] = [
                 {
                     "step": step,
@@ -1711,11 +1719,71 @@ class GearSessions:
                     "attempt": state.get("attempt"),
                     "error": (state.get("error_detail") or {}).get("message"),
                     "error_code": (state.get("error_detail") or {}).get("error_code"),
+                    "jobs": self._step_jobs(run["id"], step, journal),
                 }
                 for step, state in run["steps"].items()
                 if state["status"] in (StepState.FAILED, StepState.UNCERTAIN)
             ]
         return evidence
+
+    def _step_jobs(self, run_id: str, step: str, journal: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        """The evidence of the latest Jobs (``EVIDENCE_JOBS``, oldest first) that the run's ``step``
+        submitted (its submission records: every attempt's Job), each from what this host keeps of it
+        (``_job_evidence``); none on a site that runs no Jobs. ``journal`` caches each plan's compute
+        journal records by Job id."""
+        if self._site.execution is None:
+            return []
+        submitted = []
+        for path in (Path(self._site.providers.work) / run_id / OPERATIONS_DIR).glob("*.json"):
+            try:
+                saved = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            request = saved.get("request") if isinstance(saved, Mapping) else None
+            if isinstance(request, Mapping) and request.get("step_id") == step:
+                submitted.append((saved.get("submitted_at") or 0.0, request))
+        submitted.sort(key=lambda item: item[0])
+        return [self._job_evidence(request, journal) for _, request in submitted[-EVIDENCE_JOBS:]]
+
+    def _job_evidence(self, request: Mapping[str, Any], journal: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """One Job's evidence, from its folder and the compute journal (no worker is asked): its
+        ``job_id`` and ``folder``; what its ``outputs/result.json`` says (``result``: its status and
+        error); the last lines of its ``outputs/operation.log`` (``output``, ``EVIDENCE_OUTPUT_LINES``);
+        its last progress line (``progress``); and the journal's record of it (``journal``: its state,
+        exit code, error and times), each when there is one. Secrets are masked; long values are cut
+        (``loggable``). A Job run over S3 keeps its log and progress on the worker until it succeeds."""
+        identity = job_id(request)
+        folder = self._site.folder(request)
+        found: dict[str, Any] = {"job_id": identity, "folder": str(folder)}
+        result = _json_file(folder / OUTPUTS_DIR / RESULT_FILE)
+        if isinstance(result, Mapping) and ("status" in result or "error" in result):
+            found["result"] = loggable({key: result[key] for key in ("status", "error") if key in result})
+        output = _last_lines(folder / OUTPUTS_DIR / LOG_FILE, EVIDENCE_OUTPUT_LINES)
+        if output:
+            found["output"] = [loggable(line) for line in output]
+        progress = _last_lines(folder / PROGRESS_FILE, 1)
+        if progress:
+            try:
+                found["progress"] = loggable(json.loads(progress[0]))
+            except ValueError:
+                found["progress"] = loggable(progress[0])
+        plan_id = str(request.get("plan_id"))
+        if plan_id not in journal:
+            journal[plan_id] = self._journal_records(plan_id)
+        if identity in journal[plan_id]:
+            found["journal"] = loggable(journal[plan_id][identity])
+        return found
+
+    def _journal_records(self, plan_id: str) -> dict[str, dict[str, Any]]:
+        """The compute journal's record of each Job of ``plan_id``, by Job id, from the compute backend's
+        own read of its journal file (``job_records``); empty when the backend keeps none."""
+        read = getattr(self._site.compute, "job_records", None)
+        if read is None:
+            return {}
+        try:
+            return {record["job_id"]: record for record in read(plan_id) if record.get("job_id")}
+        except (KhaiError, OSError):
+            return {}
 
     def _release_files(self, uri: str) -> dict[str, Any]:
         """The models store's listing of release ``uri`` (pinned version, folder, files with sizes), from
@@ -1861,11 +1929,14 @@ class GearSessions:
             thread.start()
 
     def _advance(self, job_id: str) -> None:
-        """Advance the session until its run ends or parks; one driver at a time across processes."""
+        """Advance the session until its run ends or parks; one driver at a time across processes, and
+        only for a session with work to do (``_needs_driver``)."""
         with self._exclusive(job_id) as owned:
             if not owned:
                 return
             record = self._load(job_id)
+            if not self._needs_driver(job_id, record):
+                return
             try:
                 # Every line the session's steps and Jobs log names its gear and plan: this thread
                 # carries none of the executor's bound ids.
@@ -1897,6 +1968,18 @@ class GearSessions:
                 state=record["state"],
                 error_code=record.get("error_code"),
             )
+
+    def _needs_driver(self, job_id: str, record: Mapping[str, Any]) -> bool:
+        """Whether the session has work for a driver: submitted or running, or parked on a decision
+        past its deadline (its run then stops unanswered) or asked to stop. A session parked on an open
+        decision waits for its answer (``answer_decision`` saves it running first) and an ended one
+        stays ended (``_resume`` saves a resumed one running first), whatever started the driver: a
+        ``status`` read that saw the session running before its driver parked it would otherwise run it
+        again, saved running meanwhile, so the decision's answer would be refused."""
+        state = record["state"]
+        if state == SessionState.AWAITING_DECISION:
+            return _past_deadline(record["decision"]) or self._cancel_control(job_id).requested()
+        return state not in _JOB_STATE
 
     def _run(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
         control = self._cancel_control(job_id)
@@ -2146,6 +2229,30 @@ def _prepare_report(save: Callable[[dict[str, Any]], None], control: "SessionCan
             save({"uri": uri, "bytes": done, "total": total})
 
     return report
+
+
+def _json_file(path: Path) -> Any:
+    """The JSON value of the file ``path``; None when it is missing or not JSON."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _last_lines(path: Path, count: int) -> list[str]:
+    """The last ``count`` non-empty lines of the text file ``path`` (read from its last
+    ``EVIDENCE_TAIL_BYTES``); empty when it is missing."""
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - EVIDENCE_TAIL_BYTES))
+            text = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    lines = text.splitlines()
+    if size > EVIDENCE_TAIL_BYTES:
+        lines = lines[1:]  # the first line read is partial
+    return [line for line in lines if line.strip()][-count:]
 
 
 def _preparation_phase(record: Mapping[str, Any]) -> str:

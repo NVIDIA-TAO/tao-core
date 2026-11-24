@@ -369,6 +369,11 @@ def service_session(
                     if config.domain == PRODUCTION_DOMAIN and config.data_gear_root is not None
                     else None
                 ),
+                job_folders=(
+                    config.gear_execution.root / JOBS_DIR
+                    if config.domain == PRODUCTION_DOMAIN and config.gear_execution is not None
+                    else None
+                ),
                 vlm_check=vlm_check,
             )
             yield CvService(ports, config.workspace, owner)

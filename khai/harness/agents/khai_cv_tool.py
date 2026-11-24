@@ -29,7 +29,7 @@ from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKi
 from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
-from khai.harness.agents.instructions import CV_AGENT, PLAN_SUPERVISOR, agent_instructions
+from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
 from khai.harness.cv.loop.actions import ACTIONS, Action, Kind, Param, run_action
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 
@@ -90,15 +90,30 @@ DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-
 # outcome to reconcile.
 READ_ONLY_ACTIONS = READ_ACTIONS | DIAGNOSIS_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
 APPROVAL_PENDING = "approval_pending"
+# The CV agent's name (``cv_agent.CV_AGENT``): only its run in a turn proposed the plan of that turn.
+CV_AGENT_NAME = "khai-cv-agent"
 DIAGNOSIS_RULES = (
     "- When a plan, a stage or a step failed, call `diagnose` with the `plan_id` (and the `attempt`)"
     " before you explain it. It returns each failed step's `error`, `error_code` and `error_details`"
     " (their `remediation` says what fixes it), what the gear sessions saved (the model files they"
-    " downloaded, their run's failed steps) and their last gateway log lines. Explain the cause and"
-    " the fix from what it returned: name the exact file, setting or host it shows, and say so when"
-    " the evidence does not show the cause.\n"
+    " downloaded, their run's failed steps with their latest `jobs`: each Job's `result` error, the"
+    " end of its log (`output`), its last `progress` and the compute `journal`'s state and"
+    " `exit_code`), their last gateway log lines, the plan's execution facts from the gateway log"
+    " (`events`: its stages' ends, rate limits, resumes and failed steps and Jobs) and its refused"
+    " calls (`refusals`). Explain the cause and the fix from what it returned: name the exact file,"
+    " setting or host it shows, and say so when the evidence does not show the cause.\n"
+    "- When a draft, a proposal, an approval or a replan was refused, or the failure is not a plan's,"
+    " call `diagnose` without a `plan_id`: it returns this conversation's latest refused calls"
+    " (`refusals`: each one's `time`, `event`, `error_code`, `reason` and `issues`), the `proposal`"
+    " waiting for approval and its `plans`. A refusal of a task that a draft completed has"
+    " `from_draft`: which of the draft's tasks was refused (`refused`: `given` or `completed`) and"
+    " what the draft changed in it (`changed`: each `path` with its `given` and `completed` value)."
+    " When the refused task is the draft's `completed` one and an issue is about a value the draft"
+    " wrote (a `changed` path), the request did not cause the refusal: KHAI refused a task it"
+    " completed itself, a KHAI defect.\n"
     "- To look further: `read_file` reads a text file a result named by its absolute path (this"
-    " conversation's plan folders, gear session records, the models store's files), a page of"
+    " conversation's plan folders, gear session records, its Jobs' folders such as a Job's whole"
+    " `outputs/operation.log`, the models store's files), a page of"
     " lines at a time (`start`, `next_start`); `search_logs` finds the gateway log lines about this"
     " conversation's plans (`text`, `plan_id`, `since`, `until`); `plan_history` lists every attempt,"
     " stage and step of a plan with their errors, and its plan commands. They read nothing else, and"
@@ -119,13 +134,19 @@ PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     instructions=PLAN_SUPERVISOR,
     rules=DIAGNOSIS_RULES,
 )
+# The Feedback agent explains a failure or a plan's history from its evidence, for Intake: it reads
+# the conversation's plans, proposal and refused calls, and changes nothing.
+FEEDBACK_ROLE = KhaiCvRole(
+    actions=READ_ACTIONS | DIAGNOSIS_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION},
+    instructions=FEEDBACK,
+    rules=DIAGNOSIS_RULES,
+)
 # Intake: creates the proposed plan the user approved, resumes a plan that failed its worker's
-# preflight check once the user fixed the worker, reads a plan's state, explains a failure from its
-# evidence, posts the user's commands about a plan and lists the site's models for the user's
-# questions about them; never changes a plan.
+# preflight check once the user fixed the worker, reads a plan's state, posts the user's commands
+# about a plan and lists the site's models for the user's questions about them; never changes a plan.
+# It hands the explanation of a failure or of a plan's history to the Feedback agent.
 INTAKE_ROLE = KhaiCvRole(
     actions=READ_ACTIONS
-    | DIAGNOSIS_ACTIONS
     | {CATALOG_ACTION, PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION, RESUME_ACTION},
     rules=(
         "- `plan_proposal` shows the plan proposal waiting for the user's approval. Only when the"
@@ -153,8 +174,7 @@ INTAKE_ROLE = KhaiCvRole(
         "- `catalog` lists every model of the site (`models`: each one's `id`, `name`, `model`,"
         " `task_profiles` and `metrics`). When the user asks which models there are, how many, or"
         " whether one is supported, call it and answer from its result only.\n"
-    )
-    + DIAGNOSIS_RULES,
+    ),
 )
 
 
@@ -244,7 +264,9 @@ def tool_name(action: str) -> str:
 
 def khai_cv_bindings(settings: KhaiCvToolSettings) -> tuple[BoundTool, ...]:
     """One registry binding per action an agent role may use: read actions are read-only."""
-    agent_actions = CV_AGENT_ROLE.actions | PLAN_SUPERVISOR_ROLE.actions | INTAKE_ROLE.actions
+    agent_actions = (
+        CV_AGENT_ROLE.actions | PLAN_SUPERVISOR_ROLE.actions | FEEDBACK_ROLE.actions | INTAKE_ROLE.actions
+    )
     return tuple(
         BoundTool(
             definition=_definition(action),
@@ -289,7 +311,9 @@ class KhaiCvActionHandler:
     async def __call__(
         self, arguments: Mapping[str, Any], context: ToolContext
     ) -> Mapping[str, Any] | ToolFailure:
-        if self._action == APPROVE_ACTION and context.agent_runs:
+        if self._action == APPROVE_ACTION and any(
+            run.agent.name == CV_AGENT_NAME for run in context.agent_runs
+        ):
             return ToolFailure(
                 kind=ToolFailureKind.TOOL_ERROR,
                 message=(
