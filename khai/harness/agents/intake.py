@@ -10,7 +10,9 @@ and, once they approve it, creates exactly that plan (``plan-approve``). With it
 reads a plan's state when the user asks, and posts the user's change or stop of a plan as a plan
 command for the plan supervisor. It explains the automatic messages the plan scheduler sends when a
 plan is submitted for execution, when one of its gear stages ends, when its decision is overdue,
-when it ends, and when the plan supervisor handled a plan command. Its definition
+when it ends, and when the plan supervisor handled a plan command. A question about a failure or a
+plan's history, and a proposal the CV agent could not make, it hands to the Feedback agent through
+the ``feedback_agent`` tool, which explains it from its evidence. Its definition
 (``intake_definition``) holds its instructions: its base prompt (``INTAKE_BASE_PROMPT``), its agent
 instructions (``instructions/intake.md``) and its tools' rules.
 """
@@ -23,6 +25,7 @@ from khai.core.contracts.sessions import ConversationMessage
 from khai.core.interfaces.llm import LLMPort
 from khai.harness.agents.cv_agent import CV_AGENT, DELEGATE_RULES, DELEGATE_TOOL
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
+from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_DELEGATE_RULES, FEEDBACK_TOOL
 from khai.harness.agents.instructions import INTAKE, agent_instructions
 from khai.harness.agents.khai_cv_tool import (
     INTAKE_ROLE,
@@ -51,8 +54,9 @@ def intake_instructions() -> str:
 
 
 def intake_tool_rules() -> str:
-    """What teaches Intake its tools: the ``cv_agent`` rules, then the Intake-role khai.cv rules."""
-    return f"{DELEGATE_RULES}\n\n{khai_cv_instructions(INTAKE_ROLE)}"
+    """What teaches Intake its tools: the ``cv_agent`` and ``feedback_agent`` rules, then the
+    Intake-role khai.cv rules."""
+    return f"{DELEGATE_RULES}\n\n{FEEDBACK_DELEGATE_RULES}\n\n{khai_cv_instructions(INTAKE_ROLE)}"
 
 
 PLANS_UNAVAILABLE_RULE = (
@@ -70,14 +74,15 @@ def intake_definition(
     retrieval: RetrievalPolicy | None = None,
 ) -> AgentDefinition:
     """Intake as the gateway agent. With the khai.cv settings: ``INTAKE_BASE_PROMPT``, its agent
-    instructions and its tools' rules, and the ``cv_agent`` tool plus the Intake-role khai.cv tools.
-    Without them: ``INTAKE_BASE_PROMPT`` and ``PLANS_UNAVAILABLE_RULE``, and no tools."""
+    instructions and its tools' rules, and the ``cv_agent`` and ``feedback_agent`` tools plus the
+    Intake-role khai.cv tools. Without them: ``INTAKE_BASE_PROMPT`` and ``PLANS_UNAVAILABLE_RULE``,
+    and no tools."""
     if settings is None:
         instructions, tools, targets = f"{INTAKE_BASE_PROMPT}\n\n{PLANS_UNAVAILABLE_RULE}", (), ()
     else:
         instructions = f"{intake_instructions()}\n\n{intake_tool_rules()}"
-        tools = (DELEGATE_TOOL, *khai_cv_tool_refs(INTAKE_ROLE))
-        targets = (CV_AGENT,)
+        tools = (DELEGATE_TOOL, FEEDBACK_TOOL, *khai_cv_tool_refs(INTAKE_ROLE))
+        targets = (CV_AGENT, FEEDBACK_AGENT)
     return AgentDefinition(
         ref=gateway,
         task_name=CHAT_TASK_NAME,

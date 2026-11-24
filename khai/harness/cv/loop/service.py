@@ -66,7 +66,8 @@ import shutil
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,7 +78,7 @@ from khai.core.cv.container import ExecutionPort
 from khai.core.cv.schema import workflow_id
 from khai.core.cv.validation import atomic_json, inline_refs
 from khai.core.cv.vocab import ErrorCode, Module
-from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
+from khai.core.errors import BudgetExceeded, ConflictError, KhaiError, NotFoundError, ValidationError
 from khai.core.interfaces.telemetry import ModelUsageReader
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.decision_provenance import PROVENANCE_SCHEMA, disclosure, summarize
@@ -106,7 +107,7 @@ from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
 from khai.harness.cv.runner.mining import mining_method
-from khai.harness.cv.runner.operations import mask_secrets
+from khai.harness.cv.runner.operations import loggable, mask_secrets
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
@@ -140,6 +141,41 @@ GEAR_LOG_LINES = 40  # a diagnosed gear session's last log lines
 TRACEBACK_LINES = 30  # unstamped lines kept after a kept log line (its traceback)
 LOG_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?)?")  # a search's since / until
 LOG_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")  # how a gateway log line starts
+# The CV service's evidence lines, which ``diagnose`` reads back from the gateway log: each drafted task
+# (``draft_task``) and each refused call, with why (``_logged_refusal``, ``validate_revision``).
+DRAFTED_EVENT = "task.drafted"
+REFUSAL_EVENTS = frozenset(
+    {
+        "task.draft_failed",
+        "plan.propose_failed",
+        "plan.approve_failed",
+        "plan.create_failed",
+        "plan.replan_failed",
+        "revision.propose_failed",
+        "revision.invalid",
+    }
+)
+# What a diagnosis shows of each refusal line, besides when and what was refused.
+REFUSAL_FIELDS = ("error_code", "reason", "issues", "details", "plan_id", "idempotency_key", "digest")
+REFUSALS_SHOWN = 5  # a diagnosis' latest refusals
+# A plan's execution facts in the gateway log that a diagnosis shows: its stages' ends, rate limits and
+# resumes (``plan.*``), and each warning about its gear sessions, steps and Jobs (a failed preflight,
+# session, step or Job: ``gear.*``, ``step.failed``, ``job.finished``).
+EXECUTION_EVENTS = frozenset(
+    {
+        "plan.stage_ended",
+        "plan.rate_limited",
+        "plan.resumed",
+        "gear.preflight",
+        "gear.session",
+        "gear.session_resumed",
+        "step.failed",
+        "job.finished",
+    }
+)
+EVENTS_SHOWN = 20  # a plan diagnosis' latest execution facts
+DRAFTS_KEPT = 20  # the latest drafts a refused task is matched with (``from_draft``)
+CHANGES_SHOWN = 20  # most of a draft's changes shown with a refusal
 DELIVERY_DIR = "delivery"
 # A plan's record, written when it is created: ``<workspace>/<plan>/plan.json`` (``_write_plan_record``).
 PLAN_FILE = "plan.json"
@@ -352,10 +388,11 @@ class ServicePorts:
     rate_limit_resume_seconds: float = RATE_LIMIT_RESUME_SECONDS
     max_auto_resumes: int = MAX_AUTO_RESUMES
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
-    # What a diagnosis reads: the gateway's log folder and the gear sessions' records folder (None:
-    # this process keeps none).
+    # What a diagnosis reads: the gateway's log folder, the gear sessions' records folder and the Job
+    # folders (``<job id>``, named after their plan: None when this process keeps none).
     log_dir: Path | None = None
     session_records: Path | None = None
+    job_folders: Path | None = None
     vlm_check: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
 
 
@@ -415,13 +452,35 @@ class CvService:
         }
 
     def draft_task(self, task: Any) -> dict[str, Any]:
-        return self._compiler.draft(task)
+        """Complete and check ``task`` (``PlanCompiler.draft``). The gateway log gets the task as given
+        and as completed, with its digest (``task.drafted``, INFO), or why it was refused
+        (``task.draft_failed``, ``_logged_refusal``)."""
+        with self._logged_refusal("task.draft_failed", task=task):
+            draft = self._compiler.draft(task)
+        log_event(
+            _LOGGER,
+            "task.drafted",
+            session_id=self._owner,
+            digest=draft["digest"],
+            task=_masked(task),
+            completed=_masked(draft["task"]),
+        )
+        return draft
 
     def validate_revision(self, plan_id: str, gears: Any) -> dict[str, Any]:
-        """Check a gears draft for the plan's next revision; when valid, return the full gears."""
+        """Check a gears draft for the plan's next revision; when valid, return the full gears. An
+        invalid draft's issues are logged (``revision.invalid``, WARNING)."""
         context = self._gears_context(self._owned_plan(plan_id))
         issues = self._teachers.revision_issues(gears, context)
         if issues:
+            log_event(
+                _LOGGER,
+                "revision.invalid",
+                level=logging.WARNING,
+                session_id=self._owner,
+                plan_id=plan_id,
+                issues=_masked(issues),
+            )
             return {"valid": False, "issues": issues}
         return {"valid": True, "issues": [], "gears": self._teachers.compile(gears, context)}
 
@@ -590,18 +649,38 @@ class CvService:
 
     # --- diagnosis: read-only evidence for explaining a failure (Intake, the plan supervisor)
 
-    def diagnose(self, plan_id: str, attempt: int | None = None) -> dict[str, Any]:
-        """The evidence of one attempt of the plan (default: its latest), to explain a failure: the
-        plan's status and reason, the attempt's reason and, per stage, its outcome and steps (each
-        failed step's ``error``, ``error_code`` and ``error_details``, whose ``remediation`` says what
-        fixes it), what its gear sessions saved (``sessions``: state, error, the model files they
-        downloaded, their run's failed steps) and each session's last gateway log lines (``log``).
-        Reads only what was saved (no worker, Job or source is asked); secrets are masked."""
+    def diagnose(self, plan_id: str | None = None, attempt: int | None = None) -> dict[str, Any]:
+        """The evidence of a failure, to explain it. Reads only what was saved (no worker, Job or source
+        is asked); secrets are masked.
+
+        Without ``plan_id``, this conversation's (``_conversation_evidence``): its latest refused calls
+        from the gateway log, each with why and the draft its task came from, its waiting proposal and
+        its plans.
+
+        With ``plan_id``, one attempt of the plan (default: its latest): the plan's status and reason,
+        its latest execution facts in the gateway log (``events``: ``_execution_events``), its refused
+        calls (``refusals``: a replan, a revision), the attempt's reason and, per stage, its outcome and
+        steps (each failed step's ``error``, ``error_code`` and ``error_details``, whose ``remediation``
+        says what fixes it), what its gear sessions saved (``sessions``: state, error, the model files
+        they downloaded, their run's failed steps with their latest Jobs: each Job's result, the end of
+        its log, its last progress and the compute journal's record) and each session's last gateway
+        log lines (``log``)."""
+        if plan_id is None:
+            if attempt is not None:
+                message = "attempt is one attempt of a plan: give its plan_id"
+                raise ValidationError("invalid_arguments", message, {"attempt": attempt})
+            return self._conversation_evidence()
         plan = self._owned_plan(plan_id)
-        found: dict[str, Any] = {"plan_id": plan_id, "status": plan.status.value, "reason": plan.reason}
+        found: dict[str, Any] = {
+            "plan_id": plan_id,
+            "status": plan.status.value,
+            "reason": plan.reason,
+            "events": self._execution_events(plan_id),
+            "refusals": self._refusals(frozenset({plan_id}), conversation=False),
+        }
         number = attempt if attempt is not None else len(self._store.attempts(plan_id))
         if number == 0:
-            return {**found, "attempt": None, "stages": []}
+            return _masked({**found, "attempt": None, "stages": []})
         chosen = self._attempt(plan_id, number)
         stages = []
         for stage in self._store.stages(plan_id):
@@ -613,6 +692,29 @@ class CvService:
             stages.append({**self._stage_detail(stage), "sessions": sessions})
         attempt_facts = {"attempt": number, "revision": chosen.revision, "attempt_reason": chosen.reason}
         return _masked({**found, **attempt_facts, "stages": stages})
+
+    def _conversation_evidence(self) -> dict[str, Any]:
+        """``diagnose`` without a plan: this conversation's latest refused calls (``refusals``, from the
+        gateway log: a draft, a proposal, an approval, a plan, a replan or a revision, each with why
+        and, when its task is one a draft completed, what that draft changed: ``_refusal``), the
+        proposal waiting for the user's approval (``proposal``) and its plans (``plans``: each one's
+        status, reason and when it was created)."""
+        plans = self._store.plans(self._owner)
+        proposal = self._store.proposal(self._owner)
+        log_dir = self._ports.log_dir
+        return _masked(
+            {
+                "log_dir": None if log_dir is None else str(log_dir),
+                "refusals": self._refusals(frozenset(plan.plan_id for plan in plans), conversation=True),
+                "proposal": None
+                if proposal is None
+                else {"digest": proposal.digest, "proposed_at": _timestamp(proposal.created_at)},
+                "plans": [
+                    {**self._brief(plan), "reason": plan.reason, "created_at": _timestamp(plan.created_at)}
+                    for plan in plans
+                ],
+            }
+        )
 
     def plan_history(self, plan_id: str) -> dict[str, Any]:
         """The plan store's record of the plan: every attempt with its stages and steps (errors, codes,
@@ -718,7 +820,8 @@ class CvService:
         unknown = NotFoundError(
             "unknown_file",
             f"No readable file {path}: only files of this conversation's plan folders, its gear session"
-            " records and the models store's text files can be read, by their absolute path",
+            " records, its Jobs' folders and the models store's text files can be read, by their"
+            " absolute path",
             {"path": path},
         )
         candidate = Path(path)
@@ -741,6 +844,11 @@ class CvService:
             and any(target.name.startswith(f"{plan_id}.") for plan_id in owned)
         ):
             return target
+        jobs = self._ports.job_folders
+        if jobs is not None and target.is_relative_to(jobs.resolve()):
+            folder = target.relative_to(jobs.resolve()).parts[0]  # a Job's folder: <plan id>.<project>.<key>
+            if any(folder.startswith(f"{plan_id}.") for plan_id in owned):
+                return target
         stores = self._context.stores
         if stores is not None and target.is_relative_to(stores.models.resolve()):
             return target
@@ -756,6 +864,33 @@ class CvService:
         last: int,
     ) -> list[str]:
         """The ``last`` gateway log lines naming one of ``tokens`` (see ``search_logs``)."""
+        wanted = text.lower() if text else None
+        # A token is not part of a longer id: plan-2 does not match plan-21.
+        naming = re.compile("|".join(f"{re.escape(token)}(?![\\w-])" for token in tokens))
+        kept: deque[str] = deque(maxlen=last)
+        for log, offset in self._chosen_logs():
+            follow = 0  # traceback lines still kept after a kept line
+            for line in _log_file_lines(log, offset):
+                if LOG_STAMP.match(line) is None:
+                    if follow and line.strip():
+                        kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
+                        follow -= 1
+                    continue
+                follow = 0
+                stamp = line[:19]
+                if (since and stamp[: len(since)] < since) or (until and stamp[: len(until)] > until):
+                    continue
+                if naming.search(line) is None:
+                    continue
+                if wanted is not None and wanted not in line.lower():
+                    continue
+                kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
+                follow = TRACEBACK_LINES
+        return list(kept)
+
+    def _chosen_logs(self) -> list[tuple[Path, int]]:
+        """The gateway logs a search reads, oldest first, each with the byte its reading starts at: the
+        newest ``LOG_FILES`` logs, together their newest ``LOG_SCAN_BYTES``. None without a log folder."""
         log_dir = self._ports.log_dir
         if log_dir is None or not log_dir.is_dir():
             return []
@@ -767,34 +902,49 @@ class CvService:
             size = log.stat().st_size
             chosen.append((log, max(0, size - budget)))
             budget -= size
-        wanted = text.lower() if text else None
-        # A token is not part of a longer id: plan-2 does not match plan-21.
-        naming = re.compile("|".join(f"{re.escape(token)}(?![\\w-])" for token in tokens))
-        kept: deque[str] = deque(maxlen=last)
-        for log, offset in reversed(chosen):
-            follow = 0  # traceback lines still kept after a kept line
-            with log.open("rb") as stream:
-                if offset:
-                    stream.seek(offset)
-                    stream.readline()  # a partial line
-                for raw in stream:
-                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                    if LOG_STAMP.match(line) is None:
-                        if follow and line.strip():
-                            kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
-                            follow -= 1
-                        continue
-                    follow = 0
-                    stamp = line[:19]
-                    if (since and stamp[: len(since)] < since) or (until and stamp[: len(until)] > until):
-                        continue
-                    if naming.search(line) is None:
-                        continue
-                    if wanted is not None and wanted not in line.lower():
-                        continue
-                    kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
-                    follow = TRACEBACK_LINES
+        return chosen[::-1]
+
+    def _log_records(self, events: frozenset[str]) -> Iterator[dict[str, Any]]:
+        """The gateway log's records of ``events``, oldest first, each parsed (``_log_record``): its
+        ``time``, ``level``, ``logger``, ``event`` and ``fields``. Whole lines, not cut."""
+        for log, offset in self._chosen_logs():
+            for line in _log_file_lines(log, offset):
+                if not any(event in line for event in events):
+                    continue
+                record = _log_record(line)
+                if record is not None and record["event"] in events:
+                    yield record
+
+    def _execution_events(self, plan_id: str) -> list[dict[str, Any]]:
+        """The plan's latest execution facts in the gateway log (``EXECUTION_EVENTS``, at most
+        ``EVENTS_SHOWN``, oldest first): every ``plan.*`` line and each warning or error about its gear
+        sessions, steps and Jobs, each with its ``time``, ``event`` and fields (long values cut, secrets
+        masked: ``loggable``)."""
+        kept: deque[dict[str, Any]] = deque(maxlen=EVENTS_SHOWN)
+        for record in self._log_records(EXECUTION_EVENTS):
+            if record["fields"].get("plan_id") != plan_id:
+                continue
+            if record["event"].startswith("plan.") or record["level"] in ("WARNING", "ERROR", "CRITICAL"):
+                kept.append({"time": record["time"], "event": record["event"], **loggable(record["fields"])})
         return list(kept)
+
+    def _refusals(self, plan_ids: frozenset[str], *, conversation: bool) -> list[dict[str, Any]]:
+        """The latest refused calls (``REFUSALS_SHOWN``, oldest first) of ``plan_ids`` and, with
+        ``conversation``, of this conversation, from the gateway log: each one's evidence (``_refusal``),
+        with the draft of the conversation its task came from."""
+        drafts: deque[dict[str, Any]] = deque(maxlen=DRAFTS_KEPT)
+        refusals: deque[dict[str, Any]] = deque(maxlen=REFUSALS_SHOWN)
+        for record in self._log_records(REFUSAL_EVENTS | {DRAFTED_EVENT}):
+            fields = record["fields"]
+            if fields.get("plan_id") not in plan_ids and not (
+                conversation and fields.get("session_id") == self._owner
+            ):
+                continue
+            if record["event"] == DRAFTED_EVENT:
+                drafts.append(record)
+            else:
+                refusals.append(_refusal(record, drafts))
+        return list(refusals)
 
     def create_plan(
         self, idempotency_key: str, task: Any, expected_digest: str | None = None
@@ -802,10 +952,13 @@ class CvService:
         """Complete the task with the defaults and compile it into a plan, queued for the plan
         executor.
 
-        With ``expected_digest``, only the exact task of that draft is compiled.
+        With ``expected_digest``, only the exact task of that draft is compiled. A refusal is logged
+        with why and the task (``plan.create_failed``, ``_logged_refusal``).
         """
         call = WriteCall(idempotency_key, "create_plan", {"task": task, "digest": expected_digest})
-        return self._once(call, lambda: self._create_plan(task, expected_digest))
+        refused = {"idempotency_key": idempotency_key, "digest": expected_digest, "task": task}
+        with self._logged_refusal("plan.create_failed", **refused):
+            return self._once(call, lambda: self._create_plan(task, expected_digest))
 
     def propose_plan(
         self, idempotency_key: str, task: Any, expected_digest: str | None = None
@@ -813,15 +966,20 @@ class CvService:
         """Complete and check the task like ``create_plan`` and keep it as this owner's plan
         proposal, replacing the one before. No plan exists until the user approves it
         (``approve_plan``). With ``expected_digest``, only the exact task of that draft is
-        proposed. Returns the draft (``task-draft``'s output)."""
+        proposed. Returns the draft (``task-draft``'s output). A refusal is logged with why and
+        the task (``plan.propose_failed``, ``_logged_refusal``)."""
         call = WriteCall(idempotency_key, "propose_plan", {"task": task, "digest": expected_digest})
-        return self._once(call, lambda: self._propose_plan(task, expected_digest))
+        refused = {"idempotency_key": idempotency_key, "digest": expected_digest, "task": task}
+        with self._logged_refusal("plan.propose_failed", **refused):
+            return self._once(call, lambda: self._propose_plan(task, expected_digest))
 
     def approve_plan(self, idempotency_key: str) -> dict[str, Any]:
         """Create the plan of this owner's proposal, exactly as proposed, queued for the plan
-        executor; the proposal is then gone. ``no_proposal`` when there is none."""
+        executor; the proposal is then gone. ``no_proposal`` when there is none. A refusal is
+        logged with why (``plan.approve_failed``, ``_logged_refusal``)."""
         call = WriteCall(idempotency_key, "approve_plan", {})
-        return self._once(call, self._approve_plan)
+        with self._logged_refusal("plan.approve_failed", idempotency_key=idempotency_key):
+            return self._once(call, self._approve_plan)
 
     def proposal(self) -> dict[str, Any]:
         """This owner's plan proposal waiting for approval (its draft and when it was proposed),
@@ -838,10 +996,13 @@ class CvService:
         ``data`` or ``datasets`` replace the datasets as a whole), completed and checked like
         any new task. The old plan is stopped (unless it already ended) and keeps its history;
         the new plan records ``parent_plan_id`` and is queued like any new plan. A plan can be
-        replaced once.
+        replaced once. A refusal is logged with why and the change (``plan.replan_failed``,
+        ``_logged_refusal``).
         """
         call = WriteCall(idempotency_key, "replan", {"plan_id": plan_id, "change": change, "reason": reason})
-        return self._once(call, lambda: self._replan(self._owned_plan(plan_id), change, reason))
+        refused = {"plan_id": plan_id, "idempotency_key": idempotency_key, "change": change}
+        with self._logged_refusal("plan.replan_failed", **refused):
+            return self._once(call, lambda: self._replan(self._owned_plan(plan_id), change, reason))
 
     def start(self, idempotency_key: str, plan_id: str, executor: str) -> dict[str, Any]:
         """Start a queued plan for ``executor``: attempt 1's Data Gear, and the executor's lease."""
@@ -849,9 +1010,12 @@ class CvService:
         return self._once(call, lambda: self._start(self._owned_plan(plan_id), executor))
 
     def propose(self, idempotency_key: str, plan_id: str, proposal: Any) -> dict[str, Any]:
-        """Judge the latest stage and start the next teacher in a new revision."""
+        """Judge the latest stage and start the next teacher in a new revision. A refusal is logged
+        with why (``revision.propose_failed``, ``_logged_refusal``)."""
         call = WriteCall(idempotency_key, "propose", {"plan_id": plan_id, "proposal": proposal})
-        return self._once(call, lambda: self._propose(plan_id, proposal))
+        refused = {"plan_id": plan_id, "idempotency_key": idempotency_key}
+        with self._logged_refusal("revision.propose_failed", **refused):
+            return self._once(call, lambda: self._propose(plan_id, proposal))
 
     def start_model_gear(self, idempotency_key: str, plan_id: str, decision: Any) -> dict[str, Any]:
         """Judge the teacher and run the Model Gear on the latest attempt."""
@@ -895,6 +1059,18 @@ class CvService:
         for plan in self._store.active_plans():
             if plan.status is not LoopStatus.QUEUED:
                 self._reconcile(plan)
+
+    @contextmanager
+    def _logged_refusal(self, event: str, **fields: Any) -> Iterator[None]:
+        """Log a call the block refuses (a ``KhaiError``) as ``event``, at WARNING: why (``_reason``,
+        first on the line), then ``fields``, secret-looking text masked (``_masked``); the error is
+        raised on."""
+        try:
+            yield
+        except KhaiError as error:
+            refused = _masked({**_reason(error), **fields})
+            log_event(_LOGGER, event, level=logging.WARNING, session_id=self._owner, **refused)
+            raise
 
     def _once(self, call: WriteCall, act: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         # The fingerprint format is stored with each response; changing its keys would make
@@ -2010,6 +2186,161 @@ def _masked(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_masked(item) for item in value]
     return value
+
+
+def _reason(error: KhaiError) -> dict[str, Any]:
+    """Why ``error`` refused a call, as log fields: its ``error_code``, its message (``reason``), each
+    of the ``issues`` it lists and its other ``details``. A refused task's ``defaults_applied`` is
+    left out: what the defaults filled in is not why it was refused."""
+    shown = {key: value for key, value in error.detail.items() if key not in ("issues", "defaults_applied")}
+    return {
+        "error_code": error.code,
+        "reason": error.message,
+        "issues": error.detail.get("issues"),
+        "details": shown or None,
+    }
+
+
+def _log_file_lines(log: Path, offset: int) -> Iterator[str]:
+    """The lines of the gateway log ``log`` from byte ``offset`` on (a partial first line skipped)."""
+    with log.open("rb") as stream:
+        if offset:
+            stream.seek(offset)
+            stream.readline()  # a partial line
+        for raw in stream:
+            yield raw.decode("utf-8", "replace").rstrip("\r\n")
+
+
+# A gateway log line as ``harness/logs.py`` writes it: ``TextFormatter``'s ``time level logger [thread]
+# event key=value…`` (each value bare, or JSON when it has a space or a quote, or is not a string), or
+# ``JsonFormatter``'s one object (``message``: the event, its fields beside it).
+_TEXT_RECORD = re.compile(
+    r"(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\S* "
+    r"(?P<level>[A-Z]+) (?P<logger>\S+) \[[^\]]*\] (?P<event>\S+)"
+)
+_TEXT_FIELD = re.compile(r"\s+([A-Za-z_]\w*)=")
+_BARE_VALUE = re.compile(r"\S*")
+_JSON_RECORD_KEYS = frozenset({"time", "level", "logger", "thread", "message", "exception"})
+_JSON = json.JSONDecoder()
+
+
+def _log_record(line: str) -> dict[str, Any] | None:
+    """One gateway log line as ``{time, level, logger, event, fields}``, from either format the gateway
+    writes (``_TEXT_RECORD``); None for a line of neither (a traceback's)."""
+    if line.startswith("{"):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(entry, dict) or not isinstance(entry.get("message"), str):
+            return None
+        head = {key: entry.get(key) for key in ("time", "level", "logger")}
+        fields = {key: value for key, value in entry.items() if key not in _JSON_RECORD_KEYS}
+        return {**head, "event": entry["message"], "fields": fields}
+    head = _TEXT_RECORD.match(line)
+    if head is None:
+        return None
+    return {**head.groupdict(), "fields": _text_fields(line, head.end())}
+
+
+def _text_fields(line: str, position: int) -> dict[str, Any]:
+    """The ``key=value`` fields of a text log line from ``position``: a value JSON when it parses as a
+    whole word or more, else the bare word."""
+    fields: dict[str, Any] = {}
+    while (field := _TEXT_FIELD.match(line, position)) is not None:
+        start = field.end()
+        try:
+            value, position = _JSON.raw_decode(line, start)
+        except ValueError:
+            position = start
+        if position == start or (position < len(line) and not line[position].isspace()):
+            bare = _BARE_VALUE.match(line, start)
+            value, position = bare.group(), bare.end()
+        fields[field.group(1)] = value
+    return fields
+
+
+_MISSING = object()
+ABSENT = "(absent)"  # a value a draft's task lacks, as given or as completed
+
+
+def _refusal(record: Mapping[str, Any], drafts: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """A refusal line's evidence: when (``time``) and what (``event``) was refused, why
+    (``REFUSAL_FIELDS``) and the blocks of the task or change it was given that its issues name (all of
+    it when they name none). When that task is one of ``drafts`` (the conversation's earlier
+    ``task.drafted`` lines), as given or as completed: ``from_draft``, the draft's time and digest, which
+    of its tasks was refused (``refused``: ``given`` or ``completed``) and what the draft changed from
+    the task it was given in those blocks (``changed``: each ``path``, ``given`` and ``completed``
+    value, ``(absent)`` where one lacks it; at most ``CHANGES_SHOWN``, ``more_changes`` counts the
+    rest)."""
+    fields = record["fields"]
+    found = {"time": record["time"], "event": record["event"]}
+    found.update((key, fields[key]) for key in REFUSAL_FIELDS if key in fields)
+    kind = next((key for key in ("task", "change") if key in fields), None)
+    if kind is None:
+        return found
+    task = fields[kind]
+    named = _named_blocks(fields.get("issues"), task)
+    found[kind] = {key: task[key] for key in named} if named else task
+    made = (draft for draft in reversed(list(drafts)) if task in _draft_tasks(draft))
+    draft = next(made, None)
+    if kind == "task" and draft is not None:
+        given, completed = draft["fields"].get("task"), draft["fields"].get("completed")
+        changed = [
+            change for change in _changes(given, completed) if not named or _block(change["path"]) in named
+        ]
+        found["from_draft"] = {
+            "time": draft["time"],
+            "digest": draft["fields"].get("digest"),
+            "refused": "completed" if task == completed else "given",
+            "changed": changed[:CHANGES_SHOWN],
+        }
+        if len(changed) > CHANGES_SHOWN:
+            found["from_draft"]["more_changes"] = len(changed) - CHANGES_SHOWN
+    return found
+
+
+def _named_blocks(issues: Any, task: Any) -> list[str]:
+    """The top-level blocks of ``task`` that a refusal's ``issues`` name (``model`` in ``model: Value
+    error, …``, ``kpi`` in ``kpi/objectives/0: …``; not ``model`` in ``methods/…/params/model``)."""
+    if not isinstance(task, Mapping) or not isinstance(issues, list):
+        return []
+    text = "\n".join(str(issue) for issue in issues)
+    return [key for key in task if re.search(rf"(?<![\w./-]){re.escape(str(key))}(?=[/:.\[\s,]|$)", text)]
+
+
+def _draft_tasks(draft: Mapping[str, Any]) -> tuple[Any, Any]:
+    """A ``task.drafted`` line's task as completed and as given."""
+    return draft["fields"].get("completed"), draft["fields"].get("task")
+
+
+def _block(path: str) -> str:
+    """A ``_changes`` path's top-level block (``model`` of ``model.id``, ``kpi`` of ``kpi.objectives[0]``)."""
+    return re.split(r"[.\[]", path, maxsplit=1)[0]
+
+
+def _changes(given: Any, completed: Any, path: str = "") -> list[dict[str, Any]]:
+    """Where ``completed`` differs from ``given`` (a draft's task as given and as completed), value by
+    value: ``{path, given, completed}``, ``(absent)`` for a value one of them lacks."""
+    if isinstance(given, Mapping) and isinstance(completed, Mapping):
+        keys = [*given, *(key for key in completed if key not in given)]
+        return [
+            change
+            for key in keys
+            for change in _changes(
+                given.get(key, _MISSING), completed.get(key, _MISSING), f"{path}.{key}" if path else str(key)
+            )
+        ]
+    if isinstance(given, list) and isinstance(completed, list) and len(given) == len(completed):
+        return [
+            change
+            for index, (mine, theirs) in enumerate(zip(given, completed))
+            for change in _changes(mine, theirs, f"{path}[{index}]")
+        ]
+    if given == completed:
+        return []
+    shown = {"given": given, "completed": completed}
+    return [{"path": path, **{key: ABSENT if value is _MISSING else value for key, value in shown.items()}}]
 
 
 def _timestamp(seconds: float) -> str:

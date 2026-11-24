@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +37,7 @@ from khai.core.errors import (
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.execution.fake import ScriptedExecution
 from khai.harness.cv.execution.model_gear import UNAVAILABLE_REASON, UnavailableModelGear
-from khai.harness.cv.loop.records import Stage, StageStatus
+from khai.harness.cv.loop.records import DEFAULT_OWNER, Stage, StageStatus
 from khai.harness.cv.loop.service import (
     DECISION_OVERDUE_SECONDS,
     LEASE_SECONDS,
@@ -46,6 +47,7 @@ from khai.harness.cv.loop.service import (
     _overdue_summary,
 )
 from khai.harness.cv.targets import Gear
+from khai.harness.logs import CorrelationFilter, JsonFormatter, TextFormatter, log_event
 from khai.harness.runs.supervisor import PLAN_GPU_REASON, WALL_TIME_REASON
 
 
@@ -785,9 +787,150 @@ def test_a_plan_without_attempts_has_nothing_to_diagnose(harness):
         "plan_id": plan_id,
         "status": "queued",
         "reason": harness.service.status(plan_id)["reason"],
+        "events": [],
+        "refusals": [],
         "attempt": None,
         "stages": [],
     }
+
+
+def _logged(folder, events, *, json_lines=False):
+    """A gateway log of ``events`` (each an event, its level and fields), written the way the gateway
+    writes its log (``TextFormatter``, or ``JsonFormatter`` with ``json_lines``)."""
+    folder.mkdir(exist_ok=True)
+    handler = logging.FileHandler(folder / "20261124T080000Z.log")
+    handler.setFormatter(JsonFormatter() if json_lines else TextFormatter())
+    handler.addFilter(CorrelationFilter())
+    logger = logging.getLogger("khai.tests.gateway_log")
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        for event, level, fields in events:
+            log_event(logger, event, level=level, **fields)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    return folder
+
+
+# The model-id refusal of 2026-11-24 (fixed since), as the gateway logged it: the CV agent proposed the
+# task its draft completed, whose model is model.id's canonical form, and the service refused that form.
+SETTINGS = {"train": {"batch_size": 32}}
+GIVEN = task(model={"id": MODEL_A, "config": SETTINGS})
+COMPLETED = {**GIVEN, "model": {"config": SETTINGS, "candidates": [MODEL_A], "max_candidates": 1}}
+ISSUE = (
+    "<root>: Invalid request: model: Value error, model.config changes one model's configuration: give"
+    " model.id"
+)
+
+
+def _model_id_refusal(owner):
+    refused = {"error_code": "invalid_task", "reason": "The task cannot be planned", "issues": [ISSUE]}
+    return [
+        (
+            "task.drafted",
+            logging.INFO,
+            {"session_id": owner, "digest": "d1", "task": GIVEN, "completed": COMPLETED},
+        ),
+        (
+            "plan.propose_failed",
+            logging.WARNING,
+            {"session_id": owner, **refused, "digest": "d1", "task": COMPLETED},
+        ),
+    ]
+
+
+@pytest.mark.parametrize("json_lines", [False, True])
+def test_a_conversations_diagnosis_shows_a_refusal_with_what_its_draft_changed(tmp_path, json_lines):
+    """Without a plan, the diagnosis reads this conversation's refused calls back from the gateway log
+    (either format): the model-id refusal, the model block its issue names, and the draft the refused
+    task came from with what that draft changed in it: KHAI refused a task it completed itself."""
+    others = [
+        (event, level, {**fields, "session_id": "someone-else"})
+        for event, level, fields in _model_id_refusal("x")
+    ]
+    logs = _logged(tmp_path / "logs", [*others, *_model_id_refusal(DEFAULT_OWNER)], json_lines=json_lines)
+    harness = Harness(tmp_path)
+    harness.reopen(ScriptedExecution(SCENARIO, TASK_PROFILES), log_dir=logs)
+
+    found = harness.service.diagnose()
+
+    (refusal,) = found["refusals"]  # this conversation's only
+    assert (refusal["event"], refusal["error_code"], refusal["issues"]) == (
+        "plan.propose_failed",
+        "invalid_task",
+        [ISSUE],
+    )
+    assert refusal["time"] and refusal["task"] == {"model": COMPLETED["model"]}  # the block the issue names
+    draft = refusal["from_draft"]
+    assert (draft["digest"], draft["refused"]) == ("d1", "completed")
+    assert draft["changed"] == [
+        {"path": "model.id", "given": MODEL_A, "completed": "(absent)"},
+        {"path": "model.candidates", "given": "(absent)", "completed": [MODEL_A]},
+        {"path": "model.max_candidates", "given": "(absent)", "completed": 1},
+    ]
+    assert (found["proposal"], found["plans"], found["log_dir"]) == (None, [], str(logs))
+    with pytest.raises(ValidationError) as refused:
+        harness.service.diagnose(attempt=1)  # an attempt is a plan's
+    assert refused.value.code == "invalid_arguments"
+
+
+def test_a_plans_diagnosis_shows_its_execution_facts_and_refused_calls_from_the_gateway_log(tmp_path):
+    events = [
+        ("plan.stage_ended", logging.INFO, {"plan_id": "plan-1", "attempt": 1, "stage_status": "failed"}),
+        (
+            "step.failed",
+            logging.WARNING,
+            {"plan_id": "plan-1", "step": "i1_select", "error": "token=abc12345"},
+        ),
+        ("job.finished", logging.INFO, {"plan_id": "plan-1", "state": "succeeded"}),  # no warning: not shown
+        ("step.failed", logging.WARNING, {"plan_id": "plan-9", "step": "i1_select"}),  # another plan's
+        (
+            "revision.propose_failed",
+            logging.WARNING,
+            {
+                "plan_id": "plan-1",
+                "error_code": "invalid_revision",
+                "issues": ["gears/model: unknown binding"],
+            },
+        ),
+    ]
+    harness = Harness(tmp_path)
+    harness.reopen(ScriptedExecution(SCENARIO, TASK_PROFILES), log_dir=_logged(tmp_path / "logs", events))
+    plan_id = harness.create_queued()
+
+    found = harness.service.diagnose(plan_id)
+
+    assert plan_id == "plan-1"
+    assert [(event["event"], event.get("step")) for event in found["events"]] == [
+        ("plan.stage_ended", None),
+        ("step.failed", "i1_select"),
+    ]
+    assert "abc12345" not in json.dumps(found["events"])  # secrets masked
+    (refusal,) = found["refusals"]
+    assert (refusal["event"], refusal["issues"]) == (
+        "revision.propose_failed",
+        ["gears/model: unknown binding"],
+    )
+
+
+def test_read_file_reads_only_this_owners_job_folders(tmp_path):
+    jobs = tmp_path / "gears" / "compute" / "jobs"
+    harness = _two_owners(tmp_path, job_folders=jobs)  # owns plan-2; plan-1 is someone else's
+    mine = jobs / "plan-2.r1.0123abcd" / "outputs" / "operation.log"
+    theirs = jobs / "plan-1.r1.0123abcd" / "outputs" / "operation.log"
+    for path in (mine, theirs):
+        path.parent.mkdir(parents=True)
+        path.write_text("Traceback (most recent call last): token=abc12345\n")
+    (jobs / ".khai-mount-check").write_text("check\n")
+
+    assert harness.service.read_file(str(mine))["lines"] == [
+        "Traceback (most recent call last): token=[redacted]"
+    ]
+    for path in (theirs, jobs / ".khai-mount-check"):
+        with pytest.raises(NotFoundError):
+            harness.service.read_file(str(path))
 
 
 def _two_owners(tmp_path, **ports):

@@ -316,7 +316,12 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   composed without the compute backend refuses with `compute_backend_unavailable`. A run verifies the artifacts its graph
   references, each distinct reference once; a file verified before is hashed again only when its
   size or modification time changed. A session's driver is a thread of the
-  process that polls it; after a restart the next `status` resumes it.
+  process that polls it; after a restart the next `status` resumes it. A driver runs only a session
+  with work to do (submitted or running, or parked on a decision past its deadline or asked to
+  stop), whatever started it: a `status` read that saw a session running before its driver parked it
+  on a decision used to start a driver that ran the parked session again, saved running for the
+  whole pass, so every answer to the decision was refused (`decision_not_pending`) and the next such
+  read started the next pass.
 - **The Model Gear session cannot run `compress` yet.** Its `fit` and `measure_students` steps are
   not built (`runner/steps/model_gear.py`), and khai.cv's Model Gear methods (quantize, nas, distill,
   measure, compile) are not implemented; a production Model Gear session fails with the step's

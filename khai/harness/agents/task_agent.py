@@ -3,23 +3,27 @@
 
 """TaskAgent: one run of an agent with its khai.cv tools for one structured task about a plan.
 
-The CV agent and the plan supervisor work the same way, each from its ``AgentDefinition``: the
-context builder's request (instructions, evidence, the task as JSON with the agent's earlier
-reports about the plan), then the shared tool loop until the agent answers with its report.
-A model or tool-loop failure is returned in ``AgentRun``. Cancellation and
+The CV agent, the Feedback agent and the plan supervisor work the same way, each from its
+``AgentDefinition``: the context builder's request (instructions, evidence, the task as JSON with the
+agent's earlier reports about the plan), then the shared tool loop until the agent answers with its
+report. A model or tool-loop failure is returned in ``AgentRun``. Cancellation and
 checkpoint failures propagate, leaving uncertain effects in their durable waiting state.
+
+``SubAgent`` and ``SubAgentHandler`` run an agent that Intake hands a task through a tool (the CV
+agent's ``cv_agent``, the Feedback agent's ``feedback_agent``) inside Intake's turn.
 """
 
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Message, Role
 from khai.core.contracts.scope import SessionKey
+from khai.core.contracts.tools import ToolFailure, ToolFailureKind
 from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.interfaces.llm import LLMPort
 from khai.harness.agents.definitions import AgentDefinition
@@ -30,6 +34,7 @@ from khai.harness.tools.loop import run_tool_loop
 from khai.harness.tools.registry import ToolContext
 
 _LOGGER = logging.getLogger(__name__)
+HANDOFFS_EXHAUSTED = "handoffs_exhausted"  # a turn's sub-agent runs are used up (``SubAgentHandler``)
 
 
 class PlanTask(Protocol):
@@ -169,3 +174,58 @@ class TaskAgent:
             empty = ProviderError("empty_model_reply", f"The {definition.ref.name} returned no report")
             return replace(run, messages=history, error=empty)
         return replace(run, messages=(*history, result.turn.as_message()), report=result.turn.text)
+
+
+class SubAgent:
+    """Run an agent that Intake hands one task through a tool, inside Intake's turn (the CV agent,
+    the Feedback agent): its ``AgentDefinition`` as a ``TaskAgent``, in a child of the turn's
+    context."""
+
+    def __init__(self, definition: AgentDefinition, llm: LLMPort, builder: ContextBuilder) -> None:
+        self._agent = TaskAgent(definition, llm, builder)
+
+    async def run(self, task: PlanTask, context: ToolContext) -> AgentRun:
+        """Run once for ``task`` on the context owner's plans, retrieving for the context's
+        session; failures are returned, not raised."""
+        child = ToolContext(
+            owner=context.owner,
+            session=context.session,
+            parent_invocation_id=context.invocation_id,
+            checkpoint=context.checkpoint,
+        )
+        return await self._agent.run(task, context.owner, (), context.session, context=child)
+
+
+class SubAgentHandler:
+    """A sub-agent's tool: hand the agent one task built from the call's arguments (``task``) and
+    return its report.
+
+    Each run is appended to ``context.agent_runs`` so the caller can persist it as the agent's own
+    invocation; a turn starts at most ``context.max_handoffs`` of them, of every sub-agent together.
+    ``label`` names the agent in a failure's message ("CV agent").
+    """
+
+    def __init__(self, agent: SubAgent, label: str, task: Callable[[Mapping[str, Any]], PlanTask]) -> None:
+        self._agent = agent
+        self._label = label
+        self._task = task
+
+    async def __call__(
+        self, arguments: Mapping[str, Any], context: ToolContext
+    ) -> Mapping[str, Any] | ToolFailure:
+        if len(context.agent_runs) >= context.max_handoffs:
+            return ToolFailure(
+                kind=ToolFailureKind.TOOL_ERROR,
+                message=f"No more {self._label} runs in this turn (at most {context.max_handoffs})",
+                details={"code": HANDOFFS_EXHAUSTED},
+            )
+        run = await self._agent.run(self._task(arguments), context)
+        context.agent_runs.append(run)
+        if run.error is not None:
+            info = run.error.info
+            return ToolFailure(
+                kind=ToolFailureKind.TOOL_ERROR,
+                message=f"The {self._label} failed: {info.message}",
+                details={"code": info.code},
+            )
+        return {"report": run.report}

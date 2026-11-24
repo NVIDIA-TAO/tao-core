@@ -91,6 +91,7 @@ class Candidates(OpenDocument):
 class Model(Document):
     """The ``model`` block: one ``id``, or ``candidates`` the planner picks from (at most
     ``max_candidates``, ranked by ``orientation``; unset, both come from ``planner.selection``).
+    ``config`` changes the configuration of one model: the ``id``'s.
     """
 
     id: Optional[Text] = None
@@ -103,10 +104,15 @@ class Model(Document):
 
     @model_validator(mode="after")
     def _one_way_to_choose(self):
-        """A ``model`` block gives ``id`` or ``candidates``, not both; ``ValueError`` otherwise."""
+        """A ``model`` block gives ``id`` or ``candidates``, not both, and ``config`` only with
+        ``id`` or its canonical form (``normalize``: the id as the one candidate, ``max_candidates``
+        1), so a normalized request stays valid; ``ValueError`` otherwise."""
         if self.id is not None and self.candidates is not None:
             raise ValueError("give model.id or model.candidates, not both")
-        if self.config is not None and self.id is None:
+        one_model = self.id is not None or (
+            isinstance(self.candidates, list) and len(self.candidates) == 1 and self.max_candidates == 1
+        )
+        if self.config is not None and not one_model:
             raise ValueError("model.config changes one model's configuration: give model.id")
         return self
 

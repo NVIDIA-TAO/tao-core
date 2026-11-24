@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CvAgent: the KHAI CV agent, which turns the user's request into a plan proposal and reports it.
+"""The KHAI CV agent, which turns the user's request into a plan proposal and reports it.
 
 The CV agent never talks to the user and runs only inside Intake's turns. Each run gets one
 structured task, a ``CvTask``, handed over by Intake through the ``cv_agent`` tool:
@@ -27,11 +27,11 @@ from typing import Any
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
-from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKind
-from khai.core.interfaces.llm import LLMPort
+from khai.core.contracts.tools import ToolDefinition
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
 from khai.harness.agents.khai_cv_tool import (
+    CV_AGENT_NAME,
     CV_AGENT_ROLE,
     REPORTS_SCHEMA,
     TEXT_SCHEMA,
@@ -39,15 +39,13 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_tool_refs,
 )
 from khai.harness.agents.retrieval import RetrievalPolicy
-from khai.harness.agents.task_agent import AgentRun, TaskAgent
-from khai.harness.context.builder import ContextBuilder
-from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
+from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
+from khai.harness.tools.registry import BoundTool, ToolEffect
 
-CV_AGENT = AgentRef(name="khai-cv-agent", version=__version__)
+CV_AGENT = AgentRef(name=CV_AGENT_NAME, version=__version__)
 CV_TASK_NAME = "cv_loop"
 DELEGATE_TOOL_NAME = "cv_agent"
 DELEGATE_TOOL = ToolRef(name=DELEGATE_TOOL_NAME, version="1")
-HANDOFFS_EXHAUSTED = "handoffs_exhausted"
 
 CV_AGENT_RULES = """\
 You are the KHAI CV agent. You turn the user's request into a fine-tune plan proposal with the
@@ -147,27 +145,15 @@ def cv_agent_definition(
     )
 
 
-class CvAgent:
-    """Run the CV agent (its ``AgentDefinition``) for one task handed over by Intake."""
-
-    def __init__(self, definition: AgentDefinition, llm: LLMPort, builder: ContextBuilder) -> None:
-        self._agent = TaskAgent(definition, llm, builder)
-
-    async def run(self, task: CvTask, context: ToolContext) -> AgentRun:
-        """Run once for ``task`` on the context owner's plans, retrieving for the context's
-        session; failures are returned, not raised."""
-        child = ToolContext(
-            owner=context.owner,
-            session=context.session,
-            parent_invocation_id=context.invocation_id,
-            checkpoint=context.checkpoint,
-        )
-        return await self._agent.run(task, context.owner, (), context.session, context=child)
+def cv_task(arguments: Mapping[str, Any]) -> CvTask:
+    """The CV agent's task from a ``cv_agent`` call's arguments (``DELEGATE_SCHEMA``)."""
+    return CvTask(instruction=CvInstruction(arguments["instruction"]), intent=arguments["intent"])
 
 
-def cv_agent_binding(agent: CvAgent) -> BoundTool:
-    """The gateway's ``cv_agent`` tool as a registry binding: it stores plan proposals, so it is
-    not read-only, and its deadline is the toolset's (a whole CV agent run)."""
+def cv_agent_binding(agent: SubAgent) -> BoundTool:
+    """The gateway's ``cv_agent`` tool as a registry binding (``agent``: the CV agent): it stores plan
+    proposals, so it is not read-only, and its deadline is the toolset's (a whole CV agent run). Its
+    call rules are ``DELEGATE_RULES``, part of Intake's system prompt."""
     definition = ToolDefinition(
         name=DELEGATE_TOOL.name,
         version=DELEGATE_TOOL.version,
@@ -177,38 +163,5 @@ def cv_agent_binding(agent: CvAgent) -> BoundTool:
         ),
         input_schema=DELEGATE_SCHEMA,
     )
-    return BoundTool(
-        definition=definition, handler=CvAgentHandler(agent), effect=ToolEffect.SIDE_EFFECTING
-    )
-
-
-class CvAgentHandler:
-    """Hand the CV agent one task and return its report.
-
-    Each run is appended to ``context.agent_runs`` so the caller can persist it as the CV agent's
-    own invocation. The tool's call rules are ``DELEGATE_RULES``, part of Intake's system prompt.
-    """
-
-    def __init__(self, agent: CvAgent) -> None:
-        self._agent = agent
-
-    async def __call__(
-        self, arguments: Mapping[str, Any], context: ToolContext
-    ) -> Mapping[str, Any] | ToolFailure:
-        if len(context.agent_runs) >= context.max_handoffs:
-            return ToolFailure(
-                kind=ToolFailureKind.TOOL_ERROR,
-                message=f"No more CV agent runs in this turn (at most {context.max_handoffs})",
-                details={"code": HANDOFFS_EXHAUSTED},
-            )
-        task = CvTask(instruction=CvInstruction(arguments["instruction"]), intent=arguments["intent"])
-        run = await self._agent.run(task, context)
-        context.agent_runs.append(run)
-        if run.error is not None:
-            info = run.error.info
-            return ToolFailure(
-                kind=ToolFailureKind.TOOL_ERROR,
-                message=f"The CV agent failed: {info.message}",
-                details={"code": info.code},
-            )
-        return {"report": run.report}
+    handler = SubAgentHandler(agent, "CV agent", cv_task)
+    return BoundTool(definition=definition, handler=handler, effect=ToolEffect.SIDE_EFFECTING)

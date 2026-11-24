@@ -20,11 +20,12 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
     """Validate a request and return it in canonical form (a copy).
 
     Canonical form: role names canonical; ``task`` a list; ``model.candidates`` a list (``model.id`` becomes
-    the one candidate); ``kpi`` in the objectives form with each objective's ``task``; a predefined
-    ``workflow`` named by its id (not an alias) and its settings block named after that id (``{}`` when
-    omitted; a custom workflow's block keeps its config's id; ``workflow_id`` names it). The canonical form is
-    itself a valid request, so normalizing it again changes nothing. ``max_candidates`` and ``orientation``
-    stay unset unless given, so the planner's defaults apply; a ``null`` model or KPI counts as omitted.
+    the one candidate, ``max_candidates`` 1, its ``config`` kept); ``kpi`` in the objectives form with
+    each objective's ``task``; a predefined ``workflow`` named by its id (not an alias) and its settings
+    block named after that id (``{}`` when omitted; a custom workflow's block keeps its config's id;
+    ``workflow_id`` names it). The canonical form is itself a valid request, so normalizing it again
+    changes nothing. ``max_candidates`` and ``orientation`` stay unset unless given, so the planner's
+    defaults apply; a ``null`` model or KPI counts as omitted.
     ``defaults`` are the caller's loaded khai.op defaults (the shipped ones when omitted). Raises
     ``ValueError`` naming the first invalid field.
     """

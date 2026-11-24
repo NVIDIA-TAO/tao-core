@@ -16,6 +16,7 @@ from khai.core.contracts.embeddings import EmbeddingResult, EmbeddingSpace
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.cv_agent import DELEGATE_TOOL
+from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_TOOL
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
@@ -24,6 +25,7 @@ from khai.harness.agents.retrieval import (
     RetrievalQuery,
 )
 from khai.harness.context.retrieval import RetrievalPorts
+from khai.harness.tools.registry import ToolEffect
 from khai.harness.cv.knowledge import CATALOG_COLLECTION, catalog_policy
 
 from khai.apps.bootstrap.factory import ApplicationFactory, _AgentSettings, _build_agents
@@ -206,6 +208,34 @@ def test_intake_lists_the_catalog_with_its_tool_and_only_the_cv_agent_retrieves_
         (CATALOG_COLLECTION,),
         *docs,
     ]
+
+
+def test_intake_hands_failures_to_the_feedback_agent_which_only_reads_the_evidence():
+    agents = _build_agents(
+        _AgentSettings(
+            llm=LLMSettings(
+                model_name="fake",
+                max_context_tokens=8000,
+                max_output_tokens=100,
+                base_url="https://example.invalid/v1",
+                api_key_env_var="FAKE_KEY",
+            ),
+            cv=KhaiCvToolSettings(config_path=Path("/configured/cv.json")),
+            gateway=AgentRef(name="intake", version="1"),
+            knowledge=catalog_policy("catalog-v1"),
+            rag=None,
+        ),
+        RetrievalPorts(knowledge=CompositionKnowledge()),
+    )
+
+    intake = [tool.name for tool in agents.intake.definition.allowed_tools]
+    assert {"cv_agent", "feedback_agent"} <= set(intake)
+    assert not {"diagnose", "plan_history", "read_file", "search_logs"} & set(intake)
+    binding = agents.intake._builder.dispatcher.registry.resolve(FEEDBACK_TOOL)
+    assert binding.effect is ToolEffect.READ_ONLY
+    feedback = binding.handler._agent._agent.definition
+    assert feedback.ref == FEEDBACK_AGENT and feedback.retrieval is None
+    assert {"diagnose", "plan_history", "read_file", "search_logs"} <= {tool.name for tool in feedback.allowed_tools}
 
 
 def test_stage_publish_query_and_retire_use_explicit_generation_and_preserve_citations(

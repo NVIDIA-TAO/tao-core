@@ -4,6 +4,7 @@
 """A gear session's model files (``cv/gear_models.py``): the catalog's sources prepared before staging."""
 
 import hashlib
+import json
 from dataclasses import replace
 
 import pytest
@@ -15,9 +16,11 @@ from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions
 from khai.harness.cv.gear_models import prepare_models
 from khai.harness.cv.gear_session import GearSite, _preparation_phase
+from khai.harness.cv.loop.session import GearExecution
 from khai.harness.cv.planner.feasibility import teacher_issues
 from khai.harness.cv.registries.bindings import BindingCatalog, starting_checkpoint
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
+from khai.harness.cv.runner.operations import OPERATIONS_DIR, job_id
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.stores import Stores
 from khai.integrations.model_sources.base import Release, ReleaseFile
@@ -234,6 +237,63 @@ def test_a_failed_session_keeps_its_error_details_and_its_evidence_lists_the_rel
     sessions._save("j2", {"job": job, "state": "failed", "error": "older record, no details"})
     (needed,) = sessions.evidence("j2")["models"]
     assert (needed["uri"], needed["held"], needed["file_count"]) == (CHECKPOINT, True, 3)
+
+
+def test_a_failed_steps_evidence_has_its_jobs_result_log_progress_and_journal_record(tmp_path, monkeypatch):
+    """A failed step's latest Job comes with what this host keeps of it: its result.json error, the end
+    of its operation.log, its last progress line and the compute journal's record (no worker asked)."""
+
+    class Journal:  # the compute backend's read of its journal file
+        def job_records(self, plan_id):
+            return [{"job_id": job, "state": "failed", "exit_code": 137}] if plan_id == "p" else []
+
+    execution = GearExecution({"pytorch": "cv@sha256:" + "a" * 64}, "pytorch", root=tmp_path / "compute")
+    gear_site = GearSite(site(tmp_path), tmp_path / "gears", Journal(), execution)
+    sessions = DataGearSessions(gear_site)
+    request = {"plan_id": "p", "project_id": "r1", "step_id": "i1_select", "idempotency_key": "k" * 40}
+    job = job_id(request)
+    operations = gear_site.providers.work / "run-1" / OPERATIONS_DIR
+    operations.mkdir(parents=True)
+    (operations / "a.json").write_text(json.dumps({"request": request, "submitted_at": 2.0}))
+    other = {**request, "step_id": "i1_gap", "idempotency_key": "g" * 40}  # another step's Job
+    (operations / "b.json").write_text(json.dumps({"request": other, "submitted_at": 1.0}))
+    folder = gear_site.folder(request)
+    (folder / "outputs").mkdir(parents=True)
+    failure = {
+        "status": "failed",
+        "error": {"code": "operation_failed", "message": "HTTP 400: token=abc12345"},
+    }
+    (folder / "outputs" / "result.json").write_text(json.dumps(failure))
+    (folder / "outputs" / "operation.log").write_text("".join(f"line {number}\n" for number in range(1, 41)))
+    (folder / "progress.jsonl").write_text('{"phase": "mine", "step": 1}\n{"phase": "mine", "step": 2}\n')
+    failed = {
+        "status": "failed",
+        "attempt": 0,
+        "error_detail": {"message": "HTTP 400", "error_code": "op_failed"},
+    }
+    run = {
+        "id": "run-1",
+        "status": "needs_recovery",
+        "steps": {"i1_gap": {"status": "succeeded"}, "i1_select": failed},
+    }
+    sessions._save("j1", {"job": {"plan_id": "p"}, "state": "failed", "run_id": "run-1", "spec": {}})
+    monkeypatch.setattr(sessions, "_run_of", lambda record: run)
+
+    (step,) = sessions.evidence("j1")["failed_steps"]
+    (found,) = step["jobs"]
+
+    assert (step["step"], step["error_code"], found["job_id"]) == ("i1_select", "op_failed", job)
+    assert found["folder"] == str(folder)
+    assert found["result"]["error"]["code"] == "operation_failed"
+    assert "abc12345" not in json.dumps(found)  # secrets masked
+    assert found["output"] == [f"line {number}" for number in range(11, 41)]  # its last lines
+    assert found["progress"] == {"phase": "mine", "step": 2}
+    assert (found["journal"]["state"], found["journal"]["exit_code"]) == ("failed", 137)
+    # A site that runs no Jobs has no Job evidence.
+    plain = DataGearSessions(GearSite(site(tmp_path), tmp_path / "plain"))
+    plain._save("j1", {"job": {"plan_id": "p"}, "state": "failed", "run_id": "run-1", "spec": {}})
+    monkeypatch.setattr(plain, "_run_of", lambda record: run)
+    assert plain.evidence("j1")["failed_steps"][0]["jobs"] == []
 
 
 def test_a_cancel_survives_the_drivers_record_saves(tmp_path):
