@@ -16,7 +16,7 @@ from khai.core.cv.config import ConfigSpec, installed
 # is entered when this conftest is imported — module-level ``site()`` calls in the suites need it
 # at collection time — and dropped when collection ends so the other suites of the same pytest
 # session (the declaration tests of ``tests/core``) see the built-in declaration alone.
-# It is entered again around each harness test for the calls made inside test bodies.
+# During execution each module shares the declaration and its derived catalog.
 _FIXTURE = ConfigSpec(name="test", models="fixture_models")
 _COLLECTION_MODELS = contextlib.ExitStack()
 _COLLECTION_MODELS.enter_context(installed(_FIXTURE))
@@ -32,15 +32,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     _COLLECTION_MODELS.close()
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_runtest_setup(item: pytest.Item) -> None:
-    stack = contextlib.ExitStack()
-    stack.enter_context(installed(_FIXTURE))
-    item._fixture_models = stack
-
-
-@pytest.hookimpl(trylast=True)
-def pytest_runtest_teardown(item: pytest.Item) -> None:
-    stack = getattr(item, "_fixture_models", None)
-    if stack is not None:
-        stack.close()
+@pytest.fixture(scope="module", autouse=True)
+def _fixture_models():
+    with installed(_FIXTURE):
+        yield
