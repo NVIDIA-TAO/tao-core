@@ -131,3 +131,5 @@ def not_built(step, reason):
     return builder
 
 SETTINGS_SLOT = "iteration_settings"  # the iteration's settings step (the harness's own slot)
+# the proxy embeddings of the evaluation the round analyzes (the harness's own slot; absent after a predict step)
+EMBEDDINGS_SLOT = "proxy_embeddings"

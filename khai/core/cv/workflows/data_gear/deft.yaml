@@ -17,7 +17,6 @@ baseline:
   - {step: check, id: baseline_check, deployment: {$setting: deployment}}
 round:
   - {step: check_pool, id: reuse, pool: mining_pool}
-  - {step: predict, role: proxy}
   - {step: analyze, id: gap}
   - {step: route}
   - {step: mine, id: select, pool: mining_pool, query: proxy, heldout: [benchmark]}

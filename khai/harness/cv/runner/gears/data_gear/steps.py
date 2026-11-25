@@ -32,11 +32,11 @@ from khai.core.cv.vocab import (
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.errors import fail
 from khai.harness.cv.runner.engine import output_of, stop_when
-from khai.harness.cv.runner.gears.common.base import SETTINGS_SLOT, not_built
+from khai.harness.cv.runner.gears.common.base import EMBEDDINGS_SLOT, SETTINGS_SLOT, not_built
 from khai.harness.cv.runner.gears.common.decisions.checker import CHECKER, branch_stops
 from khai.harness.cv.runner.gears.data_gear.decisions.iteration import SETTINGS_COMPONENT
 from khai.harness.cv.runner.gears.data_gear.selections import ACCUMULATE_COMPONENT
-from khai.harness.cv.runner.mining import hybrid_params, is_hybrid, mining_method
+from khai.harness.cv.runner.mining import mining_configuration, mining_method
 
 ACCUMULATED_SLOT = "accumulated_selection"  # every sample mined so far (the harness's own slot)
 
@@ -57,7 +57,7 @@ def accumulated(plan, train_step_id):
 
 
 def analyze(plan, step_id, options):
-    """Run the task's gap analyzer on the saved predictions."""
+    """Run the task's gap analyzer on the saved predictions (no model is loaded)."""
     plan.add(step_id, (plan.binding.spec.analyzer, plan.slots[Slot.ANALYSIS_REQUEST]))
     plan.give(Slot.REPORT, step_id)
 
@@ -156,7 +156,9 @@ def route(plan, step_id, options):
 
 def mine(plan, step_id, options):
     """Mine the pool near the failures with the run's mining method (``runner/mining``): the bound
-    model's ``mine`` from the accepted checkpoint; stop when nothing unused is left.
+    model's ``mine`` from the accepted checkpoint; stop when nothing unused is left. It mines from the
+    round's analysis, not a new one: the gap report the analyze step saved, the proxy samples the route
+    step sent to mining (its seeds) and, when the analyzed evaluation has them, the proxy embeddings.
     """
     plan.add(
         step_id,
@@ -170,12 +172,21 @@ def mine(plan, step_id, options):
                 "heldout": [plan.dataset(role) for role in options["heldout"]],
                 "configuration": _configuration(plan, options),
                 "exclude": list(plan.trained),
+                "report": _from_slot(plan, Slot.REPORT, "provenance", "report"),
+                "routing": plan.slots[Slot.ROUTING],
+                **({"embeddings": plan.slots[EMBEDDINGS_SLOT]} if EMBEDDINGS_SLOT in plan.slots else {}),
             },
         ),
         [stop_when(["count"], 0, StopCause.NO_UNUSED_TRAINING_CANDIDATES)],
     )
     plan.give(Slot.SELECTION, step_id)
     plan.selection_source = accumulated
+
+
+def _from_slot(plan, slot, *path):
+    """A reference to ``path`` inside the result ``slot`` reads."""
+    source = plan.slots[slot]
+    return output_of(source["$from"], *source["path"], *path)
 
 
 def _miner(plan):
@@ -185,12 +196,9 @@ def _miner(plan):
 
 def _mining_configuration(plan):
     """The mining method's params in the run's CV defaults (the request's methods over defaults.py):
-    complete ``hybrid_mining`` params, or ``knn_embedding``'s ``top_k``, ``max_samples`` and
-    ``similarity_threshold``."""
-    if is_hybrid(plan.defaults):
-        return hybrid_params(plan.defaults)
-    params = plan.defaults["methods"]["mining"][mining_method(plan.defaults)]
-    return {key: params[key] for key in ("top_k", "max_samples", "similarity_threshold")}
+    ``knn_embedding``'s ``top_k``, ``max_samples`` and ``similarity_threshold``, else the method's
+    complete params (``runner.mining.mining_configuration``)."""
+    return mining_configuration(plan.defaults)
 
 
 def _configuration(plan, options):

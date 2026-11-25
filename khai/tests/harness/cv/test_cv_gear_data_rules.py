@@ -8,16 +8,21 @@ import unittest
 from types import SimpleNamespace
 
 from khai.core.cv.defaults import load
+from khai.core.cv.vocab import Answerer
 from khai.core.cv.workflows.steps import steps as catalog_steps
 from khai.core.validation import validate_json
 from khai.harness.cv.errors import DecisionRequired
-from khai.harness.cv.runner.compose import default_registry
+from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA, default_registry
+from khai.harness.cv.runner.gears.common.base import EMBEDDINGS_SLOT
+from khai.harness.cv.runner.gears import common
 from khai.harness.cv.runner.gears import data_gear as gear
+from khai.harness.cv.runner.gears.common.base import StepPlan
 from khai.harness.cv.runner.gears.data_gear.decisions import ITERATION_SETTINGS, IterationSettings
-from khai.harness.cv.runner.mining import hybrid_params
+from khai.harness.cv.runner.mining import mining_configuration
 
 
 
+REF = {"schema": "khai.dataset.v1", "sha256": "0" * 64, "uri": "file:///data/x"}
 POLICY = {"top_k": 5, "max_samples": 100, "similarity_threshold": 0.0}
 
 
@@ -141,8 +146,9 @@ class HybridIterationSettingsTests(unittest.TestCase):
 
     @staticmethod
     def hybrid_request():
-        budget = {"mining": {"hybrid_mining": {"neighbors_per_query": 5, "max_samples": 50}}}
-        params = hybrid_params(load({"methods": budget}))
+        hybrid = {"neighbors_per_query": 5, "max_samples": 50}
+        budget = {"mining": {"default": "hybrid_mining", "hybrid_mining": hybrid}}
+        params = mining_configuration(load({"methods": budget}))
         return request(method="hybrid_mining", configuration=params)
 
     def setUp(self):
@@ -180,6 +186,90 @@ class HybridIterationSettingsTests(unittest.TestCase):
         inconsistent = {**answer, "mining": {**mining, "hard_min_similarity": 0.5}}
         with self.assertRaisesRegex(ValueError, "similarities"):
             invoke(self.request, inconsistent)
+
+
+class RoundAnalysisStepsTests(unittest.TestCase):
+    """The round's gap step is the task analyzer (no model) for every method, and its mine request
+    mines from that analysis: the saved gap report, the route step's seeds and the analyzed
+    evaluation's proxy embeddings, so the proxy is neither analyzed nor encoded again."""
+
+    @staticmethod
+    def plan(gap_analysis, mining, embeddings=True):
+        methods = {"gap_analysis": {"default": gap_analysis}, "mining": {"default": mining}}
+        added, given = {}, {}
+        spec = SimpleNamespace(analyzer="analyze.siglip2-pas.retrieval")
+        slots = {"analysis_request": {"$from": "baseline", "path": ["analysis_request"]},
+                 "checkpoint": {"sha256": "c"}, "routing": {"$from": "i1_route", "path": []}}
+        if embeddings:
+            slots[EMBEDDINGS_SLOT] = {"$from": "baseline", "path": ["embeddings"]}
+        plan = SimpleNamespace(
+            binding=SimpleNamespace(model="siglip2-pas", spec=spec),
+            defaults=load({"methods": methods}), slots=slots,
+            trained=[], dataset=lambda role: {"role": role},
+            add=lambda step, call, stops=(): added.__setitem__(step, call),
+            give=lambda slot, step: given.__setitem__(slot, step))
+        return plan, added, given
+
+    def round(self, gap_analysis, mining, embeddings=True):
+        plan, added, given = self.plan(gap_analysis, mining, embeddings)
+        gear.STEPS["analyze"](plan, "i1_gap", {})
+        plan.slots["report"] = {"$from": given["report"], "path": []}
+        roles = {"query": "proxy", "pool": "mining_pool", "heldout": ["benchmark"]}
+        gear.STEPS["mine"](plan, "i1_select", roles)
+        return added
+
+    def test_every_method_mines_from_the_rounds_analysis(self):
+        for gap_analysis, mining in (("deterministic_v2", "deterministic_v2"), ("astra_attribute", "knn_embedding"),
+                                     ("task_metrics", "knn_embedding")):
+            with self.subTest(gap_analysis=gap_analysis, mining=mining):
+                added = self.round(gap_analysis, mining)
+                self.assertEqual(added["i1_gap"], ("analyze.siglip2-pas.retrieval",
+                                                   {"$from": "baseline", "path": ["analysis_request"]}))
+                mine = added["i1_select"][1]
+                self.assertEqual(mine["report"], {"$from": "i1_gap", "path": ["provenance", "report"]})
+                self.assertEqual(mine["routing"], {"$from": "i1_route", "path": []})
+                self.assertEqual(mine["embeddings"], {"$from": "baseline", "path": ["embeddings"]})
+                refs = {"checkpoint": REF, "proxy": REF, "pool": REF, "heldout": [REF], "report": REF,
+                        "routing": {"decisions": []}, "embeddings": REF}
+                validate_json({**mine, "schema_version": 1, **refs}, MINE_REQUEST_SCHEMA)
+
+    def test_the_defaults_mine_25_per_seed_without_a_cap(self):
+        mine = self.round("deterministic_v2", "deterministic_v2")["i1_select"][1]
+        self.assertEqual(mine["configuration"], {"neighbors_per_query": 25, "max_samples": None})
+        knn = self.round("astra_attribute", "knn_embedding")["i1_select"][1]
+        self.assertEqual(knn["configuration"], {"top_k": 25, "max_samples": None, "similarity_threshold": -1.0})
+
+    def test_without_the_evaluations_embeddings_mine_encodes_the_proxy_itself(self):
+        mine = self.round("astra_attribute", "knn_embedding", embeddings=False)["i1_select"][1]
+        self.assertNotIn("embeddings", mine)
+
+
+class KeptEvaluationSlotsTests(unittest.TestCase):
+    """``keep_best`` hands the next round the kept checkpoint's evaluation: its analysis request and its proxy
+    embeddings; a ``predict`` step's analysis replaces them and carries no embeddings."""
+
+    @staticmethod
+    def plan():
+        plan = StepPlan(runner=None, binding=SimpleNamespace(model="m", spec=SimpleNamespace()),
+                        checkpoint={"sha256": "c"}, datasets={"proxy": REF}, kpi={}, scoring=None, snapshots={},
+                        answerer=Answerer.POLICY)
+        plan.slots.update({"accepted": {"$from": "baseline", "path": []},
+                           "evaluation": {"$from": "i1_evaluate", "path": []}})
+        return plan
+
+    def test_keep_best_gives_the_kept_evaluations_analysis_and_embeddings(self):
+        plan = self.plan()
+        common.STEPS["keep_best"](plan, "i1_best", {})
+        self.assertEqual(plan.slots["analysis_request"], {"$from": "i1_best", "path": ["evaluation", "analysis_request"]})
+        self.assertEqual(plan.slots[EMBEDDINGS_SLOT], {"$from": "i1_best", "path": ["evaluation", "embeddings"]})
+
+    def test_a_predict_step_replaces_the_analysis_and_drops_the_embeddings(self):
+        plan = self.plan()
+        common.STEPS["keep_best"](plan, "i1_best", {})
+        plan.binding.spec.operations = ()
+        common.STEPS["predict"](plan, "i2_predict", {"of": "checkpoint", "role": "proxy"})
+        self.assertEqual(plan.slots["analysis_request"]["$from"], "i2_predict")
+        self.assertNotIn(EMBEDDINGS_SLOT, plan.slots)
 
 
 class PackageTests(unittest.TestCase):

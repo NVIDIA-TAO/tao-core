@@ -7,6 +7,7 @@ routing, mining, training, checkpoint selection and recovery are production code
 import json
 import tempfile
 import unittest
+from collections import Counter
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -14,6 +15,7 @@ from pathlib import Path
 from compute_jobs import job_folders
 from cv_support import (
     MINING_DEFT,
+    PREDICT_DEFT,
     deft_runner,
     mgd_fixture,
     mining_workflows,
@@ -35,10 +37,11 @@ def deft(bound, inputs, **settings):
     datasets."""
     kpi, datasets = settings.pop("kpi", None), settings.pop("datasets", None)
     patience = settings.pop("patience", 1)
+    workflow = settings.pop("workflow", MINING_DEFT["id"])
     return build(
         bound,
         RunInputs(
-            MINING_DEFT["id"],
+            workflow,
             inputs["checkpoint"],
             datasets or inputs["datasets"],
             Answerer.POLICY,
@@ -50,6 +53,12 @@ def deft(bound, inputs, **settings):
     )
 
 
+
+
+def _operation(folder):
+    """The operation of the Job in ``folder``."""
+    job = json.loads((folder / "job.json").read_text())
+    return (job.get("payload") or job).get("operation") or job.get("operation")
 
 
 class DeftStepsTests(unittest.TestCase):
@@ -77,12 +86,11 @@ class DeftStepsTests(unittest.TestCase):
         self.assertTrue(kinds <= set(default_workflows().get("deft").component_kinds), kinds)
         steps = [step["id"] for step in graph["steps"]]
         self.assertEqual(
-            steps[:13],
+            steps[:12],
             [
                 "baseline",
                 "baseline_check",
                 "i1_reuse",
-                "i1_predict",
                 "i1_gap",
                 "i1_route_settings",
                 "i1_route",
@@ -95,7 +103,8 @@ class DeftStepsTests(unittest.TestCase):
             ],
         )
         self.assertEqual({s.get("part") for s in graph["steps"]}, {"baseline", "round"})
-        self.assertEqual(sum(s["component"].startswith(MODEL_OPERATIONS) for s in graph["steps"]), 7)
+        # baseline evaluate; per round train and evaluate (a round analyzes the kept evaluation)
+        self.assertEqual(sum(s["component"].startswith(MODEL_OPERATIONS) for s in graph["steps"]), 5)
         self.assertTrue(
             all(
                 s["input"]["dataset_role"] == "proxy"
@@ -121,8 +130,9 @@ class DeftStepsTests(unittest.TestCase):
         self.assertEqual(
             self.runner.artifacts.read_json(result["i1_train"]["checkpoint"])["generation"], 1
         )
-        request = result["i1_predict"]["analysis_request"]  # the analyzer ran as a Job on that request
-        self.assertEqual(result["i1_gap"]["sample_count"], len(request["records"]))
+        request = result["baseline"]["analysis_request"]  # the analyzer ran as a Job on that request
+        predictions = self.runner.artifacts.read_json(request["context"]["predictions"])
+        self.assertEqual(result["i1_gap"]["sample_count"], len(predictions))  # its records by reference
         self.assertEqual(
             result["i1_gap"]["provenance"]["component_id"], f"analyze.{self.binding.model}.referring"
         )
@@ -223,12 +233,12 @@ class DeftStepsTests(unittest.TestCase):
             )
             return self.runner.registry.invoke(name, request, context=context)
 
-        second = invoke("select.annotated.embedding-neighbors", request, "select-second")
+        second = invoke(f"mine.{self.binding.model}", request, "select-second")
         self.assertEqual(second["count"], 1)
         self.assertNotEqual(second["sample_ids"], results["i1_select"]["sample_ids"])
         request["exclude"].append(second["sample_ids"])
         self.assertEqual(
-            invoke("select.annotated.embedding-neighbors", request, "select-empty")["count"], 0
+            invoke(f"mine.{self.binding.model}", request, "select-empty")["count"], 0
         )
         training = self.runner.artifacts.read_json(run["steps"]["i1_train"]["request"])
         rows = [
@@ -269,6 +279,66 @@ class ReuseAndRegressionTests(unittest.TestCase):
                     (result["i1_check"]["branch"], result["i1_check"]["cause"]),
                     ("data_gear", "no_improvement"),
                 )
+
+    def test_a_round_analyzes_and_mines_from_the_kept_evaluation_without_a_new_proxy_pass(self):
+        """``deft_mining``'s round: the analysis is the kept checkpoint's evaluation (the baseline's
+        again when round 1's candidate is not kept), so the proxy is evaluated once per checkpoint and
+        never predicted; mine seeds from the routed queries and reads the analyze step's report."""
+        with tempfile.TemporaryDirectory() as directory:
+            runner, binding, kwargs = non_learning_mgd_fixture(Path(directory))
+            with runner:
+                graph = deft(BoundRunner(runner, binding), kwargs, iterations=2, patience=2)
+                steps = {step["id"]: step for step in graph["steps"]}
+                self.assertEqual([key for key in steps if key.endswith("_predict")], [])
+                self.assertEqual(steps["i1_gap"]["input"], output_of("baseline", "analysis_request"))
+                self.assertEqual(
+                    (steps["i2_gap"]["input"]["$from"], steps["i2_gap"]["input"]["path"]),
+                    ("i1_best", ["evaluation", "analysis_request"]),
+                )
+                run = runner.run(graph)
+                result = runner.result(run["id"])
+                self.assertEqual(run["steps"]["i2_check"]["status"], "completed")
+                self.assertFalse(result["i1_best"]["accepted"])
+                self.assertNotIn("records", result["baseline"]["analysis_request"])  # by reference
+                # round 2 analyzed the baseline's evaluation again: the candidate was not kept
+                self.assertEqual(
+                    result["i2_gap"]["context"]["predictions"], result["baseline"]["predictions"]
+                )
+                operations = Counter(
+                    _operation(folder) for folder in job_folders(Path(directory))  # the fixture's are staging
+                    if (folder / "job.json").is_file()
+                )
+                # no predict Job; one analyze, one mine and one evaluate Job per round, and the baseline's
+                self.assertEqual(
+                    [operations[name] for name in ("predict", "evaluate", "analyze", "mine")],
+                    [0, 3, 2, 2],
+                )
+                routing = result["i1_route"]
+                seeds = {key for decision in routing["decisions"] if decision["component"]
+                         for key in decision["query_sample_ids"]}
+                self.assertEqual(set(result["i1_select"]["provenance"]["query_sample_ids"]), seeds)
+                mine = runner.artifacts.read_json(run["steps"]["i1_select"]["request"])
+                self.assertEqual(mine["report"], result["i1_gap"]["provenance"]["report"])
+                self.assertEqual(mine["routing"], routing)
+                self.assertIsNone(mine["embeddings"])  # the referring masks are no embeddings
+
+    def test_a_run_compiled_with_a_predict_step_still_analyzes_and_mines_from_it(self):
+        """A run compiled before a round stopped predicting: its analysis is the prediction's (records
+        inline), and its mine request names no proxy embeddings, so mine encodes the seeds itself."""
+        with tempfile.TemporaryDirectory() as directory:
+            runner, binding, kwargs = non_learning_mgd_fixture(Path(directory))
+            with runner:
+                graph = deft(BoundRunner(runner, binding), kwargs, workflow=PREDICT_DEFT["id"])
+                steps = {step["id"]: step for step in graph["steps"]}
+                analysis = steps["i1_gap"]["input"]
+                self.assertEqual((analysis["$from"], analysis["path"]), ("i1_predict", ["analysis_request"]))
+                self.assertNotIn("embeddings", steps["i1_select"]["input"])
+                run = runner.run(graph)
+                self.assertEqual(run["steps"]["i1_check"]["status"], "completed")
+                result = runner.result(run["id"])
+                records = result["i1_predict"]["analysis_request"]["records"]
+                self.assertEqual(result["i1_gap"]["sample_count"], len(records))
+                self.assertGreater(result["i1_select"]["count"], 0)
 
     def test_a_no_gain_patience_of_two_runs_a_second_round_trained_on_every_sample_mined(self):
         with tempfile.TemporaryDirectory() as directory:

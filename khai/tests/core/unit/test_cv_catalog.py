@@ -76,10 +76,12 @@ def test_every_task_profile_is_valid_and_filed_by_category(catalog_tasks):
         assert all("." in kind for kind in profile.gap_analysis.failure_kinds)
 
 
-def test_the_retrieval_task_declares_the_astra_gap_analysis_failures(catalog_tasks):
-    # The DEFT loop routes the task's failure kinds to mining; Astra reports attribute violations.
+def test_the_retrieval_task_declares_the_attribute_gap_analysis_failures(catalog_tasks):
+    # The DEFT loop routes the task's failure kinds to mining; Astra reports attribute violations and
+    # deterministic_v2 attribute confusions.
     kinds = catalog_tasks["embedding/retrieval.yaml"].gap_analysis.failure_kinds
-    assert set(kinds) == {"retrieval.miss_at_1", "retrieval.low_ap", "attribute.violation"}
+    expected = {"retrieval.miss_at_1", "retrieval.low_ap", "attribute.violation", "attribute.confusion"}
+    assert set(kinds) == expected
 
 
 def test_steps_name_known_kinds_and_valid_option_schemas():
@@ -127,7 +129,6 @@ def test_deft_is_the_data_gear_loop_ending_with_the_checker():
     deft = predefined_workflows()["deft"]
     assert [step["step"] for step in deft["round"]] == [
         "check_pool",
-        "predict",
         "analyze",
         "route",
         "mine",

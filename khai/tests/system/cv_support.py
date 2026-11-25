@@ -61,7 +61,8 @@ LOCAL_OVERRIDES = {
     "methods": {"measure": {"default": "local_gpu"}},
 }
 # The predefined deft loop without the routing paths not built yet (augment, generate, auto_label,
-# verify): the mining path only. A custom workflow, so it runs through the same compile / checksum path
+# verify): the mining path only, as ``deft_mining`` lays it out (a round analyzes the kept checkpoint's
+# evaluation: no predict step). A custom workflow, so it runs through the same compile / checksum path
 # as any user's own.
 MINING_DEFT = {
     "id": "mining_deft_fixture",
@@ -80,7 +81,6 @@ MINING_DEFT = {
     ],
     "round": [
         {"step": "check_pool", "id": "reuse", "pool": "mining_pool"},
-        {"step": "predict", "role": "proxy"},
         {"step": "analyze", "id": "gap"},
         {
             "step": "route",
@@ -122,11 +122,24 @@ MEASURED_EVAL = {
 }
 
 
+# ``MINING_DEFT`` as runs compiled before a round stopped predicting lay it out (a ``predict`` step
+# before the analysis): such a run still completes
+PREDICT_DEFT = {
+    **MINING_DEFT,
+    "id": "mining_deft_predict_fixture",
+    "round": [MINING_DEFT["round"][0], {"step": "predict", "role": "proxy"}, *MINING_DEFT["round"][1:]],
+}
+
+
 def mining_workflows():
-    """The predefined workflows plus ``MINING_DEFT``."""
+    """The predefined workflows plus ``MINING_DEFT`` and ``PREDICT_DEFT``."""
     predefined = default_workflows()
     return WorkflowRegistry(
-        [*(predefined.get(key) for key in predefined.ids()), load_workflow(MINING_DEFT)]
+        [
+            *(predefined.get(key) for key in predefined.ids()),
+            load_workflow(MINING_DEFT),
+            load_workflow(PREDICT_DEFT),
+        ]
     )
 
 
@@ -175,12 +188,21 @@ def datasets_of(providers):
 FAKE_MGD_PACK = """import json
 from pathlib import Path
 import numpy as np
+from khai_data_services.ops.components.data_enhancer import DataEnhancer
 from khai_pytorch.ops.pack import ModelPack
+
+
+class FixtureEnhancer(DataEnhancer):
+    \"\"\"The model's own embedding of a row: the fixture row's inline vector.\"\"\"
+    def embed_one(self, row, image_root):
+        return row["embedding"]
 
 
 class FakeMgdPack(ModelPack):
     \"\"\"CPU stand-in for the network: untrained predicts pixel (0, 0); trained predicts the fixture
-    annotation.\"\"\"
+    annotation; it mines on the rows' inline vectors.\"\"\"
+    data_enhancer_class = FixtureEnhancer
+
     def load(self, checkpoint):
         self.weights = json.loads(Path(checkpoint).read_text())
 

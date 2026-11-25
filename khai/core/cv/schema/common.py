@@ -119,7 +119,7 @@ class SelectionPolicy(Document):
 
     embedding_space: Optional[Text] = None
     top_k: int = Field(ge=1)
-    max_samples: int = Field(ge=1)
+    max_samples: Optional[int] = Field(ge=1)  # None: no limit
     similarity_threshold: float = Field(ge=-1, le=1)
 
 

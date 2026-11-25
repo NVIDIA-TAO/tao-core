@@ -60,4 +60,4 @@ keep_best:
   operation: null
   summary: Keep the candidate only if it is better under the KPI than the accepted evaluation.
   needs: [accepted, evaluation]
-  gives: [checkpoint, accepted]
+  gives: [checkpoint, accepted, analysis_request]

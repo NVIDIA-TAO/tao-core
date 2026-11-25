@@ -48,7 +48,7 @@ class OutputFile(Name):
 
     MEASUREMENTS = "measurements.json"  # evaluate / analyze: per-sample measurements
     GAP_REPORT = "gap_report.json"  # analyze
-    EMBEDDINGS = "embeddings.npy"  # embed: one vector per row
+    EMBEDDINGS = "embeddings.npy"  # embed, evaluate: one vector per row
     SAMPLE_IDS = "sample_ids.json"  # embed: the rows' ids, in vector order
     SELECTED = "selected.jsonl"  # mine: the chosen pool rows
     SELECTION = "selection.json"  # mine: the policy and the matches

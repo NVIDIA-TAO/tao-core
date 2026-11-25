@@ -247,8 +247,8 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   iteration's mining params, which the routing rules and the `mine` request carry as `configuration`,
   and, for a model that accepts an epoch count, the `train` request's `epochs`. The answer schema is
   cut from the site's mining method's contract (`knn_embedding`: khai.core's `enhancer` request
-  configuration, embedding space pinned; `hybrid_mining`: `HybridMiningParams`, `chunk_size` pinned)
-  and khai.core's `trainer` request.
+  configuration, embedding space pinned; `hybrid_mining`: `HybridMiningParams`, `chunk_size` pinned;
+  `deterministic_v2`: its params, none pinned) and khai.core's `trainer` request.
   The coded rule keeps the previous iteration's settings (the workflow's in the first iteration);
   with `decisions.answerer: agent` the gear agent answers from the latest and accepted metrics, the
   kept flags, the last mined count and the failure shares.
@@ -268,6 +268,25 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   and every id mined before. Its params are the run's params of the method (the
   defaults with the request's on top); without a prompt bank (`mining.prompts` in the binding's configuration) `exploration_fraction`
   is 0.
+- **`deterministic_v2`.** One name for a gap analysis and a mining method, chosen together (the
+  Data Gear refuses `deterministic_v2` mining with another gap analysis). The gap analysis takes the
+  lowest-AP queries of each dataset and difficulty, each grouped by the attribute confusion its ranking
+  shows (failure kind `attribute.confusion`), scored with the analyzed evaluation's own proxy
+  embeddings, so it runs in the task analyzer like the other methods (no model, no VLM). Mining selects
+  positive and contrast pool pairs for each gap's confusion. Both read the dataset's PAS vocabulary
+  (`gap_options.vocab_dir`, as Astra).
+- **One proxy pass per checkpoint.** A round does not predict: its `analyze` step reads the kept
+  checkpoint's evaluation (the baseline's in round 1, then the one `keep_best` kept), whose
+  `analysis_request` names its records by reference (the dataset and the per-row predictions) and whose
+  `embeddings` are each proxy row's vector. Its mine request names the round's analysis: the gap report
+  the analyze step saved (`provenance.report`), the route step's result (`routing`: the proxy samples
+  routed to mining are the seeds, not every failing sample) and the evaluation's `embeddings` (the seeds'
+  vectors), so mining neither analyzes the proxy again (no second VLM run) nor encodes it again; only
+  the pool is encoded. A run compiled with a `predict` step keeps it: its analysis carries the records
+  inline and no embeddings.
+- **Mining defaults.** 25 neighbours per seed for every method (`top_k`, `neighbors_per_query`) and no
+  `max_samples` (null: no limit; a plan sets one when the user asks). `hybrid_mining` without a limit
+  only retrieves: exploration needs a budget to take its share of.
 - **No-gain patience.** The KPI & Config checker ends the loop (`no_improvement`) once
   `decisions.no_gain_patience` iterations in a row kept no candidate (a positive integer, 1 when
   left out). With 2, an iteration that does not beat the kept checkpoint lets one more iteration run

@@ -1,2 +1,14 @@
 # PAS recipe; common, SigLIP2 and PAS settings (the catalog checkpoint's model) are the Python defaults.
-{}
+# TAO's PAS training settings (tao-pytorch's PAS v3.1 SigLIP2 spec): full fine-tuning, TAO's learning rates and
+# weight decay, 4 validation loader workers. Augmentation keeps the SigLIP2 defaults, which are TAO's.
+train:
+  optim:
+    vision_lr: 1.0e-6
+    text_lr: 1.0e-7
+    weight_decay: 1.0e-4
+    betas: [0.9, 0.95]
+peft:
+  enabled: false
+dataset:
+  val:
+    num_workers: 4

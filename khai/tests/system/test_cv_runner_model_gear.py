@@ -185,7 +185,6 @@ class OneLoopWorkflowTests(unittest.TestCase):
             self.order(deft.round),
             [
                 "check_pool",
-                "predict",
                 "analyze",
                 "route",
                 "mine",
@@ -642,7 +641,7 @@ class RunOutcomeOnTheFixtureTests(unittest.TestCase):
         self.assertEqual((run["status"], run["reason"]), ("stopped", "kpi_target_reached"))
         self.assertEqual(self.runner.result(run["id"], "baseline_check")["branch"], "data_gear")
         self.assertEqual(self.runner.result(run["id"], "i1_check")["branch"], "model_gear")
-        self.assertEqual(run["steps"]["i2_predict"]["status"], "skipped")
+        self.assertEqual(run["steps"]["i2_gap"]["status"], "skipped")
         self.assertEqual(
             (result["outcome"], result["kpi_status"], result["stop_reason"]),
             ("model_gear", "met", "target_met"),

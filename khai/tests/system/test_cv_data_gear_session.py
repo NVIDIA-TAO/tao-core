@@ -7,6 +7,7 @@ the agent flow (the run parks, the decision is answered, the session resumes). T
 Mask Grounding DINO pack, whose trained checkpoint predicts every annotation exactly."""
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -37,7 +38,12 @@ BINDING = "pas-cpu"
 WAIT_SECONDS = 300
 POLL_SECONDS = 0.2
 JOB_ID = "plan-dg.1.data.data_gear"
-EXECUTION = {"images": {"khai_cv": CV_IMAGE}, "default_image": "khai_cv"}
+EXECUTION = {  # the Jobs run as this user, in the test's private folders; no free-disk floor
+    "images": {"khai_cv": CV_IMAGE},
+    "default_image": "khai_cv",
+    "container_user": f"{os.getuid()}:{os.getgid()}",
+    "min_free_gb": 0,
+}
 
 
 @unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)

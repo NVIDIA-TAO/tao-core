@@ -47,7 +47,7 @@ from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionSta
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput, location, sealed
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
-from khai.harness.cv.runner.mining import HYBRID, KNN
+from khai.harness.cv.runner.mining import DETERMINISTIC_V2, KNN, METHODS
 from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.runner.results import ResultScope, run_result
 from khai.harness.cv.runner.staging import (
@@ -104,7 +104,7 @@ class DataGearSession(Step):
             **{module: {"name": name} for module, name in own.items()},
             **(gears.get("methods") or {}),
         }
-        if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") == Method.ASTRA_ATTRIBUTE:
+        if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") in VOCABULARY_METHODS:
             vocab = {"vocab_dir": vocab_dir(gears["datasets"])}
             config = {**config, "gap_options": {**vocab, **config.get("gap_options", {})}}
         for module, spec in chosen.items():  # each valid over khai.core's params contract
@@ -244,6 +244,10 @@ class DataGearSessions(GearSessions):
         }
 
 
+# gap analyses that read the dataset's PAS vocabulary (``options.gap_options.vocab_dir``)
+VOCABULARY_METHODS = (Method.ASTRA_ATTRIBUTE, Method.DETERMINISTIC_V2)
+
+
 def vocab_dir(datasets: Mapping[str, Any]) -> str:
     """The PAS vocabulary a dataset carries: ``vocab/`` beside its proxy role's folder."""
     return str(PurePosixPath(location(datasets[Role.PROXY.value]).removeprefix("file://")).parent / "vocab")
@@ -257,10 +261,17 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
     request = DataGearRequest.check(envelope["request"], "Data Gear request")
     data_gear = request["data_gear"]
     mining = data_gear["methods"].get(Module.MINING.value) or {"name": KNN, "params": {}}
-    if mining["name"] not in (KNN, HYBRID):
+    if mining["name"] not in METHODS:
         fail(
             ErrorCode.INVALID_SETTINGS,
-            f"The {WORKFLOW} workflow mines with {KNN} or {HYBRID}, not {mining['name']}",
+            f"The {WORKFLOW} workflow mines with one of {', '.join(METHODS)}, not {mining['name']}",
+        )
+    gap_analysis = (data_gear["methods"].get(Module.GAP_ANALYSIS.value) or {}).get("name")
+    if mining["name"] == DETERMINISTIC_V2 and gap_analysis != DETERMINISTIC_V2:
+        fail(
+            ErrorCode.INVALID_SETTINGS,
+            f"{DETERMINISTIC_V2} mining mines the gaps of the {DETERMINISTIC_V2} gap analysis, "
+            f"not of {gap_analysis}",
         )
     settings = dict(envelope["settings"])
     if data_gear.get("epochs") is not None:

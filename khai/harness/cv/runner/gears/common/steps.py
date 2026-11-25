@@ -22,7 +22,7 @@ from khai.core.cv.vocab import (
 )
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.runner.engine import output_of
-from khai.harness.cv.runner.gears.common.base import SETTINGS_SLOT
+from khai.harness.cv.runner.gears.common.base import EMBEDDINGS_SLOT, SETTINGS_SLOT
 from khai.harness.cv.runner.gears.common.decisions.checker import kpi_stop
 
 
@@ -80,6 +80,7 @@ def predict(plan, step_id, options):
         ),
     )
     plan.give(Slot.ANALYSIS_REQUEST, step_id, "analysis_request")
+    plan.slots.pop(EMBEDDINGS_SLOT, None)  # a prediction's analysis carries no embeddings
 
 
 def prepare_train(plan, options):
@@ -142,7 +143,9 @@ def _epochs(plan, options):
 
 
 def keep_best(plan, step_id, options):
-    """Keep the better of the accepted and the candidate checkpoint."""
+    """Keep the better of the accepted and the candidate checkpoint; the next round analyzes the kept
+    one's evaluation (its ``analysis_request`` and proxy embeddings), so the proxy is not scored again.
+    """
     plan.add(
         step_id,
         (
@@ -157,4 +160,6 @@ def keep_best(plan, step_id, options):
     )
     plan.give(Slot.CHECKPOINT, step_id, "checkpoint")
     plan.give(Slot.ACCEPTED, step_id, "evaluation")
+    plan.give(Slot.ANALYSIS_REQUEST, step_id, "evaluation", "analysis_request")
+    plan.give(EMBEDDINGS_SLOT, step_id, "evaluation", "embeddings")
     plan.kept.append(output_of(step_id, "accepted"))

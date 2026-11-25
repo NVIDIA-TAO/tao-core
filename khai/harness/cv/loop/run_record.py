@@ -214,10 +214,9 @@ def check(record: Mapping[str, Any]) -> None:
     by_round = [h for h in record["cost"]["gpu_hours_by_round"].values() if h is not None]
     if sum(by_round) > budget["spent"] + 1e-6:
         issues.append(f"the rounds used {sum(by_round)} GPU-hours, more than the plan's {budget['spent']}")
-    base = record["failure_base"]
-    for key, cause in record["root_causes"].items():
-        if base is None or not 0 <= cause["share"] <= 1:
-            issues.append(f"{key}: share {cause['share']} without a failure base of 0..1")
+    for key, cause in record["root_causes"].items():  # a task without miss@1 has causes but no base
+        if not 0 <= cause["share"] <= 1:
+            issues.append(f"{key}: share {cause['share']} outside 0..1")
     for key, iteration in record["iterations"].items():
         before, after = iteration["tuning"]
         change = iteration["change"]

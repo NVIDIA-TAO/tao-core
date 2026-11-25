@@ -528,12 +528,13 @@ def default_values() -> dict[str, Any]:
                     "timeout_s": 180.0,
                     "image_side": 512,
                 },
+                "deterministic_v2": {"gap_fraction": 0.25, "max_gap_queries": 10000, "evidence_depth": 20},
             },
             "mining": {
                 "default": "knn_embedding",
                 "hybrid_mining": {
-                    "max_samples": 100,
-                    "neighbors_per_query": 5,
+                    "max_samples": None,  # no limit: retrieval only (exploration needs a budget)
+                    "neighbors_per_query": 25,
                     "candidate_multiplier": 10,
                     "min_similarity": 0.8,
                     "hard_min_similarity": 0.6,
@@ -545,10 +546,11 @@ def default_values() -> dict[str, Any]:
                 },
                 "knn_embedding": {
                     "top_k": 25,
-                    "max_samples": 10000,
+                    "max_samples": None,  # no limit
                     "similarity_threshold": -1.0,  # no cutoff: the top_k nearest per query (cosine is >= -1)
                     "chunk_size": 512,
                 },
+                "deterministic_v2": {"neighbors_per_query": 25, "max_samples": None},
             },
             "auto_labeling": {"default": "model_pseudo_label", "model_pseudo_label": {"min_confidence": 0.5}},
             "synthetic": {"default": "copy_paste", "copy_paste": {"objects_per_image": 3}},
