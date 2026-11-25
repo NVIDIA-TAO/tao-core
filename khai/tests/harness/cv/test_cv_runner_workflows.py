@@ -26,9 +26,9 @@ class WorkflowPresetTests(unittest.TestCase):
         self.assertEqual(workflows.get("evaluation").id, "evaluate")
         # Derived from its steps
         self.assertEqual(workflows.get("train").dataset_roles, ("proxy", "training"))
-        # baseline evaluate once; per round predict, augment, generate, auto_label, verify, train,
-        # evaluate
-        self.assertEqual(workflows.get("deft").model_operations({"iterations": 2}), 15)
+        # baseline evaluate once; per round augment, generate, auto_label, verify, train, evaluate
+        # (a round analyzes the kept checkpoint's evaluation: no predict)
+        self.assertEqual(workflows.get("deft").model_operations({"iterations": 2}), 13)
         self.assertEqual(
             mining_workflows().get(MINING_DEFT["id"]).model_operations({"iterations": 2}), 7
         )

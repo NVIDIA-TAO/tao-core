@@ -223,7 +223,9 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         llm = ScriptedLLM(gate=asyncio.Event())
         service = make_chat_service(self.application, llm)
         handle = await service.start_turn("s1", "hello")
-        await asyncio.sleep(0.05)
+        async with asyncio.timeout(5):
+            while not llm.requests:  # the turn was accepted and waits on the model
+                await asyncio.sleep(0.01)
 
         await service.close()
 

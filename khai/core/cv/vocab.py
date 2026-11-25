@@ -72,6 +72,7 @@ class ArtifactSchema(Name):
 
     CHECKPOINT = "model-checkpoint"
     PREDICTIONS = "model-predictions"
+    EMBEDDINGS = "model-embeddings"  # evaluate: one unit vector per dataset row, in dataset order (.npy)
     TRAINING_SAMPLES = "training-samples.jsonl"
     DATASET = "khai.dataset.v1"
     DATASET_FILE = "dataset-file"
@@ -223,6 +224,9 @@ class Method(Name):
     ASTRA_ATTRIBUTE = "astra_attribute"  # gap_analysis: attribute-group failures verified by a VLM (Astra)
     KNN_EMBEDDING = "knn_embedding"  # mining
     HYBRID_MINING = "hybrid_mining"  # failure retrieval and uncertainty exploration
+    # gap_analysis and mining: the lowest-AP tuning queries and their attribute confusions; positive and
+    # contrast pool pairs for them
+    DETERMINISTIC_V2 = "deterministic_v2"
     MODEL_PSEUDO_LABEL = "model_pseudo_label"  # auto_labeling
     COPY_PASTE = "copy_paste"  # synthetic
     GUIDED_AUGMENT = "guided_augment"  # augment

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The dataset services as Jobs (probe, profile, snapshot, check_disjoint, check_embeddings) on the
+"""The dataset services as Jobs (probe, profile, snapshot, check_disjoint) on the
 CPU fixtures, through the operation client and the local backend; and the host's check of every output
 against the Job's manifest. Every Job runs through ComputeController (``compute_jobs``)."""
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from compute_jobs import CV_IMAGE, NO_CV_IMAGE, ComputeJobs, compute_site
-from cv_support import POLICY, local_defaults, mgd_datasets
+from cv_support import local_defaults, mgd_datasets
 
 from khai.core.cv.container import RESULT_FILE, Stage
 from khai.harness.cv.runner.operations import (
@@ -86,12 +86,6 @@ class DatasetServiceTests(unittest.TestCase):
         with self.assertRaises(OperationFailed) as raised:
             self.services.check_disjoint(roles, "segformer.semantic")
         self.assertEqual(raised.exception.code, "incompatible_dataset")
-
-    def test_check_embeddings_needs_every_row_in_the_pinned_space(self):
-        refs = (self.datasets["proxy"], self.datasets["mining_pool"])
-        self.assertEqual(self.services.check_embeddings(refs, POLICY["embedding_space"])["datasets"], 2)
-        with self.assertRaises(OperationFailed):
-            self.services.check_embeddings(refs, "another-space")
 
     def test_a_tampered_output_is_refused(self):
         site = ComputeJobs(self.root, argv=tampering).site

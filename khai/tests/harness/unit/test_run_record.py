@@ -191,6 +191,16 @@ def test_the_stop_case_comes_from_the_plan_status_and_the_budget(status, met, us
     assert run_record.stop_case(status, met, {"gpu_hours": 2, "gpu_hours_used": used}) == case
 
 
+def test_a_task_without_miss_at_1_keeps_its_causes_without_a_base():
+    segmentation = _round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)
+    del segmentation["effect"]["miss_at_1_before"]
+
+    record = run_record.build(_plan([segmentation]), run_record.FINAL)
+
+    assert record["failure_base"] is None and record["root_causes"]["RC-01"]["share"] == 0.5
+    assert "What held it back" not in run_record.render(record)
+
+
 def test_a_record_that_contradicts_itself_is_refused():
     with pytest.raises(ValueError, match="target_met"):
         run_record.build(_plan([_round(1, [], 0.6, 0.95)], value=0.95, met=False), run_record.FINAL)

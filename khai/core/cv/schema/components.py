@@ -114,6 +114,7 @@ class AnalysisContext(Document):
     protocol: Text
     label_map: Optional[Ref] = None
     snapshot: Optional[Ref] = None
+    embeddings: Optional[Ref] = None  # the model's unit vector of each dataset row, in dataset order
 
 
 class FailureOptions(Document):
@@ -133,7 +134,7 @@ class AnalysisRequest(Versioned):
     """
 
     task_profile: Text
-    records: list[Object] = Field(min_length=1)
+    records: Optional[list[Object]] = Field(None, min_length=1)  # absent: the context's dataset rows and predictions
     root: Optional[Text] = None
     options: Optional[Object] = None
     gallery_ids: Optional[UniqueIds] = Field(None, min_length=1)
@@ -263,13 +264,19 @@ class EvaluateRequest(Versioned):
 
 
 class EvaluationResult(Versioned):
-    """The ``evaluator`` result: the task's metrics under its protocol, with the predictions."""
+    """The ``evaluator`` result: the task's metrics under its protocol, with the predictions and the model's
+    embedding of each row (``embeddings``: always present, null when the model's predictions are not embeddings).
+    On the proxy it also carries the gap analyzer's request (records by reference: its context's dataset and
+    predictions), so a round analyzes and mines from this evaluation without scoring the proxy again.
+    """
 
     metrics: dict[str, float]  # narrowed per binding to the task's metrics and their bounds
     protocol: str
     predictions: Ref
     assets: list[Ref]
     provenance: Object
+    analysis_request: Optional[AnalysisRequest] = None
+    embeddings: Optional[Ref]  # required, null when none (a later step reads it by path)
 
 
 class Selection(Versioned):

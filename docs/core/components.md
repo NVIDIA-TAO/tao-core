@@ -68,7 +68,8 @@ Additional implemented modules:
   docstring-only package marker. No Python readers or registries live in the catalog.
   Host discovery/loading belongs in khai.harness; standalone workers read the data in khai.cv.
   `embedding/retrieval.yaml` lists `attribute.violation` among its failure kinds: the
-  `gap_analysis.astra_attribute` method reports it, and the DEFT loop routes the task's kinds to mining.
+  `gap_analysis.astra_attribute` method reports it, and `attribute.confusion` (the
+  `gap_analysis.deterministic_v2` method's); the DEFT loop routes the task's kinds to mining.
 - `cv/schema/components.py` analysis (data gear): `AnalysisRequest` (the task profile, the per-sample
   records with their measurements, the model's `gap_options` and the proxy `AnalysisContext`) and
   `GapAnalysis`, the analyzer's ranked failures. `AnalysisContext.snapshot` (optional) is the proxy set's

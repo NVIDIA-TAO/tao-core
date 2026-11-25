@@ -21,13 +21,13 @@ from typing import Any
 
 from khai.core.cv.schema import ComponentDescriptor, kind_schemas
 from khai.core.cv.schema.components import ComponentSchemas
-from khai.core.cv.schema.methods.mining import HybridMiningParams
-from khai.core.cv.vocab import COMPONENT_VERSION, ComponentKind
+from khai.core.cv.schema.methods.mining import PARAMS
+from khai.core.cv.vocab import COMPONENT_VERSION, ComponentKind, Method
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.errors import DecisionAsk
 from khai.harness.cv.runner.gears.common.decisions.parking import Question, decide
 from khai.harness.cv.runner.gears.data_gear.decisions.routing import gap_shares
-from khai.harness.cv.runner.mining import HYBRID, KNN, PINNED, configuration_schema
+from khai.harness.cv.runner.mining import KNN, METHODS, PINNED, configuration_schema
 
 ITERATION_SETTINGS = "iteration_settings"  # the decision point
 SETTINGS_COMPONENT = "decide.iteration.settings"
@@ -79,7 +79,7 @@ def settings_schemas() -> ComponentSchemas:
     ``configuration`` and ``epochs`` out.
     """
     evidence = {"type": "object", "additionalProperties": True}
-    configuration = {"anyOf": [configuration_schema(KNN), configuration_schema(HYBRID)]}
+    configuration = {"anyOf": [configuration_schema(method) for method in METHODS]}
     nullable_object = {"anyOf": [{"type": "object"}, {"type": "null"}]}
     inputs = {
         "type": "object",
@@ -89,7 +89,7 @@ def settings_schemas() -> ComponentSchemas:
             "schema_version": {"const": SCHEMA_VERSION},
             "round": {"type": "integer", "minimum": 1},
             "rounds": {"type": "integer", "minimum": 1},
-            "method": {"enum": [KNN, HYBRID]},
+            "method": {"enum": list(METHODS)},
             "configuration": deepcopy(configuration),
             "epochs": epochs_schema(),
             "previous": nullable_object,
@@ -150,9 +150,10 @@ def keep_previous(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _consistent(answer: dict[str, Any], method: str, pinned: dict[str, Any]) -> dict[str, Any]:
-    """``answer`` when its hybrid params hold together as a whole; else ``ValueError``."""
-    if method == HYBRID:
-        HybridMiningParams.check({**answer["mining"], **pinned}, "iteration_settings mining")
+    """``answer`` when its params (other than ``knn_embedding``'s) hold together as a whole; else
+    ``ValueError``."""
+    if method != KNN:
+        PARAMS[Method(method)].check({**answer["mining"], **pinned}, "iteration_settings mining")
     return answer
 
 

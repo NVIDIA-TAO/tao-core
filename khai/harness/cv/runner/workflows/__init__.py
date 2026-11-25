@@ -40,8 +40,9 @@ from khai.harness.cv.registries.workflows import (
     resolve,
     resolve_ref,
 )
-from khai.harness.cv.runner.engine.graph import round_of, round_step_id
+from khai.harness.cv.runner.engine.graph import output_of, round_of, round_step_id
 from khai.harness.cv.runner.gears import StepPlan, builder, prepare
+from khai.harness.cv.runner.gears.common.base import EMBEDDINGS_SLOT
 from khai.harness.cv.runner.gears.common.decisions import resolve_kpi
 
 
@@ -160,8 +161,11 @@ def build(bound, inputs, workflows=None):
     lay_out(workflow.gate, Part.GATE, _step_name)
     lay_out(workflow.baseline, Part.BASELINE, _step_name)
     if Slot.EVALUATION in plan.slots:
-        # After a baseline its evaluation is accepted
-        plan.slots[Slot.ACCEPTED] = plan.slots[Slot.EVALUATION]
+        # After a baseline its evaluation is accepted, and the first round analyzes it
+        evaluation = plan.slots[Slot.EVALUATION]
+        plan.slots[Slot.ACCEPTED] = evaluation
+        plan.slots[Slot.ANALYSIS_REQUEST] = output_of(evaluation["$from"], *evaluation["path"], "analysis_request")
+        plan.slots[EMBEDDINGS_SLOT] = output_of(evaluation["$from"], *evaluation["path"], "embeddings")
     for number in range(1, plan.rounds + 1):
         plan.round = number
         lay_out(workflow.round, Part.ROUND, partial(_round_step_name, number))

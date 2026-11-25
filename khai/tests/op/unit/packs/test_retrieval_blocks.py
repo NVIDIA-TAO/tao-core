@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """``embedding.retrieval.v1`` ranks the gallery for blocks of searches at once: the measurements do not depend on
-the block size, ties rank by sample id, a row never finds itself, and PAS relevance holds over the whole gallery."""
+the block size, ties rank by sample id, a row never finds itself, PAS relevance holds over the whole gallery, and PAS
+rows of several source datasets rank only their own dataset's gallery, and a repeated PAS caption is one query."""
 import unittest
 
 import numpy as np
@@ -39,7 +40,53 @@ def accessory_dataset():
     return gallery + queries, [{"embedding": v} for v in vectors]
 
 
+def two_source_datasets():
+    """PAS rows of datasets A and B: every gallery image matches the query attribute; B's image is nearer A's query."""
+    def gallery(key, dataset):
+        return {"sample_id": key, "role": "gallery", "file_name": f"{key}.jpg", "identity": key, "dataset": dataset,
+                "image_attr_values": [1], "image_accessory_ids": []}
+    query = {"sample_id": "qa", "role": "query", "file_name": "qa.jpg", "identity": "qa", "dataset": "A",
+             "text_attr_values": [1], "text_accessory_ids": []}
+    rows = [gallery("ga", "A"), gallery("ga2", "A"), gallery("gb", "B"), query]
+    vectors = [[0.6, 0.8], [0, 1], [1, 0], [1, 0]]
+    return rows, [{"embedding": v} for v in vectors]
+
+
+def repeated_caption():
+    """Two query rows of dataset A ask one caption with different attributes (1 and 2); another caption asks 2."""
+    def gallery(key, value):
+        return {"sample_id": key, "role": "gallery", "file_name": f"{key}.jpg", "identity": key, "dataset": "A",
+                "image_attr_values": [value], "image_accessory_ids": []}
+    def query(key, caption, value):
+        return {"sample_id": key, "role": "query", "file_name": f"{key}.jpg", "identity": key, "dataset": "A",
+                "query_type": "easy", "caption": caption, "text_attr_values": [value], "text_accessory_ids": []}
+    rows = [gallery("g1", 1), gallery("g2", 2), query("qa", "a person", 1), query("qb", "a person", 2),
+            query("qc", "in red", 2)]
+    vectors = [[1, 0], [0, 1], [1, 0.2], [1, 0.2], [0.2, 1]]
+    return rows, [{"embedding": v} for v in vectors]
+
+
 class BlockTests(unittest.TestCase):
+    def test_a_repeated_pas_caption_is_one_query_with_every_rows_relevant_images(self):
+        rows, predictions = repeated_caption()
+        measurements = RETRIEVAL.score_all(rows, predictions, TRACE)
+        measured = {m["sample_id"]: m for m in measurements}
+        self.assertEqual(measured["qa"]["gt_ids"], ["g1", "g2"])       # attribute 1 or 2
+        self.assertEqual((measured["qb"]["evaluable"], measured["qb"]["duplicate_of"]), (False, "qa"))
+        self.assertEqual(measured["qc"]["gt_ids"], ["g2"])
+        metrics = RETRIEVAL.metrics(measurements, TRACE)
+        self.assertAlmostEqual(metrics["retrieval_map"], (measured["qa"]["average_precision"] + 1.0) / 2)  # 2 queries
+    def test_pas_rows_of_several_datasets_rank_only_their_own_datasets_gallery(self):
+        rows, predictions = two_source_datasets()
+        qa = next(m for m in RETRIEVAL.score_all(rows, predictions, TRACE) if m["sample_id"] == "qa")
+        self.assertEqual((qa["top_ids"], qa["gt_ids"]), (["ga", "ga2"], ["ga", "ga2"]))   # gb, B's, is not ranked
+        self.assertEqual((qa["average_precision"], qa["recall_at_1"]), (1.0, True))
+
+    def test_rows_without_their_dataset_rank_one_gallery_of_every_row(self):
+        rows, predictions = two_source_datasets()
+        rows = [{key: value for key, value in row.items() if key != "dataset"} for row in rows]
+        qa = next(m for m in RETRIEVAL.score_all(rows, predictions, TRACE) if m["sample_id"] == "qa")
+        self.assertEqual(qa["top_ids"], ["gb", "ga", "ga2"])   # gb is a match too when the datasets are not told
     def test_the_measurements_do_not_depend_on_the_block_size(self):
         rows, predictions = tied_dataset()
         whole = RETRIEVAL.score_all(rows, predictions, TRACE)

@@ -420,6 +420,26 @@ def test_the_teachers_catalog_methods_apply_unless_the_request_chooses_others(ha
     assert methods["gap_analysis"]["name"] == "task_metrics"
 
 
+def test_deterministic_v2_mines_only_with_its_own_gap_analysis(harness, tmp_path):
+    """``deterministic_v2`` mining mines the gaps of the ``deterministic_v2`` gap analysis, which reads the
+    dataset's PAS vocabulary; with any other gap analysis the run refuses it."""
+    own = host_binding({"gap_analysis": "astra_attribute"})
+    both = {"gap_analysis": {"name": "deterministic_v2"}, "mining": {"name": "deterministic_v2"}}
+    gears = PlanCompiler(harness.context).draft(task(methods=both))["first_gears"]
+    envelope = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})
+    data_gear = envelope["request"]["data_gear"]
+    proxy = location(gears["datasets"]["proxy"]).removeprefix("file://")
+    assert data_gear["config"]["gap_options"]["vocab_dir"] == str(Path(proxy).parent / "vocab")
+    assert run_job(envelope)["methods"] == {"gap_analysis": {"name": "deterministic_v2", "params": {}},
+                                            "mining": {"name": "deterministic_v2", "params": {}}}
+    mining_only = {"mining": {"name": "deterministic_v2"}}
+    gears = PlanCompiler(harness.context).draft(task(methods=mining_only))["first_gears"]
+    envelope = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})
+    with pytest.raises(KhaiError) as refused:
+        run_job(envelope)
+    assert "astra_attribute" in refused.value.message
+
+
 def test_the_model_gear_job_is_a_core_request_and_converts_back_to_the_run_settings(harness, tmp_path):
     gears = PlanCompiler(harness.context).draft(task())["first_gears"]
     teacher_uri = (tmp_path / "trained.pth").as_uri()

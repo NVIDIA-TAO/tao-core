@@ -46,4 +46,18 @@ class AstraAttribute(Document):
     image_side: Positive  # longest image side sent to the VLM (pixels)
 
 
-PARAMS = {Method.TASK_METRICS: TaskMetrics, Method.ASTRA_ATTRIBUTE: AstraAttribute}
+class DeterministicV2(Document):
+    """The lowest-AP tuning queries of each dataset and difficulty, each with the attribute confusion its
+    ranking shows (a retrieved image above the weakest relevant one that has another value of an attribute
+    the query asks for)."""
+
+    gap_fraction: Fraction = Field(gt=0)  # lowest share of queries by AP, per dataset and difficulty
+    max_gap_queries: Positive  # queries taken over all datasets and difficulties
+    evidence_depth: Positive  # ranked images searched for a confusion
+
+
+PARAMS = {
+    Method.TASK_METRICS: TaskMetrics,
+    Method.ASTRA_ATTRIBUTE: AstraAttribute,
+    Method.DETERMINISTIC_V2: DeterministicV2,
+}

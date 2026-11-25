@@ -54,6 +54,9 @@ class OperationIO:
     training: Path | None = None
     epochs: int | None = None  # Per-experiment training length; None keeps the binding default.
     exclude: tuple[str, ...] = ()  # Mining: the pool sample ids already acquired (``mining`` is the pool directory).
+    report: Path | None = None  # Mining: the round's gap report (the analyze step's), so the proxy is not analyzed again.
+    seeds: tuple[str, ...] | None = None  # Mining: the proxy samples routed to mining; None: the report's failing ones.
+    embeddings: Path | None = None  # Mining: the proxy's embeddings (the analyzed evaluation's), so they are not re-encoded.
     scoring: dict | None = None  # The plan's scoring options for the task (same for every candidate); None: binding default.
     resolved: Resolved = NO_VALUES  # The component Job's decision values; the native Job carries them on.
 
@@ -108,11 +111,13 @@ class ModelSpec:
         """Locate the single checkpoint file produced by native training."""
         raise NotImplementedError
 
-    def collect(self, binding: PackBinding, run: NativeRun, scored: ScoredData) -> tuple[list[dict], dict, list, dict | None]:
+    def collect(self, binding: PackBinding, run: NativeRun,
+                scored: ScoredData) -> tuple[list[dict], dict, list, dict | None, dict | None]:
         """Read native predict/evaluate outputs.
 
-        Returns ``(records, predictions_ref, assets, metrics)``; ``metrics`` is
-        None for predict. Records are analyzer inputs joined to ground truth.
+        Returns ``(records, predictions_ref, assets, metrics, embeddings_ref)``; ``metrics`` is
+        None for predict, ``embeddings_ref`` None when the run wrote no embeddings. Records are
+        analyzer inputs joined to ground truth.
         """
         raise NotImplementedError
 

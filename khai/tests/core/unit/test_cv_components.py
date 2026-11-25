@@ -72,3 +72,21 @@ def test_an_analysis_context_snapshot_is_a_reference(snapshot):
     with pytest.raises(ValueError):
         request_ = {**ANALYSIS, "context": {**ANALYSIS_CONTEXT, "snapshot": snapshot}}
         validate_json(request_, kind_schemas("analyzer")[0])
+
+
+EVALUATION = {"schema_version": 1, "metrics": {"m": 0.5}, "protocol": "p", "predictions": REF, "assets": [],
+              "provenance": {}}
+ANALYSIS = {"schema_version": 1, "task_profile": "embedding.retrieval.v1",
+            "context": {"dataset_role": "proxy", "checkpoint": REF, "dataset": REF, "predictions": REF,
+                        "protocol": "p", "embeddings": REF}}
+
+
+@pytest.mark.parametrize("result", [{**EVALUATION, "embeddings": None},
+                                    {**EVALUATION, "embeddings": REF, "analysis_request": ANALYSIS}])
+def test_an_evaluation_always_names_its_embeddings_null_when_the_model_has_none(result):
+    validate_json(result, kind_schemas("evaluator")[1])
+
+
+def test_an_evaluation_without_its_embeddings_is_refused():
+    with pytest.raises(ValueError):
+        validate_json(EVALUATION, kind_schemas("evaluator")[1])

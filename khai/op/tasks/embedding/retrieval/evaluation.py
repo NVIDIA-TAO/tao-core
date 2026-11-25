@@ -6,7 +6,11 @@ A gallery item is relevant to a query when both have the same identity. PAS rows
 ``text_attr_values`` and ``text_accessory_ids``, the image's ``image_attr_values`` and ``image_accessory_ids``): a query
 whose row has ``text_attr_values``, scored against a gallery whose rows all have ``image_attr_values``, takes the PAS
 relevance (``scalar_plus_accessories``): every non-negative query attribute equals the image's, and every positive
-query accessory id is among the image's (zero pads).
+query accessory id is among the image's (zero pads). When every row names its source ``dataset`` and the gallery
+carries PAS metadata, each query is ranked only against its own dataset's gallery, as TAO's PAS evaluation does (a
+merged gallery would make the other datasets' images distractors, or positives when their attributes match). As in
+TAO, a PAS caption asked by several query rows of one dataset and query type is one query: its first row is measured
+against the images relevant to any of those rows' attributes, and the others are not evaluable (``duplicate_of``).
 
 ``score`` measures one sample and ``metrics`` aggregates a dataset. KHAI recomputes the metrics from the
 saved measurements with the plan's scoring options, so results stay comparable across models and runs.
@@ -26,11 +30,37 @@ DEFAULT_ROLE = TASK_PROFILE.protocol_params["default_role"]   # a row without a 
 GALLERY_ROLES = TASK_PROFILE.protocol_params["gallery_roles"]
 RECALL_DEPTH = TASK_PROFILE.protocol_params["recall_depth"]   # recall_at_5: a relevant item among this many nearest neighbours
 TRACE_DEPTH = "trace_depth"   # scoring option: how many ranked ids per query the measurement also carries (0: none)
+DATASET = "dataset"   # a PAS row's source dataset: its queries rank only that dataset's gallery
 
 
 def _role(row: Record) -> str:
     """A row's retrieval role (``query``, ``gallery`` or ``both``); ``DEFAULT_ROLE`` when it names none."""
     return row.get("role", DEFAULT_ROLE)
+
+
+def _source_datasets(rows: Sequence[Record]) -> list[list[int]] | None:
+    """The row indexes of each source dataset, in first-seen order, when every row names its ``dataset`` and every
+    gallery row carries PAS metadata (``image_attr_values``); None otherwise (one gallery of every row).
+    """
+    if not rows or any(DATASET not in row for row in rows):
+        return None
+    if any(_role(row) in GALLERY_ROLES and "image_attr_values" not in row for row in rows):
+        return None
+    groups: dict[str, list[int]] = {}
+    for index, row in enumerate(rows):
+        groups.setdefault(str(row[DATASET]), []).append(index)
+    return list(groups.values())
+
+
+def _caption_queries(rows: Sequence[Record]) -> dict[int, list[int]]:
+    """The PAS query rows that ask one caption (same ``dataset``, ``query_type`` and ``caption``), by the first of them,
+    in row order: TAO's unit of a query. Rows without a ``caption`` are queries of their own."""
+    asking: dict[tuple[Any, Any, str], list[int]] = {}
+    for index, row in enumerate(rows):
+        if _role(row) != "gallery" and "text_attr_values" in row and "caption" in row:
+            key = (row.get(DATASET), row.get("query_type"), str(row["caption"]))
+            asking.setdefault(key, []).append(index)
+    return {group[0]: group for group in asking.values()}
 
 
 def _unit_embeddings(predictions: Sequence[Record]) -> np.ndarray:
@@ -100,6 +130,7 @@ class _Gallery:
     identities: np.ndarray
     metadata: "_Metadata | None" = None
     trace_depth: int = 0
+    captions: "dict[int, list[int]] | None" = None   # PAS: a caption's first query row -> every row asking it
 
     @classmethod
     def of(cls, rows: Sequence[Record], ids: list[str], vectors: np.ndarray, trace_depth: int) -> "_Gallery":
@@ -107,7 +138,9 @@ class _Gallery:
         members = np.array(sorted((i for i, row in enumerate(rows) if _role(row) in GALLERY_ROLES), key=ids.__getitem__),
                            dtype=np.int64)
         identities = np.array([str(rows[i]["identity"]) for i in members], dtype=object)
-        return cls(rows, ids, vectors, members, vectors[members], identities, _Metadata.of(rows, members), trace_depth)
+        metadata = _Metadata.of(rows, members)
+        return cls(rows, ids, vectors, members, vectors[members], identities, metadata, trace_depth,
+                   _caption_queries(rows) if metadata is not None else None)
 
     def measure_all(self, block_scores: int) -> list[dict[str, Any]]:
         """One measurement per row, in row order: the rows that search are ranked against the gallery in blocks, so
@@ -115,6 +148,9 @@ class _Gallery:
         """
         positions = {int(row): position for position, row in enumerate(self.members)}
         measured = {i: self.not_evaluable(i) for i, row in enumerate(self.rows) if _role(row) == "gallery"}
+        for first, asking in (self.captions or {}).items():
+            for duplicate in asking[1:]:
+                measured[duplicate] = {**self.not_evaluable(duplicate), "duplicate_of": self.ids[first]}
         searches = [i for i in range(len(self.rows)) if i not in measured]
         size = max(1, block_scores // max(1, len(self.members)))
         for start in range(0, len(searches), size):
@@ -131,11 +167,13 @@ class _Gallery:
         """
         row = self.rows[query]
         if self.metadata is not None and "text_attr_values" in row:
-            return self.metadata.relevant(row)
+            asking = (self.captions or {}).get(query, [query])
+            return np.logical_or.reduce([self.metadata.relevant(self.rows[i]) for i in asking])
         return self.identities == str(row["identity"])
 
     def not_evaluable(self, query: int) -> dict[str, Any]:
-        """A gallery-only row's measurement (its PAS metadata still checked, as for every row)."""
+        """The measurement of a gallery-only row or of a repeated PAS caption's other rows (its PAS metadata still
+        checked, as for every row)."""
         self.relevant(query)
         row = self.rows[query]
         return {"sample_id": self.ids[query], "identity": str(row["identity"]), "evaluable": False}
@@ -183,14 +221,22 @@ class RetrievalTask(Task):
     def score_all(self, rows: Sequence[Record], predictions: Sequence[Record],
                   context: ScoringContext = ScoringContext()) -> list[dict[str, Any]]:
         """One measurement per row, in row order: each query ranked against the gallery (sample ids must be unique),
-        in blocks of the Job's ``scoring.retrieval.block_scores``.
+        in blocks of the Job's ``scoring.retrieval.block_scores``; PAS rows of several source datasets against their
+        own dataset's gallery (``_source_datasets``).
         """
         ids = [self.sample_id(row) for row in rows]
         if len(set(ids)) != len(ids):
             raise ValueError("Retrieval needs unique sample ids")
         depth = self.options(context.options)[TRACE_DEPTH]
         block_scores = context.resolved.retrieval_block_scores()
-        return _Gallery.of(rows, ids, _unit_embeddings(predictions), depth).measure_all(block_scores)
+        vectors = _unit_embeddings(predictions)
+        groups = _source_datasets(rows) or [list(range(len(rows)))]
+        measured: list[dict[str, Any]] = [{}] * len(rows)
+        for members in groups:
+            gallery = _Gallery.of([rows[i] for i in members], [ids[i] for i in members], vectors[members], depth)
+            for index, measurement in zip(members, gallery.measure_all(block_scores)):
+                measured[index] = measurement
+        return measured
 
     def metrics(self, measurements: Sequence[Record], context: ScoringContext = ScoringContext()) -> dict[str, float]:
         """``retrieval_map``, ``recall_at_1`` and ``recall_at_5`` over the evaluable queries (at least one)."""
