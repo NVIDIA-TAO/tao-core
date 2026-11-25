@@ -35,7 +35,7 @@ metrics:
   unit: fraction
   aggregation: mean over evaluable queries
   bounds: [0, 1]
-protocol: khai-retrieval-cosine-map.v1
+protocol: khai-retrieval-cosine-map.v2  # v2: PAS rows of several source datasets rank only their own dataset's gallery
 protocol_params: {default_role: both, gallery_roles: [gallery, both], recall_depth: 5}
 options_schema:
   type: object
@@ -50,7 +50,9 @@ options_schema:
 gap_analysis:
   # attribute.violation: the gap_analysis.astra_attribute method's (a query's top-1 image lacks an attribute the
   # query asks for, verified by a VLM), so the DEFT loop routes it to mining like the task analyzer's own kinds.
-  failure_kinds: [retrieval.miss_at_1, retrieval.low_ap, attribute.violation]
+  # attribute.confusion: the gap_analysis.deterministic_v2 method's (a low-AP query whose ranking puts an image with
+  # another value of an asked attribute above a relevant one).
+  failure_kinds: [retrieval.miss_at_1, retrieval.low_ap, attribute.violation, attribute.confusion]
   version: 1.1.0
   options: {minimum_ap: 0.5}
 reference_models:

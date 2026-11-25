@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 from khai.core.cv.schema import CONTRACT_VERSION, RESULT_FILE, PackResult
 from khai.core.cv.schema.packs import IMAGES_DIR
-from khai.core.cv.vocab import BINDING_OPERATIONS, REQUIRED_PACK_OPERATIONS, ErrorCode, Module, Operation
+from khai.core.cv.vocab import BINDING_OPERATIONS, REQUIRED_PACK_OPERATIONS, ArtifactSchema, ErrorCode, Module, Operation
 from khai.core.errors import ValidationError
 from khai.op import tasks
 from khai.op.context import ScoringContext
@@ -64,6 +64,12 @@ class PackModelSpec(ModelSpec):
                **self._job_data(operation, io), **io.resolved.native(io.scoring)}
         if operation == Operation.MINE:   # the resolved mining params as the policy, and the pool ids to skip
             mining = {"policy": dict(io.resolved.method(Module.MINING).params), "exclude": list(io.exclude)}
+            if io.report is not None:
+                mining["gap_report"] = str(io.report)
+            if io.seeds is not None:
+                mining["seeds"] = list(io.seeds)
+            if io.embeddings is not None:
+                mining["proxy_embeddings"] = str(io.embeddings)
             job["options"] = {**job.get("options", {}), **mining}
         return job
 
@@ -110,9 +116,12 @@ class PackModelSpec(ModelSpec):
         options = scored.scoring if scored.scoring is not None else binding.config.get("task_options")
         return ScoringContext(options=options, resolved=scored.resolved)
 
-    def collect(self, binding: PackBinding, run: NativeRun, scored: ScoredData) -> tuple[list[dict], dict, list, dict | None]:
-        """``(records, predictions_ref, assets, metrics)`` of a native predict / evaluate run (no assets); ``metrics``
-        is None for predict, and an evaluate run's reported metrics must agree with the task's own scoring.
+    def collect(self, binding: PackBinding, run: NativeRun,
+                scored: ScoredData) -> tuple[list[dict], dict, list, dict | None, dict | None]:
+        """``(records, predictions_ref, assets, metrics, embeddings_ref)`` of a native predict / evaluate run (no
+        assets); ``metrics`` is None for predict, and an evaluate run's reported metrics must agree with the task's own
+        scoring. ``embeddings_ref``: the run's ``embeddings`` file (one unit vector per dataset row, in dataset order),
+        None when it wrote none.
         """
         result = self._result(run.operation, run.output)
         records, predictions, measurements = self.task.read_measurements(run.output / result["measurements"], scored.data,
@@ -120,7 +129,10 @@ class PackModelSpec(ModelSpec):
         metrics = None
         if run.operation == Operation.EVALUATE:
             metrics = self.task.checked_metrics(measurements, result["metrics"], self.scoring_context(binding, scored))
-        return records, predictions, [], metrics
+        embeddings = None
+        if result.get("embeddings"):
+            embeddings = scored.artifacts.put_file(run.output / result["embeddings"], ArtifactSchema.EMBEDDINGS)
+        return records, predictions, [], metrics, embeddings
 
     def recompute_metrics(self, binding: PackBinding, scored: ScoredData, result: Mapping[str, Any]) -> dict[str, float]:
         """The task's metrics recomputed from the measurements saved as ``result``'s ``predictions``."""

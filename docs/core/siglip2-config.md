@@ -39,7 +39,9 @@ Model snapshots, checkpoints and data paths remain `null` until staged by the
 caller. Successful schema validation does not establish readiness to execute.
 
 The PAS default is `loss_type: siglip` with
-`siglip_loss_mask_mode: attribute_plus_accessory_match_positive`. Its data settings
+`siglip_loss_mask_mode: attribute_plus_accessory_match_ignore`, full fine-tuning
+(`peft.enabled: false`), learning rates 1e-6 (vision) and 1e-7 (text), weight decay
+1e-4 and the SigLIP2 augmentation defaults: TAO's PAS training settings. Its data settings
 require aligned attribute/accessory metadata. Ignore-mask and ordinary paired
 modes are also represented by the schema. PA-loss fields are unresolved
 placeholders set to `null`; active PA loss is not supported.
@@ -68,6 +70,12 @@ format versions remain worker responsibilities.
 The registered DEFT task remains `embedding.retrieval.v1` with the
 `retrieval.identities` data contract. Pair/metadata experiment data is configured
 under `dataset`; it does not introduce a new shared task contract.
+
+PAS rows are scored by metadata (`scalar_plus_accessories`). When every row names
+its source `dataset`, each query ranks only its own dataset's gallery, as TAO's PAS
+evaluation does (protocol `khai-retrieval-cosine-map.v2`). `retrieval_map` is the
+mean AP over every query row of every dataset. TAO also merges repeated captions
+and reports per query type, so the two can still differ slightly.
 
 ## Configuration migration
 

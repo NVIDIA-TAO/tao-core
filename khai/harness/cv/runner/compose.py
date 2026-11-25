@@ -17,10 +17,9 @@ from copy import deepcopy
 from typing import Any
 
 from khai.core.cv.defaults import load as load_defaults
-from khai.core.cv.resolved import POOL, SCORING, Uses
+from khai.core.cv.resolved import EMBEDDING_SPACE, POOL, SCORING, Uses
 from khai.core.cv.schema import ComponentDescriptor, ComponentSchemas, kind_schemas
 from khai.core.cv.schema.common import Ref
-from khai.core.cv.schema.methods.mining import HybridMiningParams
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import (
     COMPONENT_VERSION,
@@ -41,7 +40,7 @@ from khai.harness.cv.registries.models import (
 from khai.harness.cv.registries.tasks import default_tasks
 from khai.harness.cv.runner import gears
 from khai.harness.cv.runner.engine.components import ComponentRegistry
-from khai.harness.cv.runner.mining import KNN, configuration_schema
+from khai.harness.cv.runner.mining import METHODS, configuration_schema
 from khai.harness.cv.runner.operations import OperationComponent, Target
 
 # component -> (contract kind, the operation whose Job does its work, description, the decision values it
@@ -92,8 +91,9 @@ OPERATION_USES = {
     Operation.EVALUATE: Uses(values=(SCORING,)),
     Operation.TRAIN: Uses(),
     Operation.EXPORT: Uses(),
-    # the native mine flow analyzes the proxy first (its gap analysis and scoring), then mines
-    Operation.MINE: Uses((Module.MINING, Module.GAP_ANALYSIS), (SCORING,)),
+    # the native mine flow analyzes the proxy first (its gap analysis and scoring) when the round's
+    # analysis is not given, then mines in the model's own embedding space
+    Operation.MINE: Uses((Module.MINING, Module.GAP_ANALYSIS), (SCORING, EMBEDDING_SPACE)),
 }
 OPERATION_KINDS = {
     Operation.PREDICT: ComponentKind.INFERENCER,
@@ -104,7 +104,9 @@ OPERATION_KINDS = {
 }
 _REF = json_schema(Ref)
 # A bound model's ``mine`` request: the checkpoint whose proxy failures seed it, the pool, the held-out
-# roles, the iteration's ``hybrid_mining`` params and the ids mined before.
+# roles, the iteration's mining params, the ids mined before and the round's analysis: the gap report
+# the analyze step saved, the route step's result (its mining seeds) and the analyzed evaluation's proxy
+# embeddings (when it has them). A request without them analyzes the proxy itself.
 MINE_REQUEST_SCHEMA = {
     "type": "object",
     "required": ["schema_version", "checkpoint", "proxy", "pool", "heldout", "configuration", "exclude"],
@@ -115,8 +117,11 @@ MINE_REQUEST_SCHEMA = {
         "proxy": _REF,
         "pool": _REF,
         "heldout": {"type": "array", "items": _REF},
-        "configuration": {"anyOf": [configuration_schema(KNN), json_schema(HybridMiningParams)]},
+        "configuration": {"anyOf": [configuration_schema(method) for method in METHODS]},
         "exclude": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        "report": _REF,
+        "routing": {"type": "object"},
+        "embeddings": {"anyOf": [_REF, {"type": "null"}]},
     },
 }
 

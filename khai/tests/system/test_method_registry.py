@@ -18,7 +18,10 @@ from khai.op import registry
 BUILT = {(Module.MINING, Method.KNN_EMBEDDING), (Module.MINING, Method.HYBRID_MINING),
          (Module.MEASURE, Method.LOCAL_GPU), (Module.QUANTIZE, Method.PTQ_FP16),
          (Module.QUANTIZE, Method.PTQ_INT8), (Module.QUANTIZE, Method.MIXED_PRECISION),
-         (Module.COMPILE, Method.TENSORRT), (Module.MEASURE, Method.TRT_LATENCY)}
+         (Module.COMPILE, Method.TENSORRT), (Module.MEASURE, Method.TRT_LATENCY),
+         (Module.GAP_ANALYSIS, Method.DETERMINISTIC_V2), (Module.MINING, Method.DETERMINISTIC_V2),
+         (Module.AUGMENT, Method.GUIDED_AUGMENT), (Module.GAP_ANALYSIS, Method.ASTRA_ATTRIBUTE),
+         (Module.GAP_ANALYSIS, Method.TASK_METRICS)}
 EXPERIMENTAL = {(Module.NAS, Method.WEIGHT_SHARING), (Module.NAS, Method.AGENTIC_EDIT)}
 
 
@@ -26,8 +29,8 @@ class MethodRegistryTest(unittest.TestCase):
     def test_every_module_has_a_folder_and_a_method(self):
         for module in Module:
             cls = registry.methods(module)[0]
-            # the module's methods folder, wherever it lives:
-            folder = Path(inspect.getfile(cls)).parent
+            # the module's methods folder, wherever it lives (a method may sit in a subfolder of it):
+            folder = next(path for path in Path(inspect.getfile(cls)).parents if path.name == module.value)
             self.assertTrue((folder / "base.py").is_file() or module is Module.MEASURE, module)
             self.assertTrue(registry.methods(module), f"no method registered for {module.value}")
 
@@ -64,9 +67,10 @@ class MethodRegistryTest(unittest.TestCase):
             if (cls.module, cls.name) in BUILT:
                 continue
             method = f"{cls.module.value}.{cls.name}"
-            with self.subTest(method=method), self.assertRaises(KhaiError) as raised:
-                cls(method_params(cls.module, cls.name)).run({}, None)
-            self.assertEqual(raised.exception.code, "not_implemented")
+            with self.subTest(method=method):
+                with self.assertRaises(KhaiError) as raised:
+                    cls(method_params(cls.module, cls.name)).run({}, None)
+                self.assertEqual(raised.exception.code, "not_implemented")
 
     def test_experimental_search_methods_say_so(self):
         experimental = {(cls.module, cls.name) for cls in registry.methods() if cls.experimental}

@@ -172,7 +172,6 @@ class OperationClientTests(unittest.TestCase):
         services = DatasetOperations(self.client(ports), SCOPE)
         roles = {role: self.datasets[role] for role in ("proxy", "mining_pool")}
         services.check_disjoint(roles)
-        services.check_embeddings(tuple(roles.values()), "fixture-v1")
         services.profile(roles["proxy"])
         bundles = {role: self.providers.artifacts.read_json(ref) for role, ref in roles.items()}
         images = {
@@ -187,7 +186,6 @@ class OperationClientTests(unittest.TestCase):
         }
         reads = {
             "check_disjoint": read["proxy"] | read["mining_pool"],
-            "check_embeddings": read["proxy"] | read["mining_pool"],
             "profile": read["proxy"],
         }
         self.assertEqual(sorted(request["operation"] for request in recording.requests), sorted(reads))
@@ -231,9 +229,6 @@ class OperationClientTests(unittest.TestCase):
         self.assertEqual(
             (raised.exception.code, raised.exception.category.value), ("role_overlap", "validation")
         )
-        with self.assertRaises(OperationFailed) as missing:
-            services.check_embeddings((self.datasets["proxy"],), "another-space")
-        self.assertIn("another-space", missing.exception.message)
 
     def test_a_planning_job_that_failed_runs_again_and_a_run_job_that_failed_is_re_attached(self):
         kind = {"role": "proxy", "format": "mgd.referring"}

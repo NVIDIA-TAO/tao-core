@@ -5,8 +5,9 @@ id: deft_mining
 version: 1
 title: DEFT loop, mining path (data gear)
 description: >-
-  Evaluate on the proxy set and check; then per round: diagnose proxy failures, route them to mining, mine pool
-  samples near the failures, fine-tune, re-evaluate, keep the better checkpoint and check again.
+  Evaluate on the proxy set and check; then per round: diagnose the proxy failures of the kept checkpoint's
+  evaluation (no new proxy pass), route them to mining, mine pool samples near the failures, fine-tune,
+  re-evaluate, keep the better checkpoint and check again.
 settings:
   iterations: {type: integer, minimum: 1, maximum: 20, default: 1, description: "Maximum DEFT rounds"}
   epochs: {type: integer, minimum: 1, maximum: 100, description: "Training epochs per round; omit to use the model default"}
@@ -17,7 +18,6 @@ baseline:
   - {step: check, id: baseline_check, deployment: {$setting: deployment}}
 round:
   - {step: check_pool, id: reuse, pool: mining_pool}
-  - {step: predict, role: proxy}
   - {step: analyze, id: gap}
   - {step: route, routed_kinds: {$setting: routed_kinds}}
   - {step: mine, id: select, pool: mining_pool, query: proxy, heldout: [benchmark]}

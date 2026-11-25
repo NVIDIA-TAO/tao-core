@@ -76,7 +76,7 @@ class WorkflowCatalogTests(unittest.TestCase):
         # Derived from the steps
         self.assertEqual(
             deft["operations"],
-            ["augment", "evaluate", "generate", "predict", "pseudo_label", "train", "verify"],
+            ["augment", "evaluate", "generate", "pseudo_label", "train", "verify"],
         )
         self.assertEqual(set(deft["dataset_roles"]), {"proxy", "mining_pool", "benchmark"})
         self.assertNotIn("selection_policy", deft["settings"])  # mining is the run's methods
@@ -117,7 +117,7 @@ class HybridMineStepTests(unittest.TestCase):
             round=round_number,
             rounds=2,
         )
-        plan.slots["report"] = {"$from": "gap"}
+        plan.slots["report"] = output_of("gap")
         return plan
 
     def iteration(self, plan, prefix):
@@ -160,6 +160,8 @@ class HybridMineStepTests(unittest.TestCase):
                 "heldout": [{"role": "benchmark"}],
                 "configuration": output_of("i1_route_settings", "configuration"),
                 "exclude": [],
+                "report": output_of("gap", "provenance", "report"),  # the round's analysis, not a new one
+                "routing": output_of("i1_route"),  # the seeds the route step sent to mining
             },
         )
         rule = steps["i1_route"]["input"]["rules"]["retrieval.miss_at_1"]

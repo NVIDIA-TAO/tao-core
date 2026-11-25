@@ -213,7 +213,7 @@ class _WorkflowValidator:
     def check_loop(self, config: Mapping[str, Any]) -> None:
         """Check a whole workflow: a ``rounds`` setting reference names a declared integer setting, then
         each part in order (``vocab.Part``); after the baseline, a given ``evaluation`` also gives
-        ``accepted``. ``ValueError`` names the first problem.
+        ``accepted`` and its ``analysis_request``. ``ValueError`` names the first problem.
         """
         self._check_integer_setting(config["rounds"], "rounds")
         failures = (config.get("round_failures") or {}).get("max")
@@ -222,7 +222,7 @@ class _WorkflowValidator:
         for part in Part:
             self._check_section(part, config.get(part.value, []))
             if part is Part.BASELINE and Slot.EVALUATION.value in self.slots:
-                self.slots.add(Slot.ACCEPTED.value)
+                self.slots.update((Slot.ACCEPTED.value, Slot.ANALYSIS_REQUEST.value))
 
     def _check_integer_setting(self, value: Any, what: str) -> None:
         """``value`` (``rounds``, ``round_failures.max``) may be a ``{$setting: name}`` reference only to a

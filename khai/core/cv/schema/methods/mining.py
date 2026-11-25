@@ -5,6 +5,8 @@ defaults.py ``methods.mining``).
 """
 
 import math
+from typing import Optional
+
 from pydantic import Field, model_validator
 
 from khai.core.cv.schema.common import Document, Positive, Similarity
@@ -15,7 +17,7 @@ class KnnEmbedding(Document):
     """Nearest pool neighbours of the failures in the bound model's own embedding space."""
 
     top_k: Positive  # neighbours kept per failure query
-    max_samples: Positive  # samples selected per round
+    max_samples: Optional[Positive]  # samples selected per round; None: no limit
     similarity_threshold: Similarity  # cosine similarity a neighbour must reach
     chunk_size: Positive  # pool vectors scored per matrix product (the query-by-pool matrix is never built)
 
@@ -51,7 +53,9 @@ class UncertaintyPolicy(Document):
 class HybridMiningParams(Document):
     """Failure-neighbor retrieval plus pool-wide uncertainty exploration."""
 
-    max_samples: Positive = Field(description="Maximum samples selected across both strategies.")
+    max_samples: Optional[Positive] = Field(
+        description="Maximum samples selected across both strategies; None: no limit (retrieval only)."
+    )
     neighbors_per_query: Positive = Field(description="Maximum accepted neighbors per failure query.")
     candidate_multiplier: Positive = Field(description="Candidate depth relative to neighbors_per_query.")
     min_similarity: float = Field(
@@ -94,7 +98,21 @@ class HybridMiningParams(Document):
         """Require retrieval thresholds below the duplicate threshold and above the floor."""
         if not self.hard_min_similarity <= self.min_similarity < self.duplicate_similarity:
             raise ValueError("similarities must satisfy -1 <= hard_min <= min < duplicate <= 1")
+        if self.max_samples is None and self.exploration_fraction > 0:
+            raise ValueError("exploration_fraction > 0 needs max_samples (its share of the budget)")
         return self
 
 
-PARAMS = {Method.KNN_EMBEDDING: KnnEmbedding, Method.HYBRID_MINING: HybridMiningParams}
+class DeterministicV2(Document):
+    """Pool pairs for each ``deterministic_v2`` gap's confusion, with the query's other attributes unchanged:
+    positive ones (the asked value) and contrast ones (the confused value), nearest by caption."""
+
+    neighbors_per_query: int = Field(ge=2)  # pairs per gap query: (n + 1) // 2 positive, n // 2 contrast
+    max_samples: Optional[Positive]  # new pairs selected per round; None: no limit
+
+
+PARAMS = {
+    Method.KNN_EMBEDDING: KnnEmbedding,
+    Method.HYBRID_MINING: HybridMiningParams,
+    Method.DETERMINISTIC_V2: DeterministicV2,
+}

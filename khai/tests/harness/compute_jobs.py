@@ -29,6 +29,7 @@ from pathlib import Path
 
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.cv.container import JOB_FILE
 from khai.core.cv.defaults import load as load_defaults
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSite
@@ -114,8 +115,9 @@ class ComputeJobs:
     def new_site(self, context: CvContext | None = None, root: Path | None = None) -> GearSite:
         """A new gear site over this instance's controller and folders (as after a restart);
         ``context`` and ``root``: the site's (default: an empty context and the state folder)."""
-        images = GearExecution(
-            {IMAGE_KEY: CV_IMAGE}, IMAGE_KEY, container_user=f"{os.getuid()}:{os.getgid()}", root=self.state
+        images = GearExecution(  # no free-disk floor: the fixtures' Jobs write a few files
+            {IMAGE_KEY: CV_IMAGE}, IMAGE_KEY, container_user=f"{os.getuid()}:{os.getgid()}", root=self.state,
+            min_free_gb=0,
         )
         site = {"compute": self.compute, "execution": images, "paths": self.paths}
         if self._argv is not None:
@@ -127,9 +129,9 @@ class ComputeJobs:
         return self.compute.call(lambda controller: controller._open_plan_projects(plan_id))
 
     def job_folders(self) -> list[Path]:
-        """This instance's Job folders, sorted."""
+        """This instance's Job folders (each with its ``job.json``; not the worker's mount check), sorted."""
         folder = self.state / JOBS_FOLDER
-        return sorted(folder.iterdir()) if folder.is_dir() else []
+        return sorted(path for path in folder.iterdir() if (path / JOB_FILE).is_file()) if folder.is_dir() else []
 
     def close(self) -> None:
         """Cancel every Project this instance prepared and stop its worker."""
@@ -210,6 +212,10 @@ class _Command(GearSite):
     def command(self, inside):
         return tuple(self.argv(super().command(inside), str(inside)))
 
+    def _log_submitted(self, request, argv, folder, unconfirmed):
+        """Logged as the ``khai-op run`` it replaces."""
+        super()._log_submitted(request, GearSite.command(self, self.jobs_root / folder.name), folder, unconfirmed)
+
 
 def sleeping(started: str = "started", seconds: int = 60):
     """A stand-in operation that marks its Job folder (``<folder>/<started>``) and then sleeps, never
@@ -254,7 +260,8 @@ def in_worker(root, code: str, seconds: float = 600.0) -> tuple[str, Path]:
 
     jobs = ComputeJobs(root, argv=argv)
     key = uuid.uuid4().hex * 2
-    request = {"operation": "probe", "plan_id": "probe", "project_id": "probe", "run_id": "probe"}
+    request = {"operation": "probe", "plan_id": "probe", "project_id": "probe", "run_id": "probe",
+               "step_id": "probe", "stage": "planning", "payload": {}}
     request["idempotency_key"] = key
     try:
         jobs.site.submit(request)

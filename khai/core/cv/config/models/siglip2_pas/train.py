@@ -8,9 +8,9 @@ from khai.core.cv.config.models.siglip2.train import SigLIP2LossMaskMode, SigLIP
 
 
 class SigLIP2PasTrainConfig(SigLIP2TrainConfig):
-    """PAS promotes metadata-compatible pairs to weighted positives."""
+    """PAS leaves metadata-compatible off-diagonal pairs out of the loss, as TAO's PAS training does."""
 
     siglip_loss_mask_mode: SigLIP2LossMaskMode = Field(
-        default=SigLIP2LossMaskMode.ATTRIBUTE_PLUS_ACCESSORY_MATCH_POSITIVE,
+        default=SigLIP2LossMaskMode.ATTRIBUTE_PLUS_ACCESSORY_MATCH_IGNORE,
         description="How SigLIP positives/negatives are masked or promoted from PAS metadata.",
     )
