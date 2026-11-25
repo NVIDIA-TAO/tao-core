@@ -955,6 +955,8 @@ embedding model and a persistent knowledge database, see [RAG container setup](d
 
 Run the same checks locally from `khai/`: `uv sync --locked`, then `uv run --locked pytest` over every suite (or `make test`). GPU qualification requires configured workers.
 
+The execution-worker unit tests use a private directory in `/dev/shm` for each test's SQLite databases when space is available. To keep those files for inspection, pass `--basetemp` with a new, dedicated directory. Pytest clears that directory at the start of the run.
+
 MR titles: `[KHAI-<id>][<type>] <title>` with an actual issue ID.
 
 ## Implementation guidance

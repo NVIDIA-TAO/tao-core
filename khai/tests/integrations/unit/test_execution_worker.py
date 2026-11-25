@@ -9,8 +9,10 @@ import os
 import queue
 import shutil
 import stat
+import tempfile
 import threading
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -177,6 +179,22 @@ class FakeRuntime:
 
     def close(self):
         self.calls.append(("close", None))
+
+
+@pytest.fixture(name="tmp_path")
+def worker_tmp_path(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    """Give each fake worker a private directory for its SQLite journals."""
+    if request.config.getoption("basetemp") is not None:
+        return tmp_path
+    try:
+        # A worker needs only a few small databases, even across restarts.
+        if shutil.disk_usage("/dev/shm").free < 8 * 1024**2:
+            return tmp_path
+        scratch = tempfile.TemporaryDirectory(prefix="khai-worker-", dir="/dev/shm")
+    except OSError:
+        return tmp_path
+    request.addfinalizer(scratch.cleanup)
+    return Path(scratch.name)
 
 
 @pytest.fixture
