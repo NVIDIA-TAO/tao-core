@@ -20,7 +20,8 @@ Every step that touches data or a model, and every planning-time dataset read, i
       4. poll its status every ``execution.poll_s`` until the Job ends (``execution.timeout_s``, or the
          call's own timeout: then cancel); a run cancel is forwarded as a cancel and waits for the
          Job's terminal state
-      5. the GPU time charged is kept on the submission record (the run's cost receipts: ``job_usage``);
+      5. the Job's usage is kept on the submission record (the run's cost receipts): its GPU-seconds
+         (``job_usage``) and the time it counts against the plan's execution budget (``job_execution``);
          a failure raises ``OperationFailed`` with the worker's error (its ``result.json``); a success
          copies every output the Job's ``manifest.json`` lists into the cache (verified by sha256) and
          opens ``result.json``
@@ -236,6 +237,22 @@ def job_usage(work: str | Path, run_id: str) -> dict[str, float]:
     return used
 
 
+def job_execution(work: str | Path, run_id: str) -> dict[str, float | None]:
+    """Execution seconds by step id of the run's ended Jobs (``usage.execution_s``: the time each counts
+    against the plan's execution budget, ``OperationClient._execution_seconds``), from their submission
+    records. A step with an ended Job whose record keeps only its GPU-seconds (written before the
+    execution time was kept) is None: unknown, never undercounted. A Job still running counts nothing.
+    """
+    used: dict[str, float | None] = {}
+    for record in sorted((Path(work) / run_id / OPERATIONS_DIR).glob("*.json")):
+        saved = json.loads(record.read_text())
+        step, usage = saved["request"]["step_id"], saved.get("usage")
+        seconds = 0.0 if usage is None else usage.get("execution_s")
+        total = used.get(step, 0.0)
+        used[step] = None if total is None or seconds is None else total + seconds
+    return used
+
+
 def _category(value: Any) -> ErrorCategory:
     """The worker's error category, or ``internal`` when it sent none this host knows."""
     try:
@@ -374,16 +391,23 @@ class OperationClient:
         return request, {sha256: self.cache.path(ref) for sha256, ref in staged.items()}
 
     def _record_usage(self, request: Mapping[str, Any], status: JobStatus) -> None:
-        """Keep the ended Job's state and charged GPU time on its submission record."""
+        """Keep the ended Job's state and usage on its submission record: ``gpu_s``, the GPU time its
+        status reports, and ``execution_s``, the time it counts against the plan's execution budget
+        (``_execution_seconds``)."""
         path = _key_file(self.work, request)
-        atomic_json(
-            path,
-            {
-                **json.loads(path.read_text()),
-                "state": status.state.value,
-                "usage": {"gpu_s": status.gpu_seconds},
-            },
-        )
+        usage = {"gpu_s": status.gpu_seconds, "execution_s": self._execution_seconds(request, status)}
+        atomic_json(path, {**json.loads(path.read_text()), "state": status.state.value, "usage": usage})
+
+    def _execution_seconds(self, request: Mapping[str, Any], status: JobStatus) -> float:
+        """The time an ended Job counts against the plan's execution budget, by the budget's rule: the
+        wall time it ran with a GPU, not multiplied by its GPUs (``usage.wall_seconds`` of its
+        ``result.json`` when its ``usage.gpu_seconds`` is above 0). 0 for a Job that ran without a GPU,
+        reports no usage or did not succeed (as its ``gpu_s``)."""
+        if status.state is not JobState.SUCCEEDED:
+            return 0.0
+        path = self.compute.outputs(request) / RESULT_FILE
+        usage = (json.loads(path.read_text()) if path.is_file() else {}).get("usage") or {}
+        return float(usage.get("wall_seconds") or 0.0) if usage.get("gpu_seconds") else 0.0
 
     def _handle(self, request: Mapping[str, Any], staged: Mapping[str, Path], control: Any = None) -> None:
         """The Job of ``request``: re-attached when a submission was intended before and the
@@ -820,6 +844,7 @@ __all__ = [
     "RevisionOperations",
     "Reads",
     "failure",
+    "job_execution",
     "job_id",
     "job_usage",
     "mask_secrets",

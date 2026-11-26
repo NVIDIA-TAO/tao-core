@@ -91,7 +91,10 @@ def test_an_iteration_record_traces_root_causes_actions_and_their_effect():
         {"missed": 1, "of": 3},
     )
     assert (effect["seeds_fixed"], effect["kept"]) == ({"fixed": 1, "of": 2}, True)
-    assert (effect["map_change"], record["cost"]) == (None, {"gpu_seconds": None})  # no AP, no usage
+    assert (effect["map_change"], record["cost"]) == (  # no AP, no usage
+        None,
+        {"gpu_seconds": None, "execution_seconds": None},
+    )
 
 
 def test_decisions_outside_an_iteration_are_kept_as_iteration_zero():
@@ -152,4 +155,18 @@ def test_a_failure_group_carries_its_failed_searches_map_and_the_change_its_rang
     change = record["effect"]["map_change"]
     assert (round(change["change"], 6), change["of"]) == (0.2, 3)  # (0.4 + 0.2 + 0) / 3
     assert 0 < change["ci95"] <= 0.2 + 1e-9  # at most half the range of the differences (0 to 0.4)
-    assert record["cost"] == {"gpu_seconds": 120.0}  # the baseline is not round 1's
+    # the baseline is not round 1's; without execution times, the round's is unknown
+    assert record["cost"] == {"gpu_seconds": 120.0, "execution_seconds": None}
+
+
+def test_a_rounds_cost_keeps_the_time_its_gpu_jobs_ran_apart_from_their_gpu_seconds():
+    usage = {"baseline": 80.0, "i1_select": 0.0, "i1_train": 800.0}  # training on 8 GPUs, selecting on none
+    execution = {"baseline": 10.0, "i1_select": 0.0, "i1_train": 100.0}
+
+    (record,) = iteration_records(RESULTS, lambda ref: ARTIFACTS[ref["key"]], (), usage, execution)
+
+    assert record["cost"] == {"gpu_seconds": 800.0, "execution_seconds": 100.0}
+    # A step with a Job that ended before its run time was kept: the round's is unknown, not undercounted.
+    unknown = {**execution, "i1_train": None}
+    (record,) = iteration_records(RESULTS, lambda ref: ARTIFACTS[ref["key"]], (), usage, unknown)
+    assert record["cost"] == {"gpu_seconds": 800.0, "execution_seconds": None}

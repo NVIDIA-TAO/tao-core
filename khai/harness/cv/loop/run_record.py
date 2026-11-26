@@ -75,6 +75,8 @@ VOCABULARY = {
         "paused": f"{PAUSE_AFTER} attempts without a clear improvement; reopens when new data for it arrives",
     },
     "bars": "placeholders until Applied Science sets them",
+    "gpu_hours": "hours GPU Jobs ran, as the plan's budget counts them: wall time, not multiplied by a Job's "
+    "GPUs; a round recorded before its Jobs' run time was kept has none",
     "status_written_by": "the loop code, from the measurements and the rules above; never by a model",
 }
 
@@ -457,7 +459,10 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
 
 
 def _hours(record: Mapping[str, Any]) -> float | None:
-    seconds = (record.get("cost") or {}).get("gpu_seconds")
+    """The round's GPU-hours as the plan's budget counts them: the hours its GPU Jobs ran, not multiplied
+    by their GPUs (``cost.execution_seconds``). None for a round recorded before its Jobs' run time was
+    kept: its ``gpu_seconds`` alone are wall time x GPUs, which the budget does not count."""
+    seconds = (record.get("cost") or {}).get("execution_seconds")
     return seconds / 3600 if seconds is not None else None
 
 

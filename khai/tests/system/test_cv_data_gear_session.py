@@ -142,6 +142,9 @@ class DataGearSessionTests(unittest.TestCase):
         self.assertEqual([r["iteration"] for r in rounds], [1])
         self.assertEqual(rounds[0]["decisions"], [])
         self.assertEqual(rounds[0]["effect"]["metric_after"]["mean_expression_iou"], 1)
+        cost = rounds[0]["cost"]  # its Jobs' GPU-seconds and the time the plan's budget counts, once per Job
+        self.assertIsNotNone(cost["execution_seconds"])
+        self.assertLessEqual(cost["execution_seconds"], cost["gpu_seconds"])
         progress = self.sessions.progress(JOB_ID)
         self.assertEqual(progress["state"], "succeeded")
         self.assertIn(progress["run"], ("succeeded", "stopped"))  # stopped: the KPI ended the loop
