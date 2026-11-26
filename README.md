@@ -94,9 +94,10 @@ for changing the code are in [khai/AGENTS.md](khai/AGENTS.md).
 GPU operations and their dependencies are never installed on the gateway: they live in the gear
 images.
 
-**The gateway machine** (Linux): Docker usable without `sudo`; `uv`, or Python 3.10 or later with
-`venv` and pip, for the CLI; `curl`. Under OpenShell, also what `khai/scripts/install_openshell.sh`
-checks (OpenShell 0.1.6, run as a systemd user service with Docker as its compute driver).
+**The gateway machine** runs Linux and uses `uv` or Python 3.10+ with `venv` and pip. Host mode
+needs a running systemd user manager, `ss` and `curl`. The two image-based modes need Docker usable
+without `sudo`. The OpenShell installer checks for OpenShell 0.1.6 running as a systemd user
+service with Docker as its compute driver.
 
 **A GPU worker machine**: Ubuntu 22.04 or 24.04 (`amd64` or `arm64`), Python 3.10 to 3.12, systemd, a
 non-root account with passwordless `sudo` whose active groups include `docker`, a running Docker
@@ -141,13 +142,13 @@ flowchart LR
     user(["You"])
     subgraph gatewayMachine["Gateway machine"]
         cli["khai CLI"]
-        subgraph gatewayBox["OpenShell sandbox or Docker container (khai-gateway:v1.0)"]
+        subgraph gatewayBox["Host service, OpenShell sandbox or Docker container"]
             gw["Gateway: khai gateway serve<br/>Intake, CV agent, plan supervisor<br/>plan scheduler and executor, gear sessions<br/>compute controller, worker listener :2333"]
         end
         wd[("KHAI_WORK_DIR<br/>site.json, data, models,<br/>state, gears, logs")]
     end
     subgraph workerMachine["GPU worker machine (the same one, or another)"]
-        worker["khai-worker.service"]
+        worker["khai-worker-USERNAME.service"]
         gear["gear containers<br/>khai-pytorch, khai-deploy,<br/>khai-data-services"]
     end
     llm[("LLM endpoint")]
@@ -173,13 +174,13 @@ Three KHAI programs:
 1. **The `khai` CLI**, on the gateway machine, is how you talk to KHAI: sessions and chat
    (`khai session new|list|resume`), the GPU smoke test, storage and telemetry commands. It reaches the
    gateway over REST and server-sent events on loopback (`127.0.0.1:8650`).
-2. **The gateway** (`khai gateway serve`, one per deployment) runs in the `khai-gateway:v1.0` image,
-   in an OpenShell sandbox or a plain Docker container. It keeps the sessions (SQLite), runs the
+2. **The gateway** (`khai gateway serve`, one per deployment) runs directly as a Linux user service or in
+   the `khai-gateway:v1.0` image using OpenShell or Docker. It keeps the sessions (SQLite), runs the
    agents (Intake, the CV agent, the Feedback agent, the plan supervisor) against the LLM endpoint, and runs the plan
    scheduler and executor threads, which drive each plan's gear sessions on the host. It downloads
    the teacher's files into the models store and sends every Job to a worker through its compute
    controller and its worker listener (WebSocket, `0.0.0.0:2333`, open enrollment).
-3. **The GPU worker service** (`khai-worker.service`, one per GPU machine, installed natively with
+3. **The GPU worker service** (`khai-worker-<username>.service`, one per Linux account on a GPU machine, installed natively with
    `khai[compute]`) dials the gateway's worker listener and registers. It runs each Job in a container
    of a gear image through Docker, keeps its own journals, and enforces its safeguards (execution
    budgets, and stopping its containers when the gateway stays out of contact). A worker on the
@@ -320,15 +321,15 @@ Run the commands from the `khai/` folder of the clone; `scripts/…` paths are r
    ./onboarding.sh
    ```
 
-   Choose OpenShell or Docker ([with OpenShell](#with-openshell), [without OpenShell](#without-openshell)),
+   Choose [host](#directly-on-the-host), [OpenShell](#with-openshell) or [Docker](#without-openshell),
    answer **yes** to installing a GPU worker on this machine, and give the LLM endpoint, model and key
-   and your NGC API key. Onboarding installs `khai-worker.service` in `$HOME/khai-worker` (its data
-   folder, `$HOME/khai-worker/data`, becomes the gateway's working folder), builds the gateway image,
+   and your NGC API key. Onboarding installs `khai-worker-<username>.service` in `$HOME/khai-worker` (its data
+   folder, `$HOME/khai-worker/data`, becomes the gateway's working folder),
    starts the gateway and installs the `khai` command in `~/.local/bin`.
 4. Check the worker and the whole path to it:
 
    ```sh
-   systemctl status khai-worker.service    # active (running); journalctl -u khai-worker.service -f for its log
+   systemctl status "khai-worker-$(id -un).service"
    khai smoke-test gpu                     # waits for the worker, opens each gear image's container, renders on the GPU
    ```
 
@@ -336,6 +337,29 @@ Run the commands from the `khai/` folder of the clone; `scripts/…` paths are r
 
 5. Chat: `khai session new`. Describe the data, the accuracy target and the number of loops; approve
    the plan Intake shows you; follow it in the chat.
+
+### Directly on the host
+
+Choose `host` in `./onboarding.sh`. The gateway runs from the checkout's `.venv` as your
+`khai-gateway.service` systemd user unit. Logs go to your user journal. Docker is required only
+on machines that also run a GPU worker.
+
+On a shared server, each account needs its own checkout for its `.env` and a different pair of
+available ports. For example, one account can use gateway/worker ports `8650/2333` and another
+`8651/2334`. Keep each worker pointed at its own gateway's listener port. The default gateway
+database is in each user's `~/.khai`, and the default local worker root is `~/khai-worker`.
+The gateway and worker APIs are unauthenticated, so use this arrangement with trusted users.
+
+```sh
+systemctl --user status khai-gateway.service
+systemctl --user restart khai-gateway.service      # reread this checkout's .env
+journalctl --user -u khai-gateway.service -f
+```
+
+If a previous worker unit already uses your worker root, follow the [worker migration instructions](docs/integrations/compute.md#diagnostics) before reusing it.
+
+The unit starts when your systemd user manager starts. To keep it running after your last logout,
+the account needs systemd lingering enabled.
 
 ### With OpenShell
 
@@ -397,27 +421,31 @@ lowers either to what the endpoint reports for the model. Endpoints that report 
 standard OpenAI-compatible ones, use them as they are, so check them against your model (see
 [model token limits](#model-token-limits)).
 
-`./onboarding.sh` is interactive. It asks whether the gateway runs in an NVIDIA OpenShell sandbox or in a plain Docker container, offers to install OpenShell when it is missing, writes `.env` from `.env.example` with your answers, builds the gateway image, starts the gateway with its [working folder](#working-folder) mounted, installs the `khai` CLI into `.venv` with a `khai` command in `~/.local/bin`, offers to install a GPU worker on this machine and prints the next commands. It asks for `KHAI_LLM_API_KEY` (hidden), `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL`, the gap analysis' own VLM endpoint (optional: `KHAI_VLM_BASE_URL`, then `KHAI_VLM_MODEL` and `KHAI_VLM_API_KEY`, hidden and empty for an endpoint that needs none; [Gap analysis VLM](#gap-analysis-vlm)), `NGC_API_KEY` and `HF_TOKEN` (hidden, optional; [Model sources](#model-sources)), `KHAI_GATEWAY_PORT` (8650), `KHAI_WORKER_LISTENER_ADDRESS` (0.0.0.0), `KHAI_WORKER_LISTENER_PORT` (2333), `KHAI_WORK_DIR` (`$HOME/.khai/working_directory`) and, for OpenShell, `KHAI_SANDBOX_NAME` (khai-sandbox) and `KHAI_SANDBOX_POLICY_FILE` (deploy/openshell/policy.yaml). Running it again offers the current `.env` values as defaults and saves the previous file as `.env.backup-<timestamp>`.
+`./onboarding.sh` is interactive. Choose host, OpenShell or Docker and whether to install a local GPU worker. Onboarding writes your answers to `.env`, starts the gateway and offers to install the `khai` command in `~/.local/bin`. Host mode always installs the gateway runtime in `.venv`. The other modes build the gateway image. It asks for `KHAI_LLM_API_KEY` (hidden), `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL`, the gap analysis' own VLM endpoint (optional: `KHAI_VLM_BASE_URL`, then `KHAI_VLM_MODEL` and `KHAI_VLM_API_KEY`, hidden and empty for an endpoint that needs none; [Gap analysis VLM](#gap-analysis-vlm)), `NGC_API_KEY` and `HF_TOKEN` (hidden, optional; [Model sources](#model-sources)), `KHAI_GATEWAY_PORT` (8650), `KHAI_WORKER_LISTENER_ADDRESS` (0.0.0.0), `KHAI_WORKER_LISTENER_PORT` (2333), `KHAI_WORK_DIR` (`$HOME/.khai/working_directory`) and, for OpenShell, `KHAI_SANDBOX_NAME` (khai-sandbox) and `KHAI_SANDBOX_POLICY_FILE` (deploy/openshell/policy.yaml). Running it again offers the current `.env` values as defaults and saves the previous file as `.env.backup-<timestamp>`.
 
 For OpenShell, onboarding then checks that the OpenShell gateway lets sandboxes mount host folders (its config, named by `OPENSHELL_GATEWAY_CONFIG` in `~/.config/openshell/gateway.env`, sets `allow_driver_config` and `enable_bind_mounts`). When it does not, onboarding says that OpenShell calls host bind mounts an unsafe operator override (every sandbox of that OpenShell gateway may then mount host folders) and asks; on yes it writes `~/.config/openshell/gateway.toml` as in [Gear-session Jobs under OpenShell](#gear-session-jobs-under-openshell), names it in `gateway.env` and restarts the OpenShell gateway. It never edits a config file that already exists: it stops and tells you which settings to add. On no, it stops before building the image.
 
-Right after the deployment mode, onboarding asks whether to install a GPU worker on this machine (default no). On yes, the gateway's working folder is not asked: it is the worker's data folder, `<KHAI_TARGET_ROOT>/data` (`$HOME/khai-worker/data`, or under `KHAI_WORKER_ROOT` when set), the only folder the worker lets its containers mount; the sandbox or container mounts it at the same path, so the gateway and the worker share files directly, while the rest of the worker's folder (its environment, state and `worker.json`) stays out of their reach. Onboarding then runs `integrations/compute/scripts/setup_worker.sh` (Ubuntu, Docker, passwordless sudo; see the khai.integrations docs) with that `KHAI_TARGET_ROOT` and `KHAI_HOST` and `KHAI_HOST_PORT` set to the gateway's worker listener (`127.0.0.1` when it listens on every interface), before the gateway starts: setup claims only an empty folder, and the worker keeps trying to register until the gateway listens. A failed setup stops onboarding before the gateway is built, so running it again starts clean. On no, it prints the command for another machine (this machine's address from `hostname -I`, or a placeholder); such a worker shares no folder with the gateway, so gear files reach it over S3 (`transfers_url`).
-
-Requirements: Docker usable without sudo, `uv` or Python 3.10 or later (with `venv` and pip) for the CLI, `curl` to wait for the gateway, and for OpenShell what `scripts/install_openshell.sh` checks. Both modes are Linux-only as written: the plain container uses `docker run --network host`.
+A local worker and gateway share `$HOME/khai-worker/data` or `$KHAI_WORKER_ROOT/data` when
+overridden. For a host gateway, onboarding claims the worker root, starts the gateway, checks that
+its process owns both configured sockets and answers the HTTP probe, then installs the worker pointing at the selected
+listener port. For a container or sandbox, the worker installer claims its root before the gateway
+mounts its data directory. If you decline the local worker, onboarding prints the install command
+for a remote worker. See [dependencies](#dependencies) for the requirements of each mode.
 
 Each step is a script in `scripts/` that reads `.env` and can be run on its own:
 
 | Script | Does |
 | --- | --- |
-| `scripts/configure_env.sh openshell\|docker` | Ask the settings again and rewrite `.env`. |
+| `scripts/configure_env.sh openshell\|docker\|host` | Ask the settings again and rewrite `.env`. |
 | `scripts/install_openshell.sh` | Install OpenShell 0.1.6, pinned by the SHA-256 of its installer (see "GPU smoke test in an OpenShell sandbox"). |
-| `scripts/build_image.sh` | Build `khai-gateway:v1.0` from the `khai/` folder, downloading and bundling a pinned CPU embedding model. `--rag-model-directory` supplies a local model instead; `--without-rag` omits local RAG. The same image serves both modes. The image's user, `sandbox`, gets your uid (`SANDBOX_UID`; root builds uid 1000), so build it as the account that runs the gateway: `scripts/sandbox.sh` and `scripts/container.sh` refuse an image built for another uid ([Working folder](#working-folder)). |
+| `scripts/host.sh` | Install or restart the gateway in the current user’s systemd manager using this checkout’s runtime and settings. |
+| `scripts/build_image.sh` | Build `khai-gateway:v1.0` from the `khai/` folder, downloading and bundling a pinned CPU embedding model. `--rag-model-directory` supplies a local model instead; `--without-rag` omits local RAG. OpenShell and Docker use the same image. The image's user, `sandbox`, gets your uid (`SANDBOX_UID`; root builds uid 1000), so build it as the account that runs the gateway: `scripts/sandbox.sh` and `scripts/container.sh` refuse an image built for another uid ([Working folder](#working-folder)). |
 | `scripts/sandbox.sh create\|start\|stop\|status\|logs\|delete` | OpenShell: create the sandbox with every gateway setting as `--env`, forward `127.0.0.1:KHAI_GATEWAY_PORT` and `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` into it. Inside, the listener binds `0.0.0.0`, because a host address does not exist there. `create` prepares `KHAI_WORK_DIR` and mounts it read-write at its own path, then the `KHAI_SANDBOX_MOUNTS` folders; the sandbox gets a temporary copy of the policy file with the working folder added to `filesystem_policy.read_write` (unless listed) and `process.run_as_group` set to your group. `create` replaces an existing sandbox and its database. The gateway's output also goes to a log per start ([When the gateway does not start](#when-the-gateway-does-not-start)); `logs` follows the newest. |
 | `scripts/container.sh run\|start\|stop\|status\|logs\|delete` | Docker: run the container on the host network with the gateway settings in a private `--env-file` that is removed after start. `run` prepares `KHAI_WORK_DIR` and bind-mounts it read-write at its own path, with `--group-add` of your group, and gives an existing state volume's files to the image's user. `run` replaces an existing container and its database; `logs` follows the gateway output, which also goes to a log per start ([When the gateway does not start](#when-the-gateway-does-not-start)). |
 | `scripts/install_cli.sh [--pip]` | Install the CLI into `.venv`: with uv when it is installed (`uv sync --locked --inexact --extra apps`: the versions locked in `uv.lock`; `--inexact` keeps extra packages such as test tools), otherwise, or with `--pip`, with Python 3.10 or later and pip (`python3`, or the interpreter named by `PYTHON`, creates `.venv` when there is none; `pip install -e '.[apps]'` resolves the version ranges in `pyproject.toml`, not `uv.lock`). Then write the `khai` command into `$XDG_BIN_HOME`, else `~/.local/bin`: it runs `.venv/bin/khai` with `KHAI_ENV_FILE` set to this checkout's `.env` (unless already set), so the CLI finds the gateway from any folder. A `khai` there that the script did not write is left alone; delete the command to uninstall it. |
-| `scripts/rerun_gpu_smoke.sh [all\|worker\|gateway\|test]` | Redeploy `khai-worker.service` on this machine from this checkout's `khai/integrations/compute/scripts/` (`setup_worker.sh`, passwordless sudo), rebuild and recreate the gateway the way `KHAI_DEPLOY_MODE` deploys it (plain Docker preserves its named state volume; configure OpenShell persistence separately), then run `khai smoke-test gpu`. S3 settings come from `KHAI_SMOKE_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` or are asked for; `KHAI_WORKER_ROOT` (default `$HOME/khai-worker`) and `KHAI_WORKER_HOST` (default `127.0.0.1`) locate the worker. |
+| `scripts/rerun_gpu_smoke.sh [all\|worker\|gateway\|test]` | Redeploy `khai-worker-<username>.service` on this machine from this checkout's `khai/integrations/compute/scripts/` (`setup_worker.sh`, passwordless sudo), rebuild and recreate the gateway the way `KHAI_DEPLOY_MODE` deploys it (plain Docker preserves its named state volume; configure OpenShell persistence separately), then run `khai smoke-test gpu`. S3 settings come from `KHAI_SMOKE_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` or are asked for; `KHAI_WORKER_ROOT` (default `$HOME/khai-worker`) and `KHAI_WORKER_HOST` (default `127.0.0.1`) locate the worker. |
 
-The deployment settings (`KHAI_DEPLOY_MODE`, `KHAI_SANDBOX_*`, `KHAI_CONTAINER_*`) configure these scripts and are not passed to the gateway. `KHAI_WORK_DIR` is both: the scripts mount it and the gateway resolves its built-in khai-cv config against it. S3 settings are not part of `.env`; they are given per command (see below). The scripts read `.env` the way the gateway does: a value may end in a comment (`KEY=value   # comment` is `value`), so quote a value that contains ` #`.
+The deployment settings (`KHAI_DEPLOY_MODE`, `KHAI_SANDBOX_*`, `KHAI_CONTAINER_*`) configure the deployment scripts. The host gateway ignores them and image-based launchers omit them. `KHAI_WORK_DIR` is both: the scripts mount it and the gateway resolves its built-in khai-cv config against it. S3 settings are not part of `.env`; they are given per command (see below). The scripts read `.env` the way the gateway does: a value may end in a comment (`KEY=value   # comment` is `value`), so quote a value that contains ` #`.
 
 Verified only with stub `docker`, `openshell`, `uv`, `python3`, `curl` and `systemctl` (`khai/tests/apps/test_onboarding.py`): the answers, the written `.env`, the prepared working folder, the policy copy, the `khai` command, the commands the scripts issue and the report of a gateway that does not start; the script that runs the gateway with its log is tested with a stand-in gateway. Onboarding has not been run end to end against real Docker and OpenShell; `scripts/install_cli.sh` has been run in a fresh clone with real uv and with real Python and pip.
 
@@ -435,7 +463,7 @@ Full log: /home/you/.khai/working_directory/logs/gateway/20261118T081417Z.log
 error: the gateway exited before it answered at http://127.0.0.1:8650/v1/user; its state and last output are above
 ```
 
-With `KHAI_WORK_DIR`, the gateway's output goes to its console, as before, and to `KHAI_WORK_DIR/logs/gateway/<start time>.log` for as long as it runs: one log per start, named by the start time in UTC, kept until you delete it. `scripts/sandbox.sh logs` follows the newest; in Docker, `scripts/container.sh logs` follows the same output. The sandbox or container runs the gateway through `bash -c` with `gateway_script` from `scripts/lib/common.sh`, which passes stop signals on to the gateway and exits with its status.
+For OpenShell and Docker, the gateway's output goes to its console and to `KHAI_WORK_DIR/logs/gateway/<start time>.log` for as long as it runs: one log per start, named by the start time in UTC, kept until you delete it. `scripts/sandbox.sh logs` follows the newest; in Docker, `scripts/container.sh logs` follows the same output. The sandbox or container runs the gateway through `bash -c` with `gateway_script` from `scripts/lib/common.sh`, which passes stop signals on to the gateway and exits with its status.
 
 What a plan does can be followed in that log, one line per fact:
 
@@ -477,7 +505,7 @@ The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/conf
 | `data/`, `models/` | The stores; the gear containers mount them read-only. |
 | `state/` | The khai-cv loop database and its workspace. |
 | `gears/` | The gear sessions: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). |
-| `logs/gateway/` | The gateway's output, one log per start named by its start time in UTC ([When the gateway does not start](#when-the-gateway-does-not-start)). |
+| `logs/gateway/` | The OpenShell or Docker gateway's output, one log per start named by its start time in UTC ([When the gateway does not start](#when-the-gateway-does-not-start)). |
 
 `site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. The images and their routing cannot be changed there.
 

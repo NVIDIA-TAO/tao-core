@@ -48,12 +48,12 @@ Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST` and `KHAI_HOST_PORT` are
 
 | Variable | Default / effect |
 | --- | --- |
-| `KHAI_WORKER_ID`, `KHAI_TARGET_ID` | The machine's hostname. Must pass the listener's identity rule (1 to 256 characters, no spaces or control characters). |
+| `KHAI_WORKER_ID`, `KHAI_TARGET_ID` | Worker ID defaults to the hostname. New installs use `<hostname>-<username>` for the target ID so two accounts generate distinct Docker container names. Reinstalls keep the target ID in `worker.json` unless `KHAI_TARGET_ID` overrides it. Both IDs must pass the listener's identity rule (1 to 256 characters, no spaces or control characters). |
 | `KHAI_USER_ID`, `KHAI_WORKSPACE_ID` | `dummy-user` and `default`. These form the worker's scope, so set them to the `AccessScope` of the host's plugin. |
 | `KHAI_DOCKER_ENDPOINT` | `unix:///var/run/docker.sock`. |
 | `KHAI_REQUIRED_GPU_DEVICES` | Comma-separated `all`, indices or GPU UUIDs; omitted means CPU-only readiness. |
 | `KHAI_MAX_ACTIVE_PROJECTS` | How many Projects (containers) may be open at once, 1 to 1000; defaults to 100, so it rarely needs setting. A gear session opens one per image of the khai-cv config's `data_gear.execution`. The unit's stop timeout grows with it (see below). |
-| `KHAI_FORWARD_JOB_OUTPUT` | `true`: each Job's output (its operation's stdout and stderr, `khai-op`'s log records among them) is also written to the service's log, so `journalctl -u khai-worker.service` shows it next to the Job's states, with the credential values the worker gave the Job masked. `false` keeps it only with the Job. |
+| `KHAI_FORWARD_JOB_OUTPUT` | `true`: each Job's output (its operation's stdout and stderr, `khai-op`'s log records among them) is also written to the service's log, so `journalctl -u "khai-worker-$(id -un).service"` shows it next to the Job's states, with the credential values the worker gave the Job masked. `false` keeps it only with the Job. |
 | `KHAI_PYTHON` | `python3`. |
 
 Settings are validated after the launcher's OS and Docker checks and before the virtual environment is built or any unit is installed, including identities the host listener would refuse at registration. Setup reports only a reason code (`invalid_worker_settings`) for a bad value, not which variable is wrong.
@@ -66,11 +66,11 @@ Setup supports **Ubuntu 22.04/24.04** (`amd64` or `arm64`), **Python 3.10 to 3.1
 4. The standard-library-only `setup_worker.py` claims the target root, composes and validates `worker.json`, and checks that the configured Docker socket exists and is readable and writable.
 5. It builds a group-shared virtual environment under the target root and installs the checkout's `khai/` folder with the `compute` extra (`khai[compute]`). Transfer Jobs move objects over presigned URLs with `requests`, so the worker needs no S3 SDK and holds no storage credentials. Dependencies come from the configured Python package index.
 6. It loads the installed configuration and probes Docker through its Python SDK. `required_gpu_devices` additionally checks NVIDIA prerequisites.
-7. It renders the unit from `khai-worker.service.in`, runs `systemd-analyze verify`, installs it as `khai-worker.service`, then enables and starts it.
+7. It renders the unit from `khai-worker.service.in`, runs `systemd-analyze verify`, installs it as `khai-worker-<username>.service`, then enables and starts it.
 
-Setup never adds Docker-group membership, changes Docker-socket permissions, runs the worker as root or installs Docker. A failure such as `docker_group_not_active_relogin_required` means an administrator or the operator must fix the machine and log in again before retrying. The installed unit is `khai-worker.service`, with a fixed name because one worker serves one machine. Its `TimeoutStopSec` is the larger of 90 seconds and `stop_timeout_seconds * max_active_projects + 30`, so the worker gets its full container-stop budget before systemd kills it.
+Setup never adds Docker-group membership, changes Docker-socket permissions, runs the worker as root or installs Docker. A failure such as `docker_group_not_active_relogin_required` means an administrator or the operator must fix the machine and log in again before retrying. The installed unit is `khai-worker-<username>.service`, one per Linux account. Its `TimeoutStopSec` is the larger of 90 seconds and `stop_timeout_seconds * max_active_projects + 30`, so the worker gets its full container-stop budget before systemd kills it.
 
-A deployment is shared with the target root's group. Any member of that group can re-run setup on a root another member installed, and the service then runs as whoever ran setup last. Setup applies these modes, to entries the running account owns:
+Members of the target root's group can share its files. Each installed service has its own target root. Re-run setup as the account that installed that service. Setup applies these modes, to entries the running account owns:
 
 | Entry | Mode |
 | --- | --- |
@@ -97,14 +97,14 @@ Run it as the account that owns the files; `chgrp` needs that account to be a me
 
 The root holds `venv/`, `state/`, `data/`, `worker.json`, the unit file and a deployment receipt. The root is the worker's working directory: containers may mount only inside `data/` (the one `allowed_mount_roots` entry), which is also the data directory, where transfers keep their files and which containers mount on request (`ContainerSpec.data_dir_mount`). `KHAI_ALLOWED_MOUNT_ROOTS` and `KHAI_DATA_DIR` are no longer read; setup refuses them (`invalid_worker_settings`). Setup also refuses a checkout inside `data/` (`mount_root_contains_worker_sources`), so a launched container cannot rewrite the code or state the worker depends on.
 
-On success setup prints the worker ID, target root and host address, then names `systemctl status khai-worker.service` and `journalctl -u khai-worker.service -f`. It prints no machine-readable receipt.
+On success setup prints the worker ID, target root and host address, then names `systemctl status "khai-worker-$(id -un).service"` and `journalctl -u "khai-worker-$(id -un).service" -f`. It prints no machine-readable receipt.
 
 ### Re-running, upgrading and removing
 
 Setup is safe to re-run. The deployment receipt records a digest of the checkout's `khai/` folder (key `khai`) and a digest of `worker.json`; repository metadata, caches and tests are excluded from the source digest, because an installed source tree is not byte-reproducible.
 
 - **Nothing changed and the service is active:** setup probes readiness and reports the worker ready without touching it.
-- **Sources or settings changed:** setup stops `khai-worker.service`, deletes the receipt before touching the virtual environment, rewrites `worker.json`, reinstalls and restarts. To upgrade, update the checkout (`git pull`) and run the script again with the same `KHAI_TARGET_ROOT`.
+- **Sources or settings changed:** setup stops `khai-worker-<username>.service`, deletes the receipt before touching the virtual environment, rewrites `worker.json`, reinstalls and restarts. To upgrade, update the checkout (`git pull`) and run the script again with the same `KHAI_TARGET_ROOT`.
 - **A unit that is activating, auto-restarting, reloading or deactivating** must settle or be stopped first; setup refuses to alter files under it.
 - Setup takes no lock. Do not run two setups against the same target root at once: they can interleave and leave a broken deployment. Existing journals under `state` are retained.
 
@@ -115,13 +115,13 @@ KHAI_SETUP_LOG=$KHAI_TARGET_ROOT/setup.log \
   python3 khai/integrations/compute/scripts/setup_worker.py --uninstall "$KHAI_TARGET_ROOT"
 ```
 
-This disables and stops `khai-worker.service`, removes its unit and the receipt, and retains `state`, `data`, the virtual environment and `worker.json`.
+This disables and stops `khai-worker-<username>.service`, removes its unit and the receipt, and retains `state`, `data`, the virtual environment and `worker.json`.
 
 ### Diagnostics
 
 The launcher creates `<root>/setup.log` (mode `0660`, readable by the root's group) before anything can fail and announces it on stderr as `KHAI_SETUP_LOG:<path>`. A failure prints one `KHAI_SETUP_ERROR:<reason_code>` line. Package-manager, pip and driver output goes only to the log, never to the terminal. Installer exceptions record their type and stack locations without exception values or configuration locals. The log is kept after a successful run; copy it privately if you need to share it.
 
-The running service writes `LEVEL logger: message` lines to stderr, which systemd keeps in its journal with timestamps: `journalctl -u khai-worker.service -f`. KHAI components log at `INFO`; other libraries log only warnings and errors. Lines carry identifiers, host addresses, states and reason codes, never configuration values or command arguments. Unless `KHAI_FORWARD_JOB_OUTPUT` is `false`, each Job's output follows too, one record per line: `Job <plan>/<project>/<run>/<job> output: <line>` (a progress bar redrawn on one line shows its last state, colour codes are dropped, a line is cut at 2000 characters, at most 1200 lines a minute per Job reach the journal and the rest are counted in one warning, and the credential values the worker gave that Job are masked as `[masked]`). `khai-op` writes its own log records to that output as well (`LEVEL logger: message`), the same records it keeps in the Job's `operation.log`; images built before this change write only what their operations print. To follow one Job: `journalctl -u khai-worker.service -f | grep '<job id>'`.
+The running service writes `LEVEL logger: message` lines to stderr, which systemd keeps in its journal with timestamps: `journalctl -u "khai-worker-$(id -un).service" -f`. KHAI components log at `INFO`; other libraries log only warnings and errors. Lines carry identifiers, host addresses, states and reason codes, never configuration values or command arguments. Unless `KHAI_FORWARD_JOB_OUTPUT` is `false`, each Job's output follows too, one record per line: `Job <plan>/<project>/<run>/<job> output: <line>` (a progress bar redrawn on one line shows its last state, colour codes are dropped, a line is cut at 2000 characters, at most 1200 lines a minute per Job reach the journal and the rest are counted in one warning, and the credential values the worker gave that Job are masked as `[masked]`). `khai-op` writes its own log records to that output as well (`LEVEL logger: message`), the same records it keeps in the Job's `operation.log`; images built before this change write only what their operations print. To follow one Job: `journalctl -u "khai-worker-$(id -un).service" -f | grep '<job id>'`.
 
 | Event | Level | Example |
 | --- | --- | --- |
@@ -148,7 +148,8 @@ New reason codes:
 | `unsupported_python_version` | `KHAI_PYTHON` is older than Python 3.10 or newer than 3.12. Replaces `python_310_required`. |
 | `worker_entry_point_missing` | `compute/workers/bootstrap.py`, the unit's `-m` target, is not a regular in-checkout file. |
 | `invalid_service_template` | `khai-worker.service.in` is unreadable, names an unknown placeholder or has a placeholder left after rendering. |
-| `legacy_worker_service_present` | An earlier per-uid `khai-worker-*.service` unit exists in `/etc/systemd/system`; remove it so it cannot race this deployment for the same state. |
+| `worker_root_used_by_other_service` | Another unit already manages this root. Choose a separate root. When migrating your own legacy `khai-worker.service`, verify its `WorkingDirectory`, uninstall it using the previous installer, then rerun setup using the retained root. |
+| `worker_service_uses_different_root` | Your named unit is installed for another root. Use its original root to upgrade or uninstall it. |
 | `mount_root_contains_worker_sources` | An allowed mount root contains the target root or the checkout. |
 
 `conflicting_container_package` and `existing_docker_repository_requires_review` are retired because setup no longer installs Docker.
@@ -159,7 +160,7 @@ These are accepted risks, not bugs to work around:
 
 - **Setup does not check that `KHAI_HOST`/`KHAI_HOST_PORT` is reachable.** A worker pointed at an unroutable host installs cleanly and then reconnects forever.
 - **Exit status 0 does not prove enrollment.** There is no host-side handshake during setup. Confirm on the host that the worker registered, for example with `HostWorkerListener.wait_for_worker(worker_id)` or `is_connected(worker_id)`.
-- **`systemctl is-active` is racy under `Type=simple`.** A worker that crashes just after start can still be reported ready; check `journalctl -u khai-worker.service`.
+- **`systemctl is-active` is racy under `Type=simple`.** A worker that crashes just after start can still be reported ready; check `journalctl -u "khai-worker-$(id -un).service"`.
 - **A failed upgrade is an outage.** Upgrading stops the running service before reinstalling. The receipt is deleted before the virtual environment is touched, so the next run re-converges rather than trusting a half-installed state, but the worker stays down until it succeeds.
 
 ### Readiness

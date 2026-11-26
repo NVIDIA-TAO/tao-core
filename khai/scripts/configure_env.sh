@@ -4,7 +4,7 @@
 
 # Ask for the per-machine gateway settings and write .env from .env.example.
 #
-#   scripts/configure_env.sh openshell|docker [WORK_DIR]
+#   scripts/configure_env.sh openshell|docker|host [WORK_DIR]
 #
 # WORK_DIR, when given, is the gateway's working folder without asking (onboarding passes the data
 # folder of a GPU worker on this machine).
@@ -20,7 +20,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 declare -A TEMPLATE=() CURRENT=() ANSWERS=()
 
 usage() {
-  info "Usage: $0 openshell|docker [WORK_DIR]"
+  info "Usage: $0 openshell|docker|host [WORK_DIR]"
 }
 
 # The value offered for KEY: the current .env's, else the template's.
@@ -237,7 +237,7 @@ write_env() {
 }
 
 main() {
-  if [ $# -lt 1 ] || [ $# -gt 2 ] || [[ $1 != openshell && $1 != docker ]]; then
+  if [ $# -lt 1 ] || [ $# -gt 2 ] || [[ $1 != openshell && $1 != docker && $1 != host ]]; then
     usage >&2
     exit 2
   fi

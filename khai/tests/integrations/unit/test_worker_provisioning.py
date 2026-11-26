@@ -11,6 +11,7 @@ standard-library only, so it is exec'd into a namespace and its functions are ca
 import ast
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
@@ -32,7 +33,7 @@ WORKERS_DIR = PACKAGE_DIR / "compute" / "workers"
 CHECKOUT_SCRIPTS = Path("integrations/compute/scripts")
 CHECKOUT_WORKERS = Path("integrations/compute/workers")
 SHIPPED_SCRIPTS = ("setup_worker.sh", "setup_worker.py", "khai-worker.service.in")
-SERVICE_NAME = "khai-worker.service"
+SERVICE_NAME = f"khai-worker-{pwd.getpwuid(os.getuid()).pw_name}.service"
 PYTHON = "python3"
 SECRET = "configuration-value-that-must-not-leak"
 
@@ -636,22 +637,40 @@ def test_docker_socket_rejects_a_malformed_endpoint(installer, capsys):
         installer["require_docker_socket"]("unix://[unterminated")
 
 
-@pytest.mark.parametrize("unit", ["khai-worker-3f9a1c.service", "khai-worker-0.service"])
-def test_legacy_per_uid_unit_blocks_installation(installer, tmp_path, capsys, monkeypatch, unit):
-    (tmp_path / unit).touch()
-    monkeypatch.setitem(installer, "SYSTEMD_UNIT_DIR", tmp_path)
+def test_two_accounts_can_install_and_remove_workers_independently(machine, monkeypatch):
+    other_root = machine.base / "second-worker"
+    monkeypatch.delenv("KHAI_TARGET_ID")
+    machine.install()
+    first_unit = machine.unit_dir / SERVICE_NAME
+    shutil.copyfile(machine.root / SERVICE_NAME, first_unit)
+    first_id = json.loads((machine.root / "worker.json").read_bytes())["target_id"]
+    machine.system.calls.clear()
+    machine.system.active = False
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="second-user"))
+    machine.installer["setup"](str(other_root), PYTHON)
+    second_name = "khai-worker-second-user.service"
+    assert (other_root / second_name).is_file()
+    assert json.loads((other_root / "worker.json").read_bytes())["target_id"] != first_id
+    assert machine.system.commands_named("sudo", "-n", "systemctl", "enable", "--now", second_name)
+    machine.installer["uninstall"](str(other_root))
+    assert all(SERVICE_NAME not in " ".join(call) for call in machine.system.calls)
+    assert first_unit.read_bytes() == (machine.root / SERVICE_NAME).read_bytes()
 
-    with failing_with(capsys, "legacy_worker_service_present"):
-        installer["require_no_legacy_service"]()
+
+def test_upgrade_preserves_existing_target_identity(machine, monkeypatch):
+    machine.install()
+    monkeypatch.delenv("KHAI_TARGET_ID")
+    machine.install()
+    assert json.loads((machine.root / "worker.json").read_bytes())["target_id"] == "target-1"
 
 
-@pytest.mark.parametrize("present", [[], [SERVICE_NAME], ["docker.service", "khai-other.service"]])
-def test_legacy_check_passes_without_a_per_uid_unit(installer, tmp_path, monkeypatch, present):
-    for unit in present:
-        (tmp_path / unit).touch()
-    monkeypatch.setitem(installer, "SYSTEMD_UNIT_DIR", tmp_path)
-
-    installer["require_no_legacy_service"]()
+def test_install_and_uninstall_refuse_a_unit_for_a_different_root(machine, capsys):
+    (machine.unit_dir / SERVICE_NAME).write_text("WorkingDirectory=/another/root/\n")
+    with failing_with(capsys, "worker_service_uses_different_root"):
+        machine.install()
+    with failing_with(capsys, "worker_service_uses_different_root"):
+        machine.installer["uninstall"](str(machine.root))
+    assert machine.system.calls == []
 
 
 # ---- diagnostics --------------------------------------------------------------------------------
@@ -1018,7 +1037,7 @@ def test_install_writes_group_configuration_and_a_receipt_of_exactly_the_deploye
     assert set(json.loads(machine.receipt.read_text())) == {"khai", "worker.json"}
 
 
-def test_install_registers_the_fixed_service_running_as_the_installing_account(machine):
+def test_install_registers_the_named_service_running_as_the_installing_account(machine):
     machine.install()
 
     unit = (machine.root / SERVICE_NAME).read_text()
@@ -1193,10 +1212,13 @@ def test_failed_unit_verification_installs_and_starts_nothing(machine, capsys):
     assert not machine.system.active
 
 
-def test_legacy_per_uid_unit_stops_installation_before_any_environment_change(machine, capsys):
-    (machine.unit_dir / "khai-worker-3f9a1c.service").touch()
+@pytest.mark.parametrize(
+    "name", ["khai-worker.service", "khai-worker-3f9a1c.service", "khai-worker-other.service"]
+)
+def test_unit_using_same_root_stops_installation_before_any_environment_change(machine, capsys, name):
+    (machine.unit_dir / name).write_text(f"WorkingDirectory={machine.root}/\n")
 
-    with failing_with(capsys, "legacy_worker_service_present"):
+    with failing_with(capsys, "worker_root_used_by_other_service"):
         machine.install()
 
     assert not any(argv[1:3] == ["-m", "pip"] for argv in machine.system.calls)
