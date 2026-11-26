@@ -60,6 +60,9 @@ def _record(
     after = step("evaluate")
     queries_before = _queries(before, read_json)
     queries_after = _queries(after, read_json)
+    gap = step("gap")
+    analysis = gap.get("gap_report") or {}
+    failures = gap.get("failures", [])
     provenance = step("select").get("provenance") or {}
     seeds = provenance.get("query_sample_ids") or []
     similarities = _similarities(provenance.get("selection"), read_json)
@@ -67,13 +70,16 @@ def _record(
     return {
         "iteration": n,
         "root_causes": {
-            "failures": [_failure(f, queries_before, queries_after) for f in step("gap").get("failures", [])],
-            "failed_queries": len(seeds),
+            "failures": [_failure(f, queries_before, queries_after) for f in failures],
+            # A nonzero hardness threshold counts a different population from the analyzer's
+            # failure groups, which include every positive observation.
+            "failed_queries": analysis.get("bad_sample_count") if not analysis.get("threshold") else None,
+            "analyzed_queries": gap.get("sample_count"),
             "failed_map": {
                 "before": _mean_ap(seeds, queries_before),
                 "after": _mean_ap(seeds, queries_after),
             },
-            "grouped_queries": len(_grouped(step("gap").get("failures", []))),
+            "grouped_queries": _grouped_count(failures),
             "top_confusions": _confusions(queries_before),
         },
         "action": {
@@ -119,9 +125,18 @@ def _failure(
     }
 
 
-def _grouped(failures: Sequence[Mapping[str, Any]]) -> set[str]:
-    """The query ids in any failure group (a failure with a ``slice``)."""
-    return {i for f in failures if f.get("slice") is not None for i in f.get("sample_ids") or ()}
+def _grouped_count(failures: Sequence[Mapping[str, Any]]) -> int | None:
+    """Size of the union of failure groups, when their counts and IDs determine it."""
+    groups = [f for f in failures if f.get("slice") is not None]
+    if len(groups) == 1:
+        return groups[0]["affected_count"]
+    grouped = set()
+    for group in groups:
+        ids = set(group.get("sample_ids") or ())
+        if len(ids) != group["affected_count"]:
+            return None
+        grouped.update(ids)
+    return len(grouped)
 
 
 def _ap(queries: list[dict[str, Any]] | None) -> dict[str, float]:

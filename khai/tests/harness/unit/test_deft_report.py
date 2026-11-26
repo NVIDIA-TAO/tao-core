@@ -30,10 +30,12 @@ ARTIFACTS = {
 RESULTS = {
     "baseline": {"metrics": {"retrieval_map": 0.80}, "predictions": {"key": "before"}},
     "i1_gap": {
+        "sample_count": 3,
+        "gap_report": {"bad_sample_count": 2},
         "failures": [
             {"kind": "retrieval.miss_at_1", "slice": None, "affected_count": 2, "support": 3},
             {"kind": "retrieval.miss_at_1", "slice": "identity=a", "affected_count": 2, "support": 2},
-        ]
+        ],
     },
     "i1_select": {
         "count": 2,
@@ -69,8 +71,9 @@ def test_an_iteration_record_traces_root_causes_actions_and_their_effect():
             },
         ],
         "failed_queries": 2,
+        "analyzed_queries": 3,
         "failed_map": {"before": None, "after": None},
-        "grouped_queries": 0,
+        "grouped_queries": 2,
         "top_confusions": [{"identity": "a", "confused_with": "b", "count": 2}],
     }
     action = record["action"]
@@ -114,6 +117,8 @@ def test_decisions_outside_an_iteration_are_kept_as_iteration_zero():
 
 def test_a_failure_group_carries_its_failed_searches_map_and_the_change_its_range_and_cost():
     gap = {
+        "sample_count": 4,
+        "gap_report": {"bad_sample_count": 2},
         "failures": [
             {
                 "kind": "attribute.violation",
@@ -123,7 +128,7 @@ def test_a_failure_group_carries_its_failed_searches_map_and_the_change_its_rang
                 "support": 4,
                 "sample_ids": ["q1", "q2"],
             }
-        ]
+        ],
     }
     artifacts = {
         **ARTIFACTS,
@@ -157,6 +162,32 @@ def test_a_failure_group_carries_its_failed_searches_map_and_the_change_its_rang
     assert 0 < change["ci95"] <= 0.2 + 1e-9  # at most half the range of the differences (0 to 0.4)
     # the baseline is not round 1's; without execution times, the round's is unknown
     assert record["cost"] == {"gpu_seconds": 120.0, "execution_seconds": None}
+
+
+def test_capped_group_ids_and_mining_seeds_do_not_define_the_failure_population():
+    gap = {
+        "sample_count": 100,
+        "gap_report": {"bad_sample_count": 40},
+        "failures": [
+            {
+                "kind": "attribute.violation",
+                "slice": color,
+                "affected_count": count,
+                "support": 60,
+                "sample_ids": ["q1", "q2"],
+            }
+            for color, count in (("grey", 30), ("blue", 15))
+        ],
+    }
+    (record,) = iteration_records({**RESULTS, "i1_gap": gap}, lambda ref: ARTIFACTS[ref["key"]])
+    causes = record["root_causes"]
+    assert (causes["failed_queries"], causes["analyzed_queries"], record["action"]["seeds"]) == (40, 100, 2)
+    assert causes["failures"][0]["failing"] == 30
+    assert causes["grouped_queries"] is None
+
+    gap["gap_report"]["threshold"] = 0.5
+    (thresholded,) = iteration_records({**RESULTS, "i1_gap": gap}, lambda ref: ARTIFACTS[ref["key"]])
+    assert thresholded["root_causes"]["failed_queries"] is None
 
 
 def test_a_rounds_cost_keeps_the_time_its_gpu_jobs_ran_apart_from_their_gpu_seconds():
