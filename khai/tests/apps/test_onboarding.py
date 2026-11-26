@@ -13,6 +13,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -310,6 +311,74 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.calls("curl")[0][-1], "http://127.0.0.1:8650/v1/user")
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
 
+    def host_stubs(self, *, socket_pid=123):
+        # No docker or openshell on PATH. Only this user's systemd and its sockets are simulated.
+        self.stub("uv", UV)
+        self.stub("systemctl", STUB + 'if [ "$2" = show ]; then echo 123; fi\n')
+        self.stub("ss", STUB + f'echo \'LISTEN 0 128 127.0.0.1:18650 users:(("khai",pid={socket_pid},fd=4))\'\n')
+        self.stub("curl")
+
+    def test_host_gateway_uses_checkout_runtime_private_settings_and_user_systemd(self):
+        self.host_stubs()
+        result = self.onboard("host", "n", API_KEY, "test-model", "", "", "", "", "18650", "", "12333", "", "n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_DEPLOY_MODE"], "host")
+        self.assertEqual(settings["KHAI_LLM_API_KEY"], API_KEY)
+        self.assertEqual(settings["KHAI_LLM_MODEL"], "test-model")
+        self.assertEqual(settings["KHAI_WORKER_LISTENER_PORT"], "12333")
+        unit = self.home / ".config/systemd/user/khai-gateway.service"
+        self.assertIn(f"WorkingDirectory={self.root}/", unit.read_text())
+        self.assertIn(".venv/bin/khai gateway serve", unit.read_text())
+        unset = next(line for line in unit.read_text().splitlines() if line.startswith("UnsetEnvironment="))
+        self.assertIn("KHAI_LLM_API_KEY", unset.removeprefix("UnsetEnvironment=").split())
+        if shutil.which("systemd-analyze"):
+            subprocess.run(["systemd-analyze", "--man=no", "verify", str(unit)], check=True, capture_output=True)
+        self.assertNotIn(API_KEY, unit.read_text() + result.stdout + result.stderr + self.log.read_text())
+        self.assertTrue((self.work / "site.json").is_file())
+        self.assertFalse(self.khai_command().exists())
+        self.assertIn(["--user", "enable", unit.name], self.calls("systemctl"))
+        self.assertEqual(self.calls("curl")[0][-1], "http://127.0.0.1:18650/v1/user")
+        self.assertIn("KHAI_HOST_PORT=12333", result.stdout)
+
+    def test_host_gateway_starts_before_its_local_worker_registers(self):
+        self.host_stubs()
+        worker = self.home / "khai-worker"
+        runtime = self.root / ".venv/bin"
+        runtime.mkdir(parents=True)
+        (runtime / "python").symlink_to(sys.executable)
+        self.setup_worker.with_suffix(".py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "assert sys.argv[1] == '--claim-root'\n"
+            "root = Path(sys.argv[2])\nroot.mkdir()\n(root / '.khai-setup-owner').touch()\n"
+        )
+        result = self.onboard("host", "y", "", "", "", "", "", "18650", "::", "12333", "")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((worker / "data/site.json").is_file())
+        self.assertTrue(self.khai_command().is_file())
+        self.assertIn("KHAI_HOST_PORT=12333", Path(f"{self.log}.worker").read_text())
+        self.assertIn("KHAI_HOST=::1", Path(f"{self.log}.worker").read_text())
+        log = self.log.read_text()
+        self.assertLess(log.index("systemctl\t--user\tenable"), log.index("setup_worker"))
+
+    def test_another_users_listening_gateway_does_not_count_as_ready(self):
+        self.host_stubs(socket_pid=9123)
+        self.stub("sleep")
+        result = self.onboard("host", "n", "", "", "", "", "", "18650", "", "12333", "", "n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Check that both ports are free", result.stderr)
+        self.assertEqual(self.calls("curl"), [])
+        self.assertNotIn(["--user", "enable", "khai-gateway.service"], self.calls("systemctl"))
+
+    def test_gateway_readiness_checks_ownership_of_the_worker_port_too(self):
+        self.host_stubs()
+        self.stub("ss", STUB + 'if [ "$3" = "sport = :18650" ]; then echo "pid=123,"; else echo "pid=987,"; fi\n')
+        self.stub("sleep")
+        result = self.onboard("host", "n", "", "", "", "", "", "18650", "", "12333", "", "n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sport = :12333", [call[-1] for call in self.calls("ss")])
+        self.assertEqual(self.calls("curl"), [])
+
     def test_the_gateway_script_writes_a_log_per_start_and_exits_with_the_gateway(self):
         logs = self.work / "logs" / "gateway"  # missing: the script creates it
 
@@ -493,7 +562,7 @@ class OnboardingTests(unittest.TestCase):
         result = self.script("install_cli.sh", "--uv")
 
         self.assertEqual(result.returncode, 1)
-        self.assertIn("usage: scripts/install_cli.sh [--pip]", result.stderr)
+        self.assertIn("usage: scripts/install_cli.sh [--pip|--venv-only]", result.stderr)
 
     def test_a_khai_command_this_script_did_not_write_is_left_alone(self):
         self.install_stubs(openshell=False)

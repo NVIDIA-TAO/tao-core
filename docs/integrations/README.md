@@ -52,7 +52,7 @@ export KHAI_HOST=<host address> KHAI_HOST_PORT=<host port>
 bash khai/integrations/compute/scripts/setup_worker.sh
 ```
 
-Run it as a non-root user on Ubuntu 22.04/24.04 with systemd, passwordless sudo, a running Docker daemon and an active `docker` group membership (log in again after being added). Docker is checked, not installed. The script installs `khai-worker.service`, which runs as that user and connects to the host listener. Diagnostics go to `$KHAI_TARGET_ROOT/setup.log`. To update, pull the checkout and re-run the script. See [components](components.md) and [worker protocol](worker-protocol.md).
+Run it as a non-root user on Ubuntu 22.04/24.04 with systemd, passwordless sudo, a running Docker daemon and an active `docker` group membership (log in again after being added). Docker is checked, not installed. The script installs `khai-worker-<username>.service`, which runs as that user and connects to the host listener. Diagnostics go to `$KHAI_TARGET_ROOT/setup.log`. To update, pull the checkout and re-run the script. See [components](components.md) and [worker protocol](worker-protocol.md).
 
 ## Host-to-worker commands
 

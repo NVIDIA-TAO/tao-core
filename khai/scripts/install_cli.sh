@@ -7,6 +7,7 @@
 #
 #   scripts/install_cli.sh          # with uv when it is installed, otherwise with Python and pip
 #   scripts/install_cli.sh --pip    # with Python and pip, even when uv is installed
+#   scripts/install_cli.sh --venv-only    # install the runtime, skip the command in ~/.local/bin
 #
 # Both install the `apps` extra, the CLI's and gateway's own dependency set.
 # - uv installs the versions locked in uv.lock. --inexact keeps packages that are not in the lock
@@ -100,7 +101,7 @@ EOF
 
 main() {
   case "$*" in
-    "")
+    "" | --venv-only)
       if command -v uv >/dev/null 2>&1; then
         install_with_uv
       else
@@ -109,11 +110,13 @@ main() {
       fi
       ;;
     --pip) install_with_pip ;;
-    *) fail "usage: scripts/install_cli.sh [--pip]" ;;
+    *) fail "usage: scripts/install_cli.sh [--pip|--venv-only]" ;;
   esac
   [ -x "$VENV_DIR/bin/khai" ] || fail "the install did not create $VENV_DIR/bin/khai"
   info "Installed: $VENV_DIR/bin/khai"
-  install_command
+  if [ "${1:-}" != --venv-only ]; then
+    install_command
+  fi
 }
 
 main "$@"
