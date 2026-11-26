@@ -64,6 +64,93 @@ def test_invalid_packaged_recipe_fails_before_execution(tmp_path, monkeypatch, r
         loader._recipe.cache_clear()
 
 
+def test_siglip2_pas_trains_with_its_default_full_preset_unless_a_request_chooses_lora():
+    """Both of siglip2-pas's ways to train are presets that set the same settings: ``full_finetune``
+    (TAO's full fine-tuning), the default, is part of its defaults; ``lora`` (TAO's LoRA) replaces every
+    one of them."""
+    recipe = loader.model_recipe("siglip2-pas")
+    presets = recipe["presets"]
+
+    assert {name: bool(preset.get("default")) for name, preset in presets.items()} == {
+        "full_finetune": True,
+        "lora": False,
+    }
+    assert recipe["defaults"] == load_model("siglip2-pas", presets["full_finetune"]["config"])
+    assert loader._settings(presets["full_finetune"]["config"]) == loader._settings(presets["lora"]["config"])
+    assert recipe["defaults"]["peft"]["enabled"] is False
+    assert recipe["defaults"]["train"]["optim"]["vision_lr"] == pytest.approx(1e-6)
+
+    lora = load_model("siglip2-pas", presets["lora"]["config"])
+
+    assert lora["peft"]["enabled"] is True
+    for tower in ("vision", "text"):
+        assert {key: lora["peft"][tower][key] for key in ("mode", "num_last_blocks", "rank", "alpha")} == {
+            "mode": "lora",
+            "num_last_blocks": 24,
+            "rank": 64,
+            "alpha": 128,
+        }
+    assert lora["train"]["optim"]["vision_lr"] == pytest.approx(9.13971426614473e-06)
+    assert lora["train"]["precision"] == "fp16"
+
+
+def _probe_presets(tmp_path, monkeypatch, presets):
+    """Point the probe model at a folder with an empty recipe and ``presets`` (name -> file content)."""
+    (tmp_path / "experiment.yaml").write_text(yaml.safe_dump({}))
+    (tmp_path / loader.PRESETS_DIR).mkdir()
+    for name, preset in presets.items():
+        (tmp_path / loader.PRESETS_DIR / f"{name}.yaml").write_text(yaml.safe_dump(preset))
+    monkeypatch.setattr(_probe_module(), "__file__", str(tmp_path / "default_config.py"))
+    loader._reset_caches()
+
+
+def test_a_models_default_preset_is_part_of_its_defaults(tmp_path, monkeypatch, declared_test_models):
+    presets = {
+        "one": {"description": "seed 3", "config": {"seed": 3}, "default": True},
+        "two": {"description": "seed 4", "config": {"seed": 4}},
+    }
+    _probe_presets(tmp_path, monkeypatch, presets)
+    try:
+        assert load_model("probe-model")["seed"] == 3
+        assert loader.model_recipe("probe-model")["presets"] == presets
+    finally:
+        loader._reset_caches()
+
+
+VALID = {"description": "seed 3", "config": {"seed": 3}, "default": True}
+
+
+@pytest.mark.parametrize(
+    "presets",
+    [
+        {"broken": []},
+        {"broken": {"config": {"seed": 1}, "default": True}},
+        {"broken": {"description": "no config", "default": True}},
+        {"broken": {"description": "unknown setting", "config": {"unexpected": 1}, "default": True}},
+        {"broken": {"description": "wrong type", "config": {"seed": "one"}, "default": True}},
+        {"broken": {"description": "default must be true", "config": {"seed": 1}, "default": False}},
+        {"one": {"description": "no default", "config": {"seed": 1}}},
+        {"one": VALID, "two": VALID},
+        {"one": VALID, "two": {"description": "other setting", "config": {"model": {"variant": "x"}}}},
+    ],
+)
+def test_an_invalid_preset_fails_before_any_request_uses_it(
+    tmp_path, monkeypatch, presets, declared_test_models
+):
+    """A preset must describe itself and leave the model's configuration valid; a model has exactly one
+    default preset, and all its presets set the same settings."""
+    _probe_presets(tmp_path, monkeypatch, presets)
+    try:
+        with pytest.raises(ValueError):
+            loader.model_recipe("probe-model")
+    finally:
+        loader._reset_caches()
+
+
+def test_a_model_without_presets_has_none_in_its_recipe(declared_test_models):
+    assert "presets" not in loader.model_recipe("probe-model")
+
+
 @pytest.mark.parametrize("model_id", ["missing", "../probe-model", "probe_model", ""])
 def test_model_configuration_requires_a_registered_public_id(model_id):
     """Configuration lookup never imports or reads paths supplied as model identifiers."""

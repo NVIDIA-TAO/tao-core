@@ -64,7 +64,7 @@ setting a target does not guarantee a deployable artifact.
    KPI: <metric> <target>
    DEFT loops: <number>
    Methods: <the gap analysis or mining method the user chose, and the VLM model and inference endpoint (base URL) they named for the gap analysis, or "default">
-   Model config: <each model setting the user changed and its new value, or "default">
+   Model config: <the model preset the user chose (for example LoRA training), then each model setting the user changed and its new value, or "default">
    Deployment: <device, runtime, precision, latency or FPS, memory, or "default">
    Budget: <GPU hours, time, number of teachers, or "default">
    Notes: <anything else the user said that matters, or "none">
@@ -101,6 +101,7 @@ setting a target does not guarantee a deployable artifact.
      the gateway's default, the gap analysis VLM set at onboarding or else the model KHAI's own
      agents use; `default`: khai's default), so the user can keep it or ask for another model or
      endpoint;
+   - the model preset the plan uses (`model_preset`), with what it sets;
    - the model's settings the proposal lists (`model_config`, such as its augmentation, batch size
      and learning rates), each with its value;
    - **which values are defaults**, so the user can correct them;

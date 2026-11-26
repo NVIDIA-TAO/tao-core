@@ -43,7 +43,7 @@ predict:
 train:
   kind: trainer
   operation: train
-  summary: Fine-tune from the current checkpoint on mined samples or on a training role, validating on a role.
+  summary: Train from the current checkpoint, or with of start from the revision's starting weights, on mined samples or on a training role, validating on a role.
   options:
     of: {type: slot, choices: [checkpoint, start], default: checkpoint}
     tuning: {type: slot, choices: [hyperparameters], nullable: true}

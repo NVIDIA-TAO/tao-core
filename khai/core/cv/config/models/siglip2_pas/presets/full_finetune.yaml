@@ -1,0 +1,34 @@
+# The preset a plan uses when its request names none. Every siglip2-pas preset sets these same settings.
+description: >-
+  TAO's SigLIP2 PAS full fine-tuning: both towers train in full (no LoRA); TAO's learning rates (vision 1e-6,
+  text 1e-7), weight decay 1e-4 and 100 warm-up steps; fp32 without gradient clipping; pairs whose PAS
+  attributes and accessories match are left out of the loss.
+default: true
+config:
+  train:
+    optim:
+      vision_lr: 1.0e-6
+      text_lr: 1.0e-7
+      weight_decay: 1.0e-4
+      warmup_steps: 100
+    precision: fp32
+    grad_clip_norm: null
+    siglip_loss_mask_mode: attribute_plus_accessory_match_ignore
+  peft:
+    enabled: false
+    method: lora
+    train_logit_calibration: true
+    vision:
+      mode: frozen
+      target_modules: [q_proj, k_proj, v_proj, out_proj]
+      num_last_blocks: 3
+      rank: 8
+      alpha: 16
+      dropout: 0.05
+    text:
+      mode: frozen
+      target_modules: [q_proj, k_proj, v_proj, out_proj]
+      num_last_blocks: 3
+      rank: 8
+      alpha: 16
+      dropout: 0.05

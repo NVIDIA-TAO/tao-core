@@ -62,7 +62,38 @@ def test_the_proposal_shows_the_teachers_methods_and_settings_and_the_request_ch
     changed = compiler.draft(task(model={"id": TEACHER_A, "config": {"model": {"variant": "fixture-v2"}}}))
 
     assert changed["summary"]["model_config"]["model.variant"] == "fixture-v2"
-    assert changed["first_gears"]["data_gear"]["config"] == {"model": {"variant": "fixture-v2"}}
+    expected = {"model": {"variant": "fixture-v2"}, "train": {"num_gpus": 1}}  # over the default preset's
+    assert changed["first_gears"]["data_gear"]["config"] == expected
+
+
+def test_a_preset_sets_its_settings_under_the_requests_own_and_the_proposal_names_it(harness):
+    compiler = PlanCompiler(harness.context)
+
+    preset = compiler.draft(task(model={"id": TEACHER_A, "preset": "wide"}))
+    four_gpus = {"train": {"num_gpus": 4}}
+    both = compiler.draft(task(model={"id": TEACHER_A, "preset": "wide", "config": four_gpus}))
+
+    assert preset["summary"]["model_preset"] == "wide"
+    wide = {"model": {"variant": "fixture-v2"}, "train": {"num_gpus": 2}}
+    assert preset["first_gears"]["data_gear"]["config"] == wide
+    assert preset["summary"]["model_config"] == {"model.variant": "fixture-v2", "train.num_gpus": 2}
+    assert both["summary"]["model_config"] == {"model.variant": "fixture-v2", "train.num_gpus": 4}
+    assert compiler.draft(task())["summary"]["model_preset"] == "narrow"  # the first teacher's default
+    assert "model_preset" not in compiler.draft(task(model={"id": TEACHER_B}))["summary"]  # no presets
+
+
+def test_a_request_that_names_no_preset_runs_the_models_default_preset_the_same_way(harness):
+    compiler = PlanCompiler(harness.context)
+
+    default = compiler.draft(task(model={"id": TEACHER_A}))
+    named = compiler.draft(task(model={"id": TEACHER_A, "preset": "narrow"}))
+
+    assert default["task"]["model"]["preset"] == "narrow"
+    assert "model.preset = narrow (default)" in default["defaults_applied"]
+    assert default["summary"]["model_preset"] == "narrow"
+    assert default["first_gears"] == named["first_gears"]
+    assert default["digest"] == named["digest"]
+    assert "model.preset = narrow (default)" not in named["defaults_applied"]
 
 
 GATEWAY = {"model": "gateway-vlm", "base_url": "https://llm.example/v1/", "api_key_env": "KHAI_LLM_API_KEY"}
@@ -264,9 +295,18 @@ def test_a_vlm_at_the_gateways_endpoint_and_key_is_accepted_and_none_is_checked_
     [
         ({"id": TEACHER_A, "config": {"train": {"num_gpus": "two"}}}, "model/config/train/num_gpus"),
         ({"candidates": [MODEL_A], "config": {"seed": 1}}, "model.config changes one model's configuration"),
+        ({"candidates": [MODEL_A], "preset": "wide"}, "model.preset names one model's preset"),
+        (
+            {"id": TEACHER_A, "preset": "huge"},
+            "model/preset: teacher-a has no preset 'huge' (its presets: narrow, wide)",
+        ),
+        (
+            {"id": TEACHER_B, "preset": "wide"},
+            "model/preset: teacher-b has no preset 'wide' (its presets: none)",
+        ),
     ],
 )
-def test_a_model_config_change_must_fit_the_models_schema_and_name_one_model(harness, model, expected):
+def test_a_model_config_change_or_preset_must_fit_the_model_and_name_one_model(harness, model, expected):
     with pytest.raises(ValidationError) as refused:
         PlanCompiler(harness.context).draft(task(model=model))
 
@@ -524,7 +564,7 @@ def test_the_plan_follows_the_plan_schema(harness):
     assert gears["workflow"] == "deft_mining"
     assert gears["kpi"] == plan["source_task"]["kpi"]
     assert gears["model_gear"] == {"deployment": task()["deployment"], "settings": {}}
-    assert gears["data_gear"] == {"config": {}}
+    assert gears["data_gear"] == {"config": {"model": {"variant": "fixture-v1"}, "train": {"num_gpus": 1}}}
     assert gears["methods"] == task()["methods"]
     assert gears["budget"] == {"gpu_hours": 10}
 
