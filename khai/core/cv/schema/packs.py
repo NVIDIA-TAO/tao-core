@@ -223,6 +223,16 @@ class ModelMetadata(Document):
         return self
 
 
+class ModelPreset(Document):
+    """A named set of a model's settings a request can choose (``model.preset``): what it is for, the
+    configuration it sets over the model's base configuration, under the request's own changes, and whether
+    it is the model's ``default`` (the one a request that names none uses)."""
+
+    description: Text
+    config: Object
+    default: Optional[bool] = None
+
+
 class PackManifest(ModelMetadata):
     """A worker manifest combining catalog metadata with defaults and schema from ``cv/config``.
 
@@ -232,6 +242,7 @@ class PackManifest(ModelMetadata):
 
     defaults: Optional[Object] = None
     config_schema: Optional[Object] = None
+    presets: Optional[dict[Text, ModelPreset]] = None  # from ``cv/config``: the model's presets by name
 
 
 class JobData(Document):

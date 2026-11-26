@@ -11,6 +11,7 @@ unless the draft names another artifact reference.
 """
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +27,7 @@ from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.schema import TEXT_SCHEMA, merged, schema_issues
 
 CONFIG_FIELD = "config"
+PRESET_FIELD = "preset"
 GPU_HOURS_TOLERANCE = 1e-9
 
 DRAFT_SCHEMA = {
@@ -109,16 +111,62 @@ class Teachers:
         issues = render(self._selection.task_issues(task))
         if issues:
             return issues
+        issues = self._preset_issues(task)
+        if issues:
+            return issues
         issues = self.draft_issues(self.first_draft(task), task)
         return [f"model/{issue.removeprefix('data_gear/')}" for issue in issues]
 
     def first_draft(self, task: Mapping[str, Any]) -> dict[str, Any]:
-        """Attempt 1's draft: the first teacher, with the request's changes to its configuration."""
-        draft = default_draft(self.first(task))
-        config = task.get("model", {}).get(CONFIG_FIELD)
+        """Attempt 1's draft: the first teacher, with the request's changes to its configuration over the
+        settings of its preset (``preset``)."""
+        key = self.first(task)
+        draft = default_draft(key)
+        config = dict(task.get("model", {}).get(CONFIG_FIELD) or {})
+        name = self.preset(task)
+        if name:
+            config = merged(deepcopy(self._presets(key)[name]["config"]), config)
         if config:
-            draft["data_gear"] = {CONFIG_FIELD: dict(config)}
+            draft["data_gear"] = {CONFIG_FIELD: config}
         return draft
+
+    def preset(self, task: Mapping[str, Any]) -> str | None:
+        """The preset of the first teacher the task runs: the one it names, else the teacher's default
+        preset; ``None`` when the teacher's model has no presets."""
+        named = task.get("model", {}).get(PRESET_FIELD)
+        if named:
+            return named
+        presets = self._presets(self.first(task))
+        return next((name for name, preset in presets.items() if preset.get("default")), None)
+
+    def with_default_preset(self, task: dict[str, Any]) -> list[str]:
+        """Name the default preset in ``task`` when it chooses one model that has presets and names none;
+        the ``"<path> = <value> (default)"`` line it filled in, if any."""
+        model = task.get("model", {})
+        one_model = model.get("max_candidates") == 1 and len(model.get("candidates") or []) == 1
+        if not one_model or model.get(PRESET_FIELD):
+            return []
+        name = self.preset(task)
+        if name is None:
+            return []
+        model[PRESET_FIELD] = name
+        return [f"model.{PRESET_FIELD} = {name} (default)"]
+
+    def _preset_issues(self, task: Mapping[str, Any]) -> list[str]:
+        """Why the preset the request names cannot apply to its first teacher; empty when it can."""
+        name = task.get("model", {}).get(PRESET_FIELD)
+        if not name:
+            return []
+        key = self.first(task)
+        presets = self._presets(key)
+        if name in presets:
+            return []
+        known = ", ".join(sorted(presets)) or "none"
+        return [f"model/preset: {key} has no preset {name!r} (its presets: {known})"]
+
+    def _presets(self, key: str) -> dict[str, Any]:
+        """The presets of binding ``key``'s model, by name."""
+        return self._context.host(key).binding.spec.manifest.get("presets") or {}
 
     def draft_issues(self, draft: Any, task: Mapping[str, Any]) -> list[str]:
         """Every reason ``draft`` cannot be the teacher of ``task``, budget aside."""

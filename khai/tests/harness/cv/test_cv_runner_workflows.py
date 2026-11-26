@@ -9,12 +9,13 @@ import unittest
 from harness_cv_support import MINING_DEFT, mining_workflows
 
 from khai.core.cv.schema import canonical_role
-from khai.core.cv.vocab import ROLE_ALIASES
+from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Slot
 from khai.harness.cv.registries.workflows import (
     WorkflowRegistry,
     default_workflows,
     load_workflow,
 )
+from khai.harness.cv.runner.gears import StepPlan
 
 
 class WorkflowPresetTests(unittest.TestCase):
@@ -38,6 +39,19 @@ class WorkflowPresetTests(unittest.TestCase):
             [s["step"] for s in compress.final], ["distill", "fit", "export", "compile", "student_eval"]
         )
         self.assertEqual(workflows.get("train").model_operations({}), 3)
+
+    def test_every_deft_round_trains_the_starting_weights_not_the_kept_checkpoint(self):
+        """Each round re-trains the revision's starting weights (the ``start`` slot, which no step replaces)
+        on every sample selected so far; the kept checkpoint still feeds the gap analysis and mining."""
+        for workflow in (default_workflows().get("deft"), default_workflows().get("deft_mining")):
+            train = [step for step in workflow.round if step["step"] == "train"]
+            self.assertEqual([step.get("of") for step in train], ["start"], workflow.id)
+            self.assertEqual(train[0]["data"], "selection", workflow.id)
+        plan = StepPlan(None, None, checkpoint={"id": "base"}, datasets={}, kpi=None, scoring=None,
+                        snapshots={}, answerer=Answerer.POLICY, defaults=None, part="round")
+        plan.give(Slot.CHECKPOINT, "i1_best", "checkpoint")
+        self.assertEqual(plan.slots[Slot.START], {"id": "base"})
+        self.assertNotEqual(plan.slots[Slot.CHECKPOINT], {"id": "base"})
 
     def test_roles_accept_the_names_other_documents_use(self):
         self.assertEqual(canonical_role("validation"), "proxy")

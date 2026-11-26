@@ -79,6 +79,7 @@ MINING_DEFT = {
         },
         {
             "step": "train",
+            "of": "start",  # as deft_mining: every round trains the starting weights
             "data": "selection",
             "pool": "mining_pool",
             "validate_on": "proxy",

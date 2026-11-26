@@ -440,13 +440,15 @@ class CvService:
         }
 
     def model(self, model_id: str) -> dict[str, Any]:
-        """A site binding's catalog row, its configuration and the configuration schema, with its
-        ``$defs`` references inlined (model providers reject ``$ref`` inside tool results)."""
+        """A site binding's catalog row, its configuration, its named ``presets`` (each a description and
+        the settings it sets) and the configuration schema, with its ``$defs`` references inlined (model
+        providers reject ``$ref`` inside tool results)."""
         host = self._catalog.get(model_id)
         row = next(row for row in self._catalog.summaries() if row["id"] == host.id)
         return {
             **row,
             "config": host.binding.config,
+            "presets": host.binding.spec.manifest.get("presets") or {},
             "config_schema": inline_refs(plain(host.binding.spec.manifest.get("config_schema", {}))),
             "supports_epochs": bool(host.binding.spec.manifest.get("supports_epochs")),
         }

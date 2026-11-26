@@ -1,0 +1,7 @@
+# A fixture preset: a request chooses it with model.preset: wide.
+description: The fixture's second variant on two GPUs.
+config:
+  model:
+    variant: fixture-v2
+  train:
+    num_gpus: 2

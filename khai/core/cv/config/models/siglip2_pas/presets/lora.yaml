@@ -1,0 +1,35 @@
+# A request chooses this preset with model.preset: lora. It sets the same settings as presets/full_finetune.yaml (the
+# default), with TAO's LoRA values; the request's own model.config applies over it.
+description: >-
+  TAO's SigLIP2 PAS LoRA fine-tuning: LoRA adapters (rank 64, alpha 128) on the attention projections of the
+  last 24 blocks of both towers, the original weights frozen; TAO's LoRA learning rates (vision 9.1e-6,
+  text 2.9e-5), weight decay 0.00225 and no warm-up; fp16 with gradient clipping at 1.0; pairs whose PAS
+  attributes and accessories match count as positives.
+config:
+  train:
+    optim:
+      vision_lr: 9.13971426614473e-06
+      text_lr: 2.9080338560326244e-05
+      weight_decay: 0.002249987748436666
+      warmup_steps: 0
+    precision: fp16
+    grad_clip_norm: 1.0
+    siglip_loss_mask_mode: attribute_plus_accessory_match_positive
+  peft:
+    enabled: true
+    method: lora
+    train_logit_calibration: true
+    vision:
+      mode: lora
+      target_modules: [q_proj, k_proj, v_proj, out_proj]
+      num_last_blocks: 24
+      rank: 64
+      alpha: 128
+      dropout: 0.10093809460006695
+    text:
+      mode: lora
+      target_modules: [q_proj, k_proj, v_proj, out_proj]
+      num_last_blocks: 24
+      rank: 64
+      alpha: 128
+      dropout: 0.009450008726896691

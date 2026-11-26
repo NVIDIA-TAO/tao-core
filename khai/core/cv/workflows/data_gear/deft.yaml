@@ -6,8 +6,8 @@ version: 1
 title: DEFT loop (data gear)
 description: >-
   Evaluate on the proxy set and check; then per round: diagnose proxy failures, route them over mining,
-  augmentation and generation, auto-label and verify the new samples, fine-tune, re-evaluate, keep the better
-  checkpoint and check again.
+  augmentation and generation, auto-label and verify the new samples, train the starting weights on every
+  sample so far, re-evaluate, keep the better checkpoint and check again.
 settings:
   iterations: {type: integer, minimum: 1, maximum: 20, default: 1, description: "Maximum DEFT rounds"}
   epochs: {type: integer, minimum: 1, maximum: 100, description: "Training epochs per round; omit to use the model default"}
@@ -24,7 +24,9 @@ round:
   - {step: generate}
   - {step: auto_label}
   - {step: verify}
-  - {step: train, data: selection, pool: mining_pool, validate_on: proxy, epochs: {$setting: epochs}}
+  # Every round trains the revision's starting weights (of: start), not the kept checkpoint, on every sample
+  # selected so far; mining and gap analysis still read the kept checkpoint.
+  - {step: train, of: start, data: selection, pool: mining_pool, validate_on: proxy, epochs: {$setting: epochs}}
   - {step: evaluate, of: candidate, role: proxy, stop_at_kpi: false}
   - {step: keep_best, id: best}
   - {step: check, deployment: {$setting: deployment}}
