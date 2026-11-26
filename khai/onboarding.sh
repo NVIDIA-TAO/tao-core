@@ -6,12 +6,8 @@
 #
 #   ./onboarding.sh
 #
-# It asks whether to run the gateway in an NVIDIA OpenShell sandbox or in a plain Docker
-# container, installs OpenShell if you want it to, writes .env from your answers (including the
-# gateway's working folder on this machine, KHAI_WORK_DIR), lets the OpenShell gateway mount host
-# folders if you agree, builds the gateway image, starts the gateway with the working folder
-# mounted and installs the khai CLI here. Each step is a script in scripts/ that can also be run on
-# its own later, for example to restart or reconfigure.
+# The gateway runs directly on the host as a systemd user service, in an NVIDIA OpenShell
+# sandbox or in a plain Docker container. All three read the settings collected in .env.
 #
 # OpenShell mounts a host folder into a sandbox only when its gateway's config switches host bind
 # mounts on; OpenShell calls that an unsafe operator override, because every sandbox of that
@@ -21,6 +17,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/scripts/lib/common.sh"
 
 OPENSHELL_CONFIG_DIR="$HOME/.config/openshell"
+CLI_COMMAND=khai
 
 print_welcome() {
   info "KHAI gateway onboarding"
@@ -34,14 +31,24 @@ check_docker() {
 }
 
 choose_deploy_mode() {
+  local answer default=openshell
+  if [ -f "$ENV_FILE" ]; then
+    load_settings
+    default=${SETTINGS[KHAI_DEPLOY_MODE]:-openshell}
+  fi
   step "Where should the gateway run?"
+  info "Host runs the gateway directly as your Linux account's systemd user service."
   info "An OpenShell sandbox restricts the gateway's files and network to deploy/openshell/policy.yaml."
   info "A plain Docker container shares this machine's network."
-  if confirm "Run the gateway in an OpenShell sandbox?" y; then
-    DEPLOY_MODE=openshell
-  else
-    DEPLOY_MODE=docker
-  fi
+  while true; do
+    ask answer "Gateway deployment (host, openshell, docker)" "$default"
+    case "${answer,,}" in
+      host) DEPLOY_MODE=host; break ;;
+      openshell|y|yes) DEPLOY_MODE=openshell; break ;;
+      docker|n|no) DEPLOY_MODE=docker; break ;;
+      *) warn "Choose host, openshell or docker." ;;
+    esac
+  done
   info "Using $DEPLOY_MODE."
 }
 
@@ -137,17 +144,20 @@ build_image() {
 
 start_gateway() {
   step "Starting the gateway"
-  if [ "$DEPLOY_MODE" = openshell ]; then
-    "$SCRIPTS_DIR/sandbox.sh" create
-  else
-    "$SCRIPTS_DIR/container.sh" run
-  fi
+  case "$DEPLOY_MODE" in
+    host) "$SCRIPTS_DIR/host.sh" ;;
+    openshell) "$SCRIPTS_DIR/sandbox.sh" create ;;
+    docker) "$SCRIPTS_DIR/container.sh" run ;;
+  esac
 }
 
 install_cli() {
   step "khai CLI"
   if confirm "Install the khai CLI on this machine (into .venv, and the khai command into ~/.local/bin)?" y; then
     "$SCRIPTS_DIR/install_cli.sh"
+  elif [ "$DEPLOY_MODE" = host ]; then
+    "$SCRIPTS_DIR/install_cli.sh" --venv-only
+    CLI_COMMAND=.venv/bin/khai
   else
     info "Skipped; run scripts/install_cli.sh later to install it."
   fi
@@ -164,7 +174,10 @@ LOCAL_WORKER=n  # y: a GPU worker is installed on this machine
 local_listener_host() {
   local address
   address=$(setting KHAI_WORKER_LISTENER_ADDRESS)
-  [ "$address" != 0.0.0.0 ] || address=127.0.0.1
+  case "$address" in
+    0.0.0.0) address=127.0.0.1 ;;
+    ::) address=::1 ;;
+  esac
   printf '%s' "$address"
 }
 
@@ -190,9 +203,8 @@ local_worker_command() {
 }
 
 # Whether a GPU worker runs on this machine too. Then the gateway's working folder is the worker's
-# data folder (WORKER_ROOT/data), mounted into the sandbox or container at the same path, so the
-# two share files directly; the rest of WORKER_ROOT (the worker's environment and state) stays out
-# of the gateway's and the containers' reach.
+# data folder (WORKER_ROOT/data). The host gateway accesses it directly; image-based gateways
+# mount it at the same path.
 choose_worker() {
   local problem
   step "GPU worker"
@@ -206,9 +218,8 @@ choose_worker() {
 }
 
 # Install the worker on this machine (setup_worker.sh), its KHAI_HOST and KHAI_HOST_PORT the gateway's
-# worker listener. It runs before the gateway starts, because setup claims only an empty
-# WORKER_ROOT and the gateway creates the shared folder inside it; the worker keeps trying to
-# register until the gateway listens. A failure stops onboarding, so running it again starts clean.
+# worker listener. Image-based gateways start after worker setup claims the root. The host
+# gateway claims the root separately so its listener is ready before the worker registers.
 install_worker() {
   load_settings
   step "Installing the GPU worker"
@@ -238,9 +249,15 @@ print_next_steps() {
   port=$(setting KHAI_WORKER_LISTENER_PORT)
   listener=$(setting KHAI_WORKER_LISTENER_ADDRESS)
   step "Done"
-  info "Chat:        khai session new"
-  info "Manage:      $manage status|logs|stop|start|delete"
-  info "Logs:        $(gateway_log_dir "$work_dir")/, one per gateway start; '$manage logs' follows it."
+  if [ "$CLI_COMMAND" = .venv/bin/khai ]; then info "From $ROOT_DIR:"; fi
+  info "Chat:        $CLI_COMMAND session new"
+  if [ "$DEPLOY_MODE" = host ]; then
+    info "Manage:      systemctl --user status|stop|start|restart khai-gateway.service"
+    info "Logs:        journalctl --user -u khai-gateway.service -f"
+  else
+    info "Manage:      $manage status|logs|stop|start|delete"
+    info "Logs:        $(gateway_log_dir "$work_dir")/, one per gateway start; '$manage logs' follows it."
+  fi
   info "Working folder: $work_dir (see README, Working folder)."
   info "Model keys:  NGC_API_KEY $(setting_state NGC_API_KEY), HF_TOKEN $(setting_state HF_TOKEN); a plan" \
     "that needs a missing one fails with source_key_missing (README, Model sources)."
@@ -263,7 +280,7 @@ print_next_steps() {
       warn "the worker listener accepts this machine only (KHAI_WORKER_LISTENER_ADDRESS=127.0.0.1)"
     fi
   fi
-  info "Smoke test:  khai smoke-test gpu \\"
+  info "Smoke test:  $CLI_COMMAND smoke-test gpu \\"
   info "               --s3-endpoint <url> --s3-bucket <bucket> --s3-access-key-id <id> --s3-secret-access-key <key>"
   if [ "$DEPLOY_MODE" = openshell ]; then
     info "             The sandbox policy must allow the S3 endpoint first (see README)."
@@ -272,8 +289,10 @@ print_next_steps() {
 
 main() {
   print_welcome
-  check_docker
   choose_deploy_mode
+  if [ "$DEPLOY_MODE" != host ]; then
+    check_docker
+  fi
   if [ "$DEPLOY_MODE" = openshell ]; then
     ensure_openshell
   fi
@@ -282,12 +301,21 @@ main() {
   if [ "$DEPLOY_MODE" = openshell ]; then
     ensure_bind_mounts
   fi
-  if [ "$LOCAL_WORKER" = y ]; then
-    install_worker
+  if [ "$DEPLOY_MODE" = host ]; then
+    install_cli
+    if [ "$LOCAL_WORKER" = y ]; then
+      # Claim the empty root before the gateway creates data/. Start the worker only after
+      # this gateway owns its ports so it cannot register with a neighbour's listener.
+      "$ROOT_DIR/.venv/bin/python" "${SETUP_WORKER%.sh}.py" --claim-root "$WORKER_ROOT"
+    fi
+    start_gateway
+    if [ "$LOCAL_WORKER" = y ]; then install_worker; fi
+  else
+    if [ "$LOCAL_WORKER" = y ]; then install_worker; fi
+    build_image
+    start_gateway
+    install_cli
   fi
-  build_image
-  start_gateway
-  install_cli
   print_next_steps
 }
 

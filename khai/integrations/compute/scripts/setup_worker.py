@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import pathlib
+import pwd
 import re
 import socket
 import stat
@@ -21,8 +22,6 @@ import tempfile
 import traceback
 from urllib.parse import urlsplit
 
-SERVICE_NAME = "khai-worker.service"
-LEGACY_SERVICE_PREFIX = "khai-worker-"
 SYSTEMD_UNIT_DIR = pathlib.Path("/etc/systemd/system")
 UNIT_TEMPLATE_NAME = "khai-worker.service.in"
 PLACEHOLDER = re.compile(r"\{\{([A-Z_]+)\}\}")
@@ -140,18 +139,26 @@ def service_state(service_id):
     return state
 
 
-def require_no_legacy_service():
-    """Refuse to install beside a per-uid unit from an earlier layout.
+def service_name():
+    """Name the system unit after the actual installing account, independent of its shell environment."""
+    login = pwd.getpwuid(os.getuid()).pw_name
+    suffix = re.sub(rb"[^a-zA-Z0-9_.:-]", lambda m: br"\x" + m.group().hex().encode(), os.fsencode(login))
+    return f"khai-worker-{suffix.decode('ascii')}.service"
 
-    An orphaned unit stays enabled and races this deployment for the same state
-    directory, which surfaces as a restart loop rather than a diagnosis.
-    """
-    try:
-        existing = sorted(SYSTEMD_UNIT_DIR.glob(LEGACY_SERVICE_PREFIX + "*.service"))
-    except OSError:
-        return
-    if any(unit.name != SERVICE_NAME for unit in existing):
-        fail("legacy_worker_service_present")
+
+def check_service_root(root, name):
+    """Keep each installed worker unit paired with exactly one deployment directory."""
+    working_directory = "WorkingDirectory=" + unit_directory(str(root))
+    for unit in (SYSTEMD_UNIT_DIR / "khai-worker.service", *SYSTEMD_UNIT_DIR.glob("khai-worker-*.service")):
+        try:
+            lines = unit.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:  # absent legacy unit, or a concurrent uninstall
+            continue
+        same_root = working_directory in lines or working_directory.rstrip("/") in lines
+        if unit.name == name and not same_root:
+            fail("worker_service_uses_different_root")
+        if unit.name != name and same_root:
+            fail("worker_root_used_by_other_service")
 
 
 def require_docker_socket(endpoint):
@@ -342,6 +349,14 @@ def worker_configuration(root):
             fail("invalid_checkout_sources")
         environment = dict(os.environ)
         environment["KHAI_TARGET_ROOT"] = str(root)
+        # The Docker container name includes target_id. Two installs sharing a daemon must
+        # get distinct container names even when both gateways submit the same Project key.
+        if not environment.get("KHAI_TARGET_ID"):
+            previous = root / "worker.json"
+            if previous.is_file() and not previous.is_symlink():
+                environment["KHAI_TARGET_ID"] = json.loads(previous.read_bytes())["target_id"]
+            else:
+                environment["KHAI_TARGET_ID"] = f"{socket.gethostname()}-{pwd.getpwuid(os.getuid()).pw_name}"
         configuration = worker_document(environment, hostname=socket.gethostname())
     except SystemExit:
         raise
@@ -369,10 +384,17 @@ def require_unreachable_sources(configuration, root, checkout):
 
 def setup(root_text, python_executable):
     """Validate the target root, then update its worker deployment."""
+    root = prepare_root(root_text)
+    install_deployment(root, python_executable)
+
+
+def prepare_root(root_text):
+    """Claim the worker root before either onboarding or worker setup creates files in it."""
     root = pathlib.Path(root_text)
     if not root.is_absolute() or root == pathlib.Path("/") or ".." in root.parts:
         fail("invalid_target_root")
 
+    check_service_root(root, service_name())
     # Reject symlinks in every existing ancestor, including user-controlled ones.
     current = pathlib.Path(root.anchor)
     for part in root.parts[1:]:
@@ -383,7 +405,10 @@ def setup(root_text, python_executable):
             current.mkdir(mode=TARGET_ROOT_MODE)
 
     shared_directory(root, TARGET_ROOT_MODE)
-    install_deployment(root, python_executable)
+    claim_target_root(root)
+    for child in ("state", "data"):
+        group_directory(root / child)
+    return root
 
 
 # Files the launcher creates before this installer can claim the directory.
@@ -460,7 +485,8 @@ def install_service(root, configuration, interpreter):
             "TIMEOUT_STOP_SEC": str(stop_timeout_seconds(configuration)),
         }
     )
-    unit_path = root / SERVICE_NAME
+    name = service_name()
+    unit_path = root / name
     atomic_write(unit_path, unit.encode())
     # Verify after the interpreter exists and before installing or starting the
     # unit. This checks syntax, executable paths and required dependencies on
@@ -478,7 +504,7 @@ def install_service(root, configuration, interpreter):
             "-m",
             "0644",
             str(unit_path),
-            str(SYSTEMD_UNIT_DIR / SERVICE_NAME),
+            str(SYSTEMD_UNIT_DIR / name),
         ]
     )
     command(["sudo", "-n", "systemctl", "daemon-reload"])
@@ -486,21 +512,19 @@ def install_service(root, configuration, interpreter):
 
 def report_ready(root, configuration):
     """Print an operator-facing summary of the installed deployment."""
+    name = service_name()
     print("KHAI worker ready.")
-    print(f"  service     {SERVICE_NAME}")
+    print(f"  service     {name}")
     print(f"  worker id   {configuration['worker_id']}")
     print(f"  target root {root}")
     print(f"  host        {configuration['host']}:{configuration['host_port']}")
-    print(f"  status      systemctl status {SERVICE_NAME}")
-    print(f"  logs        journalctl -u {SERVICE_NAME} -f")
+    print(f"  status      systemctl status {name}")
+    print(f"  logs        journalctl -u {name} -f")
 
 
 def install_deployment(root, python_executable):
     """Install an explicit deployment into a validated target root."""
-    claim_target_root(root)
-    for child in ("state", "data"):
-        group_directory(root / child)
-
+    unit = service_name()
     checkout = checkout_root()
     require_entry_point(checkout)
     configuration = worker_configuration(root)
@@ -521,7 +545,7 @@ def install_deployment(root, python_executable):
             for name, content in installed.items()
         )
     )
-    if service_state(SERVICE_NAME) == "active":
+    if service_state(unit) == "active":
         if unchanged:
             readiness_probe(str(root / "venv/bin/python"), root / "worker.json")
             report_ready(root, configuration)
@@ -529,9 +553,8 @@ def install_deployment(root, python_executable):
         # Upgrading replaces the code this service is running. Stop it first, and
         # drop the receipt before anything mutates, so an interrupted upgrade
         # always re-converges instead of describing a state that never existed.
-        command(["sudo", "-n", "systemctl", "stop", SERVICE_NAME])
+        command(["sudo", "-n", "systemctl", "stop", unit])
     receipt_path.unlink(missing_ok=True)
-    require_no_legacy_service()
 
     for name, content in installed.items():
         atomic_write(root / name, content)
@@ -539,21 +562,23 @@ def install_deployment(root, python_executable):
     readiness_probe(interpreter, root / "worker.json")
     install_service(root, configuration, interpreter)
     atomic_write(receipt_path, receipt)
-    command(["sudo", "-n", "systemctl", "enable", "--now", SERVICE_NAME])
-    command(["systemctl", "is-active", "--quiet", SERVICE_NAME])
+    command(["sudo", "-n", "systemctl", "enable", "--now", unit])
+    command(["systemctl", "is-active", "--quiet", unit])
     report_ready(root, configuration)
 
 
 def uninstall(root_text):
     """Stop and remove the worker service, preserving its state directory."""
     root = pathlib.Path(root_text)
-    if not root.is_absolute() or ".." in root.parts:
+    if not root.is_absolute() or root == pathlib.Path("/") or ".." in root.parts:
         fail("invalid_target_root")
-    command(["sudo", "-n", "systemctl", "disable", "--now", SERVICE_NAME], check=False)
-    command(["sudo", "-n", "rm", "-f", str(SYSTEMD_UNIT_DIR / SERVICE_NAME)])
+    name = service_name()
+    check_service_root(root, name)
+    command(["sudo", "-n", "systemctl", "disable", "--now", name], check=False)
+    command(["sudo", "-n", "rm", "-f", str(SYSTEMD_UNIT_DIR / name)])
     command(["sudo", "-n", "systemctl", "daemon-reload"])
     (root / ".deployment.json").unlink(missing_ok=True)
-    print(f"Removed {SERVICE_NAME}. State retained at {root / 'state'}.")
+    print(f"Removed {name}. State retained at {root / 'state'}.")
 
 
 def main():
@@ -562,6 +587,8 @@ def main():
         arguments = sys.argv[1:]
         if len(arguments) == 2 and arguments[0] == "--uninstall":
             uninstall(arguments[1])
+        elif len(arguments) == 2 and arguments[0] == "--claim-root":
+            prepare_root(arguments[1])
         elif len(arguments) == 2:
             setup(*arguments)
         else:
