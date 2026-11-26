@@ -26,7 +26,7 @@ def _group(identity, label, failing, before, after):
     }
 
 
-def _round(n, groups, before, after, kept=True, failed_map=(0.2, 0.3), gpu_seconds=1800.0):
+def _round(n, groups, before, after, kept=True, failed_map=(0.2, 0.3), execution_seconds=1800.0, gpus=1):
     return {
         "iteration": n,
         "root_causes": {
@@ -44,7 +44,7 @@ def _round(n, groups, before, after, kept=True, failed_map=(0.2, 0.3), gpu_secon
             "map_change": {"change": after - before, "ci95": 0.01, "of": 100},
             "kept": kept,
         },
-        "cost": {"gpu_seconds": gpu_seconds},
+        "cost": {"gpu_seconds": execution_seconds * gpus, "execution_seconds": execution_seconds},
         "decisions": [],
     }
 
@@ -205,4 +205,32 @@ def test_a_record_that_contradicts_itself_is_refused():
     with pytest.raises(ValueError, match="target_met"):
         run_record.build(_plan([_round(1, [], 0.6, 0.95)], value=0.95, met=False), run_record.FINAL)
     with pytest.raises(ValueError, match="GPU-hours"):
-        run_record.build(_plan([_round(1, [], 0.6, 0.62, gpu_seconds=7200.0)], used=1.0), run_record.FINAL)
+        run_record.build(
+            _plan([_round(1, [], 0.6, 0.62, execution_seconds=7200.0)], used=1.0), run_record.FINAL
+        )
+
+
+def test_a_rounds_gpu_hours_are_the_hours_its_gpu_jobs_ran_as_the_budget_counts_them():
+    # A round on an 8-GPU worker: its Jobs ran 0.5 h (4 h of wall time x GPUs) and the plan's budget
+    # counts the 0.5 h; the plan spent 1.2 h in all.
+    eight_gpus = _round(1, [], 0.6, 0.62, execution_seconds=1800.0, gpus=8)
+
+    record = run_record.build(_plan([eight_gpus], used=1.2), run_record.FINAL)
+
+    assert record["cost"]["gpu_hours_by_round"] == {"r1": 0.5}
+    assert record["iterations"]["r1"]["gpu_hours"] == 0.5
+
+
+def test_a_round_recorded_before_its_jobs_run_time_was_kept_has_no_gpu_hours():
+    # Its cost is only GPU-seconds (wall time x 8 GPUs: 4 h), which is not the budget's unit.
+    earlier = _round(1, [], 0.6, 0.62, execution_seconds=1800.0, gpus=8)
+    del earlier["cost"]["execution_seconds"]
+
+    record = run_record.build(_plan([earlier], used=1.2), run_record.FINAL)
+
+    assert record["cost"]["gpu_hours_by_round"] == {"r1": None}
+    row = (
+        "| r1 | all failed searches | 1,000 | 600 | 0.600 → 0.620 (+0.020 ± 0.010, 100 searches)"
+        " | n/a | yes |"
+    )
+    assert row in run_record.render(record)

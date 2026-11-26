@@ -61,7 +61,9 @@ from khai.harness.cv.runner.operations import (
     OperationFailed,
     OperationScope,
     Submission,
+    job_execution,
     job_id,
+    job_usage,
 )
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.stores import ContainerPaths, Stores
@@ -168,6 +170,7 @@ class FakeController:
     bucket: dict = field(default_factory=dict)
     data_dir: Path | None = None
     extra_outputs: int = 0  # more output objects a Job writes
+    usage: dict = field(default_factory=lambda: {"gpu_seconds": 12.5, "wall_seconds": 12.5})  # its result's
     scope: object = SCOPE
     plugins: dict = field(default_factory=lambda: {TARGET: FakeWorker()})
     outcome: str = "succeed"
@@ -330,10 +333,9 @@ class FakeController:
             (outputs / "result.json").write_text(json.dumps({"status": "failed", "error": error}))
             return failed("container_exit", 2)
         report = json.dumps({"reachable": True}).encode()
-        usage = {"gpu_seconds": 12.5, "wall_seconds": 12.5}
         result = {"contract_version": 1, "operation": request["operation"], "model": "", "task_profile": ""}
         result = json.dumps(
-            {**result, "status": "succeeded", "report": "report.json", "usage": usage}
+            {**result, "status": "succeeded", "report": "report.json", "usage": self.usage}
         ).encode()
         files = {"report.json": report, "result.json": result}
         files |= {f"objects/{n:04d}": f"object {n}".encode() for n in range(self.extra_outputs)}
@@ -1345,6 +1347,43 @@ class OperationClientTests(ComputeBackendTestCase):
         with self.assertRaises(OperationFailed) as raised:
             self.client.run(self.submission, Job(PAYLOAD))
         self.assertIn("Traceback: boom", raised.exception.info.message)
+
+    def _receipt(self):
+        """The one Job receipt (submission record) of the run so far."""
+        (path,) = Path(self.workspace.work).rglob("*.json")
+        return path
+
+    def test_a_jobs_receipt_keeps_its_gpu_seconds_and_the_time_the_budget_counts_once_for_all_its_gpus(self):
+        self.controller.usage = {"gpu_seconds": 100.0, "wall_seconds": 12.5}  # 12.5 s on 8 GPUs
+        request_, _ = self.client.request(self.submission, Job(PAYLOAD))
+        self.client.run(self.submission, Job(PAYLOAD))
+        usage = json.loads(self._receipt().read_text())["usage"]
+        self.assertEqual(usage, {"gpu_s": 100.0, "execution_s": 12.5})
+        run_id = request_["run_id"]
+        self.assertEqual(job_usage(self.workspace.work, run_id), {"planning.probe": 100.0})
+        self.assertEqual(job_execution(self.workspace.work, run_id), {"planning.probe": 12.5})
+
+    def test_a_job_without_a_gpu_or_that_failed_counts_no_budget_time(self):
+        self.controller.usage = {"gpu_seconds": 0.0, "wall_seconds": 5.0}
+        self.client.run(self.submission, Job(PAYLOAD))
+        usage = json.loads(self._receipt().read_text())["usage"]
+        self.assertEqual(usage, {"gpu_s": 0.0, "execution_s": 0.0})
+        self.controller.outcome = "fail"
+        failing = Submission(OperationScope("plan-b", 1, "default", Stage.PLANNING), "planning.probe")
+        request_, _ = self.client.request(failing, Job(PAYLOAD))
+        with self.assertRaises(OperationFailed):
+            self.client.run(failing, Job(PAYLOAD))
+        self.assertEqual(job_execution(self.workspace.work, request_["run_id"]), {"planning.probe": 0.0})
+
+    def test_a_step_with_a_receipt_written_before_the_budget_time_was_kept_has_unknown_budget_time(self):
+        self.controller.usage = {"gpu_seconds": 100.0, "wall_seconds": 12.5}
+        request_, _ = self.client.request(self.submission, Job(PAYLOAD))
+        self.client.run(self.submission, Job(PAYLOAD))
+        path = self._receipt()
+        path.write_text(json.dumps({**json.loads(path.read_text()), "usage": {"gpu_s": 100.0}}))
+        run_id = request_["run_id"]
+        self.assertEqual(job_usage(self.workspace.work, run_id), {"planning.probe": 100.0})
+        self.assertEqual(job_execution(self.workspace.work, run_id), {"planning.probe": None})
 
     def test_a_jobs_submission_and_end_are_logged_with_its_command_image_and_arguments(self):
         bundle = self.workspace.artifacts.put_json({"rows": 3})

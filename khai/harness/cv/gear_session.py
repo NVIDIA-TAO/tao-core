@@ -109,6 +109,7 @@ from khai.harness.cv.runner.operations import (
     OperationClient,
     OperationScope,
     RevisionOperations,
+    job_execution,
     job_id,
     job_usage,
     loggable,
@@ -2002,6 +2003,7 @@ class GearSessions:
         run = self._run_recovering(job_id, bound, spec, retry_rate_limited)
         record = {**record, "run_id": run["id"]}
         record["gpu_by_step"] = job_usage(providers.work, run["id"])
+        record["execution_by_step"] = job_execution(providers.work, run["id"])
         record["gpu_seconds"] = (
             self._usage(record) if self._site.compute is not None else sum(record["gpu_by_step"].values())
         )

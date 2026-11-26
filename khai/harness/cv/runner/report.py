@@ -31,14 +31,18 @@ def iteration_records(
     read_json: ReadJson,
     decisions: Sequence[Mapping[str, Any]] = (),
     usage: Mapping[str, float] | None = None,
+    execution: Mapping[str, float | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """One record per iteration of the run: ``root_causes``, ``action``, ``effect``, ``cost`` (the
-    GPU-seconds of its steps, from ``usage`` by step id; None without it) and the gear ``decisions``
-    answered in it (matched by their step's ``i<N>_`` prefix); decisions outside an iteration (e.g. the
-    baseline's) come first, as iteration 0.
+    """One record per iteration of the run: ``root_causes``, ``action``, ``effect``, ``cost`` (its steps'
+    ``gpu_seconds``, wall time x GPUs, from ``usage`` by step id, and their ``execution_seconds``, the
+    time their GPU Jobs ran as the plan's budget counts it, from ``execution`` by step id; see ``_cost``)
+    and the gear ``decisions`` answered in it (matched by their step's ``i<N>_`` prefix); decisions
+    outside an iteration (e.g. the baseline's) come first, as iteration 0.
     """
     iterations = sorted({int(m.group(1)) for key in results if (m := _ITERATION.match(key))})
-    records = [{**_record(n, results, read_json, decisions), "cost": _cost(n, usage)} for n in iterations]
+    records = [
+        {**_record(n, results, read_json, decisions), "cost": _cost(n, usage, execution)} for n in iterations
+    ]
     outside = [dict(d) for d in decisions if not _ITERATION.match(str(d.get("step", "")))]
     return [{"iteration": 0, "decisions": outside}, *records] if outside else records
 
@@ -150,10 +154,19 @@ def _map_change(
     return {"change": sum(diffs) / len(diffs), "ci95": (high - low) / 2, "of": len(diffs)}
 
 
-def _cost(n: int, usage: Mapping[str, float] | None) -> dict[str, float | None]:
-    if usage is None:
-        return {"gpu_seconds": None}
-    return {"gpu_seconds": sum(seconds for step, seconds in usage.items() if step.startswith(f"i{n}_"))}
+def _cost(
+    n: int, usage: Mapping[str, float] | None, execution: Mapping[str, float | None] | None
+) -> dict[str, float | None]:
+    """Iteration ``n``'s GPU-seconds and execution seconds, each the sum over its ``i<n>_`` steps; None
+    without its mapping, or when one of its steps is unknown (None)."""
+    return {"gpu_seconds": _steps_total(n, usage), "execution_seconds": _steps_total(n, execution)}
+
+
+def _steps_total(n: int, by_step: Mapping[str, float | None] | None) -> float | None:
+    if by_step is None:
+        return None
+    seconds = [value for step, value in by_step.items() if step.startswith(f"i{n}_")]
+    return None if any(value is None for value in seconds) else sum(seconds)
 
 
 def _queries(evaluation: Mapping[str, Any], read_json: ReadJson) -> list[dict[str, Any]] | None:

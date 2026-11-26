@@ -189,6 +189,7 @@ class DataGearSessions(GearSessions):
                 bound.runner.artifacts.read_json,
                 record.get("decisions", []),
                 record.get("gpu_by_step"),
+                record.get("execution_by_step"),
             ),
             "report": f"{summary['stop_reason']}: {summary['stop_cause']}",
         }
