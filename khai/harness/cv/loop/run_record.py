@@ -19,7 +19,7 @@ from typing import Any
 
 from khai.harness.agents.decision_provenance import disclosure, summarize
 
-SCHEMA_VERSION = "khai.run-record.v0.1"
+SCHEMA_VERSION = "khai.run-record.v0.2"
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
 RUNNING, FINAL = "running", "final"
 IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets them
@@ -61,9 +61,8 @@ VOCABULARY = {
         POOL: "where KHAI searches for new training images",
         TEST: "scores the final result once, at the end; never trained on, never used to choose",
     },
-    "group_map": "mean average precision of the searches a cause's group failed at the start of a round",
-    "gain_over_failed": "the group's mAP change minus the change of every search that failed at the start "
-    "(searches picked because they failed tend to improve anyway)",
+    "group_map": "mean average precision over measured query IDs supplied for the group",
+    "gain_over_failed": "the group's mAP change minus the change over measured mining seed queries",
     "verdicts": {
         "improved": f"the cause's gain over failed searches is {IMPROVED_BAR} or more mAP on the tuning set",
         "hurt": f"the cause's gain over failed searches is {HURT_BAR} or less",
@@ -98,6 +97,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         if "effect" in record
     ]
     causes = _causes(rounds)
+    base, unexplained = _failure_base(rounds)
     kpi, budget = plan["kpi"], plan["budget"]
     case = stop_case(plan["status"], kpi["met"], budget)
     delivered_round = _delivered_round(rounds, plan.get("delivered"))
@@ -144,9 +144,9 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             },
         },
         "final": _final(plan.get("delivered"), delivered_round, start, end, kpi["metric"]),
-        "failure_base": _failure_base(rounds),
+        "failure_base": base,
         "root_causes": causes,
-        "unexplained_share": _unexplained(rounds),
+        "unexplained_share": unexplained,
         "iterations": {r["key"]: _iteration(r, kpi["metric"]) for r in rounds},
         "next_actions": _next_actions(case, causes, rounds),
         "do_not_retry": [
@@ -216,8 +216,10 @@ def check(record: Mapping[str, Any]) -> None:
     by_round = [h for h in record["cost"]["gpu_hours_by_round"].values() if h is not None]
     if sum(by_round) > budget["spent"] + 1e-6:
         issues.append(f"the rounds used {sum(by_round)} GPU-hours, more than the plan's {budget['spent']}")
-    for key, cause in record["root_causes"].items():  # a task without miss@1 has causes but no base
-        if not 0 <= cause["share"] <= 1:
+    for key, cause in record["root_causes"].items():
+        if cause.get("failed_queries") == 0 and cause["failing"] != 0:
+            issues.append(f"{key}: {cause['failing']} affected with zero failed queries")
+        if cause["share"] is not None and not 0 <= cause["share"] <= 1:
             issues.append(f"{key}: share {cause['share']} outside 0..1")
     for key, iteration in record["iterations"].items():
         before, after = iteration["tuning"]
@@ -262,25 +264,33 @@ def render(record: Mapping[str, Any]) -> str:
     if stop["planner_note"]:
         lines.append(f"- **Plan supervisor's note:** {stop['planner_note']}")
     base, causes = record["failure_base"], record["root_causes"]
-    if base:
+    if header["schema_version"] == "khai.run-record.v0.1":
+        base = None  # This report recorded a mining seed count as its failure population.
+    if base or causes:
+        lines += ["", "## What held it back", ""]
+        if base:
+            lines.append(
+                f"Gap analysis found {_fmt(base['failed'])} failures among {_fmt(base['of'])} samples "
+                f"at the start of {base['round']} ({base['data_role']} set). Groups can overlap. "
+                f"Outside all groups in {base['round']}: {_pct(record['unexplained_share'])}."
+            )
         lines += [
             "",
-            "## What held it back",
-            "",
-            f"Base: {_fmt(base['failed'])} of {_fmt(base['of'])} searches failed "
-            f"at the start of {base['round']} "
-            f"({base['data_role']} set). Groups overlap, so shares do not add up. "
-            f"Not in any group: {_pct(record['unexplained_share'])}.",
-            "",
             "| Cause | Group | Share of failures | Group mAP, first → last attempt "
-            "| Gain over failed searches | Status |",
+            "| Gain over mining seeds | Status |",
             "|---|---|---|---|---|---|",
         ]
         for key, cause in list(causes.items())[:TOP_CAUSES]:
             first, last = cause["attempts"][0]["group_map"], cause["attempts"][-1]["group_map"]
+            found_in = cause["found_in"]
+            denominator = cause.get("failed_queries")
+            share = f"n/a ({_fmt(cause['failing'])} affected in {found_in})"
+            if denominator is not None:
+                share = (
+                    f"{_pct(cause['share'])} ({_fmt(cause['failing'])} of {_fmt(denominator)} in {found_in})"
+                )
             lines.append(
-                f"| {key} | {cause['name']} "
-                f"| {_pct(cause['share'])} ({cause['failing']} of {base['failed']}) "
+                f"| {key} | {cause['name']} | {share} "
                 f"| {_fmt(first[0])} → {_fmt(last[1])} "
                 f"| {_signed(cause['attempts'][-1]['gain_over_failed'])} | {cause['status']} |"
             )
@@ -367,7 +377,7 @@ def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     causes: dict[str, dict[str, Any]] = {}
     keys: dict[str, str] = {}
     for record in rounds:
-        failed = record["root_causes"].get("failed_queries") or 0
+        failed = _failed_queries(record)
         for failure in record["root_causes"]["failures"]:
             if "group" not in failure:
                 continue
@@ -380,7 +390,8 @@ def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
                     "found_in": record["key"],
                     "failing": failure["failing"],
                     "group_searches": failure["of"],
-                    "share": failure["failing"] / failed if failed else 0.0,
+                    "failed_queries": failed,
+                    "share": failure["failing"] / failed if failed else None,
                     "examples": failure["examples"],
                     "attempts": [],
                 }
@@ -402,7 +413,7 @@ def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def _gain(group: Mapping[str, Any], failed: Mapping[str, Any] | None) -> float | None:
-    """The group's mAP change minus the change of every search that failed at the round's start."""
+    """The group's mAP change minus the change of the round's measured mining seeds."""
     values = (group["before"], group["after"], *((failed or {}).get(k) for k in ("before", "after")))
     if any(v is None for v in values):
         return None
@@ -423,23 +434,30 @@ def _status(attempts: Sequence[Mapping[str, Any]]) -> str:
     return "paused" if len(attempts) >= PAUSE_AFTER else "open"
 
 
-def _failure_base(rounds: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
-    for record in rounds:
-        missed = record["effect"].get("miss_at_1_before") or {}
-        failed = record["root_causes"].get("failed_queries")
-        if failed and missed.get("of"):
-            return {"data_role": TUNING, "round": record["key"], "failed": failed, "of": missed["of"]}
-    return None
+def _failed_queries(record: Mapping[str, Any]) -> int | None:
+    """Older rounds stored the mining seed count under failed_queries and omitted analyzed_queries."""
+    causes = record["root_causes"]
+    analyzed = causes.get("analyzed_queries")
+    if analyzed is None:
+        return None
+    failed, grouped = causes.get("failed_queries"), causes.get("grouped_queries")
+    if failed is not None and (
+        not 0 <= failed <= analyzed or (grouped is not None and not 0 <= grouped <= failed)
+    ):
+        raise ValueError(f"The run record contradicts itself: inconsistent failure counts in {record['key']}")
+    return failed
 
 
-def _unexplained(rounds: Sequence[Mapping[str, Any]]) -> float | None:
-    """The share of the first round's failed searches in no failure group."""
+def _failure_base(rounds: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] | None, float | None]:
+    """The first measured gap-analysis population and its fraction outside all reported groups."""
     for record in rounds:
-        failed = record["root_causes"].get("failed_queries")
-        grouped = record["root_causes"].get("grouped_queries")
-        if failed and grouped is not None:
-            return max(0.0, 1 - grouped / failed)
-    return None
+        causes = record["root_causes"]
+        failed, analyzed = _failed_queries(record), causes.get("analyzed_queries")
+        if failed is not None and analyzed is not None:
+            grouped = causes.get("grouped_queries")
+            base = {"data_role": TUNING, "round": record["key"], "failed": failed, "of": analyzed}
+            return base, 1 - grouped / failed if failed and grouped is not None else None
+    return None, None
 
 
 def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:

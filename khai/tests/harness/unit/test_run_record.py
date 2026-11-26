@@ -3,9 +3,15 @@
 
 """A plan's run record (report.json) and report.md: built by rules from its records, checked, printed."""
 
+import json
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
+from harness_support import judgment
 
 from khai.harness.cv.loop import run_record
+from khai.harness.cv.loop.store import LoopStore
 
 DATA = {
     "proxy": {"uri": "/data/pas/proxy/"},
@@ -32,6 +38,7 @@ def _round(n, groups, before, after, kept=True, failed_map=(0.2, 0.3), execution
         "root_causes": {
             "failures": [{"kind": "retrieval.miss_at_1", "failing": 40, "of": 100}, *groups],
             "failed_queries": 40,
+            "analyzed_queries": 100,
             "failed_map": {"before": failed_map[0], "after": failed_map[1]},
             "grouped_queries": 30,
             "top_confusions": [],
@@ -136,7 +143,8 @@ def test_a_final_record_answers_the_first_screen_from_rules_and_measurements():
     assert report.startswith("# KHAI run plan-1: short of the target")
     assert "planning model: 9 calls, 35,077 input and 900 output tokens" in report
     assert "0.600 → 0.620 (+0.020 ± 0.010, 100 searches); target ≥ 0.900, short by 0.280" in report
-    assert "| RC-01 | top outer type=shirt | 50% (20 of 40) | 0.100 → 0.300 | +0.100 | improved |" in report
+    row = "| RC-01 | top outer type=shirt | 50% (20 of 40 in r1) | 0.100 → 0.300 | +0.100 | improved |"
+    assert row in report
 
 
 def test_a_cause_keeps_its_id_across_rounds_and_pauses_after_two_unclear_attempts():
@@ -191,14 +199,70 @@ def test_the_stop_case_comes_from_the_plan_status_and_the_budget(status, met, us
     assert run_record.stop_case(status, met, {"gpu_hours": 2, "gpu_hours_used": used}) == case
 
 
-def test_a_task_without_miss_at_1_keeps_its_causes_without_a_base():
+def test_failure_shares_use_the_analyzers_population_even_without_retrieval_metrics():
     segmentation = _round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)
     del segmentation["effect"]["miss_at_1_before"]
 
     record = run_record.build(_plan([segmentation]), run_record.FINAL)
 
-    assert record["failure_base"] is None and record["root_causes"]["RC-01"]["share"] == 0.5
-    assert "What held it back" not in run_record.render(record)
+    assert record["failure_base"]["of"] == 100 and record["root_causes"]["RC-01"]["share"] == 0.5
+
+
+@pytest.mark.parametrize("state", [run_record.RUNNING, run_record.FINAL])
+def test_a_saved_round_with_only_the_mining_count_can_still_be_reported(state):
+    old = _round(1, [_group(*SHIRT, 30, 0.1, 0.3)], 0.60, 0.62)
+    del old["root_causes"]["analyzed_queries"]
+    old["root_causes"]["failed_queries"] = 2  # earlier harness stored the number of mining seeds
+    record = run_record.build(_plan([old], card=state == run_record.FINAL), state)
+
+    cause = record["root_causes"]["RC-01"]
+    assert cause["failing"] == 30 and cause["share"] is None
+    assert record["failure_base"] is None and record["unexplained_share"] is None
+    assert "n/a (30 affected in r1)" in run_record.render(record)
+
+
+def test_a_cause_first_seen_in_a_later_round_shows_that_rounds_denominator():
+    first = _round(1, [_group(*SHIRT, 30, 0.1, 0.3)], 0.60, 0.61)
+    second = _round(2, [_group(*GREY, 8, 0.2, 0.3)], 0.61, 0.62)
+    second["root_causes"].update(failed_queries=10, grouped_queries=8)
+    record = run_record.build(_plan([first, second]), run_record.FINAL)
+
+    assert record["failure_base"]["failed"] == 40
+    assert "80% (8 of 10 in r2)" in run_record.render(record)
+
+
+def test_finish_delivers_a_report_after_restart_with_a_legacy_stage_outcome(harness):
+    plan_id = harness.create()
+    status = harness.reconcile_until_decision(plan_id)
+    store = LoopStore(harness.root / "loop.sqlite")
+    (stage,) = store.stages(plan_id)
+    old = _round(1, [_group(*GREY, 30, 0.1, 0.3)], 0.60, 0.62, execution_seconds=0)
+    del old["root_causes"]["analyzed_queries"]
+    old["root_causes"]["failed_queries"] = 2
+    outcome = {**stage.outcome, "signals": {**stage.outcome["signals"], "rounds": [old]}}
+    with store.transaction():
+        store.update_stage(replace(stage, outcome=outcome))
+
+    service = harness.reopen(harness.execution)
+    decision = {"kind": "exhausted", "judgment": judgment(status), "reason": "done"}
+    result = service.finish("finish-1", plan_id, decision)
+    assert service.finish("finish-1", plan_id, decision) == result
+    record = json.loads(Path(result["delivery"]["record"]).read_text())
+    assert record["header"]["record_state"] == "final" and record["root_causes"]["RC-01"]["share"] is None
+    assert "n/a (30 affected in r1)" in Path(result["delivery"]["report"]).read_text()
+
+
+def test_group_count_exceeding_a_known_population_is_still_rejected():
+    row = _round(1, [_group(*SHIRT, 41, 0.1, 0.3)], 0.60, 0.62)
+    with pytest.raises(ValueError, match="RC-01"):
+        run_record.build(_plan([row]), run_record.FINAL)
+
+
+def test_zero_failures_is_a_measured_population_with_no_percentage():
+    row = _round(1, [], 0.60, 0.62)
+    row["root_causes"].update(failures=[], failed_queries=0, grouped_queries=0)
+    record = run_record.build(_plan([row]), run_record.FINAL)
+    assert record["failure_base"]["failed"] == 0 and record["unexplained_share"] is None
 
 
 def test_a_record_that_contradicts_itself_is_refused():
