@@ -26,6 +26,8 @@ from khai.core.cv.config.spec import register_cache_reset, specs
 from khai.core.cv.schema.common import Document
 from khai.core.validation import validate_json, validate_schema
 
+PRESETS_DIR = "presets"  # a model's named presets, one YAML file each, beside its recipe
+
 
 @lru_cache(maxsize=None)
 def _configurations() -> dict[str, ModuleType]:
@@ -122,18 +124,32 @@ def model_schema(model_id: str) -> dict[str, Any]:
     return schema
 
 
-@lru_cache(maxsize=None)
-def _recipe(model_id: str) -> dict[str, Any]:
-    """Read and validate a packaged YAML recipe over the model's Python defaults on first use."""
+def _base(model_id: str) -> dict[str, Any]:
+    """The model's packaged YAML recipe over its Python defaults, validated: its configuration before any
+    preset."""
     module = _configuration(model_id)
     path = Path(module.__file__).with_name("experiment.yaml")
     overrides = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(overrides, dict):
         raise ValueError(f"Model recipe must be an object: {model_id}")
-    value = merge(module.ExperimentConfig().model_dump(mode="json"), overrides)
+    return _validated(model_id, merge(module.ExperimentConfig().model_dump(mode="json"), overrides))
+
+
+def _validated(model_id: str, value: dict[str, Any]) -> dict[str, Any]:
+    """``value`` when it is a valid configuration of the model; ``ValueError`` otherwise."""
     validate_json(value, model_schema(model_id))
-    module.ExperimentConfig.check(value)
+    _configuration(model_id).ExperimentConfig.check(value)
     return value
+
+
+@lru_cache(maxsize=None)
+def _recipe(model_id: str) -> dict[str, Any]:
+    """The model's defaults, resolved on first use: its base configuration (``_base``) with its default
+    preset applied, when it has presets."""
+    presets = _presets(model_id)
+    default = next((preset for preset in presets.values() if preset.get("default")), None)
+    base = _base(model_id)
+    return _validated(model_id, merge(base, default["config"])) if default else base
 
 
 def model_ids() -> tuple[str, ...]:
@@ -142,17 +158,75 @@ def model_ids() -> tuple[str, ...]:
 
 
 def load_model(model_id: str, overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Apply caller overrides over Python defaults and the packaged YAML recipe, then validate."""
-    module = _configuration(model_id)
-    value = merge(_recipe(model_id), overrides if overrides is not None else {})
-    validate_json(value, model_schema(model_id))
-    module.ExperimentConfig.check(value)
-    return value
+    """Apply caller overrides over the model's defaults (Python defaults, the packaged YAML recipe and the
+    default preset), then validate."""
+    return _validated(model_id, merge(_recipe(model_id), overrides if overrides is not None else {}))
+
+
+@lru_cache(maxsize=None)
+def _presets(model_id: str) -> dict[str, dict[str, Any]]:
+    """The model's named presets by name, read and checked once. Each ``presets/<name>.yaml`` beside its
+    recipe holds a ``description`` and the ``config`` it sets over the model's base configuration; exactly
+    one is the ``default: true`` preset, the one a plan uses when its request names none. Every preset of
+    a model sets the same settings, so choosing one replaces every value another would set. ``ValueError``
+    when a preset is malformed, the base with it is not a valid configuration, no preset or several are
+    the default, or the presets set different settings.
+    """
+    folder = Path(_configuration(model_id).__file__).with_name(PRESETS_DIR)
+    presets = {}
+    for path in sorted(folder.glob("*.yaml")):
+        preset = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not _well_formed(preset):
+            raise ValueError(
+                f"Model preset {model_id}/{path.stem} must hold a description, a config and optionally "
+                "default: true"
+            )
+        _validated(model_id, merge(_base(model_id), preset["config"]))
+        presets[path.stem] = preset
+    if not presets:
+        return presets
+    defaults = [name for name, preset in presets.items() if preset.get("default")]
+    if len(defaults) != 1:
+        raise ValueError(f"Model {model_id} needs exactly one default preset, not {defaults or 'none'}")
+    settings = {name: _settings(preset["config"]) for name, preset in presets.items()}
+    first = settings[defaults[0]]
+    for name, own in settings.items():
+        if own != first:
+            differ = sorted(own ^ first)
+            raise ValueError(
+                f"Model preset {model_id}/{name} must set the same settings as {defaults[0]}: {differ}"
+            )
+    return presets
+
+
+def _well_formed(preset: Any) -> bool:
+    """Whether a preset file holds a ``description``, a ``config`` and at most ``default: true``."""
+    return (
+        isinstance(preset, dict)
+        and {"description", "config"} <= set(preset) <= {"description", "config", "default"}
+        and isinstance(preset["description"], str)
+        and isinstance(preset["config"], dict)
+        and preset.get("default", True) is True
+    )
+
+
+def _settings(config: Mapping[str, Any], prefix: str = "") -> set[str]:
+    """The dotted path of every setting ``config`` sets (a value that is not an object)."""
+    paths = set()
+    for key, value in config.items():
+        path = f"{prefix}{key}"
+        paths |= _settings(value, f"{path}.") if isinstance(value, Mapping) and value else {path}
+    return paths
 
 
 def model_recipe(model_id: str) -> dict[str, Any]:
-    """Return the resolved defaults and schema used to assemble a compatible worker manifest."""
-    return {"defaults": load_model(model_id), "config_schema": model_schema(model_id)}
+    """Return the resolved defaults (with the default preset) and schema used to assemble a compatible
+    worker manifest, with the model's ``presets`` when it has any."""
+    recipe = {"defaults": load_model(model_id), "config_schema": model_schema(model_id)}
+    presets = _presets(model_id)
+    if presets:
+        recipe["presets"] = deepcopy(presets)
+    return recipe
 
 
 def _reset_caches() -> None:
@@ -160,6 +234,7 @@ def _reset_caches() -> None:
     _configurations.cache_clear()
     _config_dirs.cache_clear()
     _recipe.cache_clear()
+    _presets.cache_clear()
 
 
 register_cache_reset(_reset_caches)

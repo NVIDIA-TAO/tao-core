@@ -36,7 +36,8 @@ src/khai.core/cv/
       __init__.py            # package docstring
       loader.py              # recipe/default/override resolution over declared packages
       siglip2/               # SigLIP2 sections, catalog.yaml, experiment.yaml (not enabled)
-      siglip2_pas/           # the built-in model: catalog.yaml, default_config.py, experiment.yaml
+      siglip2_pas/           # the built-in model: catalog.yaml, default_config.py, experiment.yaml,
+                             # presets/ (how it trains: full_finetune.yaml, the default, and lora.yaml)
   workflows/
     __init__.py              # package marker only
     steps.py                 # step types, options and inputs/outputs
@@ -46,6 +47,30 @@ src/khai.core/cv/
       <workflow>.yaml
   defaults.py                # existing planner, runner and worker-service settings
 ```
+
+## Model presets
+
+A model may offer named presets: `presets/<name>.yaml` beside its `experiment.yaml`, each a
+`description` and the `config` it sets over the model's base configuration (its Python defaults
+with `experiment.yaml`). One preset is the model's default (`default: true`): it is part of the
+model's defaults (`load_model`, `model_recipe`'s `defaults`), and a plan whose request names no
+preset uses it. Every preset of a model sets the same settings, so choosing one replaces every value
+another would set; the loader checks this once, with exactly one default and the base with each
+preset a valid configuration. `model_recipe` adds the presets to the manifest
+(`PackManifest.presets`), and the `model` action lists them for the CV agent.
+
+Every plan takes the same path, whichever preset it uses. A request may name one with
+`model.preset` (only with one model, like `model.config`); when it names none, the planner fills in
+the model's default (`model.preset = <name> (default)` in `defaults_applied`). The first teacher's
+configuration is that preset's settings with the request's `model.config` over them, so a setting
+the user gives still wins, and the plan keeps it as the teacher's `data_gear.config`. The proposal
+names the preset (`model_preset`).
+
+siglip2-pas has two presets, which set how it trains: `full_finetune` (the default), TAO's SigLIP2 PAS full
+fine-tuning, and `lora`, TAO's SigLIP2 PAS LoRA training (LoRA adapters with rank 64 and alpha 128 on
+the attention projections of the last 24 blocks of both towers, TAO's LoRA learning rates and
+weight decay without warm-up, fp16 with gradient clipping at 1.0, and metadata-compatible pairs
+promoted to positives). Adding a preset is one file in `presets/` with the same settings.
 
 ## Catalog metadata
 

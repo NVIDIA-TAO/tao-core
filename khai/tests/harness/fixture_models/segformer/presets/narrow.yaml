@@ -1,0 +1,8 @@
+# The fixture's default preset: the one a request that names none uses.
+description: The fixture's first variant on one GPU.
+default: true
+config:
+  model:
+    variant: fixture-v1
+  train:
+    num_gpus: 1

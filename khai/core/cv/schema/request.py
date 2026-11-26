@@ -91,7 +91,8 @@ class Candidates(OpenDocument):
 class Model(Document):
     """The ``model`` block: one ``id``, or ``candidates`` the planner picks from (at most
     ``max_candidates``, ranked by ``orientation``; unset, both come from ``planner.selection``).
-    ``config`` changes the configuration of one model: the ``id``'s.
+    ``config`` changes the configuration of one model: the ``id``'s. ``preset`` names one of that model's
+    presets (its manifest's ``presets``): its settings apply over the model's defaults and under ``config``.
     """
 
     id: Optional[Text] = None
@@ -101,10 +102,11 @@ class Model(Document):
     checkpoint: Optional[Text] = None
     variant: Optional[str] = None
     config: Optional[Object] = None  # the user's changes to the ``id`` model's configuration
+    preset: Optional[Text] = None  # a named preset of the ``id`` model's configuration
 
     @model_validator(mode="after")
     def _one_way_to_choose(self):
-        """A ``model`` block gives ``id`` or ``candidates``, not both, and ``config`` only with
+        """A ``model`` block gives ``id`` or ``candidates``, not both, and ``config`` or ``preset`` only with
         ``id`` or its canonical form (``normalize``: the id as the one candidate, ``max_candidates``
         1), so a normalized request stays valid; ``ValueError`` otherwise."""
         if self.id is not None and self.candidates is not None:
@@ -114,6 +116,8 @@ class Model(Document):
         )
         if self.config is not None and not one_model:
             raise ValueError("model.config changes one model's configuration: give model.id")
+        if self.preset is not None and not one_model:
+            raise ValueError("model.preset names one model's preset: give model.id")
         return self
 
 

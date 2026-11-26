@@ -503,10 +503,15 @@ def test_a_draft_that_changes_the_model_settings_is_proposed_and_approved_as_dra
     approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"})
     plan = run_action(config, "s1", "plan", {"plan_id": approved["plan_id"]})["spec"]
 
-    assert draft["task"]["model"] == {"candidates": [MODEL_A], "max_candidates": 1, "config": change}
+    assert draft["task"]["model"] == {
+        "candidates": [MODEL_A],
+        "max_candidates": 1,
+        "config": change,
+        "preset": "narrow",  # the model's default preset, filled in
+    }
     assert proposed["digest"] == plan["task_digest"] == draft["digest"]
     assert plan["gears"]["model"]["model_id"] == MODEL_A
-    assert plan["gears"]["data_gear"]["config"] == change
+    assert plan["gears"]["data_gear"]["config"] == {**change, "train": {"num_gpus": 1}}
 
 
 def test_a_plan_that_changes_the_model_settings_can_be_replanned(config):
@@ -519,7 +524,7 @@ def test_a_plan_that_changes_the_model_settings_can_be_replanned(config):
     plan = run_action(config, "s1", "plan", {"plan_id": new["plan_id"]})["spec"]
 
     assert (plan["parent_plan_id"], plan["budget"]["gpu_hours"]) == (old["plan_id"], 20)
-    assert plan["gears"]["data_gear"]["config"] == change
+    assert plan["gears"]["data_gear"]["config"] == {**change, "train": {"num_gpus": 1}}
 
 
 def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(config):
@@ -612,6 +617,20 @@ def test_the_model_tool_inlines_config_schema_references(config):
         model = _dispatch(settings, CV_AGENT_ROLE, _call("model", {"model_id": row["id"]}), context)
         text = repr(model.output["result"]["config_schema"])
         assert "$ref" not in text and "$defs" not in text, row["id"]
+
+
+def test_the_model_tool_lists_the_models_presets(config):
+    settings = _settings(config)
+    context = ToolContext(owner="s1")
+
+    segformer = _dispatch(settings, CV_AGENT_ROLE, _call("model", {"model_id": "segformer"}), context)
+    oneformer = _dispatch(settings, CV_AGENT_ROLE, _call("model", {"model_id": "oneformer"}), context)
+
+    presets = segformer.output["result"]["presets"]
+    assert presets["wide"]["config"] == {"model": {"variant": "fixture-v2"}, "train": {"num_gpus": 2}}
+    assert presets["wide"]["description"].startswith("The fixture's second variant")
+    assert (presets["narrow"].get("default"), presets["wide"].get("default")) == (True, None)
+    assert oneformer.output["result"]["presets"] == {}
 
 
 def test_the_completed_task_of_a_draft_can_be_created_as_it_is(config):

@@ -240,6 +240,7 @@ class PlanCompiler:
             "digest": digest(task),
             "summary": {
                 **_summary(task, gears),
+                **self._preset_summary(task),
                 **self._teacher_settings(gears),
                 "loop": self._loop(task),
                 "execution_constraints": constraints,
@@ -299,6 +300,7 @@ class PlanCompiler:
         issues = _loop_issues(task) or self._teachers.task_issues(task)
         if issues:
             _invalid(issues, applied)
+        applied += self._teachers.with_default_preset(task)
         return _Checked(task, applied)
 
     def _check_vlms(self, task: Mapping[str, Any], applied: list[str]) -> None:
@@ -343,6 +345,12 @@ class PlanCompiler:
             },
             "config": self._teacher_config(gears),
         }
+
+    def _preset_summary(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        """The first teacher's preset (``model_preset``), the request's or its model's default, when its
+        model has presets."""
+        name = self._teachers.preset(task)
+        return {"model_preset": name} if name else {}
 
     def _teacher_settings(self, gears: Mapping[str, Any]) -> dict[str, Any]:
         """What the first teacher's Data Gear runs with, for the user to check and change: its CV

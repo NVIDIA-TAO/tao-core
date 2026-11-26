@@ -26,7 +26,9 @@ KPI and how many loops to run. KHAI's agents then:
    reporting progress and the end in the chat.
 
 A plan runs in gear stages. The **Data Gear** improves a teacher model on your data with the DEFT
-loop: a baseline evaluation, then rounds of mining, training and evaluation. The **Model Gear** makes
+loop: a baseline evaluation, then rounds of mining, training and evaluation. Each round trains the
+teacher's starting weights on every sample mined so far (not the previous round's model) and keeps the
+better of that model and the best one so far. The **Model Gear** makes
 the result deployable (export, quantization, compilation and measurement); it runs when the accuracy
 target is met but the performance target is not. Every operation runs as a Job in a pinned GPU
 container on a worker machine, never on the machine that runs the agents.
@@ -202,7 +204,11 @@ the worker never holds S3 credentials).
    chose another; see [Gap analysis VLM](#gap-analysis-vlm)) and the model settings its catalog
    entry names (`shown_config`, e.g. siglip2-pas's augmentation, batch size and optimizer). You can
    change any of them before approving: a method or its VLM model or endpoint goes in the request's
-   `methods`, a setting in `model.config` (checked against the model's schema).
+   `methods`, a setting in `model.config` (checked against the model's schema). A model's named
+   presets set how it trains, for siglip2-pas `full_finetune` (TAO's full fine-tuning, the default) and
+   `lora` (TAO's LoRA training). The proposal always names the plan's preset (`model_preset`): the
+   one you asked for (`model.preset`) or the model's default; your own `model.config` settings win
+   over it.
 2. You approve it. Intake creates exactly that plan, and the plan scheduler queues and starts it.
    The plan is kept as its record, `<KHAI_WORK_DIR>/state/work/<plan id>/plan.json` (canonical JSON:
    `jq . plan.json` prints it): the proposal you approved, the whole plan, and what the plan leaves
