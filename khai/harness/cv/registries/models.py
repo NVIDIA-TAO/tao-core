@@ -67,6 +67,19 @@ def source_digest(pack: str, defaults) -> str:
     return digest(source_files(pack, defaults)) if Path(pack).is_dir() else digest({"builtin": pack})
 
 
+def without_paths(config: Mapping[str, Any], paths: Iterable[str]) -> dict[str, Any]:
+    """A copy of ``config`` without the settings at the dotted ``paths`` (a path it lacks is skipped)."""
+    kept = deepcopy(dict(config))
+    for path in paths:
+        *parents, leaf = path.split(".")
+        node = kept
+        for key in parents:
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            node.pop(leaf, None)
+    return kept
+
+
 def merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
     """Deep-merge configuration dictionaries; ``override`` wins (nested objects merge, other values
     replace).
@@ -203,12 +216,13 @@ class ModelBinding:
     @property
     def fingerprint(self) -> str:
         """The binding's component identity: a digest of its model, pack and configuration (not the
-        spec's ``sources``: a run's files are pinned by their own digests)."""
+        spec's ``sources``: a run's files are pinned by their own digests; not the settings its manifest
+        names ``runtime_config``: they change only how the work runs)."""
         return digest(
             {
                 "model": self.model,
                 "pack": self.pack,
-                "config": self.config,
+                "config": without_paths(self.config, self.spec.manifest.get("runtime_config") or ()),
                 "options": self.options,
                 "timeout_seconds": self.timeout_seconds,
                 "source_digest": self.source_digest,

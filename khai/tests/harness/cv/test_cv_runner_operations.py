@@ -11,7 +11,7 @@ from pathlib import Path
 
 from harness_cv_support import local_defaults
 
-from khai.core.cv.container import Stage
+from khai.core.cv.container import JobState, JobStatus, Stage
 from khai.harness.cv.runner.operations import (
     LOGGED_LIST_ITEMS,
     LOGGED_STRING_CHARS,
@@ -180,6 +180,17 @@ class TrialResultTests(unittest.TestCase):
         }
         result = run_result(results, self._run(results, components), self._scope())
         self.assertEqual(result["hyperparameters"], {"lr": 0.001})
+
+
+class KilledJobTests(unittest.TestCase):
+    def test_a_job_its_host_killed_fails_its_step_with_job_killed_and_what_to_do(self):
+        """Not its work's failure and not retried by itself: the plan fails and the user resumes it."""
+        request = {"plan_id": "plan-a", "project_id": "r1.run", "idempotency_key": "a" * 64}
+        status = JobStatus(JobState.FAILED, "job_killed: its host killed it", 0.0, "job_killed")
+        error = OperationClient.__new__(OperationClient)._failed(request, status)
+        self.assertEqual((error.info.code, error.info.retryable), ("job_killed", False))
+        self.assertIn("its host killed it", error.info.message)
+        self.assertIn("resume the plan", error.info.details["remediation"])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+from copy import deepcopy
 from dataclasses import replace
 
 import pytest
@@ -18,7 +19,7 @@ from khai.harness.cv.gear_models import prepare_models
 from khai.harness.cv.gear_session import GearSite, _preparation_phase
 from khai.harness.cv.loop.session import GearExecution
 from khai.harness.cv.planner.feasibility import teacher_issues
-from khai.harness.cv.registries.bindings import BindingCatalog, starting_checkpoint
+from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings, starting_checkpoint
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.runner.operations import OPERATIONS_DIR, job_id
 from khai.harness.cv.runner.workspace import WorkspaceProviders
@@ -302,6 +303,30 @@ def test_a_cancel_survives_the_drivers_record_saves(tmp_path):
     sessions.cancel("j1")  # the user's cancel, from another thread
     sessions._save("j1", {"job": {}, "state": "running", "preparing": {"uri": WEIGHTS}})  # the driver
     assert sessions._cancel_control("j1").requested()
+
+
+def catalog_hosts():
+    """Every model of the catalog, bound with its default configuration."""
+    defaults = load_cv_defaults()
+    models = ModelRegistry(catalog_specs(), defaults=defaults)
+    context = CvContext(BindingCatalog(models, catalog_bindings(models), defaults=defaults), defaults=defaults)
+    return [context.host(model).binding for model in sorted(models.ids())]
+
+
+@pytest.mark.parametrize("binding", catalog_hosts(), ids=lambda binding: binding.model)
+def test_a_runtime_setting_is_in_the_configuration_and_changing_it_keeps_the_binding_identity(binding):
+    """Every ``runtime_config`` path a model declares names a setting of its configuration, and a changed
+    value keeps the binding's identity (a run stays the same run); any other change does not."""
+    for path in binding.spec.manifest.get("runtime_config") or ():
+        *parents, leaf = path.split(".")
+        changed = deepcopy(binding.config)
+        node = changed
+        for key in parents:
+            node = node[key]
+        assert leaf in node, path
+        node[leaf] = node[leaf] + 1
+        assert replace(binding, config=changed).fingerprint == binding.fingerprint, path
+    assert replace(binding, config={**binding.config, "added": 1}).fingerprint != binding.fingerprint
 
 
 def test_changing_a_catalog_source_keeps_the_binding_identity(tmp_path):

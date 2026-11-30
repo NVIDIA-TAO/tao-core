@@ -555,3 +555,117 @@ def test_failed_or_cancelled_turn_exposes_known_usage_and_missing_call_counts(tm
         assert recorder.failed_events == 0
 
     asyncio.run(scenario())
+
+
+SUPERVISOR = AgentRef(name="plan-supervisor", version="1")
+
+
+def _stopped_supervisor_run(turn, supervisor_messages):
+    """A plan-supervisor run about plan-1, a child of ``turn``, that stopped unfinished (its gateway
+    stopped), with ``supervisor_messages`` as its history."""
+    from khai.core.contracts.exchanges import AgentTask
+    from khai.core.contracts.invocations import AgentCheckpoint, InvocationState
+    from khai.core.contracts.llm import pending_tool_calls
+    from khai.core.contracts.scope import InvocationKey
+    from khai.harness.agents.plan_supervisor import SUPERVISE_TASK_NAME
+
+    pending = pending_tool_calls(supervisor_messages)
+    return InvocationState(
+        key=InvocationKey(session=turn.key.session, invocation_id="stopped"),
+        request_id=turn.request_id,
+        task_id=turn.task_id,
+        task=AgentTask(name=SUPERVISE_TASK_NAME, input={"plan_id": "plan-1"}),
+        model=MODEL,
+        checkpoint=AgentCheckpoint(
+            active_agent=SUPERVISOR,
+            phase=AgentPhase.AWAITING_TOOLS if pending else AgentPhase.AWAITING_MODEL,
+            pending_calls=pending,
+            state={},
+        ),
+        messages=supervisor_messages,
+        parent=turn.key,
+    )
+
+
+class Supervisor:
+    """A plan supervisor whose runs report at once."""
+
+    def __init__(self):
+        self.runs = 0
+
+    async def supervise(self, session_id, plan_id, command, earlier_reports, context=None):
+        from khai.harness.agents.plan_supervisor import SUPERVISE_TASK_NAME
+        from khai.harness.agents.task_agent import AgentRun
+
+        self.runs += 1
+        task = SimpleNamespace(plan_id=plan_id, to_input=lambda: {"plan_id": plan_id})
+        messages = (Message(role=Role.USER, content="{}"), Message(role=Role.ASSISTANT, content="done"))
+        return AgentRun(
+            agent=SUPERVISOR,
+            task_name=SUPERVISE_TASK_NAME,
+            task=task,
+            model=MODEL,
+            fingerprint="supervisor",
+            messages=messages,
+            report="done",
+        )
+
+
+async def _with_stopped_run(tmp_path, supervisor_messages):
+    """A session with a supervisor run about plan-1 that stopped unfinished."""
+    from dataclasses import replace
+
+    from khai.core.contracts.runtime import RuntimeCommit
+
+    store, sessions, service = await _open(tmp_path / "khai.db", Model())
+    await (await service.start_turn("session", "fine-tune")).result()
+    session = await sessions.restore("session")
+    turn = await store.invocations.load(session.invocations[-1])  # the plan's origin, as its parent
+    stopped = _stopped_supervisor_run(turn, supervisor_messages)
+    await service._commit(
+        RuntimeCommit(
+            commit_id="seed",
+            session=replace(session, invocations=(*session.invocations, stopped.key)),
+            invocations=(stopped,),
+            exchanges=(service._assignment(turn, stopped),),  # as its first checkpoint commits it
+        )
+    )
+    return store, service, stopped
+
+
+def test_a_plan_supervisor_run_stopped_with_no_call_pending_is_closed_and_a_new_run_starts(tmp_path):
+    """Every effect the stopped run caused has its result recorded, so nothing is uncertain: it is closed
+    as interrupted (its history kept) and the plan gets a new supervisor run, instead of waiting forever."""
+
+    async def scenario():
+        store, service, stopped = await _with_stopped_run(
+            tmp_path, (Message(role=Role.USER, content='{"plan_id": "plan-1"}'),)
+        )
+        supervisor = Supervisor()
+        run = await service.supervise_agent("session", supervisor, "plan-1", None, [])
+        closed = await store.invocations.load(stopped.key)
+        assert (supervisor.runs, run.report) == (1, "done")
+        assert closed.is_terminal and closed.messages == stopped.messages
+        assert closed.checkpoint.state["failure"]["code"] == "agent_interrupted"
+
+    asyncio.run(scenario())
+
+
+def test_a_plan_supervisor_run_stopped_with_a_call_pending_still_needs_reconciliation(tmp_path):
+    """A pending call may have had its effect: the run is not closed and no new run starts."""
+    from khai.core.errors import ConflictError
+
+    async def scenario():
+        call = ToolCall(call_id="call-1", name="finish", arguments={})
+        messages = (
+            Message(role=Role.USER, content='{"plan_id": "plan-1"}'),
+            Message(role=Role.ASSISTANT, content="", tool_calls=(call,)),
+        )
+        store, service, stopped = await _with_stopped_run(tmp_path, messages)
+        supervisor = Supervisor()
+        with pytest.raises(ConflictError) as refused:
+            await service.supervise_agent("session", supervisor, "plan-1", None, [])
+        kept = await store.invocations.load(stopped.key)
+        assert (refused.value.code, supervisor.runs, kept.is_terminal) == ("agent_reconciliation_required", 0, False)
+
+    asyncio.run(scenario())

@@ -103,6 +103,7 @@ from khai.harness.cv.runner.engine import RecoveryRequired, Runner, RunnerOption
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.operations import (
     JOB_LOST,
+    KILLED_EXIT,
     OPERATIONS_DIR,
     RETRYABLE_JOB_CODES,
     DatasetOperations,
@@ -112,6 +113,7 @@ from khai.harness.cv.runner.operations import (
     job_execution,
     job_id,
     job_usage,
+    killed_job,
     loggable,
     masked_tail,
 )
@@ -185,8 +187,12 @@ PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value
 # A step's Job its VLM endpoint still rate-limited after its retries (the gap analysis): its session
 # fails with this code, and runs that step again once its plan is resumed.
 RATE_LIMITED = ErrorCode.VLM_RATE_LIMITED.value
-RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED)  # a failed session with one of these resumes
-RETRY_RATE_LIMITED = "retry_rate_limited"  # the record's flag: _recover retries the rate-limited step once
+# A step's Job its worker's host killed (``KILLED_EXIT``, most often out of host memory): its session fails
+# with this code, and runs that step again once its plan is resumed.
+JOB_KILLED = ErrorCode.JOB_KILLED.value
+RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED)  # a failed session with one of these resumes
+RETRIED_ON_RESUME = (RATE_LIMITED, JOB_KILLED)  # a resumed session runs its step failed with one again
+RETRY_ON_RESUME = "retry_on_resume"  # the record's flag: the error code of the step _recover retries once
 # What a session's driver is doing while it saves ``opening``: checking the worker, opening the containers.
 OPENING_WORKER, OPENING_CONTAINERS = "worker", "containers"
 UNSHARED_REASONS = {  # why a folder is not shared, by the worker's or the gateway's error code
@@ -1084,6 +1090,10 @@ class GearSite:
             return JobStatus(state, None, self._gpu_seconds(request))
         if state is JobState.FAILED:
             self._submitted_as(request)._download_report(request, handle)
+            if snapshot_.exit_code == KILLED_EXIT:
+                killed = "its host killed it, most likely out of memory"
+                reason = f"{JOB_KILLED}: {killed}: {self._failure(handle, snapshot_)}"
+                return JobStatus(state, reason, self._gpu_seconds(request), JOB_KILLED)
             return JobStatus(state, self._failure(handle, snapshot_))
         return JobStatus(state, "cancelled" if state is JobState.CANCELLED else None)
 
@@ -1315,6 +1325,20 @@ class GearSite:
         return float((result.get("usage") or {}).get("gpu_seconds") or 0.0)
 
 
+def _resumable(record: Mapping[str, Any]) -> bool:
+    """Whether a failed session resumes when its plan is resumed: it failed with one of
+    ``RESUMABLE_CODES``, or its Job was killed (``killed_job``, also as recorded before ``job_killed``)."""
+    return record.get("error_code") in RESUMABLE_CODES or killed_job(record.get("error_code"), record.get("error"))
+
+
+def _failed_with(detail: Mapping[str, Any], code: str) -> bool:
+    """Whether a failed step's ``error_detail`` is ``code`` (a killed Job also as recorded before
+    ``job_killed``: ``killed_job``)."""
+    if code == JOB_KILLED:
+        return killed_job(detail.get("error_code"), detail.get("message"))
+    return detail.get("error_code") == code
+
+
 def _plan_project(controller: Any, plan_id: str, project_id: str) -> ProjectKey:
     """The key of a plan Project on ``controller``'s worker (its scope and only target)."""
     target = next(iter(controller.plugins))
@@ -1525,7 +1549,7 @@ class GearSessions:
     def submit(self, job_id: str, job: Mapping[str, Any]) -> None:
         record = self._load(job_id)
         if record is not None:
-            if record["state"] == SessionState.FAILED and record.get("error_code") in RESUMABLE_CODES:
+            if record["state"] == SessionState.FAILED and _resumable(record):
                 self._resume(job_id, record)
             return
         issues = schema_issues(self.request_schema, job)
@@ -1539,18 +1563,32 @@ class GearSessions:
         self._save(job_id, {"job": request, "state": SessionState.SUBMITTED})
         self._drive(job_id)
 
+    def change_runtime_config(self, job_id: str, config: Mapping[str, Any]) -> None:
+        """Merge ``config`` (settings that change only how the work runs: the model's
+        ``runtime_config``, which its binding's identity leaves out) into the session's model
+        configuration, so the steps still to run use it, and record the change (``runtime_changes``).
+        ``unknown_id`` for a job without a session."""
+        record = self._load(job_id)
+        if record is None:
+            fail(ErrorCode.UNKNOWN_ID, f"No {self.part} session {job_id}")
+        job = {**record["job"], "config": merged(record["job"].get("config") or {}, config)}
+        changes = [*record.get("runtime_changes", ()), {"config": dict(config), "at": time.time()}]
+        self._save(job_id, {**record, "job": job, "runtime_changes": changes})
+        log_event(_LOGGER, "gear.runtime_config_changed", gear=self.part, job_id=job_id, config=dict(config))
+
     def _resume(self, job_id: str, record: Mapping[str, Any]) -> None:
-        """Resume a session its worker's failed preflight check or a rate-limited gap analysis
-        ended (submitted again: its plan was resumed): as it was before (running once its run spec
+        """Resume a session its worker's failed preflight check, a rate-limited gap analysis or a killed
+        Job ended (submitted again: its plan was resumed): as it was before (running once its run spec
         exists, else submitted), its error dropped, and driven again, so it checks the worker again
         and continues where it stopped (its prepared model files, its staged data, its saved run).
-        After a rate limit, the step that failed with it runs again as a new attempt
-        (``RETRY_RATE_LIMITED``, which ``_recover`` acts on once)."""
+        After a rate limit or a killed Job, the step that failed with it runs again as a new attempt
+        (``RETRY_ON_RESUME``, which ``_recover`` acts on once)."""
         state = SessionState.RUNNING if record.get("spec") is not None else SessionState.SUBMITTED
         dropped = ("error", "error_code", "error_details")
         kept = {key: value for key, value in record.items() if key not in dropped}
-        if record.get("error_code") == RATE_LIMITED:
-            kept[RETRY_RATE_LIMITED] = True
+        code = JOB_KILLED if killed_job(record.get("error_code"), record.get("error")) else record.get("error_code")
+        if code in RETRIED_ON_RESUME:
+            kept[RETRY_ON_RESUME] = code
         self._save(job_id, {**kept, "state": state})
         log_event(
             _LOGGER,
@@ -1996,11 +2034,11 @@ class GearSessions:
             return {**self._load(job_id), "state": SessionState.CANCELLED, "error": stopped.message}
         if not record.get("run_id") and control.requested():
             return {**record, "state": SessionState.CANCELLED, "error": "cancel requested"}
-        retry_rate_limited = bool(record.get(RETRY_RATE_LIMITED))  # consumed by this drive
-        record = {key: value for key, value in record.items() if key != RETRY_RATE_LIMITED}
+        retry_code = record.get(RETRY_ON_RESUME)  # consumed by this drive
+        record = {key: value for key, value in record.items() if key != RETRY_ON_RESUME}
         record = {**record, "state": SessionState.RUNNING, "spec": spec}
         self._save(job_id, record)
-        run = self._run_recovering(job_id, bound, spec, retry_rate_limited)
+        run = self._run_recovering(job_id, bound, spec, retry_code)
         record = {**record, "run_id": run["id"]}
         record["gpu_by_step"] = job_usage(providers.work, run["id"])
         record["execution_by_step"] = job_execution(providers.work, run["id"])
@@ -2041,28 +2079,28 @@ class GearSessions:
         return record
 
     def _run_recovering(
-        self, job_id: str, bound: BoundRunner, spec: Mapping[str, Any], retry_rate_limited: bool = False
+        self, job_id: str, bound: BoundRunner, spec: Mapping[str, Any], retry_code: str | None = None
     ) -> dict[str, Any]:
         """``run_revision``, continuing a run that its host or its worker interrupted by itself: a step the
         gateway stopped while it ran (``UNCERTAIN``) re-attaches its Job in the same attempt; a step
         whose Job was lost with its worker (``RETRYABLE_JOB_CODES``) runs as a new attempt, at most
-        ``MAX_STEP_RECOVERIES`` attempts; with ``retry_rate_limited`` (its plan was resumed after its
-        VLM endpoint rate-limited a step: ``_resume``), that step runs as a new attempt, once. Any
-        other failure stays the run's (re-raised)."""
+        ``MAX_STEP_RECOVERIES`` attempts; with ``retry_code`` (its plan was resumed after a step failed
+        with that code: ``_resume``), that step runs as a new attempt, once. Any other failure stays the
+        run's (re-raised)."""
         for _ in range(MAX_RUN_RECOVERIES):
             try:
                 return run_revision(bound, spec)
             except (RecoveryRequired, KhaiError):
                 run_id = revision_run_id(bound, spec)
-                recovered = self._recover(job_id, bound.runner, run_id, retry_rate_limited)
-                retry_rate_limited = False  # a step rate-limited again fails the session again
+                recovered = self._recover(job_id, bound.runner, run_id, retry_code)
+                retry_code = None  # a step that fails so again fails the session again
                 if not recovered:
                     raise
         return run_revision(bound, spec)
 
-    def _recover(self, job_id: str, runner: Runner, run_id: str, retry_rate_limited: bool = False) -> bool:
-        """Re-arm the interrupted steps of a run that needs recovery (see ``_run_recovering``), and with
-        ``retry_rate_limited`` the steps its VLM endpoint rate-limited; whether any was."""
+    def _recover(self, job_id: str, runner: Runner, run_id: str, retry_code: str | None = None) -> bool:
+        """Re-arm the interrupted steps of a run that needs recovery (see ``_run_recovering``), and the
+        steps that failed with ``retry_code`` (``RETRIED_ON_RESUME``); whether any was."""
         run = runner.runs.get(run_id)
         if run["status"] != RunState.NEEDS_RECOVERY:
             return False
@@ -2079,13 +2117,9 @@ class GearSessions:
             ):
                 runner.retry_step(run_id, step)
                 recovered.append(f"{step}: attempt {state['attempt'] + 1}")
-            elif (
-                state["status"] == StepState.FAILED
-                and detail.get("error_code") == RATE_LIMITED
-                and retry_rate_limited
-            ):
+            elif state["status"] == StepState.FAILED and retry_code is not None and _failed_with(detail, retry_code):
                 runner.retry_step(run_id, step)
-                recovered.append(f"{step}: attempt {state['attempt'] + 1} after the VLM rate limit")
+                recovered.append(f"{step}: attempt {state['attempt'] + 1} after {retry_code}")
         if recovered:
             log_event(
                 _LOGGER, "gear.run_recovered", gear=self.part, job_id=job_id, run_id=run_id, steps=recovered

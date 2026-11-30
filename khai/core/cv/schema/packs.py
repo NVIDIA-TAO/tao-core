@@ -210,6 +210,9 @@ class ModelMetadata(Document):
     methods: Optional[dict[Module, Text]] = None  # the model's own method per module, over khai's defaults
     # the config paths a plan proposal shows the user; a request's model.config may change them
     shown_config: Optional[list[Text]] = None
+    # the config paths that change only how the work runs, never what is learned or measured (data loader
+    # workers): a binding's identity leaves them out, so changing one keeps a run and its results comparable
+    runtime_config: Optional[list[Text]] = None
 
     @model_validator(mode="after")
     def _no_repeats(self):
