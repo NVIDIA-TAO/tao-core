@@ -39,6 +39,13 @@ shown_config:
 - dataset.train.batch_size
 - dataset.augmentation
 - train.optim
+# Settings that change only how the work runs, never what is learned or measured: a run keeps its identity
+# (and its results stay comparable) when one of them changes.
+runtime_config:
+- dataset.train.num_workers
+- dataset.val.num_workers
+- evaluate.num_workers
+- inference.num_workers
 license: Apache-2.0; see the SigLIP2/PAS pack's LICENSE and NOTICE
 family: siglip2
 variants:

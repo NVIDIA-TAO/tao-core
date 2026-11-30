@@ -36,6 +36,8 @@ from khai.core.contracts.scope import ExchangeKey, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage, SessionState
 from khai.core.errors import (
     ConflictError,
+    ErrorCategory,
+    ErrorInfo,
     KhaiError,
     NotFoundError,
     ProviderError,
@@ -269,7 +271,10 @@ class ChatService:
 
         Called on the chat event loop. Per-checkpoint commits take the session lock;
         model/tool execution does not hold it. An unfinished prior invocation for
-        this plan is never automatically retried after interruption.
+        this plan is never automatically retried after interruption: one that left no
+        tool call pending (every effect it caused has its result recorded) is closed as
+        interrupted (``_closed_interrupted``) and this run starts afresh from the plan's
+        state; one with a pending call needs reconciliation (``agent_reconciliation_required``).
         """
         identity = (session_id, plan_id)
         if identity in self._supervising:
@@ -289,10 +294,21 @@ class ChatService:
                         and _report_plan_id(state) == plan_id
                         and not state.is_terminal
                     ):
-                        raise ConflictError(
-                            "agent_reconciliation_required",
-                            "The interrupted plan agent needs reconciliation before another attempt",
+                        if state.checkpoint.pending_calls:
+                            raise ConflictError(
+                                "agent_reconciliation_required",
+                                "The interrupted plan agent needs reconciliation before another attempt",
+                            )
+                        await self._commit(self._closed_interrupted(session, state))
+                        log_event(
+                            _LOGGER,
+                            "agent.interrupted_closed",
+                            session_id=session_id,
+                            plan_id=plan_id,
+                            invocation_id=state.key.invocation_id,
+                            phase=state.checkpoint.phase.value,
                         )
+                        session = await self._sessions.restore(session_id)
                 origin = await self._plan_origin(session, plan_id)
 
             async def checkpoint(snapshot: LoopCheckpoint) -> None:
@@ -316,6 +332,42 @@ class ChatService:
             self._supervising.discard(identity)
             if current_task is not None:
                 self._supervisor_tasks.discard(current_task)
+
+    def _closed_interrupted(self, session: SessionState, state: InvocationState) -> RuntimeCommit:
+        """``state``, an invocation interrupted with no tool call pending, ended with an
+        ``agent_interrupted`` error as its outcome: its history is kept as it is, and nothing it did is
+        repeated."""
+        outcome = ExchangeKey(session=state.key.session, exchange_id=f"{state.key.invocation_id}:outcome")
+        error = ErrorInfo(
+            code="agent_interrupted",
+            message="The run stopped (its gateway stopped) before it finished; a new run took over",
+            category=ErrorCategory.CANCELLED,
+        )
+        closed = replace(
+            state,
+            checkpoint=replace(
+                state.checkpoint,
+                phase=AgentPhase.COMPLETED,
+                state={**state.checkpoint.state, "failure": error.to_dict()},
+            ),
+            completion=CompletionRef(exchange=outcome),
+        )
+        answer = AgentExchange(
+            key=outcome,
+            sender=state.key,
+            recipient=state.parent,
+            reply_to=ExchangeKey(session=state.key.session, exchange_id=f"{state.key.invocation_id}:task"),
+            request_id=state.request_id,
+            task_id=state.task_id,
+            time=self._timestamp(),
+            error=error,
+        )
+        return RuntimeCommit(
+            commit_id=f"{state.key.invocation_id}:interrupted",
+            session=session,
+            invocations=(closed,),
+            exchanges=(answer,),
+        )
 
     async def _persist_checkpoint(
         self, snapshot: LoopCheckpoint, session_key: SessionKey, root_key: InvocationKey

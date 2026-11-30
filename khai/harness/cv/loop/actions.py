@@ -227,11 +227,20 @@ ACTIONS: dict[str, Action] = {
     ),
     "plan-resume": Action(
         "Resume a failed plan: one whose worker failed the preflight check, once the user fixed the"
-        " worker, or one whose gap analysis the VLM endpoint rate-limited (it also resumes by itself"
-        " at its resume_at). The same plan continues where it stopped, its worker checked again first.",
+        " worker; one whose Job its host killed (most often out of memory), once it has the memory; or"
+        " one whose gap analysis the VLM endpoint rate-limited (it also resumes by itself at its"
+        " resume_at). The same plan continues where it stopped, its worker checked again first.",
         (
             PLAN,
             IDEMPOTENCY_KEY,
+            Param(
+                "runtime_config",
+                "New values for settings that change only how the work runs, nested as in the model's"
+                " config (the teacher's runtime_config, e.g. {\"dataset\": {\"train\": {\"num_workers\": 4}}}"
+                " after a Job was killed for memory); the steps still to run use them",
+                Kind.JSON,
+                required=False,
+            ),
             Param(
                 "automatic",
                 "The plan scheduler's own resume of a plan waiting for it (true)",
@@ -240,7 +249,7 @@ ACTIONS: dict[str, Action] = {
             ),
         ),
         lambda service, v: service.resume_plan(
-            v["idempotency_key"], v["plan_id"], v.get("automatic") in (True, "true")
+            v["idempotency_key"], v["plan_id"], v.get("automatic") in (True, "true"), v.get("runtime_config")
         ),
         True,
     ),

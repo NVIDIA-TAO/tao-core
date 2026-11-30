@@ -585,6 +585,9 @@ class ErrorCode(Name):
     INVALID_SETTINGS = "invalid_settings"
     INVALID_SPACE = "invalid_space"
     INVALID_WORKFLOW = "invalid_workflow"
+    # A step's Job the worker's host killed (SIGKILL, exit code 137: most often out of host memory): the plan
+    # fails, and the step runs again as a new attempt once the user resumes it.
+    JOB_KILLED = "job_killed"
     MISSING_DATASETS = "missing_datasets"
     MISSING_DEPLOYMENT = "missing_deployment"
     MODEL_SOURCE_MISSING = "model_source_missing"  # a model needs files no catalog source provides
