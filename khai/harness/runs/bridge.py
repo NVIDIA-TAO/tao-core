@@ -73,6 +73,15 @@ class ProgressPort(Protocol):
         run steps), or None."""
 
 
+@runtime_checkable
+class RuntimeConfigPort(Protocol):
+    """A gear backend whose saved session can take new runtime settings (``cv/gear_session.py``)."""
+
+    def change_runtime_config(self, job_id: str, config: Mapping[str, Any]) -> None:
+        """Merge ``config`` (settings that change only how the work runs) into the session's model
+        configuration, for the steps still to run, and record the change."""
+
+
 _FINAL_STEP_STATUS = {
     JobState.SUCCEEDED: StepStatus.SUCCEEDED,
     JobState.FAILED: StepStatus.FAILED,
@@ -203,6 +212,17 @@ class StageRunner:
             f"No job of the stage is parked on a decision of {step}",
             {"step": step},
         )
+
+    def change_runtime_config(self, stage: Stage, config: Mapping[str, Any]) -> list[str]:
+        """Give each job of the stage whose backend takes runtime settings ``config``
+        (``RuntimeConfigPort``); the ids of the jobs that took it."""
+        changed = []
+        for record, _ in self._pairs(stage):
+            backend = self._backend(record)
+            if record.job is not None and isinstance(backend, RuntimeConfigPort):
+                backend.change_runtime_config(record.job_id, config)
+                changed.append(record.job_id)
+        return changed
 
     def reports(self, stage: Stage) -> list[StepReport]:
         """Every step of the stage, as the report extractor reads it."""

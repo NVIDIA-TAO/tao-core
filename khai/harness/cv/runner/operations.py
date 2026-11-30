@@ -46,6 +46,7 @@ import hashlib
 import json
 import logging
 import re
+import signal
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -81,6 +82,8 @@ JOB_ID_DIGITS = 32  # hex digits of the key that name a Job
 # restarted, so a new attempt of its step may run it again (the gear session's recovery)
 JOB_LOST = "job_execution_uncertain"  # a restarted worker's Job whose execution outcome is unknown
 RETRYABLE_JOB_CODES = frozenset({JOB_LOST})
+JOB_KILLED = ErrorCode.JOB_KILLED.value  # a Job its host killed (out of memory): the plan fails, resumable
+KILLED_EXIT = 128 + signal.SIGKILL  # the exit code of a process killed by SIGKILL (the kernel's OOM killer)
 
 # A failed Job's error ends with the last lines of its output (its traceback), bounded.
 LOG_TAIL_LINES = 12
@@ -212,6 +215,13 @@ class Outcome:
         if name not in self.files:
             raise failure(f"The {self.result['operation']} Job published no result document")
         return cache.read_json(self.files[name])
+
+
+def killed_job(error_code: str | None, error: str | None) -> bool:
+    """Whether a step's error is a Job its host killed: ``job_killed``, or, as recorded before that code
+    existed, ``op_failed`` with the killed exit code (``KILLED_EXIT``) in its error."""
+    legacy = error_code == ErrorCode.OP_FAILED.value and f"(exit code {KILLED_EXIT})" in (error or "")
+    return error_code == JOB_KILLED or legacy
 
 
 def job_id(request: Mapping[str, Any]) -> str:
@@ -552,6 +562,15 @@ class OperationClient:
                     message=f"Job {job_id(request)} {status.state.value}: {status.error}",
                     category=ErrorCategory.PROVIDER,
                     retryable=True,
+                )
+            )
+        if status.error_code == JOB_KILLED:  # not its work's failure: the step runs again on resume
+            return OperationFailed(
+                ErrorInfo(
+                    code=JOB_KILLED,
+                    message=f"Job {job_id(request)} {status.state.value}: {status.error}",
+                    category=ErrorCategory.PROVIDER,
+                    details={"remediation": "Free memory on the worker's host, then resume the plan"},
                 )
             )
         result = self.compute.outputs(request) / RESULT_FILE

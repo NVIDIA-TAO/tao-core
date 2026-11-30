@@ -60,6 +60,7 @@ def _plan(rounds, status="exhausted", value=0.62, met=False, used=1.2, card=True
     return {
         "plan_id": "plan-1",
         "status": status,
+        "resumable": status == "failed",
         "reason": "the model's own words",
         "generated_at": "2026-11-18T00:00:00Z",
         "data": DATA,

@@ -82,7 +82,8 @@ VOCABULARY = {
 
 def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     """The run record of ``plan``: a mapping the loop service assembles from its store, with
-    ``plan_id``, ``status``, ``reason`` (the plan supervisor's words), ``generated_at``, ``data``
+    ``plan_id``, ``status``, ``resumable`` (whether ``resume_plan`` takes it), ``reason`` (the plan
+    supervisor's words), ``generated_at``, ``data``
     (the request's datasets by role), ``kpi`` (``metric``, ``target``, ``direction``, judged ``value``,
     ``met``), ``budget`` (``gpu_hours``, ``gpu_hours_used``, ``max_teachers``, ``teachers_used``),
     ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``), ``delivered``
@@ -174,8 +175,8 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             ),
         },
         "resume": {
-            "possible": plan["status"] == "failed",
-            "how": f"ask KHAI to resume {plan['plan_id']}" if plan["status"] == "failed" else None,
+            "possible": plan["resumable"],
+            "how": f"ask KHAI to resume {plan['plan_id']}" if plan["resumable"] else None,
         },
         "provenance": {
             "decision_provenance": plan.get("decision_provenance", summarize([])),

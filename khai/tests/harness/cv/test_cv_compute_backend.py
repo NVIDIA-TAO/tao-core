@@ -700,15 +700,20 @@ class LostJobTests(ComputeBackendTestCase):
         self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_execution_uncertain"))
         self.assertEqual(since.stat().st_mtime, first_seen)  # asking again does not restart the wait
 
-    def test_a_job_whose_container_died_is_lost_but_a_job_that_failed_in_a_live_container_is_its_failure(self):
+    def test_a_job_whose_container_died_is_lost_but_one_killed_in_a_live_container_is_killed(self):
         """The worker reports a Job whose container exited (a reboot, a killed container) failed, with
-        its Project stopped ``container_failed``: lost. Killed inside a live container (an OOM kill of
-        the work itself) it is the Job's own failure."""
+        its Project stopped ``container_failed``: lost. Killed inside a live container (exit code 137:
+        the host's OOM killer took the work itself) it is ``job_killed``, not its work's failure; any
+        other exit code is the Job's own failure."""
         self.controller.hold = True
         self.site.submit(request())
         (job,) = self.controller.jobs.values()
-        job.state, job.exit_code, job.error = failed("operation_failed", 137)
+        job.state, job.exit_code, job.error = failed("operation_failed", 1)
         self.assertEqual(self.site.status(request()).error_code, None)
+        job.state, job.exit_code, job.error = failed("operation_failed", 137)
+        status = self.site.status(request())
+        self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_killed"))
+        self.assertIn("most likely out of memory", status.error)
         (project,) = self.controller.projects.values()
         project.state, project.stop_reason = ProjectState.FAILED, "container_failed"
         status = self.site.status(request())

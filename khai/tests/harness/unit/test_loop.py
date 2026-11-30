@@ -37,7 +37,7 @@ from khai.core.errors import (
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.execution.fake import ScriptedExecution
 from khai.harness.cv.execution.model_gear import UNAVAILABLE_REASON, UnavailableModelGear
-from khai.harness.cv.loop.records import DEFAULT_OWNER, Stage, StageStatus
+from khai.harness.cv.loop.records import DEFAULT_OWNER, LoopStatus, Stage, StageStatus
 from khai.harness.cv.loop.service import (
     DECISION_OVERDUE_SECONDS,
     LEASE_SECONDS,
@@ -485,10 +485,10 @@ class _PreflightFails(ScriptedExecution):
     meanwhile fails with that code. As a gear session does, a Job its check failed resumes when it is
     submitted again (its plan was resumed): checked again, it fails again or runs as scripted."""
 
-    def __init__(self, code="worker_preflight_failed"):
+    def __init__(self, code="worker_preflight_failed", error=REPORT):
         super().__init__(SCENARIO, TASK_PROFILES)
-        self.code, self.fixed = code, False
-        self.failed, self.resumed = set(), []
+        self.code, self.error, self.fixed = code, error, False
+        self.failed, self.resumed, self.runtime_changes = set(), [], []
 
     def submit(self, job_id, job):
         if job_id in self.failed:
@@ -500,15 +500,18 @@ class _PreflightFails(ScriptedExecution):
         if not self.fixed:
             self.failed.add(job_id)
 
+    def change_runtime_config(self, job_id, config):
+        self.runtime_changes.append((job_id, config))
+
     def status(self, job_id):
         if job_id in self.failed:
-            return JobStatus(JobState.FAILED, REPORT, 0.0, self.code)
+            return JobStatus(JobState.FAILED, self.error, 0.0, self.code)
         return super().status(job_id)
 
 
-def _failed_plan(tmp_path, code="worker_preflight_failed"):
+def _failed_plan(tmp_path, code="worker_preflight_failed", error=REPORT):
     harness = Harness(tmp_path)
-    harness.reopen(_PreflightFails(code))
+    harness.reopen(_PreflightFails(code, error))
     plan_id = harness.create()
     harness.service.reported(plan_id, "submitted")
     return harness, plan_id, harness.reconcile_until_decision(plan_id)
@@ -607,6 +610,95 @@ def test_only_a_failed_plan_resumes(tmp_path):
 def test_a_job_failing_with_another_code_waits_for_the_plan_supervisor(tmp_path):
     _, _, status = _failed_plan(tmp_path, code="op_failed")
     assert (status["status"], status["next"]) == ("awaiting_decision", "decide")
+
+
+def test_a_job_its_host_killed_fails_the_plan_without_a_decision_and_resumes_where_it_stopped(tmp_path):
+    """Exit code 137 (most often out of host memory) is not the teacher's failure: the plan fails with
+    what to do instead of waiting for the plan supervisor (who would count the teacher as tried), does
+    not resume by itself, and once resumed runs the same step again where it stopped."""
+    harness, plan_id, status = _failed_plan(tmp_path, code="job_killed")
+    assert (status["status"], status["next"]) == ("failed", "done")
+    assert status["reason"] == f"{REPORT}; free memory on the worker's host, then ask KHAI to resume the plan"
+    queue = harness.service.queue()
+    assert (queue["executing"], queue["resuming"]) == ([], [])
+    (ended,) = queue["to_report"]
+    assert ended["text"].startswith(f"Plan {plan_id} has failed: the host of its worker killed one of its Jobs")
+    harness.service.reported(plan_id, "ended")
+    harness.execution.fixed = True
+
+    assert harness.service.resume_plan("resume-1", plan_id)["status"] == "running"
+
+    status = harness.reconcile_until_decision(plan_id)
+    assert (status["status"], _stage(status, 1, "data")["status"]) == ("awaiting_decision", "succeeded")
+    assert harness.execution.resumed == ["plan-1.1.data.baseline"]  # the same Job, not a new one
+
+
+KILLED_BEFORE_JOB_KILLED = (
+    "Job j failed: operation_failed: Container operation returned a nonzero exit code (exit code 137)"
+)
+
+
+def test_a_plan_a_killed_job_ended_exhausted_before_job_killed_existed_resumes(tmp_path):
+    """A killed Job recorded as ``op_failed`` with exit code 137 went to the plan supervisor, which
+    ended the plan ``exhausted`` (its teacher counted as tried): that plan resumes like a failed one,
+    the killed step runs again, and its record says it can resume."""
+    harness, plan_id, status = _failed_plan(tmp_path, code="op_failed", error=KILLED_BEFORE_JOB_KILLED)
+    assert status["status"] == "failed"  # a killed Job now fails the plan at once
+    harness.service.reported(plan_id, "ended")
+    with harness.service._store.transaction():  # as the plan supervisor decided before job_killed
+        plan = harness.service._store.plan(plan_id)
+        harness.service._store.update_plan(replace(plan, status=LoopStatus.EXHAUSTED, reason="teacher tried"))
+    harness.service._write_record(harness.service._store.plan(plan_id))
+    record = json.loads((harness.root / "work" / plan_id / "delivery" / "report.json").read_text())
+    assert record["resume"]["possible"] is True
+    harness.execution.fixed = True
+
+    assert harness.service.resume_plan("resume-1", plan_id)["status"] == "running"
+
+    status = harness.reconcile_until_decision(plan_id)
+    assert (status["status"], _stage(status, 1, "data")["status"]) == ("awaiting_decision", "succeeded")
+    assert harness.execution.resumed == ["plan-1.1.data.baseline"]
+
+
+def test_an_exhausted_plan_no_killed_job_ended_does_not_resume(tmp_path):
+    harness, plan_id, _ = _failed_plan(tmp_path, code="op_failed")
+    with harness.service._store.transaction():
+        plan = harness.service._store.plan(plan_id)
+        harness.service._store.update_plan(replace(plan, status=LoopStatus.EXHAUSTED, reason="teacher tried"))
+    with pytest.raises(ConflictError) as refused:
+        harness.service.resume_plan("resume-1", plan_id)
+    assert (refused.value.code, refused.value.info.details["status"]) == ("plan_not_failed", "exhausted")
+
+
+WORKERS = {"dataset": {"train": {"num_workers": 4}}}
+
+
+def _teacher_manifest(harness, plan_id):
+    model = harness.service._attempt(plan_id, 1).model_id
+    return harness.service._context.host(model).binding.spec.manifest
+
+
+def test_a_killed_plan_resumes_with_fewer_loader_workers_its_teacher_names_runtime_config(tmp_path, monkeypatch):
+    """A runtime setting changes on resume: its gear session gets it for the steps still to run, and
+    the plan's reason says so."""
+    harness, plan_id, _ = _failed_plan(tmp_path, code="job_killed")
+    monkeypatch.setitem(_teacher_manifest(harness, plan_id), "runtime_config", ["dataset.train.num_workers"])
+    harness.execution.fixed = True
+
+    harness.service.resume_plan("resume-1", plan_id, runtime_config=WORKERS)
+
+    assert harness.execution.runtime_changes == [("plan-1.1.data.baseline", WORKERS)]
+    assert harness.service.status(plan_id)["reason"].endswith(", with dataset.train.num_workers 4")
+
+
+def test_a_setting_that_can_change_results_does_not_change_on_resume(tmp_path, monkeypatch):
+    """Anything but the teacher's runtime_config is refused, naming it, and the plan stays failed."""
+    harness, plan_id, _ = _failed_plan(tmp_path, code="job_killed")
+    monkeypatch.setitem(_teacher_manifest(harness, plan_id), "runtime_config", ["dataset.train.num_workers"])
+    with pytest.raises(ValidationError) as refused:
+        harness.service.resume_plan("resume-1", plan_id, runtime_config={"train": {"lr": 0.1}, **WORKERS})
+    assert (refused.value.code, list(refused.value.info.details["settings"])) == ("not_runtime_config", ["train.lr"])
+    assert (harness.execution.runtime_changes, harness.service.status(plan_id)["status"]) == ([], "failed")
 
 
 def _rate_limited_plan(tmp_path):

@@ -107,7 +107,7 @@ from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
 from khai.harness.cv.runner.mining import mining_method
-from khai.harness.cv.runner.operations import loggable, mask_secrets
+from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
@@ -202,6 +202,13 @@ REPORT_TEXTS = {
         " and nothing more runs. The raw error says what to fix on the worker; once it is fixed, the"
         " user can resume the plan, which continues where it stopped."
     ),
+    # The end of a plan its host killed a step's Job of (most often out of memory).
+    "killed": (
+        "Plan {plan_id} has failed: the host of its worker killed one of its Jobs (exit code 137, most"
+        " often out of memory), so the plan stopped and nothing more runs; no teacher is counted as"
+        " tried. The raw error names the step; once the host has the memory, the user can resume the"
+        " plan, which runs that step again and continues where it stopped."
+    ),
     "handled": (
         "The plan supervisor handled the user's command to {kind} plan {plan_id}. Its report:\n\n{report}"
     ),
@@ -223,7 +230,9 @@ REPORT_TEXTS = {
 PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value  # a step's error code that fails its plan
 # A step's error code that fails its plan until the plan scheduler resumes it by itself.
 RATE_LIMITED = ErrorCode.VLM_RATE_LIMITED.value
-RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED)  # the failed steps resume_plan runs again
+# A step's error code that fails its plan until the user resumes it: its Job's host killed it (out of memory).
+JOB_KILLED = ErrorCode.JOB_KILLED.value
+RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED)  # the failed steps resume_plan runs again
 RATE_LIMIT_RESUME_SECONDS = 600.0
 MAX_AUTO_RESUMES = 3
 # How long a plan may wait for the plan supervisor's decision after a stage ended before the user is
@@ -1032,21 +1041,38 @@ class CvService:
         call = WriteCall(idempotency_key, "answer_decision", {"plan_id": plan_id, "decision": decision})
         return self._once(call, lambda: self._answer_decision(plan_id, decision))
 
-    def resume_plan(self, idempotency_key: str, plan_id: str, automatic: bool = False) -> dict[str, Any]:
+    def resume_plan(
+        self,
+        idempotency_key: str,
+        plan_id: str,
+        automatic: bool = False,
+        runtime_config: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Resume a plan that failed because its worker failed the preflight check, once the user fixed
-        the worker, or because the VLM endpoint of its gap analysis rate-limited it: the same plan (its
-        revision, the proposal the user approved) runs again from where it stopped. Its failed stage
-        runs again, and its step is submitted again by the next reconcile: the gear session continues
-        its saved state, checking the worker again first, and runs its rate-limited step again. The
+        the worker, because its host killed a step's Job, once the host has the memory, or because the
+        VLM endpoint of its gap analysis rate-limited it: the same plan (its revision, the proposal the
+        user approved) runs again from where it stopped. Its failed stage runs again, and its step is
+        submitted again by the next reconcile: the gear session continues its saved state, checking the
+        worker again first, and runs its killed or rate-limited step again as a new attempt. The
         plan's lease is released for the plan executor, and the time it spent failed is not counted
         against its wall-clock budget. ``automatic``: the plan scheduler's resume of a plan waiting
         for it (``queue``'s ``resuming``), counted against ``max_auto_resumes``; a resume by the user
-        starts that count again. ``plan_not_failed`` for a plan that did not fail, ``plan_replaced``
+        starts that count again. ``runtime_config``: new values for settings that change only how the
+        work runs (the teacher's ``runtime_config``, e.g. fewer data-loader workers after a Job was
+        killed for memory), applied to the steps still to run and recorded with the gear session;
+        ``not_runtime_config`` names any other setting. ``plan_not_failed`` for a plan that did not
+        fail, ``plan_replaced``
         for one that was replaced, ``no_automatic_resume`` for an automatic resume of a plan that
         waits for none."""
-        arguments = {"plan_id": plan_id, **({"automatic": True} if automatic else {})}
+        arguments = {
+            "plan_id": plan_id,
+            **({"automatic": True} if automatic else {}),
+            **({"runtime_config": dict(runtime_config)} if runtime_config else {}),
+        }
         call = WriteCall(idempotency_key, "resume_plan", arguments)
-        return self._once(call, lambda: self._resume_plan(self._owned_plan(plan_id), automatic))
+        return self._once(
+            call, lambda: self._resume_plan(self._owned_plan(plan_id), automatic, runtime_config or {})
+        )
 
     def stop(self, idempotency_key: str, plan_id: str, reason: str) -> dict[str, Any]:
         """Stop the loop; a running stage is cancelled by the next reconciles."""
@@ -1335,10 +1361,12 @@ class CvService:
 
     def _failed_report(self, plan: Plan) -> dict[str, Any]:
         """The ``ended`` item of a failed plan: its worker failed the preflight check (``failed``),
-        or its gap analysis was rate-limited and it resumes by itself (``rate_limited``) or no
-        more (``rate_limited_final``)."""
+        its host killed a step's Job (``killed``), or its gap analysis was rate-limited and it resumes
+        by itself (``rate_limited``) or no more (``rate_limited_final``)."""
         stages = self._store.stages(plan.plan_id)
         most = self._ports.max_auto_resumes
+        if stages and _killed_failure(self._store.steps(stages[-1])) is not None:
+            return self._report(plan, "ended", text="killed")
         if not stages or _rate_limited_failure(self._store.steps(stages[-1])) is None:
             return self._report(plan, "ended", text="failed")
         if plan.auto_resume_at is None:
@@ -1620,6 +1648,7 @@ class CvService:
         return {
             "plan_id": plan.plan_id,
             "status": plan.status.value,
+            "resumable": plan.status is LoopStatus.FAILED or self._ended_by_killed_job(plan),
             "reason": plan.reason,
             "generated_at": _timestamp(self._ports.clock()),
             "data": plan.spec["source_task"]["data"],
@@ -1701,11 +1730,37 @@ class CvService:
         stage = self._stage(plan_id, candidate["attempt"], Gear(candidate["stage"]))
         return (stage.judgment or {}).get("targets", {})
 
-    def _resume_plan(self, plan: Plan, automatic: bool = False) -> dict[str, Any]:
-        if plan.status is not LoopStatus.FAILED:
+    def _change_runtime_config(self, stage: Stage, config: Mapping[str, Any]) -> None:
+        """Give the stage's gear session ``config``: only settings its teacher names ``runtime_config``
+        (they change how the work runs, not what it learns or measures), else ``not_runtime_config``."""
+        attempt = self._attempt(stage.plan_id, stage.attempt)
+        manifest = self._context.host(attempt.model_id).binding.spec.manifest
+        allowed = sorted(manifest.get("runtime_config") or ())
+        others = sorted(path for path, _ in _settings(config) if path not in allowed)
+        if others:
+            raise ValidationError(
+                "not_runtime_config",
+                f"Only settings that change how the work runs change on resume"
+                f" ({', '.join(allowed) or f'{attempt.model_id} names none'}); not {', '.join(others)}",
+                {"settings": others, "allowed": allowed},
+            )
+        self._runner.change_runtime_config(stage, config)
+
+    def _ended_by_killed_job(self, plan: Plan) -> bool:
+        """Whether ``plan`` ended ``exhausted`` because its last stage's Job was killed (``killed_job``):
+        a plan that ended so before a killed Job failed its plan instead, and that resumes like one."""
+        stages = self._store.stages(plan.plan_id)
+        killed = bool(stages) and _killed_failure(self._store.steps(stages[-1])) is not None
+        return plan.status is LoopStatus.EXHAUSTED and killed
+
+    def _resume_plan(
+        self, plan: Plan, automatic: bool = False, runtime_config: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        if plan.status is not LoopStatus.FAILED and not self._ended_by_killed_job(plan):
             raise ConflictError(
                 "plan_not_failed",
-                f"Plan {plan.plan_id} is {plan.status.value}: only a failed plan resumes",
+                f"Plan {plan.plan_id} is {plan.status.value}: only a failed plan, or one a killed Job"
+                " ended, resumes",
                 {"status": plan.status.value},
             )
         replaced_by = self._store.replaced_by(plan.plan_id)
@@ -1723,9 +1778,14 @@ class CvService:
             )
         now = self._ports.clock()
         stage = self._store.stages(plan.plan_id)[-1]
+        if runtime_config:
+            self._change_runtime_config(stage, runtime_config)
         rate_limited = _rate_limited_failure(self._store.steps(stage)) is not None
+        killed = _killed_failure(self._store.steps(stage)) is not None
         for step in self._store.steps(stage):
-            if step.status is StepStatus.FAILED and step.error_code in RESUMABLE_CODES:
+            if step.status is StepStatus.FAILED and (
+                step.error_code in RESUMABLE_CODES or killed_job(step.error_code, step.error)
+            ):
                 self._store.update_step(
                     replace(step, status=StepStatus.PENDING, error=None, error_code=None, error_details=None)
                 )
@@ -1741,9 +1801,16 @@ class CvService:
             )
         )
         failed_for = now - (stage.ended_at if stage.ended_at is not None else now)
-        what = "runs its rate-limited gap analysis again" if rate_limited else "checks its worker again"
+        what = (
+            "runs its rate-limited gap analysis again"
+            if rate_limited
+            else "runs its killed step again" if killed else "checks its worker again"
+        )
         by = f"by itself ({plan.auto_resumes + 1} of {self._ports.max_auto_resumes})" if automatic else ""
         reason = f"resumed{' ' + by if by else ''}: attempt {stage.attempt} {stage.gear.value} gear {what}"
+        if runtime_config:
+            settings = ", ".join(f"{path} {value}" for path, value in _settings(runtime_config))
+            reason += f", with {settings}"
         plan = replace(
             plan,
             status=LoopStatus.RUNNING,
@@ -1767,6 +1834,7 @@ class CvService:
             automatic=automatic,
             rate_limited=rate_limited,
             auto_resumes=plan.auto_resumes,
+            runtime_config=dict(runtime_config) if runtime_config else None,
         )
         return {
             "plan_id": plan.plan_id,
@@ -1834,15 +1902,18 @@ class CvService:
     def _end_stage(self, plan: Plan, stage: Stage, budget_reason: str | None) -> None:
         """Record the ended stage's outcome; the plan then waits for the plan supervisor's decision,
         unless it was stopping (``stopped``), the stage's worker failed its preflight check
-        (``failed``, the check's report as its reason: nothing is decided, the plan cannot run) or
-        its gap analysis was rate-limited (``failed`` with the step's error as its reason, and an
-        automatic resume ``rate_limit_resume_seconds`` later while ``max_auto_resumes`` allows)."""
+        (``failed``, the check's report as its reason: nothing is decided, the plan cannot run), its
+        host killed a step's Job (``failed`` with the step's error as its reason: no teacher is counted
+        as tried, and the user resumes it once the host has the memory) or its gap analysis was
+        rate-limited (``failed`` with the step's error as its reason, and an automatic resume
+        ``rate_limit_resume_seconds`` later while ``max_auto_resumes`` allows)."""
         attempt = self._attempt(plan.plan_id, stage.attempt)
         outcome = extract(
             self._runner.reports(stage), targets(attempt.gears), self._context.defaults["limits"]
         )
         outcome["gpu_hours_used"] = self._store.gpu_seconds(plan.plan_id, attempt.number) / SECONDS_PER_HOUR
         preflight = _preflight_failure(self._store.steps(stage))
+        killed = _killed_failure(self._store.steps(stage))
         rate_limited = _rate_limited_failure(self._store.steps(stage))
         now = self._ports.clock()
         with self._store.transaction():
@@ -1851,6 +1922,8 @@ class CvService:
                 self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
             elif preflight is not None:
                 self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=preflight))
+            elif killed is not None:
+                self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=killed))
             elif rate_limited is not None:
                 resumes = plan.auto_resumes < self._ports.max_auto_resumes
                 resume_at = now + self._ports.rate_limit_resume_seconds if resumes else None
@@ -2446,6 +2519,25 @@ def _rate_limited_failure(steps: list[StepRecord]) -> str | None:
     for step in steps:
         if step.status is StepStatus.FAILED and step.error_code == RATE_LIMITED:
             return step.error or "the VLM endpoint of the gap analysis rate-limited it (HTTP 429)"
+    return None
+
+
+def _settings(config: Mapping[str, Any], prefix: str = "") -> list[tuple[str, Any]]:
+    """Each setting of a nested ``config`` as (its dotted path, its value)."""
+    found = []
+    for key, value in config.items():
+        path = f"{prefix}{key}"
+        found.extend(_settings(value, f"{path}.") if isinstance(value, Mapping) else [(path, value)])
+    return found
+
+
+def _killed_failure(steps: list[StepRecord]) -> str | None:
+    """The error of a step failed with ``job_killed`` (its Job's host killed it, most often out of
+    memory) and what to do, or None."""
+    for step in steps:
+        if step.status is StepStatus.FAILED and killed_job(step.error_code, step.error):
+            error = step.error or "its Job's host killed it"
+            return f"{error}; free memory on the worker's host, then ask KHAI to resume the plan"
     return None
 
 
