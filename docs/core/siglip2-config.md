@@ -38,10 +38,12 @@ The worker composes its manifest from catalog metadata and `model_recipe(model_i
 Model snapshots, checkpoints and data paths remain `null` until staged by the
 caller. Successful schema validation does not establish readiness to execute.
 
-The PAS default is `loss_type: siglip` with
-`siglip_loss_mask_mode: attribute_plus_accessory_match_ignore`, full fine-tuning
-(`peft.enabled: false`), learning rates 1e-6 (vision) and 1e-7 (text), weight decay
-1e-4 and the SigLIP2 augmentation defaults: TAO's PAS training settings. Its data settings
+The PAS default is its `lora` preset (`presets/lora.yaml`), AS's TAO recipe: `loss_type: siglip` with
+`siglip_loss_mask_mode: attribute_plus_accessory_match_positive`, LoRA rank 64 / alpha 128 on both
+towers, learning rates 9.14e-6 (vision) and 2.91e-5 (text), weight decay 2.25e-3, fp16, batch 64 with
+8 accumulation steps and no image augmentation (`dataset.augmentation.enabled: false`). The
+`full_finetune` preset keeps TAO's full fine-tuning (`match_ignore`, learning rates 1e-6 / 1e-7, weight
+decay 1e-4, augmentation on). Its data settings
 require aligned attribute/accessory metadata. Ignore-mask and ordinary paired
 modes are also represented by the schema. PA-loss fields are unresolved
 placeholders set to `null`; active PA loss is not supported.

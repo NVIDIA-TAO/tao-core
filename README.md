@@ -205,8 +205,8 @@ the worker never holds S3 credentials).
    entry names (`shown_config`, e.g. siglip2-pas's augmentation, batch size and optimizer). You can
    change any of them before approving: a method or its VLM model or endpoint goes in the request's
    `methods`, a setting in `model.config` (checked against the model's schema). A model's named
-   presets set how it trains, for siglip2-pas `full_finetune` (TAO's full fine-tuning, the default) and
-   `lora` (TAO's LoRA training). The proposal always names the plan's preset (`model_preset`): the
+   presets set how it trains, for siglip2-pas `lora` (AS's TAO LoRA recipe, the default) and
+   `full_finetune` (TAO's full fine-tuning). The proposal always names the plan's preset (`model_preset`): the
    one you asked for (`model.preset`) or the model's default; your own `model.config` settings win
    over it.
 2. You approve it. Intake creates exactly that plan, and the plan scheduler queues and starts it.
