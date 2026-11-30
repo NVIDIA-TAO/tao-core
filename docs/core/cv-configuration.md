@@ -37,7 +37,7 @@ src/khai.core/cv/
       loader.py              # recipe/default/override resolution over declared packages
       siglip2/               # SigLIP2 sections, catalog.yaml, experiment.yaml (not enabled)
       siglip2_pas/           # the built-in model: catalog.yaml, default_config.py, experiment.yaml,
-                             # presets/ (how it trains: full_finetune.yaml, the default, and lora.yaml)
+                             # presets/ (how it trains: lora.yaml, the default, and full_finetune.yaml)
   workflows/
     __init__.py              # package marker only
     steps.py                 # step types, options and inputs/outputs
@@ -66,11 +66,12 @@ configuration is that preset's settings with the request's `model.config` over t
 the user gives still wins, and the plan keeps it as the teacher's `data_gear.config`. The proposal
 names the preset (`model_preset`).
 
-siglip2-pas has two presets, which set how it trains: `full_finetune` (the default), TAO's SigLIP2 PAS full
-fine-tuning, and `lora`, TAO's SigLIP2 PAS LoRA training (LoRA adapters with rank 64 and alpha 128 on
-the attention projections of the last 24 blocks of both towers, TAO's LoRA learning rates and
-weight decay without warm-up, fp16 with gradient clipping at 1.0, and metadata-compatible pairs
-promoted to positives). Adding a preset is one file in `presets/` with the same settings.
+siglip2-pas has two presets, which set how it trains: `lora` (the default), AS's TAO SigLIP2 PAS LoRA
+recipe (LoRA adapters with rank 64 and alpha 128 on the attention projections of the last 24 blocks
+of both towers, TAO's LoRA learning rates and weight decay without warm-up, fp16 with gradient
+clipping at 1.0, metadata-compatible pairs promoted to positives, batch 64 with 8 accumulation steps
+for TAO's 512 samples per step on one GPU, 5 epochs and no image augmentation), and `full_finetune`,
+TAO's SigLIP2 PAS full fine-tuning (batch 16, 10 epochs, image augmentation on). Adding a preset is one file in `presets/` with the same settings.
 
 ## Catalog metadata
 
