@@ -4,6 +4,7 @@
 """The plan runtime the factory composes: the plan supervisor and the gear agent; and the start line
 that says where the gateway keeps its state."""
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -12,12 +13,103 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import httpx
+import pytest
 from apps_support import make_config
-from khai.harness.agents.agent_tasks import DefaultAnswers
+from khai.harness.agents.agent_tasks import AgentTask, AnsweredBy, DefaultAnswers
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 
-from khai.apps.bootstrap.factory import _Agents, _log_paths, _plan_runtime
+from khai.harness.context.retrieval import RetrievalPorts
+from khai.harness.tools.registry import ToolContext
+
+from khai.apps.bootstrap.factory import _Agents, _AgentSettings, _build_agents, _log_paths, _plan_runtime
 from khai.apps.config.cv import BUILTIN_CV_CONFIG, PlanRuntimeSettings
+from khai.apps.config.llm import DeftModelSettings, LLMSettings
+
+
+@pytest.mark.parametrize(("keyed", "same_url"), [(False, False), (True, False), (True, True)])
+def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path, monkeypatch, keyed, same_url):
+    chat_url = "https://chat.example/v1"
+    profile = DeftModelSettings(
+        model="vision", base_url=chat_url if same_url else "https://deft.example/v1", api_key_set=keyed,
+    )
+    llm = LLMSettings(
+        model_name="chat", base_url=chat_url, max_context_tokens=8192, max_output_tokens=512, deft=profile,
+    )
+    monkeypatch.setenv("KHAI_LLM_API_KEY", "chat-key")
+    monkeypatch.setenv("KHAI_DEFT_API_KEY", "vision-key" if keyed else "")
+    requests = []
+
+    def reply(request):
+        body = json.loads(request.content)
+        requests.append((str(request.url), request.headers.get("Authorization"), body))
+        if request.url.path.endswith("/chat/completions"):
+            message = {"role": "assistant", "content": "ready"}
+            if len(requests) == 1:
+                message["tool_calls"] = [{"type": "function", "id": "cv1", "function": {
+                    "name": "cv_agent", "arguments": json.dumps({"instruction": "propose", "intent": "check"}),
+                }}]
+            reason = "tool_calls" if "tool_calls" in message else "stop"
+            return httpx.Response(200, json={"choices": [{"message": message, "finish_reason": reason}]})
+        if "tools" in body:
+            assert all(tool["strict"] is False for tool in body["tools"])
+            tools = [tool["name"] for tool in body["tools"]]
+            if not any(item.get("type") == "function_call_output" for item in body["input"]):
+                return httpx.Response(200, json={"status": "completed", "output": [{
+                    "type": "function_call", "name": tools[0], "arguments": "{}", "call_id": "call1",
+                }]})
+            calls = [item for item in body["input"] if item.get("call_id") == "call1"]
+            assert [item["type"] for item in calls] == ["function_call", "function_call_output"]
+        return httpx.Response(200, json={
+            "status": "completed", "model": "vision-served", "output_text": '{"ok":true}',
+            "usage": {"input_tokens": 23, "output_tokens": 7},
+        })
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(reply), **kw))
+    settings = _AgentSettings(
+        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+    )
+    agents = _build_agents(settings, RetrievalPorts())
+    assert agents.intake.model.model.name == "chat"
+    intake_context = ToolContext(owner="owner", max_handoffs=1)
+    asyncio.run(agents.intake.reply(intake_context, (), "check"))
+    assert len(intake_context.agent_runs) == 1
+    assert intake_context.agent_runs[0].error is None
+    assert [(url, auth, body["model"]) for url, auth, body in requests] == [
+        (chat_url + "/chat/completions", "Bearer chat-key", "chat"),
+    ] * 3
+    # Check the system instructions delivered to Intake and to the CV agent it calls.
+    for _, _, body in requests[:2]:
+        instructions = "\n".join(msg["content"] for msg in body["messages"] if msg["role"] == "system")
+        for setting in ("KHAI_LLM_MODEL", "KHAI_LLM_BASE_URL", "KHAI_DEFT_MODEL", "KHAI_DEFT_BASE_URL"):
+            assert setting in instructions
+        assert "deft_not_configured" in instructions
+        assert "astra_attribute" in instructions
+        serialized = json.dumps(body)
+        assert "chat-key" not in serialized
+        assert "vision-key" not in serialized
+    requests.clear()
+    run = asyncio.run(agents.supervisor.supervise("owner", "plan-1", None, ()))
+    assert run.error is None
+    assert len(requests) == 2
+    assert requests[0][2]["tools"]
+
+    for point in ("iteration_settings", "routing", "next_branch", "students", "next_fit_action"):
+        task = AgentTask(f"decide.{point}", {}, {"type": "object", "required": ["ok"]}, {"ok": False})
+        result = agents.gear.run(task)
+        assert result.answered_by is AnsweredBy.AGENT
+        assert (result.input_tokens, result.output_tokens) == (23, 7)
+        assert result.provenance["requested_model"]["name"] == profile.model
+        assert result.provenance["effective_model"]["name"] == "vision-served"
+    assert len(requests) == 7
+    assert all((url, key, body["model"]) == (
+        profile.base_url + "/responses", "Bearer vision-key" if keyed else None, profile.model,
+    ) for url, key, body in requests)
+
+    chat_only = _build_agents(replace(settings, llm=replace(llm, deft=None)), RetrievalPorts())
+    assert chat_only.intake is not None
+    assert chat_only.supervisor is None and chat_only.gear is None
 
 
 class GatewayPathsTests(unittest.TestCase):

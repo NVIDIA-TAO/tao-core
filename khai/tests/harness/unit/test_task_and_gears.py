@@ -23,8 +23,9 @@ from harness_support import (
 from khai.core.cv.defaults import load, method_params, with_methods
 from khai.core.cv.schema.gears import DataGearRequest, ModelGearRequest
 from khai.core.errors import CapabilityError, KhaiError, ValidationError
-from khai.harness.cv.data_gear import DataGearSession, run_job
+from khai.harness.cv.data_gear import DataGearSession, DataGearSessions, run_job
 from khai.harness.cv.defaults import SiteDefaults
+from khai.harness.cv.gear_session import GearSite
 from khai.harness.cv.gears import GearsContext, Teachers
 from khai.harness.cv.loop.session import endpoint_defaults
 from khai.harness.cv.model_gear import ModelGearSession
@@ -194,74 +195,17 @@ def test_with_its_own_vlm_endpoint_the_gap_analysis_asks_it_by_default_and_is_no
     assert check.asked == []  # as before: only the request's choice is checked
 
 
-@pytest.mark.parametrize(
-    ("params", "filled", "applied"),
-    [
-        # The chat model's endpoint, by its base URL alone: its own model and its own key.
-        (
-            {"base_url": "https://llm.example/v1"},
-            {"model": "gateway-vlm", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"},
-            ["model = gateway-vlm", "api_key_env = KHAI_LLM_API_KEY"],
-        ),
-        # Another model at the VLM endpoint, named with it: the VLM endpoint's key.
-        (
-            {"model": "other-vl", "base_url": "http://vlm.local:8000/v1/"},
-            {"model": "other-vl", "base_url": "http://vlm.local:8000/v1/", "api_key_env": "KHAI_VLM_API_KEY"},
-            ["api_key_env = KHAI_VLM_API_KEY"],
-        ),
-        # Another model, no endpoint: the default endpoint keeps it (nothing filled).
-        ({"model": "other-vl"}, {"model": "other-vl"}, []),
-    ],
-)
-def test_a_plan_may_ask_either_gateway_endpoint_and_the_key_follows_it(harness, params, filled, applied):
-    check = VlmCheck()
-    draft = PlanCompiler(vlm_site(harness), vlm_check=check).draft(task(methods=astra(**params)))
-
-    assert draft["task"]["methods"]["gap_analysis"]["params"] == filled
-    asked = filled.get("base_url", VLM["base_url"])  # the default endpoint without one
-    shown = {"model": filled["model"], "base_url": asked, "source": "request"}
-    assert draft["summary"]["methods"]["gap_analysis"]["vlm"] == shown
-    assert check.asked == [(shown["model"], shown["base_url"])]  # checked where it is asked, with that key
-    prefix = "methods.gap_analysis.params."
-    assert [line for line in draft["defaults_applied"] if line.startswith(prefix)] == [
-        f"{prefix}{value} (default)" for value in applied
-    ]
-
-
-def test_an_unknown_endpoint_fails_the_vlm_check_before_anything_is_sent(harness):
+@pytest.mark.parametrize("params", [
+    {"model": "other-vl"}, {"base_url": GATEWAY["base_url"]}, {"api_key_env": "KHAI_LLM_API_KEY"},
+    {"base_url": "https://unconfigured.example/v1"},
+])
+def test_astra_rejects_plan_overrides_before_a_network_request(harness, params):
     check = VlmCheck()
     with pytest.raises(ValidationError) as refused:
-        PlanCompiler(vlm_site(harness), vlm_check=check).draft(
-            task(methods=astra(model="other-vl", base_url="http://new.example:8000/v1"))
-        )
-
+        PlanCompiler(vlm_site(harness), vlm_check=check).draft(task(methods=astra(**params)))
     assert refused.value.code == "invalid_task"
-    assert _issues(refused) == [
-        "methods/gap_analysis/params/base_url: The VLM check failed: unknown inference endpoint"
-        " http://new.example:8000/v1. The gateway's endpoints are http://vlm.local:8000/v1 (the gap"
-        " analysis' VLM endpoint, model site-vlm) and https://llm.example/v1/ (KHAI's chat model endpoint,"
-        " model gateway-vlm): choose one of them, or run onboarding again to set this endpoint and its key"
-    ]
+    assert _issues(refused)[0].startswith("methods/gap_analysis/params/" + next(iter(params)))
     assert check.asked == []
-
-
-@pytest.mark.parametrize(
-    "params",
-    [
-        {"base_url": "http://vlm.local:8000/v1", "api_key_env": "KHAI_LLM_API_KEY"},
-        {"model": "other-vl", "api_key_env": "KHAI_LLM_API_KEY"},  # the default endpoint is the VLM's
-    ],
-)
-def test_a_request_cannot_pair_an_endpoint_with_another_endpoints_key(harness, params):
-    with pytest.raises(ValidationError) as refused:
-        PlanCompiler(vlm_site(harness)).draft(task(methods=astra(**params)))
-
-    (issue,) = _issues(refused)
-    assert issue.startswith(
-        "methods/gap_analysis/params/api_key_env: gap_analysis.astra_attribute asks http://vlm.local:8000/v1,"
-        " whose key the gateway holds in KHAI_VLM_API_KEY"
-    ), issue
-    assert "the key follows the endpoint" in issue
 
 
 def test_a_vlm_model_that_fails_its_check_is_an_issue_of_the_draft(harness):
@@ -458,6 +402,29 @@ def test_the_teachers_catalog_methods_apply_unless_the_request_chooses_others(ha
     gears = PlanCompiler(harness.context).draft(task(methods=chosen))["first_gears"]
     methods = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})["request"]["data_gear"]["methods"]
     assert methods["gap_analysis"]["name"] == "task_metrics"
+
+
+@pytest.mark.parametrize(
+    ("context_factory", "method", "expected"),
+    [
+        (vlm_site, astra(), VLM),
+        (vlm_site, astra(verify=False), VLM),
+        (vlm_site, {"gap_analysis": {"name": "task_metrics"}}, VLM),
+        (gateway_site, astra(), GATEWAY),
+    ],
+)
+def test_deft_pins_the_same_endpoint_for_decisions_and_astra(
+    harness, tmp_path, context_factory, method, expected
+):
+    context = context_factory(harness)
+    gears = PlanCompiler(context).draft(task(methods=method))["first_gears"]
+    envelope = DataGearSession().job(StageInputs(gears, host_binding(), tmp_path, "plan-1", 1), {})
+    sessions = DataGearSessions(GearSite(context, tmp_path))
+    job = sessions.job(envelope)
+    public = {key: expected[key] for key in ("model", "base_url")}
+    assert job["decision_endpoint"] == public
+    if job["methods"]["gap_analysis"]["name"] == "astra_attribute":
+        assert {key: job["methods"]["gap_analysis"]["params"][key] for key in expected} == expected
 
 
 def test_deterministic_v2_mines_only_with_its_own_gap_analysis(harness, tmp_path):

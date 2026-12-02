@@ -54,7 +54,7 @@ You never talk to the user and never ask questions. End with your report (the Ou
 FEEDBACK_DELEGATE_RULES = f"""\
 ## The `{FEEDBACK_TOOL_NAME}` tool
 
-Hand a question about a failure or a plan's history to the Feedback agent with one
+Hand a question about an unexplained failure or a plan's history to the Feedback agent with one
 `{FEEDBACK_TOOL_NAME}` call: the `question` in your words (what the user wants explained), the
 `plan_id` when it is about one plan, and the `report` you got about the failure, as you got it
 (for example the CV agent's report that it could not propose), when there is one.

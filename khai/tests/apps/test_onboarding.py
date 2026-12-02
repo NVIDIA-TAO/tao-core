@@ -9,6 +9,7 @@ check the answers → .env → commands path, not Docker or OpenShell themselves
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -27,8 +28,8 @@ GATEWAY_UID = os.geteuid() or 1000
 # System tools the scripts use; the PATH holds only these and the stubs, so a real docker or
 # openshell on this machine is never reached.
 SYSTEM_TOOLS = (
-    "awk", "bash", "basename", "env", "cat", "chgrp", "chmod", "cp", "date", "dirname", "grep", "head", "id",
-    "mkdir", "mktemp", "mv", "rm", "seq", "sleep", "tail", "tee",
+    "awk", "bash", "basename", "env", "cat", "chgrp", "chmod", "chown", "cp", "date", "dirname", "grep", "head", "id",
+    "mkdir", "mktemp", "mv", "rm", "seq", "sleep", "stat", "tail", "tee",
 )
 # Each stub logs one line per call: its name and arguments, separated by tabs.
 STUB = """#!/bin/bash
@@ -166,6 +167,12 @@ class OnboardingTests(unittest.TestCase):
         path.write_text(script, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
+    def python_stub(self):
+        """``python3`` for the scripts: this test's interpreter, so they read config.yaml with its PyYAML.
+        Not a symlink: a venv's Python started through a link outside the venv runs as the base
+        interpreter, without the venv's packages, and finds PyYAML only where the system has it."""
+        self.stub("python3", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+
     def install_stubs(self, *, openshell=True):
         self.stub("docker", DOCKER)
         self.stub("uv", UV)
@@ -177,9 +184,12 @@ class OnboardingTests(unittest.TestCase):
     def environment(self):
         return {"PATH": str(self.bin), "HOME": str(self.home), "STUB_LOG": str(self.log), "STUB_CLI": str(self.cli)}
 
-    def onboard(self, *answers):
-        return subprocess.run(
-            ["bash", str(self.root / "onboarding.sh")],
+    def onboard(self, *answers, terminal=False):
+        command = ["bash", str(self.root / "onboarding.sh")]
+        if terminal:  # Bash displays read -p prompts only when stdin is a terminal.
+            command = [shutil.which("script"), "-qe", "-c", "bash ./onboarding.sh", "/dev/null"]
+        result = subprocess.run(
+            command, cwd=self.root,
             input="\n".join(answers) + "\n",
             capture_output=True,
             check=False,
@@ -187,6 +197,21 @@ class OnboardingTests(unittest.TestCase):
             env=self.environment(),
             timeout=30,
         )
+        if (self.root / ".env").exists() and (path := self.settings().get("KHAI_MODEL_CREDENTIALS_FILE")):
+            if Path(path).parent.match("/dev/shm/khai-model-keys.*"):
+                self.addCleanup(shutil.rmtree, Path(path).parent, True)
+        return result
+
+    def inference_keys(self, settings):
+        path = Path(settings["KHAI_MODEL_CREDENTIALS_FILE"])
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        if path.name == ".gateway-bootstrap.env":
+            self.assertEqual(path.parent, Path(settings["KHAI_WORK_DIR"]))
+        else:
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+        self.assertNotIn(API_KEY, str(settings))
+        return parse_dotenv(path.read_text())
+
 
     def script(self, *arguments, **variables):
         return subprocess.run(
@@ -264,24 +289,25 @@ class OnboardingTests(unittest.TestCase):
     def test_docker_mode_writes_env_runs_the_container_and_installs_the_cli(self):
         self.install_stubs(openshell=False)
 
-        result = self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "abc", "", "", "2444", "", "")
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY, "", "")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         settings = self.settings()
         self.assertEqual(settings["KHAI_DEPLOY_MODE"], "docker")
-        self.assertEqual(settings["KHAI_LLM_API_KEY"], API_KEY)
+        self.assertEqual(self.inference_keys(settings)["KHAI_LLM_API_KEY"], API_KEY)
         self.assertEqual(settings["KHAI_LLM_MODEL"], "gpt-test")
-        self.assertEqual(settings["KHAI_LLM_BASE_URL"], "https://api.openai.com/v1")
-        self.assertEqual(settings["KHAI_LLM_MAX_CONTEXT_TOKENS"], "128000")  # .env.example's limits
-        self.assertEqual(settings["KHAI_LLM_MAX_OUTPUT_TOKENS"], "1024")
+        self.assertEqual(settings["KHAI_LLM_BASE_URL"], "https://inference-api.nvidia.com/v1/")
+        self.assertEqual(settings["KHAI_LLM_MAX_CONTEXT_TOKENS"], "1000000")  # .env.example's limits
+        self.assertEqual(settings["KHAI_LLM_MAX_OUTPUT_TOKENS"], "4096")
+        self.assertEqual(settings["KHAI_LLM_TIMEOUT_SECONDS"], "240")
         self.assertEqual(settings["KHAI_GATEWAY_PORT"], "8650")
         self.assertEqual(settings["KHAI_WORKER_LISTENER_ADDRESS"], "0.0.0.0")
-        self.assertEqual(settings["KHAI_WORKER_LISTENER_PORT"], "2444")
+        self.assertEqual(settings["KHAI_WORKER_LISTENER_PORT"], "2333")
         self.assertEqual(settings["KHAI_WORK_DIR"], str(self.work))
         self.assertNotIn("KHAI_CHAT_SYSTEM_PROMPT", settings)  # Intake's base prompt is in its code
         self.assertIn("# --- Worker listener", (self.root / ".env").read_text(encoding="utf-8"))
         self.assertEqual(stat.S_IMODE((self.root / ".env").stat().st_mode), 0o600)
-        self.assertIn("abc is not a port number", result.stderr)
+        self.assertIn("/model", result.stdout)
 
         docker = self.calls("docker")
         build = ["build", "--build-arg", f"SANDBOX_UID={GATEWAY_UID}", "-t", "khai-gateway:v1.0"]
@@ -297,10 +323,11 @@ class OnboardingTests(unittest.TestCase):
         image = run.index("khai-gateway:v1.0")
         self.assertEqual(run[image + 1 :], ["-c", self.gateway_script(), "khai-gateway", f"{self.work}/logs/gateway"])
         passed = parse_dotenv(Path(f"{self.log}.env-file").read_text(encoding="utf-8"))
-        self.assertEqual(passed["KHAI_LLM_API_KEY"], API_KEY)
-        self.assertEqual(passed["KHAI_WORKER_LISTENER_PORT"], "2444")
+        self.assertEqual(self.inference_keys(passed)["KHAI_LLM_API_KEY"], API_KEY)
+        self.assertEqual(passed["KHAI_WORKER_LISTENER_PORT"], "2333")
         self.assertEqual(passed["KHAI_WORK_DIR"], str(self.work))
-        self.assertFalse([key for key in passed if key.startswith(("KHAI_DEPLOY_", "KHAI_SANDBOX_", "KHAI_CONTAINER_"))])
+        self.assertEqual(passed["KHAI_DEPLOY_MODE"], "docker")
+        self.assertFalse([key for key in passed if key.startswith(("KHAI_SANDBOX_", "KHAI_CONTAINER_"))])
         self.assertEqual(self.calls("uv"), [["sync", "--locked", "--inexact", "--extra", "apps"]])
         self.assertTrue(os.access(self.khai_command(), os.X_OK))
         self.assertIn("Chat:        khai session new", result.stdout)
@@ -311,7 +338,16 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.calls("curl")[0][-1], "http://127.0.0.1:8650/v1/user")
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
 
+    def network_defaults(self, **fields):
+        template = self.root / ".env.example"
+        lines = template.read_text().splitlines()
+        template.write_text("\n".join(
+            line.split("=", 1)[0] + "=" + fields[line.split("=", 1)[0]]
+            if line.split("=", 1)[0] in fields else line for line in lines
+        ) + "\n")
+
     def host_stubs(self, *, socket_pid=123):
+        self.network_defaults(KHAI_GATEWAY_PORT="18650", KHAI_WORKER_LISTENER_PORT="12333")
         # No docker or openshell on PATH. Only this user's systemd and its sockets are simulated.
         self.stub("uv", UV)
         self.stub("systemctl", STUB + 'if [ "$2" = show ]; then echo 123; fi\n')
@@ -320,18 +356,18 @@ class OnboardingTests(unittest.TestCase):
 
     def test_host_gateway_uses_checkout_runtime_private_settings_and_user_systemd(self):
         self.host_stubs()
-        result = self.onboard("host", "n", API_KEY, "test-model", "", "", "", "", "18650", "", "12333", "", "n")
+        result = self.onboard("", "n", "", "test-model", API_KEY, "", "n")  # Enter: host is the default
         self.assertEqual(result.returncode, 0, result.stderr)
         settings = self.settings()
         self.assertEqual(settings["KHAI_DEPLOY_MODE"], "host")
-        self.assertEqual(settings["KHAI_LLM_API_KEY"], API_KEY)
+        self.assertEqual(self.inference_keys(settings)["KHAI_LLM_API_KEY"], API_KEY)
         self.assertEqual(settings["KHAI_LLM_MODEL"], "test-model")
         self.assertEqual(settings["KHAI_WORKER_LISTENER_PORT"], "12333")
         unit = self.home / ".config/systemd/user/khai-gateway.service"
         self.assertIn(f"WorkingDirectory={self.root}/", unit.read_text())
         self.assertIn(".venv/bin/khai gateway serve", unit.read_text())
         unset = next(line for line in unit.read_text().splitlines() if line.startswith("UnsetEnvironment="))
-        self.assertIn("KHAI_LLM_API_KEY", unset.removeprefix("UnsetEnvironment=").split())
+        self.assertNotIn("KHAI_LLM_API_KEY", unset.removeprefix("UnsetEnvironment=").split())
         if shutil.which("systemd-analyze"):
             subprocess.run(["systemd-analyze", "--man=no", "verify", str(unit)], check=True, capture_output=True)
         self.assertNotIn(API_KEY, unit.read_text() + result.stdout + result.stderr + self.log.read_text())
@@ -342,6 +378,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn("KHAI_HOST_PORT=12333", result.stdout)
 
     def test_host_gateway_starts_before_its_local_worker_registers(self):
+        self.network_defaults(KHAI_WORKER_LISTENER_ADDRESS="::")
         self.host_stubs()
         worker = self.home / "khai-worker"
         runtime = self.root / ".venv/bin"
@@ -352,7 +389,7 @@ class OnboardingTests(unittest.TestCase):
             "assert sys.argv[1] == '--claim-root'\n"
             "root = Path(sys.argv[2])\nroot.mkdir()\n(root / '.khai-setup-owner').touch()\n"
         )
-        result = self.onboard("host", "y", "", "", "", "", "", "18650", "::", "12333", "")
+        result = self.onboard("host", "y", "", "", "", "")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((worker / "data/site.json").is_file())
         self.assertTrue(self.khai_command().is_file())
@@ -364,7 +401,7 @@ class OnboardingTests(unittest.TestCase):
     def test_another_users_listening_gateway_does_not_count_as_ready(self):
         self.host_stubs(socket_pid=9123)
         self.stub("sleep")
-        result = self.onboard("host", "n", "", "", "", "", "", "18650", "", "12333", "", "n")
+        result = self.onboard("host", "n", "", "", "", "", "n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Check that both ports are free", result.stderr)
         self.assertEqual(self.calls("curl"), [])
@@ -374,7 +411,7 @@ class OnboardingTests(unittest.TestCase):
         self.host_stubs()
         self.stub("ss", STUB + 'if [ "$3" = "sport = :18650" ]; then echo "pid=123,"; else echo "pid=987,"; fi\n')
         self.stub("sleep")
-        result = self.onboard("host", "n", "", "", "", "", "", "18650", "", "12333", "", "n")
+        result = self.onboard("host", "n", "", "", "", "", "n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("sport = :12333", [call[-1] for call in self.calls("ss")])
         self.assertEqual(self.calls("curl"), [])
@@ -409,7 +446,7 @@ class OnboardingTests(unittest.TestCase):
     def test_a_gateway_that_exits_in_the_sandbox_is_reported_with_the_end_of_its_log(self):
         self.install_stubs()
         self.bind_mounts_on()
-        self.assertEqual(self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.assertEqual(self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "n").returncode, 0)
         self.log.unlink()
         self.stub("openshell", OPENSHELL_EXITED)
         self.stub("curl", CURL_REFUSED)
@@ -433,7 +470,7 @@ class OnboardingTests(unittest.TestCase):
 
     def test_a_gateway_container_that_exits_is_reported_with_the_end_of_its_log(self):
         self.install_stubs(openshell=False)
-        self.assertEqual(self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.assertEqual(self.onboard("n", "n", "", "gpt-test", API_KEY, "", "n").returncode, 0)
         self.log.unlink()
         self.stub("docker", DOCKER_EXITED)
         self.stub("curl", CURL_REFUSED)
@@ -449,7 +486,7 @@ class OnboardingTests(unittest.TestCase):
     def test_sandbox_logs_follows_the_newest_gateway_log(self):
         self.install_stubs()
         self.bind_mounts_on()
-        self.assertEqual(self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.assertEqual(self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "n").returncode, 0)
         self.stub("tail")
         logs = self.work / "logs" / "gateway"
 
@@ -467,7 +504,7 @@ class OnboardingTests(unittest.TestCase):
 
     def test_env_values_reach_the_gateway_as_its_own_env_parser_reads_them(self):
         self.install_stubs(openshell=False)
-        self.assertEqual(self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.assertEqual(self.onboard("n", "n", "", "gpt-test", API_KEY, "", "n").returncode, 0)
         lines = (
             "KHAI_LOG_LEVELS=khai.harness=DEBUG,uvicorn.access=WARNING   # per-logger levels\n"
             'KHAI_TEST_QUOTED="kept # inside quotes"\n'
@@ -577,9 +614,10 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn(f"{command} was not written by this script", result.stderr)
 
     def test_the_working_folder_is_prepared_for_the_gateway_a_local_worker_and_the_containers(self):
+        self.network_defaults(KHAI_WORKER_LISTENER_PORT="2444")
         self.install_stubs(openshell=False)
 
-        result = self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "2444", "", "n")
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY, "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         for folder in (self.work, self.work / "data", self.work / "models", self.work / "logs", self.work / "logs/gateway"):
@@ -601,10 +639,11 @@ class OnboardingTests(unittest.TestCase):
         return parse_dotenv(Path(f"{self.log}.worker").read_text(encoding="utf-8"))
 
     def test_a_worker_on_this_machine_shares_its_data_folder_with_the_gateway(self):
+        self.network_defaults(KHAI_WORKER_LISTENER_ADDRESS="10.1.2.3")
         self.install_stubs()
         self.bind_mounts_on()
 
-        result = self.onboard("y", "y", API_KEY, "gpt-test", "", "", "", "", "", "10.1.2.3", "", "", "", "n")
+        result = self.onboard("y", "y", "", "gpt-test", API_KEY, "", "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         worker = self.home / "khai-worker"
@@ -621,7 +660,9 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.settings()["KHAI_WORK_DIR"], shared)  # not asked: the worker's data folder
         create = next(call for call in self.calls("openshell") if call[:2] == ["sandbox", "create"])
         mounts = json.loads(create[create.index("--driver-config-json") + 1])["docker"]["mounts"]
-        self.assertEqual(mounts, [{"type": "bind", "source": shared, "target": shared, "read_only": False}])
+        self.assertEqual(mounts, [
+            {"type": "bind", "source": shared, "target": shared, "read_only": False},
+        ])
         # Setup claims an empty folder, so the worker is installed before the gateway creates its files.
         order = [line.split("\t")[:3] for line in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertLess(order.index(["setup_worker"]), order.index(["openshell", "sandbox", "create"]))
@@ -631,7 +672,7 @@ class OnboardingTests(unittest.TestCase):
     def test_a_worker_on_a_listener_of_every_interface_dials_loopback(self):
         self.install_stubs(openshell=False)
 
-        result = self.onboard("n", "y", API_KEY, "gpt-test", "", "", "", "", "", "", "", "n")
+        result = self.onboard("n", "", "", "gpt-test", API_KEY, "n")  # Enter installs the local worker
 
         self.assertEqual(result.returncode, 0, result.stderr)
         settings = self.worker_settings()
@@ -644,7 +685,7 @@ class OnboardingTests(unittest.TestCase):
         self.install_stubs(openshell=False)
         (self.setup_worker.parent / "exit-status").write_text("1", encoding="utf-8")
 
-        result = self.onboard("n", "y", API_KEY, "gpt-test", "", "", "", "", "", "", "", "n")
+        result = self.onboard("n", "y", "", "gpt-test", API_KEY, "n")
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("the worker setup stopped", result.stderr)
@@ -655,7 +696,7 @@ class OnboardingTests(unittest.TestCase):
     def test_without_a_worker_here_the_command_for_another_machine_is_printed(self):
         self.install_stubs(openshell=False)
 
-        result = self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "n")
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY, "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(Path(f"{self.log}.worker").exists())
@@ -670,9 +711,7 @@ class OnboardingTests(unittest.TestCase):
         self.install_stubs(openshell=False)
 
         chosen = self.home / "work"
-        result = self.onboard(
-            "n", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "relative/work", str(self.root.parent), "/srv/a,b", f"{chosen}/", "n"
-        )
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY, "relative/work", str(self.root.parent), "/srv/a,b", f"{chosen}/", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("relative/work is not an absolute path", result.stderr)
@@ -681,12 +720,33 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.settings()["KHAI_WORK_DIR"], str(chosen))
         self.assertTrue((chosen / "site.json").is_file())
 
+    def test_restart_uses_workspace_ports_and_replaces_old_openshell_forwards(self):
+        self.install_stubs()
+        self.python_stub()
+        self.work.mkdir(parents=True)
+        (self.root / ".env").write_text(
+            f"KHAI_WORK_DIR={self.work}\nKHAI_SANDBOX_NAME=test\n"
+            "KHAI_SANDBOX_POLICY_FILE=deploy/openshell/policy.yaml\nKHAI_GATEWAY_PORT=8650\n"
+            "KHAI_WORKER_LISTENER_ADDRESS=127.0.0.1\nKHAI_WORKER_LISTENER_PORT=2333\n"
+        )
+        (self.work / "config.yaml").write_text(
+            "systemconfig: {KHAI_GATEWAY_PORT: 9123, KHAI_WORKER_LISTENER_ADDRESS: '::1', "
+            "KHAI_WORKER_LISTENER_PORT: 2444}\n"
+        )
+        (self.work / ".gateway-address.env").write_text("KHAI_GATEWAY_PORT=8650\nKHAI_WORKER_LISTENER_PORT=2333\n")
+        result = self.script("sandbox.sh", "start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = self.calls("openshell")
+        for old in ("8650", "2333"):
+            self.assertIn(["forward", "stop", old, "test"], commands)
+        for new in ("127.0.0.1:9123", "[::1]:2444"):
+            self.assertIn(["forward", "start", new, "test", "-d"], commands)
+
     def test_openshell_mode_creates_the_sandbox_with_both_forwards(self):
+        self.network_defaults(KHAI_WORKER_LISTENER_ADDRESS="10.1.2.3")
         self.install_stubs()
 
-        result = self.onboard(
-            "y", "n", API_KEY, "gpt-test", "", "", "", "", "", "10.1.2.3", "", "", "", "", "y", "n"
-        )
+        result = self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "y", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         settings = self.settings()
@@ -706,8 +766,8 @@ class OnboardingTests(unittest.TestCase):
         )
         passed = dict(create[index + 1].split("=", 1) for index, word in enumerate(create) if word == "--env")
         # Inside the sandbox the listener binds every interface; the forward binds the chosen one.
-        self.assertEqual(passed["KHAI_WORKER_LISTENER_ADDRESS"], "0.0.0.0")
-        self.assertEqual(passed["KHAI_LLM_API_KEY"], API_KEY)
+        self.assertEqual(passed["KHAI_WORKER_LISTENER_ADDRESS"], "10.1.2.3")
+        self.assertEqual(self.inference_keys(passed)["KHAI_LLM_API_KEY"], API_KEY)
         self.assertEqual(passed["KHAI_WORK_DIR"], str(self.work))
         self.assertNotIn("KHAI_SANDBOX_NAME", passed)
         forwards = [call[2] for call in openshell if call[:2] == ["forward", "start"]]
@@ -719,7 +779,9 @@ class OnboardingTests(unittest.TestCase):
         config = json.loads(create[create.index("--driver-config-json") + 1])
         work = str(self.work)
         self.assertEqual(
-            config["docker"]["mounts"], [{"type": "bind", "source": work, "target": work, "read_only": False}]
+            config["docker"]["mounts"], [
+                {"type": "bind", "source": work, "target": work, "read_only": False},
+            ]
         )
         policy = Path(f"{self.log}.policy").read_text(encoding="utf-8")
         self.assertIn(f"  read_write:\n    - {work}   # the working folder", policy)
@@ -737,7 +799,7 @@ class OnboardingTests(unittest.TestCase):
     def test_declining_host_bind_mounts_stops_before_the_image_is_built(self):
         self.install_stubs()
 
-        result = self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "", "", "n")
+        result = self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "n")
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot mount the working folder without host bind mounts", result.stderr)
@@ -751,7 +813,7 @@ class OnboardingTests(unittest.TestCase):
         config.parent.mkdir(parents=True)
         config.write_text("[openshell]\nversion = 2\n", encoding="utf-8")
 
-        result = self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "", "")
+        result = self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "")
 
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"the OpenShell gateway has its own config ({config})", result.stderr)
@@ -762,7 +824,7 @@ class OnboardingTests(unittest.TestCase):
         self.install_stubs()
         self.bind_mounts_on()
 
-        result = self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "", "", "n")
+        result = self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("The OpenShell gateway lets sandboxes mount host folders.", result.stdout)
@@ -771,7 +833,7 @@ class OnboardingTests(unittest.TestCase):
     def test_sandbox_mounts_become_same_path_bind_mounts_and_stay_out_of_the_gateway(self):
         self.install_stubs()
         self.bind_mounts_on()
-        self.assertEqual(self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.assertEqual(self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "n").returncode, 0)
         with (self.root / ".env").open("a", encoding="utf-8") as env:
             env.write(f"KHAI_SANDBOX_MOUNTS=/srv/khai,{self.work},/srv/mirror:ro\n")
         self.log.unlink()
@@ -800,7 +862,7 @@ class OnboardingTests(unittest.TestCase):
     def test_an_image_built_for_another_uid_is_refused(self):
         self.install_stubs()
         self.bind_mounts_on()
-        self.assertEqual(self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.assertEqual(self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "n").returncode, 0)
         self.log.unlink()
         other = str(GATEWAY_UID + 1)
 
@@ -827,7 +889,7 @@ class OnboardingTests(unittest.TestCase):
     def test_a_policy_listing_the_folder_keeps_one_entry_and_one_without_the_sections_is_refused(self):
         self.install_stubs()
         self.bind_mounts_on()
-        self.assertEqual(self.onboard("y", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "", "", "n").returncode, 0)
+        self.assertEqual(self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "n").returncode, 0)
         listed = self.root / "listed.yaml"
         listed.write_text(
             "filesystem_policy:\n  read_write:\n"
@@ -848,90 +910,232 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn("has no filesystem_policy.read_write list or process.run_as_group", result.stderr)
 
     def test_running_again_offers_the_current_settings_and_keeps_a_backup(self):
+        self.network_defaults(KHAI_WORKER_LISTENER_PORT="2444")
         self.install_stubs(openshell=False)
         chosen = str(self.home / "work")
-        self.assertEqual(self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "2444", chosen, "n").returncode, 0)
+        self.assertEqual(self.onboard("n", "n", "", "gpt-test", API_KEY, chosen, "n").returncode, 0)
         env = self.root / ".env"
         text = env.read_text(encoding="utf-8")
-        text = text.replace("KHAI_LLM_MAX_CONTEXT_TOKENS=128000", "KHAI_LLM_MAX_CONTEXT_TOKENS=16000")
-        text = text.replace("KHAI_LLM_MAX_OUTPUT_TOKENS=1024", "KHAI_LLM_MAX_OUTPUT_TOKENS=512")
+        text = text.replace("KHAI_LLM_MAX_CONTEXT_TOKENS=1000000", "KHAI_LLM_MAX_CONTEXT_TOKENS=16000")
+        text = text.replace("KHAI_LLM_MAX_OUTPUT_TOKENS=4096", "KHAI_LLM_MAX_OUTPUT_TOKENS=512")
+        text = text.replace("KHAI_LLM_TIMEOUT_SECONDS=240", "KHAI_LLM_TIMEOUT_SECONDS=90")
         env.write_text(text.rstrip("\n") + "\nKHAI_SANDBOX_MOUNTS=/srv/mirror:ro\n", encoding="utf-8")
 
-        result = self.onboard("n", "n", "", "", "", "", "", "", "", "", "", "", "n")
+        result = self.onboard("n", "n", "", "", "", "", "n", terminal=True)
 
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[gpt-test] (skip to keep the current value)", result.stdout)
+        self.assertIn("Harness LLM API key (skip to keep the current value)", result.stdout)
+        self.assertNotIn(API_KEY, result.stdout + result.stderr)
         settings = self.settings()
-        self.assertEqual((settings["KHAI_LLM_API_KEY"], settings["KHAI_LLM_MODEL"]), (API_KEY, "gpt-test"))
+        self.assertEqual((self.inference_keys(settings)["KHAI_LLM_API_KEY"], settings["KHAI_LLM_MODEL"]), (API_KEY, "gpt-test"))
         self.assertEqual(settings["KHAI_WORKER_LISTENER_PORT"], "2444")
         self.assertEqual(settings["KHAI_LLM_MAX_CONTEXT_TOKENS"], "16000")
         self.assertEqual(settings["KHAI_LLM_MAX_OUTPUT_TOKENS"], "512")
+        self.assertEqual(settings["KHAI_LLM_TIMEOUT_SECONDS"], "90")
         self.assertEqual(settings["KHAI_WORK_DIR"], chosen)
         self.assertEqual(settings["KHAI_SANDBOX_MOUNTS"], "/srv/mirror:ro")
         backups = list(self.root.glob(".env.backup-*"))
         self.assertEqual(len(backups), 1)
-        self.assertEqual(parse_dotenv(backups[0].read_text(encoding="utf-8")), settings)
+        previous = parse_dotenv(backups[0].read_text())
+        self.assertNotIn(API_KEY, backups[0].read_text())
+        self.assertEqual({**previous, "KHAI_MODEL_CREDENTIALS_FILE": settings["KHAI_MODEL_CREDENTIALS_FILE"]}, settings)
 
-    def test_the_model_source_keys_are_optional_and_reach_the_gateway_unprinted(self):
+    def test_repeat_prompts_show_live_public_settings_and_keep_credentials_hidden(self):
+        self.install_stubs(openshell=False)
+        self.python_stub()
+        # Model source keys from an older .env: the first run stages them with the harness key.
+        (self.root / ".env").write_text("NGC_API_KEY=bootstrap-ngc-key\nHF_TOKEN=bootstrap-hf-token\n")
+        first = self.onboard("docker", "n", "", "bootstrap-chat", API_KEY, "", "n")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        staged = self.inference_keys(self.settings())
+        self.assertEqual((staged["NGC_API_KEY"], staged["HF_TOKEN"]), ("bootstrap-ngc-key", "bootstrap-hf-token"))
+        config = self.work / "config.yaml"
+        user = {
+            "KHAI_LLM_BASE_URL": "https://chat.example/v1", "KHAI_LLM_MODEL": "current-chat",
+            "KHAI_DEFT_BASE_URL": "http://plan.example/v1", "KHAI_DEFT_MODEL": "current-plan",
+            "KHAI_LLM_API_KEY": "saved-chat-key", "KHAI_DEFT_API_KEY": "saved-plan-key",
+            "NGC_API_KEY": "saved-ngc-key", "HF_TOKEN": "",
+        }
+        saved = json.dumps({"userconfig": user})
+        config.write_text(saved)
+
+        # Enter everywhere but the GPU worker question, whose default installs one.
+        result = self.onboard("", "n", *([""] * 4), "n", terminal=True)
+
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        hint = "(skip to keep the current value)"
+        for label, value in (
+            ("Gateway deployment (host, openshell, docker)", "docker"),
+            ("Harness OpenAI-compatible endpoint", user["KHAI_LLM_BASE_URL"]),
+            ("Harness model (Intake and CV agent)", "current-chat"),
+            ("(KHAI_WORK_DIR)", self.work),
+        ):
+            self.assertIn(f"{label} [{value}] {hint}", output)
+        self.assertIn(f"Harness LLM API key {hint}", output)
+        for unasked in ("Plan supervisor", "(NGC_API_KEY)", "(HF_TOKEN)"):
+            self.assertNotIn(unasked, output)
+        for secret in (API_KEY, "bootstrap-ngc-key", "bootstrap-hf-token",
+                       "saved-chat-key", "saved-plan-key", "saved-ngc-key", "bootstrap-chat"):
+            self.assertNotIn(secret, output)
+        self.assertNotIn("No NGC API key", output)  # the workspace has one
+        # The workspace keeps its own plan profile; .env starts the plan profile on the harness's.
+        self.assertEqual(config.read_text(), saved)
+        self.assertIn("Existing config.yaml settings take precedence", output)
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_MODEL_CREDENTIALS_FILE"], "")
+        for role in ("LLM", "DEFT"):
+            self.assertEqual(settings[f"KHAI_{role}_BASE_URL"], user["KHAI_LLM_BASE_URL"])
+            self.assertEqual(settings[f"KHAI_{role}_MODEL"], user["KHAI_LLM_MODEL"])
+
+    def test_docker_can_rotate_one_injected_key_without_losing_the_other(self):
+        self.install_stubs(openshell=False)
+        configured = self.onboard("n", "n", "", "chat", API_KEY, "", "n")  # the plan key starts as the harness's
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        result = self.script("container.sh", "run", KHAI_DEFT_API_KEY="new-plan-key")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        passed = parse_dotenv(Path(f"{self.log}.env-file").read_text())
+        path = Path(passed["KHAI_MODEL_CREDENTIALS_FILE"])
+        self.assertEqual(path.parent, self.work)
+        self.assertEqual(self.inference_keys(passed), {"KHAI_LLM_API_KEY": API_KEY, "KHAI_DEFT_API_KEY": "new-plan-key"})
+        self.assertNotIn("new-plan-key", self.log.read_text() + str(passed))
+
+    def test_onboarding_migrates_legacy_keys_without_copying_them_to_a_backup(self):
+        self.install_stubs(openshell=False)
+        (self.root / ".env").write_text(
+            "KHAI_LLM_MODEL=chat\nKHAI_LLM_BASE_URL=https://chat.example/v1\n"
+            "export KHAI_LLM_API_KEY_ENV = MY_CHAT_KEY\n  MY_CHAT_KEY = old-chat-secret\n"
+            "KHAI_VLM_MODEL=vision\nKHAI_VLM_BASE_URL=https://deft.example/v1\n"
+            "export KHAI_VLM_API_KEY=old-vision-secret\n"
+        )
+        result = self.onboard("n", "n", "", "", "", "", "n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.settings()
+        # The legacy VLM profile is dropped: the plan profile starts on the harness endpoint, model and key.
+        self.assertEqual((settings["KHAI_DEFT_BASE_URL"], settings["KHAI_DEFT_MODEL"]), ("https://chat.example/v1", "chat"))
+        self.assertEqual(self.inference_keys(settings), {
+            "MY_CHAT_KEY": "old-chat-secret", "KHAI_DEFT_API_KEY": "old-chat-secret",
+        })
+        saved = [(self.root / ".env"), *self.root.glob(".env.backup-*"), Path(f"{self.log}.env-file"), self.log]
+        self.assertEqual(len(saved), 4)
+        for secret in ("old-chat-secret", "old-vision-secret"):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+            self.assertTrue(all(secret not in file.read_text() for file in saved))
+
+    def test_the_model_source_keys_are_not_asked_and_ones_already_given_reach_the_gateway_unprinted(self):
         self.install_stubs(openshell=False)
 
-        result = self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "", "", "", "", "n")  # both skipped
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY, "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.settings()["NGC_API_KEY"], self.settings()["HF_TOKEN"]), ("", ""))
-        self.assertIn("warning: no NGC_API_KEY; a plan that downloads a model from NGC", result.stderr)
-        self.assertIn("No HF_TOKEN: public Hugging Face models download without one", result.stdout)
-        self.assertIn("Model keys:  NGC_API_KEY not set, HF_TOKEN not set;", result.stdout)
+        self.assertNotIn("NGC_API_KEY", self.inference_keys(self.settings()))
+        self.assertIn("No NGC API key yet: the GPU smoke test and other ngc:// model downloads need one", result.stdout)
+        self.assertIn("/ngc_api and /hugging_face", result.stdout)
         site = json.loads((self.work / "site.json").read_text(encoding="utf-8"))
-        self.assertNotIn("sources", site["stores"])  # the gateway reads the keys from .env, not the site
+        self.assertNotIn("sources", site["stores"])  # the gateway reads the keys from its configuration
 
-        # Run again with both keys; Enter keeps every other answer.
-        result = self.onboard("n", "n", "", "", "", "", "nvapi-ngc-secret", "hf-secret", "", "", "", "", "n")
+        # Keys an older .env holds are carried over: staged privately, never written to .env or its backup.
+        env = self.root / ".env"
+        text = env.read_text(encoding="utf-8")
+        text = text.replace("NGC_API_KEY=\n", "NGC_API_KEY=nvapi-ngc-secret\n").replace("HF_TOKEN=\n", "HF_TOKEN=hf-secret\n")
+        env.write_text(text, encoding="utf-8")
+
+        result = self.onboard("n", "n", "", "", "", "", "n")  # Enter keeps every answer
 
         self.assertEqual(result.returncode, 0, result.stderr)
         settings = self.settings()
-        self.assertEqual((settings["NGC_API_KEY"], settings["HF_TOKEN"]), ("nvapi-ngc-secret", "hf-secret"))
-        self.assertEqual(settings["KHAI_LLM_API_KEY"], API_KEY)
+        self.assertEqual((settings["NGC_API_KEY"], settings["HF_TOKEN"]), ("", ""))
+        self.assertEqual(self.inference_keys(settings)["KHAI_LLM_API_KEY"], API_KEY)
         passed = parse_dotenv(Path(f"{self.log}.env-file").read_text(encoding="utf-8"))  # the gateway's settings
-        self.assertEqual((passed["NGC_API_KEY"], passed["HF_TOKEN"]), ("nvapi-ngc-secret", "hf-secret"))
-        self.assertIn("Model keys:  NGC_API_KEY set, HF_TOKEN set;", result.stdout)
-        self.assertNotIn("no NGC_API_KEY", result.stderr)
+        keys = self.inference_keys(passed)
+        self.assertEqual((keys["NGC_API_KEY"], keys["HF_TOKEN"]), ("nvapi-ngc-secret", "hf-secret"))
+        self.assertNotIn("No NGC API key", result.stdout)
+        saved = [env, *self.root.glob(".env.backup-*"), Path(f"{self.log}.env-file"), self.log]
         for secret in ("nvapi-ngc-secret", "hf-secret"):
             self.assertNotIn(secret, result.stdout + result.stderr)
+            self.assertTrue(all(secret not in file.read_text() for file in saved))
 
-        # And again: Enter keeps the keys.
-        self.assertEqual(self.onboard("n", "n", "", "", "", "", "", "", "", "", "", "", "n").returncode, 0)
-        self.assertEqual((self.settings()["NGC_API_KEY"], self.settings()["HF_TOKEN"]), ("nvapi-ngc-secret", "hf-secret"))
+        # And again: the staged keys are kept.
+        self.assertEqual(self.onboard("n", "n", "", "", "", "", "n").returncode, 0)
+        keys = self.inference_keys(self.settings())
+        self.assertEqual((keys["NGC_API_KEY"], keys["HF_TOKEN"]), ("nvapi-ngc-secret", "hf-secret"))
 
-    def test_the_gap_analysis_vlm_endpoint_model_and_key_are_asked_and_its_key_may_be_empty(self):
+    def test_the_plan_supervisor_uses_the_harness_endpoint_model_and_key_without_asking(self):
         self.install_stubs(openshell=False)
         url, key = "http://10.0.0.5:8000/v1", "vlm-onboarding-secret"
 
-        # Plain HTTP needs a yes: declined, the endpoint is asked again. Then its model and its key.
-        result = self.onboard("n", "n", API_KEY, "gpt-test", "", url, "n", url, "y", "qwen3-vl", "y", key, "", "", "", "", "", "", "n")
+        result = self.onboard("n", "n", url, "qwen3-vl", key, "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        names = ("KHAI_VLM_BASE_URL", "KHAI_VLM_MODEL", "KHAI_VLM_API_KEY", "KHAI_VLM_ALLOW_HTTP")
-        self.assertEqual([self.settings()[name] for name in names], [url, "qwen3-vl", key, "true"])
+        self.assertIn("The plan supervisor, gear agents and Astra use this model too.", result.stdout)
+        self.assertIn("/model", result.stdout)
+        settings = self.settings()
+        self.assertNotIn("KHAI_DEFT_ALLOW_HTTP", settings)
         passed = parse_dotenv(Path(f"{self.log}.env-file").read_text(encoding="utf-8"))  # the gateway's settings
-        self.assertEqual([passed[name] for name in names], [url, "qwen3-vl", key, "true"])
-        self.assertIn(f"Gap analysis VLM: qwen3-vl at {url}, KHAI_VLM_API_KEY set;", result.stdout)
+        for values in (settings, passed):
+            for role in ("LLM", "DEFT"):
+                self.assertEqual((values[f"KHAI_{role}_BASE_URL"], values[f"KHAI_{role}_MODEL"]), (url, "qwen3-vl"))
+        self.assertEqual(self.inference_keys(passed), {"KHAI_LLM_API_KEY": key, "KHAI_DEFT_API_KEY": key})
+        for file in (self.root / ".env", Path(f"{self.log}.env-file"), self.log):
+            self.assertNotIn(key, file.read_text())
         self.assertNotIn(key, result.stdout + result.stderr)
 
-        # Again: Enter keeps the endpoint, its plain HTTP and its model; now it needs no key.
-        result = self.onboard("n", "n", "", "", "", "", "", "", "n", "", "", "", "", "", "", "n")
+        # Without a harness key the plan profile has none either.
+        result = self.onboard("n", "n", "https://keyless.example/v1", "", "", "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([self.settings()[name] for name in names], [url, "qwen3-vl", "", "true"])
-        self.assertIn(f"No VLM key: the gap analysis asks {url} without one.", result.stdout)
-        self.assertIn("KHAI_VLM_API_KEY not set;", result.stdout)
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_DEFT_BASE_URL"], "https://keyless.example/v1")
+        self.assertEqual(settings["KHAI_MODEL_CREDENTIALS_FILE"], "")
 
-        # And again: none clears it, and the gap analysis asks the chat model's endpoint.
-        result = self.onboard("n", "n", "", "", "", "none", "", "", "", "", "", "", "n")
+    def test_settings_starts_with_the_harness_endpoint_then_model_and_hidden_key(self):
+        self.install_stubs(openshell=False)
+        for answers, prompt in (
+            ((), "Harness OpenAI-compatible endpoint"),
+            (("",), "Harness model (Intake and CV agent)"),
+            (("", ""), "Harness LLM API key"),
+            # Neither the plan supervisor's profile nor the model source keys are asked.
+            (("", "", ""), "Gateway working folder on this machine, shared with the gateway and a local worker (KHAI_WORK_DIR)"),
+        ):
+            with self.subTest(prompt=prompt):
+                result = self.onboard("n", "n", *answers)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"no answer for: {prompt}\n", result.stderr)
 
+    def test_enter_configures_both_profiles_on_fresh_and_previously_disabled_setups(self):
+        self.install_stubs(openshell=False)
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    (self.root / ".env").write_text(
+                        "KHAI_LLM_BASE_URL=\nKHAI_LLM_MODEL=\nKHAI_DEFT_BASE_URL=\nKHAI_DEFT_MODEL=\n"
+                    )
+                result = self.onboard("n", "n", "", "", "", "", "n", terminal=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if not existing:
+                    self.assertNotIn("skip to keep the current value", result.stdout)
+                    # A fresh setup offers a host gateway and a GPU worker on this machine.
+                    self.assertIn("Gateway deployment (host, openshell, docker) [host]:", result.stdout)
+                    self.assertIn("Install a GPU worker on this machine (needs Ubuntu, Docker and passwordless sudo)? [Y/n]", result.stdout)
+                settings = self.settings()
+                for role in ("LLM", "DEFT"):
+                    self.assertEqual(settings[f"KHAI_{role}_BASE_URL"], "https://inference-api.nvidia.com/v1/")
+                    self.assertEqual(settings[f"KHAI_{role}_MODEL"], "azure/openai/gpt-6-astra")
+
+    def test_switching_endpoints_with_empty_keys_does_not_reuse_the_previous_keys(self):
+        self.install_stubs(openshell=False)
+        (self.root / ".env").write_text(
+            "KHAI_LLM_BASE_URL=https://old-chat.example/v1\nKHAI_LLM_API_KEY=old-chat-secret\n"
+            "KHAI_DEFT_BASE_URL=https://old-plan.example/v1\nKHAI_DEFT_API_KEY=old-plan-secret\n"
+        )
+        result = self.onboard("n", "n", "https://new-chat.example/v1", "", "", "", "n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([self.settings()[name] for name in names], ["", "", "", "false"])
-        self.assertIn("The gap analysis asks the chat model's endpoint (KHAI_LLM_BASE_URL).", result.stdout)
-        self.assertNotIn("Gap analysis VLM:", result.stdout)
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_LLM_BASE_URL"], "https://new-chat.example/v1")
+        self.assertEqual(settings["KHAI_DEFT_BASE_URL"], "https://new-chat.example/v1")
+        self.assertEqual(settings["KHAI_MODEL_CREDENTIALS_FILE"], "")
 
     def test_declining_the_openshell_install_stops_before_anything_is_built(self):
         self.install_stubs(openshell=False)
@@ -946,7 +1150,7 @@ class OnboardingTests(unittest.TestCase):
     def test_running_out_of_answers_fails_instead_of_looping(self):
         self.install_stubs(openshell=False)
 
-        result = self.onboard("n", "n", API_KEY, "gpt-test", "", "", "", "", "abc")
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY)
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("no answer for", result.stderr)

@@ -2,34 +2,63 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Ask for the per-machine gateway settings and write .env from .env.example.
+# Ask for the per-machine gateway settings and write public model settings to .env from .env.example.
 #
 #   scripts/configure_env.sh openshell|docker|host [WORK_DIR]
 #
 # WORK_DIR, when given, is the gateway's working folder without asking (onboarding passes the data
 # folder of a GPU worker on this machine).
 #
-# Defaults come from the current .env when there is one, otherwise from .env.example. The new
-# .env keeps the template's order and comments, and lines the template does not have are dropped.
+# Defaults come from the current workspace, then .env, then .env.example. The plan supervisor and
+# gear profile (KHAI_DEFT_*) is not asked: it gets the harness endpoint, model and key. Nor are the
+# model sources' keys (NGC_API_KEY, HF_TOKEN): /ngc_api and /hugging_face set them in the KHAI CLI.
+# The new .env keeps the template's order and comments, and lines the template does not have are dropped.
 # The model token limits are template lines like the others: the current values are kept, else the
 # template's are written. An existing .env is first copied to .env.backup-<timestamp>.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-declare -A TEMPLATE=() CURRENT=() ANSWERS=()
+declare -A TEMPLATE=() CURRENT=() ANSWERS=() WORKSPACE_KEYS=()
 
 usage() {
   info "Usage: $0 openshell|docker|host [WORK_DIR]"
 }
 
-# The value offered for KEY: the current .env's, else the template's.
+# The value offered for KEY: the current setting, else the template's.
 default_for() {
   if [[ -v CURRENT[$1] ]]; then
     printf '%s' "${CURRENT[$1]}"
   else
     printf '%s' "${TEMPLATE[$1]:-}"
   fi
+}
+
+# Only public values and credential presence flags cross from config.yaml into the launcher.
+load_workspace_defaults() {
+  local config=$1/config.yaml fields field key value previous credential
+  local harness_key=${CURRENT[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}
+  [ -f "$config" ] || return 0
+  fields=$(workspace_settings userconfig <"$config") || fail "cannot read onboarding settings from $config"
+  while IFS= read -r field; do
+    key=${field%%=*}
+    value=${field#*=}
+    case "$key" in
+      KHAI_LLM_API_KEY|NGC_API_KEY|HF_TOKEN)
+        WORKSPACE_KEYS[$key]=$value
+        credential=$key
+        if [ "$key" = KHAI_LLM_API_KEY ]; then credential=$harness_key; fi
+        unset 'CURRENT[$credential]'
+        ;;
+      KHAI_LLM_BASE_URL)
+        # A bootstrap key for an old endpoint must never be offered for the new one.
+        previous=${CURRENT[$key]:-}
+        if [ "${previous%/}" != "${value%/}" ]; then unset 'CURRENT[$harness_key]'; fi
+        CURRENT[$key]=$value
+        ;;
+      KHAI_LLM_MODEL) CURRENT[$key]=$value ;;
+    esac
+  done <<<"$fields"
 }
 
 is_port() {
@@ -43,127 +72,73 @@ is_ip_address() {
 
 # ask_setting KEY QUESTION [CHECK DESCRIPTION]: ask until CHECK accepts the answer.
 ask_setting() {
-  local key=$1 question=$2 check=${3:-} description=${4:-} answer
+  local key=$1 question=$2 check=${3:-} description=${4:-} answer default
+  default=$(default_for "$key")
+  if [ -n "$check" ] && ! "$check" "$default"; then default=${TEMPLATE[$key]:-}; fi
   while true; do
-    ask answer "$question" "$(default_for "$key")"
+    ask answer "$question" "$default" "${CURRENT[$key]:-}"
     if [ -z "$check" ] || "$check" "$answer"; then
       ANSWERS[$key]=$answer
       return 0
     fi
-    warn "$answer is not $description"
+    warn "Enter $description"
   done
 }
 
 ask_model_settings() {
-  local key
-  ask_secret key "Model API key (KHAI_LLM_API_KEY)" "$(default_for KHAI_LLM_API_KEY)"
-  ANSWERS[KHAI_LLM_API_KEY]=$key
-  if [ -z "$key" ]; then
-    warn "no API key; chat requests will fail until KHAI_LLM_API_KEY is set in .env"
+  ask_setting KHAI_LLM_BASE_URL "Harness OpenAI-compatible endpoint" is_endpoint "an http(s) URL without credentials, query or fragment"
+  ask_setting KHAI_LLM_MODEL "Harness model (Intake and CV agent)" is_nonempty "a model name"
+
+  local key= keep= harness_key previous=${CURRENT[KHAI_LLM_BASE_URL]:-}
+  harness_key=$(default_for KHAI_LLM_API_KEY_ENV)
+  harness_key=${harness_key:-KHAI_LLM_API_KEY}
+  [[ $harness_key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "invalid harness credential variable"
+  if [[ -v TEMPLATE[$harness_key] || $harness_key == KHAI_DEFT_API_KEY || $harness_key == KHAI_VLM_API_KEY ]]; then
+    fail "use a separate environment variable for the harness API key"
   fi
-  ask_setting KHAI_LLM_MODEL "Model name (KHAI_LLM_MODEL, empty disables chat)"
-  ask_setting KHAI_LLM_BASE_URL "OpenAI-compatible endpoint (KHAI_LLM_BASE_URL)"
+  if [ "${ANSWERS[KHAI_LLM_BASE_URL]%/}" = "${previous%/}" ]; then
+    keep=keep
+    key=$(default_for "$harness_key")
+  fi
+  ask_secret key "Harness LLM API key" "$key" "$keep"
+  ANSWERS[$harness_key]=$key
+  ANSWERS[KHAI_LLM_API_KEY_ENV]=$harness_key
+  use_harness_for_deft
+  info "The plan supervisor, gear agents and Astra use this model too."
+  info "You can change either inference profile any time using /model in the KHAI CLI."
 }
 
-# Empty, or an http(s) URL; the gateway checks it exactly at startup.
-is_endpoint_or_empty() {
-  [ -z "$1" ] || [[ $1 =~ ^https?://[^[:space:]?#@/]+(/[^[:space:]?#]*)?$ ]]
+# The gateway performs full URL validation at startup.
+is_endpoint() {
+  [[ $1 =~ ^https?://[^[:space:]?#@/]+(/[^[:space:]?#]*)?$ ]]
 }
 
 is_nonempty() {
-  [ -n "$1" ]
+  [[ $1 == *[![:space:]]* ]]
 }
 
-no_vlm_endpoint() {
-  ANSWERS[KHAI_VLM_BASE_URL]=
-  ANSWERS[KHAI_VLM_MODEL]=
-  ANSWERS[KHAI_VLM_API_KEY]=
-  ANSWERS[KHAI_VLM_ALLOW_HTTP]=false
+# The plan supervisor, gears and Astra (the DEFT profile) start on the harness endpoint, model and
+# key; /model (deft vlm) gives them their own later.
+use_harness_for_deft() {
+  ANSWERS[KHAI_DEFT_BASE_URL]=${ANSWERS[KHAI_LLM_BASE_URL]}
+  ANSWERS[KHAI_DEFT_MODEL]=${ANSWERS[KHAI_LLM_MODEL]}
+  ANSWERS[KHAI_DEFT_API_KEY]=${ANSWERS[${ANSWERS[KHAI_LLM_API_KEY_ENV]}]}
 }
 
-# The gap analysis' own VLM endpoint, optional (README, Gap analysis VLM): an OpenAI-compatible
-# endpoint that answers the Responses API with images, its model and its key, which may be empty for
-# an endpoint that needs none. Empty (or none, which clears the current one): the gap analysis asks
-# the chat model's endpoint. In the chat a plan can ask either; the key goes with the endpoint. Plain
-# http:// needs a yes, which sets KHAI_VLM_ALLOW_HTTP.
-ask_vlm_settings() {
-  local key url current default question plain=n needs_key=y
-  if [ -z "${ANSWERS[KHAI_LLM_MODEL]}" ]; then
-    no_vlm_endpoint  # without chat no plan is made, so the gap analysis has no endpoint to choose
-    return 0
-  fi
-  current=$(default_for KHAI_VLM_BASE_URL)
-  default=$current
-  while true; do
-    question="Gap analysis VLM endpoint, optional (KHAI_VLM_BASE_URL, empty: the chat model's endpoint)"
-    [ -z "$default" ] || question="Gap analysis VLM endpoint (KHAI_VLM_BASE_URL, none: the chat model's endpoint)"
-    ask url "$question" "$default"
-    [ "$url" != none ] || url=
-    if ! is_endpoint_or_empty "$url"; then
-      warn "$url is not an http(s):// URL without query or credentials"
-      continue
-    fi
-    [[ $url == http://* ]] || break
-    # Plain HTTP once allowed for this same endpoint stays allowed by default.
-    plain=n
-    [ "$url" != "$current" ] || [ "$(default_for KHAI_VLM_ALLOW_HTTP)" != true ] || plain=y
-    confirm "$url is plain HTTP: send the gap analysis' images and key to it unencrypted?" "$plain" && break
-    default=
+# The model sources' keys, both optional (README, Model sources), are not asked: /ngc_api and
+# /hugging_face set them in the KHAI CLI. A key the launcher already has (a legacy .env value, or one an
+# earlier onboarding staged that the gateway has not saved yet) is staged again, since the new .env and
+# its backup never hold one; a key in the workspace's config.yaml stays there. A download from a source
+# that needs a missing key fails with source_key_missing.
+keep_model_source_keys() {
+  local name value
+  for name in NGC_API_KEY HF_TOKEN; do
+    value=$(default_for "$name")
+    if [ -n "$value" ]; then ANSWERS[$name]=$value; fi
   done
-  if [ -z "$url" ]; then
-    no_vlm_endpoint
-    info "The gap analysis asks the chat model's endpoint (KHAI_LLM_BASE_URL)."
-    return 0
-  fi
-  ANSWERS[KHAI_VLM_BASE_URL]=$url
-  if [[ $url == http://* ]]; then
-    ANSWERS[KHAI_VLM_ALLOW_HTTP]=true
-  else
-    ANSWERS[KHAI_VLM_ALLOW_HTTP]=false
-  fi
-  ask_setting KHAI_VLM_MODEL "VLM model name at that endpoint (KHAI_VLM_MODEL)" is_nonempty "a model name"
-  # An endpoint that needed no key before still needs none by default.
-  [ "$url" != "$current" ] || [ -n "$(default_for KHAI_VLM_API_KEY)" ] || needs_key=n
-  if confirm "Does that endpoint need an API key?" "$needs_key"; then
-    ask_secret key "VLM API key (KHAI_VLM_API_KEY)" "$(default_for KHAI_VLM_API_KEY)"
-    ANSWERS[KHAI_VLM_API_KEY]=$key
-    if [ -z "$key" ]; then
-      warn "no KHAI_VLM_API_KEY; the gap analysis asks $url without a key until it is set in .env"
-    fi
-  else
-    ANSWERS[KHAI_VLM_API_KEY]=
-    info "No VLM key: the gap analysis asks $url without one."
-  fi
-}
-
-# The model sources' keys, both optional (README, Model sources): a plan that downloads a teacher from a
-# source that needs a missing key fails with source_key_missing when its gear stage starts.
-ask_model_source_keys() {
-  local key
-  ask_secret key "NGC API key for ngc:// models, optional (NGC_API_KEY)" "$(default_for NGC_API_KEY)"
-  ANSWERS[NGC_API_KEY]=$key
-  if [ -z "$key" ]; then
-    warn "no NGC_API_KEY; a plan that downloads a model from NGC (the PAS teacher's checkpoint) fails" \
-      "with source_key_missing until it is set in .env"
-  fi
-  ask_secret key "Hugging Face token for gated or private hf:// models, optional (HF_TOKEN)" \
-    "$(default_for HF_TOKEN)"
-  ANSWERS[HF_TOKEN]=$key
-  if [ -z "$key" ]; then
-    info "No HF_TOKEN: public Hugging Face models download without one; a gated or private one fails" \
-      "with source_key_missing."
-  fi
-}
-
-ask_network_settings() {
-  ask_setting KHAI_GATEWAY_PORT "Gateway port on 127.0.0.1 (KHAI_GATEWAY_PORT)" is_port "a port number"
-  ask_setting KHAI_WORKER_LISTENER_ADDRESS \
-    "Worker listener address, 0.0.0.0 for local and remote workers (KHAI_WORKER_LISTENER_ADDRESS)" \
-    is_ip_address "an IP address"
-  ask_setting KHAI_WORKER_LISTENER_PORT "Worker listener port (KHAI_WORKER_LISTENER_PORT)" \
-    is_port "a port number"
-  if [ "${ANSWERS[KHAI_GATEWAY_PORT]}" = "${ANSWERS[KHAI_WORKER_LISTENER_PORT]}" ]; then
-    fail "the gateway and the worker listener need different ports"
+  if [ -z "${ANSWERS[NGC_API_KEY]:-}" ] && [ "${WORKSPACE_KEYS[NGC_API_KEY]:-}" != True ]; then
+    info "No NGC API key yet: the GPU smoke test and other ngc:// model downloads need one; set it with" \
+      "/ngc_api in the KHAI CLI."
   fi
 }
 
@@ -174,7 +149,7 @@ ask_work_dir() {
   default=$(default_for KHAI_WORK_DIR)
   [ -n "$default" ] || default=$(default_work_dir)
   while true; do
-    ask answer "Gateway working folder on this machine, shared with the gateway and a local worker (KHAI_WORK_DIR)" "$default"
+    ask answer "Gateway working folder on this machine, shared with the gateway and a local worker (KHAI_WORK_DIR)" "$default" "${CURRENT[KHAI_WORK_DIR]:-}"
     [ "$answer" = / ] || answer=${answer%/}
     problem=$(work_dir_problem "$answer")
     if [ -z "$problem" ]; then
@@ -205,7 +180,9 @@ format_value() {
 # The template line for KEY=..., with the answer or the current value in place of its default.
 filled_line() {
   local key=${1%%=*} value
-  if [[ -v ANSWERS[$key] ]]; then
+  if [[ $key == HF_TOKEN || $key == NGC_API_KEY ]]; then
+    value=
+  elif [[ -v ANSWERS[$key] ]]; then
     value=${ANSWERS[$key]}
   else
     value=$(default_for "$key")
@@ -217,7 +194,19 @@ backup_current_env() {
   local backup
   [ -f "$ENV_FILE" ] || return 0
   backup="$ENV_FILE.backup-$(date +%Y%m%d-%H%M%S)"
-  cp -p "$ENV_FILE" "$backup"
+  local line name harness_key=${CURRENT[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}
+  (umask 077
+   while IFS= read -r line || [ -n "$line" ]; do
+     name=
+     if [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+       name=${BASH_REMATCH[2]}
+     fi
+     if is_model_key "$name" "$harness_key"; then
+       printf '%s=\n' "$name"
+     else
+       printf '%s\n' "$line"
+     fi
+   done <"$ENV_FILE" >"$backup")
   info "Saved the previous settings to $backup"
 }
 
@@ -245,14 +234,20 @@ main() {
   read_env_file "$ENV_TEMPLATE" TEMPLATE
   if [ -f "$ENV_FILE" ]; then
     read_env_file "$ENV_FILE" CURRENT
-    info "Defaults come from your current $ENV_FILE."
+  fi
+  local keys=${CURRENT[KHAI_MODEL_CREDENTIALS_FILE]:-} name
+  if [ -n "$keys" ] && [ -r "$keys" ]; then
+    local -A injected=()
+    read_env_file "$keys" injected
+    for name in "${!injected[@]}"; do
+      if is_model_key "$name" "${CURRENT[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}"; then CURRENT[$name]=${injected[$name]}; fi
+    done
   fi
   ANSWERS[KHAI_DEPLOY_MODE]=$1
+  load_workspace_defaults "${2:-${CURRENT[KHAI_WORK_DIR]:-$(default_work_dir)}}"
 
   ask_model_settings
-  ask_vlm_settings
-  ask_model_source_keys
-  ask_network_settings
+  keep_model_source_keys
   if [ $# -eq 2 ]; then
     check_work_dir "$2"
     ANSWERS[KHAI_WORK_DIR]=$2
@@ -263,10 +258,12 @@ main() {
   if [ "$1" = openshell ]; then
     ask_sandbox_settings
   fi
+  ANSWERS[KHAI_MODEL_CREDENTIALS_FILE]=
+  stage_model_credentials ANSWERS
+  if [ -f "${ANSWERS[KHAI_WORK_DIR]}/config.yaml" ]; then
+    info "Existing config.yaml settings take precedence. Use /model, /hugging_face, /ngc_api and /system in the CLI to update them."
+  fi
   write_env
-  info "Model token limits: $(default_for KHAI_LLM_MAX_CONTEXT_TOKENS) context and" \
-    "$(default_for KHAI_LLM_MAX_OUTPUT_TOKENS) output tokens; the gateway lowers them to what the" \
-    "endpoint reports (README, Model token limits)."
 }
 
 main "$@"

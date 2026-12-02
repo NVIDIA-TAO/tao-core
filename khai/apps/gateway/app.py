@@ -8,7 +8,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from khai.core.errors import CapabilityError, ErrorCategory, KhaiError
 from khai.harness.planning.coordinator import PlanRuntime
@@ -84,6 +84,9 @@ def _smoke_sse(event: "SmokeEvent") -> str:
 
 
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+_SSE_RESPONSES = {
+    200: {"description": "Server-sent events", "content": {"text/event-stream": {"schema": {"type": "string"}}}}
+}
 
 
 def _endpoint_view(
@@ -108,6 +111,7 @@ def create_app(
     cv_compute: "RegisteredCompute | None" = None,
     telemetry: Any = None,
     telemetry_scope: Any = None,
+    configuration: Any = None,
 ) -> "FastAPI":
     """Build the gateway app; fastapi is imported here so importing this module stays cheap.
 
@@ -118,9 +122,9 @@ def create_app(
     ``cv_compute`` (the gear sessions' compute backend) runs its calls on the app's event loop from
     when the app starts, before the plans start.
     """
-    from fastapi import FastAPI, Query, Request
+    from fastapi import Body, FastAPI, Query, Request
     from fastapi.exceptions import RequestValidationError
-    from fastapi.responses import JSONResponse, Response, StreamingResponse
+    from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
     from pydantic import BaseModel
     from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -160,8 +164,11 @@ def create_app(
         async with AsyncExitStack() as cleanup:
             if close_resources is not None:
                 cleanup.push_async_callback(close_resources)
-            if chat is not None:
-                cleanup.push_async_callback(chat.close)
+            async def close_chat():
+                current = configuration.chat if configuration else chat
+                if current:
+                    await current.close()
+            cleanup.push_async_callback(close_chat)
             if worker_listener is not None:
                 await worker_listener.start()
                 cleanup.push_async_callback(worker_listener.close)
@@ -174,12 +181,23 @@ def create_app(
                 cleanup.push_async_callback(gpu_smoke.close)
             if cv_compute is not None:
                 cv_compute.start(asyncio.get_running_loop())
+            async def stop_plans():
+                current = configuration.plans if configuration else plans
+                if current and (configuration or chat is not None):
+                    await asyncio.to_thread(current.stop)
+            cleanup.push_async_callback(stop_plans)
             if plans is not None and chat is not None:
-                cleanup.push_async_callback(asyncio.to_thread, plans.stop)
                 plans.start(chat, asyncio.get_running_loop())
+            if configuration:
+                configuration.start()
             yield
 
-    app = FastAPI(title="khai gateway", lifespan=lifespan)
+    app = FastAPI(title="KHAI Gateway API", version=str(API_VERSION), lifespan=lifespan)
+
+    @app.get("/", include_in_schema=False)
+    async def api_docs() -> RedirectResponse:
+        return RedirectResponse("docs")
+
     if telemetry_scope is not None:
         from khai.apps.gateway.telemetry import install_routes
         install_routes(app, telemetry, telemetry_scope)
@@ -193,11 +211,12 @@ def create_app(
         return storage_endpoints
 
     def require_chat() -> ChatService:
-        if chat is None:
+        current = configuration.chat if configuration else chat
+        if current is None:
             raise CapabilityError(
-                CHAT_NOT_CONFIGURED, "Chat is not configured; set KHAI_LLM_MODEL"
+                CHAT_NOT_CONFIGURED, "Configure khai llm using /model in the KHAI CLI"
             )
-        return chat
+        return current
 
     @app.middleware("http")
     async def _loopback_hosts_only(request: Request, call_next: Any) -> Any:
@@ -232,6 +251,31 @@ def create_app(
             _envelope(422, "invalid_request", f"Invalid request parameters: {fields}")
         )
 
+    if configuration is not None:
+        @app.get("/v1/config", summary="Read settings, credential presence and pending restart state")
+        async def get_configuration() -> dict:
+            return configuration.public()
+
+        @app.put("/v1/config/{group}")
+        async def update_configuration(
+            group: Literal["khai", "deft", "hugging_face", "ngc_api", "system"],
+            body: dict = Body(
+                ...,
+                description=(
+                    "Model profiles require base_url, model and api_key (which may be empty). "
+                    "Registry profiles take api_key. An empty string clears the credential. "
+                    "System updates take one or more editable systemconfig fields from GET /v1/config."
+                ),
+                openapi_examples={
+                    "model": {"value": {"base_url": "http://localhost:8000/v1", "model": "my-model", "api_key": ""}},
+                    "registry": {"value": {"api_key": ""}},
+                    "system": {"value": {"KHAI_GATEWAY_PORT": 8650}},
+                },
+            ),
+        ) -> dict:
+            """Check a user profile before saving it, or stage system settings for the next restart."""
+            return await configuration.update(group, body)
+
     @app.get("/v1/user")
     async def get_user() -> Any:
         return service.current_user()
@@ -262,7 +306,7 @@ def create_app(
         handle = await require_chat().start_turn(session_id, body.text)
         return await handle.result()
 
-    @app.post("/v1/sessions/{session_id}/chat/stream")
+    @app.post("/v1/sessions/{session_id}/chat/stream", response_class=StreamingResponse, responses=_SSE_RESPONSES)
     async def chat_turn_stream(session_id: str, body: ChatBody) -> StreamingResponse:
         # Validation errors surface here as normal HTTP errors, before the stream opens.
         handle = await require_chat().start_turn(session_id, body.text)
@@ -300,7 +344,7 @@ def create_app(
         require_endpoints().remove(endpoint_url)
         return Response(status_code=204)
 
-    @app.post("/v1/smoke-tests/gpu")
+    @app.post("/v1/smoke-tests/gpu", response_class=StreamingResponse, responses=_SSE_RESPONSES)
     async def gpu_smoke_test(body: GpuSmokeBody) -> StreamingResponse:
         # Validation and a run already in progress surface here, before the stream opens.
         if gpu_smoke is None:
@@ -334,7 +378,7 @@ def create_app(
     @app.get("/v1/sessions/{session_id}/progress")
     async def plan_progress_view(session_id: str) -> Any:
         # The plan threads' last view of the session's plans: no store read, so it can be polled.
-        return plan_progress(plans, session_id)
+        return plan_progress(configuration.plans if configuration else plans, session_id)
 
     @app.get("/v1/sessions/{session_id}/plans/{plan_id}")
     async def get_plan(session_id: str, plan_id: str) -> Any:

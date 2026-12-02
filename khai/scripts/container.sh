@@ -102,6 +102,12 @@ cmd_run() {
     work_arguments=(--mount "type=bind,src=$WORK_DIR,dst=$WORK_DIR" --group-add "$(id -g)")
     image_arguments=(--entrypoint bash "$IMAGE_TAG" -c "$(gateway_script)" khai-gateway "$LOG_DIR")
   fi
+  prepare_gateway_credentials
+  local keys=${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]:-}
+  if [ -n "$keys" ] && [ -z "$WORK_DIR" ]; then
+    [ -r "$keys" ] || fail "inference credentials unavailable; supply them again before starting"
+    work_arguments+=(--mount "type=bind,src=$keys,dst=$keys,readonly")
+  fi
   # Refuse to replace a container whose state lived only in its writable layer. An
   # operator must export that state before explicitly deleting the old container.
   if container_exists; then
@@ -120,8 +126,7 @@ cmd_run() {
   else
     docker volume create "$STATE_VOLUME" >/dev/null
   fi
-  # The settings include the model key, so they go through a private file rather than the
-  # command line, and the file is removed as soon as Docker has read it.
+  # Use a short-lived private env file for deployment settings. The bootstrap credentials travel in the shared workspace.
   GATEWAY_ENV_FILE=$(mktemp)
   trap 'rm -f "$GATEWAY_ENV_FILE"' EXIT
   write_gateway_env_file "$GATEWAY_ENV_FILE"

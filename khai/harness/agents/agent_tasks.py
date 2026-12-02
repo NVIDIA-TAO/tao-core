@@ -117,6 +117,7 @@ class LlmAgentTasks:
     retries: RetryPolicy = field(default_factory=RetryPolicy)
 
     def run(self, task: AgentTask) -> AgentTaskResult:
+        model = self.model
         with observe(
             self.telemetry,
             "agent.decision",
@@ -133,7 +134,7 @@ class LlmAgentTasks:
                     dict(task.default),
                     AnsweredBy.DEFAULT,
                     error=reason["code"],
-                    provenance=self._provenance("default", reason=reason),
+                    provenance=self._provenance(model.model, "default", reason=reason),
                 )
             observation.attributes.update(
                 answered_by=outcome.answered_by.value,
@@ -161,8 +162,9 @@ class LlmAgentTasks:
             )
             return outcome
 
+    @staticmethod
     def _provenance(
-        self,
+        model: ModelRef,
         source: str,
         *,
         reason: Mapping[str, Any] | None = None,
@@ -172,7 +174,7 @@ class LlmAgentTasks:
             "schema_version": 1,
             "source": source,
             "fallback_policy": "use_default",
-            "requested_model": {"provider": self.model.model.provider, "name": self.model.model.name},
+            "requested_model": {"provider": model.provider, "name": model.name},
         }
         if reason is not None:
             record["reason"] = reason
@@ -181,7 +183,8 @@ class LlmAgentTasks:
         return record
 
     async def _ask(self, task: AgentTask) -> AgentTaskResult:
-        structured = self.llm.capabilities(self.model.model).supports_structured_output
+        llm, model = self.llm, self.model
+        structured = llm.capabilities(model.model).supports_structured_output
         content = json.dumps({"task": task.name, "request": task.request})
         if not structured:
             content += ANSWER_FORMAT.format(schema=json.dumps(task.result_schema))
@@ -193,14 +196,14 @@ class LlmAgentTasks:
         for _ in range(self.attempts):
             request = LLMRequest(
                 request_id=uuid.uuid4().hex,
-                model=self.model,
+                model=model,
                 messages=tuple(messages),
                 response_schema=task.result_schema if structured else None,
             )
             turn = await with_retries(
-                lambda request=request: self.llm.generate(request),
+                lambda request=request: llm.generate(request),
                 self.retries,
-                on_retry=notice_logger(_LOGGER, model=self.model.model.name, task=task.name),
+                on_retry=notice_logger(_LOGGER, model=model.model.name, task=task.name),
             )
             input_tokens += turn.usage.input_tokens or 0
             output_tokens += turn.usage.output_tokens or 0
@@ -218,7 +221,7 @@ class LlmAgentTasks:
                 AnsweredBy.AGENT,
                 input_tokens,
                 output_tokens,
-                provenance=self._provenance("llm", effective_model=turn.effective_model),
+                provenance=self._provenance(model.model, "llm", effective_model=turn.effective_model),
             )
         return AgentTaskResult(
             dict(task.default),
@@ -226,7 +229,7 @@ class LlmAgentTasks:
             input_tokens,
             output_tokens,
             "invalid_answer",
-            provenance=self._provenance("default", reason={"code": "invalid_answer"}),
+            provenance=self._provenance(model.model, "default", reason={"code": "invalid_answer"}),
         )
 
 

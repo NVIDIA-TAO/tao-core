@@ -52,8 +52,13 @@ class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.port = server.__enter__()
         self.addCleanup(server.__exit__, None, None, None)
 
+    def isolated(self):
+        """No developer .env, and no gateway address another workspace published, can redirect the
+        CLI from this test's gateway (a published address wins over the environment)."""
+        return {"HOME": str(self.directory), "KHAI_ENV_FILE": str(self.directory / "absent.env")}
+
     def run_cli(self, *argv, port=None):
-        environment = {"KHAI_GATEWAY_PORT": str(port or self.port)}
+        environment = {**self.isolated(), "KHAI_GATEWAY_PORT": str(port or self.port)}
         out, err = io.StringIO(), io.StringIO()
         code = main(list(argv), environment=environment, stdout=out, stderr=err)
         return code, out.getvalue(), err.getvalue()
@@ -140,6 +145,7 @@ class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
     def test_gateway_serve_validates_configuration_before_starting(self):
         out, err = io.StringIO(), io.StringIO()
         base = {
+            "HOME": str(self.directory),
             "KHAI_ENV_FILE": str(self.directory / "no-such.env"),
         }
         for environment, expected in (
@@ -159,7 +165,7 @@ class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         code = main(
             list(argv),
-            environment={"KHAI_ENV_FILE": str(env_file), **(environment or {})},
+            environment={**self.isolated(), "KHAI_ENV_FILE": str(env_file), **(environment or {})},
             stdout=out,
             stderr=err,
         )

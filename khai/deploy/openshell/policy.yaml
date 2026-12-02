@@ -29,7 +29,7 @@ process:
 
 # Egress is default-deny: only the endpoints below are reachable, and only by the listed binaries.
 network_policies:
-  # The gateway's only outbound call: HTTPS to the model endpoint (KHAI_LLM_BASE_URL).
+  # Harness inference endpoint (KHAI_LLM_BASE_URL).
   # Edit `host` (and `port`) to match your endpoint.
   model_endpoint:
     name: model_endpoint
@@ -57,9 +57,8 @@ network_policies:
       # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
       - path: /usr/local/bin/python3.*
 
-  # The gap analysis' own VLM endpoint (KHAI_VLM_BASE_URL), when onboarding set one: the gateway
-  # checks there a VLM model or endpoint a plan chooses before it is proposed (the gap analysis
-  # itself runs on the worker). To allow it, uncomment the rule below and set `host` and `port` to
+  # The DEFT endpoint (KHAI_DEFT_BASE_URL) serves the supervisor and gear decisions.
+  # Astra uses the same endpoint from the worker. To allow it, uncomment the rule below and set `host` and `port` to
   # the endpoint's, then apply it to a running sandbox with
   #   openshell policy set --policy <this file> <KHAI_SANDBOX_NAME>
   # A private (RFC 1918) address also needs `allowed_ips` with its /32, and a plain http:// endpoint
@@ -76,7 +75,7 @@ network_policies:
   #     - path: /usr/local/bin/python3.*
 
   # Teacher weights the harness downloads into the models store when a plan is approved
-  # (khai.integrations model_sources), with NGC_API_KEY / HF_TOKEN from .env. Downloads follow
+  # (khai.integrations model_sources), with NGC_API_KEY / HF_TOKEN from the gateway configuration. Downloads follow
   # redirects to the providers' file hosts, listed here too.
   model_sources:
     name: model_sources

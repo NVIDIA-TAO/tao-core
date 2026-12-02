@@ -36,11 +36,8 @@ class CvContext:
     the predefined workflows. ``defaults``: a loaded defaults document
     (``khai.core.cv.defaults.load(overrides)``); the shipped one if omitted. ``stores``: where the site
     keeps its datasets and model files (``stores.Stores``); None when the site declares none.
-    ``llm_endpoint``: the gateway's own LLM endpoint (``ENDPOINT_PARAMS``); ``vlm_endpoint``: the gap
-    analysis' own VLM endpoint (the gateway's KHAI_VLM_* settings, from onboarding), the same way.
-    ``defaults`` point every method that calls one at the VLM endpoint, else at the LLM's
-    (``loop.session.endpoint_defaults``), and a request may ask either (``endpoints``). None for both:
-    those methods keep the CV defaults' endpoint.
+    The gateway supplies the DEFT endpoint for plan inference. Standalone callers can supply
+    an endpoint through the older ``llm_endpoint`` argument or use their CV defaults.
     """
 
     bindings: BindingCatalog
@@ -58,9 +55,9 @@ class CvContext:
 
     @property
     def endpoints(self) -> tuple[Mapping[str, str], ...]:
-        """The gateway's inference endpoints a method that calls one may ask, its default first: the gap
-        analysis' VLM endpoint, then the LLM's (those it has)."""
-        return tuple(endpoint for endpoint in (self.vlm_endpoint, self.llm_endpoint) if endpoint is not None)
+        """The inference profile available to plan methods."""
+        endpoint = self.vlm_endpoint or self.llm_endpoint
+        return (endpoint,) if endpoint is not None else ()
 
     def endpoint(self, base_url: Any) -> Mapping[str, str] | None:
         """The gateway's endpoint (``endpoints``) at ``base_url``, a trailing slash aside: the first
@@ -79,6 +76,12 @@ class CvContext:
         params = {**self.defaults["methods"].get(module, {}).get(method["name"], {}), **given}
         if not set(ENDPOINT_PARAMS) <= set(params) or params.get("verify") is False:
             return None
+        if self.vlm_endpoint is not None:
+            return {
+                "model": self.vlm_endpoint["model"],
+                "base_url": self.vlm_endpoint["base_url"],
+                "source": "gateway",
+            }
         if "model" in given:
             source = "request"
         else:

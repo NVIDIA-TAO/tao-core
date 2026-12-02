@@ -22,7 +22,8 @@ CHUNK_BYTES = 1 << 20
 def key_missing(uri: str, reason: str, variable: str) -> ProviderError:
     """``source_key_missing``: ``reason`` (why downloading ``uri`` needs a key), and the gateway's
     ``variable`` for it is unset or empty. Names the variable, never a value."""
-    message = f"{reason}, and {variable} is not set: set it in the gateway's .env and recreate the gateway"
+    command = "/hugging_face" if variable == "HF_TOKEN" else "/ngc_api"
+    message = f"{reason}. Set {variable} with {command} in the KHAI CLI."
     return ProviderError(SOURCE_KEY_MISSING, message, {"uri": uri, "variable": variable})
 
 

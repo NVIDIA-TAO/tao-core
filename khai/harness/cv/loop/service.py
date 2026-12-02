@@ -435,6 +435,7 @@ class CvService:
             telemetry=ports.telemetry,
         )
         self._workspace = workspace
+        self._recorded_profiles: dict[str, Any] = {}  # by plan: its record's DEFT profile (it never changes)
 
     def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
         recipes = {
@@ -1083,10 +1084,31 @@ class CvService:
 
     def reconcile(self) -> None:
         """Move every unfinished loop toward its plan: limits, job submission, polling and
-        cancellation."""
+        cancellation. A plan created with another DEFT profile is left to actions run with that
+        profile (``_runs_here``): its gear sessions save and send its Astra Jobs with the profile of
+        the action that submits or drives them."""
         for plan in self._store.active_plans():
-            if plan.status is not LoopStatus.QUEUED:
+            if plan.status is not LoopStatus.QUEUED and self._runs_here(plan):
                 self._reconcile(plan)
+
+    def _runs_here(self, plan: Plan) -> bool:
+        """Whether this service's DEFT profile (``CvContext.vlm_endpoint``) is the one ``plan``'s record
+        names (``resolved.vlm_endpoint``): the same model, base URL and credential reference. A plan
+        whose record names none, or that has no readable record, runs with any profile."""
+        recorded = self._recorded_profiles.get(plan.plan_id, False)
+        if recorded is False:
+            try:
+                record = json.loads((self._workspace / plan.plan_id / PLAN_FILE).read_bytes())
+                recorded = record["resolved"].get("vlm_endpoint")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                recorded = None
+            if not isinstance(recorded, Mapping):
+                recorded = None
+            self._recorded_profiles[plan.plan_id] = recorded
+        if not recorded:
+            return True
+        current = self._context.vlm_endpoint
+        return current is not None and _same_profile(recorded, current)
 
     @contextmanager
     def _logged_refusal(self, event: str, **fields: Any) -> Iterator[None]:
@@ -1219,6 +1241,15 @@ class CvService:
         stored = self._store.proposal(self._owner)
         if stored is None:
             raise NotFoundError("no_proposal", "There is no plan proposal to approve", {})
+        summary = stored.draft["summary"]
+        current = self._ports.context.vlm_endpoint or {}
+        if summary.get("deft_model") != current.get("model") or (
+            (summary.get("deft_base_url") or "").rstrip("/") != (current.get("base_url") or "").rstrip("/")
+        ):
+            raise ConflictError(
+                "deft_profile_changed",
+                "The DEFT profile changed. Draft and show a new proposal before approval."
+            )
         created = self._create_plan(stored.task, stored.digest, approved=stored)
         self._store.delete_proposal(self._owner)
         return created
@@ -2546,6 +2577,16 @@ def _killed_failure(steps: list[StepRecord]) -> str | None:
 def _waits_to_resume(plan: Plan) -> bool:
     """Whether ``plan`` failed and the plan scheduler resumes it by itself."""
     return plan.status is LoopStatus.FAILED and plan.auto_resume_at is not None
+
+
+def _same_profile(recorded: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    """Whether two DEFT profiles (``model``, ``base_url``, ``api_key_env``) are the same; a trailing
+    slash of the base URL does not count."""
+    return (
+        recorded.get("model") == current.get("model")
+        and str(recorded.get("base_url") or "").rstrip("/") == str(current.get("base_url") or "").rstrip("/")
+        and recorded.get("api_key_env") == current.get("api_key_env")
+    )
 
 
 def _preflight_failure(steps: list[StepRecord]) -> str | None:

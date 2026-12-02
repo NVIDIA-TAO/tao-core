@@ -23,6 +23,7 @@ from cv_support import (
     write_mgd_roles,
 )
 
+from khai.apps.config.cv import BUILTIN_CV_CONFIG
 from khai.core.cv.container import JobState
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions
@@ -328,6 +329,32 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         self.assertEqual((status["next"], answered), ("decide", []))
         stage = status["attempts"][0]["stages"][0]
         self.assertEqual((stage["status"], stage["values"]), ("succeeded", {"kpi": 1}))
+
+    def test_deft_uses_the_configured_gear_images(self):
+        production = json.loads(BUILTIN_CV_CONFIG.read_text())["data_gear"]["execution"]
+        images = production["images"]
+        if CV_IMAGE != images[production["default_image"]]:
+            self.skipTest("Set KHAI_TEST_CV_IMAGE to the default image pinned in khai-cv.json")
+        config = json.loads(self.config.read_text())
+        config["data_gear"]["execution"].update(
+            {key: production[key] for key in ("images", "default_image", "operation_images", "shm_size")}
+        )
+        self.config.write_text(json.dumps(config))
+
+        with self.assertLogs("khai.harness.cv.gear_session", level="INFO") as logs:
+            plan_id = self.started("agent")
+            status, answered = self.until_decide(plan_id)
+        self.assertEqual(status["next"], "decide", status)
+        self.assertEqual(status["attempts"][0]["stages"][0]["values"], {"kpi": 1})
+        self.assertEqual(set(answered), {"iteration_settings", "routing", "next_branch"})
+
+        opened = [r.khai_event_fields["images"] for r in logs.records if r.msg == "gear.containers_opened"]
+        self.assertIn(images, opened)
+        jobs = [r.khai_event_fields for r in logs.records if r.msg == "job.submitted"]
+        self.assertTrue({"analyze", "mine", "train", "evaluate"} <= {job["operation"] for job in jobs})
+        for job in jobs:
+            key = production["operation_images"].get(job["operation"], production["default_image"])
+            self.assertEqual(job["image"], images[key], job["operation"])
 
     def test_the_agent_flow_reports_each_decision_and_continues_once_answered(self):
         plan_id = self.started("agent")

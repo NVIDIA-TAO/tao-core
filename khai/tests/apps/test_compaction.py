@@ -97,7 +97,7 @@ def test_invalid_compaction_configuration_fails_before_provider_setup(overrides)
 
 @pytest.mark.parametrize("with_cv", [False, True])
 def test_composition_uses_estimator_for_configured_model_and_all_shared_loop_agents(with_cv):
-    configured = settings()
+    configured = settings(KHAI_DEFT_MODEL="plan", KHAI_DEFT_BASE_URL="https://plan.example/v1")
     cv = KhaiCvToolSettings(config_path=Path("/configured/cv.json")) if with_cv else None
     agents = _build_agents(
         _AgentSettings(llm=configured, cv=cv, gateway=AgentRef(name="intake", version="1")),

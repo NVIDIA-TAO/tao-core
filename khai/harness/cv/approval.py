@@ -6,6 +6,14 @@ from collections.abc import Mapping
 from typing import Any
 
 
+def proposal_model_notice(proposal: Mapping[str, Any]) -> str:
+    """Display the model recorded when the proposal was made, including for a stored proposal."""
+    model = proposal.get("summary", {}).get("deft_model")
+    if model:
+        return f"The plan supervisor and all LLM-backed gear steps are configured to use {model}."
+    return "This proposal has no recorded DEFT model for the plan supervisor and LLM-backed gear steps."
+
+
 def execution_disclosure(constraints: Mapping[str, Any]) -> str:
     """Show limits and prerequisites without treating configured targets as observed outcomes."""
     budget = constraints.get("budget", {})

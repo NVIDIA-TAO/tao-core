@@ -40,14 +40,9 @@ or a ``train.gpu_ids`` entry) is refused before any Job runs.
 ``decision_overdue_seconds`` (optional, default ``DECISION_OVERDUE_SECONDS``) is how long a plan
 may wait for the plan supervisor's decision after a gear stage ended before the user is told.
 
-The composition root may give the session an ``llm_endpoint``: the gateway's own LLM endpoint as
-the params a method that calls one takes (``ENDPOINT_PARAMS``: ``model``, ``base_url`` and
-``api_key_env``, the environment variable holding its API key), and a ``vlm_endpoint``: the gap
-analysis' own VLM endpoint, the same way. Every such method of the CV defaults
-(``gap_analysis.astra_attribute``) then defaults to the VLM endpoint, else to the LLM's, below a
-request's ``methods`` (``endpoint_defaults``); a request may ask either (``CvContext.endpoints``). A
-gear Job whose method names one of the ``credentials`` the composition root gives (each key's
-variable, with the base URL it may be sent to) gets that key (``GearSite.credentials``).
+The gateway injects its plan profile into ``vlm_endpoint``. Astra inherits its model, base URL and
+credential variable. A gear Job using that credential can receive it for the configured URL.
+Standalone callers can still provide a site default through ``llm_endpoint``.
 
 Only the scripted backend exists; the session refuses any other rather than pretending to train.
 The Model Gear is scripted when the scenario has a ``model_gear`` section, otherwise it is the

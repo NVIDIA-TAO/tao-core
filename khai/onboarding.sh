@@ -21,7 +21,9 @@ CLI_COMMAND=khai
 
 print_welcome() {
   info "KHAI gateway onboarding"
-  info "Answers in [brackets] are defaults; press Enter to accept them."
+  if [ ! -f "$ENV_FILE" ]; then
+    info "Answers in [brackets] are defaults; press Enter to accept them."
+  fi
 }
 
 check_docker() {
@@ -31,17 +33,18 @@ check_docker() {
 }
 
 choose_deploy_mode() {
-  local answer default=openshell
+  local answer default=host current=
   if [ -f "$ENV_FILE" ]; then
     load_settings
-    default=${SETTINGS[KHAI_DEPLOY_MODE]:-openshell}
+    default=${SETTINGS[KHAI_DEPLOY_MODE]:-host}
+    current=${SETTINGS[KHAI_DEPLOY_MODE]:-}
   fi
   step "Where should the gateway run?"
   info "Host runs the gateway directly as your Linux account's systemd user service."
   info "An OpenShell sandbox restricts the gateway's files and network to deploy/openshell/policy.yaml."
   info "A plain Docker container shares this machine's network."
   while true; do
-    ask answer "Gateway deployment (host, openshell, docker)" "$default"
+    ask answer "Gateway deployment (host, openshell, docker)" "$default" "$current"
     case "${answer,,}" in
       host) DEPLOY_MODE=host; break ;;
       openshell|y|yes) DEPLOY_MODE=openshell; break ;;
@@ -210,7 +213,7 @@ choose_worker() {
   step "GPU worker"
   info "A GPU worker on this machine is installed into $WORKER_ROOT; the gateway then works in its"
   info "data folder, $WORKER_ROOT/data, so the gateway and the worker share files directly."
-  if confirm "Install a GPU worker on this machine (needs Ubuntu, Docker and passwordless sudo)?" n; then
+  if confirm "Install a GPU worker on this machine (needs Ubuntu, Docker and passwordless sudo)?" y; then
     problem=$(work_dir_problem "$WORKER_ROOT/data")
     [ -z "$problem" ] || fail "the worker's data folder $WORKER_ROOT/data is $problem; set KHAI_WORKER_ROOT elsewhere"
     LOCAL_WORKER=y
@@ -228,15 +231,6 @@ install_worker() {
     || fail "the worker setup stopped (its KHAI_SETUP_ERROR code is above; log: $WORKER_ROOT/setup.log)." \
       "Fix the cause and run ./onboarding.sh again."
   info "The worker is installed in $WORKER_ROOT and registers with the gateway once it runs."
-}
-
-# Whether .env holds a value for the optional setting $1: "set" or "not set" (never the value).
-setting_state() {
-  if [ -n "${SETTINGS[$1]:-}" ]; then
-    printf 'set'
-  else
-    printf 'not set'
-  fi
 }
 
 print_next_steps() {
@@ -259,15 +253,7 @@ print_next_steps() {
     info "Logs:        $(gateway_log_dir "$work_dir")/, one per gateway start; '$manage logs' follows it."
   fi
   info "Working folder: $work_dir (see README, Working folder)."
-  info "Model keys:  NGC_API_KEY $(setting_state NGC_API_KEY), HF_TOKEN $(setting_state HF_TOKEN); a plan" \
-    "that needs a missing one fails with source_key_missing (README, Model sources)."
-  if [ -n "${SETTINGS[KHAI_VLM_BASE_URL]:-}" ]; then
-    info "Gap analysis VLM: ${SETTINGS[KHAI_VLM_MODEL]:-} at ${SETTINGS[KHAI_VLM_BASE_URL]}, KHAI_VLM_API_KEY" \
-      "$(setting_state KHAI_VLM_API_KEY); a plan can ask it or the chat model's endpoint (README, Gap analysis VLM)."
-    if [ "$DEPLOY_MODE" = openshell ]; then
-      info "             The sandbox policy must allow that endpoint first (see README)."
-    fi
-  fi
+  info "Use /model to view or change inference profiles, /ngc_api and /hugging_face for registry credentials, and /system for gateway settings."
   if [ "$LOCAL_WORKER" = y ]; then
     info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
   else

@@ -4,7 +4,10 @@
 """ChatService: persisted turns, history, failures, serialization and survival of listeners."""
 
 import asyncio
+import json
 import unittest
+from dataclasses import replace
+from unittest import mock
 
 from khai.core.contracts.events import HarnessEventKind
 from khai.core.contracts.runtime import PublicationQuery
@@ -13,6 +16,8 @@ from khai.core.contracts.tools import ToolCall
 from khai.core.errors import ConflictError, NotFoundError, ProviderError, ValidationError
 
 from khai.apps.bootstrap.factory import ApplicationFactory
+from khai.apps.config.llm import DeftModelSettings, LLMSettings
+from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.intake import INTAKE_BASE_PROMPT
 from khai.harness.runtime.engine import MAX_USER_TEXT_CHARS
 from khai.harness.planning.manager import automatic_message
@@ -87,6 +92,57 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         invocation = await reopened.store.invocations.load(session.invocations[0])
         self.assertTrue(invocation.is_terminal)
         self.assertEqual([m.role for m in invocation.messages], [Role.USER, Role.ASSISTANT])
+
+    async def test_proposal_shows_the_deft_model_even_when_both_agents_omit_it(self):
+        cv = self.directory / "khai-cv.json"
+        cv.write_text(json.dumps({
+            "db": "loop.sqlite", "workspace": "work", "site": "site.json",
+            "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "jobs"},
+        }))
+        (self.directory / "scenario.json").write_text("{}")
+        stores = {key: {"backend": "local", "root": key} for key in ("data", "models")}
+        (self.directory / "site.json").write_text(json.dumps({"stores": stores}))
+        llm = LLMSettings(
+            model_name="harness-chat", base_url="https://chat.example/v1", max_context_tokens=32000,
+            max_output_tokens=512,
+            deft=DeftModelSettings(model="operator/deft-vision", base_url="https://deft.example/v1"),
+        )
+        task = {
+            "schema_version": 1, "workflow": "deft_mining", "model": {"id": "siglip2-pas"},
+            "data_root": str(self.directory / "data"), "kpi": {"objectives": [{"metric": "retrieval_map", "target": 0.8}]},
+            "deployment": {"device": "gpu", "runtime": "ort"}, "budget": {"gpu_hours": 2},
+            "methods": {module: {"name": "deterministic_v2"} for module in ("gap_analysis", "mining")},
+        }
+
+        def tool(name, **arguments):
+            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE,
+                           tool_calls=(ToolCall(call_id=name, name=name, arguments=arguments),))
+
+        question = LLMTurn(text="Do you approve this plan?", finish_reason=FinishReason.END_TURN)
+        turns = [
+            tool("cv_agent", instruction="propose", intent="Train a retrieval model"),
+            tool("plan_propose", task=task, idempotency_key="proposal-1"),
+            LLMTurn(text="Proposal ready.", finish_reason=FinishReason.END_TURN), question,
+            tool("plan_proposal"), question,
+        ]
+        config = replace(self.config, llm=llm, cv=KhaiCvToolSettings(config_path=cv))
+        with (
+            mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
+            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=turns),
+        ):
+            application = await ApplicationFactory(config).open()
+            self.addAsyncCleanup(application.close_resources)
+            for request in ("Propose a plan", "Show the pending plan again"):
+                events = await self.turn(application.chat, request)
+                self.assertEqual([name for name, _ in events], ["accepted", "message", "done"])
+                self.assertEqual(events[1][1]["content"], (
+                    "The plan supervisor and all LLM-backed gear steps are configured to use operator/deft-vision."
+                    "\n\nDo you approve this plan?"
+                ))
+            session = await application.sessions.restore("s1")
+            self.assertEqual(session.transcript[-1].content, events[1][1]["content"])
+            invocation = await application.store.invocations.load(session.invocations[-1])
+            self.assertEqual(invocation.messages[-1].content, question.text)
 
     async def test_model_receives_system_prompt_then_history_then_new_message(self):
         llm = ScriptedLLM()

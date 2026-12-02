@@ -62,6 +62,12 @@ class GatewayClient:
         """Delete only a confirmed snapshot from the telemetry database."""
         return self._request("POST", "/v1/telemetry/delete", json=selection)
 
+    def configuration(self):
+        return self._request("GET", "/v1/config")
+
+    def update_configuration(self, group, fields):
+        return self._request("PUT", "/v1/config/" + _segment(group), json=fields, timeout=None)
+
     def get_user(self) -> dict[str, Any]:
         return self._request("GET", "/v1/user")
 
