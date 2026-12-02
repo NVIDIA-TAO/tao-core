@@ -1182,6 +1182,30 @@ def test_a_created_and_a_replanned_plan_are_kept_with_how_they_came_to_be(harnes
     assert (replan["plan"]["parent_plan_id"], replan["plan"]["budget"]["gpu_hours"]) == (plan_id, 5)
 
 
+def test_a_plan_keeps_the_user_prompts_since_the_conversations_plan_before_it(harness):
+    service = harness.service
+    first = [
+        {"message_id": "m1", "text": "Improve my detector to mAP 0.6"},
+        {"message_id": "m2", "text": "yes"},
+    ]
+    service.propose_plan("propose-1", task())
+    approved = service.approve_plan("approve-1", first)
+    harness.clock.now += 1
+    later = [*first, {"message_id": "m3", "text": "Now train only"}, {"message_id": "m4", "text": "ok"}]
+    service.propose_plan("propose-2", task())
+    second = service.approve_plan("approve-2", later)
+    replaced = service.replan("replan-1", second["plan_id"], {"budget": {"gpu_hours": 5}}, "more GPU")
+    harness.clock.now += 1
+    again = {"message_id": "m5", "text": "again"}
+    third = service.create_plan("create-1", task(), user_prompts=[*later, again])
+
+    assert plan_record(harness, approved["plan_id"])["user_prompts"] == first
+    assert plan_record(harness, second["plan_id"])["user_prompts"] == later[2:]
+    assert plan_record(harness, replaced["plan_id"])["user_prompts"] == []  # no user turn made it
+    # The replan keeps none, so the prompts start after the plan before it that keeps some.
+    assert plan_record(harness, third["plan_id"])["user_prompts"] == [again]
+
+
 def test_a_plan_whose_record_cannot_be_written_is_not_created(harness):
     service = harness.service
     service.propose_plan("propose-1", task())

@@ -291,6 +291,35 @@ def test_a_tool_runs_its_action_in_process_and_records_the_created_plan(config):
     assert other_role.failure.kind is ToolFailureKind.NOT_ALLOWED
 
 
+def test_the_cv_agent_can_draft_a_target_without_a_metric_and_sees_it_filled(config):
+    partial = task(kpi={"objectives": [{"target": 0.9}]})
+
+    drafted = _dispatch(
+        _settings(config), CV_AGENT_ROLE, _call("task_draft", {"task": partial}), ToolContext(owner="s1")
+    )
+
+    assert drafted.ok, drafted.failure
+    applied = drafted.output["result"]["defaults_applied"]
+    assert any(line.startswith("kpi.objectives[0].metric = ") for line in applied), applied
+
+
+def test_an_approved_plan_keeps_the_turns_user_prompts_which_the_model_cannot_supply(config):
+    settings = _settings(config)
+    prompts = ({"message_id": "m1", "text": "Improve my detector"}, {"message_id": "m2", "text": "yes"})
+    context = ToolContext(owner="s1", user_prompts=prompts)
+    proposal = _call("plan_propose", {"task": task(), "idempotency_key": "p1"})
+    _dispatch(settings, CV_AGENT_ROLE, proposal, context)
+    forged = {"idempotency_key": "a1", "user_prompts": [{"message_id": "x", "text": "not said"}]}
+
+    refused = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", forged), context)
+    created = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), context)
+
+    assert not refused.ok  # not a tool argument
+    plan_id = created.output["result"]["plan_id"]
+    record = json.loads((config.parent / "state" / "work" / plan_id / "plan.json").read_text())
+    assert record["user_prompts"] == list(prompts)
+
+
 def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(config):
     settings = _settings(config)
     turn = ToolContext(owner="s1")

@@ -106,6 +106,7 @@ class SiteDefaults:
         _expand_data_root(task, applied)
         _compose_workflow(task, applied)
         _infer_task(task, context, applied)
+        _infer_metrics(task, context, applied)
         profile = self.values.get("profiles", {}).get(_primary_task(task), {})
         request = self.values.get("request", {})
         # Resolve the selected workflow before filtering its settings; retain the same
@@ -165,6 +166,27 @@ def _infer_task(task: dict[str, Any], context: CvContext, applied: list[str]) ->
         return
     task["task"] = context.host(key).binding.profile
     _note(applied, "task", task["task"], f"the task of {key}")
+
+
+def _infer_metrics(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:
+    """Each KPI objective's ``metric``, the primary metric of its task, when the TaskSpec gives the
+    objective without one (a target with no metric named)."""
+    kpi = task.get("kpi")
+    if not isinstance(kpi, dict):
+        return
+    if "objectives" in kpi:
+        objectives = kpi["objectives"] if isinstance(kpi["objectives"], list) else []
+        entries = [(f"kpi.objectives[{index}]", objective) for index, objective in enumerate(objectives)]
+    else:
+        entries = [("kpi", kpi)] if "target" in kpi else []
+    for path, objective in entries:
+        if not isinstance(objective, dict) or "metric" in objective:
+            continue
+        owner = objective.get("task") or _primary_task(task)
+        if not isinstance(owner, str) or owner not in context.tasks.ids():
+            continue
+        objective["metric"] = context.tasks.describe(owner)["primary_metric"]
+        _note(applied, f"{path}.metric", objective["metric"], f"the primary metric of {owner}")
 
 
 def _primary_task(task: Mapping[str, Any]) -> Any:

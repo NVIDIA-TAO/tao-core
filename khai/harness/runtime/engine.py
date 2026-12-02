@@ -653,6 +653,7 @@ class ChatService:
             session=key,
             invocation_id=invocation_key.invocation_id,
             checkpoint=checkpoint,
+            user_prompts=_user_prompts(prepared.transcript),
         )
         window = await self._history_window(prepared)
         try:
@@ -1088,3 +1089,12 @@ class ChatService:
                 "status": status,
             },
         )
+
+
+def _user_prompts(transcript: Sequence[ConversationMessage]) -> tuple[dict[str, str], ...]:
+    """The user's prompts in ``transcript``, oldest first, as ``ToolContext.user_prompts``."""
+    return tuple(
+        {"message_id": message.message_id, "text": message.content}
+        for message in transcript
+        if message.role is Role.USER
+    )
