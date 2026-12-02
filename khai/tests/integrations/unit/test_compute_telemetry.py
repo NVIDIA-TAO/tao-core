@@ -77,7 +77,8 @@ def test_batch_ack_requires_commit_and_checks_worker_partition(tmp_path):
     asyncio.run(scenario())
 
 
-def test_worker_retries_lost_ack_without_duplicates_and_retains_local_history(tmp_path):
+@pytest.mark.parametrize("slow_ack", [False, True], ids=["ack_in_time", "ack_after_the_worker_gave_up"])
+def test_worker_retries_lost_ack_without_duplicates_and_retains_local_history(tmp_path, slow_ack):
     async def scenario():
         remote = await SQLiteTelemetryStore.open(tmp_path / "worker.sqlite")
         host_store = await SQLiteTelemetryStore.open(tmp_path / "host.sqlite")
@@ -94,6 +95,10 @@ def test_worker_retries_lost_ack_without_duplicates_and_retains_local_history(tm
                 self.calls += 1
                 if self.calls == 1:
                     raise ProviderError("lost_ack", "Committed but caller did not get acknowledgement")
+                if self.calls == 2 and slow_ack:
+                    # A slow commit: acknowledged after the worker stopped waiting (connect_timeout_seconds),
+                    # so the worker sends the batch again.
+                    await asyncio.sleep(0.3)
 
         sink = LostAck()
         host = HostWorkerListener(
@@ -127,15 +132,18 @@ def test_worker_retries_lost_ack_without_duplicates_and_retains_local_history(tm
             async def delivered():
                 return await remote.get_cursor(consumer, SCOPE) >= 1
 
-            await eventually(delivered)
-            assert sink.calls >= 2
+            await eventually(delivered, timeout=10)
+            # Each delivery the worker saw no acknowledgement for was sent again (a slow host can add one
+            # more), and the host kept one copy.
+            delivered_before_reconnect = sink.original_deliveries
+            assert delivered_before_reconnect >= (3 if slow_ack else 2)
             assert len((await host_store.query(SCOPE, filters={"event_name": "job.completed"})).records) == 1
             assert len((await remote.query(SCOPE, filters={"event_name": "job.completed"})).records) == 1
             assert host.is_connected("worker")
             # Reconnect reads the saved cursor instead of replaying acknowledged events.
             host._connections["worker"].abort()
             await asyncio.sleep(0.3)
-            assert sink.original_deliveries == 2
+            assert sink.original_deliveries == delivered_before_reconnect
         finally:
             stop.set()
             await task

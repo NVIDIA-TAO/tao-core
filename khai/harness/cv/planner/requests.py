@@ -157,15 +157,7 @@ def _method_issues(request: Mapping[str, Any]) -> list[Issue]:
 
 
 def _check_endpoints_filling_keys(request: Mapping[str, Any], context: CvContext) -> list[Issue]:
-    """With the gateway's own inference endpoints (``CvContext.endpoints``: the gap analysis' VLM
-    endpoint, then the LLM's), each method the request chooses that calls one (its params name an
-    endpoint, ``ENDPOINT_PARAMS``) asks one of them, with that endpoint's key: the gateway gives a Job
-    each key only for its own base URL (``GearSite.credentials``). A ``base_url`` the request gives
-    must be one of theirs; for any other the VLM check fails: an unknown inference endpoint. The key
-    follows the endpoint: an ``api_key_env`` the request gives must be the key variable of the
-    endpoint it asks (the default one without a ``base_url``). Fills (in ``request``) the method's
-    ``api_key_env`` from the endpoint its ``base_url`` names, and its ``model`` with that endpoint's
-    own when the request names none."""
+    """A gateway plan inherits the DEFT profile. Standalone legacy callers may supply a site endpoint."""
     endpoints = context.endpoints
     if not endpoints:
         return []
@@ -176,6 +168,24 @@ def _check_endpoints_filling_keys(request: Mapping[str, Any], context: CvContext
         if not set(ENDPOINT_PARAMS) <= set(params):
             continue
         path = ["methods", module, "params"]
+        if context.vlm_endpoint is not None:
+            endpoint = context.vlm_endpoint
+            for key in ENDPOINT_PARAMS:
+                if key not in given:
+                    continue
+                matches = given[key] == endpoint[key]
+                if key == "base_url":
+                    matches = str(given[key]).rstrip("/") == endpoint[key].rstrip("/")
+                if not matches:
+                    issues.append({
+                        "code": ErrorCode.INVALID_ARGUMENTS,
+                        "path": path + [key],
+                        "message": (
+                            "Astra uses the configured DEFT profile. Use /model in the CLI "
+                            "to change deft vlm, then omit this override."
+                        ),
+                    })
+            continue
         endpoint = context.endpoint(given["base_url"]) if "base_url" in given else endpoints[0]
         if endpoint is None:
             issues.append(

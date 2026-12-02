@@ -302,7 +302,8 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
 - **Plans have an owner.** Every action acts for an owner (`run_action`'s `owner`). It lists, reads and changes only that owner's plans; another
   owner's plan is reported as unknown. Idempotency keys are unique per owner, so two callers
   choosing the same key never collide. The khai.apps gateway passes the chat session id.
-  `reconcile` advances every owner's plans.
+  `reconcile` advances every owner's plans, except those created with another DEFT profile than the
+  action's: their own actions, which the gateway runs with that profile, advance them.
 - **KPI metrics come from the task profiles** (khai.core's CV catalog). A KPI objective must name
   a metric the task profile reports, within its bounds, and takes that metric's direction; the
   gears report no others.

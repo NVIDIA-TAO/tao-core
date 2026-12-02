@@ -63,21 +63,23 @@ class OpenAICompatibleConfig:
     model: ModelRef
     capabilities: ModelCapabilities
     base_url: str
-    api_key_env_var: str
+    api_key_env_var: str | None
     timeout_seconds: float
     max_response_bytes: int
     output_token_parameter: OutputTokenParameter
     allow_http: bool = False
+    use_responses: bool = False  # DEFT supervisor and gear decisions
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, ModelRef) or not isinstance(self.capabilities, ModelCapabilities):
             raise ValidationError("invalid_provider_config", "Expected typed model and capabilities")
         require_non_empty("base_url", self.base_url)
-        require_non_empty("api_key_env_var", self.api_key_env_var)
-        if _ENV_NAME_PATTERN.fullmatch(self.api_key_env_var) is None:
-            raise ValidationError(
-                "invalid_provider_config", "Credential reference must be an environment name"
-            )
+        if self.api_key_env_var is not None:
+            require_non_empty("api_key_env_var", self.api_key_env_var)
+            if _ENV_NAME_PATTERN.fullmatch(self.api_key_env_var) is None:
+                raise ValidationError(
+                    "invalid_provider_config", "Credential reference must be an environment name"
+                )
         if type(self.allow_http) is not bool:
             raise ValidationError("invalid_provider_config", "HTTP opt-in must be a boolean")
         self._validate_url()
@@ -208,9 +210,14 @@ class OpenAICompatibleProvider:
             )
         if failure is not None:
             raise failure
-        payload = _request_payload(request, self._config.output_token_parameter)
-        credential = os.environ.get(self._config.api_key_env_var)
-        if (
+        payload = (
+            _responses_payload(request)
+            if self._config.use_responses
+            else _request_payload(request, self._config.output_token_parameter)
+        )
+        key_env = self._config.api_key_env_var
+        credential = os.environ.get(key_env) if key_env is not None else None
+        if key_env is not None and (
             not credential
             or not credential.isascii()
             or any(character.isspace() or ord(character) < 32 for character in credential)
@@ -222,7 +229,7 @@ class OpenAICompatibleProvider:
             )
         return await self._send(payload, credential)
 
-    async def _send(self, payload: dict[str, Any], credential: str) -> LLMTurn:
+    async def _send(self, payload: dict[str, Any], credential: str | None) -> LLMTurn:
         dependency_failure = None
         try:
             import httpx
@@ -257,18 +264,23 @@ class OpenAICompatibleProvider:
         # Raise outside the handlers: raw transport exceptions may contain URLs or credentials.
         raise failure
 
-    async def _post(self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str]) -> LLMTurn:
+    async def _post(
+        self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None]
+    ) -> LLMTurn:
         content = await asyncio.wait_for(
             self._read_response(client, submission), timeout=self._config.timeout_seconds
         )
-        return _decode_turn(content, self._config.model)
+        return _decode_turn(content, self._config.model, responses=self._config.use_responses)
 
     async def _read_response(
-        self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str]
+        self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None]
     ) -> bytearray:
         payload, credential = submission
-        endpoint = self._config.base_url.rstrip("/") + "/chat/completions"
-        headers = {"Authorization": "Bearer " + credential, "Accept": "application/json"}
+        path = "/responses" if self._config.use_responses else "/chat/completions"
+        endpoint = self._config.base_url.rstrip("/") + path
+        headers = {"Accept": "application/json"}
+        if credential is not None:
+            headers["Authorization"] = "Bearer " + credential
         async with client.stream(
             "POST",
             endpoint,
@@ -378,6 +390,54 @@ def _request_payload(request: LLMRequest, token_parameter: OutputTokenParameter)
     return payload
 
 
+def _responses_payload(request: LLMRequest) -> dict[str, Any]:
+    """Encode plan turns, including the function calls and outputs from earlier rounds."""
+    items: list[dict[str, Any]] = []
+    for message in request.messages:
+        encoded = _encode_message(message)
+        if message.role is Role.TOOL:
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id,
+                    "output": encoded["content"],
+                }
+            )
+            continue
+        if message.content:
+            items.append({"role": message.role.value, "content": message.content})
+        for call in encoded.get("tool_calls", ()):
+            items.append({"type": "function_call", "call_id": call["id"], **call["function"]})
+    payload = {
+        "model": request.model.model.name,
+        "input": items,
+        "max_output_tokens": request.model.max_output_tokens,
+        "store": False,
+    }
+    if request.tools:
+        payload["tools"] = [
+            {
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.to_dict()["input_schema"],
+                "strict": False,
+            }
+            for tool in request.tools
+        ]
+    if request.response_schema is not None:
+        payload["text"] = {
+            "format": {
+                "type": "json_schema",
+                "name": "agent_result",
+                "schema": request.to_dict()["response_schema"],
+            }
+        }
+    if request.model.reasoning_effort is not None:
+        payload["reasoning"] = {"effort": request.model.reasoning_effort}
+    return payload
+
+
 def _encode_message(message: Message) -> dict[str, Any]:
     encoded: dict[str, Any] = {"role": message.role.value, "content": message.content}
     if message.role is Role.TOOL:
@@ -418,13 +478,13 @@ def _reject_nonfinite(value: str) -> None:
     raise ValueError("Non-finite JSON value")
 
 
-def _decode_turn(content: bytearray, binding: ModelRef) -> LLMTurn:
+def _decode_turn(content: bytearray, binding: ModelRef, *, responses: bool = False) -> LLMTurn:
     failure = None
     try:
         document = json.loads(
             content, object_pairs_hook=_unique_json_object, parse_constant=_reject_nonfinite
         )
-        return _parse_turn(document, binding)
+        return _parse_response(document, binding) if responses else _parse_turn(document, binding)
     except CapabilityError as error:
         failure = CapabilityError(
             error.code, error.message, {"phase": "response_decode", "outcome": "response_received"}
@@ -436,6 +496,53 @@ def _decode_turn(content: bytearray, binding: ModelRef) -> LLMTurn:
             {"phase": "response_decode", "outcome": "response_received"},
         )
     raise failure
+
+
+def _parse_response(document: Any, binding: ModelRef) -> LLMTurn:
+    """Decode assistant text, function calls and usage. Reasoning stays private to the provider."""
+    if not isinstance(document, dict) or document.get("error"):
+        raise ValueError("Expected a Responses result")
+    if document.get("status", "completed") != "completed":
+        raise ValueError("Expected a completed Responses result")
+    parts = []
+    calls = []
+    for item in document.get("output", []):
+        if not isinstance(item, dict):
+            raise ValueError("Expected a Responses output item")
+        if item["type"] == "function_call":
+            if item.get("status", "completed") != "completed":
+                raise ValueError("Incomplete function call")
+            calls.append(
+                ToolCall.from_provider_input(
+                    ProviderToolInput(
+                        call_id=item["call_id"],
+                        name=item["name"],
+                        raw_arguments=item["arguments"],
+                        status=ToolInputStatus.COMPLETE,
+                    )
+                )
+            )
+            continue
+        if item["type"] == "reasoning":
+            continue
+        if item["type"] != "message" or item.get("role", "assistant") != "assistant":
+            raise ValueError("Expected an assistant message")
+        for part in item["content"]:
+            if not isinstance(part, dict) or part.get("type") != "output_text":
+                raise ValueError("Expected assistant output text")
+            parts.append(part["text"])
+    text = "".join(parts) if parts else document.get("output_text", "")
+    if not isinstance(text, str) or not (text or calls):
+        raise ValueError("Expected text from the decision model")
+    reported = document.get("model")
+    return LLMTurn(
+        text=text,
+        finish_reason=FinishReason.TOOL_USE if calls else FinishReason.END_TURN,
+        tool_calls=tuple(calls),
+        effective_model=ModelRef(provider=binding.provider, name=reported) if reported is not None else None,
+        usage=_parse_usage(document.get("usage"), responses=True),
+        provider_finish_reason=document.get("status"),
+    )
 
 
 def _parse_turn(document: dict[str, Any], binding: ModelRef) -> LLMTurn:
@@ -527,16 +634,19 @@ def _token_count(value: Any) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def _parse_usage(record: dict[str, Any] | None) -> TokenUsage:
+def _parse_usage(record: dict[str, Any] | None, *, responses: bool = False) -> TokenUsage:
     """Unknown optional accounting never destroys an otherwise valid completion."""
     if type(record) is not dict:
         return TokenUsage()
-    prompt_details = record.get("prompt_tokens_details")
-    completion_details = record.get("completion_tokens_details")
+    input_field, output_field = (
+        ("input_tokens", "output_tokens") if responses else ("prompt_tokens", "completion_tokens")
+    )
+    prompt_details = record.get(f"{input_field}_details")
+    completion_details = record.get(f"{output_field}_details")
     prompt_details = prompt_details if type(prompt_details) is dict else {}
     completion_details = completion_details if type(completion_details) is dict else {}
-    inputs = _token_count(record.get("prompt_tokens"))
-    outputs = _token_count(record.get("completion_tokens"))
+    inputs = _token_count(record.get(input_field))
+    outputs = _token_count(record.get(output_field))
     cached = _token_count(prompt_details.get("cached_tokens"))
     reasoning = _token_count(completion_details.get("reasoning_tokens"))
     if inputs is not None and cached is not None and cached > inputs:

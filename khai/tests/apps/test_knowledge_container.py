@@ -110,7 +110,7 @@ def deployment(tmp_path):
     curl = binaries / "curl"
     curl.write_text("#!/bin/sh\nexit 0\n")
     curl.chmod(0o755)
-    environment = {**os.environ, "PATH": str(binaries), "FAKE_ROOT": str(tmp_path)}
+    environment = {"HOME": str(tmp_path), "PATH": str(binaries), "FAKE_ROOT": str(tmp_path)}
 
     class Deployment:
         def execute(self, script, *arguments, bash="/bin/bash"):

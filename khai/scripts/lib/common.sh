@@ -44,29 +44,33 @@ require_command() {
 # The prompt helpers store answers with `printf -v NAME`, so their own locals carry a prefix that
 # no caller uses; a local with the caller's name would receive the answer instead.
 
-# ask NAME QUESTION DEFAULT: store the answer, or DEFAULT for an empty answer, in variable NAME.
+# ask NAME QUESTION DEFAULT [CURRENT]: mark a saved value when Enter will keep it.
 ask() {
-  local _prompt_reply
-  read -r -p "$2 [$3]: " _prompt_reply || fail "no answer for: $2"
+  local _prompt_reply _prompt_hint=
+  if [ -n "${4:-}" ] && [ "$4" = "$3" ]; then _prompt_hint=" (skip to keep the current value)"; fi
+  read -r -p "$2 [$3]$_prompt_hint: " _prompt_reply || fail "no answer for: $2"
   printf -v "$1" '%s' "${_prompt_reply:-$3}"
 }
 
-# ask_secret NAME QUESTION CURRENT: like ask, without echoing; an empty answer keeps CURRENT.
+# ask_secret NAME QUESTION CURRENT [KEEP]: never print the credential, including in the hint.
 ask_secret() {
   local _prompt_reply _prompt_hint=""
-  if [ -n "$3" ]; then
-    _prompt_hint=" (Enter keeps the current value)"
+  if [ "${4:-}" = keep ]; then
+    _prompt_hint=" (skip to keep the current value)"
   fi
   read -r -s -p "$2$_prompt_hint: " _prompt_reply || fail "no answer for: $2"
   printf '\n' >&2
   printf -v "$1" '%s' "${_prompt_reply:-$3}"
 }
 
-# confirm QUESTION DEFAULT: succeed for yes. DEFAULT is y or n.
+# confirm QUESTION DEFAULT [KEEP]: succeed for yes. DEFAULT is y or n.
 confirm() {
   local _prompt_reply _prompt_choices="[y/N]"
   if [ "$2" = y ]; then
     _prompt_choices="[Y/n]"
+  fi
+  if [ "${3:-}" = keep ]; then
+    _prompt_choices="[$2] (skip to keep the current value):"
   fi
   read -r -p "$1 $_prompt_choices " _prompt_reply || fail "no answer for: $1"
   case "${_prompt_reply:-$2}" in
@@ -111,13 +115,125 @@ read_env_file() {
   local file=$1 line key
   local -n settings=$2
   while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"}
     case "$line" in
       '' | '#'*) continue ;;
     esac
-    line=${line#export }
-    key=${line%%=*}
-    settings[$key]=$(env_value "${line#*=}")
+    if [[ $line =~ ^(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+      key=${BASH_REMATCH[2]}
+      settings[$key]=$(env_value "${line#*=}")
+    else
+      fail "invalid setting in $file"
+    fi
   done <"$file"
+}
+
+# Inference keys are passed by reference. The generated file lives in Linux shared memory.
+is_model_key() {
+  [[ $1 == HF_TOKEN || $1 == NGC_API_KEY || $1 == KHAI_LLM_API_KEY || $1 == KHAI_DEFT_API_KEY || $1 == KHAI_VLM_API_KEY || $1 == "$2" ]]
+}
+
+stage_model_credentials() {
+  local -n profile=$1
+  local harness_key=${profile[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY} key dir
+  [[ $harness_key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "invalid harness credential variable"
+  if [ "$harness_key" != KHAI_LLM_API_KEY ]; then unset 'profile[KHAI_LLM_API_KEY]'; fi
+  local names=("$harness_key" KHAI_DEFT_API_KEY KHAI_VLM_API_KEY HF_TOKEN NGC_API_KEY)
+  if [ "${2:-}" = gateway ]; then
+    local changed=false existing=${profile[KHAI_MODEL_CREDENTIALS_FILE]:-}
+    for key in "${names[@]}"; do
+      if [[ -v $key ]]; then
+        profile[$key]=${!key}
+        changed=true
+      elif [ -n "${profile[$key]:-}" ]; then
+        changed=true
+      fi
+    done
+    [ "$changed" = true ] || return 0
+    if [ -n "$existing" ]; then
+      [ -r "$existing" ] || fail "inference credentials unavailable; supply them again before starting"
+      local -A saved_keys=()
+      read_env_file "$existing" saved_keys
+      for key in "${names[@]}"; do
+        if [[ ! -v profile[$key] && -v saved_keys[$key] ]]; then profile[$key]=${saved_keys[$key]}; fi
+      done
+    fi
+    profile[KHAI_MODEL_CREDENTIALS_FILE]=
+  fi
+  local has_key=false
+  for key in "${names[@]}"; do
+    if [[ ${profile[$key]:-} == *[[:cntrl:]]* ]]; then fail "invalid control character in inference credential"; fi
+    if [ -n "${profile[$key]:-}" ]; then has_key=true; fi
+  done
+  [ "$has_key" = true ] || return 0
+  local temp_root=${TMPDIR:-/tmp}
+  if [ -d /dev/shm ] && [ -w /dev/shm ]; then temp_root=/dev/shm; fi
+  dir=$(mktemp -d "$temp_root/khai-model-keys.XXXXXXXX")
+  (
+    umask 077
+    for key in "${names[@]}"; do
+      [ -z "${profile[$key]:-}" ] || printf '%s="%s"\n' "$key" "${profile[$key]}"
+    done >"$dir/credentials"
+  )
+  profile[KHAI_MODEL_CREDENTIALS_FILE]=$dir/credentials
+  for key in "${names[@]}"; do unset 'profile[$key]'; done
+}
+
+# The container keeps its workspace mount across reboots. An ephemeral credential-file
+# mount would prevent even a migrated gateway from starting after the host clears /dev/shm.
+prepare_gateway_credentials() {
+  stage_model_credentials SETTINGS gateway
+  local source=${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]:-} work=${SETTINGS[KHAI_WORK_DIR]:-} staged
+  if [ -z "$source" ] || [ -z "$work" ]; then return; fi
+  staged=$(mktemp "$work/.bootstrap-credentials.XXXXXXXX")
+  if ! cat "$source" >"$staged"; then
+    rm -f "$staged"
+    fail "could not stage gateway credentials"
+  fi
+  if [[ $EUID = 0 && $GATEWAY_UID != 0 ]]; then chown "$GATEWAY_UID" "$staged"; fi
+  mv -f "$staged" "$work/.gateway-bootstrap.env"
+  SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]=$work/.gateway-bootstrap.env
+}
+
+# Read launcher ports or onboarding defaults from the same YAML as the gateway.
+# The installed CLI and gateway image both include PyYAML. Hosts with a system copy can use it too.
+workspace_settings() {
+  local script python
+  script='
+import ipaddress, sys, yaml
+try:
+    section = sys.argv[1]
+    settings = yaml.safe_load(sys.stdin).get(section, {})
+    if not isinstance(settings, dict) or any(type(v) not in (str, bool, int, float) for v in settings.values()):
+        raise ValueError()
+    if section == "userconfig":
+        keys = ("KHAI_LLM_BASE_URL", "KHAI_LLM_MODEL", "KHAI_DEFT_BASE_URL", "KHAI_DEFT_MODEL")
+        for key in ("KHAI_LLM_API_KEY", "KHAI_DEFT_API_KEY", "NGC_API_KEY", "HF_TOKEN"):
+            if key in settings:
+                present = settings[key] != ""
+                print(f"{key}={present}")
+    else:
+        keys = ("KHAI_GATEWAY_PORT", "KHAI_WORKER_LISTENER_ADDRESS", "KHAI_WORKER_LISTENER_PORT")
+    for key in keys:
+        if key not in settings:
+            continue
+        value = str(settings[key])
+        if value and not value.isprintable():
+            raise ValueError()
+        if key.endswith("_PORT") and (not value.isdecimal() or not 0 <= int(value) <= 65535):
+            raise ValueError()
+        if key == "KHAI_WORKER_LISTENER_ADDRESS":
+            ipaddress.ip_address(value)
+        print(f"{key}={value}")
+except (AttributeError, ValueError, TypeError, yaml.YAMLError):
+    sys.exit(1)'
+  for python in "$ROOT_DIR/.venv/bin/python" python3; do
+    if "$python" -c 'import yaml' </dev/null >/dev/null 2>&1; then
+      "$python" -c "$script" "$1"
+      return
+    fi
+  done
+  docker run --rm -i --network none --entrypoint python "$IMAGE_TAG" -c "$script" "$1"
 }
 
 # Load .env into the global associative array SETTINGS.
@@ -125,6 +241,19 @@ load_settings() {
   [ -f "$ENV_FILE" ] || fail "$ENV_FILE not found; run ./onboarding.sh first"
   declare -gA SETTINGS=()
   read_env_file "$ENV_FILE" SETTINGS
+  local config=${SETTINGS[KHAI_WORK_DIR]:-}/config.yaml
+  if [ -f "$config" ]; then
+    local network key value
+    network=$(workspace_settings systemconfig <"$config") || fail "cannot read network settings from $config"
+    while IFS='=' read -r key value; do
+      case "$key" in
+        KHAI_GATEWAY_PORT|KHAI_WORKER_LISTENER_ADDRESS|KHAI_WORKER_LISTENER_PORT) SETTINGS[$key]=$value ;;
+      esac
+    done <<<"$network"
+  fi
+  if [ -f "${SETTINGS[KHAI_WORK_DIR]:-}/config.yaml" ] && [ ! -r "${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]:-}" ]; then
+    SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]=
+  fi
 }
 
 # setting KEY: print a required value from SETTINGS.
@@ -252,6 +381,7 @@ render_policy() {
 }
 
 is_deploy_setting() {
+  [ "$1" != KHAI_DEPLOY_MODE ] || return 1
   local prefix
   for prefix in "${DEPLOY_SETTING_PREFIXES[@]}"; do
     if [[ $1 == "$prefix"* ]]; then
@@ -266,7 +396,7 @@ gateway_env_args() {
   local key
   local -n arguments=$1
   for key in "${!SETTINGS[@]}"; do
-    if ! is_deploy_setting "$key"; then
+    if ! is_deploy_setting "$key" && ! is_model_key "$key" "${SETTINGS[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}"; then
       arguments+=(--env "$key=${SETTINGS[$key]}")
     fi
   done
@@ -278,7 +408,7 @@ write_gateway_env_file() {
   local key
   (umask 077 && : >"$1")
   for key in "${!SETTINGS[@]}"; do
-    if ! is_deploy_setting "$key"; then
+    if ! is_deploy_setting "$key" && ! is_model_key "$key" "${SETTINGS[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}"; then
       printf '%s=%s\n' "$key" "${SETTINGS[$key]}" >>"$1"
     fi
   done

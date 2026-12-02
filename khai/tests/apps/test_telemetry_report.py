@@ -368,7 +368,11 @@ def test_bundle_filters_by_occurrence_date_and_gateway_scope_over_http(tmp_path)
                     "--plan-id",
                     "selected-plan",
                 ],
-                environment={"KHAI_GATEWAY_PORT": str(port), "KHAI_ENV_FILE": str(tmp_path / "absent.env")},
+                environment={
+                    "HOME": str(tmp_path),
+                    "KHAI_GATEWAY_PORT": str(port),
+                    "KHAI_ENV_FILE": str(tmp_path / "absent.env"),
+                },
                 stdout=out,
                 stderr=err,
             )

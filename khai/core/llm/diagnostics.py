@@ -54,6 +54,7 @@ PROVIDER_PARAMETERS = frozenset(
 FAILURE_CODES = frozenset(
     {
         "provider_http_error",
+        "vlm_endpoint_unknown",
         "provider_timeout",
         "provider_transport_error",
         "credential_unavailable",

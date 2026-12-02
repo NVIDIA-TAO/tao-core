@@ -23,7 +23,7 @@ from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.cli.main import main
 from khai.apps.config.app import AppConfig
 from khai.apps.config.cv import BUILTIN_CV_CONFIG
-from khai.apps.config.llm import LLMSettings
+from khai.apps.config.llm import DeftModelSettings, LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.gateway.app import create_app
 from khai.apps.gateway.service import SessionService
@@ -140,7 +140,7 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
         application = asyncio.run(ApplicationFactory(config).open())
         self.assertEqual(application.worker_listener.credentials, frozenset())
 
-    def test_with_an_llm_the_listener_gives_its_key_and_the_cv_methods_use_its_endpoint(self):
+    def test_the_worker_listener_never_serves_the_harness_credential(self):
         llm = LLMSettings(
             model_name="vision-model",
             max_context_tokens=8000,
@@ -161,24 +161,14 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
             return_value=DiscoveredModelLimits(),
         ):
             application = asyncio.run(ApplicationFactory(config).open())
-        self.assertEqual(application.worker_listener.credentials, frozenset({"KHAI_TEST_LLM_KEY"}))
-        self.assertEqual(
-            application.config.cv.llm_endpoint,
-            {"model": "vision-model", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_TEST_LLM_KEY"},
-        )
+        self.assertEqual(application.worker_listener.credentials, frozenset())
+        self.assertEqual(application.config.cv.credentials, {})
+        self.assertIsNone(application.config.cv.llm_endpoint)
         self.assertIsNone(application.config.cv.vlm_endpoint)
-        self.assertEqual(application.config.cv.credentials, {"KHAI_TEST_LLM_KEY": "https://llm.example/v1"})
-        # A VLM model a plan's request chooses is checked at that same endpoint when it is drafted.
-        check = mock.AsyncMock()
-        with mock.patch("khai.integrations.llm.discovery.check_responses_model", check):
-            application.config.cv.vlm_check("user-vlm", "https://llm.example/v1")
-        (sent,), _ = check.call_args
-        self.assertEqual(
-            (sent.model_name, sent.base_url, sent.api_key_env_var),
-            ("user-vlm", "https://llm.example/v1", "KHAI_TEST_LLM_KEY"),
-        )
+        self.assertIsNone(application.plans)
+        self.assertFalse(application.config.cv.plans_enabled)
 
-    def test_with_a_gap_analysis_vlm_the_listener_gives_its_key_too_unless_it_is_empty(self):
+    def test_workers_receive_only_the_deft_credential_when_configured(self):
         for key_set in (True, False):
             with self.subTest(key_set=key_set):
                 llm = LLMSettings(
@@ -187,10 +177,9 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
                     max_output_tokens=256,
                     base_url="https://llm.example/v1",
                     api_key_env_var="KHAI_TEST_LLM_KEY",
-                    vlm_base_url="http://10.0.0.5:8000/v1",
-                    vlm_model="qwen3-vl",
-                    vlm_api_key_set=key_set,
-                    vlm_allow_http=True,
+                    deft=DeftModelSettings(
+                        base_url="http://10.0.0.5:8000/v1", model="qwen3-vl", api_key_set=key_set, allow_http=True,
+                    ),
                 )
                 config = dataclasses.replace(
                     make_config(self.directory),
@@ -204,14 +193,14 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
                     return_value=DiscoveredModelLimits(),
                 ):
                     application = asyncio.run(ApplicationFactory(config).open())
-                served = {"KHAI_TEST_LLM_KEY": "https://llm.example/v1"}
+                served = {}
                 if key_set:  # an empty key is never given out: its Jobs ask the endpoint without one
-                    served["KHAI_VLM_API_KEY"] = "http://10.0.0.5:8000/v1"
+                    served["KHAI_DEFT_API_KEY"] = "http://10.0.0.5:8000/v1"
                 self.assertEqual(application.worker_listener.credentials, frozenset(served))
                 self.assertEqual(application.config.cv.credentials, served)
                 self.assertEqual(
                     application.config.cv.vlm_endpoint,
-                    {"model": "qwen3-vl", "base_url": "http://10.0.0.5:8000/v1", "api_key_env": "KHAI_VLM_API_KEY"},
+                    {"model": "qwen3-vl", "base_url": "http://10.0.0.5:8000/v1", "api_key_env": "KHAI_DEFT_API_KEY"},
                 )
                 check = mock.AsyncMock()
                 with mock.patch("khai.integrations.llm.discovery.check_responses_model", check):
@@ -219,7 +208,7 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
                 (sent,), _ = check.call_args
                 self.assertEqual(
                     (sent.base_url, sent.api_key_env_var, sent.allow_http),
-                    ("http://10.0.0.5:8000/v1", "KHAI_VLM_API_KEY" if key_set else None, True),
+                    ("http://10.0.0.5:8000/v1", "KHAI_DEFT_API_KEY" if key_set else None, True),
                 )
 
 
@@ -467,6 +456,7 @@ class GatewayServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
         env_file.write_text("", encoding="utf-8")
         environment = {
             **AGENT,
+            "HOME": str(self.directory),
             "KHAI_ENV_FILE": str(env_file),
             "KHAI_DATABASE_PATH": str(self.directory / "data" / "khai.db"),
             **(extra or {}),
@@ -477,6 +467,28 @@ class GatewayServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
         ) as built:
             code = main(["gateway", "serve"], environment=environment, stdout=io.StringIO(), stderr=err)
         return code, err.getvalue(), run, built
+
+    def test_gateway_loads_only_credentials_from_runtime_secret_file(self):
+        secrets = self.directory / "inference.env"
+        secrets.write_text(
+            "CUSTOM_HARNESS_KEY=fixture-harness-key\nKHAI_DEFT_API_KEY=fixture-deft-key\n"
+            "KHAI_DEFT_MODEL=wrong-model\nKHAI_DEFT_BASE_URL=https://wrong.example/v1\n"
+        )
+        env = {"KHAI_MODEL_CREDENTIALS_FILE": str(secrets), "KHAI_LLM_API_KEY_ENV": "CUSTOM_HARNESS_KEY",
+               "KHAI_LLM_MODEL": "chat", "KHAI_LLM_BASE_URL": "https://chat.example/v1",
+               "KHAI_DEFT_MODEL": "plan", "KHAI_DEFT_BASE_URL": "https://plan.example/v1",
+               "CUSTOM_HARNESS_KEY": "exported-harness-key"}
+        with mock.patch.object(AppConfig, "from_environment", wraps=AppConfig.from_environment) as parsed, mock.patch(
+            "khai.apps.bootstrap.factory.ApplicationFactory.open", side_effect=ValidationError("stop", "checked")
+        ):
+            _, err, _, _ = self.serve(env)
+        actual = parsed.call_args.args[0]
+        self.assertEqual(actual["CUSTOM_HARNESS_KEY"], "exported-harness-key")
+        self.assertEqual(actual["KHAI_DEFT_API_KEY"], "fixture-deft-key")
+        self.assertEqual((actual["KHAI_DEFT_MODEL"], actual["KHAI_DEFT_BASE_URL"]),
+                         ("plan", "https://plan.example/v1"))
+        for value in ("exported-harness-key", "fixture-harness-key", "fixture-deft-key"):
+            self.assertNotIn(value, err)
 
     def test_serving_hands_the_listener_to_the_app_and_announces_its_address(self):
         code, err, run, built = self.serve()

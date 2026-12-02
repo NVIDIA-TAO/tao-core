@@ -60,7 +60,7 @@ def test_a_gated_repo_needs_the_gateways_hf_token(monkeypatch):
     assert missing.code == "source_key_missing"
     assert missing.message == (
         f"Hugging Face refused {gated} without a token: the repository is gated or private, or does not"
-        " exist, and HF_TOKEN is not set: set it in the gateway's .env and recreate the gateway"
+        " exist. Set HF_TOKEN with /hugging_face in the KHAI CLI."
     )
     assert dict(missing.detail) == {"uri": gated, "variable": "HF_TOKEN"}
     monkeypatch.setenv("HF_TOKEN", "hf-wrong")
@@ -99,7 +99,7 @@ def test_a_gated_file_refused_without_a_token_is_a_missing_key(tmp_path, monkeyp
     release = source.resolve("hf://org/gated@main")
     target = tmp_path / "config.json"
     missing = error(lambda: source.fetch(release, release.files[0], target, lambda count: None))
-    assert missing.code == "source_key_missing" and "HF_TOKEN is not set" in missing.message
+    assert missing.code == "source_key_missing" and "Set HF_TOKEN with /hugging_face" in missing.message
     assert not target.exists()
     monkeypatch.setenv("HF_TOKEN", "hf-secret")
     source.fetch(release, release.files[0], target, lambda count: None)
@@ -187,8 +187,7 @@ def test_ngc_without_its_key_fails_before_any_request_and_names_the_variable(mon
         missing = error(lambda: NgcSource(client=client(refuses)).resolve(uri))
         assert missing.code == "source_key_missing"
         assert missing.message == (
-            f"Downloading {uri} needs an NGC API key, and NGC_API_KEY is not set: set it in the gateway's"
-            " .env and recreate the gateway"
+            f"Downloading {uri} needs an NGC API key. Set NGC_API_KEY with /ngc_api in the KHAI CLI."
         )
         assert dict(missing.detail) == {"uri": uri, "variable": "NGC_API_KEY"}
 

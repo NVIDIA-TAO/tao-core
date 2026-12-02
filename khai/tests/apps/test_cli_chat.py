@@ -35,7 +35,12 @@ class ChatCliTests(TemporaryDirectoryMixin, unittest.TestCase):
 
     def run_cli(self, *argv, typed=()):
         out, err = io.StringIO(), io.StringIO()
-        environment = {"KHAI_GATEWAY_PORT": str(self.port)}
+        # No developer .env or published gateway address may redirect the CLI from this test's gateway.
+        environment = {
+            "HOME": str(self.directory),
+            "KHAI_ENV_FILE": str(self.directory / "absent.env"),
+            "KHAI_GATEWAY_PORT": str(self.port),
+        }
         with mock.patch("builtins.input", side_effect=list(typed)):
             code = main(list(argv), environment=environment, stdout=out, stderr=err)
         return code, out.getvalue(), err.getvalue()
@@ -132,6 +137,7 @@ class GatewayStartupTests(TemporaryDirectoryMixin, unittest.TestCase):
         env_file = self.directory / ".env"
         env_file.write_text(env_text, encoding="utf-8")
         environment = {
+            "HOME": str(self.directory),
             "KHAI_ENV_FILE": str(env_file),
             "KHAI_DATABASE_PATH": str(self.directory / "data" / "khai.db"),
             **(environment or {}),
@@ -172,10 +178,10 @@ class GatewayStartupTests(TemporaryDirectoryMixin, unittest.TestCase):
         )
         self.assertEqual(key, "from-process")
 
-    def test_missing_api_key_warns_without_printing_any_value(self):
+    def test_empty_api_key_allows_anonymous_inference(self):
         code, err, _, _ = self.serve(self.BASE)
         self.assertEqual(code, 0)
-        self.assertIn("warning: KHAI_TEST_KEY is not set", err)
+        self.assertNotIn("warning", err)
 
     def test_real_environment_overrides_the_env_file(self):
         code, err, run, _ = self.serve(self.BASE + "KHAI_GATEWAY_PORT=9001\n", {"KHAI_GATEWAY_PORT": "9002"})

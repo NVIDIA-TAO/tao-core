@@ -13,6 +13,7 @@ Limits: only the first page of a file listing is read.
 import os
 from collections.abc import Callable
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import quote
 
@@ -33,6 +34,8 @@ class NgcSource(HttpSource):
         super().__init__(client)
         self._api, self._auth = api_url.rstrip("/"), auth_url
         self._tokens: dict[str, str] = {}
+        self._last_key = None
+        self._token_lock = Lock()
 
     def resolve(self, uri: str) -> Release:
         url, org, version = self._files_url(uri)
@@ -67,10 +70,14 @@ class NgcSource(HttpSource):
             raise key_missing(uri, f"Downloading {uri} needs an NGC API key", API_KEY_ENV)
         if key.startswith(PERSONAL_KEY_PREFIX):
             return {"Authorization": f"Bearer {key}"}
-        if org not in self._tokens:
-            params = {"service": "ngc", "scope": f"group/ngc:{org}"}
-            token = self._get_json(self._auth, uri, params=params, auth=("$oauthtoken", key)).get("token")
-            if not isinstance(token, str) or not token:
-                raise ProviderError(SOURCE_AUTH, f"NGC returned no token for org {org}", {"uri": uri})
-            self._tokens[org] = token
-        return {"Authorization": f"Bearer {self._tokens[org]}"}
+        with self._token_lock:
+            if key != self._last_key:
+                self._tokens.clear()
+                self._last_key = key
+            if org not in self._tokens:
+                params = {"service": "ngc", "scope": f"group/ngc:{org}"}
+                token = self._get_json(self._auth, uri, params=params, auth=("$oauthtoken", key)).get("token")
+                if not isinstance(token, str) or not token:
+                    raise ProviderError(SOURCE_AUTH, f"NGC returned no token for org {org}", {"uri": uri})
+                self._tokens[org] = token
+            return {"Authorization": f"Bearer {self._tokens[org]}"}

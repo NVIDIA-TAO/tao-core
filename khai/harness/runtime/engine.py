@@ -95,6 +95,7 @@ class _Outcome:
     window: int = 0
     progress: LoopCheckpoint | None = None
     created_plan_id: str | None = None  # the plan the gateway agent created (an approved proposal)
+    reply_notices: tuple[str, ...] = ()
 
 
 class _Channel:
@@ -205,7 +206,10 @@ class ChatService:
         self._telemetry = telemetry
         self._sessions = sessions
         self._runtime = runtime
-        self._agent = agent
+        from contextvars import ContextVar
+
+        self._current_agent = agent
+        self._turn_agent = ContextVar("khai_intake_agent", default=None)
         self._clock = clock
         self._on_plans_changed = on_plans_changed
         self._turns: set[str] = set()  # sessions with a turn running (a second turn is refused)
@@ -213,6 +217,14 @@ class ChatService:
         self._tasks: set[asyncio.Task[TurnOutcome]] = set()
         self._supervising: set[tuple[str, str]] = set()
         self._supervisor_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def _agent(self):
+        return self._turn_agent.get() or self._current_agent
+
+    def use_agent(self, agent, on_plans_changed):
+        self._current_agent = agent
+        self._on_plans_changed = on_plans_changed
 
     async def start_turn(self, session_id: str, text: str) -> TurnHandle:
         """Validate the request, then run the turn in a task that outlives the caller.
@@ -233,7 +245,11 @@ class ChatService:
             self._end_turn(session_id)
             raise
         channel = _Channel()
-        task = asyncio.create_task(self._run(session, text, channel))
+        token = self._turn_agent.set(self._current_agent)
+        try:
+            task = asyncio.create_task(self._run(session, text, channel))
+        finally:
+            self._turn_agent.reset(token)
         self._tasks.add(task)
         task.add_done_callback(lambda finished: self._finished(finished, session_id, channel))
         return TurnHandle(task, channel)
@@ -662,6 +678,7 @@ class ChatService:
                 window=window,
                 progress=context.last_checkpoint,
                 created_plan_id=context.created_plan_id,
+                reply_notices=tuple(context.reply_notices.values()),
             ),
         )
         created = context.created_plan_id is not None or any(
@@ -705,7 +722,9 @@ class ChatService:
         event_id = uuid.uuid4().hex
         if failure is None:
             assert turn is not None
-            kind, text, error_info = HarnessEventKind.OUTPUT, turn.text, None
+            notices = [notice for notice in outcome.reply_notices if notice not in turn.text]
+            text = "\n\n".join((*notices, turn.text))
+            kind, error_info = HarnessEventKind.OUTPUT, None
         else:
             info = failure.info
             kind, text, error_info = (

@@ -1143,6 +1143,7 @@ class GpuSmokeServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
         env_file.write_text("", encoding="utf-8")
         environment = {
             **AGENT,
+            "HOME": str(self.directory),
             "KHAI_ENV_FILE": str(env_file),
             "KHAI_DATABASE_PATH": str(self.directory / "data" / "khai.db"),
             **extra,

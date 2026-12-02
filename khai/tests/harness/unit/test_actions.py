@@ -4,6 +4,7 @@
 import asyncio
 import json
 import logging
+from contextlib import closing
 from types import SimpleNamespace
 
 import harness_support
@@ -13,7 +14,7 @@ from harness_support import MODEL_A, SCENARIO, task, write_site
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.defaults import with_methods
-from khai.core.errors import CapabilityError, KhaiError, NotFoundError, ValidationError
+from khai.core.errors import CapabilityError, ConflictError, KhaiError, NotFoundError, ValidationError
 from khai.harness.agents.cv_agent import CV_AGENT as CV_AGENT_REF
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
 from khai.harness.agents.instructions import (
@@ -36,6 +37,7 @@ from khai.harness.agents.khai_cv_tool import (
 )
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.session import endpoint_defaults, load_site
+from khai.harness.cv.loop.store import LoopStore, Proposal
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.logs import CorrelationFilter, TextFormatter
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
@@ -264,7 +266,7 @@ def test_intake_lists_every_model_of_the_site_with_the_catalog_tool(config):
     assert listed.ok
     assert [model["id"] for model in listed.output["result"]["models"]] == catalog_models()
     rules = khai_cv_instructions(INTAKE_ROLE)
-    assert "`catalog` lists every model of the site" in rules
+    assert "`catalog` lists every CV teacher available for training" in rules
     assert "answer from its result only" in rules
 
 
@@ -282,6 +284,7 @@ def test_a_tool_runs_its_action_in_process_and_records_the_created_plan(config):
     )
 
     assert created.ok and context.created_plan_id == created.output["result"]["plan_id"]
+    assert not context.reply_notices
     assert refused.failure.kind is ToolFailureKind.TOOL_ERROR
     assert refused.failure.details["error"]["code"] == "unknown_plan"
     assert "outcome" not in refused.failure.details
@@ -308,6 +311,14 @@ def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(con
     assert create.failure.kind is ToolFailureKind.NOT_ALLOWED
     assert same_turn.failure.details["error"]["code"] == "approval_pending"
     assert waiting.output["result"]["proposal"]["digest"] == proposed.output["result"]["digest"]
+
+
+def test_harness_only_configuration_explains_why_a_plan_cannot_be_approved(config):
+    settings = KhaiCvToolSettings(config_path=config, plans_enabled=False)
+    request = _call("plan_approve", {"idempotency_key": "a1"})
+    result = _dispatch(settings, INTAKE_ROLE, request, ToolContext(owner="s1"))
+    assert result.failure.details["error"]["code"] == "deft_not_configured"
+    assert not run_action(config, "s1", "status", {})["plans"]
 
 
 def test_a_feedback_agent_run_in_the_turn_does_not_hold_back_the_approval(config):
@@ -559,21 +570,84 @@ def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(con
     assert resolved["config"]  # the teacher's whole configuration
 
 
-def test_a_plans_record_keeps_the_endpoint_its_gap_analysis_asks_and_the_key_variable_never_the_key(config):
-    endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT}
-    astra = {"name": "astra_attribute", "params": {"base_url": LLM_URL}}
+def test_a_plan_records_only_the_deft_model_endpoint_and_key_reference(config, monkeypatch):
+    monkeypatch.setenv(VLM_ENDPOINT["api_key_env"], "fixture-deft-secret")
+    endpoints = {"vlm_endpoint": VLM_ENDPOINT}
+    astra = {"name": "astra_attribute"}
     arguments = {"task": task(methods={**task()["methods"], "gap_analysis": astra}), "idempotency_key": "p1"}
-    run_action(config, "s1", "plan-propose", arguments, **endpoints)
+    proposed = run_action(config, "s1", "plan-propose", arguments, **endpoints)
+    assert proposed["summary"]["deft_model"] == proposed["summary"]["methods"]["gap_analysis"]["vlm"]["model"]
+    assert proposed["summary"]["deft_model"] == VLM_ENDPOINT["model"]
+    assert "fixture-deft-secret" not in json.dumps(proposed)
     approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, **endpoints)
-
-    record = json.loads((config.parent / "state" / "work" / approved["plan_id"] / "plan.json").read_text())
+    data = (config.parent / "state" / "work" / approved["plan_id"] / "plan.json").read_text()
+    assert "fixture-deft-secret" not in data
+    record = json.loads(data)
+    assert record["approved"]["summary"]["deft_model"] == VLM_ENDPOINT["model"]
     resolved = record["resolved"]
-    # The plan asked the chat model's endpoint: its model and its key's variable, filled when drafted.
     params = resolved["methods"]["gap_analysis"]["params"]
-    assert {name: params[name] for name in ENDPOINT} == {**ENDPOINT, "base_url": LLM_URL}
-    requested = record["plan"]["source_task"]["methods"]["gap_analysis"]["params"]
-    assert requested["api_key_env"] == "KHAI_LLM_API_KEY"
-    assert (resolved["llm_endpoint"], resolved["vlm_endpoint"]) == (ENDPOINT, VLM_ENDPOINT)
+    assert {name: params[name] for name in VLM_ENDPOINT} == VLM_ENDPOINT
+    assert resolved["llm_endpoint"] is None
+    assert resolved["vlm_endpoint"] == VLM_ENDPOINT
+
+
+def test_approval_requires_a_new_proposal_when_the_deft_endpoint_changes(config):
+    proposal = {"task": task(), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
+    changed = {**VLM_ENDPOINT, "base_url": "https://new.example/v1"}
+    with pytest.raises(ConflictError) as refused:
+        run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, vlm_endpoint=changed)
+    assert refused.value.code == "deft_profile_changed"
+    updated = run_action(
+        config, "s1", "plan-propose", {**proposal, "idempotency_key": "p2"}, vlm_endpoint=changed
+    )
+    assert updated["summary"]["deft_base_url"] == changed["base_url"]
+    approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a2"}, vlm_endpoint=changed)
+    assert approved["plan_id"]
+
+
+def test_only_actions_with_the_plans_own_deft_profile_move_it(config):
+    """The gateway runs a plan's actions with the DEFT profile it was approved with, and everything
+    else (the plan scheduler's queue, Intake's reads) with the current one: those must not submit or
+    drive the plan's gear sessions, whose Astra Jobs would then get the other profile's endpoint."""
+    (config.parent / "scenario.json").write_text(json.dumps({**SCENARIO, "polls_to_finish": 100}))
+    jobs = config.parent / "state" / "jobs" / "execution.json"
+
+    def polls():
+        return sum(job["polls"] for job in json.loads(jobs.read_text()).values())
+
+    approved = {**VLM_ENDPOINT, "api_key_env": "KHAI_DEFT_KEY_" + "a" * 64}
+    current = {**approved, "model": "another-vlm"}
+    run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"}, vlm_endpoint=approved)
+    approve = {"idempotency_key": "a1"}
+    plan_id = run_action(config, "s1", "plan-approve", approve, vlm_endpoint=approved)["plan_id"]
+    start = {"plan_id": plan_id, "executor": "e1", "idempotency_key": "s1"}
+    run_action(config, "s1", "start", start, vlm_endpoint=approved)
+    submitted = polls()
+    assert submitted > 0
+
+    run_action(config, "s1", "queue", {}, vlm_endpoint=current)
+    run_action(config, "s1", "status", {"plan_id": plan_id}, vlm_endpoint=current)
+    run_action(config, "s1", "status", {"plan_id": plan_id})  # no profile at all
+    assert polls() == submitted
+
+    # A trailing slash names the same endpoint.
+    same = {**approved, "base_url": approved["base_url"] + "/"}
+    run_action(config, "s1", "status", {"plan_id": plan_id}, vlm_endpoint=same)
+    assert polls() > submitted
+
+
+def test_reading_an_older_proposal_cannot_attribute_it_to_the_current_deft_model(config):
+    path = config.parent / "state" / "loop.sqlite"
+    path.parent.mkdir()
+    with closing(LoopStore(path)) as store, store.transaction():
+        store.put_proposal("s1", Proposal(task(), "legacy", {"summary": {"teacher": MODEL_A}}, 1.0))
+    settings = KhaiCvToolSettings(config_path=config, vlm_endpoint=VLM_ENDPOINT)
+    turn = ToolContext(owner="s1")
+    result = _dispatch(settings, INTAKE_ROLE, _call("plan_proposal", {}), turn)
+    assert result.ok
+    assert "no recorded DEFT model" in turn.reply_notices["proposal"]
+    assert VLM_ENDPOINT["model"] not in turn.reply_notices["proposal"]
 
 
 def test_a_new_proposal_replaces_the_one_before(config):
@@ -739,15 +813,15 @@ def test_the_gateways_llm_endpoint_is_what_the_methods_calling_an_llm_default_to
     assert shipped.endpoints == ()
 
 
-def test_the_gap_analysis_vlm_endpoint_is_what_they_default_to_and_either_endpoint_may_be_asked(tmp_path):
+def test_only_the_configured_deft_endpoint_is_available_to_astra(tmp_path):
     (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
     context = load_site(tmp_path / "site.json", ENDPOINT, VLM_ENDPOINT)
     astra = context.defaults["methods"]["gap_analysis"]["astra_attribute"]
     assert {name: astra[name] for name in VLM_ENDPOINT} == VLM_ENDPOINT
     assert (context.llm_endpoint, context.vlm_endpoint) == (ENDPOINT, VLM_ENDPOINT)
-    assert context.endpoints == (VLM_ENDPOINT, ENDPOINT)  # the default first
+    assert context.endpoints == (VLM_ENDPOINT,)
     assert context.endpoint("http://vlm.local:8000/v1/") == VLM_ENDPOINT  # a trailing slash aside
-    assert context.endpoint(LLM_URL) == ENDPOINT
+    assert context.endpoint(LLM_URL) is None
     assert context.endpoint("http://other.local:8000/v1") is None
 
 
@@ -790,9 +864,7 @@ def test_the_proposal_names_the_gateways_vlm_and_the_user_can_choose_another(con
     assert waiting["task"]["methods"]["gap_analysis"]["params"] == {"model": "user-vlm"}
 
 
-def test_the_user_can_choose_the_other_endpoint_and_a_model_there_in_the_chat(config):
-    """With the gap analysis' own VLM endpoint, the proposal names it; the user may ask the chat
-    model's endpoint instead, and the plan then asks it with that endpoint's key and model."""
+def test_a_chat_proposal_cannot_redirect_astra(config):
     asked = []
     endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT}
 
@@ -805,20 +877,11 @@ def test_the_user_can_choose_the_other_endpoint_and_a_model_there_in_the_chat(co
 
     default = propose({}, "p1")["summary"]["methods"]["gap_analysis"]["vlm"]
     assert default == {"model": "qwen3-vl", "base_url": "http://vlm.local:8000/v1", "source": "gateway"}
-    chosen = propose({"base_url": LLM_URL, "model": "gpt-other"}, "p2")
-    assert chosen["summary"]["methods"]["gap_analysis"]["vlm"] == {
-        "model": "gpt-other",
-        "base_url": LLM_URL,
-        "source": "request",
-    }
-    assert chosen["task"]["methods"]["gap_analysis"]["params"]["api_key_env"] == "KHAI_LLM_API_KEY"
-    assert asked == [("gpt-other", LLM_URL)]
-    with pytest.raises(ValidationError) as unknown:
-        propose({"base_url": "http://elsewhere.local:9000/v1", "model": "x"}, "p3")
-    (issue,) = unknown.value.detail["issues"]
-    assert issue.startswith("methods/gap_analysis/params/base_url: The VLM check failed: unknown inference")
-    assert "run onboarding again" in issue
-    assert asked == [("gpt-other", LLM_URL)]  # nothing was sent to the unknown endpoint
+    for url in (LLM_URL, "http://elsewhere.local:9000/v1"):
+        with pytest.raises(ValidationError) as refused:
+            propose({"base_url": url, "model": "gpt-other"}, "p2")
+        assert refused.value.code == "invalid_task"
+    assert asked == []
 
 
 def test_a_vlm_model_the_user_chooses_is_checked_before_the_plan_is_proposed(config):

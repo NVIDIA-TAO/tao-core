@@ -65,6 +65,16 @@ below. Scripted framework and CV tests need no concrete knowledge provider. Test
 run real CV Jobs do so through ComputeController, on a worker the test starts on this machine; they
 additionally require `KHAI_TEST_CV_IMAGE` (a pinned khai-cv operation image) and Docker.
 
+To exercise the three worker images shipped in `khai-cv.json`, run the following from the
+`khai/` directory in the system-test environment. The test starts a temporary worker, opens
+all three images, and checks the image used for each DEFT job. It uses a CPU fixture model
+and supplies each decision's coded recommendation.
+
+```sh
+export KHAI_TEST_CV_IMAGE="$(jq -er '.data_gear.execution | .images[.default_image]' apps/config/khai-cv.json)"
+python -m pytest -q tests/system/test_cv_data_gear_session.py::PlanOnTheRunnerTests::test_deft_uses_the_configured_gear_images
+```
+
 Python >=3.10; setuptools packaging matches the existing CV packages. From the `khai/` folder:
 
 ```sh

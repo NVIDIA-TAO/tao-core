@@ -58,6 +58,8 @@ class ToolContext:
     parent_invocation_id: str | None = None
     checkpoint: "CheckpointSink | None" = field(default=None, repr=False)
     last_checkpoint: "LoopCheckpoint | None" = field(default=None, repr=False)
+    # Tool-supplied facts for the public reply, shared across handoffs within this turn.
+    reply_notices: dict[str, str] = field(default_factory=dict)
 
 
 class ToolHandler(Protocol):

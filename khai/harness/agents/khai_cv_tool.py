@@ -30,6 +30,7 @@ from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
 from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
+from khai.harness.cv.approval import proposal_model_notice
 from khai.harness.cv.loop.actions import ACTIONS, Action, Kind, Param, run_action
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 
@@ -80,6 +81,8 @@ PLAN_CREATING_ACTIONS = frozenset({"plan-create", "plan-approve", "replan"})
 PLAN_COMMAND_ACTION = "plan-command"
 APPROVE_ACTION = "plan-approve"
 RESUME_ACTION = "plan-resume"
+PROPOSE_ACTION = "plan-propose"
+EXECUTABLE_PLAN_ACTIONS = PLAN_CREATING_ACTIONS | {RESUME_ACTION, PROPOSE_ACTION}
 PROPOSAL_ACTION = "plan-proposal"
 CATALOG_ACTION = "catalog"
 READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
@@ -122,7 +125,7 @@ DIAGNOSIS_RULES = (
 
 # The CV agent proposes plans; it never creates one (only the user's approval does).
 CV_AGENT_ROLE = KhaiCvRole(
-    actions=READ_ACTIONS | {"catalog", "model", "task-draft", "plan-propose"},
+    actions=READ_ACTIONS | {"catalog", "model", "task-draft", PROPOSE_ACTION},
     instructions=CV_AGENT,
     rules="- Give `plan_propose` the same `task` that `task_draft` accepted, with its `digest`.\n",
 )
@@ -159,10 +162,9 @@ INTAKE_ROLE = KhaiCvRole(
         " finished evaluation's `metrics`), `plan` for its revisions, `runs` for the plan"
         " supervisor's reports. Each of its `attempts` has the `methods` its Data Gear runs with"
         " (`gap_analysis`, `mining`: each one's `name` and, for one that asks a VLM, its `vlm`: the"
-        " `model`, its endpoint `base_url` and whose choice it is); answer which method, VLM model or"
-        " endpoint a plan uses from them (empty: its Data Gear has not started).\n"
-        "- You never change a plan yourself. When the user wants to change or stop one, post it"
-        " for the plan supervisor with `plan_command`: the `plan_id`, `kind` (`change` or `stop`),"
+        " configured `model`, `base_url` and `source`). Use these fields for Astra configuration.\n"
+        "- When the user changes a training goal or asks to stop a plan, post the request to the"
+        " plan supervisor with `plan_command`: the `plan_id`, `kind` (`change` or `stop`),"
         " the `text` in your words and a new `idempotency_key`.\n"
         "- A plan whose status is `failed` (its worker did not pass the preflight check) resumes,"
         " unchanged: only when the user says the worker is fixed and asks to run it again, call"
@@ -171,8 +173,8 @@ INTAKE_ROLE = KhaiCvRole(
         " gap analysis' VLM endpoint rate-limited it) resumes by itself then; call `plan_resume`"
         " only when the user asks to run it now, and post a `stop` plan command when they want it"
         " stopped instead.\n"
-        "- `catalog` lists every model of the site (`models`: each one's `id`, `name`, `model`,"
-        " `task_profiles` and `metrics`). When the user asks which models there are, how many, or"
+        "- `catalog` lists every CV teacher available for training (`models`: each one's `id`, `name`,"
+        " `model`, `task_profiles` and `metrics`). When the user asks which teachers there are, how many, or"
         " whether one is supported, call it and answer from its result only.\n"
     ),
 )
@@ -188,20 +190,15 @@ class KhaiCvToolSettings:
     deadline (``cv_agent`` runs a whole CV agent within it). A chat turn lasts at most
     ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
     supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
-    ``model_store`` are the composition root's injected providers, not settings. ``llm_endpoint`` is the
-    gateway's own LLM endpoint as the params a method that calls one takes (``model``, ``base_url``,
-    ``api_key_env``; ``cv.context.ENDPOINT_PARAMS``), and ``vlm_endpoint`` the gap analysis' own VLM
-    endpoint (onboarding's KHAI_VLM_*), the same way: those methods default to the VLM endpoint, else
-    to the LLM's, and a request may ask either (``CvContext.endpoints``). None for both: they keep the
-    CV defaults' endpoint. ``credentials`` are the API keys the gateway gives their gear Jobs, by the
-    variable holding each, with the base URL each may be sent to (``GearSite.credentials``).
-    ``vlm_check`` is the composition root's check of a VLM model a request chooses at one of those
-    endpoints (``model, base_url`` -> None, raising the failure), which a draft runs
-    (``PlanCompiler``); None: no check. ``log_dir`` (absolute) is the gateway's log folder, which
+    ``model_store`` are the composition root's injected providers. The gateway supplies its DEFT
+    profile in ``vlm_endpoint`` and only that profile's key reference and base URL in ``credentials``.
+    Standalone callers may use the older ``llm_endpoint``. ``vlm_check`` is an optional probe, and
+    ``log_dir`` (absolute) is the gateway's log folder, which
     ``diagnose`` and ``search_logs`` read; None: no log.
     """
 
     config_path: Path
+    plans_enabled: bool = True
     work_dir: Path | None = None
     log_dir: Path | None = None
     max_tool_rounds: int = DEFAULT_CV_MAX_TOOL_ROUNDS
@@ -216,6 +213,7 @@ class KhaiCvToolSettings:
     llm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
     vlm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
     credentials: Mapping[str, str] = field(default_factory=dict, compare=False)
+    current_settings: Callable | None = field(default=None, compare=False, repr=False)
     vlm_check: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -311,6 +309,17 @@ class KhaiCvActionHandler:
     async def __call__(
         self, arguments: Mapping[str, Any], context: ToolContext
     ) -> Mapping[str, Any] | ToolFailure:
+        settings = self._settings
+        if settings.current_settings and self._action in (
+            PLAN_CREATING_ACTIONS | {"task-draft", "plan-propose"}
+        ):
+            settings = settings.current_settings()
+        if not settings.plans_enabled and self._action in EXECUTABLE_PLAN_ACTIONS:
+            return ToolFailure(
+                kind=ToolFailureKind.TOOL_ERROR,
+                message="Use /model (deft vlm) to set KHAI_DEFT_MODEL and KHAI_DEFT_BASE_URL.",
+                details={"error": {"code": "deft_not_configured"}},
+            )
         if self._action == APPROVE_ACTION and any(
             run.agent.name == CV_AGENT_NAME for run in context.agent_runs
         ):
@@ -322,7 +331,7 @@ class KhaiCvActionHandler:
                 details={"error": {"code": APPROVAL_PENDING}},
             )
         try:
-            output = await run_action_async(self._settings, context.owner, self._action, arguments)
+            output = await run_action_async(settings, context.owner, self._action, arguments)
         except KhaiError as error:
             info = error.info
             return ToolFailure(
@@ -332,6 +341,16 @@ class KhaiCvActionHandler:
             context.created_plan_id = output["plan_id"]
         if self._action in (PLAN_COMMAND_ACTION, RESUME_ACTION):
             context.posted_command = True
+        if self._action == PROPOSE_ACTION:
+            context.reply_notices["proposal"] = proposal_model_notice(output)
+        elif self._action == PROPOSAL_ACTION and context.parent_invocation_id is None:
+            # A Feedback agent may inspect the proposal privately while investigating a failure.
+            if proposal := output["proposal"]:
+                context.reply_notices["proposal"] = proposal_model_notice(proposal)
+            else:
+                context.reply_notices.pop("proposal", None)
+        elif self._action == APPROVE_ACTION:
+            context.reply_notices.pop("proposal", None)
         return {"result": output}
 
 

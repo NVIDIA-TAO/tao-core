@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 
-from khai.apps.config.llm import VLM_API_KEY_ENV_VAR, LLMSettings
+from khai.apps.config.llm import LLMSettings
 
 if TYPE_CHECKING:
     from khai.integrations.llm.discovery import ModelDiscoveryConfig
@@ -33,20 +33,13 @@ VLM_CHECK_PASSED_SECONDS = 600.0
 def vlm_check(
     settings: LLMSettings, clock: Callable[[], float] = time.monotonic
 ) -> Callable[[str, str], None]:
-    """The CV planner's check of a VLM model a plan's request chooses at one of the gateway's
-    inference endpoints (``khai.integrations.llm.discovery.check_responses_model``):
-    ``check(model, base_url)`` raises the check's failure. The endpoint's own key goes with it
-    (``_check_config``): the gap analysis' VLM endpoint (KHAI_VLM_BASE_URL) with KHAI_VLM_API_KEY, or
-    none when that is empty; the chat model's (KHAI_LLM_BASE_URL) with its key. Any other base URL
-    fails with ``vlm_endpoint_unknown``. It runs on the action's worker thread, which has no event
-    loop. A model that passed at an endpoint is not checked there again for
-    ``VLM_CHECK_PASSED_SECONDS``; a failure is never kept, so the next draft checks again."""
+    """Check Astra against the DEFT profile, caching successful Responses probes for a bounded time."""
     passed: dict[tuple[str, str], float] = {}
 
     def check(model: str, base_url: str) -> None:
         from khai.integrations.llm.discovery import check_responses_model
 
-        config = _check_config(settings, model, base_url)
+        config = vlm_config(settings, model, base_url)
         if clock() - passed.get((config.base_url, model), -math.inf) < VLM_CHECK_PASSED_SECONDS:
             return
         try:
@@ -60,37 +53,26 @@ def vlm_check(
     return check
 
 
-def _check_config(settings: LLMSettings, model: str, base_url: str) -> "ModelDiscoveryConfig":
-    """The check of ``model`` at the gateway endpoint whose base URL is ``base_url`` (a trailing slash
-    aside), with that endpoint's key, HTTP opt-in and the LLM's limits: the gap analysis' VLM endpoint
-    first, then the chat model's. ``vlm_endpoint_unknown`` for another base URL: the gateway has no
-    key for it."""
+def vlm_config(settings: LLMSettings, model: str, base_url: str) -> "ModelDiscoveryConfig":
+    """Probe Astra only at the configured plan endpoint and with the plan credential."""
     from khai.integrations.llm.discovery import ModelDiscoveryConfig
 
-    endpoints = [(settings.base_url, settings.api_key_env_var, settings.allow_http)]
-    if settings.vlm_base_url is not None:
-        key = VLM_API_KEY_ENV_VAR if settings.vlm_api_key_set else None
-        endpoints.insert(0, (settings.vlm_base_url, key, settings.vlm_allow_http))
-    for url, key, allow_http in endpoints:
-        if url.rstrip("/") == base_url.rstrip("/"):
-            return ModelDiscoveryConfig(
-                model_name=model,
-                base_url=url,
-                api_key_env_var=key,
-                timeout_seconds=settings.timeout_seconds,
-                max_response_bytes=settings.max_response_bytes,
-                allow_http=allow_http,
-            )
-    raise CapabilityError(
-        "vlm_endpoint_unknown",
-        f"The VLM check failed: unknown inference endpoint {base_url}. The gateway's endpoints are"
-        f" {' and '.join(url for url, _, _ in endpoints)}: choose one of them, or run onboarding again to"
-        " set this endpoint and its key",
-        {"base_url": base_url},
+    profile = settings.deft
+    if profile is None or model != profile.model or base_url.rstrip("/") != profile.base_url.rstrip("/"):
+        raise CapabilityError(
+            "vlm_endpoint_unknown", "Astra requires the model and endpoint configured for DEFT"
+        )
+    return ModelDiscoveryConfig(
+        model_name=profile.model,
+        base_url=profile.base_url,
+        api_key_env_var=profile.api_key_env_var if profile.api_key_set else None,
+        timeout_seconds=settings.timeout_seconds,
+        max_response_bytes=settings.max_response_bytes,
+        allow_http=profile.allow_http,
     )
 
 
-async def resolve_llm_settings(settings: LLMSettings) -> LLMSettings:
+async def resolve_llm_settings(settings: LLMSettings, *, credential: str | None = None) -> LLMSettings:
     """The settings with their effective limits, after one discovery request to the endpoint.
 
     A configured limit is a ceiling: the limit the endpoint reports for the model replaces it only
@@ -110,11 +92,12 @@ async def resolve_llm_settings(settings: LLMSettings) -> LLMSettings:
             ModelDiscoveryConfig(
                 model_name=settings.model_name,
                 base_url=settings.base_url,
-                api_key_env_var=settings.api_key_env_var,
+                api_key_env_var=None if settings.anonymous else settings.api_key_env_var,
                 timeout_seconds=settings.timeout_seconds,
                 max_response_bytes=settings.max_response_bytes,
                 allow_http=settings.allow_http,
-            )
+            ),
+            **({"credential": credential} if credential is not None else {}),
         )
     except (CapabilityError, ProviderError) as error:
         if not missing:

@@ -68,6 +68,7 @@ class PlanExecutor:
         self._telemetry = telemetry
         self.executor_id = f"executor-{uuid.uuid4().hex[:12]}"
         self._backend = backend
+        self.select_agents = None
         self._agent = agent
         self._tasks = tasks or DefaultAnswers()
         self._poll_seconds = poll_seconds
@@ -191,7 +192,8 @@ class PlanExecutor:
             result_schema=decision["answer_schema"],
             default=decision["recommendation"],
         )
-        outcome = await asyncio.to_thread(self._tasks.run, task)
+        tasks = self.select_agents(plan_id)[1] if self.select_agents else self._tasks
+        outcome = await asyncio.to_thread(tasks.run, task)
         answer = {
             "attempt": status["active"]["attempt"],
             "step": decision["step"],
@@ -272,18 +274,19 @@ class PlanExecutor:
                 kind=None if command is None else command["kind"],
             )
             earlier = await self._call(self._backend.runs, owner, plan_id, EARLIER_REPORTS)
+            agent = self.select_agents(plan_id)[0] if self.select_agents else self._agent
             hosted = self._host is not None and hasattr(self._host, "supervise_agent")
             if hosted:
                 assert self._chat_loop is not None
                 future = asyncio.run_coroutine_threadsafe(
-                    self._host.supervise_agent(owner, self._agent, plan_id, command, earlier),
+                    self._host.supervise_agent(owner, agent, plan_id, command, earlier),
                     self._chat_loop,
                 )
                 run = await asyncio.wrap_future(future)
             else:
-                run = await self._agent.supervise(owner, plan_id, command, earlier)
+                run = await agent.supervise(owner, plan_id, command, earlier)
             if run.report:
-                record = {"agent": self._agent.name, "report": run.report}
+                record = {"agent": agent.name, "report": run.report}
                 if command is not None:
                     record["command_id"] = command["command_id"]
                 await self._call(self._backend.record_run, owner, plan_id, record)

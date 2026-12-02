@@ -118,7 +118,9 @@ class FakeTasks:
 
 
 def test_a_parked_gear_decision_is_answered_by_an_agent_task(tmp_path):
-    actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
+    endpoint = {"model": "plan-vlm", "base_url": "https://vlm.example/v1"}
+    status = {**GEAR_DECISION, "decision": {**ROUTING, "model_endpoint": endpoint}}
+    actions = Actions({"status": status, "decision-answer": {}})
     tasks = FakeTasks({"routes": {"occlusion": "augment"}})
     executor = PlanExecutor(_backend(tmp_path, actions), FakeSupervisor(), 0.0, 1, tasks)
 
@@ -130,6 +132,7 @@ def test_a_parked_gear_decision_is_answered_by_an_agent_task(tmp_path):
         ROUTING["answer_schema"],
         ROUTING["recommendation"],
     )
+    assert "model_endpoint" not in task.request  # historic records cannot reroute inference
     assert task.request == {key: ROUTING[key] for key in ("question", "context", "recommendation")}
     _, answer_call = actions.calls
     assert answer_call[1:] == (
