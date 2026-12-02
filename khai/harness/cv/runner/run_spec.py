@@ -145,24 +145,37 @@ def run_key(spec: Mapping[str, Any]) -> str:
     return f"{spec['plan_id']}.r{spec['revision']}"
 
 
-def run_revision(bound: BoundRunner, spec: Mapping[str, Any]) -> dict[str, Any]:
+def run_revision(
+    bound: BoundRunner, spec: Mapping[str, Any], sources: WorkflowSources = WorkflowSources()
+) -> dict[str, Any]:
     """Create the one run of the revision's ``spec``, or find it when it exists (keyed by plan and
     revision), and advance it in the foreground. Returns the run record. The spec's
     ``budget.wall_clock_s`` (the teacher's wall time) bounds the run's loop: after it, no new round
-    starts.
+    starts. ``sources``: where a custom workflow's config comes from (``run_graph``).
     """
     if spec.get("plan_id") is None or spec.get("revision") is None:
         fail(
             ErrorCode.INVALID_RUN_SPEC,
             "A revision's run spec names its plan_id and revision",
         )
-    return bound.runner.resume(revision_run_id(bound, spec))
+    return bound.runner.resume(revision_run_id(bound, spec, sources))
 
 
-def revision_run_id(bound: BoundRunner, spec: Mapping[str, Any]) -> str:
+def revision_run_id(
+    bound: BoundRunner, spec: Mapping[str, Any], sources: WorkflowSources = WorkflowSources()
+) -> str:
     """The id of the revision's one run (keyed by plan and revision), created when it does not exist."""
     limits = RunLimits(loop_seconds=(spec.get("budget") or {}).get("wall_clock_s"))
-    return bound.runner.create(run_graph(bound, spec), limits, idempotency_key=run_key(spec))
+    return bound.runner.create(run_graph(bound, spec, sources), limits, idempotency_key=run_key(spec))
 
 
-__all__ = ["benchmark_graph", "bind_model", "localize", "revision_run_id", "run_graph", "run_key", "run_revision"]
+__all__ = [
+    "WorkflowSources",
+    "benchmark_graph",
+    "bind_model",
+    "localize",
+    "revision_run_id",
+    "run_graph",
+    "run_key",
+    "run_revision",
+]

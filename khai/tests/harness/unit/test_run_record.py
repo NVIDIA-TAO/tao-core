@@ -299,3 +299,28 @@ def test_a_round_recorded_before_its_jobs_run_time_was_kept_has_no_gpu_hours():
         " | n/a | yes |"
     )
     assert row in run_record.render(record)
+
+
+def test_a_workflow_that_trains_nothing_reports_the_start_checkpoints_score_as_start_and_end():
+    plan = {**_plan([], status="completed", value=0.78), "unjudged": True}
+
+    record = run_record.build(plan, "final")
+
+    headline = record["header"]["headline"]
+    assert (headline["start"], headline["end"], headline["end_is"]) == (0.78, 0.78, run_record.START)
+    assert record["final"]["checkpoints"]["selection_rule"] == run_record.NOTHING_TRAINED_RULE
+
+
+def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_start():
+    trained = _round(1, [], 0.0, 0.795, kept=None)
+    trained["effect"]["metric_before"] = {}  # training only: the start checkpoint is not scored
+    plan = {**_plan([trained], status="completed", value=0.795), "unjudged": True}
+
+    record = run_record.build(plan, "final")
+
+    headline = record["header"]["headline"]
+    assert headline["end_is"] != run_record.START and headline["start"] is None
+    assert record["final"]["checkpoints"] == {
+        "delivered": headline["end_is"],
+        "selection_rule": run_record.KEEP_TRAINED_RULE,
+    }

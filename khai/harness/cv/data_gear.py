@@ -46,23 +46,34 @@ from khai.harness.cv.context import ENDPOINT_PARAMS
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput, location, sealed
+from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import DETERMINISTIC_V2, KNN, METHODS
 from khai.harness.cv.runner.report import iteration_records
-from khai.harness.cv.runner.results import ResultScope, run_result
+from khai.harness.cv.runner.results import (
+    ANALYZER_PREFIX,
+    ResultScope,
+    last_result,
+    run_result,
+    training_of,
+)
 from khai.harness.cv.runner.staging import (
     CheckInputs,
     check_experiment,
     objective,
     stage_methods,
 )
+from khai.harness.cv.runner.workflows import WorkflowSources
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
 
 PART = "Data Gear"
 
-WORKFLOW = "deft_mining"
+DEFAULT_WORKFLOW = "deft_mining"  # a session request that names no workflow (one written before it could)
+# ``DataGearResult.artifacts``: ``training/<file>`` for the files of the training that made the checkpoint
+TRAINING_ARTIFACTS = "training"
+GAP_REPORT = "gap_report"
 
 _OBJECT = {"type": "object"}
 SESSION_JOB_SCHEMA = {
@@ -93,7 +104,7 @@ class DataGearSession(Step):
     reports_targets = True
 
     def artifacts(self, output: StepOutput) -> dict[str, Any]:
-        return {"checkpoint": output.result["checkpoint"]}
+        return {"checkpoint": output.result["checkpoint"], **output.result.get("artifacts", {})}
 
     def _job(self, inputs: StageInputs, done: Mapping[str, StepOutput]) -> dict[str, Any]:
         gears = inputs.gears
@@ -121,9 +132,11 @@ class DataGearSession(Step):
         }
         if "epochs" in settings:
             data_gear["epochs"] = settings.pop("epochs")
+        workflow = gears.get("workflow") or DEFAULT_WORKFLOW
+        data_gear["workflow"] = workflow
         model = gears["model"]
         deployment = gears["model_gear"].get("deployment")
-        if deployment is None:
+        if deployment is None and "deployment" in resolve_workflow(workflow).profile().requires:
             fail(ErrorCode.INVALID_SETTINGS, "A Data Gear session needs the request's deployment")
         request = {
             "schema_version": 1,
@@ -136,7 +149,7 @@ class DataGearSession(Step):
                 role: data for role, data in gears["datasets"].items() if not _held_out(role, data)
             },
             "kpi": gears["kpi"],
-            "deployment": deployment,
+            **({"deployment": deployment} if deployment is not None else {}),
             "data_gear": data_gear,
             "budget": dict(gears["budget"]),
             "output": f"{inputs.plan_id}/revision-{inputs.revision}/{Gear.DATA_GEAR.value}",
@@ -178,6 +191,13 @@ class DataGearSessions(GearSessions):
             }
         return job
 
+    def workflow_sources(self, job: Mapping[str, Any]) -> WorkflowSources:
+        """A custom workflow (a config in the job) by its sha256, for the run to resolve it."""
+        if not isinstance(job["workflow"], Mapping):
+            return WorkflowSources()
+        workflow = resolve_workflow(job["workflow"], self._site.context.workflows)
+        return WorkflowSources(configs={workflow.sha256: dict(job["workflow"])})
+
     def finished(
         self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -193,6 +213,8 @@ class DataGearSessions(GearSessions):
         for task_metrics in summary["metrics"].values():
             metrics.update(task_metrics)
         best = summary.get("best_checkpoint") or spec["checkpoint"]
+        record_run = bound.runner.runs.get(run["id"])
+        trained = training_of(results, record_run, best)
         result = {
             "status": JobState.SUCCEEDED.value,
             "metrics": metrics,
@@ -205,6 +227,13 @@ class DataGearSessions(GearSessions):
                 record.get("execution_by_step"),
             ),
             "report": f"{summary['stop_reason']}: {summary['stop_cause']}",
+            "artifacts": {
+                **{
+                    f"{TRAINING_ARTIFACTS}/{name}": bound.runner.artifacts.path(ref).as_uri()
+                    for name, ref in ((trained or {}).get("artifacts") or {}).items()
+                },
+                **_gap_report(results, record_run, bound),
+            },
         }
         DataGearResult.check(result, "Data Gear result")
         return {**record, "state": SessionState.SUCCEEDED, "result": result}
@@ -221,7 +250,9 @@ class DataGearSessions(GearSessions):
         """
         context = self._site.context
         host = context.host(job["binding"])
-        staging, datasets, snapshots = self.staged(job, bound, providers, control)
+        workflow = resolve_workflow(job["workflow"], context.workflows)
+        read = {role: data for role, data in job["data"].items() if _staged_role(workflow, role, data)}
+        staging, datasets, snapshots = self.staged({**job, "data": read}, bound, providers, control)
         goal = objective(context, {"task": [host.binding.profile], "kpi": job["kpi"]}, [host])
         experiment = {
             "binding": host.id,
@@ -231,7 +262,11 @@ class DataGearSessions(GearSessions):
         }
         inputs = CheckInputs(goal, datasets, snapshots)
         _, workflow, settings = check_experiment(staging, experiment, inputs)
-        methods = stage_methods(staging, host, job.get("methods", {}), inputs)
+        methods = (
+            stage_methods(staging, host, job.get("methods", {}), inputs)
+            if workflow.mines()
+            else {module: dict(spec) for module, spec in job.get("methods", {}).items()}
+        )
         vocab = (job.get("config") or {}).get("gap_options", {}).get("vocab_dir")
         if vocab and not staging.datasets.probe(vocab)["reachable"]:
             fail(
@@ -247,6 +282,7 @@ class DataGearSessions(GearSessions):
             "decisions": job["decisions"],
             "workflow": workflow.id,
             "workflow_version": workflow.version,
+            **({"workflow_ref": workflow.ref()} if isinstance(job["workflow"], Mapping) else {}),
             "settings": settings,
             "methods": methods,
             "binding": host.id,
@@ -256,6 +292,22 @@ class DataGearSessions(GearSessions):
             "gear": Gear.DATA_GEAR.value,
             "budget": job["budget"],
         }
+
+
+def _staged_role(workflow: Workflow, role: str, data: Any) -> bool:
+    """Whether the session stages ``role``: one the workflow reads or accepts, or a sealed role held out
+    (no role of the run may share samples with it). A role the workflow never reads is not staged, so it
+    is neither snapshot nor checked against the others."""
+    return role in {*workflow.dataset_roles, *workflow.optional_roles} or _held_out(role, data)
+
+
+def _gap_report(results: Mapping[str, Any], run: Mapping[str, Any], bound: BoundRunner) -> dict[str, str]:
+    """The last gap analysis's report, saved as a JSON artifact (``GAP_REPORT``), when the run analysed
+    failures."""
+    report = last_result(results, run, ANALYZER_PREFIX)
+    if report is None:
+        return {}
+    return {GAP_REPORT: bound.runner.artifacts.path(bound.runner.artifacts.put_json(report)).as_uri()}
 
 
 # gap analyses that read the dataset's PAS vocabulary (``options.gap_options.vocab_dir``)
@@ -274,19 +326,9 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
     """
     request = DataGearRequest.check(envelope["request"], "Data Gear request")
     data_gear = request["data_gear"]
-    mining = data_gear["methods"].get(Module.MINING.value) or {"name": KNN, "params": {}}
-    if mining["name"] not in METHODS:
-        fail(
-            ErrorCode.INVALID_SETTINGS,
-            f"The {WORKFLOW} workflow mines with one of {', '.join(METHODS)}, not {mining['name']}",
-        )
-    gap_analysis = (data_gear["methods"].get(Module.GAP_ANALYSIS.value) or {}).get("name")
-    if mining["name"] == DETERMINISTIC_V2 and gap_analysis != DETERMINISTIC_V2:
-        fail(
-            ErrorCode.INVALID_SETTINGS,
-            f"{DETERMINISTIC_V2} mining mines the gaps of the {DETERMINISTIC_V2} gap analysis, "
-            f"not of {gap_analysis}",
-        )
+    workflow = data_gear.get("workflow") or DEFAULT_WORKFLOW
+    if resolve_workflow(workflow).mines():
+        _check_mining(workflow, data_gear["methods"])
     settings = dict(envelope["settings"])
     if data_gear.get("epochs") is not None:
         settings["epochs"] = data_gear["epochs"]
@@ -295,7 +337,7 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "revision": envelope["revision"],
         "binding": request["teacher"]["model_id"],
         "checkpoint": envelope["checkpoint"],
-        "workflow": WORKFLOW,
+        "workflow": workflow,
         "settings": settings,
         "methods": dict(data_gear["methods"]),
         "config": dict(data_gear.get("config", {})),
@@ -303,8 +345,27 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "kpi": request["kpi"],
         "decisions": envelope["decisions"],
         "budget": request["budget"],
-        "deployment": request["deployment"],
+        "deployment": request.get("deployment"),
     }
+
+
+def _check_mining(workflow: str | Mapping[str, Any], methods: Mapping[str, Any]) -> None:
+    """A mining workflow's methods: a mining method the runner has, and ``deterministic_v2`` mining only
+    with the ``deterministic_v2`` gap analysis; ``invalid_settings`` otherwise."""
+    name = workflow if isinstance(workflow, str) else workflow["id"]
+    mining = methods.get(Module.MINING.value) or {"name": KNN, "params": {}}
+    if mining["name"] not in METHODS:
+        fail(
+            ErrorCode.INVALID_SETTINGS,
+            f"The {name} workflow mines with one of {', '.join(METHODS)}, not {mining['name']}",
+        )
+    gap_analysis = (methods.get(Module.GAP_ANALYSIS.value) or {}).get("name")
+    if mining["name"] == DETERMINISTIC_V2 and gap_analysis != DETERMINISTIC_V2:
+        fail(
+            ErrorCode.INVALID_SETTINGS,
+            f"{DETERMINISTIC_V2} mining mines the gaps of the {DETERMINISTIC_V2} gap analysis, "
+            f"not of {gap_analysis}",
+        )
 
 
 DATA_GEAR_STEPS: tuple[Step, ...] = (DataGearSession(),)

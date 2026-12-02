@@ -375,7 +375,7 @@ ACTIONS: dict[str, Action] = {
         True,
     ),
     "finish": Action(
-        "End the loop: candidate_found or exhausted.",
+        "End the loop: candidate_found or exhausted; completed for a workflow that judges no candidate.",
         (
             PLAN,
             Param("decision", "{kind, judgment, candidate?, reason}", Kind.JSON),

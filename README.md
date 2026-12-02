@@ -215,7 +215,8 @@ the worker never holds S3 credentials).
    ran with (`<KHAI_WORK_DIR>/gears/compute/jobs/<plan id>.*/job.json`).
 3. The executor starts the Data Gear stage: a gear session checks the worker (registry login, GPUs,
    disk space, how it gets the files), opens the gear containers, downloads the model files, stages
-   the data and runs the DEFT loop's Jobs on the worker.
+   the data and runs the Jobs of the plan's workflow on the worker (the DEFT loop unless the request
+   asked for another kind of plan, see [Kinds of plans](#kinds-of-plans)).
 4. When the stage ends, the plan supervisor judges it and decides the next step: another teacher, the
    Model Gear, or the end. Rules in code, not in prompts, enforce the budgets, the deadline and
    stop requests.
@@ -225,6 +226,30 @@ the worker never holds S3 credentials).
    with read-only tools and explains the failure from it. The evidence comes from the gateway log
    (refused calls, the drafted tasks, each plan's execution facts), the plan store, the gear
    sessions' records and the Jobs' files and journal.
+
+### Kinds of plans
+
+Intake reads the kind of plan from your request. A gap analysis only or a training only plan is
+composed from what you ask for (a `user_<sha8>` workflow); the proposal names what it leaves out.
+
+| Kind | Sample request | Delivers |
+|---|---|---|
+| DEFT (default) | "Fine-tune the siglip2-pas model for PAS person re-identification on `<data>/` (proxy/ validation, mining_pool/ mining, benchmark/ held out). DEFT 2 rounds, 1 epoch per round. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | The best model, its run record, and the deployment when one was asked for |
+| Gap analysis only | "Run a gap analysis only of the siglip2-pas model on `<data>/` (proxy/ validation, benchmark/ held out). Evaluate the start checkpoint on proxy and analyze its failures. No training, no mining, no deployment. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | `gap_report.json`, the run record and a model card with `"file": null` (no model file) |
+| Training only | "Train the siglip2-pas model on the training set `<data>/mining_pool/`, validating on `<data>/proxy/`. Training only: 1 epoch, batch size 4, then evaluate the trained checkpoint on proxy, and keep the trained checkpoint as it is. No gap analysis, no mining, no deployment. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | The trained model, `training/training.json` (the trainer's per-epoch log) and `training/resume.ckpt` (its resume state), and the run record |
+
+A gap analysis only or training only plan ends `completed` once its steps have run; it does not
+stop early at the KPI. The delivery of a training only plan looks like this:
+
+```text
+<KHAI_WORK_DIR>/state/work/<plan id>/delivery/
+  siglip2-pas.model
+  training/training.json    [{"epoch": 1, "epochs": 1, "loss": 2.188, "val/pas/overall_mAP": 0.745, ...}]
+  training/resume.ckpt
+  model_card.json           "file": "siglip2-pas.model",
+                            "files": {"training/resume.ckpt": ..., "training/training.json": ...}
+  report.json, report.md    why it stopped: completed (stop when the workflow's steps have run)
+```
 
 The component maps go further: [apps](docs/apps/components.md), [harness](docs/harness/components.md),
 [integrations](docs/integrations/components.md), and the

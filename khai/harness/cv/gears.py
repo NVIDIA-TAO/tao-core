@@ -231,7 +231,8 @@ class Teachers:
                 "model_id": host.id,
                 "checkpoint": dict(draft["model"].get("checkpoint") or starting_checkpoint(host)),
             },
-            "workflow": workflow,
+            # the request's workflow: a predefined id, or the custom config itself (the session runs it)
+            "workflow": workflow if isinstance(task["workflow"], str) else dict(task["workflow"]),
             "datasets": task["data"],
             "kpi": task["kpi"],
             "data_gear": {**merged(task[workflow], data_gear), CONFIG_FIELD: config},
