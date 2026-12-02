@@ -31,7 +31,7 @@ from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
 from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
 from khai.harness.cv.approval import proposal_model_notice
-from khai.harness.cv.loop.actions import ACTIONS, Action, Kind, Param, run_action
+from khai.harness.cv.loop.actions import ACTIONS, USER_PROMPTS, Action, Kind, Param, run_action
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 
 DEFAULT_CV_MAX_TOOL_ROUNDS = 12
@@ -296,10 +296,11 @@ class KhaiCvActionHandler:
     waits for the loop lock), with the configured config and the context's owner (so each
     conversation sees only its own plans and idempotency keys). An action's refusal is returned as
     a definite failure carrying the error, so the model can correct itself. A plan the action
-    creates is recorded as ``context.created_plan_id``; a posted plan command or a resumed plan sets
-    ``context.posted_command`` (both wake the plan scheduler). ``plan-approve`` is refused
-    (``approval_pending``) in a turn that ran the CV agent: the proposal it made has not been shown
-    to the user yet.
+    creates is recorded as ``context.created_plan_id``, and an action that keeps the user's prompts
+    (``USER_PROMPTS``: ``plan-create``, ``plan-approve``) gets ``context.user_prompts``; a posted
+    plan command or a resumed plan sets ``context.posted_command`` (both wake the plan scheduler).
+    ``plan-approve`` is refused (``approval_pending``) in a turn that ran the CV agent: the proposal
+    it made has not been shown to the user yet.
     """
 
     def __init__(self, settings: KhaiCvToolSettings, action: str) -> None:
@@ -330,6 +331,8 @@ class KhaiCvActionHandler:
                 ),
                 details={"error": {"code": APPROVAL_PENDING}},
             )
+        if USER_PROMPTS in ACTIONS[self._action].params:
+            arguments = {**arguments, USER_PROMPTS.name: list(context.user_prompts)}
         try:
             output = await run_action_async(settings, context.owner, self._action, arguments)
         except KhaiError as error:

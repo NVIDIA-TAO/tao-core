@@ -93,7 +93,8 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         self.assertTrue(invocation.is_terminal)
         self.assertEqual([m.role for m in invocation.messages], [Role.USER, Role.ASSISTANT])
 
-    async def test_proposal_shows_the_deft_model_even_when_both_agents_omit_it(self):
+    def _deft_site(self):
+        """A scripted khai-cv site with a DEFT profile: the chat config, its LLM settings and a task."""
         cv = self.directory / "khai-cv.json"
         cv.write_text(json.dumps({
             "db": "loop.sqlite", "workspace": "work", "site": "site.json",
@@ -113,6 +114,10 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
             "deployment": {"device": "gpu", "runtime": "ort"}, "budget": {"gpu_hours": 2},
             "methods": {module: {"name": "deterministic_v2"} for module in ("gap_analysis", "mining")},
         }
+        return replace(self.config, llm=llm, cv=KhaiCvToolSettings(config_path=cv)), llm, task
+
+    async def test_proposal_shows_the_deft_model_even_when_both_agents_omit_it(self):
+        config, llm, task = self._deft_site()
 
         def tool(name, **arguments):
             return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE,
@@ -125,7 +130,6 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
             LLMTurn(text="Proposal ready.", finish_reason=FinishReason.END_TURN), question,
             tool("plan_proposal"), question,
         ]
-        config = replace(self.config, llm=llm, cv=KhaiCvToolSettings(config_path=cv))
         with (
             mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
             mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=turns),
@@ -143,6 +147,41 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
             self.assertEqual(session.transcript[-1].content, events[1][1]["content"])
             invocation = await application.store.invocations.load(session.invocations[-1])
             self.assertEqual(invocation.messages[-1].content, question.text)
+
+    async def test_an_approved_plan_keeps_the_users_prompts_in_its_record(self):
+        config, llm, task = self._deft_site()
+
+        def tool(name, **arguments):
+            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE,
+                           tool_calls=(ToolCall(call_id=name, name=name, arguments=arguments),))
+
+        turns = [
+            tool("cv_agent", instruction="propose", intent="Train a retrieval model"),
+            tool("plan_propose", task=task, idempotency_key="proposal-1"),
+            LLMTurn(text="Proposal ready.", finish_reason=FinishReason.END_TURN),
+            LLMTurn(text="Do you approve this plan?", finish_reason=FinishReason.END_TURN),
+            tool("plan_approve", idempotency_key="approve-1"),
+            LLMTurn(text="Plan created.", finish_reason=FinishReason.END_TURN),
+        ]
+        prompts = ["Train a retrieval model to mAP 0.8", "Yes, approve it"]
+        with (
+            mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
+            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=turns),
+        ):
+            application = await ApplicationFactory(config).open()
+            self.addAsyncCleanup(application.close_resources)
+            for request in prompts:
+                await self.turn(application.chat, request)
+            session = await application.sessions.restore("s1")
+
+        [plan_id] = session.plan_ids
+        record = json.loads((self.directory / "work" / plan_id / "plan.json").read_text())
+        users = [message for message in session.transcript if message.role is Role.USER]
+        self.assertEqual(
+            record["user_prompts"],
+            [{"message_id": message.message_id, "text": message.content} for message in users],
+        )
+        self.assertEqual([prompt["text"] for prompt in record["user_prompts"]], prompts)
 
     async def test_model_receives_system_prompt_then_history_then_new_message(self):
         llm = ScriptedLLM()

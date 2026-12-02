@@ -66,7 +66,7 @@ import shutil
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -961,18 +961,26 @@ class CvService:
         return list(refusals)
 
     def create_plan(
-        self, idempotency_key: str, task: Any, expected_digest: str | None = None
+        self,
+        idempotency_key: str,
+        task: Any,
+        expected_digest: str | None = None,
+        user_prompts: Sequence[Mapping[str, str]] = (),
     ) -> dict[str, Any]:
         """Complete the task with the defaults and compile it into a plan, queued for the plan
         executor.
 
-        With ``expected_digest``, only the exact task of that draft is compiled. A refusal is logged
-        with why and the task (``plan.create_failed``, ``_logged_refusal``).
+        With ``expected_digest``, only the exact task of that draft is compiled. ``user_prompts``:
+        the conversation's user prompts, oldest first, whose latest ones the plan's record keeps
+        (``_write_plan_record``). A refusal is logged with why and the task (``plan.create_failed``,
+        ``_logged_refusal``).
         """
         call = WriteCall(idempotency_key, "create_plan", {"task": task, "digest": expected_digest})
         refused = {"idempotency_key": idempotency_key, "digest": expected_digest, "task": task}
         with self._logged_refusal("plan.create_failed", **refused):
-            return self._once(call, lambda: self._create_plan(task, expected_digest))
+            return self._once(
+                call, lambda: self._create_plan(task, expected_digest, user_prompts=user_prompts)
+            )
 
     def propose_plan(
         self, idempotency_key: str, task: Any, expected_digest: str | None = None
@@ -987,13 +995,16 @@ class CvService:
         with self._logged_refusal("plan.propose_failed", **refused):
             return self._once(call, lambda: self._propose_plan(task, expected_digest))
 
-    def approve_plan(self, idempotency_key: str) -> dict[str, Any]:
+    def approve_plan(
+        self, idempotency_key: str, user_prompts: Sequence[Mapping[str, str]] = ()
+    ) -> dict[str, Any]:
         """Create the plan of this owner's proposal, exactly as proposed, queued for the plan
-        executor; the proposal is then gone. ``no_proposal`` when there is none. A refusal is
-        logged with why (``plan.approve_failed``, ``_logged_refusal``)."""
+        executor; the proposal is then gone. ``no_proposal`` when there is none. ``user_prompts``
+        as for ``create_plan``. A refusal is logged with why (``plan.approve_failed``,
+        ``_logged_refusal``)."""
         call = WriteCall(idempotency_key, "approve_plan", {})
         with self._logged_refusal("plan.approve_failed", idempotency_key=idempotency_key):
-            return self._once(call, self._approve_plan)
+            return self._once(call, lambda: self._approve_plan(user_prompts))
 
     def proposal(self) -> dict[str, Any]:
         """This owner's plan proposal waiting for approval (its draft and when it was proposed),
@@ -1151,9 +1162,11 @@ class CvService:
         expected_digest: str | None,
         replan: "Replan | None" = None,
         approved: Proposal | None = None,
+        user_prompts: Sequence[Mapping[str, str]] = (),
     ) -> dict[str, Any]:
         """Compile ``task`` into a new queued plan and keep its record (``_write_plan_record``;
-        ``approved``: the proposal the user approved, when the plan is one)."""
+        ``approved``: the proposal the user approved, when the plan is one; ``user_prompts``: the
+        conversation's user prompts)."""
         now = self._ports.clock()
         header = PlanHeader(plan_id=self._ports.new_plan_id(), compiled_at=_timestamp(now), replan=replan)
         spec = self._compiler.compile(task, expected_digest, header)
@@ -1167,7 +1180,7 @@ class CvService:
             parent_plan_id=replan.parent_plan_id if replan else None,
         )
         self._store.add_plan(plan)
-        self._write_plan_record(plan, approved)
+        self._write_plan_record(plan, approved, user_prompts)
         return {
             "plan_id": plan.plan_id,
             "status": plan.status.value,
@@ -1176,12 +1189,15 @@ class CvService:
             **self._execution_facts(plan),
         }
 
-    def _write_plan_record(self, plan: Plan, approved: Proposal | None) -> Path:
+    def _write_plan_record(
+        self, plan: Plan, approved: Proposal | None, user_prompts: Sequence[Mapping[str, str]] = ()
+    ) -> Path:
         """The new plan's record, ``<workspace>/<plan>/plan.json`` (``PLAN_FILE``, canonical JSON
         written atomically), the evidence of what it was created to run with: how it came to be
         (``origin``: ``approved`` from a proposal, ``replan`` of another plan, or ``created``), the
         proposal the user approved (``approved``: when it was proposed, its digest and the summary
-        shown), the PlanSpec (``plan``), and what the PlanSpec leaves to the site, resolved now
+        shown), the user's prompts that led to it (``user_prompts``, ``_prompts_since_last_plan``),
+        the PlanSpec (``plan``), and what the PlanSpec leaves to the site, resolved now
         (``resolved``: the first teacher's CV methods with their complete params and its whole
         configuration, ``PlanCompiler.resolved``; the gateway's LLM endpoint and its gap analysis' VLM
         endpoint, without their keys; the CV defaults). It is written in the plan's transaction: a plan
@@ -1207,6 +1223,7 @@ class CvService:
                 "digest": approved.digest,
                 "summary": approved.draft["summary"],
             },
+            "user_prompts": self._prompts_since_last_plan(plan, user_prompts),
             "plan": plan.spec,
             "resolved": {
                 **self._compiler.resolved(plan.spec["gears"]),
@@ -1240,7 +1257,32 @@ class CvService:
         self._store.put_proposal(self._owner, proposal)
         return {**draft, "proposed": True}
 
-    def _approve_plan(self) -> dict[str, Any]:
+    def _prompts_since_last_plan(
+        self, plan: Plan, user_prompts: Sequence[Mapping[str, str]]
+    ) -> list[dict[str, str]]:
+        """The prompts that led to ``plan``: those of ``user_prompts`` (the conversation's, oldest
+        first) after the latest one an earlier plan of this owner keeps in its record; all of them
+        when no earlier record keeps one (the first plan, or plans recorded before prompts were)."""
+        earlier = [other for other in self._store.plans(self._owner) if other.plan_id != plan.plan_id]
+        kept: set[str] = set()
+        for other in reversed(earlier):
+            try:
+                record = json.loads((self._workspace / other.plan_id / PLAN_FILE).read_bytes())
+                kept = {prompt["message_id"] for prompt in record.get("user_prompts") or ()}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                kept = set()
+            if kept:
+                break
+        start = 1 + max(
+            (index for index, prompt in enumerate(user_prompts) if prompt["message_id"] in kept),
+            default=-1,
+        )
+        return [
+            {"message_id": str(prompt["message_id"]), "text": str(prompt["text"])}
+            for prompt in user_prompts[start:]
+        ]
+
+    def _approve_plan(self, user_prompts: Sequence[Mapping[str, str]] = ()) -> dict[str, Any]:
         stored = self._store.proposal(self._owner)
         if stored is None:
             raise NotFoundError("no_proposal", "There is no plan proposal to approve", {})
@@ -1253,7 +1295,9 @@ class CvService:
                 "deft_profile_changed",
                 "The DEFT profile changed. Draft and show a new proposal before approval."
             )
-        created = self._create_plan(stored.task, stored.digest, approved=stored)
+        created = self._create_plan(
+            stored.task, stored.digest, approved=stored, user_prompts=user_prompts
+        )
         self._store.delete_proposal(self._owner)
         return created
 

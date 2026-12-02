@@ -206,7 +206,9 @@ the worker never holds S3 credentials).
    over it.
 2. You approve it. Intake creates exactly that plan, and the plan scheduler queues and starts it.
    The plan is kept as its record, `<KHAI_WORK_DIR>/state/work/<plan id>/plan.json` (canonical JSON:
-   `jq . plan.json` prints it): the proposal you approved, the whole plan, and what the plan leaves
+   `jq . plan.json` prints it): the proposal you approved, your prompts that led to it
+   (`user_prompts`: each with its `message_id` and `text`, oldest first, from the conversation's
+   plan before it, or from the start, up to your approval), the whole plan, and what the plan leaves
    to the site, as resolved when you approved it: each CV method of the first teacher with every
    param (the gap analysis' VLM model, base URL and key variable, never the key), the teacher's
    whole configuration, the gateway's model endpoints (`llm_endpoint`, `vlm_endpoint`) and the CV

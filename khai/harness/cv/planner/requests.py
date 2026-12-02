@@ -4,7 +4,7 @@
 workflow and the task profiles. Metadata only: it never touches GPUs or data.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from khai.core.cv.defaults import method_params
@@ -224,6 +224,12 @@ def _endpoint_names(context: CvContext) -> str:
     return " and ".join(names)
 
 
+def _bounds_text(bounds: Sequence[float | None] | None) -> str:
+    """A metric's bounds as the user reads them, ``[0, 1]``; an open end is ``none``."""
+    low, high = bounds or (None, None)
+    return "[" + ", ".join("none" if end is None else f"{end:g}" for end in (low, high)) + "]"
+
+
 def _check_kpi_filling_directions(request: Mapping[str, Any], tasks: TaskRegistry) -> list[Issue]:
     """Each KPI objective names a metric of one of the request's tasks, with a target inside the
     metric bounds. Sets each valid objective's ``direction`` (in ``request``) from the task profile.
@@ -244,13 +250,16 @@ def _check_kpi_filling_directions(request: Mapping[str, Any], tasks: TaskRegistr
             continue
         declared = tasks.metric(objective["task"], objective["metric"])
         if declared is None:
-            known = [m["id"] for m in tasks.describe(objective["task"])["metrics"]]
+            known = ", ".join(
+                f"{m['id']} {_bounds_text(m.get('bounds'))}"
+                for m in tasks.describe(objective["task"])["metrics"]
+            )
             issues.append(
                 {
                     "code": ErrorCode.INVALID_KPI,
                     "path": path,
                     "message": f"{objective['task']} has no metric {objective['metric']}; "
-                    f"use one of {known}",
+                    f"its metrics (with bounds) are {known}",
                 }
             )
             continue
@@ -264,7 +273,8 @@ def _check_kpi_filling_directions(request: Mapping[str, Any], tasks: TaskRegistr
                 {
                     "code": ErrorCode.INVALID_KPI,
                     "path": path,
-                    "message": f"Target {target} is outside {objective['metric']} bounds {[low, high]}",
+                    "message": f"Target {target} is outside {objective['metric']} bounds "
+                    f"{_bounds_text(declared.get('bounds'))}",
                 }
             )
     return issues

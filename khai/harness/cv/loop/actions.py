@@ -85,6 +85,15 @@ class Action:
 PLAN = Param("plan_id", "The plan id")
 IDEMPOTENCY_KEY = Param("idempotency_key", "Unique per action; reuse it only to retry the same call")
 REASON = Param("reason", "The user's reason")
+# The conversation's user prompts that led to the plan (``ToolContext.user_prompts``), which the
+# agent tool adds; the plan's record keeps them (``CvService.create_plan``).
+USER_PROMPTS = Param(
+    "user_prompts",
+    "The conversation's user prompts, oldest first: [{message_id, text}]",
+    Kind.JSON,
+    required=False,
+    internal=True,
+)
 
 
 ACTIONS: dict[str, Action] = {
@@ -123,8 +132,11 @@ ACTIONS: dict[str, Action] = {
                 required=False,
             ),
             IDEMPOTENCY_KEY,
+            USER_PROMPTS,
         ),
-        lambda service, v: service.create_plan(v["idempotency_key"], v["task"], v.get("digest")),
+        lambda service, v: service.create_plan(
+            v["idempotency_key"], v["task"], v.get("digest"), v.get("user_prompts") or ()
+        ),
         True,
     ),
     "plan-propose": Action(
@@ -151,8 +163,8 @@ ACTIONS: dict[str, Action] = {
     "plan-approve": Action(
         "Create the plan of this conversation's proposal, exactly as proposed, queued for the"
         " plan executor. Only after the user approved it.",
-        (IDEMPOTENCY_KEY,),
-        lambda service, v: service.approve_plan(v["idempotency_key"]),
+        (IDEMPOTENCY_KEY, USER_PROMPTS),
+        lambda service, v: service.approve_plan(v["idempotency_key"], v.get("user_prompts") or ()),
         True,
     ),
     "status": Action(

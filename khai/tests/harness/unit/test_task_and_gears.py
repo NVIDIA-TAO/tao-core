@@ -238,6 +238,11 @@ def test_a_vlm_at_the_gateways_endpoint_and_key_is_accepted_and_none_is_checked_
     ("model", "expected"),
     [
         ({"id": TEACHER_A, "config": {"train": {"num_gpus": "two"}}}, "model/config/train/num_gpus"),
+        (
+            {"id": TEACHER_A, "config": {"train": {"num_nodes": 4}}},
+            "model/config/train/num_nodes: KHAI v0.1 runs a plan on a single instance (one worker);"
+            " training on 4 nodes needs 4",
+        ),
         ({"candidates": [MODEL_A], "config": {"seed": 1}}, "model.config changes one model's configuration"),
         ({"candidates": [MODEL_A], "preset": "wide"}, "model.preset names one model's preset"),
         (
@@ -292,6 +297,45 @@ def test_a_binding_priority_must_be_a_finite_number(priority):
         site([{**BINDINGS[0], "priority": priority}])
 
     assert error.value.code == "invalid_binding"
+
+
+@pytest.mark.parametrize(
+    ("kpi", "path"),
+    [
+        ({"objectives": [{"target": 0.5}]}, "kpi.objectives[0].metric"),
+        ({"target": 0.5}, "kpi.metric"),
+    ],
+)
+def test_a_target_without_a_metric_gets_the_tasks_primary_metric_marked_as_filled(harness, kpi, path):
+    partial = {
+        "schema_version": 1,
+        "workflow": "deft_mining",
+        "model": {"id": TEACHER_A},
+        "data_root": "s3://data",
+        "kpi": kpi,
+    }
+    defaults = SiteDefaults(
+        {"request": {"budget": {"gpu_hours": 4}, "deployment": {"device": "local", "runtime": "trt"}}}
+    )
+
+    draft = PlanCompiler(harness.context, defaults).draft(partial)
+
+    primary = harness.context.tasks.describe("segmentation.semantic.v1")["primary_metric"]
+    assert draft["task"]["kpi"]["objectives"][0] == {
+        "task": "segmentation.semantic.v1",
+        "metric": primary,
+        "target": 0.5,
+        "direction": "maximize",
+    }
+    applied = draft["defaults_applied"]
+    assert f'{path} = "{primary}" (the primary metric of segmentation.semantic.v1)' in applied
+    assert 'task = "segmentation.semantic.v1" (the task of teacher-a)' in applied
+
+
+def test_a_metric_the_task_gives_is_not_marked_as_filled(harness):
+    draft = PlanCompiler(harness.context).draft(task())
+
+    assert not any("metric" in line for line in draft["defaults_applied"])
 
 
 def test_site_defaults_fill_what_the_task_leaves_out_and_report_it(harness):
@@ -474,7 +518,11 @@ def test_a_given_value_is_never_replaced_by_a_default(harness):
 @pytest.mark.parametrize(
     ("changes", "expected"),
     [
-        ({"kpi": {"objectives": [{"metric": "accuracy", "target": 0.9}]}}, "has no metric accuracy"),
+        (
+            {"kpi": {"objectives": [{"metric": "accuracy", "target": 0.9}]}},
+            "has no metric accuracy; its metrics (with bounds) are miou [0, 1], pixel_accuracy [0, 1]",
+        ),
+        ({"kpi": {"objectives": [{"metric": "miou", "target": 1.5}]}}, "Target 1.5 is outside miou"),
         ({"kpi": {"objectives": [{"metric": "miou"}]}}, "at least one objective needs a target"),
         (
             {"data": {"proxy": "s3://data/a", "mining_pool": "s3://data/a", "benchmark": "s3://b"}},
