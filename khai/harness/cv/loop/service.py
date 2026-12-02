@@ -106,6 +106,7 @@ from khai.harness.cv.loop.records import (
 from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
+from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, resolve_workflow
 from khai.harness.cv.runner.mining import mining_method
 from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
@@ -241,7 +242,8 @@ DECISION_OVERDUE_SECONDS = 600.0
 MAX_AGENT_RUNS = 50
 _LOGGER = logging.getLogger(__name__)
 VALUE_TOLERANCE = 1e-6
-DECISION_KINDS = (LoopStatus.CANDIDATE_FOUND.value, LoopStatus.EXHAUSTED.value)
+DECISION_KINDS = (LoopStatus.CANDIDATE_FOUND.value, LoopStatus.EXHAUSTED.value, LoopStatus.COMPLETED.value)
+GAP_REPORT_FILE = "gap_report.json"
 
 _REASON = {"type": "string", "minLength": 1, "maxLength": 1000}
 _STAGE_REF = {
@@ -1035,7 +1037,8 @@ class CvService:
         return self._once(call, lambda: self._start_model_gear(plan_id, decision))
 
     def finish(self, idempotency_key: str, plan_id: str, decision: Any) -> dict[str, Any]:
-        """End the loop with ``candidate_found`` or ``exhausted``."""
+        """End the loop with ``candidate_found`` or ``exhausted``, or ``completed`` (a workflow that judges no
+        candidate: ``Workflow.profile``)."""
         call = WriteCall(idempotency_key, "finish", {"plan_id": plan_id, "decision": decision})
         return self._once(call, lambda: self._finish(plan_id, decision))
 
@@ -1500,9 +1503,27 @@ class CvService:
             "answered_by": decision["answered_by"],
         }
 
+    def _allowed(self, plan: Plan, action: str, kind: str | None = None) -> None:
+        """Refuse (``action_not_allowed``) an action, or a finish kind, that the plan's workflow profile
+        does not allow (``Workflow.profile``): a workflow that does not mine has no next teacher and no
+        Model Gear, and one that keeps no better checkpoint ends ``completed``."""
+        task = plan.spec["source_task"]
+        profile = self._profile(plan)
+        if action not in profile.actions or (kind is not None and kind not in profile.ends_as):
+            raise ValidationError(
+                "action_not_allowed",
+                f"Workflow {workflow_id(task)} does not allow {action} {kind or ''}".strip(),
+                {"actions": list(profile.actions), "ends_as": list(profile.ends_as)},
+            )
+
+    def _profile(self, plan: Plan) -> PlanProfile:
+        """The plan profile of the plan's workflow (``Workflow.profile``)."""
+        return resolve_workflow(plan.spec["source_task"]["workflow"], self._context.workflows).profile()
+
     def _propose(self, plan_id: str, proposal: Any) -> dict[str, Any]:
         require_schema(PROPOSAL_SCHEMA, proposal, "invalid_proposal", ARGUMENTS_MESSAGE)
         plan = self._awaiting_decision(plan_id)
+        self._allowed(plan, "propose")
         self._record_judgment(plan, proposal["judgment"])
         number = len(self._store.attempts(plan_id)) + 1
         if number > plan.max_teachers:
@@ -1521,6 +1542,7 @@ class CvService:
     def _start_model_gear(self, plan_id: str, decision: Any) -> dict[str, Any]:
         require_schema(MODEL_GEAR_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
         plan = self._awaiting_decision(plan_id)
+        self._allowed(plan, "model-gear")
         latest = self._store.stages(plan_id)[-1]
         if latest.gear is not Gear.DATA or latest.status is not StageStatus.SUCCEEDED:
             raise ConflictError(
@@ -1584,6 +1606,7 @@ class CvService:
     def _finish(self, plan_id: str, decision: Any) -> dict[str, Any]:
         require_schema(DECISION_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
         plan = self._awaiting_decision(plan_id)
+        self._allowed(plan, "finish", decision["kind"])
         self._record_judgment(plan, decision["judgment"])
         status = LoopStatus(decision["kind"])
         outcome = {"action": "finish", "kind": status.value, **_decision_fields(decision)}
@@ -1600,7 +1623,8 @@ class CvService:
 
     def _best_data_gear(self, plan_id: str) -> dict[str, Any] | None:
         """Without a candidate, the best checkpoint the plan has: the latest succeeded Data Gear
-        stage's (its run's best, which may be the starting checkpoint), named after the teacher.
+        stage's (its run's best, which may be the starting checkpoint; a training-only run's trained
+        one), named after the teacher.
         """
         for stage in reversed(self._store.stages(plan_id)):
             if stage.gear is Gear.DATA and stage.status is StageStatus.SUCCEEDED:
@@ -1617,18 +1641,21 @@ class CvService:
     ) -> dict[str, Any]:
         """The plan's delivery folder (``<workspace>/<plan>/delivery``), written whatever the plan's
         finish: the deployable model (the candidate's, else the best Data Gear checkpoint; when it is
-        a local file), its model card (``model_card.json``: the task, the deployed model, where it
-        came from, every target with its judged value and ``met``, and the file's sha256) and
+        a local file and the workflow delivers a checkpoint: a gap analysis alone delivers no model),
+        its model card (``model_card.json``: the task, the deployed model, where it came from, every
+        target with its judged value and ``met``, and the file's sha256) and
         the plan's run record (``report.json``, final) and ``report.md`` printed from it (``run_record``).
         """
         directory = self._workspace / plan.plan_id / DELIVERY_DIR
         directory.mkdir(parents=True, exist_ok=True)
         candidate = candidate or {}
-        source = _local_file(candidate.get("checkpoint"))
+        delivers_model = CHECKPOINT in self._profile(plan).delivers
+        source = _local_file(candidate.get("checkpoint")) if delivers_model else None
         delivered = None
         if source is not None:
             delivered = directory / f"{candidate['deploy_model']}{source.suffix or MODEL_SUFFIX}"
             shutil.copyfile(source, delivered)
+        files = _deliver_files(directory, self._made(plan.plan_id, candidate)) if candidate else {}
         task = plan.spec["source_task"]
         targets = self._view(plan)["targets"]
         judged = self._judged(plan.plan_id, candidate, decision["judgment"])
@@ -1636,7 +1663,7 @@ class CvService:
             "plan_id": plan.plan_id,
             "revision": plan.revision,
             "task": task["task"],
-            "workflow": task["workflow"],
+            "workflow": workflow_id(task),
             "deployment": task.get("deployment"),
             "model": candidate.get("deploy_model"),
             "from": {"attempt": candidate["attempt"], "stage": candidate["stage"]} if candidate else None,
@@ -1647,6 +1674,7 @@ class CvService:
             "file": delivered.name if delivered else None,
             "sha256": _sha256(delivered) if delivered else None,
             "source": candidate.get("checkpoint"),
+            **({"files": files} if files else {}),
         }
         (directory / MODEL_CARD).write_text(json.dumps(card, indent=2))
         self._write_record(self._store.plan(plan.plan_id), card)
@@ -1657,6 +1685,15 @@ class CvService:
             "report": str(directory / run_record.REPORT_FILE),
             "record": str(directory / run_record.RECORD_FILE),
         }
+
+    def _made(self, plan_id: str, candidate: Mapping[str, Any]) -> dict[str, Any]:
+        """What the delivered stage made besides its model (``DataGearResult.artifacts``: its training's
+        files, its gap report)."""
+        if Gear(candidate["stage"]) is not Gear.DATA:
+            return {}
+        stage = self._stage(plan_id, candidate["attempt"], Gear.DATA)
+        made = (stage.outcome or {}).get("artifacts") or {}
+        return {name: location for name, location in made.items() if name != "checkpoint"}
 
     def _write_record(self, plan: Plan, card: Mapping[str, Any] | None = None) -> None:
         """The plan's run record and its report into the delivery folder: ``final`` with the delivered
@@ -1702,6 +1739,7 @@ class CvService:
                 for attempt in attempts
             ],
             "delivered": card,
+            "unjudged": LoopStatus.COMPLETED.value in self._profile(plan).ends_as,
             "planning_model": self._model_usage(plan.plan_id),
             "progress": self._live_progress(stages),
             "decision_provenance": self._decision_provenance(stages),
@@ -2523,6 +2561,22 @@ def _local_file(location: Any) -> Path | None:
         return None
     path = Path(urlparse(location).path) if location.startswith("file:") else Path(location)
     return path if path.is_file() else None
+
+
+def _deliver_files(directory: Path, artifacts: Mapping[str, Any]) -> dict[str, str]:
+    """Copy what the delivered stage made besides its checkpoint into the delivery folder: its training's
+    files under ``training/`` and its gap report as ``gap_report.json``; name -> path in the folder of
+    each one that is a local file."""
+    files = {}
+    for name, location in sorted(artifacts.items()):
+        source = _local_file(location)
+        if source is None:
+            continue
+        target = directory / (GAP_REPORT_FILE if name == "gap_report" else name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        files[name] = str(target.relative_to(directory))
+    return files
 
 
 def _sha256(path: Path) -> str:

@@ -101,6 +101,12 @@ the plan ends, go to the user through Intake.
    | model | not met, or the stage failed | Next teacher, or `exhausted` |
    | any | no promising teacher left, `max_teachers_reached`, or the status `reason` is `plan GPU budget exhausted` | `finish` with `kind: exhausted` |
 
+   A plan whose workflow only evaluates, analyses or trains (its `plan` view, from the workflow, allows
+   only `finish` and ends `completed`: a gap analysis, or training on the user's own set) has no next
+   teacher and no Model Gear: once its stage ended, `finish` with `kind: completed` and the judgment of
+   what it measured (a target it did not measure is `null`, not met). `propose`, `model_gear` or another
+   kind is refused with `action_not_allowed`, which lists the actions and kinds the plan allows.
+
    A failed stage has `null` values. Read its step errors with `attempt` (`plan_id`, `number`)
    before deciding. If the Model Gear stage fails, its step error says why: try another teacher,
    or finish.
@@ -109,7 +115,8 @@ the plan ends, go to the user through Intake.
    `idempotency_key`:
    - `model_gear`: `{"judgment": ..., "reason": "accuracy met, find student to meet latency"}`
    - `finish`: `{"kind": "candidate_found", "candidate": {"attempt": 2, "stage": "model"},
-     "judgment": ..., "reason": "..."}` or `{"kind": "exhausted", "judgment": ..., "reason": "..."}`
+     "judgment": ..., "reason": "..."}`, `{"kind": "exhausted", "judgment": ..., "reason": "..."}` or
+     `{"kind": "completed", "judgment": ..., "reason": "..."}`
 
 6. **[TOOL — `catalog`, `model`, `revision_validate`, `propose`] Propose the next teacher.**
    1. Pick a teacher that has not been tried, from `catalog` (with the `task_profile`): a row's
@@ -142,6 +149,9 @@ the plan ends, go to the user through Intake.
    - **`candidate_found`**: the model to deploy (`deploy_model`), where it was delivered (the
      `finish` result's `delivery`: the folder, the model file and its `model_card.json`), which
      attempt and stage produced it, what it measured against every target, and the GPU hours used.
+   - **`completed`**: what the workflow made, from the `delivery` folder: the trained model and its
+     training files (`training/`) for training, the gap report (`gap_report.json`) for a gap analysis,
+     and what was measured.
    - **`exhausted`**, or **`stopped`** because a budget ran out: what each teacher measured against
      the targets and why none fits. Then name what the user could change in the task, for example
      a lower KPI target, more GPU hours or teachers, other data, or another deployment target or

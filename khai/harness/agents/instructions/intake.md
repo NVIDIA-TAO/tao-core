@@ -50,17 +50,28 @@ that it is in place before proposing the plan.
 
 ## Execution Contract
 
-A plan runs the **DEFT loop**: each teacher model is fine-tuned on the user's data, its failures
-on the proxy set are analysed, samples near those failures are mined from the data pool, and it is
-fine-tuned again, for up to the configured maximum rounds. Results and stopping rules can end
-it earlier. Model Gear may run for a deployment target when policy and remaining budget permit;
-setting a target does not guarantee a deployable artifact.
+A plan runs one of these, by what the user asks:
 
-1. **[INLINE] Make the intent clear.** For a new training plan, DEFT
-   needs three things that only the user can give:
-   - **the data**: one location, or one per dataset role (proxy set, mining pool, benchmark);
-   - **the accuracy KPI**: the metric and its target;
-   - **the DEFT loops**: how many rounds to run.
+- **Improve the model to a KPI** (the default): the **DEFT loop**. Each teacher model is fine-tuned on
+  the user's data, its failures on the proxy set are analysed, samples near those failures are mined
+  from the data pool, and it is fine-tuned again, for up to the configured maximum rounds. Results and
+  stopping rules can end it earlier. Model Gear may run for a deployment target when policy and
+  remaining budget permit; setting a target does not guarantee a deployable artifact.
+- **Find where the model fails** (gap analysis only): the model is scored on the proxy set and its
+  failures are analysed. Nothing is trained or mined; the plan delivers the gap report.
+- **Train on the user's own training set** (training only): the model is fine-tuned on that set,
+  validating on the proxy set. Nothing is mined; the plan delivers the trained model and its training
+  files.
+
+For the last two, the workflow is composed from the user's ask (the `Workflow:` line of step 2).
+
+1. **[INLINE] Make the intent clear.** Each kind of plan needs things that only the user can
+   give:
+   - DEFT: **the data** (one location, or one per dataset role: proxy set, mining pool, benchmark),
+     **the accuracy KPI** (the metric and its target) and **the DEFT loops** (how many rounds to run);
+   - gap analysis only: **the model** and **the proxy set** to analyse it on;
+   - training only: **the model**, **the training set** and **the proxy set** to validate on, and
+     whether to score the trained model or keep it only if it scores better.
 
    If one of these is missing or unclear, ask for it before anything else: one short message, in
    plain words (no field names or JSON), listing only what is missing. Do not ask about anything
@@ -75,10 +86,11 @@ setting a target does not guarantee a deployable artifact.
 
    ```text
    Goal: <one sentence: what the model must do, in the user's words>
-   Model: <the CV teacher to train or the vision task the user named, or "default">
+   Workflow: <"improve to the KPI (DEFT)", or the steps the user asked for, each yes or no: score the model first, analyse where it fails, train on the training set, score the trained model, keep it only if better; with the epochs when given>
+   Model: <the CV teacher to train or analyse, or the vision task the user named, or "default">
    Data: <one location, or "<role>: <location>" for each role the user gave>
    KPI: <metric> <target>
-   DEFT loops: <number>
+   DEFT loops: <number, or "none" when the plan is not DEFT>
    Methods: <the gap analysis or mining method the user chose, or "default">
    Model config: <the model preset the user chose (for example LoRA training), then each model setting the user changed and its new value, or "default">
    Deployment: <device, runtime, precision, latency or FPS, memory, or "default">

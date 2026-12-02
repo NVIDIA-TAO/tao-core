@@ -117,7 +117,7 @@ from khai.harness.cv.runner.operations import (
     loggable,
     masked_tail,
 )
-from khai.harness.cv.runner.run_spec import revision_run_id, run_key, run_revision
+from khai.harness.cv.runner.run_spec import WorkflowSources, revision_run_id, run_key, run_revision
 from khai.harness.cv.runner.staging import StagingContext, check_datasets, stage_datasets
 from khai.harness.cv.runner.workflows import round_of
 from khai.harness.cv.runner.workspace import WorkspaceProviders
@@ -1557,6 +1557,11 @@ class GearSessions:
         self._site = site
         self._sessions = site.root / SESSIONS_DIR / self.part.lower().replace(" ", "_")
 
+    def workflow_sources(self, job: Mapping[str, Any]) -> WorkflowSources:
+        """Where the run of ``job`` finds its workflow: the predefined ones (a gear running a custom
+        config gives it here, by its sha256)."""
+        return WorkflowSources()
+
     def submit(self, job_id: str, job: Mapping[str, Any]) -> None:
         record = self._load(job_id)
         if record is not None:
@@ -2098,16 +2103,17 @@ class GearSessions:
         ``MAX_STEP_RECOVERIES`` attempts; with ``retry_code`` (its plan was resumed after a step failed
         with that code: ``_resume``), that step runs as a new attempt, once. Any other failure stays the
         run's (re-raised)."""
+        sources = self.workflow_sources(self._load(job_id)["job"])
         for _ in range(MAX_RUN_RECOVERIES):
             try:
-                return run_revision(bound, spec)
+                return run_revision(bound, spec, sources)
             except (RecoveryRequired, KhaiError):
-                run_id = revision_run_id(bound, spec)
+                run_id = revision_run_id(bound, spec, sources)
                 recovered = self._recover(job_id, bound.runner, run_id, retry_code)
                 retry_code = None  # a step that fails so again fails the session again
                 if not recovered:
                     raise
-        return run_revision(bound, spec)
+        return run_revision(bound, spec, sources)
 
     def _recover(self, job_id: str, runner: Runner, run_id: str, retry_code: str | None = None) -> bool:
         """Re-arm the interrupted steps of a run that needs recovery (see ``_run_recovering``), and the

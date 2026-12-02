@@ -21,7 +21,7 @@ aliases and checksum-pinned references.
 import json
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from typing import Any
 
@@ -43,6 +43,8 @@ from khai.core.validation import validate_json
 from khai.harness.cv.errors import fail
 
 __all__ = [
+    "CHECKPOINT",
+    "PlanProfile",
     "Workflow",
     "WorkflowRegistry",
     "default_workflows",
@@ -74,6 +76,28 @@ def _expected(error: ValidationError) -> str:
             f"it accepts {sorted(accepted)}"
         )
     return f"must satisfy {error.validator}: {json.dumps(error.validator_value)}"
+
+
+# Step types that make a workflow the DEFT loop: the plan supervisor may propose another teacher or the
+# Model Gear, and the plan needs a deployment and a KPI target.
+MINE_STEP = "mine"
+LOOP_STEPS = frozenset({MINE_STEP, "check"})
+CHECKPOINT = "checkpoint"  # a plan profile delivers it: the trained checkpoint
+
+
+@dataclass(frozen=True)
+class PlanProfile:
+    """What a plan running a workflow needs and may do, derived from its steps (``Workflow.profile``).
+
+    ``requires``: what the request must give (``deployment``, ``kpi_target``); ``actions``: the plan
+    supervisor's actions (``propose``, ``model-gear``, ``finish``); ``delivers``: what the delivery holds
+    besides the model card and the run record; ``ends_as``: the kinds a ``finish`` may give.
+    """
+
+    requires: tuple[str, ...]
+    actions: tuple[str, ...]
+    delivers: tuple[str, ...]
+    ends_as: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -113,6 +137,30 @@ class Workflow:
     def steps(self) -> tuple[dict[str, Any], ...]:
         """Every step entry, in the order the sections run."""
         return (*self.gate, *self.baseline, *self.round, *self.final)
+
+    def profile(self) -> PlanProfile:
+        """The plan profile its steps give: a workflow that mines or checks a deployment is the DEFT loop
+        (today's behaviour); one that keeps the better checkpoint is judged under the KPI; any other ends
+        ``completed`` with what its steps made (its targets judged, the plan not ended by them).
+        """
+        kinds = {step["step"] for step in self.steps()}
+        loop = bool(kinds & LOOP_STEPS)
+        judged = loop or "keep_best" in kinds
+        delivers = (
+            *((CHECKPOINT, "training_artifacts") if "train" in kinds else ()),
+            *(("gap_report",) if "analyze" in kinds else ()),
+        )
+        return PlanProfile(
+            # every plan's run record reports against the KPI target, so each needs one
+            requires=("deployment", "kpi_target") if loop else ("kpi_target",),
+            actions=("propose", "model-gear", "finish") if loop else ("finish",),
+            delivers=delivers,
+            ends_as=("candidate_found", "exhausted") if judged else ("completed",),
+        )
+
+    def mines(self) -> bool:
+        """Whether a step mines the pool (only then do the mining checks apply)."""
+        return any(step["step"] == MINE_STEP for step in self.steps())
 
     def rounds(self, settings: Mapping[str, Any]) -> int:
         """Maximum rounds for these settings (0 without a round)."""
@@ -182,6 +230,7 @@ class Workflow:
             "settings": deepcopy(self.settings),
             "required_settings": list(self.required_settings),
             "aliases": list(self.aliases),
+            "plan": {key: list(value) for key, value in asdict(self.profile()).items()},
         }
 
 
@@ -294,7 +343,8 @@ def resolve_workflow(
         fail(
             ErrorCode.INVALID_WORKFLOW,
             str(error),
-            remediation="Compose the workflow from the step catalog: the cv_catalog tool, kind steps",
+            remediation="Compose the workflow from the step catalog (the catalog action's planning.steps), "
+            "or give the user's ask as workflow: {intent: {...}} (planning.workflow_intent)",
         )
     taken = {
         *workflows.ids(),

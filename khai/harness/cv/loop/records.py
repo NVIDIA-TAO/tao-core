@@ -26,6 +26,7 @@ class LoopStatus(str, Enum):
     STOPPING = "stopping"
     CANDIDATE_FOUND = "candidate_found"
     EXHAUSTED = "exhausted"
+    COMPLETED = "completed"  # a workflow that judges no candidate (``Workflow.profile``) ran its steps
     STOPPED = "stopped"
     FAILED = "failed"  # the plan cannot run: its worker failed the preflight check (``reason``: why)
 
@@ -34,6 +35,7 @@ class LoopStatus(str, Enum):
         return self in (
             LoopStatus.CANDIDATE_FOUND,
             LoopStatus.EXHAUSTED,
+            LoopStatus.COMPLETED,
             LoopStatus.STOPPED,
             LoopStatus.FAILED,
         )

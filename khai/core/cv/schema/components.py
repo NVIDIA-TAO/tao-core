@@ -325,11 +325,14 @@ class TrainRequest(Versioned):
 
 
 class TrainResult(Versioned):
-    """The ``trainer`` result: the trained checkpoint and the sample ids it trained on."""
+    """The ``trainer`` result: the trained checkpoint and the sample ids it trained on, and the trainer's
+    own files it kept (``artifacts``: file name -> reference, such as its training log and resume state).
+    """
 
     checkpoint: Ref
     trained_sample_ids: Ids
     provenance: Object
+    artifacts: dict[Text, Ref] = {}
 
 
 # ---- data selection ----------------------------------------------------------------------------------------

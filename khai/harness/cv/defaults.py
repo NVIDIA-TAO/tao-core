@@ -27,7 +27,9 @@ Completion only adds what the partial TaskSpec leaves out, the task profile's se
 ``data``, ``model``, ``task`` and ``workflow`` blocks, which are filled only when left out; any other
 value is kept whole). Each filled value is reported, so the agent can tell the user what it assumed. A
 partial TaskSpec may also give ``data_root``, which expands into one dataset per role the loop reads at
-``<data_root>/<role>``, and may leave ``task`` out when ``model.id`` names a site binding.
+``<data_root>/<role>``, and may leave ``task`` out when ``model.id`` names a site binding. A partial
+TaskSpec may give its workflow as an intent (``workflow: {intent: {...}}``): it is replaced by the config
+``planner.compose`` composes from it before anything else is filled.
 """
 
 import copy
@@ -40,6 +42,7 @@ from typing import Any
 from khai.core.cv.vocab import Gear, Role
 from khai.core.cv.workflows.definitions import workflow_names
 from khai.harness.cv.context import CvContext
+from khai.harness.cv.planner.compose import INTENT_FIELD, compose, is_intent
 from khai.harness.cv.schema import read_json, require_schema
 
 DATA_ROOT_FIELD = "data_root"
@@ -101,6 +104,7 @@ class SiteDefaults:
         task = copy.deepcopy(dict(partial))
         applied: list[str] = []
         _expand_data_root(task, applied)
+        _compose_workflow(task, applied)
         _infer_task(task, context, applied)
         profile = self.values.get("profiles", {}).get(_primary_task(task), {})
         request = self.values.get("request", {})
@@ -128,6 +132,16 @@ def _other_workflows(task: Mapping[str, Any], defaults: Mapping[str, Any]) -> di
     workflow = task.get("workflow", defaults.get("workflow"))
     chosen = names.get(workflow) if isinstance(workflow, str) else None
     return {key: value for key, value in defaults.items() if key not in names or names[key] == chosen}
+
+
+def _compose_workflow(task: dict[str, Any], applied: list[str]) -> None:
+    """The workflow config composed from the request's intent (``planner.compose``), when it gives one."""
+    if not is_intent(task.get("workflow")):
+        return
+    config = compose(task["workflow"][INTENT_FIELD])
+    task["workflow"] = config
+    _note(applied, "workflow", {"id": config["id"], "description": config["description"]},
+          "composed from the intent")
 
 
 def _expand_data_root(task: dict[str, Any], applied: list[str]) -> None:
