@@ -29,6 +29,7 @@ from khai.harness.cv.schema import TEXT_SCHEMA, merged, schema_issues
 CONFIG_FIELD = "config"
 PRESET_FIELD = "preset"
 GPU_HOURS_TOLERANCE = 1e-9
+SINGLE_INSTANCE = 1  # KHAI v0.1 runs a plan on one worker instance
 
 DRAFT_SCHEMA = {
     "type": "object",
@@ -191,10 +192,10 @@ class Teachers:
         if "epochs" in data_gear and not manifest.get("supports_epochs"):
             issues.append(f"data_gear/epochs: {key} does not accept an epoch count")
         config_schema = manifest.get("config_schema")
+        resolved = merged(self._context.host(key).binding.config, config)
         if config and config_schema:
-            resolved = merged(self._context.host(key).binding.config, config)
             issues += [f"data_gear/config/{issue}" for issue in schema_issues(config_schema, resolved)]
-        return issues
+        return issues + _instance_issues(resolved)
 
     def revision_issues(self, draft: Any, context: GearsContext) -> list[str]:
         """Every reason ``draft`` cannot become a revision's gears; empty when it is valid."""
@@ -262,3 +263,16 @@ class Teachers:
             host.id for _, host in sorted(self._context.bindings.items()) if host.binding.model == model
         ]
         return hosts[0] if len(hosts) == 1 else model
+
+
+def _instance_issues(config: Mapping[str, Any]) -> list[str]:
+    """Why a teacher's resolved ``config`` needs more than the one instance a plan runs on
+    (``SINGLE_INSTANCE``): training on more than one node (``train.num_nodes``)."""
+    train = config.get("train")
+    nodes = train.get("num_nodes", 1) if isinstance(train, Mapping) else 1
+    if not isinstance(nodes, int) or nodes <= SINGLE_INSTANCE:
+        return []
+    return [
+        f"data_gear/config/train/num_nodes: KHAI v0.1 runs a plan on a single instance (one worker);"
+        f" training on {nodes} nodes needs {nodes}"
+    ]

@@ -46,6 +46,9 @@ class ToolContext:
     ``plan-command`` action posted a plan command. ``invocation_id`` is local runtime identity;
     ``checkpoint`` persists original private progress before external effects, and
     ``last_checkpoint`` lets failure handling preserve pending calls without inventing results.
+    ``user_prompts`` are the conversation's user prompts up to this turn's, oldest first
+    (``{"message_id", "text"}``): a plan the turn creates keeps those since the conversation's plan
+    before it in its record (``plan.json``).
     """
 
     owner: str
@@ -60,6 +63,7 @@ class ToolContext:
     last_checkpoint: "LoopCheckpoint | None" = field(default=None, repr=False)
     # Tool-supplied facts for the public reply, shared across handoffs within this turn.
     reply_notices: dict[str, str] = field(default_factory=dict)
+    user_prompts: tuple[Mapping[str, str], ...] = ()
 
 
 class ToolHandler(Protocol):

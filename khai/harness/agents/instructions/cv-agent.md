@@ -49,6 +49,10 @@ for that profile before drafting. Use these values and the tool's nested schema 
 
 1. **[INLINE] Write the TaskSpec from the intent.** The TaskSpec is a CV request. Write a `task`
    object with `"schema_version": 1` and only the fields the intent gives; leave the rest out.
+   A value you write counts as the user's. A value you leave out, `task_draft` fills and lists in
+   `defaults_applied`, so the proposal shows the user what KHAI inferred: never write a value
+   the user did not give that `task_draft` can fill (the task of a named model, the metric of a
+   target given without one).
 
    | Field | From the intent |
    | --- | --- |
@@ -57,12 +61,13 @@ for that profile before drafting. Use these values and the tool's nested schema 
    | `task` | Only if the user named no model: the task profile from `catalog` (a row's `task_profiles`) that fits the intent. With a model, leave it out; it comes from the model. |
    | `data_root` | The exact root path or URI the user gives; it becomes `<data_root>/<role>`. Keep absolute paths as paths, never prepend `data://` or another scheme. |
    | `data` | Instead of `data_root`, a location per role the user gives: `{"proxy": <uri>, "mining_pool": <uri>, "benchmark": <uri>}`; the user's own training set is `"training"`. |
-   | `kpi` | `{"objectives": [{"metric", "target"}]}` with the user's numbers **exactly**; use a metric from the catalog row's `metrics`. Speed or memory limits are `guards`: `{"task": "system", "metric": "latency_ms", "max": <ms>}`, `{"task": "system", "metric": "memory_mb", "max": <MB>}`. A speed in FPS is `latency_ms` max `1000 / fps`. |
+   | `kpi` | `{"objectives": [{"metric", "target"}]}` with the user's metric and numbers **exactly**, the metric written as its id in the catalog row's `metrics`. A target given without a metric ("a retrieval quality of at least 0.07"): `{"objectives": [{"target": <number>}]}` with no `metric`; `task_draft` fills the task's primary metric. Speed or memory limits are `guards`: `{"task": "system", "metric": "latency_ms", "max": <ms>}`, `{"task": "system", "metric": "memory_mb", "max": <MB>}`. A speed in FPS is `latency_ms` max `1000 / fps`. |
    | `deployment` | `{"device", "runtime" ("trt" or "ort"), "precision" ("fp32", "fp16", "fp8", "int8")}` as given. Missing values require configured defaults; runtime alone never implies a device. |
    | `budget` | `{"gpu_hours", "wall_clock_s"}` as given; a number of teachers is `model.max_candidates`. |
    | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the selected workflow id discovered above; do not draft merely to discover this id. Training epochs per round the user gives go in the same block: `"epochs": <epochs>`. |
    | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. The deterministic v2 gap analysis and mining (lowest-AP queries and their attribute confusions, positive and contrast pairs; no VLM) always together: `{"gap_analysis": {"name": "deterministic_v2"}, "mining": {"name": "deterministic_v2", "params": {<"neighbors_per_query", "max_samples" only as given>}}}`. For Astra, omit `model`, `base_url` and `api_key_env` from `params`. Never add a method the user did not ask for. |
    | `model.preset` | Only when the user chooses one of the model's named presets (`Model config`), such as LoRA or full fine-tuning: `{"id": <id>, "preset": <name>}`, with a name from `model` (`presets`, each with its `description`, the settings it sets and whether it is the `default`). Left out, the model's default preset applies and `task_draft` fills it in. Settings the user also changes go in `model.config` and win over the preset's. Without a matching preset, write the user's settings in `model.config`. |
+   | Machines | A number of machines (instances, nodes, workers) the user asks training to run on: `model.config` `{"train": {"num_nodes": <machines>}}`. KHAI v0.1 runs a plan on a single instance, so `task_draft` refuses more than one: report it with `Needs from the user:`. |
    | `model.config` | Only the model settings the user changes (`Model config`), for one model: `{"id": <id>, "config": {<the changed values, nested by their path>}}`, for example `{"dataset": {"augmentation": {"grayscale": 0.0}}}`. Find each path and its limits with `model` (`config`, `config_schema`). Never the training epochs: they are the workflow's `epochs` (DEFT loops row). |
 
    Write identifiers in the forms the tools use: lower-case precision and runtime, ids from the
@@ -71,9 +76,12 @@ for that profile before drafting. Use these values and the tool's nested schema 
 2. **[TOOL — `task_draft`] Check it, fixing what you can.** Call `task_draft` with
    `{"task": <the task>}`.
    - **Success:** the result has the completed `task`, `defaults_applied` and `digest`.
-   - **`invalid_task`:** read `details.issues`. Fix every issue you can from the intent and the
-     catalog (a misspelled id, an upper-case precision, a metric the task does not report: use one
-     the catalog row lists), then call `task_draft` again. Never change a number the user gave.
+   - **`invalid_task`:** read `details.issues`. Fix only how a value the user gave is written
+     (a misspelled id, an upper-case precision, "mAP@50" for the catalog's `bbox_map_50`), then
+     call `task_draft` again. Never replace a value the user chose and never change a number the
+     user gave: a metric the task does not report, or a target outside the metric's bounds (such
+     as 150% for a metric from 0 to 1), goes back to the user. Start your report with
+     `Needs from the user:`, say what is wrong and list the task's metrics with their ranges.
    - When an issue needs information that neither the intent nor the defaults has, such as the
      data location or a model the site has no binding for, do not propose the plan. Start your
      report with `Needs from the user:` and list exactly what is missing, in plain words the user
@@ -119,7 +127,7 @@ Every refusal returns `{"error": {"code", "message", "details"}}` and changes no
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
-| `invalid_task` | The TaskSpec cannot be planned (`details.issues`) | Fix what the intent and catalog allow, draft again; otherwise report `Needs from the user:` |
+| `invalid_task` | The TaskSpec cannot be planned (`details.issues`) | Fix how the user's values are written, draft again; otherwise report `Needs from the user:` |
 | `deft_not_configured` | The plan requires a DEFT profile | Return this code to Intake and identify the model and endpoint the operator must configure. Retry once configured. |
 | `unconfirmed_task` | The task differs from the one `task_draft` checked | Call `task_draft` again and use its digest |
 | `idempotency_key_reused` | The idempotency key was used for a different action or arguments | Use a new idempotency key |

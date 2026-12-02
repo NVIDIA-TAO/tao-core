@@ -36,11 +36,13 @@ def draft_input_schema() -> dict[str, Any]:
             _partial_object(child)
     # The planner returns normalized objectives with their catalog direction. Its validator
     # strips and checks those directions before Request validation; redrafting must accept them.
+    # An objective may leave out its metric: the site defaults fill the task's primary metric.
     for alternative in schema["properties"]["kpi"].get("anyOf", []):
         properties = alternative.get("properties", {})
         objective = properties.get("objectives", {}).get("items", alternative)
         if "metric" in objective.get("properties", {}):
             objective["properties"]["direction"] = {"enum": [item.value for item in Direction]}
+            objective.pop("required", None)
     schema["properties"]["data_root"] = {
         "type": "string",
         "minLength": 1,
