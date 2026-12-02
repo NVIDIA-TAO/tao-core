@@ -128,7 +128,7 @@ class DiscoveredModelLimits:
 
 
 async def discover_model_limits(
-    config: ModelDiscoveryConfig, client: httpx.AsyncClient | None = None
+    config: ModelDiscoveryConfig, client: httpx.AsyncClient | None = None, *, credential: str | None = None
 ) -> DiscoveredModelLimits:
     """Read GET base_url/models once and match the exact configured model ID.
 
@@ -139,7 +139,7 @@ async def discover_model_limits(
     """
     if not isinstance(config, ModelDiscoveryConfig):
         raise ValidationError("invalid_discovery_config", "Expected ModelDiscoveryConfig")
-    credential = _credential(config)
+    credential = _credential(config) if credential is None else credential or None
     httpx = _httpx()
     failure = None
     try:

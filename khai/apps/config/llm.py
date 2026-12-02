@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""LLMSettings: explicit model-provider settings for the chat agent and the gap analysis' VLM (child of
+"""LLMSettings: explicit model-provider settings for the harness and plan agents (child of
 AppConfig)."""
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -14,16 +15,69 @@ from khai.core.errors import ValidationError
 from khai.apps.config.compaction import CompactionSettings
 
 DEFAULT_LLM_API_KEY_ENV_VAR = "KHAI_LLM_API_KEY"
-# The gap analysis' VLM endpoint's key: the gateway reads it from this variable, which may be empty (an
-# endpoint that needs no key), and its gear Jobs name it as their ``api_key_env``.
-VLM_API_KEY_ENV_VAR = "KHAI_VLM_API_KEY"
-DEFAULT_LLM_TIMEOUT_SECONDS = 60.0
+# The gateway and Astra workers resolve the plan credential through this reference.
+DEFT_API_KEY_ENV_VAR = "KHAI_DEFT_API_KEY"
+DEFAULT_LLM_TIMEOUT_SECONDS = 240.0
 DEFAULT_LLM_MAX_RESPONSE_BYTES = 1_000_000
 DEFAULT_LLM_OUTPUT_TOKEN_PARAMETER = "max_completion_tokens"
 DEFAULT_HISTORY_MESSAGES = 40
 DEFAULT_CONTEXT_RESERVE_TOKENS = 4096
 DEFAULT_TURN_TIMEOUT_SECONDS = 1200.0
 DEFAULT_LLM_MAX_RETRIES = 5  # khai.core.llm.retry DEFAULT_MAX_RETRIES
+
+
+@dataclass(frozen=True, kw_only=True)
+class DeftModelSettings:
+    """Plan supervisor, gear decisions and Astra share this inference identity. Only the key reference is stored."""
+
+    model: str
+    base_url: str
+    api_key_env_var: str = DEFT_API_KEY_ENV_VAR
+    api_key_set: bool = False
+    allow_http: bool = False
+
+    def __post_init__(self) -> None:
+        if self.api_key_env_var not in (DEFT_API_KEY_ENV_VAR, "KHAI_VLM_API_KEY") and not re.fullmatch(
+            r"KHAI_DEFT_KEY_[0-9a-f]{64}", self.api_key_env_var
+        ):
+            raise ValidationError("invalid_llm_setting", "Invalid DEFT credential reference")
+        if type(self.allow_http) is not bool or type(self.api_key_set) is not bool:
+            raise ValidationError("invalid_llm_setting", "DEFT credential and HTTP flags must be boolean")
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise ValidationError("invalid_llm_setting", "KHAI_DEFT_MODEL must be non-empty")
+        if not _is_endpoint(self.base_url):
+            raise ValidationError(
+                "invalid_llm_setting",
+                "KHAI_DEFT_BASE_URL must be an http(s) URL without credentials, query or fragment",
+            )
+        object.__setattr__(self, "allow_http", urlsplit(self.base_url).scheme == "http")
+
+    @classmethod
+    def from_environment(cls, environment: Mapping[str, str]) -> "DeftModelSettings | None":
+        # Select one complete namespace. Never borrow a legacy key for a new endpoint.
+        prefix = (
+            "KHAI_DEFT_"
+            if any(
+                environment.get("KHAI_DEFT_" + suffix, "").strip()
+                for suffix in ("MODEL", "BASE_URL", "API_KEY")
+            )
+            else "KHAI_VLM_"
+        )
+        model, url = (environment.get(prefix + suffix, "").strip() for suffix in ("MODEL", "BASE_URL"))
+        if not model and not url:
+            return None
+        if not model or not url:
+            raise ValidationError("missing_llm_setting", f"Set both {prefix}MODEL and {prefix}BASE_URL")
+        key = prefix + "API_KEY"
+        return cls(
+            model=model,
+            base_url=url,
+            api_key_env_var=key,
+            api_key_set=bool(environment.get(key, "").strip()),
+        )
+
+    def method_params(self) -> dict[str, str]:
+        return {"model": self.model, "base_url": self.base_url, "api_key_env": self.api_key_env_var}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -38,13 +92,7 @@ class LLMSettings:
     (``KHAI_LLM_MAX_RETRIES``) is how often an agent's rate-limited model call is retried, with
     exponential backoff or the endpoint's ``Retry-After`` (``khai.core.llm.retry``), before it fails.
 
-    ``vlm_base_url`` and ``vlm_model`` (``KHAI_VLM_BASE_URL``, ``KHAI_VLM_MODEL``; both or neither) are
-    the gap analysis' own VLM endpoint, which onboarding asks: the Astra gap analysis asks it by
-    default instead of this model, and a plan may ask either endpoint. Its key is in
-    ``VLM_API_KEY_ENV_VAR``, which may be empty for an endpoint that needs none: ``vlm_api_key_set``
-    says whether it has a value (the key itself is never stored), and without one the endpoint is
-    asked without a key. ``vlm_allow_http`` (``KHAI_VLM_ALLOW_HTTP``) lets that endpoint be plain
-    ``http://``.
+    The optional DEFT profile owns inference for plan execution.
     """
 
     model_name: str
@@ -56,20 +104,22 @@ class LLMSettings:
     max_response_bytes: int = DEFAULT_LLM_MAX_RESPONSE_BYTES
     output_token_parameter: str = DEFAULT_LLM_OUTPUT_TOKEN_PARAMETER
     allow_http: bool = False
+    anonymous: bool = False
     history_messages: int = DEFAULT_HISTORY_MESSAGES
     context_reserve_tokens: int = DEFAULT_CONTEXT_RESERVE_TOKENS
     turn_timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SECONDS
     max_retries: int = DEFAULT_LLM_MAX_RETRIES
     compaction: CompactionSettings | None = None
-    vlm_base_url: str | None = None
-    vlm_model: str | None = None
-    vlm_api_key_set: bool = False
-    vlm_allow_http: bool = False
+    deft: DeftModelSettings | None = None
 
     def __post_init__(self) -> None:
         for name in ("model_name", "base_url", "api_key_env_var"):
             if type(getattr(self, name)) is not str or not getattr(self, name).strip():
                 raise ValidationError("invalid_llm_setting", f"{name} must be non-empty text")
+        if not _is_endpoint(self.base_url):
+            raise ValidationError("invalid_llm_setting", "KHAI_LLM_BASE_URL must be an http(s) URL without credentials, query or fragment")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.api_key_env_var):
+            raise ValidationError("invalid_llm_setting", "Invalid harness credential variable name")
         for name in ("max_context_tokens", "max_output_tokens"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value <= 0):
@@ -103,6 +153,7 @@ class LLMSettings:
             )
         if type(self.allow_http) is not bool:
             raise ValidationError("invalid_llm_setting", "allow_http must be a boolean")
+        object.__setattr__(self, "allow_http", urlsplit(self.base_url).scheme == "http")
         if self.compaction is not None:
             if not isinstance(self.compaction, CompactionSettings):
                 raise ValidationError("invalid_llm_setting", "compaction must be typed settings")
@@ -114,57 +165,20 @@ class LLMSettings:
                     "invalid_compaction_setting",
                     "Summary output limit exceeds KHAI_LLM_MAX_OUTPUT_TOKENS",
                 )
-        self._check_vlm()
-
-    def _check_vlm(self) -> None:
-        """The gap analysis' VLM endpoint: a base URL and a model, or neither."""
-        for name in ("vlm_api_key_set", "vlm_allow_http"):
-            if type(getattr(self, name)) is not bool:
-                raise ValidationError("invalid_llm_setting", f"{name} must be a boolean")
-        given = [name for name in ("vlm_base_url", "vlm_model") if getattr(self, name) is not None]
-        if not given:
-            return
-        for name in given:
-            if type(getattr(self, name)) is not str or not getattr(self, name).strip():
-                raise ValidationError("invalid_llm_setting", f"{name} must be non-empty text")
-        if len(given) == 1:
-            raise ValidationError(
-                "missing_llm_setting",
-                "The gap analysis' VLM endpoint needs both KHAI_VLM_BASE_URL and KHAI_VLM_MODEL"
-                " (leave both empty to use the chat model's endpoint)",
-            )
-        if self.api_key_env_var == VLM_API_KEY_ENV_VAR:
-            raise ValidationError(
-                "invalid_llm_setting", f"KHAI_LLM_API_KEY_ENV cannot name {VLM_API_KEY_ENV_VAR}, the VLM's key"
-            )
-        if not _is_endpoint(self.vlm_base_url):
-            raise ValidationError(
-                "invalid_llm_setting",
-                "KHAI_VLM_BASE_URL must be an absolute http(s) URL without credentials, query or fragment",
-            )
-        if urlsplit(self.vlm_base_url).scheme == "http" and not self.vlm_allow_http:
-            raise ValidationError(
-                "insecure_provider_endpoint",
-                "KHAI_VLM_BASE_URL is plain http://: set KHAI_VLM_ALLOW_HTTP=true to send the gap analysis'"
-                " requests (its images and key) unencrypted",
-            )
+        if self.deft is not None and not isinstance(self.deft, DeftModelSettings):
+            raise ValidationError("invalid_llm_setting", "Expected a DEFT profile")
+        if self.api_key_env_var in (DEFT_API_KEY_ENV_VAR, "KHAI_VLM_API_KEY"):
+            raise ValidationError("invalid_llm_setting", "The harness and DEFT credentials require separate references")
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "LLMSettings | None":
-        """Read KHAI_LLM_* and KHAI_VLM_* variables; return None when KHAI_LLM_MODEL is unset (chat
-        disabled). An empty KHAI_VLM_BASE_URL and KHAI_VLM_MODEL mean no VLM endpoint of its own."""
+        """Read harness and DEFT model settings, keeping credentials in the process environment."""
         compaction = CompactionSettings.from_environment(environment)
         model = environment.get("KHAI_LLM_MODEL", "").strip()
-        vlm = {name: environment.get(name, "").strip() or None for name in ("KHAI_VLM_BASE_URL", "KHAI_VLM_MODEL")}
+        deft = DeftModelSettings.from_environment(environment)
         if not model:
             if compaction is not None:
                 raise ValidationError("missing_llm_setting", "Compaction requires KHAI_LLM_MODEL")
-            if any(vlm.values()):
-                raise ValidationError(
-                    "missing_llm_setting",
-                    "The gap analysis' VLM (KHAI_VLM_BASE_URL, KHAI_VLM_MODEL) requires KHAI_LLM_MODEL: plans"
-                    " are made in the chat",
-                )
             return None
         return cls(
             model_name=model,
@@ -176,7 +190,7 @@ class LLMSettings:
             output_token_parameter=environment.get(
                 "KHAI_LLM_OUTPUT_TOKEN_PARAMETER", DEFAULT_LLM_OUTPUT_TOKEN_PARAMETER
             ),
-            allow_http=environment.get("KHAI_LLM_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes"),
+            anonymous=not bool(environment.get(environment.get("KHAI_LLM_API_KEY_ENV", DEFAULT_LLM_API_KEY_ENV_VAR))),
             history_messages=_int_from(environment, "KHAI_CHAT_HISTORY_MESSAGES", DEFAULT_HISTORY_MESSAGES),
             context_reserve_tokens=_int_from(
                 environment, "KHAI_LLM_CONTEXT_RESERVE_TOKENS", DEFAULT_CONTEXT_RESERVE_TOKENS
@@ -186,22 +200,23 @@ class LLMSettings:
             ),
             max_retries=_int_from(environment, "KHAI_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES),
             compaction=compaction,
-            vlm_base_url=vlm["KHAI_VLM_BASE_URL"],
-            vlm_model=vlm["KHAI_VLM_MODEL"],
-            vlm_api_key_set=bool(environment.get(VLM_API_KEY_ENV_VAR, "").strip()),
-            vlm_allow_http=environment.get("KHAI_VLM_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes"),
+            deft=deft,
         )
 
 
 def _is_endpoint(value: str) -> bool:
     """An absolute http(s) URL without credentials, query, fragment, whitespace or control characters."""
-    if any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value):
+    if not isinstance(value, str) or any(
+        character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value
+    ):
         return False
     if "?" in value or "#" in value:
         return False
     try:
         url = urlsplit(value)
-        return url.scheme in ("http", "https") and bool(url.hostname) and url.port != 0 and url.username is None
+        return (
+            url.scheme in ("http", "https") and bool(url.hostname) and url.port != 0 and url.username is None
+        )
     except ValueError:
         return False
 

@@ -1140,6 +1140,17 @@ class GearSite:
         named = set()
         for module, method in sorted((options.get("methods") or {}).items()):
             params = method.get("params") or {}
+            profile = self.context.vlm_endpoint
+            if profile and module == "gap_analysis" and method.get("name") == "astra_attribute":
+                if (
+                    params.get("model") != profile["model"]
+                    or str(params.get("base_url", "")).rstrip("/") != profile["base_url"].rstrip("/")
+                    or params.get("api_key_env") != profile["api_key_env"]
+                ):
+                    raise ValidationError(
+                        "deft_profile_changed",
+                        "The saved Astra job uses a different DEFT profile. Create a new plan.",
+                    )
             name = params.get("api_key_env")
             if name not in self.credentials:
                 continue

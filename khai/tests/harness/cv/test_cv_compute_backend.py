@@ -539,6 +539,17 @@ class SubmissionTests(ComputeBackendTestCase):
         projects = self.controller.projects.values()
         self.assertTrue(all(not project.spec.container.credentials for project in projects))
 
+    def test_saved_astra_jobs_must_match_the_current_deft_profile_before_dispatch(self):
+        profile = {"model": "plan", "base_url": "https://plan.example/v1", "api_key_env": "KHAI_DEFT_API_KEY"}
+        site = replace(self.site, context=replace(self.site.context, vlm_endpoint=profile))
+        for changed in ({"model": "chat"}, {"api_key_env": "KHAI_LLM_API_KEY"}, {"base_url": "https://other.example"}):
+            params = {**profile, **changed}
+            job = request("analyze", key="b" * 64, methods={"gap_analysis": astra_method(params)})
+            with self.assertRaises(ValidationError) as refused:
+                site.submit(job)
+            self.assertEqual(refused.exception.code, "deft_profile_changed")
+        self.assertFalse(self.controller.jobs)
+
     def test_each_gateway_endpoint_key_goes_only_to_the_jobs_that_ask_that_endpoint(self):
         """With the gap analysis' own VLM endpoint, a Job gets the key of the endpoint its method asks;
         a VLM endpoint whose key is empty is not among the credentials, and its Jobs get none."""

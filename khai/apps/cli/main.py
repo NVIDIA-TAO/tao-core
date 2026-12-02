@@ -19,7 +19,7 @@ from khai.apps.cli import telemetry as telemetry_cli
 from khai.apps.cli.client import GatewayClient, GatewayError
 from khai.apps.cli.render import Renderer, Waiting
 from khai.apps.config.app import AppConfig
-from khai.apps.config.dotenv import apply_dotenv, load_dotenv_file
+from khai.apps.config.dotenv import load_dotenv_file
 from khai.apps.config.server import ServerConfig
 from khai.apps.config.storage import OPTIONAL_S3_FIELDS, REQUIRED_S3_FIELDS
 from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS
@@ -44,6 +44,10 @@ _SMOKE_SHARING = {"mounts": "shares the gear's folders", "transfers": "gets the 
 DEFAULT_WATCH_SECONDS = 3.0
 _HELP = """Commands:
   /help      show this help
+  /model     configure khai llm or deft vlm
+  /hugging_face  update the Hugging Face token
+  /ngc_api   update the NGC API key
+  /system    view or change gateway system settings
   /history   show the whole conversation again
   /exit      leave (also /quit or Ctrl-D)
 Plan updates (a plan was submitted, a gear stage ended, a decision is late, the plan ended,
@@ -246,20 +250,26 @@ def main(
 def _with_gateway_address_from_env_file(
     environment: Mapping[str, str],
 ) -> Mapping[str, str]:
-    """Let client commands find the gateway named in the env file, without reading anything else.
+    """Find the listening gateway in this workspace, including while a new port is pending.
 
-    Only the gateway address variables are taken from the file, and variables already in the
-    environment win. The client never needs or loads the model key or other gateway settings.
+    Before its first startup, use the launcher address. The running gateway publishes its port
+    so clients also work with a stale launcher environment after a restart.
     """
     env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
-    if not env_file.is_file():
-        return environment
-    from_file = {
-        name: value
-        for name, value in load_dotenv_file(env_file).items()
-        if name in _CLIENT_ENV_FILE_NAMES
+    dotenv = load_dotenv_file(env_file) if env_file.is_file() else {}
+    directory = environment.get("KHAI_WORK_DIR") or dotenv.get("KHAI_WORK_DIR") or (
+        Path(environment.get("HOME", Path.home())) / ".khai" / "working_directory"
+    )
+    active = Path(directory) / ".gateway-address.env"
+    try:
+        address = load_dotenv_file(active) if active.is_file() else {}
+    except (OSError, KhaiError):  # a workspace this account cannot read: the launcher address
+        address = {}
+    return {
+        **{k: v for k, v in dotenv.items() if k in _CLIENT_ENV_FILE_NAMES},
+        **environment,
+        **{k: v for k, v in address.items() if k in _CLIENT_ENV_FILE_NAMES},
     }
-    return {**from_file, **environment}
 
 
 def _watch_seconds(environment: Mapping[str, str]) -> float:
@@ -284,28 +294,46 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
     from khai.apps.gateway.app import create_app
     from khai.apps.gateway.service import SessionService
 
-    # An env file (default ./.env, or KHAI_ENV_FILE) supplies settings; variables already in the
-    # environment win. Only when serving the real process environment are the file's values also
-    # added to it, because the model provider reads its API key from there at call time.
+    from khai.apps.config.workspace import RETIRED, WorkspaceConfig
+    from khai.apps.gateway.configuration import GatewayConfiguration
+
     env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
     dotenv = load_dotenv_file(env_file) if env_file.is_file() else {}
-    if dotenv:
-        print(f"info: loaded settings from {env_file}", file=err)
-        if environment is os.environ:
-            apply_dotenv(dotenv)
-    settings = {**dotenv, **environment}
-    config = AppConfig.from_environment(settings)
+    startup = {**dotenv, **environment}
+    directory = startup.get("KHAI_WORK_DIR") or str(Path(startup.get("HOME", Path.home())) / ".khai" / "working_directory")
+    store = WorkspaceConfig(directory)
+    credential_file = startup.get("KHAI_MODEL_CREDENTIALS_FILE")
+    if credential_file and (not store.path.exists() or Path(credential_file).is_file()):
+        names = {startup.get("KHAI_LLM_API_KEY_ENV") or "KHAI_LLM_API_KEY",
+                 "KHAI_DEFT_API_KEY", "KHAI_VLM_API_KEY", "HF_TOKEN", "NGC_API_KEY"}
+        for name, value in load_dotenv_file(Path(credential_file)).items():
+            if name in names:
+                startup[name] = environment.get(name) or value
+    def effective(values):
+        settings = {**startup, **values, "KHAI_LLM_API_KEY_ENV": "KHAI_LLM_API_KEY"}
+        for name in RETIRED | {"KHAI_VLM_MODEL", "KHAI_VLM_BASE_URL", "KHAI_VLM_API_KEY"}:
+            settings.pop(name, None)
+        return settings
+
+    def validate(values):
+        nonlocal config
+        settings = effective(values)
+        if settings.get("KHAI_DEPLOY_MODE") == "openshell":
+            settings["KHAI_WORKER_LISTENER_ADDRESS"] = "0.0.0.0"
+        config = AppConfig.from_environment(settings)
+
+    config = None
+    persisted = store.migrate(startup, dotenv, validate=validate)
+    settings = effective(persisted)
+    if credential_file and Path(credential_file) == store.path.with_name(".gateway-bootstrap.env"):
+        Path(credential_file).unlink(missing_ok=True)
+    if environment is os.environ:
+        os.environ.update({key: settings[key] for key in dotenv.keys() | persisted.keys() if key in settings})
+    live = GatewayConfiguration(store, settings)
     configure_logging(config.logging)
-    if config.llm is not None and not settings.get(config.llm.api_key_env_var):
-        print(
-            f"warning: {config.llm.api_key_env_var} is not set; chat requests will fail until it is",
-            file=err,
-        )
-        if settings.get(_PREVIOUS_API_KEY_VARIABLE):
-            print(
-                f"warning: {_PREVIOUS_API_KEY_VARIABLE} is no longer read; rename it to KHAI_LLM_API_KEY",
-                file=err,
-            )
+    print(f"info: loaded settings from {store.path}", file=err)
+    if config.llm is None or config.llm.deft is None:
+        print("info: use /model in the KHAI CLI to configure harness or DEFT inference", file=err)
     if config.worker_listener is not None:
         listener = config.worker_listener
         # Port 0 is resolved by the bind, so only the startup log can name the real one.
@@ -317,7 +345,7 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
             "accepts any worker without authentication; set KHAI_WORKER_LISTENER_ENABLED=false to disable",
             file=err,
         )
-    application = asyncio.run(ApplicationFactory(config).open())
+    application = asyncio.run(ApplicationFactory(config, live).open())
     try:
         app = create_app(
             SessionService(application.sessions),
@@ -330,6 +358,7 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
             cv_compute=application.cv_compute,
             telemetry=application.telemetry_store,
             telemetry_scope=config.scope,
+            configuration=live,
         )
         # uvicorn uses the application logging handlers.
         uvicorn.run(
@@ -517,6 +546,9 @@ def _chat_loop(
     watch_seconds = _watch_seconds(arguments.environment)
     view = ChatView(client, session_id, renderer, shown)
     renderer.banner(session_id, arguments.gateway)
+    from khai.apps.cli.configuration import show_registry_status
+
+    show_registry_status(client, renderer)
     stop = threading.Event()
     if watch_seconds > 0:
         threading.Thread(target=view.watch, args=(watch_seconds, stop), name="khai-cli-watch", daemon=True).start()
@@ -542,6 +574,18 @@ def _read_and_send(view: ChatView, renderer: Renderer) -> int:
             return 0
         if text == "/help":
             renderer.info(_HELP)
+        elif text.split(" ", 1)[0] in ("/model", "/hugging_face", "/ngc_api", "/system"):
+            from khai.apps.cli.configuration import configure
+
+            if " " in text:
+                renderer.info("Enter the command alone, then use the prompts.")
+                continue
+            try:
+                configure(text, view.client, renderer)
+            except (GatewayError, KhaiError) as error:
+                renderer.info(f"{error.code}: {error.message}")
+            except (EOFError, KeyboardInterrupt):
+                renderer.info("Configuration cancelled.")
         elif text == "/history":
             renderer.history(view.fetch())
         elif text:

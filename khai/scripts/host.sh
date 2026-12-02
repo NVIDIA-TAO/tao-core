@@ -17,7 +17,9 @@ work_dir=$(setting KHAI_WORK_DIR)
 port=$(setting KHAI_GATEWAY_PORT)
 listener_port=$(setting KHAI_WORKER_LISTENER_PORT)
 listener_enabled=${SETTINGS[KHAI_WORKER_LISTENER_ENABLED]:-true}
+unset_settings=()
 for key in "${!SETTINGS[@]}"; do
+  is_model_key "$key" "${SETTINGS[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}" || unset_settings+=("$key")
   [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "invalid setting name in $ENV_FILE"
 done
 check_work_dir "$work_dir"
@@ -37,8 +39,8 @@ Description=KHAI gateway
 Type=exec
 WorkingDirectory=${ROOT_DIR//%/%%}/
 Environment=KHAI_ENV_FILE=.env
-# Let the gateway read its private settings from .env even if its user manager inherited an older value.
-UnsetEnvironment=KHAI_GATEWAY_HOST KHAI_WORKER_LISTENER_ENABLED ${!SETTINGS[*]}
+# The launcher's bootstrap settings take precedence over values inherited by the user manager.
+UnsetEnvironment=KHAI_GATEWAY_HOST KHAI_WORKER_LISTENER_ENABLED ${unset_settings[*]}
 ExecStart=/usr/bin/env .venv/bin/khai gateway serve
 Restart=on-failure
 RestartSec=5

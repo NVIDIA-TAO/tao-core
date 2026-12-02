@@ -65,6 +65,7 @@ You never talk to the user and never ask questions. End with a short report:
 - when the intent lacks information that neither it nor the defaults give: do not create a
   plan, and start the report with `Needs from the user:` followed by exactly what is missing,
   in plain words the user understands (no field names, JSON or action names).
+- when the plan requires operator setup, report the tool's refusal code and the setup required.
 """
 
 DELEGATE_RULES = f"""\
@@ -75,10 +76,10 @@ the `intent`, the request you wrote from what the user said.
 
 The CV agent only proposes plans: it keeps the proposal for the user's approval and creates
 nothing. Once the user approves it, `plan_approve` creates exactly that plan; it is then queued
-and executed with the gears by itself. A change or a stop of an existing plan is not for the CV
-agent: post it as a plan command (`plan_command`) for the plan supervisor.
+and executed with the gears by itself. Post changes to an existing plan's training goal and stop
+requests through `plan_command`. Handle inference profile questions directly in Intake.
 
-It returns the CV agent's `report`: the proposal, or what it needs from the user.
+The CV agent reports the proposal, missing user inputs, or the operator setup required.
 """
 
 
@@ -95,9 +96,9 @@ DELEGATE_SCHEMA = {
         "intent": {
             **TEXT_SCHEMA,
             "description": (
-                "The request for the CV agent, written from what the user said: goal, model, "
-                "data, KPI, DEFT loops, deployment and budget, each value marked as the user's "
-                "(numbers exactly as given) or left to the defaults."
+                "The user's training goal, CV teacher, data, KPI, DEFT loops, methods, training "
+                "settings, deployment and budget. Preserve their numbers and mark omitted values "
+                "as defaults. Exclude inference profile settings and credentials."
             ),
         },
     },
@@ -159,7 +160,7 @@ def cv_agent_binding(agent: SubAgent) -> BoundTool:
         version=DELEGATE_TOOL.version,
         description=(
             "Hand the KHAI CV agent the user's request to propose a plan for their approval. It "
-            "reports the proposal, or what it needs from the user."
+            "reports the proposal, missing user inputs, or required operator setup."
         ),
         input_schema=DELEGATE_SCHEMA,
     )

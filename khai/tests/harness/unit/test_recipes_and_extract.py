@@ -21,8 +21,6 @@ from khai.harness.cv.task import PlanCompiler
 
 LIMITS = load_defaults()["limits"]
 
-SITE = site()
-
 RESULTS = {
     "baseline": {"metrics": {"miou": 0.8}},
     "mine": {"rows": "selected.jsonl", "report": "gap_report.json", "count": 7},
@@ -39,14 +37,15 @@ RESULTS = {
 
 
 def _gears(**task_changes):
-    completed = PlanCompiler(SITE).draft(task(**task_changes))["task"]
-    return Teachers(SITE).compile(teacher(TEACHER_B), GearsContext(task=completed, gpu_hours_left=10))
+    context = site()  # resolve the catalog after the harness fixture installs its models
+    completed = PlanCompiler(context).draft(task(**task_changes))["task"]
+    return Teachers(context).compile(teacher(TEACHER_B), GearsContext(task=completed, gpu_hours_left=10))
 
 
 def _jobs(gear, trained_teacher=None) -> dict[str, dict]:
     inputs = StageInputs(
         gears=_gears(),
-        binding=SITE.host(TEACHER_B),
+        binding=site().host(TEACHER_B),
         output_root=Path("/work/a1"),
         plan_id="plan-1",
         revision=1,
@@ -67,7 +66,7 @@ def test_data_gear_trains_on_mined_rows_and_measures_on_the_proxy_set_and_target
     assert jobs["baseline"]["model"] == MODEL_B
     assert jobs["baseline"]["pack"] == MODEL_B  # the image's built-in pack
     assert jobs["baseline"]["checkpoint"] == "s3://ckpt/b.pt"
-    assert jobs["baseline"]["config"] == SITE.host(TEACHER_B).binding.config
+    assert jobs["baseline"]["config"] == site().host(TEACHER_B).binding.config
     assert jobs["baseline"]["dataset"] == {
         "manifest": "s3://data/proxy/annotations.jsonl",
         "images": "s3://data/proxy/images",

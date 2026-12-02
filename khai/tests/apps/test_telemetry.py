@@ -116,6 +116,7 @@ class TelemetryGatewayTests(unittest.TestCase):
         )
         with serve(app) as port:
             env = {
+                "HOME": self.directory.name,  # no published gateway address of the default workspace
                 "KHAI_GATEWAY_PORT": str(port),
                 "KHAI_ENV_FILE": str(Path(self.directory.name) / "none.env"),
             }

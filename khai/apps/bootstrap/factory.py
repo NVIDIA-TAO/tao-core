@@ -34,7 +34,6 @@ from khai.harness.agents.feedback_agent import (
 from khai.harness.agents.intake import IntakeAgent, intake_definition
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, khai_cv_bindings
 from khai.harness.agents.plan_supervisor import (
-    PLAN_SUPERVISOR,
     PlanSupervisor,
     plan_supervisor_definition,
 )
@@ -69,8 +68,9 @@ from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
 from khai.apps.config.app import AppConfig
 from khai.apps.config.cv import PlanRuntimeSettings
 from khai.apps.config.knowledge import KnowledgeSettings
-from khai.apps.config.llm import VLM_API_KEY_ENV_VAR, LLMSettings
+from khai.apps.config.llm import LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
+from khai.apps.config.workspace import RESTART
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
 if TYPE_CHECKING:
@@ -133,14 +133,19 @@ class Application:
 class ApplicationFactory:
     """Wire the SQLite session stores into the harness session lifecycle."""
 
-    def __init__(self, config: AppConfig) -> None:
+    def __init__(self, config: AppConfig, live=None) -> None:
         self._config = config
+        self._live = live
 
     async def open(self) -> Application:
         """Create or validate the database schema and return the composed application."""
         config = self._config
         if config.llm is not None:
             config = replace(config, llm=await resolve_llm_settings(config.llm))
+        live = self._live
+        if live and config.llm:
+            llm = live.profiles.bind(config.llm)
+            config = replace(config, llm=llm)
         # The database holds private conversation text; only the owner may enter a directory we create.
         config.database.path.parent.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
         telemetry_store = None
@@ -188,11 +193,10 @@ class ApplicationFactory:
         try:
             if config.knowledge is not None:
                 resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
-            chat = None
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
             if config.worker_listener is not None:
-                # Only gear Jobs (KHAI_WORK_DIR set) ever need the LLM's key on a worker.
+                # Only gear Jobs in a configured workspace can receive the DEFT credential.
                 worker_listener = _build_worker_listener(
                     config.worker_listener,
                     storage_endpoints,
@@ -204,14 +208,10 @@ class ApplicationFactory:
 
                 config = replace(config, cv=replace(config.cv, model_store=model_store, telemetry=recorder))
             if config.cv is not None and config.llm is not None:
-                # The CV methods that call an LLM (the Astra gap analysis) ask the gap analysis' own VLM
-                # endpoint (KHAI_VLM_*), else the gateway's LLM; a plan may ask either, each with its own
-                # key, and a VLM model or endpoint a plan's request chooses is checked there before it is
-                # proposed.
                 cv = replace(
                     config.cv,
-                    llm_endpoint=_llm_endpoint(config.llm),
-                    vlm_endpoint=_vlm_endpoint(config.llm),
+                    plans_enabled=config.llm.deft is not None,
+                    vlm_endpoint=config.llm.deft.method_params() if config.llm.deft else None,
                     credentials=_job_credentials(config.llm),
                     vlm_check=vlm_check(config.llm),
                 )
@@ -239,7 +239,16 @@ class ApplicationFactory:
                     uploads=uploads,
                     downloads=downloads,
                 )
-            if config.llm is not None:
+            if live is not None:
+                live.profiles.listener = worker_listener if config.cv is not None else None
+            async def prepare(llm):
+                nonlocal chat, plans
+                cv = config.cv
+                if cv is not None:
+                    cv = replace(cv, plans_enabled=llm.deft is not None,
+                                 current_settings=(lambda: live.profiles.current[1]) if live else None,
+                                 vlm_endpoint=llm.deft.method_params() if llm.deft else None,
+                                 credentials=_job_credentials(llm), vlm_check=vlm_check(llm))
                 catalog = None
                 if config.cv is not None and config.cv_knowledge:
                     catalog = await _catalog_knowledge(config.cv, store.knowledge, config.scope)
@@ -256,26 +265,43 @@ class ApplicationFactory:
                         }
                     )
                 retrieval = RetrievalPorts(memory=store.memory, knowledge=provider)
-                agents = await asyncio.to_thread(
-                    _build_agents,
-                    _AgentSettings(
-                        llm=config.llm,
-                        cv=config.cv,
-                        gateway=config.gateway_agent,
-                        knowledge=catalog,
-                        rag=config.knowledge,
-                        telemetry=recorder,
-                    ),
-                    retrieval,
-                )
-                plans = _plan_runtime(config.cv, agents, config.plans, recorder)
-                chat = ChatService(
-                    sessions,
-                    store.coordinator,
-                    agents.intake,
-                    on_plans_changed=plans.wake if plans is not None else None,
-                    telemetry=recorder,
-                )
+                def build(model_settings, cv_settings):
+                    return _build_agents(_AgentSettings(
+                        llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
+                        knowledge=catalog, rag=config.knowledge, telemetry=recorder,
+                        restart_command=RESTART[live.mode] if live else "",
+                    ), retrieval)
+
+                agents = await asyncio.to_thread(build, llm, cv)
+
+                workspace = SessionConfig.load(Path(cv.config_path), cv.work_dir).workspace if live and cv else None
+                first_runtime = plans is None
+                runtime = plans or _plan_runtime(cv, agents, config.plans, recorder, live.profiles if live else None)
+
+                def activate():
+                    nonlocal chat, plans
+                    if live is not None:
+                        live.profiles.install(llm, cv, agents, build, workspace)
+                    plans = runtime
+                    wake = plans.wake if plans else None
+                    if chat is None:
+                        chat = ChatService(sessions, store.coordinator, agents.intake, on_plans_changed=wake, telemetry=recorder)
+                    else:
+                        chat.use_agent(agents.intake, wake)
+                    if live is not None:
+                        live.chat, live.plans = chat, plans
+                        if first_runtime and plans and live.started:
+                            plans.start(chat, asyncio.get_running_loop())
+                return activate
+
+            if live is not None:
+                live.prepare = prepare
+            if config.llm is not None:
+                if live:
+                    history = live.profiles.archive_credentials(config.llm, live.active)
+                    live.profiles.publish_credentials(config.llm, live.active, history)
+                activate = await prepare(config.llm)
+                activate()
             return Application(
                 config=config,
                 store=store,
@@ -315,10 +341,8 @@ def _build_worker_listener(
 ) -> "HostWorkerListener":
     """Create the worker listener with open enrollment; constructing it opens no socket.
 
-    It signs the object URLs its workers ask for while running transfers, with ``endpoints``, and
-    gives them the API keys of the gateway's inference endpoints (``_job_credentials``: the LLM's,
-    and the gap analysis VLM's unless it is empty) for the Jobs that call one (their
-    ``ContainerSpec.credentials``); no credential without ``llm``.
+    It signs object URLs for worker transfers. Inference jobs can request the DEFT credential
+    through ``ContainerSpec.credentials`` when the plan endpoint requires authentication.
     """
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.compute.object_urls import ObjectUrlSigner
@@ -333,30 +357,10 @@ def _build_worker_listener(
     )
 
 
-def _llm_endpoint(llm: LLMSettings) -> dict[str, str]:
-    """The gateway's LLM endpoint as the params of a CV method that calls one (``model``,
-    ``base_url``, ``api_key_env``: KHAI_LLM_MODEL, KHAI_LLM_BASE_URL and the name of the API key's
-    variable, KHAI_LLM_API_KEY unless KHAI_LLM_API_KEY_ENV renames it)."""
-    return {"model": llm.model_name, "base_url": llm.base_url, "api_key_env": llm.api_key_env_var}
-
-
-def _vlm_endpoint(llm: LLMSettings) -> dict[str, str] | None:
-    """The gap analysis' own VLM endpoint as the same params (KHAI_VLM_MODEL, KHAI_VLM_BASE_URL and
-    KHAI_VLM_API_KEY, the variable its Jobs name even when it is empty); None when onboarding set
-    none."""
-    if llm.vlm_base_url is None:
-        return None
-    return {"model": llm.vlm_model, "base_url": llm.vlm_base_url, "api_key_env": VLM_API_KEY_ENV_VAR}
-
-
 def _job_credentials(llm: LLMSettings) -> dict[str, str]:
-    """The API keys the gateway gives gear Jobs, by the variable holding each, with the base URL each
-    may be sent to (``GearSite.credentials``): the LLM's, and the gap analysis VLM's when it has a
-    value (an endpoint that needs no key is asked without one)."""
-    credentials = {llm.api_key_env_var: llm.base_url}
-    if llm.vlm_base_url is not None and llm.vlm_api_key_set:
-        credentials[VLM_API_KEY_ENV_VAR] = llm.vlm_base_url
-    return credentials
+    """Workers may resolve only the plan credential, scoped to its inference URL."""
+    profile = llm.deft
+    return {profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {}
 
 
 def _log_paths(config: AppConfig, execution: Any) -> None:
@@ -450,32 +454,34 @@ def _plan_runtime(
     agents: _Agents,
     settings: PlanRuntimeSettings,
     telemetry: TelemetryRecorder | None = None,
+    profiles=None,
 ) -> PlanRuntime | None:
     """The plan scheduler and executor threads, with the CV settings and an enabled runtime; the
     executor answers the gears' decisions with the gear agent."""
     if cv is None or agents.supervisor is None or not settings.enabled:
         return None
-    return PlanRuntime(
-        CvPlanBackend(
-            cv.config_path,
-            partial(
-                run_action,
-                compute=cv.compute,
-                model_store=cv.model_store,
-                base=cv.work_dir,
-                telemetry=cv.telemetry,
-                llm_endpoint=cv.llm_endpoint,
-                vlm_endpoint=cv.vlm_endpoint,
-                credentials=cv.credentials,
-                vlm_check=cv.vlm_check,
-            ),
-        ),
+    def run(path, owner, action, arguments):
+        selected = profiles.for_plan(arguments.get("plan_id"))[1] if profiles else cv
+        return run_action(path, owner, action, arguments, compute=selected.compute,
+                          model_store=selected.model_store, base=selected.work_dir,
+                          telemetry=selected.telemetry, llm_endpoint=selected.llm_endpoint,
+                          vlm_endpoint=selected.vlm_endpoint, credentials=selected.credentials,
+                          vlm_check=selected.vlm_check)
+
+    runtime = PlanRuntime(
+        CvPlanBackend(cv.config_path, run),
         agents.supervisor,
         settings.poll_seconds,
         settings.max_executing_plans,
         agents.gear,
         telemetry=telemetry,
     )
+    if profiles:
+        def select(plan_id):
+            selected = profiles.for_plan(plan_id)[2]
+            return selected.supervisor, selected.gear
+        runtime.executor.select_agents = select
+    return runtime
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -484,6 +490,7 @@ class _AgentSettings:
     cv: KhaiCvToolSettings | None
     gateway: AgentRef
     knowledge: RetrievalPolicy | None = None
+    restart_command: str = ""
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
 
@@ -505,20 +512,11 @@ async def _catalog_knowledge(
 
 
 def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agents:
-    """Compose the OpenAI-compatible provider and the khai.harness agents on it, each from its
-    definition, over one context builder. With the khai.cv settings, one tool registry holds every
-    khai.cv action binding and the ``cv_agent`` and ``feedback_agent`` bindings, and one dispatcher
-    runs them for all agents, each limited to its role's tools: Intake (its agent instructions, the
-    ``cv_agent`` and ``feedback_agent`` tools and the Intake-role khai.cv tools), the CV agent, the
-    Feedback agent (it explains a failure or a plan's history from its evidence, with read-only
-    tools), the plan supervisor (run in the plan executor) and the gear agent (the agent tasks that
-    answer the gears' decisions). The CV agent
-    gets the CV catalog knowledge when it was ingested; Intake retrieves only the configured
-    documents and lists the catalog with its ``catalog`` tool, which has every model, where the
-    retrieved records can be a subset. All agents use the same provider and model.
+    """Bind Intake, CV and Feedback to the harness provider and plan execution to DEFT.
 
-    The provider reads the API key from the environment variable named in the settings at
-    call time; the key is not stored here.
+    The agents share a role-scoped tool dispatcher and a context builder. CV retrieves catalog
+    knowledge when available. Intake lists models through its catalog tool. Both providers
+    resolve their own credential reference from the process environment at call time.
     """
     from khai.integrations.llm.openai import (
         OpenAICompatibleConfig,
@@ -533,19 +531,17 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         max_output_tokens=llm.max_output_tokens,
         supports_tools=cv is not None,
     )
-    provider = OpenAICompatibleProvider(
-        OpenAICompatibleConfig(
-            model=model,
-            capabilities=capabilities,
-            base_url=llm.base_url,
-            api_key_env_var=llm.api_key_env_var,
-            timeout_seconds=llm.timeout_seconds,
-            max_response_bytes=llm.max_response_bytes,
-            output_token_parameter=OutputTokenParameter(llm.output_token_parameter),
-            allow_http=llm.allow_http,
-        ),
-        telemetry=settings.telemetry,
+    chat_config = OpenAICompatibleConfig(
+        model=model,
+        capabilities=capabilities,
+        base_url=llm.base_url,
+        api_key_env_var=None if llm.anonymous else llm.api_key_env_var,
+        timeout_seconds=llm.timeout_seconds,
+        max_response_bytes=llm.max_response_bytes,
+        output_token_parameter=OutputTokenParameter(llm.output_token_parameter),
+        allow_http=llm.allow_http,
     )
+    provider = OpenAICompatibleProvider(chat_config, telemetry=settings.telemetry)
     agent_model = AgentModelConfig(model=model, max_output_tokens=llm.max_output_tokens)
     registry = ToolRegistry(khai_cv_bindings(cv) if cv is not None else ())
     counter = None
@@ -563,6 +559,18 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         retries=retries,
     )
     context = (llm.max_context_tokens, llm.context_reserve_tokens, llm.timeout_seconds)
+    def intake_agent(definition):
+        if settings.restart_command:
+            instructions = definition.instructions
+            if cv is None:
+                instructions += (
+                    "\nUse /model in the CLI to change khai llm (Intake and CV) or deft vlm "
+                    "(supervisor, gear decisions and Astra). Use /hugging_face and /ngc_api for registry keys."
+                )
+            instructions += "\nAfter changing /system settings, restart the gateway with " + settings.restart_command
+            definition = replace(definition, instructions=instructions)
+        return IntakeAgent(definition, provider, builder)
+
     if cv is None:
         limits = ExecutionLimits(
             max_model_turns=1,
@@ -583,7 +591,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         )
         if policy is not None:
             definition = replace(definition, compaction=policy)
-        return _Agents(intake=IntakeAgent(definition, provider, builder))
+        return _Agents(intake=intake_agent(definition))
     internal = cv.limits(*context)
     definitions = AgentCatalog(
         definitions=(
@@ -593,7 +601,6 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
                 agent_knowledge_policy(settings.rag, settings.knowledge, "intent"),
             ),
             feedback_agent_definition(agent_model, internal),
-            plan_supervisor_definition(agent_model, internal),
             intake_definition(
                 settings.gateway,
                 agent_model,
@@ -610,11 +617,21 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         )
     registry.register(cv_agent_binding(SubAgent(definitions.resolve(CV_AGENT), provider, builder)))
     registry.register(feedback_agent_binding(SubAgent(definitions.resolve(FEEDBACK_AGENT), provider, builder)))
-    supervisor = PlanSupervisor(definitions.resolve(PLAN_SUPERVISOR), provider, builder)
-    intake = IntakeAgent(definitions.resolve(settings.gateway), provider, builder)
-    gear = gear_agent_tasks(
-        provider, agent_model, llm.turn_timeout_seconds, telemetry=settings.telemetry, retries=retries
+    intake = intake_agent(definitions.resolve(settings.gateway))
+    if llm.deft is None:
+        return _Agents(intake=intake)
+    profile = llm.deft
+    plan_model = replace(agent_model, model=ModelRef(provider=PROVIDER_NAME, name=profile.model))
+    plan_config = replace(
+        chat_config, model=plan_model.model, base_url=profile.base_url, allow_http=profile.allow_http,
+        api_key_env_var=profile.api_key_env_var if profile.api_key_set else None, use_responses=True,
     )
+    plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
+    definition = plan_supervisor_definition(plan_model, internal)
+    if policy is not None:
+        definition = replace(definition, compaction=policy)
+    supervisor = PlanSupervisor(definition, plan_provider, builder)
+    gear = gear_agent_tasks(plan_provider, plan_model, llm.turn_timeout_seconds, telemetry=settings.telemetry, retries=retries)
     return _Agents(intake=intake, supervisor=supervisor, gear=gear)
 
 

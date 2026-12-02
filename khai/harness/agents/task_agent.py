@@ -192,6 +192,7 @@ class SubAgent:
             session=context.session,
             parent_invocation_id=context.invocation_id,
             checkpoint=context.checkpoint,
+            reply_notices=context.reply_notices,
         )
         return await self._agent.run(task, context.owner, (), context.session, context=child)
 

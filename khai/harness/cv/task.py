@@ -242,6 +242,8 @@ class PlanCompiler:
                 **_summary(task, gears),
                 **self._preset_summary(task),
                 **self._teacher_settings(gears),
+                "deft_model": (self._context.vlm_endpoint or {}).get("model"),
+                "deft_base_url": (self._context.vlm_endpoint or {}).get("base_url"),
                 "loop": self._loop(task),
                 "execution_constraints": constraints,
                 "execution_disclosure": execution_disclosure(constraints),

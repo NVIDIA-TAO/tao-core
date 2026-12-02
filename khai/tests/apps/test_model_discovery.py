@@ -16,7 +16,7 @@ from khai.integrations.llm.discovery import DiscoveredModelLimits, ModelDiscover
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.bootstrap.llm import VLM_CHECK_PASSED_SECONDS, resolve_llm_settings, vlm_check
 from khai.apps.config.compaction import CompactionSettings
-from khai.apps.config.llm import LLMSettings
+from khai.apps.config.llm import DeftModelSettings, LLMSettings
 from apps_support import make_config
 
 DISCOVER = "khai.integrations.llm.discovery.discover_model_limits"
@@ -24,7 +24,7 @@ ENVIRONMENT = {
     "KHAI_LLM_MODEL": "configured-model",
     "KHAI_LLM_BASE_URL": "https://models.example/v1",
 }
-DEFAULTS = {"max_context_tokens": 128000, "max_output_tokens": 1024}  # .env.example's
+DEFAULTS = {"max_context_tokens": 1_000_000, "max_output_tokens": 4096}  # .env.example's
 FAILURES = [
     ProviderError("credential_unavailable", "Configured provider credential is unavailable"),
     ProviderError("model_discovery_http_error", "Catalog unavailable", {"status_code": 401}),
@@ -81,8 +81,8 @@ def test_explicit_environment_limits_never_trigger_discovery(name, invalid):
         ({"max_output_tokens": 1024}, (16000, None), (16000, 1024)),
         ({"max_context_tokens": 12000}, (None, 2048), (12000, 2048)),
         (DEFAULTS, (16000, 512), (16000, 512)),
-        (DEFAULTS, (200000, 100000), (128000, 1024)),
-        (DEFAULTS, (None, None), (128000, 1024)),
+        (DEFAULTS, (1_048_576, 8192), (1_000_000, 4096)),
+        (DEFAULTS, (None, None), (1_000_000, 4096)),
     ],
 )
 def test_each_limit_is_the_smaller_of_the_configured_and_reported_one(manual, reported, expected):
@@ -235,7 +235,7 @@ class Clock:
 
 def test_the_vlm_check_asks_the_gateways_endpoint_with_its_key_and_remembers_a_model_that_passed():
     clock = Clock()
-    check = vlm_check(settings(api_key_env_var="CUSTOM_MODEL_KEY", timeout_seconds=7), clock)
+    check = vlm_check(settings(deft=DeftModelSettings(model="user-vlm", base_url="https://models.example/v1", api_key_set=True), timeout_seconds=7), clock)
     with patch(CHECK, new_callable=AsyncMock) as probe:
         check("user-vlm", "https://models.example/v1")
         check("user-vlm", "https://models.example/v1/")  # remembered: no second request
@@ -246,14 +246,14 @@ def test_the_vlm_check_asks_the_gateways_endpoint_with_its_key_and_remembers_a_m
     assert sent == ModelDiscoveryConfig(
         model_name="user-vlm",
         base_url="https://models.example/v1",
-        api_key_env_var="CUSTOM_MODEL_KEY",
+        api_key_env_var="KHAI_DEFT_API_KEY",
         timeout_seconds=7,
         max_response_bytes=settings().max_response_bytes,
     )
 
 
 def test_a_vlm_model_that_fails_its_check_raises_the_failure_and_is_checked_again(caplog):
-    check = vlm_check(settings(), Clock())
+    check = vlm_check(settings(deft=DeftModelSettings(model="x", base_url="https://models.example/v1")), Clock())
     failure = CapabilityError("vlm_model_not_found", "https://models.example/v1 serves no model 'x'")
     with patch(CHECK, new_callable=AsyncMock, side_effect=failure) as probe, caplog.at_level(logging.WARNING):
         for _ in range(2):
@@ -264,33 +264,16 @@ def test_a_vlm_model_that_fails_its_check_raises_the_failure_and_is_checked_agai
     assert "vlm_model_not_found" in caplog.text
 
 
-VLM_ENDPOINT = {"vlm_base_url": "http://10.0.0.5:8000/v1", "vlm_model": "qwen3-vl", "vlm_allow_http": True}
-
-
-@pytest.mark.parametrize(("key_set", "key"), [(True, "KHAI_VLM_API_KEY"), (False, None)])
-def test_the_vlm_check_sends_each_gateway_endpoint_its_own_key(key_set, key):
-    """The gap analysis' VLM endpoint is asked with KHAI_VLM_API_KEY, or with no key when that is empty;
-    the chat model's endpoint with the LLM's key. A model is remembered per endpoint."""
-    check = vlm_check(settings(**VLM_ENDPOINT, vlm_api_key_set=key_set), Clock())
+@pytest.mark.parametrize("keyed", [True, False])
+def test_astra_accepts_only_the_deft_endpoint_model_and_key(keyed):
+    profile = DeftModelSettings(model="vision", base_url="https://deft.example/v1", api_key_set=keyed)
+    check = vlm_check(settings(deft=profile), Clock())
     with patch(CHECK, new_callable=AsyncMock) as probe:
-        check("qwen3-vl", "http://10.0.0.5:8000/v1/")
-        check("same-model", "http://10.0.0.5:8000/v1")
-        check("same-model", "https://models.example/v1")
-    sent = [call.args[0] for call in probe.await_args_list]
-    assert [(config.model_name, config.base_url, config.api_key_env_var, config.allow_http) for config in sent] == [
-        ("qwen3-vl", "http://10.0.0.5:8000/v1", key, True),
-        ("same-model", "http://10.0.0.5:8000/v1", key, True),
-        ("same-model", "https://models.example/v1", "KHAI_LLM_API_KEY", False),
-    ]
-
-
-def test_the_vlm_check_fails_at_once_on_an_endpoint_the_gateway_has_no_key_for():
-    check = vlm_check(settings(**VLM_ENDPOINT, vlm_api_key_set=True), Clock())
-    with patch(CHECK, new_callable=AsyncMock) as probe, pytest.raises(CapabilityError) as refused:
-        check("qwen3-vl", "http://10.0.0.9:8000/v1")
-    assert probe.await_count == 0  # nothing is sent there, no key above all
-    assert refused.value.code == "vlm_endpoint_unknown"
-    message = refused.value.info.message
-    assert "unknown inference endpoint http://10.0.0.9:8000/v1" in message
-    assert "http://10.0.0.5:8000/v1 and https://models.example/v1" in message
-    assert "run onboarding again" in message
+        for model, url in [("other", profile.base_url), (profile.model, "https://chat.example/v1")]:
+            with pytest.raises(CapabilityError) as error:
+                check(model, url)
+            assert error.value.code == "vlm_endpoint_unknown"
+        probe.assert_not_awaited()
+        check(profile.model, profile.base_url + "/")
+        config = probe.await_args.args[0]
+        assert config.api_key_env_var == ("KHAI_DEFT_API_KEY" if keyed else None)

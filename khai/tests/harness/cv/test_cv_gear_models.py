@@ -154,7 +154,7 @@ def test_a_teacher_checkpoint_from_ngc_without_its_key_fails_before_it_is_downlo
 
     # The gear session fails with this code and message (GearSessions records both).
     assert raised.value.code == "source_key_missing"
-    message = f"Downloading {CHECKPOINT} needs an NGC API key, and NGC_API_KEY is not set"
+    message = f"Downloading {CHECKPOINT} needs an NGC API key. Set NGC_API_KEY with /ngc_api"
     assert raised.value.message.startswith(message)
     assert weights.fetched == [(WEIGHTS, "config.json")]
     assert not (tmp_path / "models" / "ngc").exists()  # nothing of the checkpoint was written

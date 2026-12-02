@@ -91,6 +91,7 @@ class LLMSettingsTests(unittest.TestCase):
         self.assertEqual(settings.api_key_env_var, "KHAI_LLM_API_KEY")
         self.assertEqual(settings.base_url, "https://models.example/v1")
         self.assertFalse(settings.allow_http)
+        self.assertEqual(settings.timeout_seconds, 240)
 
     def test_every_setting_can_be_overridden(self):
         settings = LLMSettings.from_environment(
@@ -100,7 +101,6 @@ class LLMSettingsTests(unittest.TestCase):
                 "KHAI_LLM_API_KEY_ENV": "MY_KEY",
                 "KHAI_LLM_TIMEOUT_SECONDS": "5.5",
                 "KHAI_LLM_OUTPUT_TOKEN_PARAMETER": "max_tokens",
-                "KHAI_LLM_ALLOW_HTTP": "true",
                 "KHAI_CHAT_HISTORY_MESSAGES": "6",
             }
         )
@@ -156,27 +156,33 @@ class VlmSettingsTests(unittest.TestCase):
         for environment in (LLM, {**LLM, "KHAI_VLM_BASE_URL": " ", "KHAI_VLM_MODEL": "", "KHAI_VLM_API_KEY": "k"}):
             with self.subTest(environment=environment):
                 settings = LLMSettings.from_environment(environment)
-                self.assertEqual((settings.vlm_base_url, settings.vlm_model), (None, None))
+                self.assertIsNone(settings.deft)
 
     def test_its_endpoint_model_and_whether_its_key_has_a_value_are_read(self):
         settings = LLMSettings.from_environment({**LLM, **VLM, "KHAI_VLM_API_KEY": "vlm-secret"})
         self.assertEqual(
-            (settings.vlm_base_url, settings.vlm_model, settings.vlm_api_key_set, settings.vlm_allow_http),
+            (settings.deft.base_url, settings.deft.model, settings.deft.api_key_set, settings.deft.allow_http),
             ("https://vlm.example/v1", "qwen3-vl", True, False),
         )
         # An endpoint that needs no key: its key may be empty (or missing).
         for empty in ({"KHAI_VLM_API_KEY": ""}, {"KHAI_VLM_API_KEY": "  "}, {}):
             with self.subTest(key=empty):
-                self.assertFalse(LLMSettings.from_environment({**LLM, **VLM, **empty}).vlm_api_key_set)
+                self.assertFalse(LLMSettings.from_environment({**LLM, **VLM, **empty}).deft.api_key_set)
 
-    def test_a_plain_http_endpoint_needs_its_opt_in(self):
+    def test_new_profile_never_inherits_a_secret_from_a_legacy_endpoint(self):
+        env = {**LLM, **VLM, "KHAI_VLM_API_KEY": "old-secret",
+               "KHAI_DEFT_MODEL": "plan", "KHAI_DEFT_BASE_URL": "https://plan.example/v1"}
+        profile = LLMSettings.from_environment(env).deft
+        self.assertEqual(profile.api_key_env_var, "KHAI_DEFT_API_KEY")
+        self.assertFalse(profile.api_key_set)
+        self.assertNotIn("old-secret", repr(profile))
+        with self.assertRaises(ValidationError):
+            LLMSettings.from_environment({**env, "KHAI_DEFT_MODEL": ""})
+
+    def test_a_plain_http_endpoint_uses_the_url_scheme(self):
         local = {**LLM, "KHAI_VLM_BASE_URL": "http://10.0.0.5:8000/v1", "KHAI_VLM_MODEL": "qwen3-vl"}
-        with self.assertRaises(ValidationError) as refused:
-            LLMSettings.from_environment(local)
-        self.assertEqual(refused.exception.code, "insecure_provider_endpoint")
-        self.assertIn("KHAI_VLM_ALLOW_HTTP", refused.exception.info.message)
-        allowed = LLMSettings.from_environment({**local, "KHAI_VLM_ALLOW_HTTP": "true"})
-        self.assertEqual((allowed.vlm_base_url, allowed.vlm_allow_http), ("http://10.0.0.5:8000/v1", True))
+        allowed = LLMSettings.from_environment(local)
+        self.assertEqual((allowed.deft.base_url, allowed.deft.allow_http), ("http://10.0.0.5:8000/v1", True))
 
     def test_an_endpoint_without_its_model_or_one_that_is_no_http_url_is_refused(self):
         refused = [
@@ -193,10 +199,8 @@ class VlmSettingsTests(unittest.TestCase):
                 LLMSettings.from_environment({**LLM, **override})
             self.assertEqual(caught.exception.code, code)
 
-    def test_it_needs_the_chat_model_plans_are_made_in_the_chat(self):
-        with self.assertRaises(ValidationError) as refused:
-            LLMSettings.from_environment(VLM)
-        self.assertEqual(refused.exception.code, "missing_llm_setting")
+    def test_deft_can_be_configured_before_enabling_chat(self):
+        self.assertIsNone(LLMSettings.from_environment(VLM))
 
 
 if __name__ == "__main__":

@@ -110,10 +110,8 @@ with `khai[compute]` ([worker setup](docs/integrations/compute.md)).
 
 **Outside services**:
 
-- an OpenAI-compatible LLM endpoint and its key (`KHAI_LLM_BASE_URL`, `KHAI_LLM_API_KEY`); the Astra
-  gap analysis also needs it to accept images through the Responses API, unless onboarding gave the
-  gap analysis a VLM endpoint of its own (`KHAI_VLM_BASE_URL`, its key optional;
-  [Gap analysis VLM](#gap-analysis-vlm));
+- an OpenAI-compatible chat endpoint for the harness and a Responses endpoint for autonomous plans.
+  Astra also requires image input on the plan endpoint. See [Harness and DEFT inference](#harness-and-deft-inference).
 - NGC (`NGC_API_KEY`) and Hugging Face (`HF_TOKEN`, optional) for the teacher's files
   ([model sources](#model-sources));
 - `nvcr.io`, where the worker pulls the gear images;
@@ -177,9 +175,9 @@ Three KHAI programs:
    (`khai session new|list|resume`), the GPU smoke test, storage and telemetry commands. It reaches the
    gateway over REST and server-sent events on loopback (`127.0.0.1:8650`).
 2. **The gateway** (`khai gateway serve`, one per deployment) runs directly as a Linux user service or in
-   the `khai-gateway:v1.0` image using OpenShell or Docker. It keeps the sessions (SQLite), runs the
-   agents (Intake, the CV agent, the Feedback agent, the plan supervisor) against the LLM endpoint, and runs the plan
-   scheduler and executor threads, which drive each plan's gear sessions on the host. It downloads
+   the `khai-gateway:v1.0` image using OpenShell or Docker. It keeps sessions in SQLite, runs Intake, CV and Feedback
+   on the harness endpoint, and runs the supervisor and agent-backed gear decisions on the DEFT endpoint.
+   It hosts the plan scheduler and executor threads, which drive each plan's gear sessions on the host. It downloads
    the teacher's files into the models store and sends every Job to a worker through its compute
    controller and its worker listener (WebSocket, `0.0.0.0:2333`, open enrollment).
 3. **The GPU worker service** (`khai-worker-<username>.service`, one per Linux account on a GPU machine, installed natively with
@@ -189,9 +187,7 @@ Three KHAI programs:
    gateway's machine shares the working folder with the gateway (mounts mode); one on another machine
    gets the files through S3 (transfers mode).
 
-Outside services: the LLM endpoint (from the gateway, and from the worker for the gap analysis), the
-gap analysis' own VLM endpoint when onboarding set one (from the gateway for its check, from the worker
-for the analysis), NGC and Hugging Face (from the gateway, for model files), `nvcr.io` (from the worker,
+Outside services include the harness endpoint (gateway), the DEFT endpoint (gateway and Astra workers), NGC and Hugging Face (from the gateway, for model files), `nvcr.io` (from the worker,
 for the gear images) and, optionally, S3 storage (the gateway signs URLs and the worker moves objects;
 the worker never holds S3 credentials).
 
@@ -200,10 +196,9 @@ the worker never holds S3 credentials).
 1. You chat through the CLI. Intake makes your intent clear and writes the request; the CV agent
    checks it against the model catalog and proposes a plan; Intake shows you the proposal. It lists
    the CV methods the teacher runs (gap analysis, mining: each one yours, the model's own or khai's
-   default), the VLM model and endpoint a VLM gap analysis asks (the gateway's default unless you
-   chose another; see [Gap analysis VLM](#gap-analysis-vlm)) and the model settings its catalog
+   default), the DEFT model and endpoint Astra uses (see [Harness and DEFT inference](#harness-and-deft-inference)) and the model settings its catalog
    entry names (`shown_config`, e.g. siglip2-pas's augmentation, batch size and optimizer). You can
-   change any of them before approving: a method or its VLM model or endpoint goes in the request's
+   change the CV methods and training settings before approving: a method goes in the request's
    `methods`, a setting in `model.config` (checked against the model's schema). A model's named
    presets set how it trains, for siglip2-pas `lora` (AS's TAO LoRA recipe, the default) and
    `full_finetune` (TAO's full fine-tuning). The proposal always names the plan's preset (`model_preset`): the
@@ -254,7 +249,7 @@ is refused.
 | --- | --- | --- | --- |
 | `model_endpoint` | `api.openai.com` | the gateway's Python | The LLM endpoint: change `host` to your `KHAI_LLM_BASE_URL` host. |
 | `nvidia_model_endpoint` | `inference-api.nvidia.com` | the gateway's Python | The NVIDIA inference endpoint. |
-| `vlm_endpoint` (commented out) | the gap analysis' own VLM endpoint, e.g. `10.0.0.5:8000` (`allowed_ips` `10.0.0.5/32`) | the gateway's Python | Its check of a VLM a plan chooses there; uncomment it and set it to your `KHAI_VLM_BASE_URL` ([Gap analysis VLM](#gap-analysis-vlm)). |
+| `vlm_endpoint` (commented out) | the gap analysis' own VLM endpoint, e.g. `10.0.0.5:8000` (`allowed_ips` `10.0.0.5/32`) | the gateway's Python | Plan inference; uncomment it and set it to your `KHAI_DEFT_BASE_URL` ([Harness and DEFT inference](#harness-and-deft-inference)). |
 | `model_sources` | NGC: `api.ngc.nvidia.com`, `authn.nvidia.com`, `files.ngc.nvidia.com`, `xfiles.ngc.nvidia.com`; Hugging Face: `huggingface.co`, `cdn-lfs.huggingface.co`, `cdn-lfs-us-1.hf.co`, `cas-bridge.xethub.hf.co`, `us.aws.cdn.hf.co` | the gateway's Python | The teacher's files. Downloads follow redirects to these file hosts, so a host Hugging Face or NGC moves to must be added. |
 | `s3_endpoint` | `10.86.83.44:8333` (`allowed_ips` `10.86.83.44/32`) | the gateway's Python | One S3-compatible endpoint. Set it to yours (OpenShell refuses private addresses that `allowed_ips` does not cover), or remove it. |
 | `allow_google_com_443` | `google.com`, `www.google.com` | `curl`, `wget` | Connectivity tests from a shell in the sandbox; remove it for real use. |
@@ -358,7 +353,7 @@ The gateway and worker APIs are unauthenticated, so use this arrangement with tr
 
 ```sh
 systemctl --user status khai-gateway.service
-systemctl --user restart khai-gateway.service      # reread this checkout's .env
+systemctl --user restart khai-gateway.service      # apply saved system settings
 journalctl --user -u khai-gateway.service -f
 ```
 
@@ -421,13 +416,15 @@ folder's `site.json` and add the endpoint with `khai storage endpoint add`
 
 ### What onboarding asks and does
 
-`.env.example` sets both model token limits (`KHAI_LLM_MAX_CONTEXT_TOKENS=128000`,
-`KHAI_LLM_MAX_OUTPUT_TOKENS=1024`) and onboarding writes them into `.env`; at startup the gateway
+`.env.example` sets both model token limits (`KHAI_LLM_MAX_CONTEXT_TOKENS=1000000`,
+`KHAI_LLM_MAX_OUTPUT_TOKENS=4096`) and onboarding writes them into `.env`; at startup the gateway
 lowers either to what the endpoint reports for the model. Endpoints that report no limits, such as
 standard OpenAI-compatible ones, use them as they are, so check them against your model (see
 [model token limits](#model-token-limits)).
 
-`./onboarding.sh` is interactive. Choose host, OpenShell or Docker and whether to install a local GPU worker. Onboarding writes your answers to `.env`, starts the gateway and offers to install the `khai` command in `~/.local/bin`. Host mode always installs the gateway runtime in `.venv`. The other modes build the gateway image. It asks for `KHAI_LLM_API_KEY` (hidden), `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL`, the gap analysis' own VLM endpoint (optional: `KHAI_VLM_BASE_URL`, then `KHAI_VLM_MODEL` and `KHAI_VLM_API_KEY`, hidden and empty for an endpoint that needs none; [Gap analysis VLM](#gap-analysis-vlm)), `NGC_API_KEY` and `HF_TOKEN` (hidden, optional; [Model sources](#model-sources)), `KHAI_GATEWAY_PORT` (8650), `KHAI_WORKER_LISTENER_ADDRESS` (0.0.0.0), `KHAI_WORKER_LISTENER_PORT` (2333), `KHAI_WORK_DIR` (`$HOME/.khai/working_directory`) and, for OpenShell, `KHAI_SANDBOX_NAME` (khai-sandbox) and `KHAI_SANDBOX_POLICY_FILE` (deploy/openshell/policy.yaml). Running it again offers the current `.env` values as defaults and saves the previous file as `.env.backup-<timestamp>`.
+Run `./onboarding.sh` to choose host (the default), Docker, or OpenShell, the shared working directory, and whether to install a local worker (the default). Settings asks for the harness endpoint, model and key. On a fresh setup, press Enter to use `https://inference-api.nvidia.com/v1/` and `azure/openai/gpt-6-astra`. The key may be empty. Onboarding does not ask for the plan supervisor profile: it starts with the harness endpoint, model and key, and `/model` → `deft vlm` changes it later. Nor does it ask for the NGC API key or Hugging Face token: set them with `/ngc_api` and `/hugging_face` in the CLI. The gateway and worker listener initially use ports 8650 and 2333. Change them later with `/system`. OpenShell also asks for the sandbox name and policy file.
+
+On repeat runs, saved settings appear in brackets. Press Enter to keep the current value. Model endpoints and names reflect changes made with `/model`. Credential prompts keep API keys and tokens hidden. Press Enter to keep a credential for the same endpoint.
 
 For OpenShell, onboarding then checks that the OpenShell gateway lets sandboxes mount host folders (its config, named by `OPENSHELL_GATEWAY_CONFIG` in `~/.config/openshell/gateway.env`, sets `allow_driver_config` and `enable_bind_mounts`). When it does not, onboarding says that OpenShell calls host bind mounts an unsafe operator override (every sandbox of that OpenShell gateway may then mount host folders) and asks; on yes it writes `~/.config/openshell/gateway.toml` as in [Gear-session Jobs under OpenShell](#gear-session-jobs-under-openshell), names it in `gateway.env` and restarts the OpenShell gateway. It never edits a config file that already exists: it stops and tells you which settings to add. On no, it stops before building the image.
 
@@ -446,7 +443,7 @@ Each step is a script in `scripts/` that reads `.env` and can be run on its own:
 | `scripts/install_openshell.sh` | Install OpenShell 0.1.6, pinned by the SHA-256 of its installer (see "GPU smoke test in an OpenShell sandbox"). |
 | `scripts/host.sh` | Install or restart the gateway in the current user’s systemd manager using this checkout’s runtime and settings. |
 | `scripts/build_image.sh` | Build `khai-gateway:v1.0` from the `khai/` folder, downloading and bundling a pinned CPU embedding model. `--rag-model-directory` supplies a local model instead; `--without-rag` omits local RAG. OpenShell and Docker use the same image. The image's user, `sandbox`, gets your uid (`SANDBOX_UID`; root builds uid 1000), so build it as the account that runs the gateway: `scripts/sandbox.sh` and `scripts/container.sh` refuse an image built for another uid ([Working folder](#working-folder)). |
-| `scripts/sandbox.sh create\|start\|stop\|status\|logs\|delete` | OpenShell: create the sandbox with every gateway setting as `--env`, forward `127.0.0.1:KHAI_GATEWAY_PORT` and `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` into it. Inside, the listener binds `0.0.0.0`, because a host address does not exist there. `create` prepares `KHAI_WORK_DIR` and mounts it read-write at its own path, then the `KHAI_SANDBOX_MOUNTS` folders; the sandbox gets a temporary copy of the policy file with the working folder added to `filesystem_policy.read_write` (unless listed) and `process.run_as_group` set to your group. `create` replaces an existing sandbox and its database. The gateway's output also goes to a log per start ([When the gateway does not start](#when-the-gateway-does-not-start)); `logs` follows the newest. |
+| `scripts/sandbox.sh create\|start\|stop\|status\|logs\|delete` | OpenShell: create the sandbox with bootstrap settings and the mounted gateway workspace, forward `127.0.0.1:KHAI_GATEWAY_PORT` and `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` into it. Inside, the listener binds `0.0.0.0`, because a host address does not exist there. `create` prepares `KHAI_WORK_DIR` and mounts it read-write at its own path, then the `KHAI_SANDBOX_MOUNTS` folders; the sandbox gets a temporary copy of the policy file with the working folder added to `filesystem_policy.read_write` (unless listed) and `process.run_as_group` set to your group. `create` replaces an existing sandbox and its database. The gateway's output also goes to a log per start ([When the gateway does not start](#when-the-gateway-does-not-start)); `logs` follows the newest. |
 | `scripts/container.sh run\|start\|stop\|status\|logs\|delete` | Docker: run the container on the host network with the gateway settings in a private `--env-file` that is removed after start. `run` prepares `KHAI_WORK_DIR` and bind-mounts it read-write at its own path, with `--group-add` of your group, and gives an existing state volume's files to the image's user. `run` replaces an existing container and its database; `logs` follows the gateway output, which also goes to a log per start ([When the gateway does not start](#when-the-gateway-does-not-start)). |
 | `scripts/install_cli.sh [--pip]` | Install the CLI into `.venv`: with uv when it is installed (`uv sync --locked --inexact --extra apps`: the versions locked in `uv.lock`; `--inexact` keeps extra packages such as test tools), otherwise, or with `--pip`, with Python 3.10 or later and pip (`python3`, or the interpreter named by `PYTHON`, creates `.venv` when there is none; `pip install -e '.[apps]'` resolves the version ranges in `pyproject.toml`, not `uv.lock`). Then write the `khai` command into `$XDG_BIN_HOME`, else `~/.local/bin`: it runs `.venv/bin/khai` with `KHAI_ENV_FILE` set to this checkout's `.env` (unless already set), so the CLI finds the gateway from any folder. A `khai` there that the script did not write is left alone; delete the command to uninstall it. |
 | `scripts/rerun_gpu_smoke.sh [all\|worker\|gateway\|test]` | Redeploy `khai-worker-<username>.service` on this machine from this checkout's `khai/integrations/compute/scripts/` (`setup_worker.sh`, passwordless sudo), rebuild and recreate the gateway the way `KHAI_DEPLOY_MODE` deploys it (plain Docker preserves its named state volume; configure OpenShell persistence separately), then run `khai smoke-test gpu`. S3 settings come from `KHAI_SMOKE_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` or are asked for; `KHAI_WORKER_ROOT` (default `$HOME/khai-worker`) and `KHAI_WORKER_HOST` (default `127.0.0.1`) locate the worker. |
@@ -488,7 +485,7 @@ OpenShell keeps none of the gateway's output itself: `openshell logs <sandbox na
 
 ```sh
 container=$(docker ps --filter ancestor=khai-gateway:v1.0 --filter name=khai-sandbox --format '{{.ID}}')
-envfile=$(mktemp)   # holds the model key; removed below
+envfile=$(mktemp)   # gateway settings and the mounted inference credential file reference
 bash -c 'source scripts/lib/common.sh; load_settings
          SETTINGS[KHAI_WORKER_LISTENER_ADDRESS]=0.0.0.0; write_gateway_env_file "$1"' _ "$envfile"
 docker exec --env-file "$envfile" -w /sandbox "$container" timeout 30 uv run --no-sync khai gateway serve
@@ -521,12 +518,12 @@ Without `KHAI_WORK_DIR` the gateway has no khai-cv tools, gear sessions or GPU s
 
 ### Model sources
 
-When a plan's gear stage starts, the harness downloads the teacher's files into the `models/` store: the built-in PAS model's weights from Hugging Face (`hf://google/siglip2-…`, public repositories) and its starting checkpoint, Google's `model.safetensors` from the same Hugging Face repository (`hf://google/siglip2-so400m-patch16-256@main`). The gateway reads the keys from `NGC_API_KEY` and `HF_TOKEN` in its `.env`; `site.json` holds neither. Onboarding asks for both, and both are optional:
+When a plan's gear stage starts, the harness downloads the teacher's files into the `models/` store: the built-in PAS model's weights from Hugging Face (`hf://google/siglip2-…`, public repositories) and its starting checkpoint, Google's `model.safetensors` from the same Hugging Face repository (`hf://google/siglip2-so400m-patch16-256@main`). The gateway reads the keys from `NGC_API_KEY` and `HF_TOKEN` in its workspace configuration; `site.json` holds neither. Onboarding asks for neither: set them with `/ngc_api` and `/hugging_face` in the CLI. Both are optional:
 
 - `NGC_API_KEY`: the NGC API answers 401 without a key, public models included, so every `ngc://` download needs one. Without it the download fails before any request is made.
 - `HF_TOKEN`: public repositories download without one. Without it the Hub refuses a gated or private repository (and answers a repository that does not exist the same way).
 
-Either way the plan's gear session fails with `source_key_missing` and a message that names the variable, for example `Downloading ngc://nvidia/tao/siglip_v2:trainable_v2.0 needs an NGC API key, and NGC_API_KEY is not set: set it in the gateway's .env and recreate the gateway`. A key the source refuses is `source_auth`. To add a key later, run `scripts/configure_env.sh openshell|docker` again (Enter keeps every other value) or edit `.env`, then recreate the gateway: `scripts/sandbox.sh create` (which replaces the sandbox and its database) or `scripts/container.sh run` (which keeps the state volume). A `site.json` from an earlier onboarding names `NGC_API_KEY` under `stores.sources.ngc.api_key_env`: that entry is no longer read and may stay. One that names another variable there or under `stores.sources.hf.token_env` is refused (`invalid_config`): put the key in `NGC_API_KEY` or `HF_TOKEN` and remove the entry. Under OpenShell the keys reach the sandbox as `--env` settings, so code in the sandbox can read them.
+When a source requires a missing credential, the gateway points to `/hugging_face` or `/ngc_api`. Public Hugging Face models support anonymous downloads. Validated replacements apply to subsequent requests.
 
 ## Development
 
@@ -553,85 +550,72 @@ Requires the `apps` extra (already in the development install above). From the `
 
 ```sh
 cp .env.example .env     # fill in model/key and manual limits when metadata lacks them; .env is git-ignored
-khai gateway serve &     # 127.0.0.1:8650, database ~/.khai/khai.db, reads ./.env (client commands read only KHAI_GATEWAY_HOST/PORT from it)
+khai gateway serve &     # 127.0.0.1:8650, database ~/.khai/khai.db, imports missing settings into the workspace config.yaml
 khai session new         # prints the session ID, then opens an interactive chat (/help, /history; /exit or Ctrl-D leaves)
 khai session list
 khai session resume <id-or-prefix>   # shows history, then continues the chat
 khai session new --no-chat           # create only
 ```
 
-The chat model also verifies the Astra gap analysis' failures, unless onboarding set the gap analysis a VLM endpoint of its own; a plan can ask either: see [Gap analysis VLM](#gap-analysis-vlm).
+Once the gateway is running, open its interactive API docs in your browser. The default address is
+[Swagger UI](http://127.0.0.1:8650/docs). You can also use [ReDoc](http://127.0.0.1:8650/redoc)
+or download the [OpenAPI schema](http://127.0.0.1:8650/openapi.json).
 
-The model key is read from `KHAI_LLM_API_KEY` (or the variable named by `KHAI_LLM_API_KEY_ENV`); `OPENAI_API_KEY` is no longer read, and `gateway serve` warns when only that one is set. Without `KHAI_LLM_MODEL` the gateway still manages sessions, and chat reports `chat_not_configured`. The CLI chats over server-sent events (`POST /v1/sessions/{id}/chat/stream`); `POST /v1/sessions/{id}/chat` is the plain REST equivalent. Every turn is saved to the session's SQLite records. Required with `KHAI_LLM_MODEL`: `KHAI_LLM_BASE_URL` (Intake's base prompt is in its code, `INTAKE_BASE_PROMPT` in `harness/agents/intake.py`; `KHAI_CHAT_SYSTEM_PROMPT` is retired); token limits can be supplied manually or discovered at startup as described below. The gateway agent is Intake, fixed in its code (`INTAKE_AGENT`; `KHAI_GATEWAY_AGENT_NAME` and `KHAI_GATEWAY_AGENT_VERSION` are retired). Other settings: `KHAI_DATABASE_PATH`, `KHAI_WORKSPACE_ID`, `KHAI_GATEWAY_HOST` (loopback only), `KHAI_GATEWAY_PORT`, `KHAI_ENV_FILE`, `KHAI_CHAT_WATCH_SECONDS` (how often the open chat shows plan updates and refreshes the live status of the session's running plans, kept above the prompt on a terminal, default 3; 0 turns both off; read by the CLI from the shell environment, not from `.env`), and the `KHAI_LLM_*`, `KHAI_VLM_*` and `KHAI_CHAT_*` variables listed in `.env.example`. There is no authentication and one placeholder user (`dummy-user`); see the REST API and limitations in the [component map](docs/apps/components.md).
+The plan supervisor and all gear agents use the DEFT model. See [Harness and DEFT inference](#harness-and-deft-inference).
 
-## Gap analysis VLM
+### Gateway configuration
 
-The Astra gap analysis (`gap_analysis.astra_attribute`) asks a VLM to verify the failures it finds: an
-OpenAI-compatible endpoint that answers the Responses API (`<base URL>/responses`) with images. The
-gateway knows up to two such endpoints, each with its own key, and a plan's gap analysis asks one of
-them:
+At startup the gateway reads `.env` (or `KHAI_ENV_FILE`) and imports missing settings into
+`KHAI_WORK_DIR/config.yaml`. An existing YAML value wins, including an empty credential.
+The gateway imports a newly supplied user field on a later startup if it has never been saved.
+A gateway started directly with `khai gateway serve` can also start without a model. Open `khai session new` to configure one.
+Host, Docker, and OpenShell use the same persistent working directory. Onboarding controls the deployment mode,
+working directory, and mounts. Run the launcher scripts from the checkout's `khai/` directory.
 
-| Endpoint | Settings in `.env` | Asked |
+| CLI command | What it changes | When it applies |
 | --- | --- | --- |
-| The gap analysis' own VLM (optional; onboarding asks) | `KHAI_VLM_BASE_URL`, `KHAI_VLM_MODEL`, `KHAI_VLM_API_KEY` (may be empty), `KHAI_VLM_ALLOW_HTTP` | by default, when set |
-| The chat model's | `KHAI_LLM_BASE_URL`, `KHAI_LLM_MODEL`, `KHAI_LLM_API_KEY` | by default without the first; a plan can always choose it |
+| `/model` → `khai llm` | Intake and CV endpoint, model and optional key | After a successful Chat Completions check |
+| `/model` → `deft vlm` | Plan supervisor, gear decisions, and Astra endpoint, model and optional key | After successful Responses image and function-call checks |
+| `/hugging_face`, `/ngc_api` | Model-source credentials | After validation. An empty value clears the credential immediately. |
+| `/system` | Token ceilings, inference timeout, gateway port, worker address and port, telemetry enablement and queue capacity | After the gateway restarts. The CLI shows the command for the deployment mode. |
 
-Onboarding asks for the gap analysis' own endpoint after the chat model: its base URL (empty: none,
-the gap analysis asks the chat model's endpoint; when one is set, `none` removes it), for a plain
-`http://` URL a yes to send the images and the key unencrypted (it sets `KHAI_VLM_ALLOW_HTTP=true`), the
-model there, and whether the endpoint needs a key. One that needs none, such as a vLLM server started
-without `--api-key`, keeps `KHAI_VLM_API_KEY` empty and is asked without an `Authorization` header. The
-settings take effect when the gateway is recreated; they need `KHAI_LLM_MODEL` (plans are made in the
-chat), the URL and the model go together, and a plain `http://` URL without
-`KHAI_VLM_ALLOW_HTTP=true` stops the gateway at startup.
+The API exposes `GET /v1/config` and `PUT /v1/config/{group}`. Groups are `khai`, `deft`, `hugging_face`, `ngc_api`, and `system`. The two model groups take `base_url`, `model`, and `api_key`; registry groups take `api_key`. System updates take the names shown by `/system`. A failed probe preserves the saved profile. The read API returns only whether each credential is configured.
 
-The plan proposal names the VLM its gap analysis asks: the model, its endpoint and whose choice it is
-(`summary.methods.gap_analysis.vlm`: `{model, base_url, source}`; `gateway` for the default above,
-`request` for yours). In the chat you can keep it, or ask Intake for another model, another endpoint or
-both: they go in the request as
-`methods: {gap_analysis: {name: astra_attribute, params: {base_url: <url>, model: <model id>}}}` and the
-plan is proposed again.
+The eight user settings live under `userconfig`. Secrets are stored in the owner-readable configuration file
+in the working directory. The gateway retains credentials for previously approved DEFT endpoints in a private
+file there so their plans can resume. Protect access to this directory on hosts shared with GPU workers.
+System settings live under `systemconfig`. The loopback gateway serves configuration requests even before chat is configured.
 
-- **The key follows the endpoint.** The planner fills the method's `api_key_env` with the key variable
-  of the endpoint `base_url` names (`KHAI_VLM_API_KEY` or `KHAI_LLM_API_KEY`), and an endpoint named
-  without a model asks that endpoint's own (`KHAI_VLM_MODEL` or `KHAI_LLM_MODEL`); a model named without
-  an endpoint is asked at the default one. A request whose `api_key_env` names another endpoint's key
-  is refused (`invalid_task`). Keys never pass through the chat: Intake leaves out a key you type and
-  tells you to run onboarding again.
-- **Any other endpoint is refused** before anything is sent to it: the VLM check fails with an unknown
-  inference endpoint, and the CV agent lists the gateway's endpoints (each with its model) and asks you
-  to choose one of them, or to run onboarding again to set the new one and its key.
-- **The check.** Before the plan is proposed, the gateway checks the model you chose at its endpoint,
-  with that endpoint's key (none for an empty `KHAI_VLM_API_KEY`): the endpoint's model list
-  (`GET <base URL>/models`) has it, and it answers one small request shaped like the gap analysis' own
-  (a text and a 32x32 image to `<base URL>/responses`, at most 16 output tokens). A model the endpoint
-  does not list (the CV agent is told the close matches), a request the model refuses or a key the
-  endpoint refuses stops the proposal with the reason; a model that passed at an endpoint is not checked
-  there again for 10 minutes. The default VLM, which you did not choose, is not checked.
+## Harness and DEFT inference
 
-A plan's `status` names the VLM model and endpoint too, and its record (`plan.json`) keeps the method's
-complete params (model, base URL and key variable, never a key) and both gateway endpoints. Its Jobs get
-the key of the endpoint they ask from the gateway when they start on the worker, through the worker
-channel and only into that Job's environment; for an endpoint whose key is empty they get none. The
-gateway sends each key only to its own base URL: a Job that would send one elsewhere is refused before
-it is submitted (`credential_endpoint_mismatch`). Limitation: until the data-services image is rebuilt
-with the updated Astra client, the pinned image's client still requires a key, so its analysis of an
-endpoint whose key is empty stops at the first VLM call (`KHAI_VLM_API_KEY is not set`), and it sends
-its images without the `detail` field the API reference requires, which some servers refuse with HTTP
-400 (a vLLM build does).
+| Role | Model and endpoint | Runtime credential | API |
+| --- | --- | --- | --- |
+| Intake, CV agent and chat feedback | `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL` | `KHAI_LLM_API_KEY`, or the variable named by `KHAI_LLM_API_KEY_ENV` | Chat Completions |
+| Plan supervisor and the shared executor for all gear decisions | `KHAI_DEFT_MODEL`, `KHAI_DEFT_BASE_URL` | `KHAI_DEFT_API_KEY` (optional on a keyless endpoint) | Responses, including function tools for the supervisor |
+| Astra attribute gap analysis | Same DEFT model and endpoint | Same DEFT credential | Responses with images |
 
-Under OpenShell the gateway checks the VLM from inside the sandbox, so the policy must allow the gap
-analysis' own endpoint: uncomment the `vlm_endpoint` rule in
-[khai/deploy/openshell/policy.yaml](khai/deploy/openshell/policy.yaml) and set its `host` and `port` (a
-private address also needs its `/32` in `allowed_ips`); network rules change live
-(`openshell policy set`). The gap analysis itself runs on the worker, which needs no rule.
+The two profiles can use different servers or different models and credentials on one server. Set both
+DEFT settings to enable autonomous plan execution. A harness-only configuration supports chat.
+Both profiles accept HTTP or HTTPS. Under OpenShell, allow the endpoint in
+the gateway's network policy. Workers running Astra must also be able to reach that endpoint.
 
-The model must accept images through the Responses API: `azure/openai/gpt-6-astra` on
-`https://inference-api.nvidia.com/v1` does, and not every model an endpoint lists does. The check above
-catches a model you choose, and for the default VLM Astra's first call runs alone, so a model that
-refuses it stops the analysis before the others. A reasoning model spends the method's
-`max_output_tokens` (1024) on its reasoning too, and an answer cut short counts as undecided: raise it
-with the model (`params: {model: ..., max_output_tokens: ...}`).
+Gear decisions such as `iteration_settings`, `routing` and `next_branch` use the supervisor's profile
+even when the plan uses deterministic gap analysis. Decisions configured for `policy` use their coded
+recommendations. Before approval, the proposal shows the configured model for the plan supervisor
+and all LLM-backed gear steps. When Astra verification is enabled, it also shows Astra's endpoint. Changing either profile
+is an operator setting. A proposal with a conflicting Astra model, URL or credential reference is refused.
+An approved plan continues to dispatch Astra jobs against its saved DEFT endpoint.
+
+Supply the keys to the gateway process or enter them at the hidden onboarding prompts. On Linux,
+onboarding stages entered credentials for the first gateway startup. The gateway migrates these
+values into its private workspace configuration. Later changes use the CLI configuration commands.
+Drafts use the current DEFT endpoint and model. A change before approval requires a fresh proposal.
+Approved plans retain their original inference endpoint and model.
+
+For an agent decision, compare the `requested_model` and `effective_model` fields in its decision
+provenance. The latter is present when the endpoint reports the served model. `answered_by: default`
+records a fallback. Model Gear also uses this executor for agent-backed decisions such as student selection.
+The HPO gear currently proposes trials deterministically. Astra runs in the worker's `analyze` operation.
 
 Astra is a gap analysis for person attribute search (PAS) data: its queries ask for attributes, and its images have them. It is the siglip2-pas model's own gap analysis: its catalog entry (`khai/core/cv/config/models/siglip2_pas/catalog.yaml`) declares `methods: {gap_analysis: astra_attribute}`, so a plan on that teacher uses it without being asked (a request's `methods` can still choose another). What it reads:
 
@@ -641,17 +625,18 @@ Astra is a gap analysis for person attribute search (PAS) data: its queries ask 
 
 ## Model token limits
 
-`KHAI_LLM_MAX_CONTEXT_TOKENS` and `KHAI_LLM_MAX_OUTPUT_TOKENS` are the ceilings of every model
-request. `.env.example` sets them to 128000 and 1024, and onboarding writes them into `.env` (a
-value already in `.env` is kept). At every startup the gateway asks the endpoint for the model's
-limits and uses, for each, the smaller of the configured and the reported value; a limit the
-endpoint does not report stays as configured. Raise a value to use more of a larger model.
-Comment one out to require the endpoint's value: startup then stops if the endpoint does not
-report it (rerunning onboarding writes the template's value back). An explicit blank, zero,
-negative or non-integer value is an error.
+The harness, plan supervisor, and gear agents share the gateway settings
+`KHAI_LLM_MAX_CONTEXT_TOKENS` (1,000,000), `KHAI_LLM_MAX_OUTPUT_TOKENS` (4,096), and
+`KHAI_LLM_TIMEOUT_SECONDS` (240 seconds per call). Onboarding writes these defaults into
+`.env` and preserves values already set there. The first gateway start imports them into
+`systemconfig`, filling in the default for a ceiling that `.env` omits, so every ceiling always has a
+value; later `.env` edits are ignored, and `/system` changes them for the next restart. At startup
+the gateway compares each token ceiling with the harness endpoint's reported limit and uses the
+smaller value. If the endpoint omits a limit, the configured ceiling applies. Each token ceiling
+must be a positive integer.
 
 Discovery reads `GET <KHAI_LLM_BASE_URL>/models`, matches the exact `KHAI_LLM_MODEL` ID,
-and uses the configured API-key variable, timeout, response-size bound and HTTP opt-in.
+and uses the harness API key (none for anonymous inference), timeout and response-size bound.
 It needs credentials at startup. Supported metadata inside the matching `data` entry:
 
 | Catalog format | Context limit | Output limit |

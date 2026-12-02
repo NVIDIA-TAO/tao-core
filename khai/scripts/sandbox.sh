@@ -29,7 +29,6 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-SANDBOX_LISTENER_ADDRESS=0.0.0.0
 
 usage() {
   info "Usage: $0 create|start|stop|status|delete"
@@ -99,12 +98,24 @@ forward_port() {
 
 start_forwards() {
   forward_port "127.0.0.1:$GATEWAY_PORT"
-  forward_port "$LISTENER_ADDRESS:$LISTENER_PORT"
+  if [[ $LISTENER_ADDRESS == *:* ]]; then
+    forward_port "[$LISTENER_ADDRESS]:$LISTENER_PORT"
+  else
+    forward_port "$LISTENER_ADDRESS:$LISTENER_PORT"
+  fi
 }
 
 stop_forwards() {
-  local port
-  for port in "$GATEWAY_PORT" "$LISTENER_PORT"; do
+  local port active=$WORK_DIR/.gateway-address.env
+  local ports=("$GATEWAY_PORT" "$LISTENER_PORT")
+  if [ -n "$WORK_DIR" ] && [ -r "$active" ]; then
+    local -A previous=()
+    read_env_file "$active" previous
+    for port in "${previous[KHAI_GATEWAY_PORT]:-}" "${previous[KHAI_WORKER_LISTENER_PORT]:-}"; do
+      [[ $port =~ ^[0-9]{1,5}$ ]] && ports+=("$port")
+    done
+  fi
+  for port in "${ports[@]}"; do
     openshell forward stop "$port" "$SANDBOX_NAME" >/dev/null 2>&1 || true
   done
 }
@@ -123,6 +134,10 @@ mount_args() {
     mounts="{\"type\":\"bind\",\"source\":\"$WORK_DIR\",\"target\":\"$WORK_DIR\",\"read_only\":false}"
   fi
   IFS=, read -r -a entries <<<"${SETTINGS[KHAI_SANDBOX_MOUNTS]:-}"
+  if [ -n "${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]:-}" ] && [ -z "$WORK_DIR" ]; then
+    [ -r "${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]}" ] || fail "inference credentials unavailable; supply them again before starting"
+    entries+=("${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]}:ro")
+  fi
   for entry in "${entries[@]}"; do
     [ -n "$entry" ] || continue
     path=${entry%:ro}
@@ -155,14 +170,14 @@ cmd_create() {
     render_policy "$POLICY_FILE" "$RENDERED_POLICY" "$WORK_DIR" "$(id -g)"
     policy=$RENDERED_POLICY
   fi
+  prepare_gateway_credentials
+  gateway_env_args env_arguments
+  mount_args mount_arguments
+  gateway_args gateway_arguments
   if sandbox_exists; then
     info "Replacing the existing sandbox $SANDBOX_NAME (its database is lost)."
     delete_sandbox
   fi
-  SETTINGS[KHAI_WORKER_LISTENER_ADDRESS]=$SANDBOX_LISTENER_ADDRESS
-  gateway_env_args env_arguments
-  mount_args mount_arguments
-  gateway_args gateway_arguments
   STARTED=$(utc_now)
   openshell sandbox create \
     --name "$SANDBOX_NAME" \
@@ -178,9 +193,9 @@ cmd_create() {
 
 cmd_start() {
   STARTED=$(utc_now)
-  openshell sandbox start "$SANDBOX_NAME"
-  # `sandbox start` does not restore the forwards; the gateway restarts as the main process.
   stop_forwards
+  openshell sandbox start "$SANDBOX_NAME"
+  # The sandbox starts the gateway again; restore its forwards with the saved ports.
   start_forwards
   wait_for_gateway "$GATEWAY_PORT" gateway_exited report_gateway
 }

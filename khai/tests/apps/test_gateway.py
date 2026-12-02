@@ -59,6 +59,22 @@ class GatewayTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(sorted(seen), sorted([first, second, third]))
         self.assertEqual(len(seen), 3)
 
+    def test_gateway_root_opens_docs_for_the_served_api(self):
+        ui = self.client.get("/")
+        self.assertEqual((ui.status_code, ui.url.path), (200, "/docs"))
+        self.assertIn("/openapi.json", ui.text)
+        redoc = self.client.get("/redoc")
+        self.assertEqual(redoc.status_code, 200)
+        self.assertIn("/openapi.json", redoc.text)
+
+        schema = self.client.get("/openapi.json").json()
+        self.assertEqual(schema["info"]["version"], str(self.client.get("/v1/user").json()["api_version"]))
+        paths = schema["paths"]
+        self.assertNotIn("/", paths)
+        self.assertIn("post", paths["/v1/sessions"])
+        for endpoint in ("/v1/sessions/{session_id}/chat/stream", "/v1/smoke-tests/gpu"):
+            self.assertEqual(set(paths[endpoint]["post"]["responses"]["200"]["content"]), {"text/event-stream"})
+
     def test_list_rejects_out_of_range_limit(self):
         for limit in (0, 201):
             with self.subTest(limit=limit):

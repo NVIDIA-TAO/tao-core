@@ -699,6 +699,7 @@ def test_gateway_construction_failure_closes_rag_resources(tmp_path):
         main(
             ["gateway", "serve"],
             environment={
+                "HOME": str(tmp_path),
                 "KHAI_ENV_FILE": str(tmp_path / "missing.env"),
             },
             stderr=io.StringIO(),
