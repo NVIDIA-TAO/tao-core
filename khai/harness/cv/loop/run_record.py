@@ -26,11 +26,12 @@ IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets 
 PAUSE_AFTER = 2  # attempts without a clear improvement
 TOP_CAUSES = 5  # causes listed in the report and turned into next steps
 FIRST_SCREEN_ACTIONS = 3
-TUNING, POOL, TEST = "tuning", "pool", "test"
+TUNING, POOL, TEST, TRAINING = "tuning", "pool", "test", "training"
 ROLES = {  # dataset role -> its data role and what KHAI may do with it
     "proxy": {"role": TUNING, "may_train": False, "may_choose": True},
     "mining_pool": {"role": POOL, "may_train": True, "may_choose": False},
     "benchmark": {"role": TEST, "may_train": False, "may_choose": False},
+    "training": {"role": TRAINING, "may_train": True, "may_choose": False},
 }
 PLANNING_MODEL_COUNTED = (
     "llm.call events tagged with the plan: the plan supervisor, the gear agent and Intake's turns about the "
@@ -44,6 +45,10 @@ SENT_BY_METHOD = {
     ): "tuning-set images and attribute claims, to its VLM endpoint (verification)",
 }
 TEST_NOT_SCORED = "not scored (a plan does not score the sealed benchmark yet)"
+START = "start"  # the delivered checkpoint is the one the attempt started from
+KEEP_BEST_RULE = "keep a round only when it beats the best tuning-set score so far"
+KEEP_TRAINED_RULE = "keep the trained checkpoint as it is (the workflow judges no candidate)"
+NOTHING_TRAINED_RULE = "the workflow trains nothing: the end score is the start checkpoint's"
 
 # How each stop case is decided (``stop_case``) and what it says.
 STOP_RULES = {
@@ -52,6 +57,7 @@ STOP_RULES = {
     "budget": "stop when the GPU-hours are used",
     "user_stop": "stop when the user asks",
     "worker_failed": "stop when the worker fails its check before a gear runs",
+    "completed": "stop when the workflow's steps have run (it judges no candidate)",
     "running": "the plan is still running",
 }
 
@@ -60,6 +66,7 @@ VOCABULARY = {
         TUNING: "scored every round to choose what to try and which round is best; never trained on",
         POOL: "where KHAI searches for new training images",
         TEST: "scores the final result once, at the end; never trained on, never used to choose",
+        TRAINING: "the user's own training set: trained on as it is, never used to choose",
     },
     "group_map": "mean average precision over measured query IDs supplied for the group",
     "gain_over_failed": "the group's mAP change minus the change over measured mining seed queries",
@@ -87,7 +94,8 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     (the request's datasets by role), ``kpi`` (``metric``, ``target``, ``direction``, judged ``value``,
     ``met``), ``budget`` (``gpu_hours``, ``gpu_hours_used``, ``max_teachers``, ``teachers_used``),
     ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``), ``delivered``
-    (the model card, or None while the plan runs), ``planning_model`` (its ``calls`` and tokens tagged
+    (the model card, or None while the plan runs), ``unjudged`` (the workflow judges no candidate: it
+    keeps what it trained, ``Workflow.profile``), ``planning_model`` (its ``calls`` and tokens tagged
     with the plan, or None when the telemetry cannot total them), ``progress`` (the running stage's,
     or None) and ``wall_seconds`` (since the plan started, or None).
     """
@@ -101,9 +109,13 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     base, unexplained = _failure_base(rounds)
     kpi, budget = plan["kpi"], plan["budget"]
     case = stop_case(plan["status"], kpi["met"], budget)
-    delivered_round = _delivered_round(rounds, plan.get("delivered"))
+    unjudged = bool(plan.get("unjudged"))
+    delivered_round = _delivered_round(rounds, plan.get("delivered"), unjudged)
     start = _metric(rounds[0]["effect"]["metric_before"], kpi["metric"]) if rounds else None
     end = kpi.get("value")
+    if start is None and delivered_round == START:  # the end score is the start checkpoint's own
+        start = end
+    rule = KEEP_BEST_RULE if not unjudged else KEEP_TRAINED_RULE if rounds else NOTHING_TRAINED_RULE
     record = {
         "header": {
             "schema_version": SCHEMA_VERSION,
@@ -144,7 +156,11 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
                 "left": budget["gpu_hours"] - budget["gpu_hours_used"],
             },
         },
-        "final": _final(plan.get("delivered"), delivered_round, start, end, kpi["metric"]),
+        "final": _final(
+            plan.get("delivered"),
+            {"delivered": delivered_round, "selection_rule": rule},
+            {"metric": kpi["metric"], "start": start, "end": end},
+        ),
         "failure_base": base,
         "root_causes": causes,
         "unexplained_share": unexplained,
@@ -193,6 +209,8 @@ def stop_case(status: str, met: bool, budget: Mapping[str, Any]) -> str:
     ``STOP_RULES``."""
     if status == "candidate_found" and met:
         return "target_met"
+    if status == "completed":
+        return "completed"
     if status == "stopped":
         return "user_stop"
     if status == "failed":
@@ -485,14 +503,17 @@ def _hours(record: Mapping[str, Any]) -> float | None:
     return seconds / 3600 if seconds is not None else None
 
 
-def _delivered_round(rounds: Sequence[Mapping[str, Any]], card: Mapping[str, Any] | None) -> str | None:
-    """The round whose checkpoint is delivered: the last kept round of the delivered attempt, else its
-    starting checkpoint (``start``); None while the plan runs."""
+def _delivered_round(
+    rounds: Sequence[Mapping[str, Any]], card: Mapping[str, Any] | None, unjudged: bool
+) -> str | None:
+    """The round whose checkpoint is delivered: the last kept round of the delivered attempt (its last
+    round when the workflow judges no candidate: ``unjudged``, it keeps what it trained), else its
+    starting checkpoint (``START``); None while the plan runs."""
     if card is None or card.get("from") is None:
         return None
     attempt = card["from"]["attempt"]
-    kept = [r["key"] for r in rounds if r["attempt"] == attempt and r["effect"].get("kept")]
-    return kept[-1] if kept else "start"
+    kept = [r["key"] for r in rounds if r["attempt"] == attempt and (unjudged or r["effect"].get("kept"))]
+    return kept[-1] if kept else START
 
 
 def _change(rounds: Sequence[Mapping[str, Any]], delivered: str | None) -> dict[str, Any] | None:
@@ -504,22 +525,21 @@ def _change(rounds: Sequence[Mapping[str, Any]], delivered: str | None) -> dict[
 
 
 def _final(
-    card: Mapping[str, Any] | None, delivered: str | None, start: float | None, end: float | None, metric: str
+    card: Mapping[str, Any] | None, checkpoints: Mapping[str, Any], tuning: Mapping[str, Any]
 ) -> dict[str, Any] | None:
+    """The delivered result: which checkpoint and by what rule (``checkpoints``), the model file and
+    the tuning-set scores (``tuning``: metric, start, end); None while the plan runs."""
     if card is None:
         return None
     return {
-        "checkpoints": {
-            "delivered": delivered,
-            "selection_rule": "keep a round only when it beats the best tuning-set score so far",
-        },
+        "checkpoints": dict(checkpoints),
         "model": {
             "file": card.get("file"),
             "sha256": card.get("sha256"),
             "name": card.get("model"),
             "teacher": card.get("teacher"),
         },
-        "tuning": {"metric": metric, "start": start, "end": end},
+        "tuning": dict(tuning),
         "test": None,
     }
 
@@ -535,7 +555,7 @@ def _next_actions(
     case: str, causes: Mapping[str, Mapping[str, Any]], rounds: Sequence[Mapping[str, Any]]
 ) -> list[dict[str, Any]]:
     """Next steps from the stop case and the causes' statuses (rules, in this order)."""
-    if case in ("target_met", "running"):
+    if case in ("target_met", "completed", "running"):
         return []
     if case == "worker_failed":
         return [

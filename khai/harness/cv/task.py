@@ -24,15 +24,17 @@ from typing import Any
 
 from khai.core.cv.defaults import with_methods
 from khai.core.cv.schema import workflow_id
-from khai.core.cv.vocab import ErrorCode, Module
+from khai.core.cv.vocab import ErrorCode, Gear, Module
+from khai.core.cv.workflows.steps import steps
 from khai.core.errors import KhaiError, ValidationError
 from khai.harness import __version__
 from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
+from khai.harness.cv.planner.compose import INTENT_SCHEMA
 from khai.harness.cv.planner.input_determination import RequestInputDetermination
-from khai.harness.cv.registries.workflows import resolve_workflow
+from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import bound, targets
 
@@ -69,7 +71,7 @@ GEARS_SCHEMA = {
             "required": ["model_id", "checkpoint"],
             "properties": {"model_id": _TEXT, "checkpoint": _OBJECT},
         },
-        "workflow": _TEXT,
+        "workflow": {"anyOf": [_TEXT, _OBJECT]},  # a predefined id, or a custom config
         "datasets": _OBJECT,
         "kpi": _OBJECT,
         "data_gear": _OBJECT,
@@ -216,8 +218,17 @@ class PlanCompiler:
                     "title": self._context.workflows.get(name).title,
                     "description": self._context.workflows.get(name).description,
                     "settings_schema": self._context.workflows.get(name).settings_schema(),
+                    "plan": self._context.workflows.describe(name)["plan"],
                 }
                 for name in self._context.workflows.ids()
+            ],
+            # a workflow composed from the user's ask: ``workflow: {intent: {...}}`` (``planner.compose``),
+            # made of the step types a plan's Data Gear runs (the common ones and the Data Gear's)
+            "workflow_intent": INTENT_SCHEMA,
+            "steps": [
+                kind.describe(name)
+                for name, kind in sorted(steps().items())
+                if kind.gear in (None, Gear.DATA_GEAR)
             ],
             "data_locations": "Use user-supplied paths or URIs unchanged; never invent a scheme.",
         }
@@ -299,7 +310,8 @@ class PlanCompiler:
                 raise
             _invalid(render(error.info.details["issues"]), site.applied)
         task, applied = completion.request, site.applied + completion.applied
-        issues = _loop_issues(task) or self._teachers.task_issues(task)
+        issues = _loop_issues(task, resolve_workflow(task["workflow"], self._context.workflows))
+        issues = issues or self._teachers.task_issues(task)
         if issues:
             _invalid(issues, applied)
         applied += self._teachers.with_default_preset(task)
@@ -404,6 +416,9 @@ class PlanCompiler:
             "rounds_are_maximum": True,
             "early_stop_reasons": list(workflow.stops),
             "max_teachers": self._max_teachers(task),
+            # what the plan delivers and how it may end (``Workflow.profile``)
+            "delivers": list(workflow.profile().delivers),
+            "ends_as": list(workflow.profile().ends_as),
         }
         if self._defaults.teacher_wall_clock_s is not None:
             loop["teacher_wall_clock_s"] = self._defaults.teacher_wall_clock_s
@@ -420,17 +435,19 @@ def _invalid(issues: list[str], applied: list[str]) -> None:
     )
 
 
-def _loop_issues(task: Mapping[str, Any]) -> list[str]:
-    """What the fine-tune loop needs beyond a valid request: a GPU budget, a KPI target to judge, a
-    deployment (a Data Gear session request has one), and a different dataset for every role.
+def _loop_issues(task: Mapping[str, Any], workflow: Workflow) -> list[str]:
+    """What the plan needs beyond a valid request: a GPU budget, a different dataset for every role and
+    what its workflow's profile requires (``Workflow.profile``): a deployment and a KPI target to judge
+    for the DEFT loop, a KPI target for a workflow that keeps the better checkpoint.
     """
     issues = []
+    requires = workflow.profile().requires
     if not (task.get("budget") or {}).get("gpu_hours"):
         issues.append("budget/gpu_hours: the plan needs a GPU-hour budget")
-    if not task.get("deployment"):
+    if "deployment" in requires and not task.get("deployment"):
         issues.append("deployment: the plan needs a deployment target (device and runtime)")
     objectives = (task.get("kpi") or {}).get("objectives", [])
-    if not any(objective.get("target") is not None for objective in objectives):
+    if "kpi_target" in requires and not any(o.get("target") is not None for o in objectives):
         issues.append("kpi/objectives: at least one objective needs a target")
     uris = [dataset["uri"] for dataset in task["data"].values() if isinstance(dataset.get("uri"), str)]
     if len(set(uris)) != len(uris):
@@ -503,10 +520,18 @@ def _execution_constraints(task: Mapping[str, Any], loop: Mapping[str, Any]) -> 
             "all_rounds_guaranteed": False,
             "early_stop_reasons": loop["early_stop_reasons"],
         },
-        "deployment": {
-            "target": dict(task["deployment"]),
-            "model_gear": "conditional_on_stage_results_policy_and_remaining_budget",
-            "artifact_guaranteed": False,
-            "evidence_required": "Delivered artifact and measured validation results, not target settings.",
-        },
+        **(
+            {
+                "deployment": {
+                    "target": dict(task["deployment"]),
+                    "model_gear": "conditional_on_stage_results_policy_and_remaining_budget",
+                    "artifact_guaranteed": False,
+                    "evidence_required": (
+                        "Delivered artifact and measured validation results, not target settings."
+                    ),
+                }
+            }
+            if task.get("deployment")
+            else {}
+        ),
     }

@@ -14,13 +14,13 @@ Published as ``data-gear-request.v1``, ``data-gear-result.v1``, ``model-gear-req
 ``model-gear-result.v1`` (``SCHEMAS``).
 """
 
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, Union
 
 from pydantic import AfterValidator, Field
 
 from khai.core.cv.document import Versioned
 from khai.core.cv.kpi import Kpi
-from khai.core.cv.schema.common import Budget, Document, Object, Positive, Text
+from khai.core.cv.schema.common import Budget, Document, Identifier, Object, Positive, Text
 from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.request import Dataset
 from khai.core.cv.schema.workflow import Deployment, SearchSpace
@@ -48,25 +48,28 @@ class Teacher(Document):
 
 
 class DataGearSettings(Document):
-    """The plan revision's Data Gear choices: one method per module (``mining``, ``gap_analysis``,
+    """The plan revision's Data Gear choices: the workflow it runs (the plan's: a predefined id or a
+    workflow config; ``deft_mining`` when left out), one method per module (``mining``, ``gap_analysis``,
     ``measure``, ...), the pack's training epochs when it accepts them, and the pack's own configuration
     (checked against its manifest's ``config_schema``).
     """
 
+    workflow: Optional[Union[Identifier, Object]] = None
     methods: dict[Module, MethodSpec] = {}
     epochs: Optional[Positive] = None
     config: Object = {}
 
 
 class DataGearRequest(Versioned):
-    """Start one Data Gear session (``data-gear-request.v1``): DEFT rounds on ``teacher`` with the unsealed
-    ``datasets``, until ``kpi`` is met, the rounds stop improving or ``budget`` runs out.
+    """Start one Data Gear session (``data-gear-request.v1``): the workflow's steps on ``teacher`` with the
+    unsealed ``datasets`` (for DEFT: rounds until ``kpi`` is met, the rounds stop improving or ``budget`` runs
+    out).
     """
 
     teacher: Teacher
     datasets: Datasets
     kpi: Kpi  # normalized (``kpi.normalize``): objectives with their direction, and the guards
-    deployment: Deployment
+    deployment: Optional[Deployment] = None  # needed by a workflow that checks the deployment
     data_gear: DataGearSettings
     budget: Budget  # the whole session's
     output: Text
@@ -83,6 +86,9 @@ class DataGearResult(Document):
     checkpoint: Text
     rounds: list[Object] = []  # the session's history, one entry per round
     report: Optional[Text] = None
+    # what the session made besides the checkpoint, by name -> location: the last training's files
+    # (``training/<file>``: its log and state) and the gap report (``gap_report``)
+    artifacts: dict[Text, Text] = {}
 
 
 class ModelGearSettings(Document):

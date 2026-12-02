@@ -92,8 +92,9 @@ PLAN_STOPS = frozenset(
 def outcome(results, cause, met):
     """The run's outcome (``vocab.Branch``) from the run's step ``results`` (in step order), its
     stop ``cause`` and its KPI status (``met``): ``stop`` after a plan stop (``PLAN_STOPS``), else the
-    last KPI & Config checker verdict; without a checker, ``stop`` when the KPI is met and
-    ``data_gear`` otherwise (another revision may still meet it).
+    last KPI & Config checker verdict; without a checker, ``stop`` when the KPI is met or nothing was
+    evaluated (no revision can improve what was not measured), and ``data_gear`` otherwise (another
+    revision may still meet it).
     """
     if cause in PLAN_STOPS:
         return Branch.STOP.value
@@ -104,7 +105,8 @@ def outcome(results, cause, met):
     ]
     if verdicts:
         return Branch(verdicts[-1]["branch"]).value
-    return (Branch.STOP if met == KpiStatus.MET else Branch.DATA_GEAR).value
+    evaluated = any(isinstance(result, dict) and "metrics" in result for result in results)
+    return (Branch.STOP if met == KpiStatus.MET or not evaluated else Branch.DATA_GEAR).value
 
 
 def deployment_measurement(results, checkpoint):
@@ -156,6 +158,59 @@ def _trial_hyperparameters(ordered, best, train_steps):
     return None
 
 
+TRAINER_PREFIX = "train."  # a graph step's component: a trainer's is ``train.<model>``
+ANALYZER_PREFIX = "analyze."
+
+
+def last_result(results, run, prefix):
+    """The result of the last finished step of ``run`` whose component starts with ``prefix``
+    (``TRAINER_PREFIX``, ``ANALYZER_PREFIX``), or None."""
+    steps = [
+        results[step["id"]]
+        for step in run["graph"]["steps"]
+        if step.get("component", "").startswith(prefix) and isinstance(results.get(step["id"]), dict)
+    ]
+    return steps[-1] if steps else None
+
+
+KEEP_PREFIX = "select.checkpoint"  # the keep_best step's component
+
+
+def training_of(results, run, checkpoint):
+    """The result of the last training of ``run`` that made ``checkpoint`` (by sha256), or None (the
+    run's checkpoint is the one it started from)."""
+    return next(
+        (
+            results[step["id"]]
+            for step in reversed(run["graph"]["steps"])
+            if step.get("component", "").startswith(TRAINER_PREFIX)
+            and isinstance(results.get(step["id"]), dict)
+            and (results[step["id"]].get("checkpoint") or {}).get("sha256") == checkpoint.get("sha256")
+        ),
+        None,
+    )
+
+
+def _unjudged_training(results, run):
+    """The last training's result of a run whose workflow trains but keeps no better checkpoint
+    (training only: its trained checkpoint is the run's, judged or not); None for any other run."""
+    if any(step.get("component", "").startswith(KEEP_PREFIX) for step in run["graph"]["steps"]):
+        return None
+    return last_result(results, run, TRAINER_PREFIX)
+
+
+def _evaluation_of(evaluations, checkpoint):
+    """The last evaluation of ``checkpoint`` (by sha256), or None."""
+    return next(
+        (
+            result
+            for result in reversed(evaluations)
+            if result["provenance"]["checkpoint"]["sha256"] == checkpoint["sha256"]
+        ),
+        None,
+    )
+
+
 def run_result(results, run, scope):
     """The RunResult payload of a finished run: the best proxy evaluation, baseline vs best, KPI
     status, stop reason and cause, the run's outcome (succeeded runs only) and usage. ``results``:
@@ -178,7 +233,7 @@ def run_result(results, run, scope):
     train_steps = {
         step["id"]
         for step in run["graph"]["steps"]
-        if step.get("component", "").startswith("train.")
+        if step.get("component", "").startswith(TRAINER_PREFIX)
     }
     evaluations = [
         result
@@ -191,6 +246,9 @@ def run_result(results, run, scope):
     # is the best.
     reached = cause == StopCause.KPI_TARGET_REACHED and evaluations
     best = evaluations[-1] if reached else kept or (evaluations[-1] if evaluations else None)
+    trained = _unjudged_training(results, run)
+    if trained is not None:  # its metrics are the trained checkpoint's own evaluation, when it has one
+        best = _evaluation_of(evaluations, trained["checkpoint"])
     status = contract_status(run)
     status = status if status in set(RunResultStatus) else RunResultStatus.FAILED.value
     metrics = {task: best["metrics"]} if best else {}
@@ -211,6 +269,7 @@ def run_result(results, run, scope):
         "metrics": metrics,
         "baseline_metrics": {task: evaluations[0]["metrics"]} if evaluations else {},
         **({"best_checkpoint": best["provenance"]["checkpoint"]} if best else {}),
+        **({"best_checkpoint": trained["checkpoint"]} if trained is not None else {}),
         **(
             {"hyperparameters": tuned}
             if (tuned := _trial_hyperparameters(pairs, best, train_steps))
