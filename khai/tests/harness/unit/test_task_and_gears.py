@@ -531,7 +531,6 @@ def test_a_given_value_is_never_replaced_by_a_default(harness):
         ({"data": {"proxy": "s3://data/proxy"}}, "requires ['mining_pool']"),
         ({"model": {"id": "ghost"}}, "No site binding serves"),
         ({"model": {"id": WEAK}}, "does not permit every operation"),
-        ({"budget": {"wall_clock_s": 600}}, "budget/gpu_hours"),
         ({"methods": {"mining": {"name": "no_such_method"}}}, "methods"),
     ],
 )

@@ -203,6 +203,11 @@ REPORT_TEXTS = {
         " and nothing more runs. The raw error says what to fix on the worker; once it is fixed, the"
         " user can resume the plan, which continues where it stopped."
     ),
+    # The end of a plan that judges no candidate whose workflow step failed (not resumed).
+    "step_failed": (
+        "Plan {plan_id} has failed: a step of its workflow failed, so the plan stopped and nothing more"
+        " runs. The raw error says why; once what it names is fixed, the user can ask KHAI for a new plan."
+    ),
     # The end of a plan its host killed a step's Job of (most often out of memory).
     "killed": (
         "Plan {plan_id} has failed: the host of its worker killed one of its Jobs (exit code 137, most"
@@ -1439,14 +1444,28 @@ class CvService:
             items.append(self._report(plan, "ended", report=report))
         return items
 
+    def _step_failed(self, plan: Plan) -> bool:
+        """Whether ``plan`` failed because a step of its workflow failed (a plan that judges no
+        candidate, ``_end_stage``), not its worker, its host or a rate limit: it does not resume."""
+        stages = self._store.stages(plan.plan_id)
+        if plan.status is not LoopStatus.FAILED or not stages:
+            return False
+        steps = self._store.steps(stages[-1])
+        return all(
+            found(steps) is None for found in (_preflight_failure, _killed_failure, _rate_limited_failure)
+        )
+
     def _failed_report(self, plan: Plan) -> dict[str, Any]:
         """The ``ended`` item of a failed plan: its worker failed the preflight check (``failed``),
-        its host killed a step's Job (``killed``), or its gap analysis was rate-limited and it resumes
+        a step of its workflow failed (``step_failed``), its host killed a step's Job (``killed``),
+        or its gap analysis was rate-limited and it resumes
         by itself (``rate_limited``) or no more (``rate_limited_final``)."""
         stages = self._store.stages(plan.plan_id)
         most = self._ports.max_auto_resumes
         if stages and _killed_failure(self._store.steps(stages[-1])) is not None:
             return self._report(plan, "ended", text="killed")
+        if self._step_failed(plan):
+            return self._report(plan, "ended", text="step_failed")
         if not stages or _rate_limited_failure(self._store.steps(stages[-1])) is None:
             return self._report(plan, "ended", text="failed")
         if plan.auto_resume_at is None:
@@ -1712,9 +1731,7 @@ class CvService:
             "model": candidate.get("deploy_model"),
             "from": {"attempt": candidate["attempt"], "stage": candidate["stage"]} if candidate else None,
             "teacher": (self._attempt(plan.plan_id, candidate["attempt"]).model_id if candidate else None),
-            "targets": {
-                name: {**target, "met": False, **judged.get(name, {})} for name, target in targets.items()
-            },
+            "targets": {name: _card_target(target, judged.get(name, {})) for name, target in targets.items()},
             "file": delivered.name if delivered else None,
             "sha256": _sha256(delivered) if delivered else None,
             "source": candidate.get("checkpoint"),
@@ -1741,10 +1758,12 @@ class CvService:
 
     def _write_record(self, plan: Plan, card: Mapping[str, Any] | None = None) -> None:
         """The plan's run record and its report into the delivery folder: ``final`` with the delivered
-        model ``card``, else ``running`` (written each time a gear stage ends or its run finishes a step)."""
+        model ``card`` or once a failed workflow step ended the plan (``_step_failed``), else ``running``
+        (written each time a gear stage ends or its run finishes a step)."""
         directory = self._workspace / plan.plan_id / DELIVERY_DIR
         directory.mkdir(parents=True, exist_ok=True)
-        state = run_record.FINAL if card is not None else run_record.RUNNING
+        final = card is not None or self._step_failed(plan)
+        state = run_record.FINAL if final else run_record.RUNNING
         record = run_record.build(self._record_inputs(plan, card), state)
         (directory / run_record.RECORD_FILE).write_text(json.dumps(record, indent=2))
         (directory / run_record.REPORT_FILE).write_text(run_record.render(record))
@@ -1762,11 +1781,15 @@ class CvService:
         return {
             "plan_id": plan.plan_id,
             "status": plan.status.value,
-            "resumable": plan.status is LoopStatus.FAILED or self._ended_by_killed_job(plan),
+            "resumable": self._resumable(plan),
             "reason": plan.reason,
             "generated_at": _timestamp(self._ports.clock()),
             "data": plan.spec["source_task"]["data"],
-            "kpi": {**kpi, "value": judged.get("value"), "met": bool(judged.get("met"))},
+            "kpi": {
+                **kpi,
+                "value": judged.get("value"),
+                "met": bool(judged.get("met")) if kpi["target"] is not None else None,
+            },
             "budget": self._budget_view(plan, len(attempts)),
             "attempts": [
                 {
@@ -1868,14 +1891,20 @@ class CvService:
         killed = bool(stages) and _killed_failure(self._store.steps(stages[-1])) is not None
         return plan.status is LoopStatus.EXHAUSTED and killed
 
+    def _resumable(self, plan: Plan) -> bool:
+        """Whether ``resume_plan`` runs ``plan`` again: it failed, but not on a step of its workflow,
+        or a killed Job ended it."""
+        failed = plan.status is LoopStatus.FAILED and not self._step_failed(plan)
+        return failed or self._ended_by_killed_job(plan)
+
     def _resume_plan(
         self, plan: Plan, automatic: bool = False, runtime_config: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        if plan.status is not LoopStatus.FAILED and not self._ended_by_killed_job(plan):
+        if not self._resumable(plan):
             raise ConflictError(
                 "plan_not_failed",
-                f"Plan {plan.plan_id} is {plan.status.value}: only a failed plan, or one a killed Job"
-                " ended, resumes",
+                f"Plan {plan.plan_id} is {plan.status.value}: only a plan its worker's check, its host or"
+                " a rate limit failed, or one a killed Job ended, resumes (not a failed workflow step)",
                 {"status": plan.status.value},
             )
         replaced_by = self._store.replaced_by(plan.plan_id)
@@ -2021,7 +2050,9 @@ class CvService:
         host killed a step's Job (``failed`` with the step's error as its reason: no teacher is counted
         as tried, and the user resumes it once the host has the memory) or its gap analysis was
         rate-limited (``failed`` with the step's error as its reason, and an automatic resume
-        ``rate_limit_resume_seconds`` later while ``max_auto_resumes`` allows)."""
+        ``rate_limit_resume_seconds`` later while ``max_auto_resumes`` allows). A failed stage of a
+        plan that judges no candidate fails the plan, its failed steps' errors as its reason: such a
+        plan has no other teacher to try, and ``completed`` would claim its steps ran."""
         attempt = self._attempt(plan.plan_id, stage.attempt)
         outcome = extract(
             self._runner.reports(stage), targets(attempt.gears), self._context.defaults["limits"]
@@ -2030,6 +2061,8 @@ class CvService:
         preflight = _preflight_failure(self._store.steps(stage))
         killed = _killed_failure(self._store.steps(stage))
         rate_limited = _rate_limited_failure(self._store.steps(stage))
+        unjudged = LoopStatus.COMPLETED.value in self._profile(plan).ends_as
+        failed_unjudged = unjudged and stage.status is StageStatus.FAILED
         now = self._ports.clock()
         with self._store.transaction():
             self._store.update_stage(replace(stage, outcome=outcome, ended_at=now))
@@ -2057,6 +2090,9 @@ class CvService:
                     auto_resumes=plan.auto_resumes,
                     max_auto_resumes=self._ports.max_auto_resumes,
                 )
+            elif failed_unjudged:
+                reason = _failed_steps(self._store.steps(stage)) or _stage_ended_reason(stage)
+                self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=reason))
             else:
                 reason = budget_reason or _stage_ended_reason(stage)
                 self._store.update_plan(replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason))
@@ -2644,6 +2680,18 @@ def _stage_ended_reason(stage: Stage) -> str:
     return f"attempt {stage.attempt} {stage.gear.value} gear {stage.status.value}"
 
 
+def _card_target(target: Mapping[str, Any], judged: Mapping[str, Any]) -> dict[str, Any]:
+    """A target as the model card shows it: the judged value and whether it met the target, null
+    for a target not given (the plan reports what it measured)."""
+    shown = {**target, "met": False, **judged}
+    return {**shown, "met": None} if target["target"] is None else shown
+
+
+def _failed_steps(steps: list[StepRecord]) -> str:
+    """The errors of the failed steps, joined; empty when none says why."""
+    return "; ".join(step.error for step in steps if step.status is StepStatus.FAILED and step.error)
+
+
 def _rate_limited_failure(steps: list[StepRecord]) -> str | None:
     """The error of a step failed with ``vlm_rate_limited`` (its gap analysis' VLM endpoint still
     rate-limited it after its retries), or None."""
@@ -2696,6 +2744,10 @@ def _preflight_failure(steps: list[StepRecord]) -> str | None:
     return None
 
 
+def _target_text(target: Mapping[str, Any]) -> str:
+    return "no target" if target["target"] is None else f"target {_number(target['target'])}"
+
+
 def _progress_summary(stage: Stage, model_id: str) -> str:
     """One line about an ended stage: its teacher and status, each target's value against its
     target, and the failed steps' errors."""
@@ -2704,7 +2756,7 @@ def _progress_summary(stage: Stage, model_id: str) -> str:
     measured = [
         f"{target['metric']}"
         f" {'not measured' if target['value'] is None else _number(target['value'])}"
-        f" (target {_number(target['target'])})"
+        f" ({_target_text(target)})"
         for target in outcome.get("targets", {}).values()
     ]
     if measured:

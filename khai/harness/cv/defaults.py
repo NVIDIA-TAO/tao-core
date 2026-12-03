@@ -23,10 +23,11 @@ search rounds, candidates per round, ...) every plan's gears use; the deployment
 TaskSpec.
 
 Completion only adds what the partial TaskSpec leaves out, the task profile's section first, then
-``request``; a value the user gave is never replaced (a mapping is filled key by key, except the
+``request``, then the CV defaults' ``planner.budget`` (a plan's GPU hours, 200 when nothing else gives
+them); a value the user gave is never replaced (a mapping is filled key by key, except the
 ``data``, ``model``, ``task`` and ``workflow`` blocks, which are filled only when left out; any other
 value is kept whole). Each filled value is reported, so the agent can tell the user what it assumed. A
-partial TaskSpec may also give ``data_root``, which expands into one dataset per role the loop reads at
+partial TaskSpec may also give ``data_root``, which expands into one dataset per role the workflow reads at
 ``<data_root>/<role>``, and may leave ``task`` out when ``model.id`` names a site binding. A partial
 TaskSpec may give its workflow as an intent (``workflow: {intent: {...}}``): it is replaced by the config
 ``planner.compose`` composes from it before anything else is filled.
@@ -39,16 +40,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from khai.core.cv.vocab import Gear, Role
+from khai.core.cv.vocab import Gear
 from khai.core.cv.workflows.definitions import workflow_names
+from khai.core.errors import KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.planner.compose import INTENT_FIELD, compose, is_intent
+from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.schema import read_json, require_schema
 
 DATA_ROOT_FIELD = "data_root"
 # Request blocks a default fills only when the TaskSpec leaves them out, never key by key.
 WHOLE_BLOCKS = ("data", "model", "task", "workflow")
-DATA_ROLES = (Role.PROXY.value, Role.MINING_POOL.value, Role.BENCHMARK.value)
 PARTIAL_REQUEST_SCHEMA = {"type": "object"}  # checked as a request once completed
 
 DEFAULTS_SCHEMA = {
@@ -103,7 +105,7 @@ class SiteDefaults:
             return Completion(partial)
         task = copy.deepcopy(dict(partial))
         applied: list[str] = []
-        _expand_data_root(task, applied)
+        root = task.pop(DATA_ROOT_FIELD, None)
         _compose_workflow(task, applied)
         _infer_task(task, context, applied)
         _infer_metrics(task, context, applied)
@@ -121,9 +123,12 @@ class SiteDefaults:
         ):
             if "workflow" in source:
                 _fill(task, {"workflow": source["workflow"]}, why, applied)
+        _expand_data_root(task, root, context, applied)
         _fill(task, profile, f"default for {_primary_task(task)}", applied)
         _fill(task, request, "default", applied)
+        _fill(task, {"budget": context.defaults["planner"]["budget"]}, "planner.budget", applied)
         _fill(task, {"schema_version": 1}, "request schema", applied)
+        _measured_kpi(task, context, applied)
         return Completion(task, applied)
 
 
@@ -145,14 +150,20 @@ def _compose_workflow(task: dict[str, Any], applied: list[str]) -> None:
           "composed from the intent")
 
 
-def _expand_data_root(task: dict[str, Any], applied: list[str]) -> None:
-    root = task.pop(DATA_ROOT_FIELD, None)
+def _expand_data_root(task: dict[str, Any], root: Any, context: CvContext, applied: list[str]) -> None:
+    """``<root>/<role>`` for each dataset role the task's workflow reads that ``data`` leaves out: a role no
+    step reads is not filled, so its folder need not exist. An unknown workflow fills nothing; the planner
+    reports it."""
     if not isinstance(root, str):
         return
     data = task.setdefault("data", {})
+    try:
+        roles = resolve_workflow(task["workflow"], context.workflows).dataset_roles
+    except KhaiError:
+        return
     if not isinstance(data, dict):
         return
-    for role in DATA_ROLES:
+    for role in roles:
         if role not in data:
             data[role] = f"{root.rstrip('/')}/{role}"
             _note(applied, f"data.{role}", data[role], "from the data root")
@@ -187,6 +198,17 @@ def _infer_metrics(task: dict[str, Any], context: CvContext, applied: list[str])
             continue
         objective["metric"] = context.tasks.describe(owner)["primary_metric"]
         _note(applied, f"{path}.metric", objective["metric"], f"the primary metric of {owner}")
+
+
+def _measured_kpi(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:
+    """A KPI of the task's primary metric with no target, when neither the TaskSpec nor a default gives one:
+    the plan reports what it measures (the planner asks for a target only when its workflow judges)."""
+    owner = _primary_task(task)
+    if task.get("kpi") is not None or not isinstance(owner, str) or owner not in context.tasks.ids():
+        return
+    task["kpi"] = {"objectives": [{"metric": context.tasks.describe(owner)["primary_metric"]}]}
+    _note(applied, "kpi.objectives[0].metric", task["kpi"]["objectives"][0]["metric"],
+          f"the primary metric of {owner}, no target given")
 
 
 def _primary_task(task: Mapping[str, Any]) -> Any:

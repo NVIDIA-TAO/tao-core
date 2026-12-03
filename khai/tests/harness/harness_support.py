@@ -184,7 +184,7 @@ def judgment(status: dict[str, Any]) -> dict[str, Any]:
     judged = {}
     for name, target in stage_targets.items():
         value = latest["values"][name]
-        met = value is not None and (
+        met = value is not None and target["target"] is not None and (
             value >= target["target"] if target["direction"] == "maximize" else value <= target["target"]
         )
         judged[name] = {"value": value, "met": met}

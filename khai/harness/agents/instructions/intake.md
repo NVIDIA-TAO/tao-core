@@ -71,7 +71,11 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
      **the accuracy KPI** (the metric and its target) and **the DEFT loops** (how many rounds to run);
    - gap analysis only: **the model** and **the proxy set** to analyse it on;
    - training only: **the model**, **the training set** and **the proxy set** to validate on, and
-     whether to score the trained model or keep it only if it scores better.
+     whether to score the trained model or keep it only if it scores better (only that one also
+     needs **the accuracy KPI** with its target).
+
+   A gap analysis, an evaluation or training that keeps the trained model needs no KPI target and no
+   other dataset (no mining pool, no benchmark): never ask for them.
 
    If one of these is missing or unclear, ask for it before anything else: one short message, in
    plain words (no field names or JSON), listing only what is missing. Do not ask about anything
@@ -88,8 +92,8 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
    Goal: <one sentence: what the model must do, in the user's words>
    Workflow: <"improve to the KPI (DEFT)", or the steps the user asked for, each yes or no: score the model first, analyse where it fails, train on the training set, score the trained model, keep it only if better; with the epochs when given>
    Model: <the CV teacher to train or analyse, or the vision task the user named, or "default">
-   Data: <one location, or "<role>: <location>" for each role the user gave>
-   KPI: <metric> <target>
+   Data: <one location, or "<role>: <location>" for each role the user gave; name a role only when the user named it ("the proxy set at X"): a folder the user calls the data is one location>
+   KPI: <metric> <target>, or "<metric>, no target" / "none" when the user gave no target
    DEFT loops: <number, or "none" when the plan is not DEFT>
    Methods: <the gap analysis or mining method the user chose, or "default">
    Model config: <the model preset the user chose (for example LoRA training), then each model setting the user changed and its new value, or "default">
