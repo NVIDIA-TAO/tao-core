@@ -8,12 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from harness_support import TEACHER_B, Harness, judgment, task, teacher
+from harness_support import SCENARIO, TASK_PROFILES, TEACHER_B, Harness, judgment, task, teacher
 
+from khai.core.cv.container import JobState, JobStatus
 from khai.core.cv.defaults import load as load_cv_defaults
-from khai.core.errors import KhaiError, ValidationError
+from khai.core.errors import ConflictError, KhaiError, ValidationError
 from khai.harness.cv.data_gear import DataGearSession, DataGearSessions, _staged_role, run_job
 from khai.harness.cv.defaults import SiteDefaults
+from khai.harness.cv.execution.fake import ScriptedExecution
 from khai.harness.cv.loop.service import _deliver_files
 from khai.harness.cv.planner.compose import compose
 from khai.harness.cv.recipes import StageInputs
@@ -66,6 +68,8 @@ def test_each_ask_composes_a_workflow_the_validator_accepts(intent, sections, ro
     assert list(workflow.dataset_roles) == roles
     assert workflow.id.startswith("user_") and workflow.id == compose(dict(intent))["id"]
     assert workflow.rounds({}) == (1 if sections["round"] else 0)
+    evaluations = [step for part in sections for step in config[part] if step["step"] == "evaluate"]
+    assert all(step["stop_at_kpi"] is False for step in evaluations)  # a target is reported, never stopped at
 
 
 def test_the_epochs_of_the_ask_set_the_training_step():
@@ -106,11 +110,9 @@ def test_the_profile_keeps_the_deft_loop_and_lets_other_workflows_only_finish():
         ("checkpoint", "training_artifacts", "gap_report"),
         ("candidate_found", "exhausted"),
     )
-    assert gap == PlanProfile(("kpi_target",), ("finish",), ("gap_report",), ("completed",))
-    assert trained == PlanProfile(
-        ("kpi_target",), ("finish",), ("checkpoint", "training_artifacts"), ("completed",)
-    )
-    assert better.ends_as == ("candidate_found", "exhausted")
+    assert gap == PlanProfile((), ("finish",), ("gap_report",), ("completed",))
+    assert trained == PlanProfile((), ("finish",), ("checkpoint", "training_artifacts"), ("completed",))
+    assert (better.requires, better.ends_as) == (("kpi_target",), ("candidate_found", "exhausted"))
     assert resolve_workflow("deft_mining").mines() and not resolve_workflow(compose(TRAINING)).mines()
 
 
@@ -133,6 +135,110 @@ def test_a_training_only_plan_needs_no_deployment_or_mining_pool_and_shows_what_
     loop = draft["summary"]["loop"]
     assert (loop["delivers"], loop["ends_as"]) == (["checkpoint", "training_artifacts"], ["completed"])
     assert "deployment" not in draft["summary"]["execution_constraints"]
+
+
+NO_TARGET = {"objectives": [{"metric": "miou"}]}
+
+
+def without_target(intent, **changes):
+    """A request for ``intent`` whose KPI names a metric but no target, with no deployment."""
+    value = task(**{"workflow": {"intent": intent}, "kpi": NO_TARGET, **changes})
+    del value["deployment"]
+    return value
+
+
+@pytest.mark.parametrize(
+    "intent, data",
+    [
+        ({"evaluate": True}, {"proxy": "s3://data/proxy"}),
+        (GAP_ANALYSIS, {"proxy": "s3://data/proxy"}),
+        (TRAINING, {"proxy": "s3://data/proxy", "training": "s3://data/training"}),
+    ],
+)
+def test_a_plan_that_judges_nothing_needs_no_kpi_target_and_only_the_datasets_it_reads(harness, intent, data):
+    draft = PlanCompiler(harness.context).draft(without_target(intent, data=data))
+
+    assert set(draft["task"]["data"]) == set(data)
+    assert draft["summary"]["targets"] == {}
+    assert "deployment" not in draft["summary"]
+
+
+def test_a_plan_that_judges_nothing_may_leave_the_kpi_out(harness):
+    request = without_target(GAP_ANALYSIS, data={"proxy": "s3://data/proxy"})
+    del request["kpi"]
+
+    draft = PlanCompiler(harness.context).draft(request)
+
+    assert draft["summary"]["targets"] == {}
+    assert all(objective.get("target") is None for objective in draft["task"]["kpi"]["objectives"])
+
+
+def test_a_plan_that_keeps_the_better_checkpoint_still_needs_a_kpi_target(harness):
+    request = without_target({"train": "training", "keep": "better"}, data=dict(TRAINING_DATA))
+
+    with pytest.raises(ValidationError) as refused:
+        PlanCompiler(harness.context).draft(request)
+
+    assert any(issue.startswith("kpi/objectives:") for issue in refused.value.detail["issues"])
+
+
+@pytest.mark.parametrize(
+    "budget, filled",
+    [(None, 'budget = {"gpu_hours": 200}'), ({"wall_clock_s": 600}, "budget.gpu_hours = 200")],
+)
+def test_a_plan_without_gpu_hours_gets_the_planners_default_budget(harness, budget, filled):
+    request = without_target(GAP_ANALYSIS, data={"proxy": "s3://data/proxy"})
+    del request["budget"]
+    if budget is not None:
+        request["budget"] = budget
+
+    draft = PlanCompiler(harness.context).draft(request)
+
+    assert draft["task"]["budget"]["gpu_hours"] == 200
+    assert [line for line in draft["defaults_applied"] if line.startswith("budget")] == [
+        f"{filled} (planner.budget)"
+    ]
+
+
+def test_a_deft_plan_without_a_kpi_is_asked_for_a_target(harness):
+    request = task()
+    del request["kpi"]
+
+    with pytest.raises(ValidationError) as refused:
+        PlanCompiler(harness.context).draft(request)
+
+    assert any(issue.startswith("kpi/objectives:") for issue in refused.value.detail["issues"])
+
+
+def test_a_null_deployment_counts_as_left_out(harness):
+    """The agent writes "no deployment" as ``deployment: null``: training only drafts without one, and the
+    DEFT loop asks for one instead of failing."""
+    draft = PlanCompiler(harness.context).draft(task(**{**training_only(), "deployment": None}))
+
+    assert "deployment" not in draft["task"] and "deployment" not in draft["summary"]
+    with pytest.raises(ValidationError) as refused:
+        PlanCompiler(harness.context).draft(task(deployment=None))
+    assert any(issue.startswith("deployment:") for issue in refused.value.detail["issues"])
+
+
+@pytest.mark.parametrize(
+    "workflow, roles",
+    [
+        ({"intent": GAP_ANALYSIS}, ["proxy"]),
+        ({"intent": TRAINING}, ["proxy", "training"]),
+        ("deft_mining", ["benchmark", "mining_pool", "proxy"]),
+    ],
+)
+def test_a_data_root_fills_only_the_roles_the_workflow_reads(harness, workflow, roles):
+    partial = task(workflow=workflow, data_root="s3://root/")
+    del partial["data"]
+
+    completed = SiteDefaults().complete(partial, harness.context)
+
+    assert completed.task["data"] == {role: f"s3://root/{role}" for role in roles}
+    assert sorted(line.split(" ")[0] for line in completed.applied if line.startswith("data.")) == [
+        f"data.{role}" for role in roles
+    ]
 
 
 def test_the_deft_loop_still_needs_a_deployment(harness):
@@ -303,6 +409,107 @@ def test_a_gap_analysis_only_plan_delivers_its_report_and_no_model(tmp_path):
     record = json.loads(Path(finished["delivery"]["record"]).read_text())
     headline = record["header"]["headline"]
     assert (headline["end_is"], headline["start"]) == ("start", headline["end"])
+
+
+def test_a_gap_analysis_only_plan_without_a_kpi_target_ends_completed_with_its_record(tmp_path):
+    harness = Harness(tmp_path)
+    plan_id = harness.create(without_target(GAP_ANALYSIS))
+    status = harness.reconcile_until_decision(plan_id)
+
+    finished = harness.service.finish(
+        "finish-1", plan_id, {"kind": "completed", "judgment": judgment(status), "reason": "done"}
+    )
+
+    assert finished["status"] == "completed"
+    record = json.loads(Path(finished["delivery"]["record"]).read_text())
+    header, headline = record["header"], record["header"]["headline"]
+    assert (header["stop"]["case"], header["target_met"]) == ("completed", None)
+    assert (headline["metric"], headline["target"], headline["gap"]) == ("miou", None, None)
+    assert headline["end"] is not None  # what the evaluation measured
+    card = json.loads(Path(finished["delivery"]["model_card"]).read_text())
+    assert card["targets"]["kpi"]["target"] is None and card["targets"]["kpi"]["value"] == headline["end"]
+    report = Path(finished["delivery"]["report"]).read_text()
+    assert "no target given" in report and "target none" in report and "short by" not in report
+
+
+def test_a_gap_analysis_only_plan_given_a_kpi_target_reports_against_it_and_still_completes(tmp_path):
+    harness = Harness(tmp_path)
+    request = task(workflow={"intent": GAP_ANALYSIS})
+    del request["deployment"]
+    plan_id = harness.create(request)
+    status = harness.reconcile_until_decision(plan_id)
+
+    finished = harness.service.finish(
+        "finish-1", plan_id, {"kind": "completed", "judgment": judgment(status), "reason": "done"}
+    )
+
+    assert finished["status"] == "completed"  # not stopped at the KPI: nothing to stop at
+    record = json.loads(Path(finished["delivery"]["record"]).read_text())
+    header = record["header"]
+    assert header["headline"]["target"] == request["kpi"]["objectives"][0]["target"]
+    assert header["target_met"] is False and header["headline"]["gap"] > 0
+    assert "short by" in Path(finished["delivery"]["report"]).read_text()
+
+
+def test_a_model_card_without_a_kpi_target_neither_meets_nor_misses_it(tmp_path):
+    """On the scripted backend, as above (it reads a mining pool the workflow does not)."""
+    harness = Harness(tmp_path)
+    data = {**TRAINING_DATA, "mining_pool": "s3://data/mining_pool"}
+    plan_id = harness.create(without_target(TRAINING, data=data))
+    status = harness.reconcile_until_decision(plan_id)
+
+    finished = harness.service.finish(
+        "finish-1", plan_id, {"kind": "completed", "judgment": judgment(status), "reason": "done"}
+    )
+
+    card = json.loads(Path(finished["delivery"]["model_card"]).read_text())
+    assert (card["targets"]["kpi"]["target"], card["targets"]["kpi"]["met"]) == (None, None)
+
+
+class _DatasetFails(ScriptedExecution):
+    """A gear backend whose Jobs fail on the dataset (the Astra vocabulary is not there)."""
+
+    ERROR = "The Astra gap analysis reads the dataset's PAS vocabulary at /data/vocab, which is not there"
+
+    def __init__(self):
+        super().__init__(SCENARIO, TASK_PROFILES)
+
+    def status(self, job_id):
+        return JobStatus(JobState.FAILED, self.ERROR, 0.0, "dataset")
+
+
+def test_a_failed_step_fails_a_plan_that_judges_nothing_instead_of_completing_it(tmp_path):
+    """A gap analysis whose dataset lacked the Astra vocabulary ended ``completed`` with nothing made
+    (seen on the GPU worker); it has no other teacher to try, so the failed step fails the plan."""
+    harness = Harness(tmp_path)
+    harness.reopen(_DatasetFails())
+    plan_id = harness.create(without_target(GAP_ANALYSIS))
+    harness.service.reported(plan_id, "submitted")
+
+    status = harness.reconcile_until_decision(plan_id)
+
+    assert (status["status"], status["next"]) == ("failed", "done")
+    assert status["reason"] == _DatasetFails.ERROR
+    (ended,) = harness.service.queue()["to_report"]
+    assert (ended["status"], ended["raw_error"]) == ("failed", _DatasetFails.ERROR)
+    assert "a step of its workflow failed" in ended["text"] and "preflight" not in ended["text"]
+    with pytest.raises(ConflictError) as refused:
+        harness.service.resume_plan("resume-1", plan_id)
+    assert refused.value.code == "plan_not_failed"
+    record = json.loads((tmp_path / "work" / plan_id / "delivery" / "report.json").read_text())
+    assert (record["header"]["record_state"], record["header"]["stop"]["case"]) == ("final", "step_failed")
+    assert record["resume"]["possible"] is False
+    assert [action["what"] for action in record["next_actions"]] == [
+        "fix what the step's error names, then ask KHAI for a new plan"
+    ]
+
+
+def test_a_failed_step_of_a_deft_plan_still_waits_for_the_plan_supervisor(tmp_path):
+    harness = Harness(tmp_path)
+    harness.reopen(_DatasetFails())
+    plan_id = harness.create()
+
+    assert harness.reconcile_until_decision(plan_id)["status"] == "awaiting_decision"
 
 
 def test_a_deft_plan_cannot_end_completed(tmp_path):

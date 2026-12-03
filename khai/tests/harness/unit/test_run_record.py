@@ -309,6 +309,17 @@ def test_a_workflow_that_trains_nothing_reports_the_start_checkpoints_score_as_s
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.78, 0.78, run_record.START)
     assert record["final"]["checkpoints"]["selection_rule"] == run_record.NOTHING_TRAINED_RULE
+    assert record["header"]["main_caveat"] == run_record.TEST_NOT_SCORED  # no training run to repeat
+    assert not any("run-to-run" in item for item in record["not_checked"])
+
+
+def test_a_model_line_names_only_what_the_plan_has():
+    plan = {**_plan([], status="completed", value=0.78), "unjudged": True}
+    plan["delivered"] = {**plan["delivered"], "file": None, "sha256": None}
+
+    report = run_record.render(run_record.build(plan, "final"))
+
+    assert "None" not in report and "no local file (round start, teacher " in report
 
 
 def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_start():
@@ -324,3 +335,5 @@ def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_
         "delivered": headline["end_is"],
         "selection_rule": run_record.KEEP_TRAINED_RULE,
     }
+    (round_,) = record["iterations"].values()
+    assert round_["how"] == "trained on the user's training set"  # not a search of the data pool

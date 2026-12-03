@@ -462,6 +462,7 @@ def _summary(task: Mapping[str, Any], gears: Mapping[str, Any]) -> dict[str, Any
         "targets": {
             name: f"{target['metric']} {bound(target['direction'])} {target['target']}"
             for name, target in targets(gears).items()
+            if target["target"] is not None
         },
         "datasets": {role: _location(dataset) for role, dataset in task["data"].items()},
         "budget": _budget_text(task),

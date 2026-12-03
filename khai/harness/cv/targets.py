@@ -39,8 +39,9 @@ def bound(direction: str) -> str:
 
 
 def meets(value: float | None, target: Mapping[str, Any]) -> bool:
-    """Whether ``value`` reaches ``target`` (``{target, direction}``); a missing value never does."""
-    if value is None:
+    """Whether ``value`` reaches ``target`` (``{target, direction}``); a missing value or target never
+    does."""
+    if value is None or target["target"] is None:
         return False
     if target["direction"] == Direction.MAXIMIZE:
         return value >= target["target"]
@@ -48,15 +49,18 @@ def meets(value: float | None, target: Mapping[str, Any]) -> bool:
 
 
 def targets(gears: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Target name -> ``{metric, target, direction}`` for every gear stage of ``gears``."""
+    """Target name -> ``{metric, target, direction}`` for every gear stage of ``gears``. Without any target
+    the first objective is still reported, its ``target`` None: what was measured, judged against nothing.
+    """
     kpi = gears["kpi"]
     result = {}
     goals = [objective for objective in kpi["objectives"] if objective.get("target") is not None]
+    goals = goals or kpi["objectives"][:1]
     for index, objective in enumerate(goals):
         name = ACCURACY if index == 0 else objective["metric"]
         result[name] = {
             "metric": objective["metric"],
-            "target": objective["target"],
+            "target": objective.get("target"),
             "direction": objective.get("direction") or Direction.MAXIMIZE.value,
         }
     for guard in kpi.get("guards", []):

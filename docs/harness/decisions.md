@@ -187,7 +187,7 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   complete a partial TaskSpec from the site's task defaults file named in the
   khai-cv config, then with the planner's input determination, and list every filled value in
   `defaults_applied`; a value the intent gives is never replaced.
-  - `data_root` expands into `<data_root>/<role>` for each dataset role.
+  - `data_root` expands into `<data_root>/<role>` for each dataset role the workflow reads.
   - The task comes from the binding `model.id` names.
   - The task profile's section, then the general `request` defaults, fill the rest (KPI,
     workflow and its settings, deployment, budget); a KPI objective takes its metric's direction
@@ -229,7 +229,8 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   - The Model Gear starts only after a succeeded Data Gear judged as "accuracy met,
     performance not".
 - **Budgets.**
-  - **Plan GPU hours:** `budget.gpu_hours`.
+  - **Plan GPU hours:** `budget.gpu_hours`; 200 (the CV defaults' `planner.budget`) when neither the
+    request nor the site's task defaults give it.
   - **Per-teacher GPU hours:** `gears.budget.gpu_hours` of the revision, which defaults to what
     the plan has left.
   - **Teacher cap:** `scope.max_teachers`.
