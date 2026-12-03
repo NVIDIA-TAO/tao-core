@@ -76,7 +76,7 @@ the plan ends, go to the user through Intake.
    `direction`. The latest stage's `values` hold what was measured. For every target:
    - `value`: copy it **exactly** from `values`. Never round, estimate or reuse a baseline.
    - `met`: with `maximize`, met means value ≥ target; with `minimize`, value ≤ target. A `null`
-     value is never met.
+     value is never met, and neither is a `null` target (a plan given no target reports what it measured).
 
    The judgment has this shape:
 

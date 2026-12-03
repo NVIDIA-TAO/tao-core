@@ -25,7 +25,7 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
     block named after that id (``{}`` when omitted; a custom workflow's block keeps its config's id;
     ``workflow_id`` names it). The canonical form is itself a valid request, so normalizing it again
     changes nothing. ``max_candidates`` and ``orientation`` stay unset unless given, so the planner's
-    defaults apply; a ``null`` model or KPI counts as omitted.
+    defaults apply; a ``null`` model, KPI or deployment counts as omitted.
     ``defaults`` are the caller's loaded khai.op defaults (the shipped ones when omitted). Raises
     ``ValueError`` naming the first invalid field.
     """
@@ -44,6 +44,8 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
         value.pop("kpi", None)
     else:
         value["kpi"] = _canonical_kpi(value["kpi"], value["task"][0])
+    if value.get("deployment") is None:
+        value.pop("deployment", None)
     value.setdefault("decisions", {"answerer": Answerer.AGENT.value})
     value.setdefault("target", {"kind": TargetKind.LOCAL.value})
     return value

@@ -94,7 +94,8 @@ def test_discovery_uses_profile_defaults_and_does_not_expose_method_configuratio
     info = PlanCompiler(harness.context, defaults).input_requirements("segmentation.semantic.v1")
     assert info["defaults"]["deployment"]["device"] == "profile"
     assert "not-for-catalog" not in json.dumps(info)
-    assert "budget.gpu_hours" in info["required_without_default"]
+    assert "budget.gpu_hours" not in info["required_without_default"]  # planner.budget: 200 GPU-hours
+    assert info["defaults"]["budget"] == {"gpu_hours": 200}
 
 
 def test_approval_facts_distinguish_limits_and_targets_from_guaranteed_outcomes(harness):

@@ -151,8 +151,8 @@ class Workflow:
             *(("gap_report",) if "analyze" in kinds else ()),
         )
         return PlanProfile(
-            # every plan's run record reports against the KPI target, so each needs one
-            requires=("deployment", "kpi_target") if loop else ("kpi_target",),
+            # a target is what a judged plan stops at or keeps by; any other plan reports what it measured
+            requires=("deployment", "kpi_target") if loop else ("kpi_target",) if judged else (),
             actions=("propose", "model-gear", "finish") if loop else ("finish",),
             delivers=delivers,
             ends_as=("candidate_found", "exhausted") if judged else ("completed",),

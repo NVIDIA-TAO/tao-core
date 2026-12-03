@@ -233,15 +233,19 @@ the worker never holds S3 credentials).
 
 Intake reads the kind of plan from your request. A gap analysis only or a training only plan is
 composed from what you ask for (a `user_<sha8>` workflow); the proposal names what it leaves out.
+Such a plan needs only the datasets its steps read (`proxy` for a gap analysis or an evaluation, `training`
+and `proxy` for training only), no deployment, and no KPI target unless it keeps the better checkpoint.
 
 | Kind | Sample request | Delivers |
 |---|---|---|
 | DEFT (default) | "Fine-tune the siglip2-pas model for PAS person re-identification on `<data>/` (proxy/ validation, mining_pool/ mining, benchmark/ held out). DEFT 2 rounds, 1 epoch per round. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | The best model, its run record, and the deployment when one was asked for |
-| Gap analysis only | "Run a gap analysis only of the siglip2-pas model on `<data>/` (proxy/ validation, benchmark/ held out). Evaluate the start checkpoint on proxy and analyze its failures. No training, no mining, no deployment. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | `gap_report.json`, the run record and a model card with `"file": null` (no model file) |
-| Training only | "Train the siglip2-pas model on the training set `<data>/mining_pool/`, validating on `<data>/proxy/`. Training only: 1 epoch, batch size 4, then evaluate the trained checkpoint on proxy, and keep the trained checkpoint as it is. No gap analysis, no mining, no deployment. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | The trained model, `training/training.json` (the trainer's per-epoch log) and `training/resume.ckpt` (its resume state), and the run record |
+| Gap analysis only | "Run a gap analysis only of the siglip2-pas model on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy and analyze its failures. No training, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | `gap_report.json`, the run record and a model card with `"file": null` (no model file) |
+| Training only | "Train the siglip2-pas model on the training set `<data>/mining_pool/`, validating on `<data>/proxy/`. Training only: 1 epoch, batch size 4, then evaluate the trained checkpoint on proxy, and keep the trained checkpoint as it is. No gap analysis, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | The trained model, `training/training.json` (the trainer's per-epoch log) and `training/resume.ckpt` (its resume state), and the run record |
 
 A gap analysis only or training only plan ends `completed` once its steps have run; it does not
-stop early at the KPI. The delivery of a training only plan looks like this:
+stop early at the KPI. A step that fails ends it `failed` with the step's error (for example the
+dataset's PAS vocabulary missing for the gap analysis); it has no other teacher to try and does not
+resume, so the user fixes what the error names and asks for a new plan. A KPI target given to it is reported against, not stopped at. The delivery of a training only plan looks like this:
 
 ```text
 <KHAI_WORK_DIR>/state/work/<plan id>/delivery/

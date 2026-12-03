@@ -99,10 +99,17 @@ class DeploymentPlanning(Document):
     budget_splits: dict[Gear, dict[BudgetPart, Fraction]]  # per gear; each split sums to 1
 
 
+class PlanBudget(Document):
+    """The ``planner.budget`` section: the GPU-hour budget of a plan whose request and site task defaults
+    give none."""
+
+    gpu_hours: PositiveFloat
+
+
 class Planner(Document):
     """The ``planner`` section: the values the host's planner and runner plan with: model selection, the
-    catalog view, the plan's selection policy, binding requirements and identity, dataset probing, and
-    each gear's workflow and budget split.
+    catalog view, the plan's selection policy, binding requirements and identity, dataset probing, each
+    gear's workflow and budget split, and the default plan budget.
     """
 
     selection: Selection
@@ -112,6 +119,7 @@ class Planner(Document):
     datasets: Datasets
     workflows: GearWorkflows
     deployment: DeploymentPlanning
+    budget: PlanBudget
 
 
 class Environment(Document):
@@ -451,6 +459,8 @@ def default_values() -> dict[str, Any]:
                 "embedding_roles": ["proxy", "mining_pool"],
             },
             "workflows": {"data_gear": "deft_mining", "model_gear": "compress", "hpo_gear": "hpo"},
+            # a plan's GPU-hour budget when neither the request nor the site's task defaults give one
+            "budget": {"gpu_hours": 200},
             "deployment": {
                 "budget_splits": {
                     "data_gear": {"teacher": 0.9, "reserve": 0.1},
