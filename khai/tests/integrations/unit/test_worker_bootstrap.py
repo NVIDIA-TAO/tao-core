@@ -64,10 +64,16 @@ def test_configuration_load_preserves_explicit_binding_and_defaults(tmp_path, co
     path = tmp_path / "config.json"
     path.write_text(json.dumps(wire(configuration)))
     assert load_configuration(path) == configuration
-    data = {**wire(configuration), "max_active_projects": 7, "stop_timeout_seconds": 30}
+    assert configuration.finished_plan_retention_seconds == 3 * 24 * 3600
+    data = {
+        **wire(configuration),
+        "max_active_projects": 7,
+        "stop_timeout_seconds": 30,
+        "finished_plan_retention_seconds": 86400.0,
+    }
     path.write_text(json.dumps(data))
     assert load_configuration(path) == replace(
-        configuration, max_active_projects=7, stop_timeout_seconds=30
+        configuration, max_active_projects=7, stop_timeout_seconds=30, finished_plan_retention_seconds=86400.0
     )
     assert not configuration.state_dir.exists()
     assert all(not root.exists() for root in configuration.allowed_mount_roots)
@@ -155,6 +161,9 @@ def test_configuration_policy_uses_explicit_docker_endpoint_and_unresolved_targe
         ("stop_timeout_seconds", 0),
         ("stop_timeout_seconds", 301),
         ("stop_timeout_seconds", 1.5),
+        ("finished_plan_retention_seconds", 60.0),
+        ("finished_plan_retention_seconds", 1e12),
+        ("finished_plan_retention_seconds", True),
         ("unexpected", "unsupported"),
         ("image", "should-be-in-project-request"),
         ("allowed_mount_roots", "/data"),

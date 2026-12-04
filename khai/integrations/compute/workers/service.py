@@ -22,6 +22,9 @@ from khai.integrations.compute.transport import validate_timeout
 if TYPE_CHECKING:
     from khai.integrations.compute.connections import WorkerConnection
 
+# How often the service prunes plans that ended past the worker's retention from its journals.
+DEFAULT_PRUNE_INTERVAL_SECONDS = 3600.0
+
 
 class WorkerExecutor(ComputePort, Protocol):
     """Target compute provider with durable transport-admission refusal."""
@@ -36,6 +39,10 @@ class WorkerExecutor(ComputePort, Protocol):
 
     async def enforce_safeguards(self) -> None:
         """Enforce durable safety deadlines and report retryable engine failures."""
+        ...
+
+    async def prune_finished_plans(self) -> int:
+        """Delete from the journals the plans that ended longer ago than the retention; how many."""
         ...
 
     async def check_mounts(self, spec: ProjectSpec) -> tuple[dict[str, str], dict[str, str]]:
@@ -57,9 +64,12 @@ class WorkerService:
         worker: WorkerExecutor,
         *,
         safeguard_interval_seconds: float = 1,
+        prune_interval_seconds: float = DEFAULT_PRUNE_INTERVAL_SECONDS,
     ) -> None:
         validate_timeout(safeguard_interval_seconds)
+        validate_timeout(prune_interval_seconds)
         self.safeguard_interval_seconds = safeguard_interval_seconds
+        self.prune_interval_seconds = prune_interval_seconds
         self.worker = worker
         self._connection: WorkerConnection | None = None
         self._stop: asyncio.Event | None = None
@@ -84,6 +94,7 @@ class WorkerService:
             async def safeguards() -> None:
                 attempts = 0
                 first_failure = last_warning = 0.0
+                next_prune = monotonic()  # the first pass prunes plans that ended before this start
                 while not stop.is_set():
                     try:
                         await self.worker.enforce_safeguards()
@@ -103,6 +114,9 @@ class WorkerService:
                                 now - first_failure,
                             )
                             last_warning = now
+                    if monotonic() >= next_prune:
+                        next_prune = monotonic() + self.prune_interval_seconds
+                        await self._prune()
                     try:
                         await asyncio.wait_for(stop.wait(), self.safeguard_interval_seconds)
                     except asyncio.TimeoutError:
@@ -126,6 +140,17 @@ class WorkerService:
                 await connection.drain()
             finally:
                 self._finished.set()
+
+    async def _prune(self) -> None:
+        """Prune the worker journals; a failure is logged and waits for the next interval."""
+        try:
+            await self.worker.prune_finished_plans()
+        except KhaiError as error:
+            logging.getLogger(__name__).warning(
+                "Pruning finished plans from the worker journals failed (error=%s); retrying in %.0f s",
+                error.code,
+                self.prune_interval_seconds,
+            )
 
     async def dispatch(self, request: WorkerRequest) -> WorkerReply:
         """Delegate a validated command and normalize safe, correlated failures."""

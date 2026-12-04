@@ -8,9 +8,11 @@ import logging
 import os
 import queue
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -4005,3 +4007,111 @@ def test_corrupt_closed_member_accounting_fences_live_budget_siblings(tmp_path, 
             await executor.shutdown()
 
     asyncio.run(scenario())
+
+
+def _in_plan(project, plan_id):
+    return replace(project, key=replace(project.key, plan_id=plan_id))
+
+
+def test_routine_commands_and_safety_passes_never_read_whole_journals(tmp_path, project):
+    runtime = FakeRuntime()
+    executor = worker(tmp_path, project, runtime)
+
+    def whole_journal():
+        raise AssertionError("a routine path read the whole journal")
+
+    async def scenario():
+        await executor.start()
+        try:
+            handle = await executor.prepare_project(project)
+            first = await executor.submit(job(project, "first"))
+            await wait_for(lambda: len(runtime.outputs) == 1)
+            runtime.finish("exec-1")
+            assert (await terminal(executor, first)).state is JobState.SUCCEEDED
+            # Startup recovery reads every record once; from here on, each read goes through an index.
+            executor.journal.entries = executor.projects.entries = whole_journal
+            await executor.enforce_safeguards()
+            second = await executor.submit(job(project, "second"))
+            await wait_for(lambda: len(runtime.outputs) == 2)
+            runtime.finish("exec-2")
+            assert (await terminal(executor, second)).state is JobState.SUCCEEDED
+            assert (await executor.get_project(handle)).state is ProjectState.READY
+            await executor.enforce_safeguards()
+            assert (await executor.close_project(handle)).state is ProjectState.CLOSED
+            assert await executor.prune_finished_plans() == 0
+        finally:
+            del executor.journal.entries, executor.projects.entries
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_plans_leave_the_journals_once_every_project_ended_past_the_retention(tmp_path, project, caplog):
+    runtime = FakeRuntime()
+    clock = Clock(time.time())
+    # The test moves the clock past the retention in one step; a host lease longer than that step
+    # keeps the safety pass from treating the jump as a lost host and stopping the active plan.
+    executor = worker(
+        tmp_path, project, runtime, clock=clock, host_disconnect_timeout_seconds=10 * 24 * 3600.0
+    )
+    done = gpu_project(_in_plan(project, "plan-done"))
+    active = _in_plan(project, "plan-active")
+    blocked = _in_plan(project, "plan-blocked")
+
+    async def finished_job(spec, number):
+        handle = await executor.prepare_project(spec)
+        operation = await executor.submit(job(spec, "job-" + str(number)))
+        await wait_for(lambda: len(runtime.outputs) == number)
+        runtime.finish("exec-" + str(number))
+        assert (await terminal(executor, operation)).state is JobState.SUCCEEDED
+        return handle
+
+    def intervals(spec):
+        with sqlite3.connect(executor.accounting.path) as db:
+            query = "SELECT COUNT(*) FROM intervals WHERE project=?"
+            return db.execute(query, (project_identity(spec.key),)).fetchone()[0]
+
+    def refuse(identity):
+        raise ProviderError("docker_unavailable", "The engine did not answer")
+
+    async def scenario():
+        await executor.start()
+        try:
+            done_handle = await finished_job(done, 1)
+            await finished_job(active, 2)
+            blocked_handle = await finished_job(blocked, 3)
+            assert (await executor.close_project(done_handle)).state is ProjectState.CLOSED
+            remove, runtime.remove_container = runtime.remove_container, refuse
+            with pytest.raises(ProviderError):
+                await executor.close_project(blocked_handle)  # ended, but its container stays
+            runtime.remove_container = remove
+            assert intervals(done) == 1
+            assert await executor.prune_finished_plans() == 0  # every plan ended within the retention
+
+            clock.value += executor.finished_plan_retention_seconds + 3600
+            await executor.record_host_contact(clock())
+            with caplog.at_level(logging.INFO, logger=entrypoint_module.__name__):
+                assert await executor.prune_finished_plans() == 1
+            assert "Pruned plan plan-done from the worker journals: 1 Projects and 1 Jobs" in caplog.text
+            assert executor.projects.plan_entries(done.key.scope, "plan-done") == ()
+            assert executor.journal.project_entries(done.key) == ()
+            assert intervals(done) == 0
+            # A plan whose container still awaits removal is kept until the safety pass removes it.
+            assert len(executor.projects.plan_entries(blocked.key.scope, "plan-blocked")) == 1
+            await executor.enforce_safeguards()
+            assert await executor.prune_finished_plans() == 1
+            assert executor.projects.plan_entries(blocked.key.scope, "plan-blocked") == ()
+            # A plan with a Project that has not ended keeps everything.
+            assert [entry.handle.key for entry in executor.projects.active_entries()] == [active.key]
+            assert len(executor.journal.project_entries(active.key)) == 1
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("retention", [60, 3651 * 24 * 3600.0, float("inf"), True, "3d"])
+def test_finished_plans_are_kept_from_an_hour_to_ten_years(tmp_path, project, retention):
+    with pytest.raises(ValidationError) as error:
+        worker(tmp_path, project, FakeRuntime(), finished_plan_retention_seconds=retention)
+    assert error.value.code == "invalid_journal_retention"

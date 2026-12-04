@@ -58,6 +58,7 @@ from khai.core.errors import (
     ErrorCategory,
     ErrorInfo,
     KhaiError,
+    NotFoundError,
     ProviderError,
     ValidationError,
 )
@@ -81,6 +82,11 @@ from khai.integrations.compute.telemetry import (
 from khai.integrations.compute.workers.accounting import WorkerAccounting
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.runtime import ContainerObservation, ContainerRuntime
+from khai.integrations.compute.workers.settings import (
+    DEFAULT_FINISHED_PLAN_RETENTION_SECONDS,
+    MAX_FINISHED_PLAN_RETENTION_SECONDS,
+    MIN_FINISHED_PLAN_RETENTION_SECONDS,
+)
 
 if TYPE_CHECKING:
     from khai.integrations.compute.workers.transfers import WorkerTransfers
@@ -342,6 +348,7 @@ class ExecutionWorker:
         resource_monitor: "ResourceMonitoring | None" = None,
         credentials: CredentialResolver | None = None,
         forward_output: bool = True,
+        finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS,
     ) -> None:
         if not isinstance(scope, AccessScope) or not isinstance(target_id, str) or not target_id.strip():
             raise ValidationError("invalid_worker_identity", "Worker scope and target are required")
@@ -364,6 +371,17 @@ class ExecutionWorker:
             raise CapabilityError("unsupported_execution_worker", "Execution worker requires a Unix target")
         if type(forward_output) is not bool:
             raise ValidationError("invalid_worker_configuration", "forward_output must be true or false")
+        if (
+            type(finished_plan_retention_seconds) not in (int, float)
+            or not math.isfinite(finished_plan_retention_seconds)
+            or not MIN_FINISHED_PLAN_RETENTION_SECONDS
+            <= finished_plan_retention_seconds
+            <= MAX_FINISHED_PLAN_RETENTION_SECONDS
+        ):
+            raise ValidationError(
+                "invalid_journal_retention", "Finished plans must be kept from one hour to ten years"
+            )
+        self.finished_plan_retention_seconds = float(finished_plan_retention_seconds)
         self.forward_output = forward_output
         self.scope, self.target_id = scope, target_id
         try:
@@ -403,7 +421,7 @@ class ExecutionWorker:
         try:
             self.accounting = WorkerAccounting(
                 self.state_dir / "accounting.sqlite",
-                existing_history=bool(self.journal.entries() or self.projects.entries()),
+                existing_history=not (self.journal.empty() and self.projects.empty()),
             )
         except KhaiError as error:
             # Preserve valid Project/Job journals so startup can stop their owned
@@ -441,7 +459,8 @@ class ExecutionWorker:
         self._streams: dict[str, Iterator[bytes]] = {}
         self._closing = False
         self._failed_tasks: set[str] = set()
-        self._cleanup_pending: set[str] = set()
+        # Ended Projects whose container is not removed yet, by request digest; each safety pass retries.
+        self._cleanup_pending: dict[str, ProjectHandle] = {}
         self._host_contact_lost = False
         self._operation_started: dict[str, float] = {}
         self._timing_emitted: set[str] = set()
@@ -760,9 +779,7 @@ class ExecutionWorker:
         if existing is None:
             await self._require_budget(spec)
             await asyncio.to_thread(self.launch_policy.validate, spec.container)
-            active = [
-                p for p in await asyncio.to_thread(self.projects.entries) if not p.snapshot.state.terminal
-            ]
+            active = await asyncio.to_thread(self.projects.active_entries)
             if len(active) >= self.max_active_projects:
                 raise ConflictError("worker_project_capacity", "Close a Project before preparing another")
         entry = await asyncio.to_thread(self.projects.reserve, spec)
@@ -1174,13 +1191,13 @@ class ExecutionWorker:
 
     async def _cleanup_container(self, entry: ProjectEntry) -> None:
         """Remove only this journal's stopped container, after preserving Job evidence."""
-        self._cleanup_pending.add(entry.handle.request_digest)
+        self._cleanup_pending[entry.handle.request_digest] = entry.handle
         observation = await asyncio.to_thread(
             self.runtime.inspect_container,
             entry.snapshot.container_id or "khai-project-" + project_identity(entry.handle.key)[:40],
         )
         if observation is None:
-            self._cleanup_pending.discard(entry.handle.request_digest)
+            self._cleanup_pending.pop(entry.handle.request_digest, None)
             await self._finish_resource_project(project_identity(entry.handle.key))
             return
         self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
@@ -1191,7 +1208,7 @@ class ExecutionWorker:
             )
             observation = await asyncio.to_thread(self.runtime.inspect_container, observation.container_id)
             if observation is None:
-                self._cleanup_pending.discard(entry.handle.request_digest)
+                self._cleanup_pending.pop(entry.handle.request_digest, None)
                 await self._finish_resource_project(project_identity(entry.handle.key))
                 return
             self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
@@ -1199,11 +1216,12 @@ class ExecutionWorker:
                 raise ProviderError("project_cleanup_pending", "Owned stale container has not stopped")
         await self._capture_exit(entry, observation)
         await asyncio.to_thread(self.runtime.remove_container, observation.container_id)
-        self._cleanup_pending.discard(entry.handle.request_digest)
+        self._cleanup_pending.pop(entry.handle.request_digest, None)
         await self._finish_resource_project(project_identity(entry.handle.key))
 
     async def _project_jobs(self, key: ProjectKey) -> list[JobEntry]:
-        return [e for e in await asyncio.to_thread(self.journal.entries) if project_key(e.handle.key) == key]
+        """The Project's Jobs, read through the journal's ``project`` index."""
+        return list(await asyncio.to_thread(self.journal.project_entries, key))
 
     @_accepted
     @observed("worker.project.close", component="execution_worker")
@@ -1901,7 +1919,7 @@ class ExecutionWorker:
 
     async def _budget_usage(self, spec: ProjectSpec) -> float:
         """Read one durable allowance across a group's Projects and generations."""
-        entries = await asyncio.to_thread(self.projects.entries)
+        entries = await asyncio.to_thread(self.projects.plan_entries, spec.key.scope, spec.key.plan_id)
         if spec.execution_budget_group is None:
             members = [entry for entry in entries if entry.handle.key == spec.key]
         else:
@@ -1967,7 +1985,7 @@ class ExecutionWorker:
         self._host_contact_lost = expired
         if expired:
             await asyncio.to_thread(self.accounting.expire)
-        entries = await asyncio.to_thread(self.projects.entries)
+        entries = await asyncio.to_thread(self.projects.active_entries)
         # Fence EVERY Project before potentially slow/failing Docker operations.
         # A reconnect must not resurrect Projects skipped after one failed stop.
         for entry in entries:
@@ -2014,7 +2032,7 @@ class ExecutionWorker:
                     entry.handle, ProjectState.STOP_REQUESTED, stop_reason="budget_exhausted"
                 )
         failure = None
-        for entry in await asyncio.to_thread(self.projects.entries):
+        for entry in await asyncio.to_thread(self.projects.active_entries):
             if entry.stop_kind and not entry.snapshot.state.terminal:
                 try:
                     await self._stop_project(entry.handle, entry.stop_kind)
@@ -2048,7 +2066,13 @@ class ExecutionWorker:
             await self._enforce_safeguards()
             engine_unavailable = False
             durable_failure = None
-            for entry in await asyncio.to_thread(self.projects.entries):
+            entries = list(await asyncio.to_thread(self.projects.active_entries))
+            for handle in tuple(self._cleanup_pending.values()):
+                try:
+                    entries.append(await asyncio.to_thread(self.projects.load, handle))
+                except NotFoundError:
+                    self._cleanup_pending.pop(handle.request_digest, None)
+            for entry in entries:
                 if entry.snapshot.state.terminal:
                     if entry.handle.request_digest not in self._cleanup_pending:
                         continue
@@ -2070,6 +2094,68 @@ class ExecutionWorker:
                     "Docker safeguard observation will be retried",
                     retryable=True,
                 )
+
+    @_accepted
+    async def prune_finished_plans(self) -> int:
+        """Delete from the journals every plan whose Projects all ended more than
+        ``finished_plan_retention_seconds`` ago: its Jobs, the GPU intervals of its Projects, then its
+        Projects (in that order, so an interrupted prune is finished by the next one). A plan is kept
+        while any of its containers awaits removal or any of its Jobs still has a task here. Returns
+        how many plans were pruned.
+
+        A pruned plan is unknown to this worker afterwards: if the host resumes it, its worker-side
+        execution budget starts over and an earlier Job's identity is no longer recognized (the host
+        keeps its own journals and treats a missing worker record as unknown, never as permission to
+        run again)."""
+        self._ready()
+        async with self._lock:
+            self._ready()
+            finished_before = self.clock() - self.finished_plan_retention_seconds
+            pruned = 0
+            for projects in await asyncio.to_thread(self.projects.finished_plans, finished_before):
+                if any(
+                    entry.handle.request_digest in self._cleanup_pending
+                    or entry.handle.request_digest in self._preparing
+                    for entry in projects
+                ):
+                    continue
+                keys = [entry.handle.key for entry in projects]
+                running = False
+                for key in keys:
+                    for job in await self._project_jobs(key):
+                        digest = job.handle.request_digest
+                        running = running or digest in self._tasks or digest in self._streams
+                if running:
+                    continue
+                jobs = await asyncio.to_thread(self.journal.forget_projects, keys)
+                if self.accounting is not None:
+                    await asyncio.to_thread(
+                        self.accounting.forget_projects, [project_identity(key) for key in keys]
+                    )
+                plan = keys[0]
+                count = await asyncio.to_thread(
+                    self.projects.forget_plan, plan.scope, plan.plan_id, finished_before
+                )
+                if not count:
+                    continue
+                pruned += 1
+                _LOGGER.info(
+                    "Pruned plan %s from the worker journals: %d Projects and %d Jobs, all ended "
+                    "more than %.0f hours ago",
+                    plan.plan_id,
+                    count,
+                    jobs,
+                    self.finished_plan_retention_seconds / 3600,
+                )
+                if self.telemetry is not None:
+                    self.telemetry.record(
+                        "worker.journal.pruned",
+                        component="execution_worker",
+                        category="compute",
+                        measurements={"projects": count, "jobs": jobs},
+                        plan_id=plan.plan_id,
+                    )
+            return pruned
 
     @_accepted
     async def record_host_contact(self, observed_at: float | None = None) -> None:

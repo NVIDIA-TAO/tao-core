@@ -144,7 +144,14 @@ def journal_job_records(journals: Path, plan_id: str) -> list[dict[str, Any]]:
 CALL_SECONDS = 120.0  # one controller call
 # Errors of a lost worker connection: the call is made again once the worker registers again (its accepted
 # operations survive the loss and are never replayed, so a repeated call re-attaches)
-RECONNECT_CODES = frozenset({"worker_connection_unavailable", "worker_disconnected", "compute_worker_unavailable"})
+RECONNECT_CODES = frozenset(
+    {"worker_connection_unavailable", "worker_disconnected", "compute_worker_unavailable"}
+)
+# Errors of a worker that is connected but slow: a command got no reply within the request timeout (its
+# outcome is unknown, the worker may still run it), or the host held a command back while the worker still
+# runs ones it stopped waiting for. The call is made again after a pause that doubles each time, so the
+# worker's queue drains instead of growing.
+SLOW_WORKER_CODES = frozenset({"worker_reply_timeout", "worker_busy"})
 _LOGGER = logging.getLogger(__name__)
 
 # Moves objects between this host's files and object URLs ({object URL: local file}) with this host's own
@@ -160,7 +167,8 @@ class ComputeTimings:
     project_ready_seconds: float = 1800.0  # the first pull of an operation image can take many minutes
     worker_wait_seconds: float = 60.0
     submit_seconds: float = 3600.0  # how long a submit is retried while the worker is busy
-    reconnect_seconds: float = 900.0  # how long a call waits for a lost worker to register again
+    reconnect_seconds: float = 900.0  # retry window from a call's first failure (lost or slow worker)
+    slow_worker_max_delay_seconds: float = 60.0  # the longest pause before calling a slow worker again
 
 
 class RegisteredCompute:
@@ -241,18 +249,57 @@ class RegisteredCompute:
     def call(self, work: Callable[[Any], Awaitable[Any]], timeout_seconds: float = CALL_SECONDS) -> Any:
         """``work(controller)`` run on the bound loop; its result. A lost worker connection
         (``RECONNECT_CODES``: the worker or the gateway restarted, the link dropped) is not the call's
-        failure: it is made again every ``poll_seconds`` until the worker registers again, for at most
-        ``timings.reconnect_seconds``. ``compute_not_started`` before ``start``, ``compute_call_timeout``
-        (cancelled) past the timeout; refused on the loop's own thread, which it would block."""
-        deadline = time.monotonic() + self.timings.reconnect_seconds
+        failure: it is made again every ``poll_seconds`` until the worker registers again. Nor is a worker
+        that is connected but slow (``SLOW_WORKER_CODES``: a command got no reply in time, or the worker is
+        still running commands the host stopped waiting for): the call is made again after ``poll_seconds``,
+        doubled after each such failure up to ``timings.slow_worker_max_delay_seconds``.
+
+        The first attempt has the whole ``timeout_seconds``, however long it runs; the retry window,
+        ``timings.reconnect_seconds``, starts when it fails, so a long first attempt (a Project's first image
+        pull, a Job start) never leaves a lost worker without time to come back. No pause or retry runs past
+        that window: a retry gets the time left when that is less than ``timeout_seconds``, and once the
+        window is spent the last of these errors is the call's (also when a retry it cut short times out).
+        ``compute_not_started`` before ``start``, ``compute_call_timeout`` (cancelled) past the timeout;
+        refused on the loop's own thread, which it would block."""
+        deadline: float | None = None  # set when the first attempt fails: reconnect_seconds from then on
+        failure: ProviderError | None = None  # the last connection-loss or slow-worker error
+        attempt, slow_delay = 0, self.timings.poll_seconds
         while True:
+            attempt += 1
+            budget = timeout_seconds
+            if deadline is not None:
+                budget = min(timeout_seconds, deadline - time.monotonic())
+                if budget <= 0:
+                    raise failure
             try:
-                return self._call_once(work, timeout_seconds)
+                return self._call_once(work, budget)
             except ProviderError as error:
-                if error.code not in RECONNECT_CODES or time.monotonic() >= deadline:
+                if failure is not None and budget < timeout_seconds and error.code == "compute_call_timeout":
+                    raise failure from None  # the window, not the caller's timeout, ran out
+                if error.code not in RECONNECT_CODES | SLOW_WORKER_CODES:
                     raise
-                _LOGGER.warning("Worker connection lost (%s); waiting for the worker to register again", error.code)
-                time.sleep(self.timings.poll_seconds)
+                failure = error
+                if deadline is None:
+                    deadline = time.monotonic() + self.timings.reconnect_seconds
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                if error.code in RECONNECT_CODES:
+                    _LOGGER.warning(
+                        "Worker connection lost (%s); waiting for the worker to register again", error.code
+                    )
+                    time.sleep(min(self.timings.poll_seconds, remaining))
+                    continue
+                pause = min(slow_delay, remaining)
+                slow_delay = min(slow_delay * 2, self.timings.slow_worker_max_delay_seconds)
+                _LOGGER.warning(
+                    "%s (%s); calling again in %g s (attempt %d)",
+                    error.info.message,
+                    error.code,
+                    pause,
+                    attempt,
+                )
+                time.sleep(pause)
 
     def _call_once(self, work: Callable[[Any], Awaitable[Any]], timeout_seconds: float) -> Any:
         """One ``call`` attempt."""

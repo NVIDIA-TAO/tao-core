@@ -75,6 +75,12 @@ CREDENTIAL_METHOD = "worker.resolve_credential"
 DEFAULT_OBJECT_URL_WAIT_SECONDS = 120.0
 DEFAULT_CREDENTIAL_WAIT_SECONDS = 120.0
 _MAX_PENDING_REQUESTS = 64
+# A command the host stopped waiting for less than this long ago may still be running on the worker:
+# the host sends no new command meanwhile (``worker_busy``), so a slow worker drains its queue instead
+# of getting more copies. An older one no longer holds commands back, so a hung command cannot block
+# the worker for good.
+_BUSY_ABANDONED_SECONDS = 300.0
+_SLOW_COMMAND_SECONDS = 10.0  # a worker logs each host command that took longer
 _MAX_PENDING_OBJECT_URLS = 16
 _MAX_PENDING_CREDENTIALS = 16
 _MAX_PENDING_CONTACTS = 64
@@ -170,6 +176,38 @@ def _unavailable() -> ProviderError:
     )
 
 
+def _reply_timeout(action: WorkerAction, timeout_seconds: float) -> ProviderError:
+    """A command was sent on a live connection and got no reply in time; it may still run."""
+    return ProviderError(
+        "worker_reply_timeout",
+        f"Worker did not answer {action.value} within {timeout_seconds:g} s; "
+        "the connection is still up and the command's outcome is unknown",
+        details={"outcome": "unknown", "action": action.value, "timeout_seconds": timeout_seconds},
+        retryable=True,
+    )
+
+
+def _heartbeat_timeout(lease_seconds: float) -> ProviderError:
+    return ProviderError(
+        "worker_heartbeat_timeout",
+        f"No heartbeat from the worker within its {lease_seconds:g} s lease",
+        retryable=True,
+    )
+
+
+def _disconnect_reason(error: BaseException | None) -> str:
+    """Why a registered worker's connection ended, as the host's log line says it."""
+    if error is None:
+        return "the connection closed"
+    if isinstance(error, KhaiError):
+        return f"{error.code}: {error.info.message}"
+    if isinstance(error, asyncio.TimeoutError):
+        return "a send to the worker timed out"
+    if isinstance(error, ConnectionError):
+        return "the WebSocket closed"
+    return f"the connection failed ({type(error).__name__})"
+
+
 def _object_url_unavailable() -> ProviderError:
     return ProviderError(
         "object_url_unavailable",
@@ -220,12 +258,22 @@ class WorkerBinding:
             raise ValidationError("invalid_worker_binding", "A validated AccessScope is required")
 
 
+@dataclass(frozen=True)
+class _Abandoned:
+    """A command the host stopped waiting for; the worker may still be running it."""
+
+    action: WorkerAction
+    at: float  # time.monotonic() when the host stopped waiting
+
+
 class _HostConnection:
     def __init__(self, registration: WorkerRegistration, channel: WorkerChannel) -> None:
         self.registration, self.channel = registration, channel
         self.ready = False
+        self.connected_at = time.monotonic()
+        self.close_reason: str | None = None  # set when the host itself ends the connection
         self.pending: dict[str, tuple[WorkerRequest, asyncio.Future]] = {}
-        self.abandoned: dict[str, WorkerAction] = {}
+        self.abandoned: dict[str, _Abandoned] = {}
         self.object_url_answers: set[asyncio.Task] = set()
         self.credential_answers: set[asyncio.Task] = set()
         self.telemetry_answers: set[asyncio.Task] = set()
@@ -233,12 +281,19 @@ class _HostConnection:
     def abandon(self, request: WorkerRequest, future: asyncio.Future) -> None:
         self.pending.pop(request.request_id, None)
         if not future.done():
-            self.abandoned[request.request_id] = request.action
+            self.abandoned[request.request_id] = _Abandoned(request.action, time.monotonic())
             future.cancel()
             if len(self.abandoned) >= _MAX_PENDING_REQUESTS:
                 # Accepted work is still unknown. Reconnect clears exhausted
                 # correlation capacity without replaying any command.
+                self.close_reason = f"{len(self.abandoned)} commands went unanswered"
                 self.abort()
+
+    def busy(self) -> int:
+        """How many commands the host stopped waiting for may still be running on the worker:
+        those abandoned less than ``_BUSY_ABANDONED_SECONDS`` ago that have not been answered."""
+        now = time.monotonic()
+        return sum(now - entry.at < _BUSY_ABANDONED_SECONDS for entry in self.abandoned.values())
 
     def abort(self) -> None:
         self.fail_pending()
@@ -541,6 +596,7 @@ class HostWorkerListener:
         task = asyncio.current_task()
         connection = None
         close_code = 1000
+        ended: BaseException | None = None  # what ended a registered connection, for its log line
         if self._closing or len(self._registering) >= self.max_pending_registrations:
             await channel.close(code=1013)
             return
@@ -555,21 +611,26 @@ class HostWorkerListener:
                 self._registering.discard(task)
             await self._receive(connection)
         except RpcProtocolError as error:
+            ended = error
             close_code = 1002
             try:
                 await channel.send(rpc_error(None, error.rpc_code, error.info.message))
             except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
                 pass
-        except ValidationError:
+        except ValidationError as error:
+            ended = error
             close_code = 1002
         except ConflictError as error:
+            ended = error
             close_code = 1013 if error.info.retryable else 1002
         except ProviderError as error:
+            ended = error
             close_code = 1013 if error.code == "worker_connection_limit" else 1000
-        except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
-            pass
+        except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError) as error:
+            ended = error
         finally:
             if connection is not None:
+                unanswered = len(connection.pending) + len(connection.abandoned)
                 connection.fail_pending()
                 for answer in (*connection.object_url_answers, *connection.credential_answers):
                     answer.cancel()
@@ -583,11 +644,32 @@ class HostWorkerListener:
                 if self._connections.get(worker_id) is connection:
                     self._connections.pop(worker_id)
                     self._record_worker_event(connection.registration, "disconnected")
+                    if connection.close_reason is not None:
+                        reason = connection.close_reason
+                    elif self._closing:
+                        reason = "the host listener is closing"
+                    else:
+                        reason = _disconnect_reason(ended)
+                    details = f"connected {time.monotonic() - connection.connected_at:.0f} s"
+                    if unanswered:
+                        details += f", {unanswered} command{'s' if unanswered != 1 else ''} without a reply"
+                    _LOGGER.warning("Worker %s disconnected: %s (%s)", worker_id, reason, details)
             self._handlers.discard(task)
             self._registering.discard(task)
             # Let the library flush the correlated protocol error before close;
             # only broken/expired close handshakes are aborted by WorkerChannel.
             await channel.close(code=close_code)
+
+    @staticmethod
+    def _late_reply(connection: _HostConnection, request_id: Any, abandoned: _Abandoned) -> None:
+        """Log a reply that came after the host stopped waiting; it is dropped, never acted on."""
+        _LOGGER.warning(
+            "Worker %s answered %s %.0f s after the host stopped waiting (request %r)",
+            connection.registration.worker_id,
+            abandoned.action.value,
+            time.monotonic() - abandoned.at,
+            request_id,
+        )
 
     def _record_worker_event(self, registration: WorkerRegistration, state: str) -> None:
         """Host-side presence stays observable while the remote collector is unreachable."""
@@ -608,8 +690,11 @@ class HostWorkerListener:
 
         while connection.channel.active:
             if deadline <= loop.time():
-                raise _unavailable()
-            message = await asyncio.wait_for(connection.channel.read(), deadline - loop.time())
+                raise _heartbeat_timeout(self.heartbeat_timeout_seconds)
+            try:
+                message = await asyncio.wait_for(connection.channel.read(), deadline - loop.time())
+            except asyncio.TimeoutError:
+                raise _heartbeat_timeout(self.heartbeat_timeout_seconds) from None
 
             if message.method is not None:
                 if message.id is None:  # No operations are performed for notifications.
@@ -634,7 +719,9 @@ class HostWorkerListener:
                     or set(params) != {"heartbeat_id"}
                 ):
                     await connection.channel.send(rpc_error(message.id, -32602, "Invalid heartbeat"))
-                    raise _unavailable()
+                    raise ProviderError(
+                        "worker_heartbeat_invalid", "The worker sent an invalid heartbeat", retryable=True
+                    )
                 last_heartbeat = heartbeat
                 deadline = loop.time() + self.heartbeat_timeout_seconds
                 await connection.channel.send(rpc_result(message.id, {"heartbeat_id": heartbeat}))
@@ -642,7 +729,7 @@ class HostWorkerListener:
 
             if "error" in message.value:
                 if message.id in connection.abandoned:
-                    connection.abandoned.pop(message.id)
+                    self._late_reply(connection, message.id, connection.abandoned.pop(message.id))
                     continue
                 pending = connection.pending.get(message.id)
                 if pending is None or pending[1].done():
@@ -671,8 +758,8 @@ class HostWorkerListener:
             if message.id != reply.request_id:
                 raise ValidationError("worker_reply_mismatch", "Response identity differs from payload")
             abandoned = connection.abandoned.get(reply.request_id)
-            if abandoned is not None and abandoned == reply.action:
-                connection.abandoned.pop(reply.request_id)
+            if abandoned is not None and abandoned.action == reply.action:
+                self._late_reply(connection, reply.request_id, connection.abandoned.pop(reply.request_id))
                 continue
             pending = connection.pending.get(reply.request_id)
             if pending is None or pending[0].action != reply.action or pending[1].done():
@@ -826,6 +913,16 @@ class HostWorkerListener:
             )
         if request.request_id in connection.pending or request.request_id in connection.abandoned:
             raise ConflictError("duplicate_worker_request", "Request identity is already pending")
+        busy = connection.busy()
+        if busy:
+            # More copies would only queue behind the commands it is still running.
+            raise RequestNotSentError(
+                "worker_busy",
+                f"Worker is still running {busy} command{'s' if busy != 1 else ''} "
+                "the host stopped waiting for",
+                {"abandoned": busy},
+                retryable=True,
+            )
         if len(connection.pending) + len(connection.abandoned) >= _MAX_PENDING_REQUESTS:
             raise RequestNotSentError(
                 "worker_request_limit", "Worker pending request limit reached", retryable=True
@@ -850,20 +947,23 @@ class HostWorkerListener:
             raise RequestNotSentCancelled from None
         except asyncio.TimeoutError:
             if sent:
+                # The connection stays: the worker may still be running the command.
                 connection.abandon(request, future)
-            elif queued.is_set():
+                raise _reply_timeout(request.action, self.request_timeout_seconds) from None
+            if queued.is_set():
+                connection.close_reason = "a command could not be sent within the request timeout"
                 connection.abort()
-            else:
-                raise RequestNotSentError(
-                    "worker_send_timeout", "Request timed out before send", retryable=True
-                ) from None
-            raise _unavailable() from None
+                raise _unavailable() from None
+            raise RequestNotSentError(
+                "worker_send_timeout", "Request timed out before send", retryable=True
+            ) from None
         except RequestNotSentError:
             raise
         except (KhaiError, OSError, ConnectionError):
             connection.pending.pop(request.request_id, None)
             future.cancel()
             if connection.ready:
+                connection.close_reason = "sending a command to the worker failed"
                 connection.abort()
             raise _unavailable() from None
         finally:
@@ -1594,6 +1694,7 @@ class WorkerConnection:
             task.exception()
 
     async def _dispatch(self, request: WorkerRequest, uplink: _Uplink) -> None:
+        started = time.monotonic()
         try:
             reply = await self.dispatch(request)
             if (
@@ -1609,6 +1710,16 @@ class WorkerConnection:
                 request_id=request.request_id,
                 action=request.action,
                 error=ProviderError("worker_internal_error", "Worker command could not complete").info,
+            )
+        elapsed = time.monotonic() - started
+        if elapsed > _SLOW_COMMAND_SECONDS:
+            # The host may have stopped waiting for this reply; this says where the time went.
+            _LOGGER.warning(
+                "Host request %r (%s) took %.1f s%s",
+                request.request_id,
+                request.action.value,
+                elapsed,
+                f" and failed ({reply.error.code})" if reply.error is not None else "",
             )
         # A reply goes back only on the connection its command arrived on.
         if uplink.open:

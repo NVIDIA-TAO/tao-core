@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+import re
 import socket
 from dataclasses import replace
 
@@ -18,7 +19,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import ConflictError, KhaiError, ProviderError, ValidationError
-from khai.integrations.compute.channel import WorkerChannel, rpc_request, rpc_result
+from khai.integrations.compute.channel import WorkerChannel, rpc_error, rpc_request, rpc_result
 from khai.integrations.compute.connections import HostWorkerListener, WorkerBinding, WorkerConnection
 from khai.integrations.compute.object_url_messages import (
     CredentialRequest,
@@ -2065,8 +2066,10 @@ def test_protocol_close_with_pending_command_keeps_selected_close_code(binding):
     asyncio.run(scenario())
 
 
-def test_exhausted_abandoned_correlations_disconnect_without_replaying(binding, monkeypatch):
+def test_exhausted_abandoned_correlations_disconnect_without_replaying(binding, monkeypatch, caplog):
     import khai.integrations.compute.connections as module
+
+    caplog.set_level(logging.WARNING, logger="khai.integrations")
 
     async def scenario():
         monkeypatch.setattr(module, "_MAX_PENDING_REQUESTS", 2)
@@ -2076,15 +2079,18 @@ def test_exhausted_abandoned_correlations_disconnect_without_replaying(binding, 
         pending = []
         replacement = None
         try:
-            for identifier in ("abandoned-1", "abandoned-2"):
-                call = asyncio.create_task(
-                    host.transport(binding.worker_id).call(request(binding, identifier))
+            # Both are sent before either is abandoned: once one is, the host holds new commands back.
+            identifiers = ("abandoned-1", "abandoned-2")
+            for identifier in identifiers:
+                pending.append(
+                    asyncio.create_task(host.transport(binding.worker_id).call(request(binding, identifier)))
                 )
-                pending.append(call)
-                assert (await channel.read()).id == identifier
+            assert {(await channel.read()).id for _ in identifiers} == set(identifiers)
+            for call in pending:
                 with pytest.raises(ProviderError) as failure:
                     await call
-                assert failure.value.info.details == {"outcome": "unknown"}
+                assert failure.value.code == "worker_reply_timeout"
+                assert failure.value.info.details["outcome"] == "unknown"
             await wait_until(lambda: not host.is_connected(binding.worker_id))
             replacement = await connected_channel(host, binding)
             fresh = request(binding, "fresh")
@@ -2102,6 +2108,219 @@ def test_exhausted_abandoned_correlations_disconnect_without_replaying(binding, 
             await host.close()
 
     asyncio.run(scenario())
+    disconnects = [m for m in caplog.messages if m.startswith("Worker worker-1 disconnected:")]
+    assert disconnects[0].startswith(
+        "Worker worker-1 disconnected: 2 commands went unanswered (connected "
+    )
+    assert disconnects[0].endswith(" s, 2 commands without a reply)")
+
+
+def test_a_reply_timeout_keeps_the_connection_and_says_so(binding):
+    """No reply in time is not a lost connection: it has its own code, names the command and the
+    timeout, leaves the outcome unknown and keeps the worker registered on the same connection."""
+
+    async def scenario():
+        host = listener(binding, heartbeat_timeout_seconds=3, request_timeout_seconds=0.1)
+        await host.start()
+        channel = await connected_channel(host, binding)
+        registered = host._connections[binding.worker_id]
+        try:
+            call = asyncio.create_task(host.transport(binding.worker_id).call(request(binding, "slow")))
+            assert (await channel.read()).id == "slow"
+            with pytest.raises(ProviderError) as failure:
+                await call
+            assert not isinstance(failure.value, RequestNotSentError)  # it was sent
+            assert failure.value.code == "worker_reply_timeout"
+            assert failure.value.info.retryable
+            assert dict(failure.value.info.details) == {
+                "outcome": "unknown",
+                "action": "lookup_project",
+                "timeout_seconds": 0.1,
+            }
+            assert "lookup_project within 0.1 s" in failure.value.info.message
+            assert host.is_connected(binding.worker_id)
+            assert host._connections[binding.worker_id] is registered
+        finally:
+            await channel.close()
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_new_commands_wait_while_the_worker_runs_ones_the_host_stopped_waiting_for(binding):
+    """After a reply timeout the worker may still be running the command: nothing more is sent
+    (``worker_busy``, provably not sent) until it answers, so retries cannot pile up behind it."""
+
+    async def scenario():
+        host = listener(binding, heartbeat_timeout_seconds=3, request_timeout_seconds=0.1)
+        await host.start()
+        channel = await connected_channel(host, binding)
+        registered = host._connections[binding.worker_id]
+        transport = host.transport(binding.worker_id)
+        try:
+            slow = asyncio.create_task(transport.call(request(binding, "slow")))
+            assert (await channel.read()).id == "slow"
+            with pytest.raises(ProviderError):
+                await slow
+            with pytest.raises(RequestNotSentError) as held:
+                await transport.call(request(binding, "next"))
+            assert held.value.code == "worker_busy"
+            assert held.value.info.retryable
+            assert held.value.info.details["abandoned"] == 1
+            assert "next" not in registered.pending
+            # The worker answers the abandoned command, so the next one goes out.
+            await channel.send(rpc_result("slow", reply(request(binding, "slow")).to_dict()))
+            await wait_until(lambda: not registered.abandoned)
+            following = asyncio.create_task(transport.call(request(binding, "next")))
+            assert (await channel.read()).id == "next"
+            await channel.send(rpc_result("next", reply(request(binding, "next")).to_dict()))
+            assert await following == reply(request(binding, "next"))
+            assert host._connections[binding.worker_id] is registered
+        finally:
+            await channel.close()
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_commands_abandoned_long_ago_no_longer_hold_new_ones_back(binding, monkeypatch):
+    """A command the worker never answers cannot block it for good: past the busy window new
+    commands are sent again, and the old command's late reply is still recognized."""
+    import khai.integrations.compute.connections as module
+
+    monkeypatch.setattr(module, "_BUSY_ABANDONED_SECONDS", 0.05)
+
+    async def scenario():
+        host = listener(binding, heartbeat_timeout_seconds=3, request_timeout_seconds=0.1)
+        await host.start()
+        channel = await connected_channel(host, binding)
+        registered = host._connections[binding.worker_id]
+        transport = host.transport(binding.worker_id)
+        try:
+            slow = asyncio.create_task(transport.call(request(binding, "slow")))
+            assert (await channel.read()).id == "slow"
+            with pytest.raises(ProviderError):
+                await slow
+            await asyncio.sleep(0.06)
+            following = asyncio.create_task(transport.call(request(binding, "next")))
+            assert (await channel.read()).id == "next"
+            await channel.send(rpc_result("next", reply(request(binding, "next")).to_dict()))
+            assert await following == reply(request(binding, "next"))
+            await channel.send(rpc_result("slow", reply(request(binding, "slow")).to_dict()))
+            await wait_until(lambda: not registered.abandoned)
+            assert host._connections[binding.worker_id] is registered
+        finally:
+            await channel.close()
+            await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_late_replies_are_logged_with_how_late_they_came(binding, caplog):
+    caplog.set_level(logging.WARNING, logger="khai.integrations")
+
+    async def scenario():
+        host = listener(binding, heartbeat_timeout_seconds=3, request_timeout_seconds=0.1)
+        await host.start()
+        channel = await connected_channel(host, binding)
+        registered = host._connections[binding.worker_id]
+        transport = host.transport(binding.worker_id)
+        try:
+            identifiers = ("late-result", "late-error")
+            calls = [asyncio.create_task(transport.call(request(binding, name))) for name in identifiers]
+            assert {(await channel.read()).id for _ in identifiers} == set(identifiers)
+            for call in calls:
+                with pytest.raises(ProviderError):
+                    await call
+            await channel.send(rpc_result("late-result", reply(request(binding, "late-result")).to_dict()))
+            await channel.send(rpc_error("late-error", -32603, "Internal error"))
+            await wait_until(lambda: not registered.abandoned)
+            assert host._connections[binding.worker_id] is registered
+        finally:
+            await channel.close()
+            await host.close()
+
+    asyncio.run(scenario())
+    late = [m for m in caplog.messages if m.startswith("Worker worker-1 answered")]
+    assert len(late) == 2
+    for name, line in zip(("late-result", "late-error"), late, strict=True):
+        assert line.startswith("Worker worker-1 answered lookup_project ")
+        assert line.endswith(f" s after the host stopped waiting (request '{name}')")
+
+
+def test_a_worker_disconnect_is_logged_with_why(binding, caplog):
+    """The host logs each registered worker's disconnect with its reason: here the worker closing its
+    WebSocket, then a worker that stops sending heartbeats past its lease."""
+    caplog.set_level(logging.WARNING, logger="khai.integrations")
+
+    async def scenario():
+        host = listener(binding, heartbeat_timeout_seconds=0.2)
+        await host.start()
+        try:
+            closing = await connected_channel(host, binding)
+            await closing.close()
+            await wait_until(lambda: not host.is_connected(binding.worker_id))
+            silent = await connected_channel(host, binding)
+            try:
+                await wait_until(lambda: not host.is_connected(binding.worker_id))
+            finally:
+                await silent.close()
+        finally:
+            await host.close()
+
+    asyncio.run(scenario())
+    disconnects = [m for m in caplog.messages if m.startswith("Worker worker-1 disconnected:")]
+    assert len(disconnects) == 2
+    assert re.fullmatch(
+        r"Worker worker-1 disconnected: the WebSocket closed \(connected \d+ s\)", disconnects[0]
+    )
+    assert re.fullmatch(
+        r"Worker worker-1 disconnected: worker_heartbeat_timeout: No heartbeat from the worker within "
+        r"its 0\.2 s lease \(connected \d+ s\)",
+        disconnects[1],
+    )
+
+
+def test_the_worker_logs_a_slow_command_with_its_outcome(binding, monkeypatch, caplog):
+    import khai.integrations.compute.connections as module
+
+    monkeypatch.setattr(module, "_SLOW_COMMAND_SECONDS", 0.02)
+    caplog.set_level(logging.WARNING, logger="khai.integrations")
+
+    async def scenario():
+        async def dispatch(command):
+            if command.request_id != "fast":
+                await asyncio.sleep(0.05)
+            if command.request_id == "failing":
+                raise ProviderError("project_not_found", "No such Project")
+            return reply(command)
+
+        host = listener(binding)
+        await host.start()
+        stop = asyncio.Event()
+        connection = worker(binding, host, dispatch)
+        running = asyncio.create_task(connection.run(stop))
+        try:
+            await host.wait_for_worker(binding.worker_id)
+            transport = host.transport(binding.worker_id)
+            for name in ("fast", "slow"):
+                assert await transport.call(request(binding, name)) == reply(request(binding, name))
+            failed = await transport.call(request(binding, "failing"))
+            assert failed.error.code == "project_not_found"
+        finally:
+            stop.set()
+            await running
+            await connection.drain()
+            await host.close()
+
+    asyncio.run(scenario())
+    slow = [m for m in caplog.messages if m.startswith("Host request")]
+    assert len(slow) == 2
+    assert re.fullmatch(r"Host request 'slow' \(lookup_project\) took \d+\.\d s", slow[0])
+    assert re.fullmatch(
+        r"Host request 'failing' \(lookup_project\) took \d+\.\d s and failed \(project_not_found\)",
+        slow[1],
+    )
 
 
 @pytest.mark.parametrize(
