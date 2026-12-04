@@ -5,6 +5,7 @@
 
 import math
 import sqlite3
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -48,6 +49,8 @@ class WorkerAccounting:
                 "CREATE TABLE IF NOT EXISTS intervals (job TEXT PRIMARY KEY, project TEXT NOT NULL, "
                 "started REAL NOT NULL, ended REAL, uncertain INTEGER NOT NULL DEFAULT 0)"
             )
+            # Project totals read one Project's intervals, not every interval the worker kept.
+            db.execute("CREATE INDEX IF NOT EXISTS intervals_project ON intervals(project)")
             if existing_history and db.execute("SELECT id FROM clock WHERE id=1").fetchone() is None:
                 raise ProviderError(
                     "worker_accounting_missing", "Existing execution history has no host deadline"
@@ -160,6 +163,15 @@ class WorkerAccounting:
                 "WHERE job=? AND ended IS NULL",
                 (now, int(uncertain), job),
             )
+
+    def forget_projects(self, projects: Iterable[str]) -> int:
+        """Delete the intervals of Projects (``project_identity`` digests) whose plan was pruned
+        from the worker journals; how many were deleted."""
+        deleted = 0
+        with self._db() as db:
+            for project in projects:
+                deleted += db.execute("DELETE FROM intervals WHERE project=?", (project,)).rowcount
+        return deleted
 
     def require_interval(self, job: str) -> None:
         """Reject missing execution timing evidence during recovery."""

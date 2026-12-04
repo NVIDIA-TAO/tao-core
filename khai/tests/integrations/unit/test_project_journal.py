@@ -5,6 +5,7 @@
 
 import json
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
@@ -190,7 +191,7 @@ def test_unsupported_versions_and_missing_metadata_are_not_silently_recreated(jo
     with pytest.raises(SchemaVersionError):
         journal.load(handle)
     with sqlite3.connect(journal.path) as db:
-        db.execute("UPDATE project_metadata SET version=2")
+        db.execute("UPDATE project_metadata SET version=3")
     with pytest.raises(SchemaVersionError):
         ProjectJournal(journal.path)
     with sqlite3.connect(journal.path) as db:
@@ -282,3 +283,69 @@ def test_private_container_exit_evidence_roundtrips_and_can_only_be_appended_onc
         journal.change(handle, lambda old: replace(old, exit_evidence=None))
     with pytest.raises(ValidationError):
         ContainerExitEvidence(log_tail=b"x" * 65537)
+
+
+def _project(spec, *, plan_id="plan", project_id="project", target_id=None):
+    key = replace(spec.key, plan_id=plan_id, project_id=project_id, target_id=target_id or spec.key.target_id)
+    return replace(spec, key=key)
+
+
+def _end(journal, entry, state=ProjectState.CLOSED):
+    return journal.change(entry.handle, lambda old: replace(old, snapshot=replace(old.snapshot, state=state)))
+
+
+def test_routine_reads_select_active_projects_and_one_plan(journal, spec):
+    first = journal.reserve(spec)
+    sibling = journal.reserve(_project(spec, project_id="sibling"))
+    remote = journal.reserve(_project(spec, project_id="remote", target_id="remote"))
+    elsewhere = journal.reserve(_project(spec, plan_id="other-plan"))
+    sibling = _end(journal, sibling)
+    assert journal.active_entries() == (first, remote, elsewhere)
+    assert journal.plan_entries(spec.key.scope, "plan") == (first, sibling, remote)
+    assert journal.plan_entries(spec.key.scope, "other-plan") == (elsewhere,)
+    assert journal.plan_entries(AccessScope(user_id="other", workspace_id="workspace"), "plan") == ()
+    with pytest.raises(ValidationError):
+        journal.plan_entries(spec.key.scope, "")
+
+
+def test_only_plans_whose_projects_all_ended_before_the_cutoff_are_forgotten(journal, spec):
+    ended = _end(journal, journal.reserve(spec))
+    cancelled = _end(journal, journal.reserve(_project(spec, project_id="sibling")), ProjectState.CANCELLED)
+    running = journal.reserve(_project(spec, plan_id="running-plan"))
+    _end(journal, journal.reserve(_project(spec, plan_id="running-plan", project_id="done")))
+    later, earlier = time.time() + 3600, time.time() - 3600
+    assert journal.finished_plans(later) == ((ended, cancelled),)
+    assert journal.finished_plans(earlier) == ()
+    assert journal.forget_plan(spec.key.scope, "plan", earlier) == 0  # ended after the cutoff
+    assert journal.forget_plan(spec.key.scope, "running-plan", later) == 0  # one Project still runs
+    assert journal.forget_plan(spec.key.scope, "plan", later) == 2
+    assert journal.plan_entries(spec.key.scope, "plan") == ()
+    assert journal.active_entries() == (running,)
+    assert not journal.empty()
+    with pytest.raises(ValidationError):
+        journal.finished_plans(float("nan"))
+
+
+def test_a_version_1_project_journal_is_migrated_in_place_when_opened(tmp_path, spec):
+    source = ProjectJournal(tmp_path / "source.sqlite")
+    active = source.reserve(spec)
+    ended = _end(source, source.reserve(_project(spec, project_id="ended")))
+    with sqlite3.connect(source.path) as db:
+        rows = db.execute("SELECT identity,record FROM compute_projects ORDER BY rowid").fetchall()
+    path = tmp_path / "version-1.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE project_metadata (version INTEGER NOT NULL)")
+        db.execute("INSERT INTO project_metadata(version) VALUES(1)")
+        db.execute("CREATE TABLE compute_projects (identity TEXT PRIMARY KEY, record TEXT NOT NULL)")
+        db.executemany("INSERT INTO compute_projects VALUES(?,?)", rows)
+    migrated = ProjectJournal(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT version FROM project_metadata").fetchall() == [(2,)]
+        flags = db.execute(
+            "SELECT terminal, finished_at IS NOT NULL FROM compute_projects ORDER BY rowid"
+        ).fetchall()
+    assert flags == [(0, 0), (1, 1)]
+    assert migrated.entries() == (active, ended)
+    assert migrated.active_entries() == (active,)
+    assert migrated.finished_plans(time.time() + 3600) == ()  # its plan still has an active Project

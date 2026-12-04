@@ -11,6 +11,7 @@ from dataclasses import replace
 import pytest
 
 from khai.core.contracts.callbacks import ExecutionRef
+from khai.core.contracts.compute_projects import project_key
 from khai.core.contracts.jobs import (
     ContainerSpec,
     JobAdmission,
@@ -30,6 +31,7 @@ from khai.core.errors import (
 )
 from khai.integrations.compute.backends.registered import RegisteredCompute, journal_job_records
 from khai.integrations.compute.journal import JobJournal, SubmissionState
+from khai.integrations.compute.projects import project_identity
 
 
 def test_host_reservation_and_attempt_evidence_survive_reopen(journal, spec):
@@ -359,7 +361,7 @@ def test_unknown_database_and_record_schema_versions_fail_explicitly(journal, sp
     with pytest.raises(SchemaVersionError):
         journal.load(handle)
     with sqlite3.connect(journal.path) as db:
-        db.execute("UPDATE compute_metadata SET version=2")
+        db.execute("UPDATE compute_metadata SET version=3")
     with pytest.raises(SchemaVersionError):
         JobJournal(journal.path)
 
@@ -558,3 +560,97 @@ def test_a_diagnosis_reads_a_plans_jobs_from_the_journal_file_alone(journal, spe
     assert journal_job_records(tmp_path / "missing", "plan") == []
     assert RegisteredCompute(never_connects, journals=tmp_path).job_records("plan") == [record]
     assert RegisteredCompute(never_connects).job_records("plan") == []
+
+
+def _job(spec, *, project_id="project", job_id="job-2", submission="submit-2"):
+    execution = replace(spec.key.execution, project_id=project_id, job_id=job_id)
+    return replace(spec, key=replace(spec.key, execution=execution), submission_key=submission)
+
+
+def _rows(journal):
+    with sqlite3.connect(journal.path) as db:
+        return db.execute("SELECT job_key,submission,record FROM compute_jobs ORDER BY rowid").fetchall()
+
+
+def _version_1_journal(path, rows):
+    """A journal in the version 1 layout (no ``project`` column) holding ``rows``."""
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE compute_metadata (version INTEGER NOT NULL)")
+        db.execute("INSERT INTO compute_metadata(version) VALUES(1)")
+        db.execute(
+            "CREATE TABLE compute_jobs (job_key TEXT PRIMARY KEY, submission TEXT UNIQUE NOT NULL, "
+            "record TEXT NOT NULL, logs BLOB NOT NULL DEFAULT X'', "
+            "truncated INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.executemany("INSERT INTO compute_jobs(job_key,submission,record) VALUES(?,?,?)", rows)
+
+
+def test_a_projects_jobs_are_read_through_the_project_index_alone(journal, spec):
+    first = journal.reserve(spec)
+    other = journal.reserve(_job(spec, project_id="other", job_id="other", submission="submit-other"))
+    refused = journal.reject_worker_submission(_job(spec), ConflictError("project_busy", "Busy").info)
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE compute_jobs SET record=? WHERE rowid=2", ("unreadable",))
+    # Another Project's unreadable record is never decoded by a read of one Project's Jobs ...
+    jobs = journal.project_entries(project_key(spec.key))
+    assert [entry.handle for entry in jobs] == [first.handle, refused.handle]
+    # ... while a read of the whole journal still finds it.
+    with pytest.raises(ProviderError):
+        journal.entries()
+    with sqlite3.connect(journal.path) as db:
+        columns = [row[0] for row in db.execute("SELECT project FROM compute_jobs ORDER BY rowid")]
+    project = project_identity(project_key(spec.key))
+    elsewhere = project_identity(project_key(other.handle.key))
+    assert columns == [project, elsewhere, project]
+    with pytest.raises(ValidationError):
+        journal.project_entries(spec.key)
+
+
+def test_forgetting_projects_deletes_only_their_jobs(journal, spec):
+    assert journal.empty()
+    first = journal.reserve(spec)
+    second = journal.reserve(_job(spec))
+    kept = journal.reserve(_job(spec, project_id="other", job_id="other", submission="submit-other"))
+    assert not journal.empty()
+    assert journal.forget_projects([project_key(spec.key)]) == 2
+    assert journal.project_entries(project_key(spec.key)) == ()
+    assert journal.entries() == (kept,)
+    for handle in (first.handle, second.handle):
+        with pytest.raises(NotFoundError):
+            journal.load(handle)
+    assert journal.forget_projects([project_key(kept.handle.key)]) == 1
+    assert journal.empty()
+
+
+def test_a_version_1_journal_is_migrated_in_place_when_opened(tmp_path, spec):
+    source = JobJournal(tmp_path / "source.sqlite")
+    first = source.reserve(spec)
+    other = source.reserve(_job(spec, project_id="other", job_id="other", submission="submit-other"))
+    second = source.reserve(_job(spec))
+    path = tmp_path / "version-1.sqlite"
+    _version_1_journal(path, _rows(source))
+    migrated = JobJournal(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT version FROM compute_metadata").fetchall() == [(2,)]
+        assert db.execute("SELECT COUNT(*) FROM compute_jobs WHERE project IS NULL").fetchone() == (0,)
+        indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "compute_jobs_project" in indexes
+    assert migrated.entries() == source.entries()
+    jobs = migrated.project_entries(project_key(spec.key))
+    assert [entry.handle for entry in jobs] == [first.handle, second.handle]
+    assert [e.handle for e in migrated.project_entries(project_key(other.handle.key))] == [other.handle]
+    assert JobJournal(path).entries() == source.entries()  # opening it again changes nothing
+
+
+def test_a_version_1_journal_that_cannot_be_migrated_is_left_unchanged(tmp_path, spec):
+    source = JobJournal(tmp_path / "source.sqlite")
+    source.reserve(spec)
+    path = tmp_path / "version-1.sqlite"
+    _version_1_journal(path, [*_rows(source), ("key", "submission", "unreadable")])
+    with pytest.raises(ProviderError):
+        JobJournal(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT version FROM compute_metadata").fetchall() == [(1,)]
+        columns = {row[1] for row in db.execute("PRAGMA table_info(compute_jobs)")}
+    assert "project" not in columns

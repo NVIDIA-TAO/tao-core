@@ -6,7 +6,7 @@
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from khai.core.contracts.artifacts import ArtifactRef
+from khai.core.contracts.compute_projects import ProjectKey, project_key
 from khai.core.contracts.jobs import (
     JobAdmission,
     JobAdmissionState,
@@ -36,7 +37,11 @@ from khai.core.errors import (
     ValidationError,
 )
 
-_SCHEMA_VERSION = 1
+# The table layout (``compute_metadata``). Version 2 added the indexed ``project`` column, so the
+# Jobs of one Project are read without decoding the whole journal. Version 1 journals are migrated
+# when opened.
+_SCHEMA_VERSION = 2
+_RECORD_VERSION = 1  # the layout of each stored ``record``, unchanged by the table migrations
 
 
 def utc_now() -> str:
@@ -48,6 +53,12 @@ def _json(value: Any) -> str:
 
 
 def _key(key: JobKey) -> str:
+    return hashlib.sha256(_json(key.to_dict()).encode()).hexdigest()
+
+
+def _project_column(key: ProjectKey) -> str:
+    """The ``project`` column of a Project's Jobs: the digest ``projects.project_identity`` gives
+    (``projects`` imports this module, so it cannot be imported here)."""
     return hashlib.sha256(_json(key.to_dict()).encode()).hexdigest()
 
 
@@ -171,12 +182,15 @@ class JobJournal:
                 )
             db.execute("CREATE TABLE IF NOT EXISTS compute_metadata (version INTEGER NOT NULL)")
             versions = db.execute("SELECT version FROM compute_metadata").fetchall()
+            migrate = False
             if not versions:
                 if "compute_metadata" in tables:
                     raise SchemaVersionError(
                         "unsupported_job_journal", "Job journal schema is incomplete"
                     )
                 db.execute("INSERT INTO compute_metadata(version) VALUES(?)", (_SCHEMA_VERSION,))
+            elif versions == [(1,)]:
+                migrate = True
             elif versions != [(_SCHEMA_VERSION,)]:
                 raise SchemaVersionError(
                     "unsupported_job_journal", "Unsupported job journal schema version"
@@ -185,8 +199,21 @@ class JobJournal:
                 "CREATE TABLE IF NOT EXISTS compute_jobs ("
                 "job_key TEXT PRIMARY KEY, submission TEXT UNIQUE NOT NULL, "
                 "record TEXT NOT NULL, logs BLOB NOT NULL DEFAULT X'', "
-                "truncated INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0)"
+                "truncated INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0, "
+                "project TEXT)"
             )
+            if migrate:
+                self._add_project_column(db)
+            db.execute("CREATE INDEX IF NOT EXISTS compute_jobs_project ON compute_jobs(project)")
+
+    def _add_project_column(self, db: sqlite3.Connection) -> None:
+        """Migrate a version 1 journal in the opening transaction: add the ``project`` column and fill
+        it from each record. A record that cannot be read fails the open and leaves version 1."""
+        db.execute("ALTER TABLE compute_jobs ADD COLUMN project TEXT")
+        for identity, raw in db.execute("SELECT job_key,record FROM compute_jobs").fetchall():
+            column = _project_column(project_key(self._decode(raw).handle.key))
+            db.execute("UPDATE compute_jobs SET project=? WHERE job_key=?", (column, identity))
+        db.execute("UPDATE compute_metadata SET version=?", (_SCHEMA_VERSION,))
 
     @contextmanager
     def _connection(self):
@@ -211,7 +238,7 @@ class JobJournal:
     def _encode(entry: JobEntry) -> str:
         return _json(
             {
-                "schema_version": _SCHEMA_VERSION,
+                "schema_version": _RECORD_VERSION,
                 "handle": entry.handle.to_dict(),
                 "spec": entry.spec.to_dict() if entry.spec else None,
                 "snapshot": entry.snapshot.to_dict(),
@@ -242,7 +269,7 @@ class JobJournal:
             optional = {"submission_state", "submission_attempt", "artifacts"}
             if type(data) is not dict or not fields <= set(data) or set(data) - fields - optional:
                 raise ValueError("Invalid stored record shape")
-            if type(data["schema_version"]) is not int or data["schema_version"] != _SCHEMA_VERSION:
+            if type(data["schema_version"]) is not int or data["schema_version"] != _RECORD_VERSION:
                 raise SchemaVersionError(
                     "unsupported_job_record", "Unsupported stored job record version"
                 )
@@ -344,8 +371,8 @@ class JobJournal:
                 )
                 try:
                     db.execute(
-                        "INSERT INTO compute_jobs(job_key,submission,record) VALUES(?,?,?)",
-                        (identity, submission, self._encode(entry)),
+                        "INSERT INTO compute_jobs(job_key,submission,record,project) VALUES(?,?,?,?)",
+                        (identity, submission, self._encode(entry), _project_column(project_key(handle.key))),
                     )
                 except sqlite3.IntegrityError as conflict:
                     raise ConflictError(
@@ -580,8 +607,8 @@ class JobJournal:
             )
             try:
                 db.execute(
-                    "INSERT INTO compute_jobs(job_key,submission,record) VALUES(?,?,?)",
-                    (identity, submission, self._encode(entry)),
+                    "INSERT INTO compute_jobs(job_key,submission,record,project) VALUES(?,?,?,?)",
+                    (identity, submission, self._encode(entry), _project_column(project_key(handle.key))),
                 )
             except sqlite3.IntegrityError as error:
                 raise ConflictError(
@@ -620,8 +647,49 @@ class JobJournal:
         return handle
 
     def entries(self) -> tuple[JobEntry, ...]:
+        """Every Job in the journal, decoded. This reads the whole journal: use ``project_entries`` for
+        the Jobs of one Project."""
         with self._connection() as db:
-            rows = db.execute("SELECT job_key,submission,record FROM compute_jobs").fetchall()
+            rows = db.execute("SELECT job_key,submission,record FROM compute_jobs ORDER BY rowid").fetchall()
+        return self._validated(rows)
+
+    def project_entries(self, key: ProjectKey) -> tuple[JobEntry, ...]:
+        """The Jobs of Project ``key``, in the order they were reserved, read through the ``project``
+        index: the cost follows the Project's Jobs, not the journal's history."""
+        if not isinstance(key, ProjectKey):
+            raise ValidationError("invalid_project_key", "Expected a validated ProjectKey")
+        with self._connection() as db:
+            rows = db.execute(
+                "SELECT job_key,submission,record FROM compute_jobs WHERE project=? ORDER BY rowid",
+                (_project_column(key),),
+            ).fetchall()
+        entries = self._validated(rows)
+        if any(project_key(entry.handle.key) != key for entry in entries):
+            raise ConflictError("job_identity_conflict", "Stored Job does not match its journal indexes")
+        return entries
+
+    def empty(self) -> bool:
+        """Whether the journal holds no Job."""
+        with self._connection() as db:
+            return db.execute("SELECT 1 FROM compute_jobs LIMIT 1").fetchone() is None
+
+    def forget_projects(self, keys: Iterable[ProjectKey]) -> int:
+        """Delete every Job of the Projects ``keys`` in one transaction; how many were deleted. Only
+        for Projects that ended and whose evidence is no longer needed (``ExecutionWorker`` prunes
+        plans finished longer ago than its retention): a deleted Job is unknown afterwards."""
+        columns = []
+        for key in keys:
+            if not isinstance(key, ProjectKey):
+                raise ValidationError("invalid_project_key", "Expected a validated ProjectKey")
+            columns.append(_project_column(key))
+        deleted = 0
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for column in columns:
+                deleted += db.execute("DELETE FROM compute_jobs WHERE project=?", (column,)).rowcount
+        return deleted
+
+    def _validated(self, rows: list[tuple[str, str, str]]) -> tuple[JobEntry, ...]:
         entries = []
         for key, submission, raw in rows:
             entry = self._decode(raw)

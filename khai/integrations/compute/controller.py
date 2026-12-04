@@ -289,10 +289,8 @@ class ComputeController:
 
     async def execution_settled(self, plan_id: str, project_id: str) -> bool:
         """Whether every image/generation is terminal, so its usage is final."""
-        for entry in await asyncio.to_thread(self.projects.entries):
+        for entry in await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id):
             key = entry.handle.key
-            if key.scope != self.scope or key.plan_id != plan_id:
-                continue
             if key.project_id == project_id or key.project_id.startswith(project_id + "."):
                 if not (await self.get_project(entry.handle)).state.terminal:
                     return False
@@ -301,21 +299,18 @@ class ComputeController:
     async def execution_usage(self, plan_id: str, project_id: str) -> float:
         """Active Job seconds of a base Project, its images and every retained generation."""
         total = 0.0
-        for entry in await asyncio.to_thread(self.projects.entries):
+        for entry in await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id):
             key = entry.handle.key
-            if key.scope != self.scope or key.plan_id != plan_id:
-                continue
             if key.project_id == project_id or key.project_id.startswith(project_id + "."):
                 total += (await self.get_project(entry.handle)).execution_seconds
         return total
 
     async def _open_plan_projects(self, plan_id: str) -> list[ProjectHandle]:
-        entries = await asyncio.to_thread(self.projects.entries)
+        entries = await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id)
         handles = sorted(
-            (entry.handle for entry in entries if entry.handle.key.scope == self.scope),
+            (entry.handle for entry in entries),
             key=lambda handle: (handle.key.project_id, handle.key.target_id),
         )
-        handles = [handle for handle in handles if handle.key.plan_id == plan_id]
         return [handle for handle in handles if not (await self.get_project(handle)).state.terminal]
 
     async def wait_project_ready(
@@ -367,9 +362,7 @@ class ComputeController:
             return entry.snapshot
         if entry.stop_kind == "cancel":
             return await self.cancel_project(handle)
-        for job in await asyncio.to_thread(self.journal.entries):
-            if project_key(job.handle.key) != handle.key:
-                continue
+        for job in await asyncio.to_thread(self.journal.project_entries, handle.key):
             if job.submission_state is SubmissionState.RESERVED:
                 continue
             if not (await self.get(job.handle)).state.terminal:
@@ -402,9 +395,8 @@ class ComputeController:
     async def _retire_reservations(self, handle: ProjectHandle) -> None:
         # Stop intent must already be durable. The atomic reservation check
         # cannot erase a delivery attempt started by another controller.
-        for job in await asyncio.to_thread(self.journal.entries):
-            if project_key(job.handle.key) == handle.key:
-                await asyncio.to_thread(self._retire_reservation, job.handle)
+        for job in await asyncio.to_thread(self.journal.project_entries, handle.key):
+            await asyncio.to_thread(self._retire_reservation, job.handle)
 
     def _retire_reservation(self, handle: JobHandle) -> JobEntry:
         return self.journal.reject_submission(
