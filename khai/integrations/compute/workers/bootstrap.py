@@ -8,6 +8,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import math
 import os
 import signal
 import sqlite3
@@ -39,8 +40,13 @@ from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.errors import KhaiError, ValidationError
 from khai.integrations.compute.transport import validate_timeout
 from khai.integrations.compute.workers.policy import LaunchPolicy
+from khai.integrations.compute.workers.settings import (
+    DEFAULT_FINISHED_PLAN_RETENTION_SECONDS,
+    MAX_FINISHED_PLAN_RETENTION_SECONDS,
+    MIN_FINISHED_PLAN_RETENTION_SECONDS,
+    SettingsError,
+)
 from khai.integrations.compute.workers.settings import SCHEMA_VERSION as SCHEMA_VERSION
-from khai.integrations.compute.workers.settings import SettingsError
 from khai.integrations.compute.workers.settings import worker_document as compose_worker_document
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +85,8 @@ class WorkerConfiguration:
     data_dir: Path | None = None
     telemetry_sample_seconds: float = 5.0
     forward_job_output: bool = True  # each Job's output is also written to the service's log (the journal)
+    # How long the worker journals keep a plan whose Projects have all ended (default three days).
+    finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS
 
     def __post_init__(self) -> None:
         resources = ResourceRequirements(gpu_devices=self.required_gpu_devices)
@@ -123,6 +131,15 @@ class WorkerConfiguration:
         if self.telemetry_sample_seconds < 1:
             raise ValidationError(
                 "invalid_telemetry_interval", "Telemetry sample interval must be at least one second"
+            )
+        retention = self.finished_plan_retention_seconds
+        if (
+            type(retention) not in (int, float)
+            or not math.isfinite(retention)
+            or not MIN_FINISHED_PLAN_RETENTION_SECONDS <= retention <= MAX_FINISHED_PLAN_RETENTION_SECONDS
+        ):
+            raise ValidationError(
+                "invalid_worker_configuration", "Finished plans must be kept from one hour to ten years"
             )
         for value, maximum in (
             (self.max_active_projects, 1000),
@@ -197,6 +214,7 @@ class WorkerDocument(BaseModel):
     data_dir: Path | None = WorkerConfiguration.data_dir
     telemetry_sample_seconds: StrictFloat = WorkerConfiguration.telemetry_sample_seconds
     forward_job_output: StrictBool = WorkerConfiguration.forward_job_output
+    finished_plan_retention_seconds: StrictFloat = WorkerConfiguration.finished_plan_retention_seconds
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -228,6 +246,7 @@ class WorkerDocument(BaseModel):
             data_dir=self.data_dir,
             telemetry_sample_seconds=self.telemetry_sample_seconds,
             forward_job_output=self.forward_job_output,
+            finished_plan_retention_seconds=self.finished_plan_retention_seconds,
         )
 
 
@@ -385,6 +404,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 host_disconnect_timeout_seconds=configuration.host_disconnect_timeout_seconds,
                 transfers=transfers,
                 forward_output=configuration.forward_job_output,
+                finished_plan_retention_seconds=configuration.finished_plan_retention_seconds,
             )
         )
         try:

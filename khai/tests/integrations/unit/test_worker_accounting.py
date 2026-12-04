@@ -95,3 +95,13 @@ def test_contact_rejects_corrupt_persisted_deadline_with_a_typed_failure(account
     with pytest.raises(ProviderError) as error:
         accounting.contact(105.0, 10.0)
     assert error.value.code == "worker_accounting_corrupt"
+
+
+def test_forgetting_projects_deletes_only_their_intervals(accounting):
+    accounting.begin("job-1", "project-a", 100.0)
+    accounting.begin("job-2", "project-a", 100.0)
+    accounting.begin("job-3", "project-b", 100.0)
+    accounting.finish("job-3", 150.0)
+    assert accounting.forget_projects(["project-a", "unknown"]) == 2
+    assert accounting.totals("project-a", 200.0) == (0.0, False)
+    assert accounting.totals("project-b", 200.0) == (50.0, False)

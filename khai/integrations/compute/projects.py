@@ -6,10 +6,13 @@
 import base64
 import hashlib
 import json
+import math
 import sqlite3
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
@@ -21,6 +24,7 @@ from khai.core.contracts.compute_projects import (
     ProjectState,
     project_handle,
 )
+from khai.core.contracts.scope import AccessScope
 from khai.core.errors import (
     ConflictError,
     KhaiError,
@@ -32,6 +36,38 @@ from khai.core.errors import (
 from khai.integrations.compute.journal import utc_now
 
 _Admission = TypeVar("_Admission")
+# The table layout (``project_metadata``). Version 2 added the indexed ``plan``, ``terminal`` and
+# ``finished_at`` columns, so routine reads skip ended Projects and other plans. Version 1 journals
+# are migrated when opened; each stored ``record`` keeps its own version 1 layout.
+_SCHEMA_VERSION = 2
+
+
+def _plan_column(scope: AccessScope, plan_id: str) -> str:
+    """The ``plan`` column of a plan's Projects: one digest per scope and plan, across targets."""
+    encoded = json.dumps(
+        {"plan_id": plan_id, "scope": scope.to_dict()}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _finished_at(snapshot: ProjectSnapshot) -> float:
+    """When a terminal snapshot ended, in seconds since the epoch: its last update, which a terminal
+    record never changes. An unreadable time counts as now, which only delays pruning."""
+    try:
+        return datetime.fromisoformat(snapshot.updated_at).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return time.time()
+
+
+def _columns(entry: "ProjectEntry") -> tuple[str, int, float | None]:
+    """The indexed columns stored beside ``entry``'s record."""
+    terminal = entry.snapshot.state.terminal
+    key = entry.handle.key
+    return (
+        _plan_column(key.scope, key.plan_id),
+        int(terminal),
+        _finished_at(entry.snapshot) if terminal else None,
+    )
 
 
 def project_identity(key: ProjectKey) -> str:
@@ -120,6 +156,11 @@ class ProjectEntry:
             )
 
 
+def _require_time(value: float) -> None:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValidationError("invalid_finish_time", "Expected a finite time in seconds since the epoch")
+
+
 class ProjectJournal:
     """Store Project admission and state through serialized SQLite transactions."""
 
@@ -149,20 +190,41 @@ class ProjectJournal:
                 )
             db.execute("CREATE TABLE IF NOT EXISTS project_metadata (version INTEGER NOT NULL)")
             versions = db.execute("SELECT version FROM project_metadata").fetchall()
+            migrate = False
             if not versions:
                 if "project_metadata" in tables:
                     raise SchemaVersionError(
                         "unsupported_project_store", "Project journal schema is incomplete"
                     )
-                db.execute("INSERT INTO project_metadata(version) VALUES(1)")
-            elif versions != [(1,)]:
+                db.execute("INSERT INTO project_metadata(version) VALUES(?)", (_SCHEMA_VERSION,))
+            elif versions == [(1,)]:
+                migrate = True
+            elif versions != [(_SCHEMA_VERSION,)]:
                 raise SchemaVersionError(
                     "unsupported_project_store", "Unsupported Project journal schema version"
                 )
             db.execute(
                 "CREATE TABLE IF NOT EXISTS compute_projects "
-                "(identity TEXT PRIMARY KEY, record TEXT NOT NULL)"
+                "(identity TEXT PRIMARY KEY, record TEXT NOT NULL, plan TEXT, "
+                "terminal INTEGER NOT NULL DEFAULT 0, finished_at REAL)"
             )
+            if migrate:
+                self._add_index_columns(db)
+            db.execute("CREATE INDEX IF NOT EXISTS compute_projects_plan ON compute_projects(plan)")
+            db.execute("CREATE INDEX IF NOT EXISTS compute_projects_terminal ON compute_projects(terminal)")
+
+    def _add_index_columns(self, db: sqlite3.Connection) -> None:
+        """Migrate a version 1 journal in the opening transaction: add the indexed columns and fill
+        them from each record. A record that cannot be read fails the open and leaves version 1."""
+        db.execute("ALTER TABLE compute_projects ADD COLUMN plan TEXT")
+        db.execute("ALTER TABLE compute_projects ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0")
+        db.execute("ALTER TABLE compute_projects ADD COLUMN finished_at REAL")
+        for identity, raw in db.execute("SELECT identity,record FROM compute_projects").fetchall():
+            db.execute(
+                "UPDATE compute_projects SET plan=?,terminal=?,finished_at=? WHERE identity=?",
+                (*_columns(self._decode(raw)), identity),
+            )
+        db.execute("UPDATE project_metadata SET version=?", (_SCHEMA_VERSION,))
 
     @contextmanager
     def _db(self):
@@ -248,6 +310,20 @@ class ProjectJournal:
         except (ValueError, TypeError, KeyError, KhaiError):
             raise ProviderError("project_store_corrupt", "Stored Project state is invalid") from None
 
+    @classmethod
+    def _insert(cls, db: sqlite3.Connection, identity: str, entry: ProjectEntry) -> None:
+        db.execute(
+            "INSERT INTO compute_projects(identity,record,plan,terminal,finished_at) VALUES(?,?,?,?,?)",
+            (identity, cls._encode(entry), *_columns(entry)),
+        )
+
+    @classmethod
+    def _update(cls, db: sqlite3.Connection, identity: str, entry: ProjectEntry) -> None:
+        db.execute(
+            "UPDATE compute_projects SET record=?,plan=?,terminal=?,finished_at=? WHERE identity=?",
+            (cls._encode(entry), *_columns(entry), identity),
+        )
+
     @staticmethod
     def _check(entry: ProjectEntry, handle: ProjectHandle) -> ProjectEntry:
         if entry.handle != handle:
@@ -277,7 +353,7 @@ class ProjectJournal:
                     handle=handle, state=ProjectState.STARTING, version=0, created_at=now, updated_at=now
                 ),
             )
-            db.execute("INSERT INTO compute_projects VALUES(?,?)", (identity, self._encode(entry)))
+            self._insert(db, identity, entry)
             return entry
 
     def request_stop(self, handle: ProjectHandle, kind: str) -> ProjectEntry:
@@ -297,10 +373,7 @@ class ProjectJournal:
                 if old.snapshot.state.terminal or old.stop_kind == "cancel" or old.stop_kind == kind:
                     return old
                 entry = replace(old, stop_kind=kind)
-                db.execute(
-                    "UPDATE compute_projects SET record=? WHERE identity=?",
-                    (self._encode(entry), identity),
-                )
+                self._update(db, identity, entry)
             else:
                 now = utc_now()
                 snapshot = ProjectSnapshot(
@@ -311,7 +384,7 @@ class ProjectJournal:
                     updated_at=now,
                 )
                 entry = ProjectEntry(handle, None, snapshot, kind)
-                db.execute("INSERT INTO compute_projects VALUES(?,?)", (identity, self._encode(entry)))
+                self._insert(db, identity, entry)
             return entry
 
     def guard_job_admission(
@@ -376,9 +449,77 @@ class ProjectJournal:
         return self._check(self._decode(row[0]), handle)
 
     def entries(self) -> tuple[ProjectEntry, ...]:
-        """Read and validate all persisted Project records."""
+        """Read and validate all persisted Project records. This reads the whole journal: routine
+        reads use ``active_entries`` or ``plan_entries``."""
         with self._db() as db:
-            rows = db.execute("SELECT identity,record FROM compute_projects").fetchall()
+            rows = db.execute("SELECT identity,record FROM compute_projects ORDER BY rowid").fetchall()
+        return self._validated(rows)
+
+    def active_entries(self) -> tuple[ProjectEntry, ...]:
+        """The Projects that have not ended, in the order they were reserved (``terminal`` index)."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT identity,record FROM compute_projects WHERE terminal=0 ORDER BY rowid"
+            ).fetchall()
+        return self._validated(rows)
+
+    def plan_entries(self, scope: AccessScope, plan_id: str) -> tuple[ProjectEntry, ...]:
+        """Every Project of plan ``plan_id`` in ``scope``, on any target, ended or not, in the order
+        they were reserved (``plan`` index)."""
+        if not isinstance(scope, AccessScope) or type(plan_id) is not str or not plan_id:
+            raise ValidationError("invalid_plan_reference", "Expected an AccessScope and plan ID")
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT identity,record FROM compute_projects WHERE plan=? ORDER BY rowid",
+                (_plan_column(scope, plan_id),),
+            ).fetchall()
+        entries = self._validated(rows)
+        if any(entry.handle.key.scope != scope or entry.handle.key.plan_id != plan_id for entry in entries):
+            raise ConflictError("project_identity_conflict", "Stored Project does not match its journal key")
+        return entries
+
+    def empty(self) -> bool:
+        """Whether the journal holds no Project."""
+        with self._db() as db:
+            return db.execute("SELECT 1 FROM compute_projects LIMIT 1").fetchone() is None
+
+    def finished_plans(self, finished_before: float) -> tuple[tuple[ProjectEntry, ...], ...]:
+        """The Projects of each plan whose Projects have all ended, the last before
+        ``finished_before`` (seconds since the epoch): one tuple per plan, in reservation order."""
+        _require_time(finished_before)
+        with self._db() as db:
+            plans = db.execute(
+                "SELECT plan FROM compute_projects GROUP BY plan "
+                "HAVING MIN(terminal)=1 AND MAX(finished_at)<? ORDER BY MIN(rowid)",
+                (finished_before,),
+            ).fetchall()
+            rows = [
+                db.execute(
+                    "SELECT identity,record FROM compute_projects WHERE plan=? ORDER BY rowid", (plan,)
+                ).fetchall()
+                for (plan,) in plans
+            ]
+        return tuple(self._validated(plan_rows) for plan_rows in rows)
+
+    def forget_plan(self, scope: AccessScope, plan_id: str, finished_before: float) -> int:
+        """Delete every Project of plan ``plan_id`` in one transaction, but only when all of them
+        ended, the last before ``finished_before``; how many were deleted (0 otherwise). A deleted
+        Project is unknown afterwards: delete its Jobs first (``JobJournal.forget_projects``)."""
+        if not isinstance(scope, AccessScope) or type(plan_id) is not str or not plan_id:
+            raise ValidationError("invalid_plan_reference", "Expected an AccessScope and plan ID")
+        _require_time(finished_before)
+        plan = _plan_column(scope, plan_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            settled = db.execute(
+                "SELECT MIN(terminal)=1 AND MAX(finished_at)<? FROM compute_projects WHERE plan=?",
+                (finished_before, plan),
+            ).fetchone()[0]
+            if not settled:
+                return 0
+            return db.execute("DELETE FROM compute_projects WHERE plan=?", (plan,)).rowcount
+
+    def _validated(self, rows: list[tuple[str, str]]) -> tuple[ProjectEntry, ...]:
         entries = []
         for identity, raw in rows:
             entry = self._decode(raw)
@@ -450,8 +591,5 @@ class ProjectJournal:
                     "project_container_immutable", "Project container identity cannot change"
                 )
             if new != old:
-                db.execute(
-                    "UPDATE compute_projects SET record=? WHERE identity=?",
-                    (self._encode(new), identity),
-                )
+                self._update(db, identity, new)
             return new

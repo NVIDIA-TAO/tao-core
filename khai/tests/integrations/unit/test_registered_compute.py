@@ -6,11 +6,29 @@
 import asyncio
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from khai.core.errors import ProviderError
 from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
+from khai.integrations.compute.transport import RequestNotSentError
+
+SLEEP = "khai.integrations.compute.backends.registered.time.sleep"
+REPLY_TIMEOUT = ProviderError(
+    "worker_reply_timeout",
+    "Worker did not answer get_project within 30 s; the connection is still up and the command's "
+    "outcome is unknown",
+    {"outcome": "unknown", "action": "get_project", "timeout_seconds": 30},
+    retryable=True,
+)
+BUSY = RequestNotSentError(
+    "worker_busy",
+    "Worker is still running 1 command the host stopped waiting for",
+    {"abandoned": 1},
+    retryable=True,
+)
 
 JOURNALS = Path(tempfile.gettempdir()) / "journal"
 QUICK = ComputeTimings(worker_wait_seconds=0.05, reconnect_seconds=0)
@@ -108,6 +126,118 @@ class CallTests(unittest.TestCase):
         with self.assertRaises(ProviderError) as raised:
             waiting.call(refused)  # not a connection loss: no waiting
         self.assertEqual(raised.exception.code, "project_not_found")
+
+    def test_a_slow_worker_is_called_again_after_a_growing_pause_and_not_reported_lost(self):
+        """A command without a reply in time, or a worker still running commands the host stopped
+        waiting for: the worker is connected, so the log says it is slow, and the call is made again
+        after ``poll_seconds``, doubled each time up to ``slow_worker_max_delay_seconds``."""
+        loop = LoopThread()
+        self.addCleanup(loop.stop)
+        failures = [REPLY_TIMEOUT, BUSY, REPLY_TIMEOUT]
+        attempts = []
+
+        async def slow(controller):
+            attempts.append(controller)
+            if failures:
+                raise failures.pop(0)
+            return "done"
+
+        async def connect():
+            return "controller"
+
+        timings = ComputeTimings(poll_seconds=1.0, reconnect_seconds=60, slow_worker_max_delay_seconds=3.0)
+        compute = RegisteredCompute(connect, timings)
+        compute.start(loop.loop)
+        pauses = []
+        logger = "khai.integrations.compute.backends.registered"
+        with mock.patch(SLEEP, pauses.append), self.assertLogs(logger, "WARNING") as logs:
+            self.assertEqual(compute.call(slow), "done")
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(pauses, [1.0, 2.0, 3.0])
+        self.assertEqual(len(logs.records), 3)
+        self.assertFalse([line for line in logs.output if "connection lost" in line])
+        self.assertIn(
+            "Worker did not answer get_project within 30 s; the connection is still up and the command's "
+            "outcome is unknown (worker_reply_timeout); calling again in 1 s (attempt 1)",
+            logs.output[0],
+        )
+        self.assertIn(
+            "Worker is still running 1 command the host stopped waiting for (worker_busy); "
+            "calling again in 2 s (attempt 2)",
+            logs.output[1],
+        )
+        self.assertIn("calling again in 3 s (attempt 3)", logs.output[2])
+
+    def test_a_slow_worker_is_not_waited_for_past_the_deadline(self):
+        loop = LoopThread()
+        self.addCleanup(loop.stop)
+
+        async def slow(controller):
+            raise REPLY_TIMEOUT
+
+        async def connect():
+            return "controller"
+
+        real_sleep, pauses = time.sleep, []
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            real_sleep(seconds)
+
+        compute = RegisteredCompute(connect, ComputeTimings(poll_seconds=5.0, reconnect_seconds=0.2))
+        compute.start(loop.loop)
+        with mock.patch(SLEEP, sleep), self.assertRaises(ProviderError) as raised:
+            compute.call(slow)
+        self.assertEqual(raised.exception.code, "worker_reply_timeout")
+        self.assertTrue(pauses)
+        self.assertTrue(all(pause <= 0.2 for pause in pauses), pauses)
+
+    def test_a_long_first_attempt_does_not_use_up_the_retry_window(self):
+        """``reconnect_seconds`` starts when the first attempt fails: a first attempt longer than the window
+        (a first image pull, a Job start) still leaves the whole window for the worker to come back."""
+        loop = LoopThread()
+        self.addCleanup(loop.stop)
+        attempts = []
+
+        async def long_then_lost(controller):
+            attempts.append(controller)
+            if len(attempts) == 1:
+                await asyncio.sleep(0.4)  # twice the window
+                raise ProviderError("worker_connection_unavailable", "The worker is not connected")
+            return "done"
+
+        async def connect():
+            return "controller"
+
+        compute = RegisteredCompute(connect, ComputeTimings(poll_seconds=0.01, reconnect_seconds=0.2))
+        compute.start(loop.loop)
+        self.assertEqual(compute.call(long_then_lost), "done")
+        self.assertEqual(len(attempts), 2)
+
+    def test_a_retry_gets_only_what_is_left_of_the_window(self):
+        """A retry runs until the window ends at the latest, not for the caller's whole timeout, and the
+        call then fails with the error it was retrying, not ``compute_call_timeout``."""
+        loop = LoopThread()
+        self.addCleanup(loop.stop)
+        attempts = []
+
+        async def lost_then_hangs(controller):
+            attempts.append(controller)
+            if len(attempts) == 1:
+                raise ProviderError("worker_connection_unavailable", "The worker is not connected")
+            await asyncio.sleep(30)
+
+        async def connect():
+            return "controller"
+
+        compute = RegisteredCompute(connect, ComputeTimings(poll_seconds=0.01, reconnect_seconds=0.3))
+        compute.start(loop.loop)
+        started = time.monotonic()
+        with self.assertRaises(ProviderError) as raised:
+            compute.call(lost_then_hangs, timeout_seconds=30)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(raised.exception.code, "worker_connection_unavailable")
+        self.assertEqual(len(attempts), 2)
 
 
     def test_no_registered_worker_is_compute_worker_unavailable(self):

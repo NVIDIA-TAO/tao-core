@@ -25,6 +25,10 @@ DEFAULT_WORKSPACE_ID = "default"
 MOUNT_ROOT_NAME = "data"
 STATE_DIR_NAME = "state"
 MAX_ACTIVE_PROJECTS = 1000  # WorkerConfiguration's bound
+# How long the worker journals keep a plan whose Projects have all ended, and its bounds.
+DEFAULT_FINISHED_PLAN_RETENTION_SECONDS = 3 * 24 * 3600.0
+MIN_FINISHED_PLAN_RETENTION_SECONDS = 3600.0
+MAX_FINISHED_PLAN_RETENTION_SECONDS = 3650 * 24 * 3600.0
 REQUIRED_VARIABLES = ("KHAI_TARGET_ROOT", "KHAI_HOST", "KHAI_HOST_PORT")
 
 _IPV4 = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")

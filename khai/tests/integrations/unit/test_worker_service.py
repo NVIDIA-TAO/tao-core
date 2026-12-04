@@ -4,6 +4,7 @@
 """WorkerService delegates commands and owns the outbound connection lifecycle."""
 
 import asyncio
+import logging
 from dataclasses import replace
 
 import pytest
@@ -65,6 +66,10 @@ class FakeWorker:
 
     async def enforce_safeguards(self):
         pass
+
+    async def prune_finished_plans(self):
+        self.calls.append(("prune",))
+        return 0
 
     def _check(self, key):
         if key.scope != self.spec.key.scope or key.target_id != self.spec.key.target_id:
@@ -639,3 +644,45 @@ def test_persistent_safeguard_failure_warns_periodically_and_resets_after_recove
         assert "private diagnostic" not in caplog.text
 
     asyncio.run(scenario())
+
+
+def test_finished_plans_are_pruned_at_start_then_once_per_interval(spec, caplog):
+    class OfflineConnection:
+        def set_rejection_handler(self, handler):
+            pass
+
+        def set_host_contact_handler(self, handler):
+            self.contact = handler
+
+        async def run(self, stop):
+            await stop.wait()
+
+        async def drain(self):
+            pass
+
+    async def run(interval, failing):
+        stop = asyncio.Event()
+        passes = []
+
+        class Worker(FakeWorker):
+            async def enforce_safeguards(self):
+                passes.append(None)
+                if len(passes) == 40:
+                    stop.set()
+
+            async def prune_finished_plans(self):
+                self.calls.append(("prune",))
+                if len(self.calls) == failing:
+                    raise ProviderError("project_store_error", "Project state could not be persisted or read")
+                return 0
+
+        worker = Worker(spec)
+        service = WorkerService(worker, safeguard_interval_seconds=0.001, prune_interval_seconds=interval)
+        await asyncio.wait_for(service.run(OfflineConnection(), stop), 5)
+        assert len(passes) == 40  # a failed prune never stops the safety passes
+        return worker.calls.count(("prune",))
+
+    assert asyncio.run(run(3600, failing=None)) == 1  # the first pass prunes; the next waits an interval
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(run(0.005, failing=1)) >= 2
+    assert "Pruning finished plans from the worker journals failed (error=project_store_error)" in caplog.text
