@@ -62,7 +62,7 @@ docs/  tests/
 
 ## CI
 
-Merge requests run the DEVELOP pipeline defined in `.gitlab-ci.yml`: MR Format Check runs in GitLab, then the Jenkins job `khai.op-develop` builds the exact commit of the merge request with [`khai.op/Jenkinsfile.develop`](https://gitlab-master.nvidia.com/khai/infrastructure/jenkins-pipelines/-/blob/main/khai.op/Jenkinsfile.develop) and reports its log and result back.
+Pull requests into `khai` run the DEVELOP pipeline: an authorized maintainer comments `/build` on the pull request, Blossom-CI starts the Jenkins job `tao-core-khai-oss-develop`, which builds the exact commit of the pull request and reports its status back to the pull request.
 
 The root `pyproject.toml` selects the single-package layout in Jenkins:
 
