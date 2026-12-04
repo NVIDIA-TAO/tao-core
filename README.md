@@ -348,8 +348,8 @@ Run the commands from the `khai/` folder of the clone; `scripts/…` paths are r
 3. Clone the repository and run onboarding:
 
    ```sh
-   git clone ssh://git@gitlab-master.nvidia.com:12051/khai/tao-khai.git
-   cd tao-khai/khai
+   git clone -b khai https://github.com/NVIDIA-TAO/tao-core.git
+   cd tao-core/khai
    ./onboarding.sh
    ```
 
