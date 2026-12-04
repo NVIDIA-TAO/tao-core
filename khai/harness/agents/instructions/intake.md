@@ -185,6 +185,9 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
    short sentence that the same plan resumes where it stopped and that its worker is checked again
    first; if the check fails again, you get a new failure message. `plan_not_failed`: the plan did
    not fail (read `status`); `plan_replaced`: it was replaced, so it does not resume.
+   `plan_not_resumable`: a step of the plan's workflow failed (`details.reason` is the step's
+   error); it does not resume. Tell the user what the error names to fix, then offer a new plan
+   with the same request.
 
    A plan that **failed because the VLM endpoint of its gap analysis rate-limited it** (HTTP 429
    after every retry; its `status` shows a `resume_at`) resumes by itself at that time, where it

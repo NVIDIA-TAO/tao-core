@@ -1083,7 +1083,8 @@ class CvService:
         work runs (the teacher's ``runtime_config``, e.g. fewer data-loader workers after a Job was
         killed for memory), applied to the steps still to run and recorded with the gear session;
         ``not_runtime_config`` names any other setting. ``plan_not_failed`` for a plan that did not
-        fail, ``plan_replaced``
+        fail, ``plan_not_resumable`` for one a failed step of its workflow ended (a plan that judges no
+        candidate: it needs a new plan), ``plan_replaced``
         for one that was replaced, ``no_automatic_resume`` for an automatic resume of a plan that
         waits for none."""
         arguments = {
@@ -1446,9 +1447,12 @@ class CvService:
 
     def _step_failed(self, plan: Plan) -> bool:
         """Whether ``plan`` failed because a step of its workflow failed (a plan that judges no
-        candidate, ``_end_stage``), not its worker, its host or a rate limit: it does not resume."""
+        candidate, ``_end_stage``), not its worker, its host or a rate limit: it does not resume. A plan
+        that judges candidates never fails on a step, so it is never one."""
+        if plan.status is not LoopStatus.FAILED or not self._judges_nothing(plan):
+            return False
         stages = self._store.stages(plan.plan_id)
-        if plan.status is not LoopStatus.FAILED or not stages:
+        if not stages:
             return False
         steps = self._store.steps(stages[-1])
         return all(
@@ -1582,6 +1586,10 @@ class CvService:
     def _profile(self, plan: Plan) -> PlanProfile:
         """The plan profile of the plan's workflow (``Workflow.profile``)."""
         return resolve_workflow(plan.spec["source_task"]["workflow"], self._context.workflows).profile()
+
+    def _judges_nothing(self, plan: Plan) -> bool:
+        """Whether the plan's workflow judges no candidate: it ends ``completed`` once its steps ran."""
+        return LoopStatus.COMPLETED.value in self._profile(plan).ends_as
 
     def _propose(self, plan_id: str, proposal: Any) -> dict[str, Any]:
         require_schema(PROPOSAL_SCHEMA, proposal, "invalid_proposal", ARGUMENTS_MESSAGE)
@@ -1900,11 +1908,18 @@ class CvService:
     def _resume_plan(
         self, plan: Plan, automatic: bool = False, runtime_config: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
+        if self._step_failed(plan):
+            raise ConflictError(
+                "plan_not_resumable",
+                f"Plan {plan.plan_id} failed on a step of its workflow: it does not resume; fix what the"
+                " step's error names, then ask for a new plan",
+                {"status": plan.status.value, "reason": plan.reason},
+            )
         if not self._resumable(plan):
             raise ConflictError(
                 "plan_not_failed",
-                f"Plan {plan.plan_id} is {plan.status.value}: only a plan its worker's check, its host or"
-                " a rate limit failed, or one a killed Job ended, resumes (not a failed workflow step)",
+                f"Plan {plan.plan_id} is {plan.status.value}: only a failed plan, or one a killed Job"
+                " ended, resumes",
                 {"status": plan.status.value},
             )
         replaced_by = self._store.replaced_by(plan.plan_id)
@@ -2061,8 +2076,7 @@ class CvService:
         preflight = _preflight_failure(self._store.steps(stage))
         killed = _killed_failure(self._store.steps(stage))
         rate_limited = _rate_limited_failure(self._store.steps(stage))
-        unjudged = LoopStatus.COMPLETED.value in self._profile(plan).ends_as
-        failed_unjudged = unjudged and stage.status is StageStatus.FAILED
+        failed_unjudged = stage.status is StageStatus.FAILED and self._judges_nothing(plan)
         now = self._ports.clock()
         with self._store.transaction():
             self._store.update_stage(replace(stage, outcome=outcome, ended_at=now))
@@ -2091,7 +2105,7 @@ class CvService:
                     max_auto_resumes=self._ports.max_auto_resumes,
                 )
             elif failed_unjudged:
-                reason = _failed_steps(self._store.steps(stage)) or _stage_ended_reason(stage)
+                reason = _failed_steps(outcome) or _stage_ended_reason(stage)
                 self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=reason))
             else:
                 reason = budget_reason or _stage_ended_reason(stage)
@@ -2687,9 +2701,11 @@ def _card_target(target: Mapping[str, Any], judged: Mapping[str, Any]) -> dict[s
     return {**shown, "met": None} if target["target"] is None else shown
 
 
-def _failed_steps(steps: list[StepRecord]) -> str:
-    """The errors of the failed steps, joined; empty when none says why."""
-    return "; ".join(step.error for step in steps if step.status is StepStatus.FAILED and step.error)
+def _failed_steps(outcome: Mapping[str, Any]) -> str:
+    """``<step> failed: <error>`` for each step of a stage's outcome that has an error (capped at
+    ``limits.report_error_chars`` by ``extract``), joined; empty when none says why."""
+    failed = [step for step in outcome.get("steps", []) if step.get("error")]
+    return "; ".join(f"{step['step']} failed: {step['error']}" for step in failed)
 
 
 def _rate_limited_failure(steps: list[StepRecord]) -> str | None:
@@ -2761,9 +2777,9 @@ def _progress_summary(stage: Stage, model_id: str) -> str:
     ]
     if measured:
         parts.append(", ".join(measured))
-    failed = [step for step in outcome.get("steps", []) if step.get("error")]
+    failed = _failed_steps(outcome)
     if failed:
-        parts.append("; ".join(f"{step['step']} failed: {step['error']}" for step in failed))
+        parts.append(failed)
     return "; ".join(parts)
 
 
