@@ -241,7 +241,7 @@ def load_workflow(
     ``vocab.WorkflowSource``. ``ValueError`` when the config breaks the schema or the catalog rules
     (``khai.core.cv.schema.Workflow.check``).
     """
-    raw = deepcopy(source) if isinstance(source, dict) else yaml.safe_load(source)
+    raw = deepcopy(dict(source)) if isinstance(source, Mapping) else yaml.safe_load(source)
     check_workflow(raw, f"workflow {raw.get('id') if isinstance(raw, dict) else ''}")
     steps = [step for part in Part for step in raw.get(part.value, [])]
     return Workflow(
@@ -337,6 +337,13 @@ def resolve_workflow(
     workflows = workflows or default_workflows()
     if isinstance(reference, str):
         return workflows.get(reference)
+    if not isinstance(reference, Mapping):
+        fail(
+            ErrorCode.INVALID_WORKFLOW,
+            f"A workflow is a predefined workflow id or a workflow config, not {type(reference).__name__}",
+            remediation="Name a predefined workflow by its id, or give the user's ask as workflow: "
+            "{intent: {...}} (planning.workflow_intent)",
+        )
     try:
         workflow = load_workflow(reference)
     except ValueError as error:

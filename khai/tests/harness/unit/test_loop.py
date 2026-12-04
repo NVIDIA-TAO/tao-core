@@ -660,6 +660,24 @@ def test_a_plan_a_killed_job_ended_exhausted_before_job_killed_existed_resumes(t
     assert harness.execution.resumed == ["plan-1.1.data.baseline"]
 
 
+def test_a_failed_deft_plan_whose_step_has_no_error_code_still_resumes(tmp_path):
+    """A step stored before the store kept ``error_code`` (schema 10) says nothing of why it failed. A
+    plan whose workflow judges candidates never fails on a step, so such a DEFT plan is not taken for
+    one a failed workflow step ended: it resumes, as every failed plan did before."""
+    harness, plan_id, _ = _failed_plan(tmp_path)
+    store = harness.service._store
+    (stage,) = store.stages(plan_id)
+    with store.transaction():
+        for step in store.steps(stage):
+            store.update_step(replace(step, error_code=None))
+    harness.service._write_record(store.plan(plan_id))
+    record = json.loads((harness.root / "work" / plan_id / "delivery" / "report.json").read_text())
+    assert (record["resume"]["possible"], record["header"]["stop"]["case"]) == (True, "worker_failed")
+    harness.execution.fixed = True
+
+    assert harness.service.resume_plan("resume-1", plan_id)["status"] == "running"
+
+
 def test_an_exhausted_plan_no_killed_job_ended_does_not_resume(tmp_path):
     harness, plan_id, _ = _failed_plan(tmp_path, code="op_failed")
     with harness.service._store.transaction():
