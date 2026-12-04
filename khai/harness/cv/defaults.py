@@ -156,11 +156,11 @@ def _expand_data_root(task: dict[str, Any], root: Any, context: CvContext, appli
     reports it."""
     if not isinstance(root, str):
         return
-    data = task.setdefault("data", {})
     try:
         roles = resolve_workflow(task["workflow"], context.workflows).dataset_roles
     except KhaiError:
         return
+    data = task.setdefault("data", {})
     if not isinstance(data, dict):
         return
     for role in roles:

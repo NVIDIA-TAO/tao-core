@@ -28,7 +28,10 @@ class LoopStatus(str, Enum):
     EXHAUSTED = "exhausted"
     COMPLETED = "completed"  # a workflow that judges no candidate (``Workflow.profile``) ran its steps
     STOPPED = "stopped"
-    FAILED = "failed"  # the plan cannot run: its worker failed the preflight check (``reason``: why)
+    # the plan cannot run on (``reason``: why): its worker failed the preflight check, its host killed a
+    # step's Job, its gap analysis was rate-limited, or a step of a workflow that judges no candidate
+    # failed (that one does not resume)
+    FAILED = "failed"
 
     @property
     def terminal(self) -> bool:

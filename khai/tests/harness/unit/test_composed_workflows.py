@@ -241,6 +241,35 @@ def test_a_data_root_fills_only_the_roles_the_workflow_reads(harness, workflow, 
     ]
 
 
+@pytest.mark.parametrize("workflow", [None, ["deft_mining"], 3])
+def test_a_data_root_beside_a_workflow_that_is_none_fills_nothing_and_does_not_raise(harness, workflow):
+    """A workflow that is neither an id nor a config is the planner's to report (``invalid_workflow``);
+    the data root expanded nothing for it, instead of raising ``AttributeError`` from
+    ``yaml.safe_load``."""
+    partial = task(workflow=workflow, data_root="s3://root/")
+    del partial["data"]
+
+    completed = SiteDefaults().complete(partial, harness.context)
+
+    assert completed.task["workflow"] == workflow
+    assert not [line for line in completed.applied if "from the data root" in line]
+    with pytest.raises(KhaiError) as refused:
+        resolve_workflow(workflow, harness.context.workflows)
+    assert refused.value.code == "invalid_workflow"
+
+
+def test_a_data_root_beside_an_unknown_workflow_leaves_the_data_defaults_to_fill(harness):
+    """An unknown workflow fills no role from the data root, and leaves no empty ``data`` behind that
+    would keep the site's ``data`` default out (``data`` is filled whole)."""
+    partial = task(workflow="no_such_workflow", data_root="s3://root/")
+    del partial["data"]
+    site = SiteDefaults({"request": {"data": {"proxy": "s3://site/proxy"}}})
+
+    completed = site.complete(partial, harness.context)
+
+    assert completed.task["data"] == {"proxy": "s3://site/proxy"}
+
+
 def test_the_deft_loop_still_needs_a_deployment(harness):
     value = task()
     del value["deployment"]
@@ -489,19 +518,39 @@ def test_a_failed_step_fails_a_plan_that_judges_nothing_instead_of_completing_it
     status = harness.reconcile_until_decision(plan_id)
 
     assert (status["status"], status["next"]) == ("failed", "done")
-    assert status["reason"] == _DatasetFails.ERROR
+    assert status["reason"].endswith(f" failed: {_DatasetFails.ERROR}")  # named by its step
     (ended,) = harness.service.queue()["to_report"]
-    assert (ended["status"], ended["raw_error"]) == ("failed", _DatasetFails.ERROR)
+    assert (ended["status"], ended["raw_error"]) == ("failed", status["reason"])
     assert "a step of its workflow failed" in ended["text"] and "preflight" not in ended["text"]
     with pytest.raises(ConflictError) as refused:
         harness.service.resume_plan("resume-1", plan_id)
-    assert refused.value.code == "plan_not_failed"
+    assert refused.value.code == "plan_not_resumable"
+    assert refused.value.info.details["reason"] == status["reason"]
     record = json.loads((tmp_path / "work" / plan_id / "delivery" / "report.json").read_text())
     assert (record["header"]["record_state"], record["header"]["stop"]["case"]) == ("final", "step_failed")
     assert record["resume"]["possible"] is False
     assert [action["what"] for action in record["next_actions"]] == [
         "fix what the step's error names, then ask KHAI for a new plan"
     ]
+
+
+class _TracebackFails(_DatasetFails):
+    ERROR = "Traceback (most recent call last):\n" + '  File "train.py", line 1, in <module>\n' * 200
+
+
+def test_a_failed_steps_reason_is_capped_like_its_report(tmp_path):
+    """The plan's reason (also the ``ended`` report's ``raw_error``) keeps each step's error only up to
+    ``limits.report_error_chars``, as the stage's outcome does, not a whole traceback."""
+    harness = Harness(tmp_path)
+    harness.reopen(_TracebackFails())
+    plan_id = harness.create(without_target(GAP_ANALYSIS))
+    harness.service.reported(plan_id, "submitted")
+
+    status = harness.reconcile_until_decision(plan_id)
+
+    limit = harness.service._context.defaults["limits"]["report_error_chars"]
+    assert status["reason"].endswith(f" failed: {_TracebackFails.ERROR[:limit]}")
+    assert len(status["reason"]) < len(_TracebackFails.ERROR)
 
 
 def test_a_failed_step_of_a_deft_plan_still_waits_for_the_plan_supervisor(tmp_path):
