@@ -24,7 +24,9 @@ class PlanBackend(Protocol):
         the scheduler resumes by itself: ``owner``, ``plan_id``, ``resume_at`` and whether it has come,
         ``due``) and ``to_report`` (items with ``owner``, ``plan_id``, ``event``, an optional ``ref``,
         the ``text`` the user is told and an optional ``raw_error``, shown to the user as it is but
-        kept out of the gateway agent's later turns)."""
+        kept out of the gateway agent's later turns). An executing plan may carry ``remaining_seconds``
+        and a queued one ``expected_seconds``: how much longer it is expected to run, or how long once
+        started (None or absent: not known); the scheduler's wait estimates read them."""
         ...
 
     def start(self, owner: str, plan_id: str, executor: str) -> Mapping[str, Any]:

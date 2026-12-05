@@ -320,3 +320,20 @@ def test_required_disclosures_wrap_in_the_actual_terminal_instead_of_being_cut()
     text = " ".join(line.strip() for line in plain_lines)
     assert "worker enforcement unverified" in text and "Deployment is conditional." in text
     assert all(f"routing{number}" in text for number in range(1, 5))
+
+
+class QueuedLineTests(unittest.TestCase):
+    def test_a_queued_plan_shows_its_place_and_when_it_starts(self):
+        plans = [
+            {"plan_id": "p1", "status": "queued", "position": 2, "queue_length": 3, "estimated_wait_seconds": 600},
+            {"plan_id": "p2", "status": "queued", "position": 3, "queue_length": 3, "estimated_wait_seconds": None},
+            {"plan_id": "p3", "status": "queued", "position": 1, "queue_length": 3, "estimated_wait_seconds": 0},
+        ]
+        self.assertEqual(
+            live_lines(plans, frame="*", dot="-", since=120),
+            [
+                "- Plan p1 is queued - 2 of 3 in the queue - starts in about 8m 00s",
+                "- Plan p2 is queued - 3 of 3 in the queue - it starts when a plan slot is free",
+                "- Plan p3 is queued - 1 of 3 in the queue - it starts when a plan slot is free",
+            ],
+        )

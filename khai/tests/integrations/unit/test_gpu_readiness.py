@@ -109,3 +109,97 @@ def test_probe_bounds_and_redacts_actual_subprocess(monkeypatch, script, code):
     assert "private driver detail" not in str(error.value)
     assert children[0].poll() is not None
     assert children[0].stdout.closed
+
+
+class Machine:
+    """What ``gpu_inventory`` reads besides nvidia-smi: the system files a path names (None: absent)."""
+
+    def __init__(self, **files):
+        self.files = {
+            probes.MEMINFO: "MemTotal:       125513272 kB\nMemFree:  1 kB\n",
+            **{getattr(probes, name): text for name, text in files.items()},
+        }
+
+    def __call__(self, path):
+        return self.files.get(path)
+
+
+def smi(output=None, error=None):
+    """nvidia-smi answering the inventory query with ``output``, or failing with ``error``."""
+
+    def probe(argv):
+        assert argv == probes.GPU_INVENTORY_QUERY
+        if error is not None:
+            raise error
+        return output
+
+    return probe
+
+
+SYSTEM_MIB = 125513272 // 1024  # MemTotal above, in MiB
+
+
+def test_a_data_center_machine_lists_each_gpu_with_its_own_memory():
+    output = "1, NVIDIA H100 80GB HBM3, 81559\n0, NVIDIA H100 80GB HBM3, 81559\n"
+    gpus = probes.gpu_inventory(smi(output), Machine())
+    assert [(gpu.index, gpu.name, gpu.memory_mib, gpu.shared_memory) for gpu in gpus] == [
+        (0, "NVIDIA H100 80GB HBM3", 81559, False),
+        (1, "NVIDIA H100 80GB HBM3", 81559, False),
+    ]
+    grace = probes.gpu_inventory(smi("0, NVIDIA GB200, 189471\n"), Machine())  # Grace Blackwell
+    assert (grace[0].name, grace[0].memory_mib, grace[0].shared_memory) == ("NVIDIA GB200", 189471, False)
+
+
+@pytest.mark.parametrize("memory", ["[N/A]", "[Not Supported]", "N/A"])
+def test_a_gpu_without_memory_of_its_own_reports_the_system_memory_it_shares(memory):
+    """DGX Spark's GB10 and Jetson Thor: nvidia-smi lists the GPU but not its memory."""
+    gpus = probes.gpu_inventory(smi(f"0, NVIDIA GB10, {memory}\n"), Machine())
+    assert [(gpu.name, gpu.memory_mib, gpu.shared_memory) for gpu in gpus] == [
+        ("NVIDIA GB10", SYSTEM_MIB, True)
+    ]
+    unknown = probes.gpu_inventory(smi(f"0, NVIDIA GB10, {memory}\n"), lambda path: None)
+    assert (unknown[0].memory_mib, unknown[0].shared_memory) == (None, True)  # no /proc/meminfo
+
+
+def test_a_jetson_names_its_gpu_after_the_board_when_nvidia_smi_does_not():
+    board = Machine(BOARD_MODEL="NVIDIA Jetson AGX Orin Developer Kit\x00", TEGRA_RELEASE="# R36")
+    gpus = probes.gpu_inventory(smi("[N/A], [N/A], [N/A]\n"), board)
+    assert [(gpu.index, gpu.name, gpu.memory_mib, gpu.shared_memory) for gpu in gpus] == [
+        (0, "NVIDIA Jetson AGX Orin Developer Kit", SYSTEM_MIB, True)
+    ]
+    named = probes.gpu_inventory(smi("0, Orin (nvgpu), [N/A]\n"), board)
+    assert named[0].name == "Orin (nvgpu)"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        CapabilityError("nvidia_driver_missing", "no nvidia-smi"),  # JetPack 5
+        CapabilityError("nvidia_driver_unavailable", "nvidia-smi failed"),
+    ],
+)
+def test_a_jetson_without_a_working_nvidia_smi_lists_its_integrated_gpu(error):
+    board = Machine(BOARD_MODEL="NVIDIA Jetson Xavier NX Developer Kit\x00")
+    gpus = probes.gpu_inventory(smi(error=error), board)
+    assert [(gpu.index, gpu.name, gpu.memory_mib, gpu.shared_memory) for gpu in gpus] == [
+        (0, "NVIDIA Jetson Xavier NX Developer Kit", SYSTEM_MIB, True)
+    ]
+    empty = probes.gpu_inventory(smi(""), Machine(TEGRA_RELEASE="# R35"))  # a Jetson without a board name
+    assert [(gpu.name, gpu.shared_memory) for gpu in empty] == [("NVIDIA Jetson", True)]
+
+
+@pytest.mark.parametrize(
+    "output, error, code",
+    [
+        (None, CapabilityError("nvidia_driver_missing", "no nvidia-smi"), "nvidia_driver_missing"),
+        ("", None, "nvidia_gpu_unavailable"),
+        ("0, NVIDIA A100\n", None, "gpu_inventory_invalid"),
+        ("0, NVIDIA A100, 81920\n0, NVIDIA A100, 81920\n", None, "gpu_inventory_invalid"),
+        ("0, NVIDIA A1\x0700, 81920\n", None, "gpu_inventory_invalid"),
+        ("".join(f"{index}, GPU, 1\n" for index in range(65)), None, "gpu_inventory_invalid"),
+    ],
+)
+def test_a_machine_that_is_no_jetson_and_lists_no_readable_gpu_is_refused(output, error, code):
+    with pytest.raises((CapabilityError, ProviderError)) as refused:
+        probes.gpu_inventory(smi(output, error), Machine())
+    assert refused.value.code == code

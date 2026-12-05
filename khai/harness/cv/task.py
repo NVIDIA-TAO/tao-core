@@ -18,15 +18,16 @@ Earlier gears stay in earlier revisions; each attempt names the revision it ran.
 another (a goal change) records ``parent_plan_id`` and ``replan_reason``.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from khai.core.contracts.worker_channels import WorkerRegistration, gpu_types, has_gpu_type
 from khai.core.cv.defaults import with_methods
 from khai.core.cv.schema import workflow_id
 from khai.core.cv.vocab import ErrorCode, Gear, Module
 from khai.core.cv.workflows.steps import steps
-from khai.core.errors import KhaiError, ValidationError
+from khai.core.errors import ConflictError, KhaiError, ValidationError
 from khai.harness import __version__
 from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
@@ -35,6 +36,8 @@ from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
 from khai.harness.cv.planner.compose import INTENT_SCHEMA
 from khai.harness.cv.planner.input_determination import RequestInputDetermination
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
+from khai.harness.cv.runner.gears import builder as step_builder
+from khai.harness.cv.runner.gears.common.base import not_built_reason
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import bound, targets
 
@@ -176,17 +179,25 @@ class PlanCompiler:
     ``vlm_check`` (the composition root's: ``model, base_url`` -> None, raising a ``KhaiError`` that
     says why the model cannot be used there) checks each VLM model a TaskSpec's methods choose when it
     is drafted, at the gateway endpoint the method asks, with that endpoint's key; None: drafts check
-    none."""
+    none.
+
+    ``workers`` (the composition root's: the workers registered with the gateway now, in the order they
+    registered, each with the GPUs it reported) gives every TaskSpec its GPU type (``gpu_type``,
+    ``_with_gpu_type``): one a registered worker has, else ``gpu_type_unavailable``; without one, the
+    first registered worker's; ``no_gpu_worker`` when no registered worker lists a GPU. None: no GPU
+    type is checked or chosen."""
 
     def __init__(
         self,
         context: CvContext,
         defaults: SiteDefaults | None = None,
         vlm_check: Callable[[str, str], None] | None = None,
+        workers: Callable[[], Sequence[WorkerRegistration]] | None = None,
     ) -> None:
         self._context = context
         self._defaults = defaults or SiteDefaults()
         self._vlm_check = vlm_check
+        self._workers = workers
         self._completion = RequestInputDetermination(context)
         self._teachers = Teachers(context, self._defaults.model_gear, self._defaults.teacher_wall_clock_s)
 
@@ -219,18 +230,23 @@ class PlanCompiler:
                     "description": self._context.workflows.get(name).description,
                     "settings_schema": self._context.workflows.get(name).settings_schema(),
                     "plan": self._context.workflows.describe(name)["plan"],
+                    **_buildable(self._context.workflows.get(name)),
                 }
                 for name in self._context.workflows.ids()
             ],
             # a workflow composed from the user's ask: ``workflow: {intent: {...}}`` (``planner.compose``),
-            # made of the step types a plan's Data Gear runs (the common ones and the Data Gear's)
+            # made of the step types a plan's Data Gear runs (the common ones and the Data Gear's); a step
+            # that is not ``built`` fails a plan that uses it (``not_implemented``) before any Job runs
             "workflow_intent": INTENT_SCHEMA,
             "steps": [
-                kind.describe(name)
+                _step_row(name, kind)
                 for name, kind in sorted(steps().items())
                 if kind.gear in (None, Gear.DATA_GEAR)
             ],
             "data_locations": "Use user-supplied paths or URIs unchanged; never invent a scheme.",
+            # the workers registered now, each with its GPUs: a plan's ``gpu_type`` must be one of theirs,
+            # and a plan without one runs on the first's (``_with_gpu_type``)
+            **({"workers": [_worker_row(worker) for worker in self._workers()]} if self._workers else {}),
         }
 
     def check(self, partial: Any) -> None:
@@ -258,6 +274,7 @@ class PlanCompiler:
                 "loop": self._loop(task),
                 "execution_constraints": constraints,
                 "execution_disclosure": execution_disclosure(constraints),
+                **({"gpu": self._gpu_summary(task)} if self._workers else {}),
             },
             "first_gears": gears,
         }
@@ -315,7 +332,55 @@ class PlanCompiler:
         if issues:
             _invalid(issues, applied)
         applied += self._teachers.with_default_preset(task)
+        applied += self._with_gpu_type(task)
         return _Checked(task, applied)
+
+    def _with_gpu_type(self, task: dict[str, Any]) -> list[str]:
+        """Check the task's GPU type against the workers registered now (``workers``), or give it one:
+        the GPU of the first worker registered (in registration order) that lists one, which the returned
+        ``defaults_applied`` line names. ``gpu_type_unavailable`` for a type no registered worker has
+        (``gpu_matches``), its details listing each GPU type they have and where (``available``);
+        ``no_gpu_worker`` when no registered worker lists a GPU. Nothing without ``workers``."""
+        if self._workers is None:
+            return []
+        workers = tuple(self._workers())
+        listing = [worker for worker in workers if worker.gpus]
+        if not listing:
+            unlisted = {worker.worker_id: worker.gpu_error for worker in workers}
+            raise ConflictError(
+                "no_gpu_worker",
+                "No worker registered with the gateway lists a GPU, so the plan's GPU type cannot be"
+                + (" checked" if task.get("gpu_type") else " chosen")
+                + (f" (registered without one: {', '.join(sorted(unlisted))})" if unlisted else "")
+                + ". Start a worker with a GPU, then ask again",
+                {"gpu_type": task.get("gpu_type"), "workers": unlisted},
+            )
+        wanted = task.get("gpu_type")
+        if wanted is None:
+            first = listing[0]
+            task["gpu_type"] = gpu_types(first)[0]
+            return [
+                f"gpu_type: {task['gpu_type']} (worker {first.worker_id}'s: the first worker registered"
+                " with the gateway that lists its GPUs)"
+            ]
+        if not any(has_gpu_type(worker, wanted) for worker in listing):
+            available = _available_gpus(listing)
+            raise ValidationError(
+                "gpu_type_unavailable",
+                f"No worker registered with the gateway has {wanted} GPUs; the GPUs registered now: "
+                + "; ".join(f"{item['gpu_type']} ({', '.join(item['workers'])})" for item in available),
+                {"gpu_type": wanted, "available": available},
+            )
+        return []
+
+    def _gpu_summary(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        """The draft's GPU: its type and the registered workers with a GPU of it (each gear session of the
+        plan runs on the first of them registered when it starts)."""
+        wanted = task.get("gpu_type")
+        workers = [
+            worker.worker_id for worker in self._workers() if wanted and has_gpu_type(worker, wanted)
+        ]
+        return {"type": wanted, "workers": workers}
 
     def _check_vlms(self, task: Mapping[str, Any], applied: list[str]) -> None:
         """``invalid_task`` naming each VLM model the task's methods choose (``CvContext.vlm``: the
@@ -427,6 +492,60 @@ class PlanCompiler:
     def _max_teachers(self, task: Mapping[str, Any]) -> int:
         given = task["model"].get("max_candidates")
         return given if given is not None else self._context.defaults["planner"]["selection"]["k"]
+
+
+def _step_row(name: str, kind: Any) -> dict[str, Any]:
+    """A catalog step type with whether a plan can run it (``built``) and, when it cannot, what it still
+    needs (``not_built``): a plan whose workflow uses an unbuilt step fails before any Job runs."""
+    reason = not_built_reason(step_builder(name))
+    return {**kind.describe(name), "built": reason is None, **({"not_built": reason} if reason else {})}
+
+
+def _buildable(workflow: Workflow) -> dict[str, Any]:
+    """Whether every step of ``workflow`` is built (``built``) and, when not, its ``not_built_steps``."""
+    missing = sorted(
+        {step["step"] for step in workflow.steps() if not_built_reason(step_builder(step["step"]))}
+    )
+    return {"built": not missing, **({"not_built_steps": missing} if missing else {})}
+
+
+def _worker_row(worker: WorkerRegistration) -> dict[str, Any]:
+    """A registered worker as the catalog lists it: its id and GPUs (or why it lists none)."""
+    return {
+        "worker_id": worker.worker_id,
+        "gpus": [_gpu_row(gpu) for gpu in sorted(worker.gpus, key=lambda gpu: gpu.index)],
+        **({"gpu_error": worker.gpu_error} if worker.gpu_error else {}),
+    }
+
+
+def _gpu_row(gpu: Any) -> dict[str, Any]:
+    """A GPU as the catalog and the refusals show it: its index, name and memory (GiB; ``shared_memory``:
+    the system's, which the CPU shares)."""
+    memory = None if gpu.memory_mib is None else round(gpu.memory_mib / 1024, 1)
+    return {"index": gpu.index, "name": gpu.name, "memory_gib": memory, "shared_memory": gpu.shared_memory}
+
+
+def _available_gpus(workers: Sequence[WorkerRegistration]) -> list[dict[str, Any]]:
+    """Each GPU type the workers have, in the order they registered: its name, memory, and each worker
+    with it and how many of those GPUs it has (``workers``, ``gpu_count``)."""
+    found: dict[str, dict[str, Any]] = {}
+    for worker in workers:
+        for gpu in sorted(worker.gpus, key=lambda gpu: gpu.index):
+            row = _gpu_row(gpu)
+            item = found.setdefault(
+                gpu.name,
+                {
+                    "gpu_type": gpu.name,
+                    "memory_gib": row["memory_gib"],
+                    "shared_memory": gpu.shared_memory,
+                    "workers": [],
+                    "gpu_count": {},
+                },
+            )
+            if worker.worker_id not in item["workers"]:
+                item["workers"].append(worker.worker_id)
+            item["gpu_count"][worker.worker_id] = item["gpu_count"].get(worker.worker_id, 0) + 1
+    return list(found.values())
 
 
 def _invalid(issues: list[str], applied: list[str]) -> None:

@@ -119,11 +119,13 @@ def routing_schema(kinds, paths):
     }
 
 
-def route_failures(report, rules, registry):
+def route_failures(report, rules, registry, kinds=None):
     """The routing result of a proxy gap ``report`` under ``rules`` (failure kind -> ``{component_id,
     version, configuration}``): each failure, by rank, proposed to its kind's enhancer or marked for
     review when no rule names its kind; status ``needs_review``, ``proposed`` or ``no_action`` (no
-    failure).
+    failure). With ``kinds``, failures of other kinds are left out: no decision, so nothing reviews or
+    mines them, and ``no_action`` when none of those kinds failed. The report digest stays the whole
+    report's.
 
     ``ValueError`` when a rule names no registered enhancer at that version or one that does not serve
     the report's task, when the report is not proxy evidence, or when its failure counts disagree. A
@@ -155,6 +157,8 @@ def route_failures(report, rules, registry):
             )
         ):
             raise ValueError("inconsistent failure support")
+        if kinds is not None and failure["kind"] not in kinds:
+            continue
         rule = rules.get(failure["kind"])
         decisions.append(
             {
@@ -186,18 +190,26 @@ def route_failures(report, rules, registry):
 
 def router_schemas() -> ComponentSchemas:
     """The routing kind's schemas, its request with ``ask`` (the run's answerer decides: park on a
-    ``routing`` decision).
+    ``routing`` decision) and ``only_kinds`` (route only the failures of those kinds).
     """
     inputs, outputs = kind_schemas(ComponentKind.ROUTING)
     inputs = deepcopy(inputs)
     inputs["properties"]["ask"] = {"type": "boolean"}
+    inputs["properties"]["only_kinds"] = {
+        "type": "array",
+        "items": {"type": "string", "minLength": 1},
+        "minItems": 1,
+        "uniqueItems": True,
+    }
     return ComponentSchemas(inputs, outputs)
 
 
 class FailureRouter:
     """The router: with ``ask`` off, the explicit routing (unrouted kinds end in ``needs_review``);
-    with ``ask`` on it always parks on a ``routing`` decision (the configured rules' routes are the
-    recommendation), and the answer routes every reported kind down the configured paths.
+    with ``ask`` on it parks on a ``routing`` decision (the configured rules' routes are the
+    recommendation), and the answer routes every reported kind down the configured paths. With
+    ``only_kinds``, only failures of those kinds are routed or asked about; when none of them failed,
+    nothing is asked (``no_action``).
     """
 
     descriptor = ComponentDescriptor(
@@ -212,8 +224,9 @@ class FailureRouter:
         self.registry = registry
 
     def _asked(self, request, report):
-        """The routing ``Question`` over every reported kind and the configured paths."""
-        kinds = sorted({failure["kind"] for failure in report["failures"]})
+        """The routing ``Question`` over every reported kind (of ``only_kinds``, when given) and the
+        configured paths."""
+        kinds = _routed_kinds(request, report)
         paths = configured_paths(request)
         recommended = {"schema_version": SCHEMA_VERSION, "routes": default_routes(kinds, paths)}
         ask = DecisionAsk(
@@ -227,12 +240,20 @@ class FailureRouter:
         def within(answer):
             routes = check_routes(answer, kinds, paths)
             rules = {**request["rules"], **{k: deepcopy(request["paths"][p]) for k, p in routes.items()}}
-            return route_failures(report, rules, self.registry)
+            return route_failures(report, rules, self.registry, request.get("only_kinds"))
 
         return Question(text, ask, within)
 
     def invoke_with_context(self, request, context):
-        """Explicit routing; when the request asks, a parked ``routing`` decision then the answer's."""
-        if context.decision is None and not request.get("ask"):
-            return route_failures(request["report"], request["rules"], self.registry)
-        return decide(request, context, self._asked(request, request["report"]))
+        """Explicit routing; when the request asks, a parked ``routing`` decision then the answer's
+        (nothing is asked when no failure of ``only_kinds`` is reported)."""
+        report, only = request["report"], request.get("only_kinds")
+        if context.decision is None and (not request.get("ask") or not _routed_kinds(request, report)):
+            return route_failures(report, request["rules"], self.registry, only)
+        return decide(request, context, self._asked(request, report))
+
+
+def _routed_kinds(request, report):
+    """The reported failure kinds the request routes: all of them, or those of ``only_kinds``."""
+    only = request.get("only_kinds")
+    return sorted({f["kind"] for f in report["failures"] if only is None or f["kind"] in only})

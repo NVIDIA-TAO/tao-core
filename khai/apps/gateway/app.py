@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.storage.s3_endpoints import S3Endpoint, S3EndpointRegistry
 
-    from khai.integrations.compute.backends.registered import RegisteredCompute
+    from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.apps.host.gpu_smoke import GpuSmokeRunner, SmokeEvent
 
 # Reuse uvicorn's logger so the listener's address appears with the server's own startup lines.
@@ -108,7 +108,7 @@ def create_app(
     worker_listener: "HostWorkerListener | None" = None,
     gpu_smoke: "GpuSmokeRunner | None" = None,
     storage_endpoints: "S3EndpointRegistry | None" = None,
-    cv_compute: "RegisteredCompute | None" = None,
+    cv_compute: "WorkerComputes | None" = None,
     telemetry: Any = None,
     telemetry_scope: Any = None,
     configuration: Any = None,

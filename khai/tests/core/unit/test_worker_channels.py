@@ -6,8 +6,18 @@
 import pytest
 
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.worker_channels import (
+    MAX_GPUS,
+    GpuInfo,
+    WorkerRegistration,
+    gpu_matches,
+    gpu_types,
+    has_gpu_type,
+)
 from khai.core.errors import SchemaVersionError, ValidationError
+
+A100 = GpuInfo(index=0, name="NVIDIA A100 80GB PCIe", memory_mib=81920)
+GB10 = GpuInfo(index=0, name="NVIDIA GB10", memory_mib=122_571, shared_memory=True)
 
 
 def registration(**changes):
@@ -39,10 +49,86 @@ def test_bad_registration_identity(field, value):
 
 def test_schema_unknown_fields_and_nested_scope_fail_closed():
     wire = registration().to_dict()
-    with pytest.raises(SchemaVersionError):
-        WorkerRegistration.from_dict({**wire, "schema_version": 2})
+    for version in (1, 3):  # version 2 added the GPUs: peers of other versions reject each other
+        with pytest.raises(SchemaVersionError):
+            WorkerRegistration.from_dict({**wire, "schema_version": version})
     with pytest.raises(ValidationError):
         WorkerRegistration.from_dict({**wire, "token": "not-a-contract-field"})
     wire["scope"]["schema_version"] = 2
     with pytest.raises(SchemaVersionError):
         WorkerRegistration.from_dict(wire)
+
+
+def test_a_registration_carries_the_workers_gpus_or_why_it_lists_none():
+    """Version 2: each GPU with its name and memory (a GPU without memory of its own reports the system's,
+    marked shared), or the error code of a worker that could list none."""
+    listed = registration(gpus=(A100, GpuInfo(index=1, name="NVIDIA A100 80GB PCIe", memory_mib=81920)))
+    shared = registration(gpus=(GB10,))
+    unlisted = registration(gpu_error="nvidia_driver_missing")
+    for record in (listed, shared, unlisted, registration()):
+        wire = record.to_dict()
+        assert wire["schema_version"] == 2
+        assert WorkerRegistration.from_dict(wire) == record
+    assert shared.to_dict()["gpus"][0] == {
+        "schema_version": 2,
+        "index": 0,
+        "name": "NVIDIA GB10",
+        "memory_mib": 122_571,
+        "shared_memory": True,
+    }
+    assert GpuInfo(index=0, name="Orin (nvgpu)").memory_mib is None  # memory not known
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"gpus": (A100, A100)},  # an index twice
+        {"gpus": tuple(GpuInfo(index=index, name="GPU") for index in range(MAX_GPUS + 1))},
+        {"gpus": (A100,), "gpu_error": "nvidia_driver_missing"},  # GPUs listed, and why none were
+        {"gpu_error": " "},
+        {"gpu_error": "x" * 129},
+    ],
+)
+def test_a_malformed_gpu_listing_is_refused(changes):
+    with pytest.raises(ValidationError) as refused:
+        registration(**changes)
+    assert refused.value.code == "invalid_worker_gpus"
+
+
+@pytest.mark.parametrize(
+    "gpu", [{"index": -1, "name": "GPU"}, {"index": 0, "name": ""}, {"index": 0, "name": "a\nb"},
+            {"index": 0, "name": "n" * 129}, {"index": 0, "name": "GPU", "memory_mib": -1}]
+)
+def test_a_malformed_gpu_is_refused(gpu):
+    with pytest.raises(ValidationError):
+        GpuInfo(**gpu)
+
+
+@pytest.mark.parametrize(
+    "name, gpu_type, matches",
+    [
+        ("NVIDIA A100 80GB PCIe", "A100", True),
+        ("NVIDIA A100-SXM4-40GB", "a100", True),
+        ("NVIDIA A100 80GB PCIe", "A10", False),  # whole words only
+        ("NVIDIA A10", "A100", False),
+        ("NVIDIA H100 80GB HBM3", "H100 HBM3", True),  # in order, other words between
+        ("NVIDIA H100 80GB HBM3", "HBM3 H100", False),
+        ("NVIDIA GB10", "GB10", True),  # DGX Spark
+        ("NVIDIA GB200", "GB10", False),
+        ("NVIDIA Jetson AGX Orin Developer Kit", "Jetson Orin", True),
+        ("Orin (nvgpu)", "Orin", True),
+        ("NVIDIA RTX 6000 Ada Generation", "RTX 6000", True),
+        ("NVIDIA RTX A6000", "RTX 6000", False),
+        ("NVIDIA A100 80GB PCIe", " - ", False),  # no word asks for nothing
+    ],
+)
+def test_a_gpu_type_matches_whole_words_of_the_name_in_order_ignoring_case(name, gpu_type, matches):
+    assert gpu_matches(name, gpu_type) is matches
+
+
+def test_a_worker_has_a_gpu_type_when_one_of_its_gpus_is_of_it():
+    mixed = registration(gpus=(GpuInfo(index=1, name="NVIDIA L4"), A100, GpuInfo(index=2, name="NVIDIA L4")))
+    assert gpu_types(mixed) == ("NVIDIA A100 80GB PCIe", "NVIDIA L4")  # each once, by index
+    assert has_gpu_type(mixed, "L4") and has_gpu_type(mixed, "A100")
+    assert not has_gpu_type(mixed, "H100")
+    assert not has_gpu_type(registration(gpu_error="nvidia_driver_missing"), "A100")

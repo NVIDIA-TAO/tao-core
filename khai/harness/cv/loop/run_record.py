@@ -275,6 +275,7 @@ def render(record: Mapping[str, Any]) -> str:
         + (f", short by {_fmt(headline['gap'])}" if header["target_met"] is False else ""),
         f"- **Test set:** {header['test_set']}",
         f"- **Model to use:** {_model_text(final, stop['case'])}",
+        *_delivered_lines(final),
         f"- **Main caveat:** {header['main_caveat']}",
     ]
     if notice := disclosure(record.get("provenance", {}).get("decision_provenance", {})):
@@ -534,8 +535,10 @@ def _change(rounds: Sequence[Mapping[str, Any]], delivered: str | None) -> dict[
 def _final(
     card: Mapping[str, Any] | None, checkpoints: Mapping[str, Any], tuning: Mapping[str, Any]
 ) -> dict[str, Any] | None:
-    """The delivered result: which checkpoint and by what rule (``checkpoints``), the model file and
-    the tuning-set scores (``tuning``: metric, start, end); None while the plan runs."""
+    """The delivered result: which checkpoint and by what rule (``checkpoints``), the model file, the
+    tuning-set scores (``tuning``: metric, start, end), the other ``files`` in the delivery folder (name ->
+    path) and, for a mining-only plan, what it ``mined`` (count, by failure kind, its files); None while
+    the plan runs."""
     if card is None:
         return None
     return {
@@ -548,6 +551,8 @@ def _final(
         },
         "tuning": dict(tuning),
         "test": None,
+        "files": dict(card.get("files") or {}),
+        "mined": dict(card["mined"]) if card.get("mined") else None,
     }
 
 
@@ -644,6 +649,27 @@ def _change_text(change: Mapping[str, Any] | None) -> str:
     if not change:
         return ""
     return f" ({change['change']:+.3f} ± {change['ci95']:.3f}, {change['of']:,} searches)"
+
+
+def _delivered_lines(final: Mapping[str, Any] | None) -> list[str]:
+    """The first screen's lines on what the delivery folder holds besides the model: what a mining-only
+    plan mined (how many pool samples, per failure kind, the file listing them) and the other files."""
+    if not final:
+        return []
+    lines = []
+    mined = final.get("mined")
+    if mined:
+        kinds = ", ".join(f"{k['kind']} ({k['failures']} failures)" for k in mined.get("by_kind") or [])
+        where = mined.get("samples") or mined.get("selection")
+        lines.append(
+            f"- **Mined:** {mined.get('count')} pool samples"
+            + (f" for {kinds}" if kinds else "")
+            + (f"; listed in {where}" if where else "")
+        )
+    files = final.get("files") or {}
+    if files:
+        lines.append(f"- **Files delivered:** {', '.join(sorted(files.values()))}")
+    return lines
 
 
 def _model_text(final: Mapping[str, Any] | None, case: str) -> str:

@@ -1485,3 +1485,35 @@ def test_new_session_receives_plan_and_teacher_remainder_without_changing_approv
     inputs = harness.service._inputs(plan, stage)
     assert inputs.gears["budget"]["gpu_hours"] == min(plan.gpu_seconds, attempt.gpu_seconds) / 3600 - 1
     assert store.attempts(plan_id)[-1].gears["budget"] == attempt.gears["budget"]
+
+
+def test_the_queue_gives_each_plan_its_expected_run_time(harness):
+    """For the queue's wait estimates: a queued plan is expected to run the median time of the plans that
+    ran to their end, capped by its wall-clock budget; an executing plan, what is left of that time."""
+
+    def queued(value, key):
+        return harness.service.create_plan(key, value, harness.service.draft_task(value)["digest"])["plan_id"]
+
+    def expected():
+        return {plan["plan_id"]: plan["expected_seconds"] for plan in harness.service.queue()["queued"]}
+
+    limited = queued(task(budget={"gpu_hours": 10, "wall_clock_s": 3600}), "create-limited")
+    open_ended = queued(task(budget={"gpu_hours": 9}), "create-open")
+    # Before any plan ran to its end, only a wall-clock budget says how long a plan runs.
+    assert expected() == {limited: 3600, open_ended: None}
+
+    finished = queued(task(budget={"gpu_hours": 8}), "create-finished")
+    harness.service.start("start-finished", finished, EXECUTOR)
+    harness.clock.now += 7200
+    _finish(harness, finished, harness.reconcile_until_decision(finished), kind="exhausted")
+    assert harness.service.status(finished)["status"] == "exhausted"
+    # It ran 7200 s: the typical run time, capped by a wall-clock budget.
+    assert expected() == {limited: 3600, open_ended: 7200}
+
+    harness.service.start("start-open", open_ended, EXECUTOR)
+    harness.clock.now += 1200
+    (executing,) = [plan for plan in harness.service.queue()["executing"] if plan["plan_id"] == open_ended]
+    assert executing["remaining_seconds"] == 6000
+    harness.clock.now += 7200  # past the typical run time, with no wall-clock budget: not known
+    (executing,) = [plan for plan in harness.service.queue()["executing"] if plan["plan_id"] == open_ended]
+    assert executing["remaining_seconds"] is None

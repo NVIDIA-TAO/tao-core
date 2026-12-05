@@ -361,7 +361,7 @@ def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, sinc
     for plan in plans:
         plan_id, status = plan.get("plan_id"), plan.get("status")
         if status == "queued":
-            lines.append(f"{dot} Plan {plan_id} is queued {dot} it starts when a plan slot is free")
+            lines.append(f" {dot} ".join([f"{dot} Plan {plan_id} is queued", *_queue_parts(plan, since)]))
             lines.extend(_disclosure_lines(plan))
             continue
         if status == "failed":
@@ -399,6 +399,20 @@ def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, sinc
             lines.append(f"  {f' {dot} '.join(detail)}")
         lines.extend(_disclosure_lines(plan))
     return lines
+
+
+def _queue_parts(plan: Mapping[str, Any], since: float = 0.0) -> list[str]:
+    """A queued plan's place (``2 of 3 in the queue``) and when it starts: in about the estimated wait,
+    ``since`` seconds after the gateway estimated it, else when a plan slot is free."""
+    parts = []
+    if plan.get("position") and plan.get("queue_length"):
+        parts.append(f"{plan['position']} of {plan['queue_length']} in the queue")
+    wait = plan.get("estimated_wait_seconds")
+    if wait is not None and wait - since > 0:
+        parts.append(f"starts in about {_duration(wait - since)}")
+    else:
+        parts.append("it starts when a plan slot is free")
+    return parts
 
 
 def _disclosure_lines(plan: Mapping[str, Any]) -> list[str]:

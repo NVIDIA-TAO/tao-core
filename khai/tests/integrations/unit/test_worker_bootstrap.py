@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.worker_channels import GpuInfo
 from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.compute.workers import bootstrap
 from khai.integrations.compute.workers.bootstrap import (
@@ -25,7 +26,16 @@ from khai.integrations.compute.workers.bootstrap import (
     WorkerDocument,
     load_configuration,
     worker_document,
+    worker_gpus,
 )
+
+GPUS = (GpuInfo(index=0, name="NVIDIA A100 80GB PCIe", memory_mib=81920),)
+
+
+@pytest.fixture(autouse=True)
+def listed_gpus(monkeypatch):
+    """A starting worker lists ``GPUS`` (never this machine's: no nvidia-smi runs in a test)."""
+    monkeypatch.setattr(bootstrap, "worker_gpus", lambda: (GPUS, None))
 
 
 @pytest.fixture
@@ -492,6 +502,7 @@ def test_service_startup_and_shutdown_release_owned_resources(
             assert registration.target_id == configuration.target_id
             assert registration.scope == configuration.scope
             assert registration.instance_id
+            assert (registration.gpus, registration.gpu_error) == (GPUS, None)  # what the worker listed
             assert host == configuration.host
             assert port == configuration.host_port
             assert settings["dispatch"].__self__.__class__ is Service
@@ -878,3 +889,24 @@ def test_the_three_required_variables_are_named_when_absent(missing):
 def test_invalid_environment_fails_before_anything_is_installed(change):
     with pytest.raises(ValidationError):
         worker_document({**ENV, **change}, hostname="h")
+
+
+def test_the_worker_registers_with_its_gpus_or_why_it_lists_none(caplog):
+    """``worker_gpus``: what the worker advertises when it registers, logged; a GPU listing that fails
+    leaves the worker registering without GPUs and with the reason, never failing its start."""
+    from khai.core.errors import CapabilityError
+
+    gpus = (
+        GpuInfo(index=0, name="NVIDIA A100 80GB PCIe", memory_mib=81920),
+        GpuInfo(index=1, name="NVIDIA GB10", memory_mib=122_571, shared_memory=True),
+    )
+    with caplog.at_level(logging.INFO, logger=bootstrap.__name__):
+        assert worker_gpus(lambda: gpus) == (gpus, None)
+    assert "Worker GPUs: 0 NVIDIA A100 80GB PCIe (80.0 GiB); 1 NVIDIA GB10 (119.7 GiB shared)" in caplog.text
+
+    def missing():
+        raise CapabilityError("nvidia_driver_missing", "Install the required NVIDIA prerequisite explicitly")
+
+    with caplog.at_level(logging.WARNING, logger=bootstrap.__name__):
+        assert worker_gpus(missing) == ((), "nvidia_driver_missing")
+    assert "Worker lists no GPU (nvidia_driver_missing)" in caplog.text
