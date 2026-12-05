@@ -9,6 +9,8 @@ same workflow and the planner checks it like any other config. A request gives t
 reads the request (``defaults.SiteDefaults.complete``).
 
 Improving a model to a KPI by mining is not composed: the request names the predefined ``deft_mining``.
+Mining without training is: ``mine`` selects the mining pool's samples near the failures the plan's own gap
+analysis finds, and the plan delivers them.
 
 The intent (``INTENT_SCHEMA``):
 
@@ -20,10 +22,19 @@ The intent (``INTENT_SCHEMA``):
 ``keep``               ``better``: keep the trained checkpoint only if it is strictly better under the KPI
                        (it needs ``evaluate``, implied); ``trained`` (default): keep it as it is
 ``epochs``             training epochs (the model's default when left out)
+``mine``               select mining-pool samples near the failures the gap analysis finds (it needs
+                       ``analyze``; it is implied); never with training: that is ``deft_mining``
+``mine_kinds``         only with ``mine``: the failure kinds to mine for; failures of other kinds are left
+                       out (default: every kind the task reports)
 =====================  ==============================================================================
 
 Without training, ``evaluate_after_train`` and ``keep`` may only be at the value that asks for nothing
 (``UNTRAINED``: false, ``trained``); ``epochs`` is refused.
+
+Mining runs as one round after the baseline evaluation: ``analyze`` (the gap report), ``route`` (each failure
+kind to mining; with ``mine_kinds``, only those kinds) and ``mine`` (the pool's samples nearest to the routed
+failures). A benchmark the request gives is accepted and kept apart from the pool by the session's staging (no
+two roles share a sample), so the mine step names no held-out role.
 """
 
 from collections.abc import Mapping
@@ -40,6 +51,8 @@ ID_DIGEST_CHARS = 8
 TRAINING = "training"
 KEEP_BETTER = "better"
 KEEP_TRAINED = "trained"
+MINING_POOL = "mining_pool"
+BENCHMARK = "benchmark"
 
 # Training fields at the value that asks for nothing: an intent without training may give them so
 UNTRAINED = {"evaluate_after_train": False, "keep": KEEP_TRAINED}
@@ -55,6 +68,13 @@ INTENT_SCHEMA = {
         "evaluate_after_train": {"type": "boolean"},
         "keep": {"enum": [KEEP_TRAINED, KEEP_BETTER]},
         "epochs": {"type": "integer", "minimum": 1, "maximum": 1000},
+        "mine": {"type": "boolean"},
+        "mine_kinds": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "uniqueItems": True,
+        },
     },
 }
 
@@ -70,18 +90,28 @@ def compose(intent: Mapping[str, Any]) -> dict[str, Any]:
     """
     issues = [f"workflow/intent/{issue}" for issue in schema_issues(INTENT_SCHEMA, intent)]
     trains = intent.get("train") == TRAINING if not issues else False
+    mines = intent.get("mine") is True if not issues else False
     for field in ("evaluate_after_train", "keep", "epochs"):
         asks = field in intent and intent[field] != UNTRAINED.get(field, _ASKS)
         if not issues and asks and not trains:
             issues.append(f"workflow/intent/{field}: only with train: {TRAINING}")
-    if not issues and not (intent.get("evaluate") or intent.get("analyze") or trains):
-        issues.append("workflow/intent: asks for no step (evaluate, analyze or train)")
+    if not issues and "mine_kinds" in intent and not mines:
+        issues.append("workflow/intent/mine_kinds: only with mine: true")
+    if not issues and mines and trains:
+        issues.append(
+            "workflow/intent/mine: mining to train on is the DEFT loop: give the predefined deft_mining "
+            "workflow, not an intent"
+        )
+    if not issues and not (intent.get("evaluate") or intent.get("analyze") or trains or mines):
+        issues.append("workflow/intent: asks for no step (evaluate, analyze, train or mine)")
     if issues:
         raise ValidationError("invalid_intent", "The workflow intent cannot be composed", {"issues": issues})
     better = intent.get("keep") == KEEP_BETTER
     baseline, round_, final = [], [], []
-    if intent.get("evaluate") or intent.get("analyze") or better:
+    if intent.get("evaluate") or intent.get("analyze") or better or mines:
         baseline.append({"step": "evaluate", "id": "baseline", "role": "proxy", "stop_at_kpi": False})
+    if mines:
+        round_.extend(_mining(intent.get("mine_kinds")))
     if trains:
         train = {"step": "train", "data": TRAINING, "validate_on": "proxy"}
         if "epochs" in intent:
@@ -91,28 +121,45 @@ def compose(intent: Mapping[str, Any]) -> dict[str, Any]:
             round_.append({"step": "evaluate", "of": "candidate", "role": "proxy", "stop_at_kpi": False})
         if better:
             round_.append({"step": "keep_best", "id": "best"})
-    if intent.get("analyze"):
+    if intent.get("analyze") and not mines:  # mining analyzes in its round, before it routes
         final.append({"step": "analyze", "id": "gap"})
     body = {
         "version": 1,
         "title": _title(intent),
         "description": _description(baseline, round_, final),
+        **({"optional_roles": [BENCHMARK]} if mines else {}),
         "baseline": baseline,
         "round": round_,
         "rounds": 1 if round_ else 0,
         "final": final,
-        "stops": ["max_rounds"],
+        # mining ends when its round ran, or earlier with nothing to mine: no failure of the routed kinds,
+        # no unused pool sample left, or a failure kind that needs a routing review
+        "stops": ["max_rounds", "no_gain", "no_data_left", "needs_review"] if mines else ["max_rounds"],
     }
     return {"id": f"{COMPOSED_PREFIX}{digest(body)[:ID_DIGEST_CHARS]}", **body}
+
+
+def _mining(kinds: list[str] | None) -> list[dict[str, Any]]:
+    """The mining round: the gap analysis of the baseline evaluation, each failure kind routed to mining
+    (only ``kinds`` when given: the others are left out) and the pool's samples nearest to the routed
+    failures (no held-out role: staging keeps any benchmark apart from the pool)."""
+    route: dict[str, Any] = {"step": "route", "id": "route"}
+    if kinds is not None:
+        route["routed_kinds"] = list(kinds)
+        route["only_kinds"] = list(kinds)
+    mine = {"step": "mine", "id": "select", "pool": MINING_POOL, "query": "proxy", "heldout": []}
+    return [{"step": "analyze", "id": "gap"}, route, mine]
 
 
 def _title(intent: Mapping[str, Any]) -> str:
     """A short name for the composed workflow."""
     parts = []
-    if intent.get("evaluate") or intent.get("analyze"):
-        parts.append("gap analysis" if intent.get("analyze") else "evaluation")
+    if intent.get("evaluate") or intent.get("analyze") or intent.get("mine"):
+        parts.append("gap analysis" if intent.get("analyze") or intent.get("mine") else "evaluation")
     if intent.get("train") == TRAINING:
         parts.append("training")
+    if intent.get("mine"):
+        parts.append("mining")
     return " and ".join(parts).capitalize() + " (composed)"
 
 
@@ -131,11 +178,15 @@ _STEP_TEXT = {
     "train": "train on training, validating on proxy",
     "keep_best": "keep the better checkpoint",
     "analyze": "gap analysis of the baseline evaluation",
+    "mine": "mine the mining_pool samples nearest to the routed failures",
 }
 
 
 def _step_text(step: Mapping[str, Any]) -> str:
     """One step as text: its type and what it reads."""
+    if step["step"] == "route":
+        kinds = step.get("only_kinds")
+        return f"route the {', '.join(kinds)} failures to mining" if kinds else "route every failure kind"
     if step["step"] not in _STEP_TEXT:  # an evaluation: of the start or of the trained checkpoint
         trained = step.get("of") == Slot.CANDIDATE
         return f"evaluate the {'trained' if trained else 'start'} checkpoint on proxy"

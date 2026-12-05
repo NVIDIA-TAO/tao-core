@@ -56,7 +56,7 @@ for that profile before drafting. Use these values and the tool's nested schema 
 
    | Field | From the intent |
    | --- | --- |
-   | `workflow` | From the request's `Workflow:` line. "Improve to the KPI (DEFT)", or none given: the user's named workflow, else `catalog.planning.defaults.workflow`; use this identifier for the workflow settings block on the first draft. Steps the user asked for (gap analysis, training on their own set): `{"intent": {...}}` with `catalog.planning.workflow_intent`'s fields: `evaluate` (score the model first), `analyze` (find where it fails), `train: "training"` (train on their training set), `evaluate_after_train`, `keep: "better"` (keep the trained model only if it scores better) and `epochs`, only those the user asked for. `task_draft` composes the workflow from it (`defaults_applied` shows its steps); write no settings block and no `DEFT loops` for it. |
+   | `workflow` | From the request's `Workflow:` line. "Improve to the KPI (DEFT)", or none given: the user's named workflow, else `catalog.planning.defaults.workflow`; use this identifier for the workflow settings block on the first draft. Steps the user asked for (gap analysis, training on their own set, mining only): `{"intent": {...}}` with `catalog.planning.workflow_intent`'s fields: `evaluate` (score the model first), `analyze` (find where it fails), `train: "training"` (train on their training set), `evaluate_after_train`, `keep: "better"` (keep the trained model only if it scores better), `epochs`, `mine: true` (select the mining pool's samples near the failures, nothing trained) and `mine_kinds` (only the failure kinds the user named, from the model's `failure_kinds`), only those the user asked for. Never `mine` with `train`: mining to train on is the DEFT loop. A step whose `catalog.planning.steps` row says `built: false` (and a workflow with `not_built_steps`) fails the plan before any Job runs: never propose it. `task_draft` composes the workflow from it (`defaults_applied` shows its steps); write no settings block and no `DEFT loops` for it. |
    | `model` | The CV teacher the user wants to train or analyse, matched to the `id`s in `catalog` (by `id`, `name`, `model` and `family`). One row matches: `{"id": <id>}`, and only that teacher is tried. Several rows match (variants of the named model), or the user allows several models: `{"candidates": [<ids>]}`, and the plan tries them one at a time. |
    | `task` | Only if the user named no model: the task profile from `catalog` (a row's `task_profiles`) that fits the intent. With a model, leave it out; it comes from the model. |
    | `data_root` | The exact root path or URI the user gives; it becomes `<data_root>/<role>` for each role the workflow reads (`proxy`, `mining_pool` and `benchmark` for DEFT; `proxy` and `training` for training only; `proxy` for an evaluation or a gap analysis). One location for the data as a whole (a `Data:` line without a role) is always `data_root`, whatever the workflow reads; never write it as one role's location. Keep absolute paths as paths, never prepend `data://` or another scheme. |
@@ -64,6 +64,7 @@ for that profile before drafting. Use these values and the tool's nested schema 
    | `kpi` | `{"objectives": [{"metric", "target"}]}` with the user's metric and numbers **exactly**, the metric written as its id in the catalog row's `metrics`. A target given without a metric ("a retrieval quality of at least 0.07"): `{"objectives": [{"target": <number>}]}` with no `metric`; `task_draft` fills the task's primary metric. No target given (a gap analysis, an evaluation, training that keeps the trained model): `{"objectives": [{"metric": <id>}]}` with the metric the user named, else leave `kpi` out; never write a target the user did not give. Speed or memory limits are `guards`: `{"task": "system", "metric": "latency_ms", "max": <ms>}`, `{"task": "system", "metric": "memory_mb", "max": <MB>}`. A speed in FPS is `latency_ms` max `1000 / fps`. |
    | `deployment` | `{"device", "runtime" ("trt" or "ort"), "precision" ("fp32", "fp16", "fp8", "int8")}` as given. Missing values require configured defaults; runtime alone never implies a device. |
    | `budget` | `{"gpu_hours", "wall_clock_s"}` as given; a number of teachers is `model.max_candidates`. |
+   | `gpu_type` | From the request's `GPU:` line: the GPU type the user named, in their words (`"A100"`, `"H100"`); leave it out for "default". `task_draft` checks it against the workers registered with the gateway (`catalog.planning.workers`, each with its GPUs) and, without one, fills in the first registered worker's GPU. |
    | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the selected workflow id discovered above; do not draft merely to discover this id. Training epochs per round the user gives go in the same block: `"epochs": <epochs>`. |
    | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. The deterministic v2 gap analysis and mining (lowest-AP queries and their attribute confusions, positive and contrast pairs; no VLM) always together: `{"gap_analysis": {"name": "deterministic_v2"}, "mining": {"name": "deterministic_v2", "params": {<"neighbors_per_query", "max_samples" only as given>}}}`. For Astra, omit `model`, `base_url` and `api_key_env` from `params`. Never add a method the user did not ask for. |
    | `model.preset` | Only when the user chooses one of the model's named presets (`Model config`), such as LoRA or full fine-tuning: `{"id": <id>, "preset": <name>}`, with a name from `model` (`presets`, each with its `description`, the settings it sets and whether it is the `default`). Left out, the model's default preset applies and `task_draft` fills it in. Settings the user also changes go in `model.config` and win over the preset's. Without a matching preset, write the user's settings in `model.config`. |
@@ -90,6 +91,12 @@ for that profile before drafting. Use these values and the tool's nested schema 
    - If you added an Astra provider override, remove it and draft again. If the user requires a
      different inference profile, stop and report to Intake that the operator must change the
      DEFT profile through `/model` → `deft vlm` before proposing the plan.
+   - **`gpu_type_unavailable`:** no registered worker has the GPU type the user asked for. Never
+     pick another GPU type yourself. Start your report with `Needs from the user:`, say that the
+     GPU type is not available, and list each GPU type `details.available` names (its memory, and
+     the workers that have it), so the user can choose one.
+   - **`no_gpu_worker`:** no worker with a GPU is registered with the gateway. Do not propose; report
+     the code and its message to Intake.
 
 3. **[TOOL — `plan_propose`] Propose the plan.** Call `plan_propose` with the same `task` you
    drafted, the draft's `digest` and a new `idempotency_key`:
@@ -116,7 +123,8 @@ is not evidence that TensorRT will be produced. Do not turn a target into a guar
 
 That the plan is proposed and waits for the user's approval, the draft's `summary` (task and
 workflow; the `loop`: its steps, rounds, teachers and each teacher's loop time; first teacher,
-targets, deployment, datasets, budget; the `methods`, each one's `name` and `source` and, for one
+targets, deployment, datasets, budget; the GPU the plan runs on (`gpu`: its `type` and the workers
+that have it); the `methods`, each one's `name` and `source` and, for one
 using Astra, its configured `vlm` (`model`, `base_url` and `source`); the `model_preset` with
 its `description` from `model`; every `model_config` value by its path), and **every value from `defaults_applied`**, so the user can correct them. Or,
 with nothing proposed, report the missing user facts or the operator setup required.
@@ -129,6 +137,8 @@ Every refusal returns `{"error": {"code", "message", "details"}}` and changes no
 | --- | --- | --- |
 | `invalid_task` | The TaskSpec cannot be planned (`details.issues`) | Fix how the user's values are written, draft again; otherwise report `Needs from the user:` |
 | `deft_not_configured` | The plan requires a DEFT profile | Return this code to Intake and identify the model and endpoint the operator must configure. Retry once configured. |
+| `gpu_type_unavailable` | No worker registered with the gateway has the task's GPU type (`details.available`: the GPU types registered) | Report `Needs from the user:` with the GPU types registered |
+| `no_gpu_worker` | No worker registered with the gateway lists a GPU | Report it; do not retry |
 | `unconfirmed_task` | The task differs from the one `task_draft` checked | Call `task_draft` again and use its digest |
 | `idempotency_key_reused` | The idempotency key was used for a different action or arguments | Use a new idempotency key |
 | `unknown_plan` | No such plan for this conversation | Check the id with `status` |

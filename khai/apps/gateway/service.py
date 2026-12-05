@@ -121,13 +121,14 @@ def _plans_not_implemented() -> CapabilityError:
 def plan_progress(runtime: "PlanRuntime | None", session_id: str, now: float | None = None) -> dict[str, Any]:
     """The live progress of the session's plans, as the plan threads last saw them (no backend call,
     so an open chat may poll it every few seconds): each executing plan with its status, run time,
-    attempt, gear stage and steps (``_executing_view``), then each queued plan, then each failed
-    plan waiting for its automatic resume (``resume_at``). Empty without a plan runtime."""
+    attempt, gear stage and steps (``_executing_view``), then each queued plan with its place in the
+    queue of every session's plans (``_queue_place``), then each failed plan waiting for its automatic
+    resume (``resume_at``). Empty without a plan runtime."""
     progress = runtime.progress(session_id) if runtime is not None else {}
     now = time.time() if now is None else now
     plans = [_executing_view(item["status"], item["read_at"], now) for item in progress.get("executing", ())]
     plans += [
-        {"plan_id": item["plan_id"], "status": "queued", **_execution_fields(item)}
+        {"plan_id": item["plan_id"], "status": "queued", **_queue_place(item, now), **_execution_fields(item)}
         for item in progress.get("queued", ())
     ]
     plans += [
@@ -172,6 +173,18 @@ def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> di
             else {}
         ),
     }
+
+
+def _queue_place(item: Mapping[str, Any], now: float) -> dict[str, Any]:
+    """A queued plan's ``position`` (1: next to start) of ``queue_length`` and its
+    ``estimated_wait_seconds`` (None: not known), less the time since the scheduler estimated it."""
+    place = {key: item[key] for key in ("position", "queue_length") if key in item}
+    if "estimated_wait_seconds" in item:
+        wait, at = item["estimated_wait_seconds"], item.get("estimated_at")
+        if wait is not None and at is not None:
+            wait = max(0, round(wait - max(0.0, now - at)))
+        place["estimated_wait_seconds"] = wait
+    return place
 
 
 def _execution_fields(item: Mapping[str, Any]) -> dict[str, Any]:

@@ -82,15 +82,27 @@ def routed_kinds(plan, options):
     """The failure kinds the route step routes without a decision: ``routed_kinds``, or every kind the
     task reports.
     """
-    known = plan.binding.spec.failure_kinds
     chosen = options.get("routed_kinds")
     if chosen is None:
-        return tuple(known)
+        return tuple(plan.binding.spec.failure_kinds)
+    return _known_kinds(plan, chosen, "routed_kinds")
+
+
+def only_kinds(plan, options):
+    """The failure kinds the route step routes at all (``only_kinds``), or None for every reported kind;
+    failures of the other kinds are left out of the routing, neither routed nor reviewed."""
+    chosen = options.get("only_kinds")
+    return None if chosen is None else _known_kinds(plan, chosen, "only_kinds")
+
+
+def _known_kinds(plan, chosen, option):
+    """``chosen`` when the task reports every kind it names; ``invalid_workflow`` otherwise."""
+    known = plan.binding.spec.failure_kinds
     unknown = sorted(set(chosen) - set(known))
     if unknown:
         fail(
             ErrorCode.INVALID_WORKFLOW,
-            f"routed_kinds names failure kinds the task does not report: {unknown}",
+            f"{option} names failure kinds the task does not report: {unknown}",
             remediation=f"Choose from {sorted(known)}",
         )
     return tuple(chosen)
@@ -130,8 +142,10 @@ def iteration_settings(plan, step_id, options):
 
 def route(plan, step_id, options):
     """Route each failure kind: ``routed_kinds`` (every kind by default) to the mining path's fix; any
-    other kind parks a ``routing`` decision (``ask``) or stops the loop. ``paths``: the fix each
-    configured path applies (only mining is built). The mining fix uses the iteration's settings.
+    other kind parks a ``routing`` decision (``ask``) or stops the loop. With ``only_kinds``, failures
+    of other kinds are left out of the routing (and of a decision's question): nothing reviews or mines
+    them. ``paths``: the fix each configured path applies (only mining is built). The mining fix uses
+    the iteration's settings.
     """
     mining = {
         "component_id": _miner(plan),
@@ -139,12 +153,14 @@ def route(plan, step_id, options):
         "configuration": iteration_settings(plan, f"{step_id}_settings", options),
     }
     rules = {kind: deepcopy(mining) for kind in routed_kinds(plan, options)}
+    only = only_kinds(plan, options)
     component = ComponentId.FAILURE_ROUTER
     request = {
         "report": plan.slots[Slot.REPORT],
         "rules": rules,
         "paths": {Operation.MINE.value: mining},
         "ask": plan.answerer != Answerer.POLICY,
+        **({"only_kinds": list(only)} if only is not None else {}),
     }
     stops = [
         stop_when(["status"], RoutingStatus.NEEDS_REVIEW, StopCause.ROUTING_REQUIRES_REVIEW),

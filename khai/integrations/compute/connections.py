@@ -448,6 +448,17 @@ class HostWorkerListener:
         self._require_worker(worker_id)
         return _RegisteredTransport(self, worker_id, self._bindings.get(worker_id))
 
+    def workers(self) -> tuple[WorkerRegistration, ...]:
+        """The registrations of the workers connected now, each with the GPUs it reported, in the order
+        they registered (the first to register first; a worker that registers again goes last). Safe to
+        call from any thread."""
+        while True:
+            try:
+                connections = tuple(self._connections.values())
+            except RuntimeError:  # the listener's loop changed them while they were copied: copy again
+                continue
+            return tuple(item.registration for item in connections if item.ready and item.channel.active)
+
     def is_connected(self, worker_id: str) -> bool:
         """Report registered presence, independently from Project/container readiness."""
         self._require_worker(worker_id)

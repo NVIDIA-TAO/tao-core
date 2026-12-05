@@ -13,7 +13,7 @@ import os
 import signal
 import sqlite3
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -36,7 +36,7 @@ from pydantic import ValidationError as DocumentValidationError
 
 from khai.core.contracts.jobs import ResourceRequirements
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration
 from khai.core.errors import KhaiError, ValidationError
 from khai.integrations.compute.transport import validate_timeout
 from khai.integrations.compute.workers.policy import LaunchPolicy
@@ -48,6 +48,7 @@ from khai.integrations.compute.workers.settings import (
 )
 from khai.integrations.compute.workers.settings import SCHEMA_VERSION as SCHEMA_VERSION
 from khai.integrations.compute.workers.settings import worker_document as compose_worker_document
+from khai.integrations.preflight.probes import gpu_inventory
 
 _LOGGER = logging.getLogger(__name__)
 _PACKAGE_LOGGER = "khai.integrations"
@@ -335,6 +336,30 @@ def require_docker_group() -> None:
         )
 
 
+def worker_gpus(
+    inventory: Callable[[], tuple[GpuInfo, ...]] = gpu_inventory,
+) -> tuple[tuple[GpuInfo, ...], str | None]:
+    """The GPUs this worker advertises when it registers (``inventory``: each GPU's name and total
+    memory), or none and why (the inventory's error code), logged either way. Never fails: a worker whose
+    GPUs cannot be listed still registers, and the gateway runs no plan on it that asks for a GPU type."""
+    try:
+        gpus = inventory()
+    except KhaiError as error:
+        _LOGGER.warning(
+            "Worker lists no GPU (%s); the gateway cannot route plans to it by GPU type", error.code
+        )
+        return (), error.code
+    _LOGGER.info("Worker GPUs: %s", "; ".join(_gpu_text(gpu) for gpu in gpus))
+    return gpus, None
+
+
+def _gpu_text(gpu: GpuInfo) -> str:
+    """``0 NVIDIA A100 80GB PCIe (80.0 GiB)``; ``0 NVIDIA GB10 (119.7 GiB shared)``."""
+    if gpu.memory_mib is None:
+        return f"{gpu.index} {gpu.name} (memory not known)"
+    return f"{gpu.index} {gpu.name} ({gpu.memory_mib / 1024:.1f} GiB{' shared' if gpu.shared_memory else ''})"
+
+
 async def run_service(configuration: WorkerConfiguration) -> None:
     """Recover target state, then connect to the host without starting any Project."""
     if not isinstance(configuration, WorkerConfiguration):
@@ -389,6 +414,12 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             "Docker ready; required GPU devices: %s",
             ", ".join(configuration.required_gpu_devices) or "none",
         )
+        listing = asyncio.create_task(asyncio.to_thread(worker_gpus))
+        try:
+            gpus, gpu_error = await asyncio.shield(listing)
+        except asyncio.CancelledError:
+            await listing
+            raise
         data_dir = configuration.data_dir
         transfers = None if data_dir is None else WorkerTransfers(data_dir)
         construction = asyncio.create_task(
@@ -450,6 +481,8 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 instance_id=uuid4().hex,
                 scope=configuration.scope,
                 target_id=configuration.target_id,
+                gpus=gpus,
+                gpu_error=gpu_error,
             ),
             configuration.host,
             configuration.host_port,

@@ -79,6 +79,8 @@ class Dataset(Document):
 
 DatasetEntry = Union[Text, Dataset]
 Pool = Annotated[dict[PoolSource, DatasetEntry], Field(min_length=1)]
+# A GPU type: words of a GPU's name (``khai.core.contracts.worker_channels.gpu_matches``)
+GpuType = Annotated[str, Field(min_length=1, max_length=128, pattern=r"[A-Za-z0-9]")]
 
 
 class Candidates(OpenDocument):
@@ -173,6 +175,10 @@ class Requirements(Document):
     methods: Optional[dict[Module, MethodSpec]] = None
     budget: Optional[Budget] = None
     deployment: Optional[Deployment] = None  # where the deployable model runs
+    # The GPU type the plan runs on: words of the GPU's name (``A100`` for ``NVIDIA A100 80GB PCIe``). A
+    # draft refuses one no registered worker has, and gives a request without one the GPU of the first
+    # worker registered with the gateway; the plan's gear sessions run on a worker with a GPU of the type.
+    gpu_type: Optional[GpuType] = None
     target: Optional[Target] = None
     preferences: Optional[Object] = None
     decisions: Optional[Decisions] = None

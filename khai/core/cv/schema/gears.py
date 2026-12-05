@@ -22,7 +22,7 @@ from khai.core.cv.document import Versioned
 from khai.core.cv.kpi import Kpi
 from khai.core.cv.schema.common import Budget, Document, Identifier, Object, Positive, Text
 from khai.core.cv.schema.methods import MethodSpec
-from khai.core.cv.schema.request import Dataset
+from khai.core.cv.schema.request import Dataset, GpuType
 from khai.core.cv.schema.workflow import Deployment, SearchSpace
 from khai.core.cv.vocab import Module, Role, RunResultStatus
 
@@ -73,6 +73,7 @@ class DataGearRequest(Versioned):
     data_gear: DataGearSettings
     budget: Budget  # the whole session's
     output: Text
+    gpu_type: Optional[GpuType] = None  # the plan's: the session runs on a worker with a GPU of the type
 
 
 class DataGearResult(Document):
@@ -87,7 +88,8 @@ class DataGearResult(Document):
     rounds: list[Object] = []  # the session's history, one entry per round
     report: Optional[Text] = None
     # what the session made besides the checkpoint, by name -> location: the last training's files
-    # (``training/<file>``: its log and state) and the gap report (``gap_report``)
+    # (``training/<file>``: its log and state), the gap report (``gap_report``) and, for a workflow that
+    # mines without training, what it mined (``mined_selection``) and the mined pool rows (``mined_samples``)
     artifacts: dict[Text, Text] = {}
 
 
@@ -109,6 +111,7 @@ class ModelGearRequest(Versioned):
     model_gear: ModelGearSettings
     budget: Budget
     output: Text
+    gpu_type: Optional[GpuType] = None  # the plan's: the session runs on a worker with a GPU of the type
 
 
 class Student(Document):
