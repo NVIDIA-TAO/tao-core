@@ -101,8 +101,9 @@ the plan ends, go to the user through Intake.
    | model | not met, or the stage failed | Next teacher, or `exhausted` |
    | any | no promising teacher left, `max_teachers_reached`, or the status `reason` is `plan GPU budget exhausted` | `finish` with `kind: exhausted` |
 
-   A plan whose workflow only evaluates, analyses or trains (its `plan` view, from the workflow, allows
-   only `finish` and ends `completed`: a gap analysis, or training on the user's own set) has no next
+   A plan whose workflow only evaluates, analyses, trains or mines without training (its `plan` view,
+   from the workflow, allows only `finish` and ends `completed`: a gap analysis, training on the user's
+   own set, or mining only) has no next
    teacher and no Model Gear: once its stage ended, `finish` with `kind: completed` and the judgment of
    what it measured (a target it did not measure is `null`, not met). `propose`, `model_gear` or another
    kind is refused with `action_not_allowed`, which lists the actions and kinds the plan allows.
@@ -151,7 +152,10 @@ the plan ends, go to the user through Intake.
      attempt and stage produced it, what it measured against every target, and the GPU hours used.
    - **`completed`**: what the workflow made, from the `delivery` folder: the trained model and its
      training files (`training/`) for training, the gap report (`gap_report.json`) for a gap analysis,
-     and what was measured.
+     and for mining only, how many pool samples were mined and for which failure kinds (the model
+     card's `mined`), with `mined_samples.jsonl` (the mined pool rows) and `mined_selection.json`
+     (their ids and the failures they were mined for); and what was measured. A mining-only plan that
+     stopped with nothing to mine (no failure of the routed kinds, no unused pool sample) says so.
    - **`exhausted`**, or **`stopped`** because a budget ran out: what each teacher measured against
      the targets and why none fits. Then name what the user could change in the task, for example
      a lower KPI target, more GPU hours or teachers, other data, or another deployment target or

@@ -62,7 +62,7 @@ from khai.core.contracts.jobs import (
     TransferDirection,
 )
 from khai.core.contracts.jobs import JobState as ComputeState
-from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.worker_channels import WorkerRegistration, gpu_types
 from khai.core.contracts.workers import MOUNT_CHECK_FILE, READINESS_GPU, READINESS_IMAGE
 from khai.core.cv.container import (
     ENTRYPOINT,
@@ -191,6 +191,8 @@ RATE_LIMITED = ErrorCode.VLM_RATE_LIMITED.value
 # with this code, and runs that step again once its plan is resumed.
 JOB_KILLED = ErrorCode.JOB_KILLED.value
 RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED)  # a failed session with one of these resumes
+# The session job's field for the worker it runs on, when the site's compute drives several (``routes``)
+WORKER = "worker_id"
 RETRIED_ON_RESUME = (RATE_LIMITED, JOB_KILLED)  # a resumed session runs its step failed with one again
 RETRY_ON_RESUME = "retry_on_resume"  # the record's flag: the error code of the step _recover retries once
 # What a session's driver is doing while it saves ``opening``: checking the worker, opening the containers.
@@ -590,6 +592,34 @@ class GearSite:
         ``project`` reads them (``_deliver``); nothing on a worker that shares the folders."""
         if self.sharing == SHARE_BY_TRANSFERS:
             self._deliver(project, self._store_files(paths))
+
+    def choose_worker(self, plan_id: str, project_id: str, gpu_type: str | None) -> WorkerRegistration:
+        """The worker a gear session of plan ``plan_id`` runs on, when the compute drives several
+        (``routes``): the first, in the order they registered, with a GPU of ``gpu_type`` (the plan's;
+        any worker when None), waited for up to the compute's worker wait. ``worker_preflight_failed``
+        when none is registered by then, so the plan resumes like one any other check failed: its message
+        names the GPU type and the GPUs of the workers that are registered."""
+        worker = self.compute.with_gpu_type(gpu_type)
+        if worker is not None:
+            return worker
+        registered = self.compute.workers()
+        wanted = f"{gpu_type} GPUs" if gpu_type else "GPUs"
+        have = "; ".join(
+            f"{item.worker_id}: {', '.join(gpu_types(item)) or 'no GPU listed'}" for item in registered
+        )
+        wait = self.compute.timings.worker_wait_seconds
+        raise ProviderError(
+            PREFLIGHT_FAILED,
+            f"No worker with {wanted} is registered for plan {plan_id} (waited {wait:g} s); registered:"
+            f" {have or 'none'}. Start a worker with {wanted}, then resume the plan",
+            {
+                "plan_id": plan_id,
+                "project_id": project_id,
+                "worker": "worker_gpu_unavailable",
+                "gpu_type": gpu_type,
+                "available": {item.worker_id: list(gpu_types(item)) for item in registered},
+            },
+        )
 
     def _worker(self) -> WorkerRegistration:
         """The worker the compute drives, as registered now (a restarted worker has a new
@@ -1336,6 +1366,20 @@ class GearSite:
         return float((result.get("usage") or {}).get("gpu_seconds") or 0.0)
 
 
+def routes(compute: Any) -> bool:
+    """Whether ``compute`` drives several workers (the gateway's ``WorkerComputes``: ``ROUTES_WORKERS``),
+    so each gear session runs on one it chooses (``GearSessions._bound``) instead of the compute's one."""
+    return getattr(type(compute), "ROUTES_WORKERS", False) is True
+
+
+def _worker_of(record: Mapping[str, Any], checked: bool = False) -> str | None:
+    """The worker a session runs on: the one its last passed preflight check names (its Projects and
+    Jobs are there; also for a session recorded before workers were chosen), else its job's
+    (``WORKER``) unless ``checked``. None when it has none."""
+    passed = (record.get("preflight") or {}).get("worker_id")
+    return passed if checked or passed is not None else record["job"].get(WORKER)
+
+
 def _resumable(record: Mapping[str, Any]) -> bool:
     """Whether a failed session resumes when its plan is resumed: it failed with one of
     ``RESUMABLE_CODES``, or its Job was killed (``killed_job``, also as recorded before ``job_killed``)."""
@@ -1626,7 +1670,7 @@ class GearSessions:
         seconds = self._usage(record)
         if state in _JOB_STATE:
             if not self._settled(record):
-                self._site.release(record["job"]["plan_id"], state)
+                self._release(record)
                 return JobStatus(JobState.RUNNING, gpu_seconds=seconds)
             seconds = self._usage(record)  # stop confirmation may have finalized another interval
             return JobStatus(
@@ -1641,11 +1685,16 @@ class GearSessions:
         return JobStatus(JobState.RUNNING, gpu_seconds=seconds)
 
     def _budget_site(self, job: Mapping[str, Any]) -> GearSite:
-        """The immutable allowance saved before the session starts any external work."""
+        """The site for the session's ``job``: on the worker it runs on (``WORKER``) when the compute
+        drives several (``routes``), with the immutable allowance saved before the session starts any
+        external work."""
+        site = self._site
+        if job.get(WORKER) is not None and routes(site.compute):
+            site = replace(site, compute=site.compute.for_worker(job[WORKER]))
         if not (job.get("budget") or {}).get("gpu_hours"):
-            return self._site
+            return site
         return replace(
-            self._site,
+            site,
             execution_budget_seconds=job.get("execution_budget_seconds"),
             execution_budget_group=job.get("execution_budget_group"),
             legacy_budget=bool((job.get("budget") or {}).get("gpu_hours"))
@@ -1657,8 +1706,10 @@ class GearSessions:
         job = record["job"]
         if not (job.get("budget") or {}).get("gpu_hours") or self._site.compute is None:
             return True
+        if routes(self._site.compute) and _worker_of(record) is None:
+            return True  # it chose no worker: nothing ran
         try:
-            return self._site.compute.call(
+            return self._on_worker(record).compute.call(
                 lambda controller: controller.execution_settled(
                     job["plan_id"], execution_project_id(job["revision"], Stage.RUN)
                 )
@@ -1676,9 +1727,11 @@ class GearSessions:
             or "revision" not in job
         ):
             return saved
+        if routes(self._site.compute) and _worker_of(record) is None:
+            return saved  # it chose no worker: nothing ran
         project = execution_project_id(job["revision"], Stage.RUN)
         try:
-            measured = self._site.compute.call(
+            measured = self._on_worker(record).compute.call(
                 lambda controller: controller.execution_usage(job["plan_id"], project)
             )
         except KhaiError:
@@ -2012,7 +2065,7 @@ class GearSessions:
                 message = f"{type(error).__name__}: {error}"
                 record = {**self._load(job_id), "state": SessionState.FAILED, "error": message}
             if record["state"] in _JOB_STATE:
-                self._site.release(record["job"]["plan_id"], record["state"])
+                self._release(record)
             record["gpu_seconds"] = self._usage(record)
             self._save(job_id, record)
             log_event(
@@ -2085,14 +2138,58 @@ class GearSessions:
         plan_id, project_id = job["plan_id"], execution_project_id(job["revision"], Stage.RUN)
         self._save(job_id, {**record, "opening": OPENING_WORKER})
         try:
-            checked = self._site.preflight(plan_id, project_id)
+            site = self._budget_site(self._bound(job_id, project_id))
+            checked = site.preflight(plan_id, project_id)
             self._save(job_id, {**self._load(job_id), "preflight": checked, "opening": OPENING_CONTAINERS})
-            self._budget_site(job).open(plan_id, project_id)
+            site.open(plan_id, project_id)
         finally:
             record = self._load(job_id)
             record.pop("opening", None)
             self._save(job_id, record)
         return record
+
+    def _bound(self, job_id: str, project_id: str) -> dict[str, Any]:
+        """The session's job with the worker it runs on (``WORKER``) when the compute drives several
+        (``routes``), saved: the worker a preflight check passed on, once one did (the session's
+        Projects and Jobs are there, so it stays, waiting for that worker when it is gone), else the
+        first registered with a GPU of the plan's type (``GearSite.choose_worker``, chosen afresh at each
+        start until a check passes)."""
+        record = self._load(job_id)
+        job = record["job"]
+        if not routes(self._site.compute):
+            return job
+        worker = _worker_of(record, checked=True)
+        if worker is None:
+            chosen = self._site.choose_worker(job["plan_id"], project_id, job.get("gpu_type"))
+            worker = chosen.worker_id
+            log_event(
+                _LOGGER,
+                "gear.worker_chosen",
+                gear=self.part,
+                job_id=job_id,
+                worker_id=worker,
+                gpu_type=job.get("gpu_type"),
+                gpus=list(gpu_types(chosen)),
+            )
+        if job.get(WORKER) != worker:
+            job = {**job, WORKER: worker}
+            self._save(job_id, {**record, "job": job})
+        return job
+
+    def _on_worker(self, record: Mapping[str, Any]) -> GearSite:
+        """The site on the worker a session runs on (``_worker_of``) when the compute drives several
+        (``routes``); the site itself otherwise."""
+        worker = _worker_of(record)
+        if worker is None or not routes(self._site.compute):
+            return self._site
+        return replace(self._site, compute=self._site.compute.for_worker(worker))
+
+    def _release(self, record: Mapping[str, Any]) -> None:
+        """Close or stop the session's plan resources on its worker (``GearSite.release``); none for a
+        session that chose no worker of several (it opened nothing)."""
+        if routes(self._site.compute) and _worker_of(record) is None:
+            return
+        self._on_worker(record).release(record["job"]["plan_id"], record["state"])
 
     def _run_recovering(
         self, job_id: str, bound: BoundRunner, spec: Mapping[str, Any], retry_code: str | None = None

@@ -62,8 +62,13 @@ A plan runs one of these, by what the user asks:
 - **Train on the user's own training set** (training only): the model is fine-tuned on that set,
   validating on the proxy set. Nothing is mined; the plan delivers the trained model and its training
   files.
+- **Mine samples near the model's failures** (mining only): the model is scored on the proxy set, its
+  failures are analysed, and the data pool's samples nearest to those failures are selected, for
+  every failure kind or only the kinds the user names. Nothing is trained; the plan delivers the gap
+  report and the mined samples (their list, and how many per failure kind).
 
-For the last two, the workflow is composed from the user's ask (the `Workflow:` line of step 2).
+For the last three, the workflow is composed from the user's ask (the `Workflow:` line of step 2).
+Mining to then train on the mined samples is the DEFT loop, not mining only.
 
 1. **[INLINE] Make the intent clear.** Each kind of plan needs things that only the user can
    give:
@@ -72,10 +77,13 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
    - gap analysis only: **the model** and **the proxy set** to analyse it on;
    - training only: **the model**, **the training set** and **the proxy set** to validate on, and
      whether to score the trained model or keep it only if it scores better (only that one also
-     needs **the accuracy KPI** with its target).
+     needs **the accuracy KPI** with its target);
+   - mining only: **the model**, **the proxy set** whose failures guide the mining and **the mining
+     pool** to select from; the failure kinds to mine for only when the user names some.
 
-   A gap analysis, an evaluation or training that keeps the trained model needs no KPI target and no
-   other dataset (no mining pool, no benchmark): never ask for them.
+   A gap analysis, an evaluation, mining only or training that keeps the trained model needs no KPI
+   target and no other dataset (mining only reads no benchmark; one the user gives is kept apart from
+   the pool): never ask for them.
 
    If one of these is missing or unclear, ask for it before anything else: one short message, in
    plain words (no field names or JSON), listing only what is missing. Do not ask about anything
@@ -90,7 +98,7 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
 
    ```text
    Goal: <one sentence: what the model must do, in the user's words>
-   Workflow: <"improve to the KPI (DEFT)", or the steps the user asked for, each yes or no: score the model first, analyse where it fails, train on the training set, score the trained model, keep it only if better; with the epochs when given>
+   Workflow: <"improve to the KPI (DEFT)", or the steps the user asked for, each yes or no: score the model first, analyse where it fails, train on the training set, score the trained model, keep it only if better, mine the pool near the failures (with the failure kinds when named); with the epochs when given>
    Model: <the CV teacher to train or analyse, or the vision task the user named, or "default">
    Data: <one location, or "<role>: <location>" for each role the user gave; name a role only when the user named it ("the proxy set at X"): a folder the user calls the data is one location>
    KPI: <metric> <target>, or "<metric>, no target" / "none" when the user gave no target
@@ -98,13 +106,15 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
    Methods: <the gap analysis or mining method the user chose, or "default">
    Model config: <the model preset the user chose (for example LoRA training), then each model setting the user changed and its new value, or "default">
    Deployment: <device, runtime, precision, latency or FPS, memory, or "default">
+   GPU: <the GPU type the user wants the plan to run on, such as A100 or H100, or "default">
    Budget: <GPU hours, time, number of teachers, or "default">
    Notes: <any other training requirements, or "none">
    ```
 
    Keep the user's words for names and every number exactly as given. Write `default` for what
-   the user did not give. Keep inference profile settings out of the entire handoff, including
-   `Model config` and `Notes`. Preserve the user's choice of CV teacher and gap analysis method.
+   the user did not give. Never ask for a GPU type: without one, the plan runs on the GPU of the first
+   worker registered with the gateway, and the proposal shows it. Keep inference profile settings out
+   of the entire handoff, including `Model config` and `Notes`. Preserve the user's choice of CV teacher and gap analysis method.
 
 3. **[TOOL — `cv_agent`] Propose the plan.** Call `cv_agent` with `instruction` `propose` and
    your request as the `intent`. The report is the proposal, or what the CV agent needs.
@@ -120,6 +130,16 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
    the user they can configure the DEFT model and endpoint with `/model` → `deft vlm` before retrying.
    Chat and catalog queries are still available.
 
+   The GPU the plan runs on comes from the workers registered with the gateway now:
+   - `gpu_type_unavailable` (a report that says no registered worker has the GPU type the user
+     asked for): tell the user that GPU type is not available, list the GPU types the report names
+     as registered (with their memory and the workers that have them), and ask which one to use.
+     When they choose one, write the request again with it on the `GPU:` line and propose again;
+     when they would rather wait for such a worker, tell them to start it and ask again.
+   - `no_gpu_worker`: no worker with a GPU is registered with the gateway, so nothing can be
+     proposed: tell the user to start a worker (or fix the GPU driver of the one they started) and
+     ask again.
+
    A report that says the plan could not be proposed for another reason (a tool refused it,
    something failed) is a failure, not a question for the user, and you do not know its cause:
    call `feedback_agent` with the `question` (why the plan could not be proposed) and the CV
@@ -130,6 +150,8 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
      may try and, when the draft's `loop` has `teacher_wall_clock_s`, how long each teacher's loop
      may run before a stage-boundary decision), and the conditional Model Gear;
    - the targets, the datasets, the deployment target and the budget;
+   - the GPU type the plan runs on (`summary.gpu`: its `type` and the registered workers that have
+     it), and that it is the first registered worker's when the user named none;
    - the gateway displays `summary.deft_model` as the configured model for the plan supervisor
      and all LLM-backed gear steps before your reply. This applies to every gap method. Keep
      the approval question last and use the recorded name if the user asks about it;
@@ -162,6 +184,9 @@ For the last two, the workflow is composed from the user's ask (the `Workflow:` 
      `status` and `plan_proposal`.
    - `unconfirmed_task`: the defaults changed since the proposal: propose again and show the new
      proposal.
+   - `gpu_type_unavailable` or `no_gpu_worker`: the worker with the proposal's GPU left the gateway
+     since the proposal: tell the user, list the GPU types registered now (step 3) and ask which to
+     use; propose again with their choice.
    - When the user answers in a later message and you are unsure what was proposed, read it with
      `plan_proposal`.
 

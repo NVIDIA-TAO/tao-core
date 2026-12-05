@@ -11,8 +11,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration
 from khai.core.errors import ProviderError
-from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
+from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute, WorkerComputes
 from khai.integrations.compute.transport import RequestNotSentError
 
 SLEEP = "khai.integrations.compute.backends.registered.time.sleep"
@@ -254,6 +256,93 @@ class CallTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "compute_worker_unavailable")
         self.assertTrue(raised.exception.info.retryable)
 
+
+
+def worker(worker_id, *names):
+    """A registration of ``worker_id`` with one GPU of each name."""
+    return WorkerRegistration(
+        worker_id=worker_id,
+        instance_id=f"{worker_id}-boot",
+        scope=AccessScope(user_id="user", workspace_id="workspace"),
+        target_id=f"{worker_id}-host",
+        gpus=tuple(GpuInfo(index=index, name=name, memory_mib=81920) for index, name in enumerate(names)),
+    )
+
+
+class Workers:
+    """A host listener with these workers connected, in the order they registered (``workers``)."""
+
+    open_enrollment = True
+
+    def __init__(self, *registered):
+        self.registered = list(registered)
+
+    def workers(self):
+        return tuple(self.registered)
+
+
+class WorkerComputesTests(unittest.TestCase):
+    """``WorkerComputes``: the gateway's compute over every registered worker."""
+
+    def computes(self, *registered, worker_id=None):
+        timings = ComputeTimings(poll_seconds=0.01, worker_wait_seconds=0.05)
+        return WorkerComputes(Workers(*registered), JOURNALS, worker_id, timings)
+
+    def test_a_worker_is_chosen_by_gpu_type_in_the_order_they_registered(self):
+        a100, gb10 = worker("w1", "NVIDIA A100 80GB PCIe"), worker("w2", "NVIDIA GB10")
+        other = worker("w3", "NVIDIA A100-SXM4-40GB")
+        computes = self.computes(a100, gb10, other)
+        self.assertEqual(computes.with_gpu_type("GB10"), gb10)
+        self.assertEqual(computes.with_gpu_type("a100"), a100)  # the first registered with one
+        self.assertEqual(computes.with_gpu_type(None), a100)  # any GPU: the first registered
+        started = time.monotonic()
+        self.assertIsNone(computes.with_gpu_type("H100"))  # none within the worker wait
+        self.assertGreaterEqual(time.monotonic() - started, 0.05)
+
+    def test_a_worker_that_registers_during_the_wait_is_chosen(self):
+        computes = self.computes(worker("w1", "NVIDIA A100 80GB PCIe"))
+        later = worker("w2", "NVIDIA H100 80GB HBM3")
+        timer = threading.Timer(0.02, computes.listener.registered.append, (later,))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        computes.timings = ComputeTimings(poll_seconds=0.01, worker_wait_seconds=2)
+        self.assertEqual(computes.with_gpu_type("H100"), later)
+
+    def test_a_pinned_gateway_lists_and_uses_only_its_worker(self):
+        a100, gb10 = worker("w1", "NVIDIA A100 80GB PCIe"), worker("w2", "NVIDIA GB10")
+        computes = self.computes(a100, gb10, worker_id="w2")
+        self.assertEqual(computes.workers(), (gb10,))
+        self.assertEqual(computes.with_gpu_type(None), gb10)
+        self.assertIsNone(computes.with_gpu_type("A100"))
+
+    def test_each_worker_has_one_compute_started_on_the_gateways_loop(self):
+        computes = self.computes(worker("w1", "NVIDIA A100 80GB PCIe"))
+        before = computes.for_worker("w1")
+        loop = LoopThread()
+        self.addCleanup(loop.stop)
+        computes.start(loop.loop)
+        after = computes.for_worker("w2")
+        self.assertIs(computes.for_worker("w1"), before)
+        self.assertIs(before._loop, loop.loop)
+        self.assertIs(after._loop, loop.loop)
+        self.assertEqual((before.journals, after.journals), (JOURNALS, JOURNALS))  # one journal folder
+
+    def test_a_call_without_a_worker_of_its_own_runs_on_the_first_registered(self):
+        computes = self.computes(worker("w1", "NVIDIA A100 80GB PCIe"), worker("w2", "NVIDIA GB10"))
+        calls = []
+
+        class Compute:
+            def call(self, work, timeout_seconds):
+                calls.append((work, timeout_seconds))
+                return "done"
+
+        computes._computes = {"w1": Compute()}
+        self.assertEqual(computes.call("work", 5), "done")
+        self.assertEqual(calls, [("work", 5)])
+        with self.assertRaises(ProviderError) as raised:
+            self.computes().call("work")
+        self.assertEqual(raised.exception.code, "compute_worker_unavailable")
+        self.assertTrue(raised.exception.info.retryable)
 
 
 class ObjectMovesTests(unittest.TestCase):

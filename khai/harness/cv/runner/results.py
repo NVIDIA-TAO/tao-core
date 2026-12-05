@@ -160,11 +160,13 @@ def _trial_hyperparameters(ordered, best, train_steps):
 
 TRAINER_PREFIX = "train."  # a graph step's component: a trainer's is ``train.<model>``
 ANALYZER_PREFIX = "analyze."
+MINER_PREFIX = "mine."  # the bound model's mine: ``mine.<model>``
+ROUTER_PREFIX = "route."  # the failure router: ``route.failures``
 
 
 def last_result(results, run, prefix):
     """The result of the last finished step of ``run`` whose component starts with ``prefix``
-    (``TRAINER_PREFIX``, ``ANALYZER_PREFIX``), or None."""
+    (``TRAINER_PREFIX``, ``ANALYZER_PREFIX``, ``MINER_PREFIX``, ``ROUTER_PREFIX``), or None."""
     steps = [
         results[step["id"]]
         for step in run["graph"]["steps"]

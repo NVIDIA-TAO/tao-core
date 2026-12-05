@@ -113,10 +113,14 @@ class StepPlan:
         return self.datasets[role]
 
 
+NOT_BUILT = "not_built_reason"  # a ``not_built`` builder's attribute: what the step still needs
+
+
 def not_built(step, reason):
     """The builder of a step type whose implementation does not exist yet: compiling a workflow that
     uses it fails with ``not_implemented`` naming the step, before any job runs (never a step that
-    succeeds without doing its work).
+    succeeds without doing its work). The builder keeps ``reason`` as ``NOT_BUILT``, so a catalog can
+    show the step as not built (``not_built_reason``).
     """
 
     def builder(plan, step_id, options):
@@ -128,7 +132,13 @@ def not_built(step, reason):
             remediation=f"Use a workflow without {step} until it lands",
         )
 
+    setattr(builder, NOT_BUILT, reason)
     return builder
+
+
+def not_built_reason(builder) -> str | None:
+    """What a step builder still needs when it is a ``not_built`` one; None for a built step."""
+    return getattr(builder, NOT_BUILT, None)
 
 SETTINGS_SLOT = "iteration_settings"  # the iteration's settings step (the harness's own slot)
 # the proxy embeddings of the evaluation the round analyzes (the harness's own slot; absent after a predict step)

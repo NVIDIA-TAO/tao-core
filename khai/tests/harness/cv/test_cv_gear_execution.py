@@ -322,6 +322,7 @@ class UnsharedSite:
     def __init__(self, root: Path) -> None:
         self.root, self.opened, self.released, self.checked = root, [], [], []
         self.context, self.model_store, self.providers = CvContext(None), None, None
+        self.compute = None  # as a site without gear execution: no worker to choose
 
     def preflight(self, plan_id: str, project_id: str) -> dict:
         self.checked.append((plan_id, project_id))

@@ -44,6 +44,7 @@ from khai.harness.cv.errors import fail
 
 __all__ = [
     "CHECKPOINT",
+    "MINED_SELECTION",
     "PlanProfile",
     "Workflow",
     "WorkflowRegistry",
@@ -78,11 +79,14 @@ def _expected(error: ValidationError) -> str:
     return f"must satisfy {error.validator}: {json.dumps(error.validator_value)}"
 
 
-# Step types that make a workflow the DEFT loop: the plan supervisor may propose another teacher or the
-# Model Gear, and the plan needs a deployment and a KPI target.
+# What makes a workflow the DEFT loop: a KPI check, or mining that feeds training. The plan supervisor may
+# then propose another teacher or the Model Gear, and the plan needs a deployment and a KPI target. Mining
+# without training (a mining-only plan) delivers what it mined instead.
 MINE_STEP = "mine"
-LOOP_STEPS = frozenset({MINE_STEP, "check"})
+CHECK_STEP = "check"
+TRAIN_STEP = "train"
 CHECKPOINT = "checkpoint"  # a plan profile delivers it: the trained checkpoint
+MINED_SELECTION = "mined_selection"  # a plan profile delivers it: the pool samples a mining-only plan mined
 
 
 @dataclass(frozen=True)
@@ -139,16 +143,18 @@ class Workflow:
         return (*self.gate, *self.baseline, *self.round, *self.final)
 
     def profile(self) -> PlanProfile:
-        """The plan profile its steps give: a workflow that mines or checks a deployment is the DEFT loop
-        (today's behaviour); one that keeps the better checkpoint is judged under the KPI; any other ends
-        ``completed`` with what its steps made (its targets judged, the plan not ended by them).
+        """The plan profile its steps give: a workflow that checks a deployment, or mines to train, is the
+        DEFT loop (today's behaviour); one that keeps the better checkpoint is judged under the KPI; any
+        other ends ``completed`` with what its steps made (its targets judged, the plan not ended by them):
+        a mining-only workflow delivers the samples it mined.
         """
         kinds = {step["step"] for step in self.steps()}
-        loop = bool(kinds & LOOP_STEPS)
+        loop = CHECK_STEP in kinds or {MINE_STEP, TRAIN_STEP} <= kinds
         judged = loop or "keep_best" in kinds
         delivers = (
-            *((CHECKPOINT, "training_artifacts") if "train" in kinds else ()),
+            *((CHECKPOINT, "training_artifacts") if TRAIN_STEP in kinds else ()),
             *(("gap_report",) if "analyze" in kinds else ()),
+            *((MINED_SELECTION,) if MINE_STEP in kinds and not loop else ()),
         )
         return PlanProfile(
             # a target is what a judged plan stops at or keeps by; any other plan reports what it measured

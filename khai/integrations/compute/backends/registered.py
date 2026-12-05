@@ -15,14 +15,15 @@ import ipaddress
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.worker_channels import WorkerRegistration, has_gpu_type
 from khai.core.errors import ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.backends._base import TransportComputePlugin
@@ -326,3 +327,104 @@ class RegisteredCompute:
             raise ProviderError(
                 "compute_call_timeout", "The compute call did not finish in time", retryable=True
             ) from None
+
+
+class WorkerComputes:
+    """The gateway's compute over every worker registered with ``listener``: each plan's gear sessions run
+    on one of them, a worker with a GPU of the plan's type.
+
+    ``workers`` lists the workers connected now, in the order they registered (the first to register
+    first), each with the GPUs it reported when it registered. ``for_worker`` is one worker's
+    ``RegisteredCompute`` (its ComputeController, connected on first use and kept), started on the loop
+    ``start`` binds; every worker's over the same journals (``journals``: a Job or Project record names its
+    worker's target, and a plan's Projects stay on the worker it started on, so a Job journaled before
+    the gateway drove several workers is still found). ``with_gpu_type`` waits up to the worker wait
+    (``timings.worker_wait_seconds``) for a worker with a GPU of a type. ``worker_id`` (``site.json``'s
+    ``data_gear.execution.worker_id``) pins the gateway to that worker: the only one listed and used.
+
+    ``call`` (on the pinned worker, else the first registered), ``timings``, ``uploads``, ``downloads`` and
+    ``job_records`` serve a caller that drives no worker of its own, as one ``RegisteredCompute`` would.
+    """
+
+    ROUTES_WORKERS: ClassVar[bool] = True  # each gear session chooses its worker (harness.cv.gear_session)
+
+    def __init__(
+        self,
+        listener: HostWorkerListener,
+        journals: Path,
+        worker_id: str | None = None,
+        timings: ComputeTimings = ComputeTimings(),
+        uploads: ObjectMoves | None = None,
+        downloads: ObjectMoves | None = None,
+        *,
+        telemetry: TelemetryRecorder | None = None,
+    ) -> None:
+        self.listener, self.journals, self.worker_id = listener, journals, worker_id
+        self.timings, self.uploads, self.downloads, self.telemetry = timings, uploads, downloads, telemetry
+        self._computes: dict[str, RegisteredCompute] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
+
+    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Bind the event loop every worker's calls run on (the gateway's)."""
+        with self._lock:
+            self._loop = loop
+            for compute in self._computes.values():
+                compute.start(loop)
+
+    def workers(self) -> tuple[WorkerRegistration, ...]:
+        """The workers connected now, in the order they registered (only the pinned one, when pinned)."""
+        return tuple(
+            worker
+            for worker in self.listener.workers()
+            if self.worker_id is None or worker.worker_id == self.worker_id
+        )
+
+    def for_worker(self, worker_id: str) -> RegisteredCompute:
+        """The compute of worker ``worker_id``, made on first use and kept."""
+        with self._lock:
+            compute = self._computes.get(worker_id)
+            if compute is None:
+                compute = RegisteredCompute.on_listener(
+                    self.listener,
+                    self.journals,
+                    worker_id,
+                    self.timings,
+                    self.uploads,
+                    self.downloads,
+                    telemetry=self.telemetry,
+                )
+                if self._loop is not None:
+                    compute.start(self._loop)
+                self._computes[worker_id] = compute
+            return compute
+
+    def with_gpu_type(self, gpu_type: str | None) -> WorkerRegistration | None:
+        """The first worker, in registration order, with a GPU of ``gpu_type`` (``has_gpu_type``; any
+        worker when None), waited for up to ``timings.worker_wait_seconds``; None when none is connected by
+        then. Blocks: call it from a driver thread, never the event loop."""
+        deadline = time.monotonic() + self.timings.worker_wait_seconds
+        while True:
+            found = next(
+                (worker for worker in self.workers() if gpu_type is None or has_gpu_type(worker, gpu_type)),
+                None,
+            )
+            remaining = deadline - time.monotonic()
+            if found is not None or remaining <= 0:
+                return found
+            time.sleep(min(self.timings.poll_seconds, remaining))
+
+    def call(self, work: Callable[[Any], Awaitable[Any]], timeout_seconds: float = CALL_SECONDS) -> Any:
+        """``work(controller)`` on the pinned worker, else the first registered (``RegisteredCompute.call``);
+        ``compute_worker_unavailable`` when no worker registers within the worker wait."""
+        worker = self.with_gpu_type(None)
+        if worker is None:
+            wait = self.timings.worker_wait_seconds
+            raise ProviderError(
+                "compute_worker_unavailable", f"No worker registered within {wait:g} s", retryable=True
+            )
+        return self.for_worker(worker.worker_id).call(work, timeout_seconds)
+
+    def job_records(self, plan_id: str) -> list[dict[str, Any]]:
+        """The Job journal's record of each Job of ``plan_id`` on any worker (``journal_job_records``)."""
+        return journal_job_records(self.journals, plan_id)

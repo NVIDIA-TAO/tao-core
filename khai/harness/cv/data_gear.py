@@ -41,18 +41,20 @@ from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import ErrorCode, Gear, Method, Module, Role
+from khai.core.cv.vocab import Disposition, ErrorCode, Gear, Method, Module, Role
 from khai.harness.cv.context import ENDPOINT_PARAMS
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput, location, sealed
-from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
+from khai.harness.cv.registries.workflows import MINED_SELECTION, Workflow, resolve_workflow
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import DETERMINISTIC_V2, KNN, METHODS
 from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.runner.results import (
     ANALYZER_PREFIX,
+    MINER_PREFIX,
+    ROUTER_PREFIX,
     ResultScope,
     last_result,
     run_result,
@@ -74,6 +76,8 @@ DEFAULT_WORKFLOW = "deft_mining"  # a session request that names no workflow (on
 # ``DataGearResult.artifacts``: ``training/<file>`` for the files of the training that made the checkpoint
 TRAINING_ARTIFACTS = "training"
 GAP_REPORT = "gap_report"
+# a mining-only run's: what it mined (``MINED_SELECTION``) and the mined pool rows (``MINED_SAMPLES``)
+MINED_SAMPLES = "mined_samples"
 
 _OBJECT = {"type": "object"}
 SESSION_JOB_SCHEMA = {
@@ -153,6 +157,7 @@ class DataGearSession(Step):
             "data_gear": data_gear,
             "budget": dict(gears["budget"]),
             "output": f"{inputs.plan_id}/revision-{inputs.revision}/{Gear.DATA_GEAR.value}",
+            **({"gpu_type": inputs.gpu_type} if inputs.gpu_type else {}),
         }
         return {
             "request": request,
@@ -215,6 +220,8 @@ class DataGearSessions(GearSessions):
         best = summary.get("best_checkpoint") or spec["checkpoint"]
         record_run = bound.runner.runs.get(run["id"])
         trained = training_of(results, record_run, best)
+        workflow = resolve_workflow(record["job"]["workflow"], self._site.context.workflows)
+        mined = _mined(results, record_run, bound) if MINED_SELECTION in workflow.profile().delivers else {}
         result = {
             "status": JobState.SUCCEEDED.value,
             "metrics": metrics,
@@ -233,6 +240,7 @@ class DataGearSessions(GearSessions):
                     for name, ref in ((trained or {}).get("artifacts") or {}).items()
                 },
                 **_gap_report(results, record_run, bound),
+                **mined,
             },
         }
         DataGearResult.check(result, "Data Gear result")
@@ -310,6 +318,49 @@ def _gap_report(results: Mapping[str, Any], run: Mapping[str, Any], bound: Bound
     return {GAP_REPORT: bound.runner.artifacts.path(bound.runner.artifacts.put_json(report)).as_uri()}
 
 
+def _mined(results: Mapping[str, Any], run: Mapping[str, Any], bound: BoundRunner) -> dict[str, str]:
+    """What a mining-only run mined, when its mine step ran: the selection (``MINED_SELECTION``: the mined
+    pool sample ids and their count, the pool, the method's provenance, and ``by_kind``: per failure kind
+    routed to mining, its failures and their proxy samples the mining started from), saved as a JSON
+    artifact, and the mined pool rows (``MINED_SAMPLES``: the selection's training manifest)."""
+    selection = last_result(results, run, MINER_PREFIX)
+    if selection is None:
+        return {}
+    artifacts = bound.runner.artifacts
+    document = {
+        **selection,
+        "by_kind": mined_by_kind(
+            last_result(results, run, ANALYZER_PREFIX), last_result(results, run, ROUTER_PREFIX)
+        ),
+    }
+    made = {MINED_SELECTION: artifacts.path(artifacts.put_json(document)).as_uri()}
+    if isinstance(selection.get("training_manifest"), Mapping):
+        made[MINED_SAMPLES] = artifacts.path(selection["training_manifest"]).as_uri()
+    return made
+
+
+def mined_by_kind(
+    report: Mapping[str, Any] | None, routing: Mapping[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Per failure kind the routing sent to mining (``propose``): how many of its failures and how many
+    distinct proxy samples the mining started from; empty without both the report and the routing."""
+    if not report or not routing:
+        return []
+    kinds = {failure["id"]: failure["kind"] for failure in report.get("failures", [])}
+    counts: dict[str, dict[str, Any]] = {}
+    for decision in routing.get("decisions", []):
+        kind = kinds.get(decision["failure_id"])
+        if decision.get("disposition") != Disposition.PROPOSE or kind is None:
+            continue
+        entry = counts.setdefault(kind, {"kind": kind, "failures": 0, "query_samples": set()})
+        entry["failures"] += 1
+        entry["query_samples"].update(decision.get("query_sample_ids", ()))
+    return [
+        {"kind": kind, "failures": entry["failures"], "query_samples": len(entry["query_samples"])}
+        for kind, entry in sorted(counts.items())
+    ]
+
+
 # gap analyses that read the dataset's PAS vocabulary (``options.gap_options.vocab_dir``)
 VOCABULARY_METHODS = (Method.ASTRA_ATTRIBUTE, Method.DETERMINISTIC_V2)
 
@@ -346,6 +397,7 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "decisions": envelope["decisions"],
         "budget": request["budget"],
         "deployment": request.get("deployment"),
+        "gpu_type": request.get("gpu_type"),
     }
 
 

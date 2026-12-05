@@ -67,7 +67,8 @@ def sealed(dataset: Any) -> bool:
 class StageInputs:
     """Everything a stage needs that is not produced by its own steps: the revision's gears, the
     teacher's site binding, where the stage writes, the plan and revision it runs, for the Model
-    Gear the trained teacher, and the site's mining method (``runner.mining.mining_method``).
+    Gear the trained teacher, the site's mining method (``runner.mining.mining_method``) and the GPU
+    type the plan runs on (``gpu_type``: its request's; None when it names none).
     """
 
     gears: Mapping[str, Any]
@@ -77,6 +78,7 @@ class StageInputs:
     revision: int
     trained_teacher: str | None = None
     mining_method: str = Method.KNN_EMBEDDING.value
+    gpu_type: str | None = None
 
 
 @dataclass(frozen=True)

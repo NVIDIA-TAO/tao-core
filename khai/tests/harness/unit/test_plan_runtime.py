@@ -16,6 +16,7 @@ from khai.harness.planning.manager import (
     RAW_ERROR_MAX_CHARS,
     PlanScheduler,
     automatic_message,
+    queue_places,
     without_raw_error,
 )
 from khai.harness.projects.supervisor import PlanExecutor
@@ -182,8 +183,20 @@ def test_the_scheduler_remembers_each_owners_queued_and_resuming_plans(tmp_path,
 
     scheduler.step()
 
-    assert scheduler.waiting(OWNER) == {"queued": [queued[0]], "resuming": resuming}
-    assert scheduler.waiting("other") == {"queued": [queued[1]], "resuming": []}
+    def placed(waiting):  # each queued plan's place, without the time it was estimated at
+        queued = [{key: plan[key] for key in plan if key != "estimated_at"} for plan in waiting["queued"]]
+        return {**waiting, "queued": queued}
+
+    # No executor slot at all: each plan's place, but no wait can be estimated.
+    unplaced = {"queue_length": 2, "estimated_wait_seconds": None}
+    assert placed(scheduler.waiting(OWNER)) == {
+        "queued": [{**queued[0], "position": 1, **unplaced}],
+        "resuming": resuming,
+    }
+    assert placed(scheduler.waiting("other")) == {
+        "queued": [{**queued[1], "position": 2, **unplaced}],
+        "resuming": [],
+    }
 
 
 def test_the_execution_is_over_when_the_plan_ended_or_another_executor_drives_it(tmp_path):
@@ -491,3 +504,31 @@ def test_executor_forwards_safe_fallback_provenance_to_the_plan_backend(tmp_path
         "fallback_policy": "use_default",
         "reason": {"code": "agent_not_configured"},
     }
+
+
+def test_each_queued_plan_gets_its_place_and_wait_in_the_order_plans_are_submitted():
+    """Slots go first to the started plans nobody drives, then to queued plans oldest first; each plan
+    holds its slot for its expected run time, and a plan with none holds it for good."""
+    plans = {
+        "executing": [
+            {"plan_id": "running", "owner": OWNER, "remaining_seconds": 600},
+            {"plan_id": "orphan", "owner": OWNER, "remaining_seconds": 300},  # started, nobody drives it
+        ],
+        "queued": [
+            {"plan_id": "q1", "owner": OWNER, "expected_seconds": 1200},
+            {"plan_id": "q2", "owner": "other", "expected_seconds": None},
+            {"plan_id": "q3", "owner": OWNER, "expected_seconds": 100},
+        ],
+    }
+
+    def waits(free_slots, here=("running",)):
+        places = queue_places(plans, free_slots, lambda plan_id: plan_id in here)
+        return [(p["plan_id"], p["position"], p["queue_length"], p["estimated_wait_seconds"]) for p in places]
+
+    # One slot, held by "running" for 600 s: the orphan follows, then q1 at 900 s and q2 at 2100 s;
+    # q3 waits behind q2, whose run time is not known.
+    assert waits(0) == [("q1", 1, 3, 900), ("q2", 2, 3, 2100), ("q3", 3, 3, None)]
+    # A second, free slot: the orphan starts now, q1 at 300 s, q2 at 600 s and q3 when q1 ends.
+    assert waits(1) == [("q1", 1, 3, 300), ("q2", 2, 3, 600), ("q3", 3, 3, 1500)]
+    # No slot at all: nothing can be estimated, the places stay.
+    assert waits(0, here=()) == [("q1", 1, 3, None), ("q2", 2, 3, None), ("q3", 3, 3, None)]

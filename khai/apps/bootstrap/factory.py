@@ -74,7 +74,7 @@ from khai.apps.config.workspace import RESTART
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
 if TYPE_CHECKING:
-    from khai.integrations.compute.backends.registered import RegisteredCompute
+    from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.integrations.compute.connections import HostWorkerListener
 
 _LOGGER = logging.getLogger(__name__)
@@ -96,8 +96,8 @@ class Application:
     closes it on shutdown. It signs the object URLs of its workers' transfer Jobs. ``gpu_smoke``
     runs smoke tests on that listener's workers and exists exactly when the listener does.
     ``cv_compute`` runs the gear sessions' Jobs on those workers when the khai-cv config has a
-    ``data_gear.execution`` section; it is
-    started on the event loop too.
+    ``data_gear.execution`` section (each plan on a worker with a GPU of its type; ``WorkerComputes``);
+    it is started on the event loop too.
     """
 
     config: AppConfig
@@ -107,7 +107,7 @@ class Application:
     chat: ChatService | None = None
     worker_listener: "HostWorkerListener | None" = None
     gpu_smoke: GpuSmokeRunner | None = None
-    cv_compute: "RegisteredCompute | None" = None
+    cv_compute: "WorkerComputes | None" = None
     plans: PlanRuntime | None = None
     knowledge: KnowledgeResources | None = None
     telemetry_store: SQLiteTelemetryStore | None = None
@@ -218,9 +218,9 @@ class ApplicationFactory:
                 config = replace(config, cv=cv)
             execution = _gear_execution(config.cv) if worker_listener is not None else None
             if execution is not None:
-                from khai.integrations.compute.backends.registered import RegisteredCompute
+                from khai.integrations.compute.backends.registered import WorkerComputes
 
-                cv_compute = RegisteredCompute.on_listener(
+                cv_compute = WorkerComputes(
                     worker_listener,
                     execution.root / JOURNAL_DIR,
                     execution.worker_id,

@@ -63,6 +63,7 @@ import logging
 import math
 import re
 import shutil
+import statistics
 import time
 import uuid
 from collections import deque
@@ -74,6 +75,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.container import ExecutionPort
 from khai.core.cv.schema import workflow_id
 from khai.core.cv.validation import atomic_json, inline_refs
@@ -129,6 +131,10 @@ from khai.harness.runs.supervisor import (
 )
 
 QUEUED_REASON = "waiting for the plan executor"
+# How many of the plans that most recently ran to their end give the typical run time a queued plan is
+# expected to take (their median), for the queue's wait estimates.
+TYPICAL_PLAN_SAMPLE = 20
+_RAN_TO_END = (LoopStatus.CANDIDATE_FOUND, LoopStatus.EXHAUSTED, LoopStatus.COMPLETED)
 # The diagnosis reads' bounds (``diagnose``, ``read_file``, ``search_logs``).
 READ_LINES, READ_BYTES = 400, 64 * 1024  # most lines and bytes one read_file call returns
 READ_LINE_BYTES = 4096  # a longer line comes back in pieces
@@ -249,6 +255,12 @@ _LOGGER = logging.getLogger(__name__)
 VALUE_TOLERANCE = 1e-6
 DECISION_KINDS = (LoopStatus.CANDIDATE_FOUND.value, LoopStatus.EXHAUSTED.value, LoopStatus.COMPLETED.value)
 GAP_REPORT_FILE = "gap_report.json"
+# the delivery folder's name of a delivered stage's artifact (``DataGearResult.artifacts``), when not its own
+DELIVERY_FILES = {
+    "gap_report": GAP_REPORT_FILE,
+    "mined_selection": "mined_selection.json",
+    "mined_samples": "mined_samples.jsonl",
+}
 
 _REASON = {"type": "string", "minLength": 1, "maxLength": 1000}
 _STAGE_REF = {
@@ -388,7 +400,9 @@ class ServicePorts:
     the site the plans are made against (its bindings are the teachers), ``defaults`` the site's task
     defaults and ``stages`` the Data Gear and Model Gear stages (the scripted recipes of
     ``cv/recipes.py`` by default, or the gear sessions). ``vlm_check`` checks a VLM model a request
-    chooses when it is drafted (``PlanCompiler``); None: not checked."""
+    chooses when it is drafted (``PlanCompiler``); None: not checked. ``workers`` lists the workers
+    registered with the gateway now, with their GPUs, which give a plan its GPU type
+    (``PlanCompiler``); None: no GPU type is checked or chosen."""
 
     store: LoopStore
     execution: ExecutionPort
@@ -410,6 +424,9 @@ class ServicePorts:
     session_records: Path | None = None
     job_folders: Path | None = None
     vlm_check: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
+    workers: Callable[[], Sequence[WorkerRegistration]] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 @dataclass(frozen=True)
@@ -434,7 +451,7 @@ class CvService:
             ports.context, ports.defaults.model_gear, ports.defaults.teacher_wall_clock_s
         )
         self._stages = ports.stages
-        self._compiler = PlanCompiler(ports.context, ports.defaults, ports.vlm_check)
+        self._compiler = PlanCompiler(ports.context, ports.defaults, ports.vlm_check, ports.workers)
         self._runner = StageRunner(
             ports.store,
             {Gear.DATA: ports.execution, Gear.MODEL: ports.model_gear},
@@ -443,6 +460,7 @@ class CvService:
         )
         self._workspace = workspace
         self._recorded_profiles: dict[str, Any] = {}  # by plan: its record's DEFT profile (it never changes)
+        self._run_seconds: dict[str, float] = {}  # by plan that ran to its end: how long it ran
 
     def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
         recipes = {
@@ -541,9 +559,14 @@ class CvService:
         execution handles), ``resuming`` (failed plans the scheduler resumes by itself, with their
         ``resume_at`` and whether it has come: ``due``) and ``to_report`` (a start, a stage's end,
         an overdue decision, an end or a handled plan command the user has not been told about; a
-        failed plan's end with its ``raw_error``)."""
+        failed plan's end with its ``raw_error``).
+
+        For the queue's wait estimates, each executing plan has ``remaining_seconds`` and each queued
+        plan ``expected_seconds``: how much longer it is expected to run, or how long it is expected to
+        run once started (``_expected_seconds``); None when that is not known."""
         plans = self._store.plans()
         now = self._ports.clock()
+        typical = self._typical_run_seconds(plans)
         with_commands = {command.plan_id for command in self._store.pending_commands()}
         executing = [
             {
@@ -551,13 +574,14 @@ class CvService:
                 "status": plan.status.value,
                 "executor_id": plan.executor_id,
                 "leased": plan.lease_until is not None and plan.lease_until > now,
+                "remaining_seconds": self._expected_seconds(plan, typical, now),
             }
             for plan in plans
             if plan.started_at is not None and not plan.status.terminal
         ]
         return {
             "queued": [
-                self._entry(plan)
+                {**self._entry(plan), "expected_seconds": self._expected_seconds(plan, typical, now)}
                 for plan in plans
                 if plan.status is LoopStatus.QUEUED and plan.plan_id not in with_commands
             ],
@@ -1302,7 +1326,7 @@ class CvService:
                 "The DEFT profile changed. Draft and show a new proposal before approval."
             )
         created = self._create_plan(
-            stored.task, stored.digest, approved=stored, user_prompts=user_prompts
+            _with_proposed_gpu(stored), stored.digest, approved=stored, user_prompts=user_prompts
         )
         self._store.delete_proposal(self._owner)
         return created
@@ -1395,6 +1419,41 @@ class CvService:
             "execution_constraints": constraints,
             "execution_disclosure": execution_disclosure(constraints),
         }
+
+    def _typical_run_seconds(self, plans: Sequence[Plan]) -> float | None:
+        """The median run time of the ``TYPICAL_PLAN_SAMPLE`` plans created last that ran to their end (a
+        candidate found, exhausted or completed: not failed or stopped), from their start to the end of
+        their last stage; None before any did."""
+        durations = []
+        for plan in sorted(plans, key=lambda plan: plan.created_at, reverse=True):
+            if plan.status not in _RAN_TO_END or plan.started_at is None:
+                continue
+            if plan.plan_id not in self._run_seconds:
+                ends = [stage.ended_at for stage in self._store.stages(plan.plan_id) if stage.ended_at]
+                if not ends:
+                    continue
+                self._run_seconds[plan.plan_id] = max(0.0, max(ends) - plan.started_at)
+            durations.append(self._run_seconds[plan.plan_id])
+            if len(durations) == TYPICAL_PLAN_SAMPLE:
+                break
+        return statistics.median(durations) if durations else None
+
+    @staticmethod
+    def _expected_seconds(plan: Plan, typical: float | None, now: float) -> float | None:
+        """How long ``plan`` is expected to run from ``now``: a queued plan the typical run time
+        (``typical``) and an executing one what is left of it, either way never past its wall-clock
+        budget (``budget.wall_clock_s``). None when neither is known, or when an executing plan without a
+        wall-clock budget has already run longer than the typical time."""
+        bounds = []
+        if plan.started_at is None:
+            limit = plan.spec["budget"].get("wall_clock_s")
+            bounds += [value for value in (limit, typical) if value is not None]
+        else:
+            if plan.deadline is not None:
+                bounds.append(max(0.0, plan.deadline - now))
+            if typical is not None and now - plan.started_at < typical:
+                bounds.append(typical - (now - plan.started_at))
+        return min(bounds) if bounds else None
 
     def _entry(self, plan: Plan) -> dict[str, Any]:
         return {
@@ -1744,6 +1803,7 @@ class CvService:
             "sha256": _sha256(delivered) if delivered else None,
             "source": candidate.get("checkpoint"),
             **({"files": files} if files else {}),
+            **({"mined": mined} if (mined := _mined_summary(directory, files)) else {}),
         }
         (directory / MODEL_CARD).write_text(json.dumps(card, indent=2))
         self._write_record(self._store.plan(plan.plan_id), card)
@@ -1757,7 +1817,7 @@ class CvService:
 
     def _made(self, plan_id: str, candidate: Mapping[str, Any]) -> dict[str, Any]:
         """What the delivered stage made besides its model (``DataGearResult.artifacts``: its training's
-        files, its gap report)."""
+        files, its gap report, what a mining-only plan mined)."""
         if Gear(candidate["stage"]) is not Gear.DATA:
             return {}
         stage = self._stage(plan_id, candidate["attempt"], Gear.DATA)
@@ -2223,6 +2283,7 @@ class CvService:
             trained_teacher=trained_teacher,
             mining_method=((attempt.gears.get("methods") or {}).get(Module.MINING.value) or {}).get("name")
             or mining_method(self._context.defaults),
+            gpu_type=plan.spec["source_task"].get("gpu_type"),
         )
 
     def _stage_revision(self, plan: Plan, attempt: Attempt, gear: Gear) -> int:
@@ -2547,6 +2608,17 @@ def _named_blocks(issues: Any, task: Any) -> list[str]:
     return [key for key in task if re.search(rf"(?<![\w./-]){re.escape(str(key))}(?=[/:.\[\s,]|$)", text)]
 
 
+def _with_proposed_gpu(proposal: Proposal) -> Any:
+    """The proposal's task with the GPU type its draft gave it (``PlanCompiler``'s default: the first
+    registered worker's), so the plan runs on the GPU the user approved even when the workers registered
+    since changed which one is first. Compiling it checks that a registered worker still has it
+    (``gpu_type_unavailable`` otherwise)."""
+    task, proposed = proposal.task, (proposal.draft.get("task") or {}).get("gpu_type")
+    if isinstance(task, Mapping) and proposed is not None and task.get("gpu_type") is None:
+        return {**task, "gpu_type": proposed}
+    return task
+
+
 def _draft_tasks(draft: Mapping[str, Any]) -> tuple[Any, Any]:
     """A ``task.drafted`` line's task as completed and as given."""
     return draft["fields"].get("completed"), draft["fields"].get("task")
@@ -2657,16 +2729,37 @@ def _local_file(location: Any) -> Path | None:
     return path if path.is_file() else None
 
 
+def _mined_summary(directory: Path, files: Mapping[str, str]) -> dict[str, Any] | None:
+    """What a mining-only plan mined, from its delivered ``mined_selection.json``: the ``count`` of pool
+    samples, ``by_kind`` (per failure kind routed to mining: its failures and their proxy samples) and
+    the files holding the samples; None when the plan delivered no selection."""
+    if "mined_selection" not in files:
+        return None
+    try:
+        selection = json.loads((directory / files["mined_selection"]).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(selection, Mapping):
+        return None
+    return {
+        "count": selection.get("count"),
+        "by_kind": list(selection.get("by_kind") or []),
+        "selection": files["mined_selection"],
+        **({"samples": files["mined_samples"]} if "mined_samples" in files else {}),
+    }
+
+
 def _deliver_files(directory: Path, artifacts: Mapping[str, Any]) -> dict[str, str]:
     """Copy what the delivered stage made besides its checkpoint into the delivery folder: its training's
-    files under ``training/`` and its gap report as ``gap_report.json``; name -> path in the folder of
-    each one that is a local file."""
+    files under ``training/``, its gap report as ``gap_report.json`` and, for a mining-only plan, what it
+    mined as ``mined_selection.json`` and the mined pool rows as ``mined_samples.jsonl``
+    (``DELIVERY_FILES``); name -> path in the folder of each one that is a local file."""
     files = {}
     for name, location in sorted(artifacts.items()):
         source = _local_file(location)
         if source is None:
             continue
-        target = directory / (GAP_REPORT_FILE if name == "gap_report" else name)
+        target = directory / DELIVERY_FILES.get(name, name)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         files[name] = str(target.relative_to(directory))

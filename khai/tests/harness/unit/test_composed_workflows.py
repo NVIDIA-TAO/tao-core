@@ -87,7 +87,7 @@ def test_the_epochs_of_the_ask_set_the_training_step():
         ({"evaluate": True, "keep": "better"}, "only with train"),
         ({"evaluate": True, "epochs": 3}, "only with train"),
         ({"train": "pool"}, "workflow/intent"),
-        ({"mine": True}, "workflow/intent"),
+        ({"mine": True, "train": "training"}, "deft_mining"),  # mining to train on is the DEFT loop
     ],
 )
 def test_an_ask_that_composes_nothing_valid_is_refused_with_the_reason(intent, issue):
