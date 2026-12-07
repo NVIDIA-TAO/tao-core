@@ -210,13 +210,14 @@ def check_datasets(
     try:
         return context.datasets.check_disjoint(datasets), []
     except KhaiError as error:
-        return {}, [
-            {
-                "path": list(error.detail.get("path") or ["datasets"]),
-                "code": error.code,
-                "message": error.message,
-            }
-        ]
+        issue = {
+            "path": list(error.detail.get("path") or ["datasets"]),
+            "code": error.code,
+            "message": error.message,
+        }
+        if error.detail.get("overlaps"):
+            issue["overlaps"] = error.detail["overlaps"]
+        return {}, [issue]
 
 
 def _check_binding(

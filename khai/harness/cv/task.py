@@ -18,8 +18,10 @@ Earlier gears stay in earlier revisions; each attempt names the revision it ran.
 another (a goal change) records ``parent_plan_id`` and ``replan_reason``.
 """
 
+import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from khai.core.contracts.worker_channels import WorkerRegistration, gpu_types, has_gpu_type
@@ -557,9 +559,10 @@ def _invalid(issues: list[str], applied: list[str]) -> None:
 
 
 def _loop_issues(task: Mapping[str, Any], workflow: Workflow) -> list[str]:
-    """What the plan needs beyond a valid request: a GPU budget, a different dataset for every role and
-    what its workflow's profile requires (``Workflow.profile``): a deployment and a KPI target to judge
-    for the DEFT loop, a KPI target for a workflow that keeps the better checkpoint.
+    """What the plan needs beyond a valid request: a GPU budget, its own dataset location for every
+    role (equal or nested locations overlap) and what its workflow's profile requires
+    (``Workflow.profile``): a deployment and a KPI target to judge for the DEFT loop, a KPI target for
+    a workflow that keeps the better checkpoint.
     """
     issues = []
     requires = workflow.profile().requires
@@ -570,9 +573,30 @@ def _loop_issues(task: Mapping[str, Any], workflow: Workflow) -> list[str]:
     objectives = (task.get("kpi") or {}).get("objectives", [])
     if "kpi_target" in requires and not any(o.get("target") is not None for o in objectives):
         issues.append("kpi/objectives: at least one objective needs a target")
-    uris = [dataset["uri"] for dataset in task["data"].values() if isinstance(dataset.get("uri"), str)]
-    if len(set(uris)) != len(uris):
-        issues.append("data: every role must use a different dataset")
+    locations = {
+        role: _data_path(dataset["uri"])
+        for role, dataset in task["data"].items()
+        if isinstance(dataset.get("uri"), str)
+    }
+    roles = list(locations)
+    for index, left in enumerate(roles):
+        for right in roles[index + 1 :]:
+            first, second = locations[left], locations[right]
+            if first == second:
+                issues.append(
+                    f"data: {left} and {right} overlap: both use {first}; "
+                    "give each role its own dataset"
+                )
+            elif PurePosixPath(first).is_relative_to(second):
+                issues.append(
+                    f"data: {left} and {right} overlap: {first} is inside {second}; "
+                    "give each role its own dataset"
+                )
+            elif PurePosixPath(second).is_relative_to(first):
+                issues.append(
+                    f"data: {left} and {right} overlap: {second} is inside {first}; "
+                    "give each role its own dataset"
+                )
     return issues
 
 
@@ -607,6 +631,15 @@ def _warnings(task: Mapping[str, Any], workflow: Workflow) -> list[dict[str, Any
             }
         ]
     return []
+
+
+def _data_path(uri: str) -> str:
+    """A dataset location for the overlap check: a ``file://`` prefix stripped, the path normalized."""
+    path = uri.removeprefix("file://")
+    scheme, separator, rest = path.partition("://")
+    return (
+        f"{scheme}{separator}{posixpath.normpath(rest)}" if separator else posixpath.normpath(path)
+    )
 
 
 def _summary(task: Mapping[str, Any], gears: Mapping[str, Any]) -> dict[str, Any]:
