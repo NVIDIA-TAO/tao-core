@@ -151,22 +151,27 @@ def _compose_workflow(task: dict[str, Any], applied: list[str]) -> None:
 
 
 def _expand_data_root(task: dict[str, Any], root: Any, context: CvContext, applied: list[str]) -> None:
-    """``<root>/<role>`` for each dataset role the task's workflow reads that ``data`` leaves out: a role no
-    step reads is not filled, so its folder need not exist. An unknown workflow fills nothing; the planner
-    reports it."""
+    """``<root>/<role>`` for each dataset role the task's workflow reads that ``data`` leaves out: required
+    roles are filled plainly; an optional role is filled ``if_present`` (its folder is used when the plan's
+    staging finds it, otherwise the role is left out). A role no step reads is not filled, so its folder
+    need not exist. An unknown workflow fills nothing; the planner reports it."""
     if not isinstance(root, str):
         return
     try:
-        roles = resolve_workflow(task["workflow"], context.workflows).dataset_roles
+        workflow = resolve_workflow(task["workflow"], context.workflows)
     except KhaiError:
         return
     data = task.setdefault("data", {})
     if not isinstance(data, dict):
         return
-    for role in roles:
+    for role in workflow.required_roles:
         if role not in data:
             data[role] = f"{root.rstrip('/')}/{role}"
             _note(applied, f"data.{role}", data[role], "from the data root")
+    for role in set(workflow.dataset_roles) & set(workflow.optional_roles):
+        if role not in data:
+            data[role] = {"uri": f"{root.rstrip('/')}/{role}", "if_present": True}
+            _note(applied, f"data.{role}", data[role]["uri"], "from the data root, used if present")
 
 
 def _infer_task(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:

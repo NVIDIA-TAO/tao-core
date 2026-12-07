@@ -11,16 +11,22 @@ from pathlib import Path
 from cv_support import (
     MINING_DEFT,
     REGION,
+    binding_config,
     datasets_of,
     local_defaults,
     mgd_fixture,
     mining_workflows,
+    write_mgd_roles,
 )
 
 from khai.core.cv.schema import run_digest
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.registries.workflows import WorkflowRegistry, load_workflow
+from khai.harness.cv.runner import default_models
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.run_spec import run_graph, run_revision
+from khai.harness.cv.runner.staging import StagingContext, stage_datasets
 from khai.harness.cv.runner.workflows import WorkflowSources
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 
@@ -138,6 +144,97 @@ class RunnerLoopTests(unittest.TestCase):
         )
         self.assertEqual([s["id"] for s in deft["steps"][:2]], ["baseline", "baseline_check"])
         self.assertNotEqual(run_digest(self.spec("evaluate")), run_digest(self.spec("deft")))
+
+    def test_the_mining_deft_runs_to_its_end_without_a_benchmark(self):
+        """A workflow that marks a role optional runs without it: the mine step's held-out role is
+        simply not staged, and the round completes."""
+        nobench = load_workflow(
+            {**MINING_DEFT, "id": "mining_deft_nobench", "optional_roles": ["benchmark"]}
+        )
+        registry = mining_workflows()
+        registry.register(nobench)
+        spec = self.spec(nobench.id, {"iterations": 1})
+        del spec["datasets"]["benchmark"]
+        run = run_revision(
+            BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
+        )
+        self.assertNotEqual(run["status"], "failed", run)
+        self.assertIn("i1_select", self.runner.result(run["id"]))
+        # Missing a required role instead still fails the build
+        del spec["datasets"]["mining_pool"]
+        with self.assertRaises(Exception) as raised:
+            run_graph(
+                BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
+            )
+        self.assertEqual(getattr(raised.exception, "code", None), "missing_datasets")
+
+    def test_a_data_roots_optional_role_is_staged_when_present_and_skipped_when_not(self):
+        """An ``if_present`` role (what a ``data_root`` fills for optional roles) stages like any role
+        when its folder is there and is skipped without an issue when it is not; the DEFT runs to its
+        end either way."""
+        data_root = self.root / "dataroot"
+        write_mgd_roles(data_root)
+        context = CvContext(
+            BindingCatalog(
+                default_models(),
+                [
+                    binding_config(
+                        self.binding,
+                        id="pas-cpu",
+                        name="PAS fixture",
+                        simulation=True,
+                        checkpoint=self.inputs["checkpoint"],
+                    )
+                ],
+            )
+        )
+        providers = WorkspaceProviders(self.root / "state", defaults=local_defaults())
+        staging = StagingContext(context, datasets_of(providers), self.runner.artifacts)
+        workflow = load_workflow(
+            {**MINING_DEFT, "id": "mining_deft_ifpresent", "optional_roles": ["benchmark"]}
+        )
+        registry = mining_workflows()
+        registry.register(workflow)
+        data = {
+            "proxy": str(data_root / "proxy"),
+            "mining_pool": str(data_root / "mining_pool"),
+            "benchmark": {"uri": str(data_root / "benchmark"), "if_present": True},
+        }
+
+        # The folder is there: the role is staged like any other, and held out of mining.
+        datasets, issues, skipped = stage_datasets(staging, data, self.binding.format)
+        self.assertEqual((sorted(datasets), issues, skipped),
+                         (["benchmark", "mining_pool", "proxy"], [], {}))
+        spec = {**self.spec(workflow.id, {"iterations": 1}), "datasets": datasets}
+        graph = run_graph(
+            BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
+        )
+        heldout = next(s["input"]["heldout"] for s in graph["steps"] if s["id"] == "i1_select")
+        self.assertTrue(heldout)
+        run = run_revision(
+            BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
+        )
+        self.assertNotEqual(run["status"], "failed", run)
+
+        # The folder is not there: the role is skipped without an issue, and the run still completes.
+        datasets, issues, skipped = stage_datasets(
+            staging,
+            {**data, "benchmark": {"uri": str(data_root / "missing"), "if_present": True}},
+            self.binding.format,
+        )
+        self.assertEqual((sorted(datasets), issues),
+                         (["mining_pool", "proxy"], []))
+        self.assertEqual(skipped, {"benchmark": str(data_root / "missing")})
+        spec = {**self.spec(workflow.id, {"iterations": 1}, revision=2), "datasets": datasets}
+        graph = run_graph(
+            BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
+        )
+        heldout = next(s["input"]["heldout"] for s in graph["steps"] if s["id"] == "i1_select")
+        self.assertFalse(heldout)
+        run = run_revision(
+            BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
+        )
+        self.assertNotEqual(run["status"], "failed", run)
 
     def test_the_plans_scoring_options_reach_every_evaluation_and_its_evidence(self):
         spec = {**self.spec("evaluate", revision=2), "scoring": {"segmentation.referring.v1": {}}}

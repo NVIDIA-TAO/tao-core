@@ -72,8 +72,10 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
 
 1. **[INLINE] Make the intent clear.** Each kind of plan needs things that only the user can
    give:
-   - DEFT: **the data** (one location, or one per dataset role: proxy set, mining pool, benchmark),
-     **the accuracy KPI** (the metric and its target) and **the DEFT loops** (how many rounds to run);
+   - DEFT: **the data** (one location, or one per dataset role: the proxy set and the mining pool are
+     required; a benchmark — a held-out test set — is optional, so ask for it once when the user does
+     not give one but do not block on it), **the accuracy KPI** (the metric and its target) and
+     **the DEFT loops** (how many rounds to run);
    - gap analysis only: **the model** and **the proxy set** to analyse it on;
    - training only: **the model**, **the training set** and **the proxy set** to validate on, and
      whether to score the trained model or keep it only if it scores better (only that one also
@@ -162,6 +164,8 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    - the model's settings the proposal lists (`model_config`, such as its augmentation, batch size
      and learning rates), each with its value;
    - **which values are defaults**, so the user can correct them;
+   - any `warnings` in the CV agent's draft summary, stated in plain words before you ask for
+     approval;
    - `summary.execution_constraints`: the budget counts active Job elapsed time once regardless
      of GPU count, excluding idle gaps. Its stop request can overshoot during detection/shutdown;
      never call it an exact hard cap. Rounds are a maximum and can stop early. Deployment is a

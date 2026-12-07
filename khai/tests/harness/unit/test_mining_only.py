@@ -411,3 +411,40 @@ def test_the_catalog_marks_the_steps_and_workflows_a_plan_cannot_run_yet(harness
     # the Model Gear's fit ladder is not built either: neither of its workflows can run yet
     assert workflows["compress"]["not_built_steps"] == ["fit", "measure_students"]
     assert workflows["quantize"]["not_built_steps"] == ["fit"]
+
+
+def _deft_mine_heldout(datasets):
+    """The ``heldout`` of a DEFT mine step's request built against ``datasets`` staged."""
+    workflow = resolve_workflow("deft_mining")
+    step = next(step for step in workflow.round if step["step"] == "mine")
+    spec = SimpleNamespace(
+        analyzer="analyze.m", failure_kinds=(LOW_IOU,), supports_epochs=False
+    )
+    plan = StepPlan(
+        runner=None,
+        binding=SimpleNamespace(model="m", spec=spec),
+        checkpoint={"sha256": "c"},
+        datasets=datasets,
+        kpi={},
+        scoring=None,
+        snapshots={},
+        answerer=Answerer.AGENT,
+        defaults=load_cv_defaults(),
+        part="round",
+    )
+    plan.slots["routing"] = {"$from": "i1_route", "path": []}
+    plan.slots["report"] = {"$from": "i1_gap", "path": []}
+    plan.rounds, plan.round = workflow.rounds({}), 1
+    step_builder("mine")(plan, "i1_select", resolve(options(step), {}, workflow.settings))
+    return plan.steps[-1]["input"]["heldout"]
+
+
+def test_the_mine_step_holds_out_only_the_roles_staged():
+    """A DEFT run without a benchmark still builds: the role is optional, so the mine step holds out
+    only the roles staged (a missing one is skipped, not a KeyError)."""
+    staged = {"proxy": {"role": "proxy"}, "mining_pool": {"role": "mining_pool"}}
+
+    assert _deft_mine_heldout(staged) == []
+    assert _deft_mine_heldout({**staged, "benchmark": {"role": "benchmark"}}) == [
+        {"role": "benchmark"}
+    ]

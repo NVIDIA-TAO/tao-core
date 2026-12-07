@@ -261,6 +261,7 @@ class PlanCompiler:
         self._check_vlms(task, checked.applied)
         gears = self._first_gears(task)
         constraints = self.execution_constraints(task)
+        warnings = _warnings(task, resolve_workflow(task["workflow"], self._context.workflows))
         return {
             "task": task,
             "defaults_applied": checked.applied,
@@ -275,6 +276,7 @@ class PlanCompiler:
                 "execution_constraints": constraints,
                 "execution_disclosure": execution_disclosure(constraints),
                 **({"gpu": self._gpu_summary(task)} if self._workers else {}),
+                **({"warnings": warnings} if warnings else {}),
             },
             "first_gears": gears,
         }
@@ -572,6 +574,39 @@ def _loop_issues(task: Mapping[str, Any], workflow: Workflow) -> list[str]:
     if len(set(uris)) != len(uris):
         issues.append("data: every role must use a different dataset")
     return issues
+
+
+_NO_BENCHMARK_WARNING = {
+    "code": "no_benchmark",
+    "message": (
+        "No benchmark (held-out test set) given: the plan is judged on the proxy (validation) set "
+        "only, and no samples are kept apart as a test set. Give a benchmark location to add one, "
+        "or approve to run without it."
+    ),
+}
+
+
+def _warnings(task: Mapping[str, Any], workflow: Workflow) -> list[dict[str, Any]]:
+    """What the proposal must state before approval: ``no_benchmark`` when a step of the workflow
+    reads the benchmark (a held-out role, which ``optional_roles`` leaves optional) and the task gives
+    none, or ``benchmark_if_present`` when it is given conditionally."""
+    if "benchmark" not in workflow.dataset_roles:
+        return []
+    benchmark = task["data"].get("benchmark")
+    if benchmark is None:
+        return [dict(_NO_BENCHMARK_WARNING)]
+    if isinstance(benchmark, Mapping) and benchmark.get("if_present"):
+        return [
+            {
+                "code": "benchmark_if_present",
+                "message": (
+                    f"The benchmark is taken from {benchmark['uri']} if that folder exists when the "
+                    "plan starts; without it the plan is judged on the proxy (validation) set only "
+                    "and no samples are kept apart as a test set."
+                ),
+            }
+        ]
+    return []
 
 
 def _summary(task: Mapping[str, Any], gears: Mapping[str, Any]) -> dict[str, Any]:

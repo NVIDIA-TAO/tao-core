@@ -2283,9 +2283,10 @@ class GearSessions:
         bound: BoundRunner,
         providers: WorkspaceProviders,
         control: "SessionCancel",
-    ) -> tuple[StagingContext, dict[str, Any], dict[str, Any]]:
+    ) -> tuple[StagingContext, dict[str, Any], dict[str, Any], dict[str, str]]:
         """The request's data staged (snapshots by role) and checked (disjoint roles): the staging
-        context, the dataset references and their profiles; ``dataset`` when a role cannot be staged.
+        context, the dataset references, their profiles and the ``if_present`` roles skipped as not
+        there; ``dataset`` when a role cannot be staged.
         A cancel of the session cancels the staging Job that runs (``control``).
         """
         context = self._site.context
@@ -2298,12 +2299,17 @@ class GearSessions:
         )
         services = DatasetOperations(self._budget_site(job).client(providers), scope, control)
         staging = StagingContext(context, services, bound.runner.artifacts, self._site.gpus)
-        datasets, issues = stage_datasets(staging, job["data"], host.binding.format)
+        datasets, issues, skipped = stage_datasets(staging, job["data"], host.binding.format)
+        for role, location in skipped.items():
+            log_event(
+                _LOGGER, "gear.dataset_skipped", gear=self.part, job_id=job.get("plan_id"),
+                role=role, uri=location,
+            )
         snapshots, found = check_datasets(staging, datasets) if not issues else ({}, [])
         issues += found
         if issues:
             fail(ErrorCode.DATASET, "; ".join(issue["message"] for issue in issues))
-        return staging, datasets, snapshots
+        return staging, datasets, snapshots, skipped
 
     def _runner(
         self, job: Mapping[str, Any], spec: Mapping[str, Any] | None = None

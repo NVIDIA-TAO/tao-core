@@ -114,7 +114,7 @@ def build(bound, inputs, workflows=None):
     workflow = (workflows or default_workflows()).get(inputs.workflow)
     settings, datasets, checkpoint = dict(inputs.settings or {}), inputs.datasets, inputs.checkpoint
     check_settings(workflow, settings)
-    missing = set(workflow.dataset_roles) - set(datasets)
+    missing = set(workflow.required_roles) - set(datasets)
     if missing:
         fail(
             ErrorCode.MISSING_DATASETS,

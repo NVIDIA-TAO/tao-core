@@ -222,23 +222,34 @@ def test_a_null_deployment_counts_as_left_out(harness):
 
 
 @pytest.mark.parametrize(
-    "workflow, roles",
+    "workflow, roles, conditional",
     [
-        ({"intent": GAP_ANALYSIS}, ["proxy"]),
-        ({"intent": TRAINING}, ["proxy", "training"]),
-        ("deft_mining", ["benchmark", "mining_pool", "proxy"]),
+        ({"intent": GAP_ANALYSIS}, ["proxy"], []),
+        ({"intent": TRAINING}, ["proxy", "training"], []),
+        ("deft_mining", ["mining_pool", "proxy"], ["benchmark"]),
     ],
 )
-def test_a_data_root_fills_only_the_roles_the_workflow_reads(harness, workflow, roles):
+def test_a_data_root_fills_only_the_roles_the_workflow_reads(harness, workflow, roles, conditional):
     partial = task(workflow=workflow, data_root="s3://root/")
     del partial["data"]
 
     completed = SiteDefaults().complete(partial, harness.context)
 
-    assert completed.task["data"] == {role: f"s3://root/{role}" for role in roles}
+    assert completed.task["data"] == {
+        **{role: f"s3://root/{role}" for role in roles},
+        **{
+            role: {"uri": f"s3://root/{role}", "if_present": True}
+            for role in conditional
+        },
+    }
     assert sorted(line.split(" ")[0] for line in completed.applied if line.startswith("data.")) == [
-        f"data.{role}" for role in roles
+        f"data.{role}" for role in sorted(roles + conditional)
     ]
+    assert [
+        line for line in completed.applied if "used if present" in line
+    ] == ['data.benchmark = "s3://root/benchmark" (from the data root, used if present)'] * len(
+        conditional
+    )
 
 
 @pytest.mark.parametrize("workflow", [None, ["deft_mining"], 3])
