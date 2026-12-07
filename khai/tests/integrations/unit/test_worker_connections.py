@@ -16,7 +16,7 @@ from khai.core.contracts.callbacks import ExecutionRef
 from khai.core.contracts.compute_projects import ProjectKey
 from khai.core.contracts.jobs import JobKey, JobSpec, ObjectTransfer, TransferDirection, job_handle
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import ConflictError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.channel import WorkerChannel, rpc_error, rpc_request, rpc_result
@@ -2875,3 +2875,56 @@ def test_a_full_send_queue_closes_the_connection(binding, monkeypatch):
     code, aborted, sent = asyncio.run(scenario())
     # The held heartbeat and two refusals fill the queue; the third refusal has no room.
     assert (code, aborted, sent) == ("worker_send_backlog", True, [])
+
+
+def test_the_listener_lists_its_connected_workers_with_their_gpus_in_registration_order():
+    """``workers``: each connected worker's registration with the GPUs it reported, the first to register
+    first; a worker that left is not listed."""
+    scope = AccessScope(user_id="user", workspace_id="workspace")
+    first, second = (
+        WorkerBinding(worker_id=name, scope=scope, target_id=f"{name}-host") for name in ("w1", "w2")
+    )
+
+    async def scenario():
+        async def dispatch(command):
+            return reply(command)
+
+        host = HostWorkerListener(
+            "127.0.0.1",
+            0,
+            workers=(first, second),
+            heartbeat_timeout_seconds=0.5,
+            request_timeout_seconds=0.5,
+        )
+        await host.start()
+        a100 = GpuInfo(index=0, name="NVIDIA A100 80GB PCIe", memory_mib=81920)
+        gb10 = GpuInfo(index=0, name="NVIDIA GB10", memory_mib=122_571, shared_memory=True)
+        settings = dict(
+            heartbeat_interval_seconds=0.02, connect_timeout_seconds=0.3, reconnect_delay_seconds=0.02
+        )
+        stops = [asyncio.Event(), asyncio.Event()]
+        workers = [
+            WorkerConnection(
+                replace(registration(binding), gpus=(gpu,)), "127.0.0.1", host.bound_port, dispatch=dispatch,
+                expected_host_timeout_seconds=host.heartbeat_timeout_seconds, **settings,
+            )
+            for binding, gpu in ((second, gb10), (first, a100))
+        ]
+        assert host.workers() == ()
+        runs = [asyncio.create_task(workers[0].run(stops[0]))]
+        await wait_until(lambda: len(host.workers()) == 1)
+        runs.append(asyncio.create_task(workers[1].run(stops[1])))
+        try:
+            await wait_until(lambda: len(host.workers()) == 2)
+            listed = [(item.worker_id, item.gpus) for item in host.workers()]
+            assert listed == [("w2", (gb10,)), ("w1", (a100,))]
+            stops[0].set()
+            await runs[0]
+            await wait_until(lambda: [item.worker_id for item in host.workers()] == ["w1"])
+        finally:
+            for stop in stops:
+                stop.set()
+            await asyncio.gather(*runs)
+            await host.close()
+
+    asyncio.run(scenario())

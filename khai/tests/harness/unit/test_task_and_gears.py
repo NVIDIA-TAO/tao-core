@@ -507,6 +507,25 @@ def test_the_model_gear_job_is_a_core_request_and_converts_back_to_the_run_setti
     assert (job["teacher"], job["kpi"], job["revision"]) == (teacher_uri, gears["kpi"], 3)
 
 
+def test_the_plans_gpu_type_goes_with_both_gear_sessions(harness, tmp_path):
+    """Each gear session's request and job carry the plan's GPU type, which the session chooses its worker
+    by; a plan without one sends none."""
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    data = StageInputs(gears, host_binding(), tmp_path, "plan-1", 1, gpu_type="A100")
+    model = replace(data, binding=None, trained_teacher=(tmp_path / "trained.pth").as_uri())
+
+    envelope = DataGearSession().job(data, {})
+    assert DataGearRequest.check(envelope["request"], "request")["gpu_type"] == "A100"
+    assert run_job(envelope)["gpu_type"] == "A100"
+    envelope = ModelGearSession().job(model, {})
+    assert ModelGearRequest.check(envelope["request"], "request")["gpu_type"] == "A100"
+    assert run_model_gear_job(envelope)["gpu_type"] == "A100"
+
+    envelope = DataGearSession().job(replace(data, gpu_type=None), {})
+    assert "gpu_type" not in envelope["request"]
+    assert run_job(envelope)["gpu_type"] is None
+
+
 def test_a_given_value_is_never_replaced_by_a_default(harness):
     defaults = SiteDefaults({"request": {"budget": {"gpu_hours": 4, "wall_clock_s": 600}}})
 

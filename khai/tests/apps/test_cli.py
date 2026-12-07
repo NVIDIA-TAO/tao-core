@@ -120,6 +120,26 @@ class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("plans_not_implemented", err)
 
+    def test_plan_queue_shows_the_sessions_plans_with_their_place_and_estimated_wait(self):
+        from khai.apps.gateway.app import create_app
+        from khai.apps.gateway.service import SessionService
+
+        session_id = self.new_session()
+        code, out, _ = self.run_cli("plan", "queue", session_id)  # this gateway runs no plans
+        self.assertEqual((code, out), (0, "No plan of this session is running or queued.\n"))
+
+        class Plans:  # what the plan threads last saw (``PlanRuntime.progress``)
+            def progress(self, owner):
+                place = {"position": 2, "queue_length": 2, "estimated_at": time.time()}
+                return {"queued": [{"plan_id": "plan-9b1c", "owner": owner, "estimated_wait_seconds": 3600, **place}]}
+
+        server = serve(create_app(SessionService(self.application.sessions), plans=Plans()))
+        port = server.__enter__()
+        self.addCleanup(server.__exit__, None, None, None)
+        code, out, _ = self.run_cli("plan", "queue", session_id, port=port)
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"^- Plan plan-9b1c is queued - 2 of 2 in the queue - starts in about (59m 5\ds|1h 00m)\n$")
+
     def test_delete_requires_confirmation_unless_yes(self):
         session_id = self.new_session()
         with mock.patch("builtins.input", return_value="n"):

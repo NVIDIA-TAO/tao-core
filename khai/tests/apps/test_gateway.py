@@ -341,3 +341,22 @@ def test_progress_preserves_configured_constraints_without_inventing_worker_veri
     for plan in plans:
         assert plan["execution_constraints"] == constraints and plan["execution_disclosure"] == notice
         assert notice in "\n".join(live_lines([plan], frame="*", dot="-"))
+
+
+class QueuePlaceTests(unittest.TestCase):
+    def test_a_queued_plan_shows_its_place_and_the_estimated_wait_left(self):
+        from khai.apps.gateway.service import plan_progress
+
+        queued = [
+            {"plan_id": "p1", "owner": "s-1", "position": 2, "queue_length": 3,
+             "estimated_wait_seconds": 600, "estimated_at": 1000.0},
+            {"plan_id": "p2", "owner": "s-1", "position": 3, "queue_length": 3,
+             "estimated_wait_seconds": None, "estimated_at": 1000.0},
+        ]
+        plans = plan_progress(FakePlanRuntime({"queued": queued}), "s-1", now=1100.0)["plans"]
+        self.assertEqual(
+            [(p["plan_id"], p["position"], p["queue_length"], p["estimated_wait_seconds"]) for p in plans],
+            [("p1", 2, 3, 500), ("p2", 3, 3, None)],
+        )
+        late = plan_progress(FakePlanRuntime({"queued": queued}), "s-1", now=5000.0)["plans"]
+        self.assertEqual(late[0]["estimated_wait_seconds"], 0)

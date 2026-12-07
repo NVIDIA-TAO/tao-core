@@ -33,10 +33,13 @@ failed until their automatic resume), for a live progress view. A round runs whe
 """
 
 import asyncio
+import heapq
 import logging
+import math
 import queue
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from khai.core.errors import ConflictError, KhaiError, NotFoundError
@@ -83,6 +86,56 @@ def without_raw_error(content: str) -> str:
     return f"{text}\n\n{RAW_ERROR_LEFT_OUT}" if header else content
 
 
+def queue_places(
+    plans: Mapping[str, Any], free_slots: int, executing_here: Callable[[str], bool]
+) -> list[dict[str, Any]]:
+    """Each queued plan of ``plans`` (``PlanBackend.queue``) with its place in the queue: ``position``
+    (1: the next to start) of ``queue_length``, and ``estimated_wait_seconds`` until it starts, as of
+    ``estimated_at`` (epoch seconds).
+
+    The estimate hands out the executor's slots (its ``free_slots`` and those of the plans it runs,
+    ``executing_here``) in the order the scheduler submits plans: the started plans nobody drives
+    first, then the queued ones, oldest first. Each plan holds its slot for its ``remaining_seconds``
+    or ``expected_seconds``; a plan whose run time is not known holds it for good, so a plan waiting
+    behind it has no estimate (None).
+    """
+    executing = list(plans.get("executing", ()))
+    here = [plan for plan in executing if executing_here(plan["plan_id"])]
+    slots = [_run_time(plan.get("remaining_seconds")) for plan in here] + [0.0] * max(0, free_slots)
+    heapq.heapify(slots)
+    for plan in executing:
+        if plan not in here:
+            _occupy(slots, plan.get("remaining_seconds"))
+    queued, now = list(plans.get("queued", ())), time.time()
+    places = []
+    for position, plan in enumerate(queued, start=1):
+        start = _occupy(slots, plan.get("expected_seconds"))
+        places.append(
+            {
+                **plan,
+                "position": position,
+                "queue_length": len(queued),
+                "estimated_wait_seconds": None if math.isinf(start) else round(start),
+                "estimated_at": now,
+            }
+        )
+    return places
+
+
+def _run_time(seconds: float | None) -> float:
+    """A plan's expected run time in the estimate; an unknown one holds its slot for good."""
+    return math.inf if seconds is None else max(0.0, float(seconds))
+
+
+def _occupy(slots: list[float], seconds: float | None) -> float:
+    """Give the slot that frees first to a plan expected to run ``seconds``; when the plan starts."""
+    if not slots:
+        return math.inf
+    start = heapq.heappop(slots)
+    heapq.heappush(slots, start + _run_time(seconds))
+    return start
+
+
 class PlanScheduler:
     """Submit plans and report them (see the module docstring)."""
 
@@ -106,8 +159,9 @@ class PlanScheduler:
         self._waiting: dict[str, list[Mapping[str, Any]]] = {"queued": [], "resuming": []}
 
     def waiting(self, owner: str) -> dict[str, list[Mapping[str, Any]]]:
-        """The plans of ``owner`` the last round saw waiting: ``queued`` (for a free executor slot)
-        and ``resuming`` (failed until their automatic resume, with its ``resume_at``). Thread-safe."""
+        """The plans of ``owner`` the last round saw waiting: ``queued`` (for a free executor slot,
+        each with its place in the queue of every owner's plans: ``queue_places``) and ``resuming``
+        (failed until their automatic resume, with its ``resume_at``). Thread-safe."""
         with self._waiting_lock:
             return {
                 kind: [dict(plan) for plan in plans if plan["owner"] == owner]
@@ -134,8 +188,9 @@ class PlanScheduler:
         """One round: report, then submit (see the module docstring)."""
         with observe(self._telemetry, "plan.scheduler_tick", component="plan_scheduler", category="planning"):
             plans = self._backend.queue()
+            queued = queue_places(plans, self._executor.free_slots, self._executor.executing)
             with self._waiting_lock:
-                self._waiting = {"queued": list(plans["queued"]), "resuming": list(plans.get("resuming", ()))}
+                self._waiting = {"queued": queued, "resuming": list(plans.get("resuming", ()))}
             for item in plans["to_report"]:
                 if item["event"] == "ended" and self._executor.busy(item["plan_id"]):
                     continue  # the plan supervisor's last report is stored when its run ends

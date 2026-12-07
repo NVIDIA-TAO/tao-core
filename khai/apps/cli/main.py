@@ -17,7 +17,7 @@ from khai.core.errors import KhaiError
 from khai.apps.cli import knowledge as knowledge_cli
 from khai.apps.cli import telemetry as telemetry_cli
 from khai.apps.cli.client import GatewayClient, GatewayError
-from khai.apps.cli.render import Renderer, Waiting
+from khai.apps.cli.render import Renderer, Waiting, live_lines
 from khai.apps.config.app import AppConfig
 from khai.apps.config.dotenv import load_dotenv_file
 from khai.apps.config.server import ServerConfig
@@ -165,6 +165,11 @@ def build_parser() -> argparse.ArgumentParser:
     show = plan.add_parser("show", help="show one plan (not implemented yet)")
     show.add_argument("session_id", help="ID or unique prefix")
     show.add_argument("plan_id")
+    plan.add_parser(
+        "queue",
+        help="show a session's running and queued plans, with each queued plan's place in the queue "
+        "and estimated wait",
+    ).add_argument("session_id", help="ID or unique prefix")
     knowledge_cli.add_commands(groups)
     telemetry_cli.add_commands(groups)
     return parser
@@ -748,6 +753,19 @@ def _plan_list(
     return 0
 
 
+def _plan_queue(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    """The session's plans as the chat's live view shows them, once: running plans with their step,
+    queued plans with their place in the queue of every session's plans and their estimated wait."""
+    plans = client.plan_progress(_resolve_session_id(client, arguments.session_id))["plans"]
+    if not plans:
+        print("No plan of this session is running or queued.", file=out)
+    for line in live_lines(plans, frame="*", dot="-"):
+        print(line, file=out)
+    return 0
+
+
 def _plan_show(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
@@ -767,6 +785,7 @@ _COMMANDS: dict[
     ("session", "delete"): _session_delete,
     ("plan", "list"): _plan_list,
     ("plan", "show"): _plan_show,
+    ("plan", "queue"): _plan_queue,
     ("smoke-test", "gpu"): _smoke_test_gpu,
     ("storage", "endpoint"): _storage_endpoint,
 }

@@ -11,7 +11,8 @@
   [development](#development), [sessions and chat](#sessions-and-chat-quick-start),
   [model token limits](#model-token-limits), [object storage](#object-storage-check),
   [S3 endpoints](#s3-endpoints-and-transfer-jobs), [worker listener](#worker-listener),
-  [gear-session Jobs](#gear-session-jobs-on-a-worker), [GPU smoke test](#gpu-smoke-test),
+  [workers and GPU types](#workers-and-gpu-types), [gear-session Jobs](#gear-session-jobs-on-a-worker),
+  [GPU smoke test](#gpu-smoke-test),
   [document knowledge](#optional-document-knowledge), [CI](#ci), [telemetry](#telemetry)
 
 ## Introduction
@@ -39,7 +40,8 @@ its starting checkpoint from NGC.
 
 Current limits: there is one placeholder user and no authentication; the worker channel is plaintext
 and unauthenticated, so keep it on a trusted network. Plans are made and followed in the chat: the
-REST plan routes and `khai plan` commands answer `plans_not_implemented`.
+REST plan routes and `khai plan list/show` answer `plans_not_implemented`; `khai plan queue SESSION` shows the
+session's running and queued plans, with each queued plan's place in the queue and estimated wait.
 
 ## Repository structure
 
@@ -231,19 +233,23 @@ the worker never holds S3 credentials).
 
 ### Kinds of plans
 
-Intake reads the kind of plan from your request. A gap analysis only or a training only plan is
-composed from what you ask for (a `user_<sha8>` workflow); the proposal names what it leaves out.
+Intake reads the kind of plan from your request. A gap analysis only, a training only or a mining only
+plan is composed from what you ask for (a `user_<sha8>` workflow); the proposal names what it leaves out.
 Such a plan needs only the datasets its steps read (`proxy` for a gap analysis or an evaluation, `training`
-and `proxy` for training only), no deployment, and no KPI target unless it keeps the better checkpoint.
+and `proxy` for training only, `proxy` and `mining_pool` for mining only), no deployment, and no KPI
+target unless it keeps the better checkpoint.
 
 | Kind | Sample request | Delivers |
 |---|---|---|
 | DEFT (default) | "Fine-tune the siglip2-pas model for PAS person re-identification on `<data>/` (proxy/ validation, mining_pool/ mining, benchmark/ held out). DEFT 2 rounds, 1 epoch per round. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | The best model, its run record, and the deployment when one was asked for |
 | Gap analysis only | "Run a gap analysis only of the siglip2-pas model on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy and analyze its failures. No training, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | `gap_report.json`, the run record and a model card with `"file": null` (no model file) |
 | Training only | "Train the siglip2-pas model on the training set `<data>/mining_pool/`, validating on `<data>/proxy/`. Training only: 1 epoch, batch size 4, then evaluate the trained checkpoint on proxy, and keep the trained checkpoint as it is. No gap analysis, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | The trained model, `training/training.json` (the trainer's per-epoch log) and `training/resume.ckpt` (its resume state), and the run record |
+| Mining only | "Mine the pool `<data>/mining_pool/` for samples near the siglip2-pas model's failures on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy, analyze its failures and mine near them. No training, no deployment. Budget 5 GPU-hours. Propose the plan." Name failure kinds ("only for ...") to mine for those alone. | `gap_report.json`, `mined_samples.jsonl` (the mined pool rows), `mined_selection.json` (their ids, and per failure kind the failures they were mined for), the run record (its first screen says how many were mined) and a model card with `"file": null` |
 
-A gap analysis only or training only plan ends `completed` once its steps have run; it does not
-stop early at the KPI. A step that fails ends it `failed` with the step's error (for example the
+A gap analysis only, training only or mining only plan ends `completed` once its steps have run; it
+does not stop early at the KPI. A mining only plan also ends `completed`, with nothing mined, when the
+proxy set has no failure of the kinds routed to mining or the pool has no unused sample left. A step
+that fails ends it `failed` with the step's error (for example the
 dataset's PAS vocabulary missing for the gap analysis); it has no other teacher to try and does not
 resume, so the user fixes what the error names and asks for a new plan. A KPI target given to it is reported against, not stopped at. The delivery of a training only plan looks like this:
 
@@ -728,13 +734,43 @@ A Job can move objects before and after its container operation, or only move th
 - Deployment: under OpenShell, `scripts/sandbox.sh` forwards `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (default `0.0.0.0:2333`) into the sandbox, so workers on this machine dial `127.0.0.1:2333` and workers on other machines dial `<this host's address>:2333`; the gateway forward stays on loopback. With Docker, `scripts/container.sh` uses the host network, so the listener binds that address on this machine directly. Open enrollment has no worker authentication, so restrict the port to trusted networks with a firewall.
 - The gateway installs no GPU operation code or dependencies: GPU operations run in the worker image and the host reads only the shared contracts in `khai.core`.
 
+## Workers and GPU types
+
+Each worker lists its GPUs when it starts (`nvidia-smi --query-gpu=index,name,memory.total`) and sends
+them to the gateway when it registers: each GPU's name and total memory, logged as `Worker GPUs: ...`. A
+GPU without memory of its own (DGX Spark's GB10, Jetson Thor and Orin) reports the system memory it shares,
+marked shared. A Jetson whose nvidia-smi names no GPU, or that has none (JetPack 5), lists its integrated
+GPU by its board model. A worker whose GPUs cannot be listed still registers, with the reason (`Worker
+lists no GPU (...)`), and no plan runs on it.
+
+A request may name the GPU type its plan runs on ("run it on an H100"): words of the GPU's name, each
+matched whole and in order, ignoring case (`A100` matches `NVIDIA A100 80GB PCIe`, not `NVIDIA A10`).
+
+- The draft refuses a type no registered worker has (`gpu_type_unavailable`, listing the GPUs registered
+  and which workers have them), and Intake asks the user which of those to use.
+- A request without one gets the GPU of the first worker registered with the gateway; the proposal shows
+  it, with the workers that have it.
+- With no registered worker that lists a GPU, nothing is proposed (`no_gpu_worker`).
+- Approval keeps the GPU type the proposal showed, and is refused (`gpu_type_unavailable`) once no
+  registered worker has it.
+
+Each gear session runs on the first registered worker with a GPU of its plan's type, chosen when the
+session starts. Once its preflight check passed there, it stays on that worker: its Projects and Jobs are
+there. When no such worker registers within the worker wait (60 s), its preflight check fails, and the
+plan resumes once one does. Every worker's Jobs are journaled in the gateway's same compute journals.
+`site.json`'s `data_gear.execution.worker_id` pins the gateway to that one worker.
+
+The worker registration carries the GPUs since its version 2: upgrade the gateway and its workers
+together, since each refuses the other's version.
+
 ## Gear-session Jobs on a worker
 
 Every gear-session Job runs in a compute Project on a registered worker, through ComputeController;
 the harness never starts a process for a Job. The built-in khai-cv config's `data_gear.execution`
 names the images and which one each operation uses (khai.harness `cv/loop/session.py`). The working
 folder's `site.json` (`data_gear.execution`, see [Working folder](#working-folder)) may also name
-the worker (`worker_id`; default: the first to register; set it once you have more than one worker),
+the one worker the gateway runs plans on (`worker_id`; by default every registered worker, each plan on
+one with a GPU of its type: see [Workers and GPU types](#workers-and-gpu-types)),
 the operation containers' `container_user` (`user[:group]`, able to write the Job folders), `shm_size`,
 `transfers_url` (below) and `min_free_gb`, the free space the worker's disk needs (default 200). The
 gateway runs the gear sessions' Jobs through its worker listener when `KHAI_WORK_DIR` is set

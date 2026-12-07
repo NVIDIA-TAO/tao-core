@@ -37,9 +37,11 @@ route:
   operation: null
   summary: >-
     Route each failure kind to an allowed fix; a kind outside routed_kinds parks a routing decision (review), else
-    stops the loop. Stops on no failures.
+    stops the loop. With only_kinds, failures of other kinds are left out (neither routed nor reviewed). Stops on no
+    failures.
   options:
     routed_kinds: {type: texts, nullable: true, configurable: true}   # null: every kind the task reports
+    only_kinds: {type: texts, nullable: true, configurable: true}     # null: route every reported kind
   needs: [report]
   gives: [routing]
 
