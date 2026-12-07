@@ -141,6 +141,10 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
                 self.assertEqual([name for name, _ in events], ["accepted", "message", "done"])
                 self.assertEqual(events[1][1]["content"], (
                     "The plan supervisor and all LLM-backed gear steps are configured to use operator/deft-vision."
+                    # The data root gives the benchmark if_present, which the proposal states before approval.
+                    f"\n\nWarning: The benchmark is taken from {self.directory / 'data' / 'benchmark'} if that"
+                    " folder exists when the plan starts; without it the plan is judged on the proxy (validation)"
+                    " set only and no samples are kept apart as a test set."
                     "\n\nDo you approve this plan?"
                 ))
             session = await application.sessions.restore("s1")

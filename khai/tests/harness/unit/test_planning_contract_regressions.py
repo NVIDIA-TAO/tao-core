@@ -95,7 +95,7 @@ def test_discovery_uses_profile_defaults_and_does_not_expose_method_configuratio
     assert info["defaults"]["deployment"]["device"] == "profile"
     assert "not-for-catalog" not in json.dumps(info)
     assert "budget.gpu_hours" not in info["required_without_default"]  # planner.budget: 200 GPU-hours
-    assert info["defaults"]["budget"] == {"gpu_hours": 200}
+    assert info["defaults"]["budget"] == {"gpu_hours": 200, "wall_clock_s": 360000}  # 100 hours
 
 
 def test_approval_facts_distinguish_limits_and_targets_from_guaranteed_outcomes(harness):

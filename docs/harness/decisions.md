@@ -234,7 +234,12 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   - **Per-teacher GPU hours:** `gears.budget.gpu_hours` of the revision, which defaults to what
     the plan has left.
   - **Teacher cap:** `scope.max_teachers`.
-  - **Wall time:** optional `budget.wall_clock_s`.
+  - **Wall time (maximum runtime):** `budget.wall_clock_s`, counted from the plan's start; 100 hours
+    (the CV defaults' `planner.budget`) when neither the request nor the site's task defaults give
+    it. It must be more than 1 minute (`invalid_task` otherwise). One of 30 minutes or less is kept,
+    with a `short_runtime` warning in the proposal (`summary.warnings`) that suggests at least 1 hour:
+    the user decides. A replan keeps a default runtime a default (the new plan gets the one
+    configured then), and queue estimates are capped only by a runtime the user gave.
   - **Per-teacher loop time:** `gears.budget.wall_clock_s` of the revision, from the task defaults'
     `teacher.wall_clock_s` unless the proposal gives one. The run spec carries it as the run's
     `RunLimits.loop_seconds`: once it is used up, the KPI & Config checker starts no new round (the

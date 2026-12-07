@@ -186,13 +186,17 @@ class SubAgent:
 
     async def run(self, task: PlanTask, context: ToolContext) -> AgentRun:
         """Run once for ``task`` on the context owner's plans, retrieving for the context's
-        session; failures are returned, not raised."""
+        session; failures are returned, not raised. The run's tools see the turn's user prompts and
+        the task it was handed (``ToolContext.handoff``: the CV agent's intent), so a proposal it makes
+        names what it came from."""
         child = ToolContext(
             owner=context.owner,
             session=context.session,
             parent_invocation_id=context.invocation_id,
             checkpoint=context.checkpoint,
             reply_notices=context.reply_notices,
+            user_prompts=context.user_prompts,
+            handoff=task.to_input(),
         )
         return await self._agent.run(task, context.owner, (), context.session, context=child)
 

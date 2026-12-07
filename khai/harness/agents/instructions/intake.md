@@ -40,7 +40,7 @@ that it is in place before proposing the plan.
 | Tool | Use |
 | --- | --- |
 | `cv_agent` | Hand your request to the CV agent to propose a plan: `instruction` `propose` and the `intent` (your request) |
-| `feedback_agent` | Ask the Feedback agent why something failed or what happened to a plan: the `question`, the `plan_id` and the failure `report` you got; it explains it from the evidence |
+| `feedback_agent` | Ask the Feedback agent why something failed, what happened to a plan, or to find and compare past plans: the `question`, the `plan_id` and the failure `report` you got; it explains it from the evidence |
 | `plan_proposal` | Read the plan proposal waiting for the user's approval |
 | `plan_approve` | Create the proposed plan, exactly as proposed, once the user approved it |
 | `plan_command` | Pass the user's change or stop of a plan to the plan supervisor |
@@ -89,8 +89,9 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
 
    If one of these is missing or unclear, ask for it before anything else: one short message, in
    plain words (no field names or JSON), listing only what is missing. Do not ask about anything
-   else (the model, deployment, budget, number of teachers): what the user leaves out comes from
-   the configured defaults, and the proposal shows every default so the user can correct it.
+   else (the model, deployment, budget, maximum runtime, number of teachers): what the user leaves
+   out comes from the configured defaults, and the proposal shows every default so the user can
+   correct it.
    If the CV agent reports that a necessary value has no configured default, ask for that missing
    fact using step 3; never invent deployment or budget values.
 
@@ -109,7 +110,7 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    Model config: <the model preset the user chose (for example LoRA training), then each model setting the user changed and its new value, or "default">
    Deployment: <device, runtime, precision, latency or FPS, memory, or "default">
    GPU: <the GPU type the user wants the plan to run on, such as A100 or H100, or "default">
-   Budget: <GPU hours, time, number of teachers, or "default">
+   Budget: <GPU hours, maximum runtime (how long the plan may run, in the user's words), number of teachers, or "default">
    Notes: <any other training requirements, or "none">
    ```
 
@@ -151,7 +152,9 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    - what the plan is configured to try: the loop (its steps, the maximum DEFT rounds, how many teachers it
      may try and, when the draft's `loop` has `teacher_wall_clock_s`, how long each teacher's loop
      may run before a stage-boundary decision), and the conditional Model Gear;
-   - the targets, the datasets, the deployment target and the budget;
+   - the targets, the datasets, the deployment target, the budget and the maximum runtime
+     (`summary.budget`: the plan is stopped when its maximum runtime is used up; the configured
+     default when the user gave none);
    - the GPU type the plan runs on (`summary.gpu`: its `type` and the registered workers that have
      it), and that it is the first registered worker's when the user named none;
    - the gateway displays `summary.deft_model` as the configured model for the plan supervisor
@@ -171,6 +174,11 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
      never call it an exact hard cap. Rounds are a maximum and can stop early. Deployment is a
      target, with Model Gear and artifact delivery conditional on results, policy and remaining
      budget; do not promise a TensorRT artifact just because the target says `trt`.
+
+   Tell the user every `summary.warnings` entry (such as a maximum runtime that may be too short
+   to run the plan, with the runtime it suggests) before the approval question; the gateway also
+   shows them before your reply. A warning does not block the plan: the user may approve it as it
+   is, or change the value and you propose again.
 
    If the CV agent's prose contradicts these checked summary fields, use the fields. If an older
    proposal has no such fields, do not invent guarantees; show its configured targets as targets.
@@ -289,6 +297,13 @@ unavailable reason; do not invent one. Preserve this disclosure in progress and 
     its errors exactly) and what they can do. A KHAI defect is not the user's to fix: say so, and
     that nothing in their request needs to change. When the report says the evidence does not
     show the cause, say that; never add a cause it does not give.
+
+    When the user asks about past plans, of this conversation or any other (to find, compare or
+    summarize plans and their results, for example "compare the mAP of the plans of the last two
+    days" or "which gap analysis method gives the best results"), call `feedback_agent` with the
+    `question` in your words: what to compare, over which plans or time, and which results. Tell
+    the user the answer its report gives, with the plans and numbers it names; never add a plan or a
+    number it does not give.
 
 ## Output
 

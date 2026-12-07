@@ -115,19 +115,25 @@ class LlmAgentTasks:
     attempts: int = DEFAULT_ATTEMPTS
     telemetry: TelemetryRecorder | None = None
     retries: RetryPolicy = field(default_factory=RetryPolicy)
+    purpose: str = "gear"  # what the tasks are for, in their telemetry
 
     def run(self, task: AgentTask) -> AgentTaskResult:
+        """The task's result, from a worker thread (``answer`` in an event loop of its own)."""
+        return asyncio.run(self.answer(task))
+
+    async def answer(self, task: AgentTask) -> AgentTaskResult:
+        """The task's result, from inside a running event loop (as ``run``, which blocks)."""
         model = self.model
         with observe(
             self.telemetry,
             "agent.decision",
             component="decision_agent",
             category="agent",
-            attributes={"task_name": task.name, "purpose": "gear"},
+            attributes={"task_name": task.name, "purpose": self.purpose},
         ) as observation:
             started = time.monotonic()
             try:
-                outcome = asyncio.run(asyncio.wait_for(self._ask(task), self.timeout_seconds))
+                outcome = await asyncio.wait_for(self._ask(task), self.timeout_seconds)
             except (KhaiError, asyncio.TimeoutError, OSError) as error:
                 reason = failure_reason(error)
                 outcome = AgentTaskResult(

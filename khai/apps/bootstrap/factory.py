@@ -33,6 +33,7 @@ from khai.harness.agents.feedback_agent import (
 )
 from khai.harness.agents.intake import IntakeAgent, intake_definition
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, khai_cv_bindings
+from khai.harness.agents.plan_observations import plan_observations_binding
 from khai.harness.agents.plan_supervisor import (
     PlanSupervisor,
     plan_supervisor_definition,
@@ -616,6 +617,13 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             definitions=tuple(replace(item, compaction=policy) for item in definitions.definitions)
         )
     registry.register(cv_agent_binding(SubAgent(definitions.resolve(CV_AGENT), provider, builder)))
+    # the Feedback agent's observations of past plans, written by the same model: registered before the
+    # agent, whose tools must all be
+    registry.register(
+        plan_observations_binding(
+            cv, provider, agent_model, llm.timeout_seconds, telemetry=settings.telemetry, retries=retries
+        )
+    )
     registry.register(feedback_agent_binding(SubAgent(definitions.resolve(FEEDBACK_AGENT), provider, builder)))
     intake = intake_agent(definitions.resolve(settings.gateway))
     if llm.deft is None:
