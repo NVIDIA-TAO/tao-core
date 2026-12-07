@@ -45,6 +45,7 @@ SENT_BY_METHOD = {
     ): "tuning-set images and attribute claims, to its VLM endpoint (verification)",
 }
 TEST_NOT_SCORED = "not scored (a plan does not score the sealed benchmark yet)"
+TEST_NOT_GIVEN = "not scored (no benchmark was given)"
 START = "start"  # the delivered checkpoint is the one the attempt started from
 KEEP_BEST_RULE = "keep a round only when it beats the best tuning-set score so far"
 KEEP_TRAINED_RULE = "keep the trained checkpoint as it is (the workflow judges no candidate)"
@@ -91,6 +92,16 @@ VOCABULARY = {
 }
 
 
+def data_of(data: Mapping[str, Any], skipped: set[str]) -> dict[str, Any]:
+    """The request's ``data`` without the ``if_present`` roles a plan's staging skipped: a skipped
+    role reads as if it was never given (a skipped benchmark scores ``TEST_NOT_GIVEN``)."""
+    return {
+        role: entry
+        for role, entry in data.items()
+        if role not in skipped or not (isinstance(entry, Mapping) and entry.get("if_present"))
+    }
+
+
 def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     """The run record of ``plan``: a mapping the loop service assembles from its store, with
     ``plan_id``, ``status``, ``resumable`` (whether ``resume_plan`` takes it), ``reason`` (the plan
@@ -125,6 +136,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     rule = KEEP_BEST_RULE if not unjudged else KEEP_TRAINED_RULE if rounds else NOTHING_TRAINED_RULE
     route = TRAINED if unjudged else MINED
     spread = [f"{ONE_RUN}, so the run-to-run spread is not measured"] if rounds else []  # nothing trained
+    test_set = TEST_NOT_SCORED if "benchmark" in plan["data"] else TEST_NOT_GIVEN
     record = {
         "header": {
             "schema_version": SCHEMA_VERSION,
@@ -150,8 +162,8 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
                 "direction": kpi["direction"],
                 "gap": _gap(kpi, end),
             },
-            "test_set": TEST_NOT_SCORED,
-            "main_caveat": "; ".join([*spread, TEST_NOT_SCORED]),
+            "test_set": test_set,
+            "main_caveat": "; ".join([*spread, test_set]),
         },
         "vocabulary": VOCABULARY,
         "constraints": {
@@ -180,7 +192,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             if cause["status"] == "paused"
         ],
         "not_checked": [
-            "the test set: " + TEST_NOT_SCORED,
+            "the test set: " + test_set,
             "near copies and the same person across the tuning set and the data pool: not measured",
             *([f"the run-to-run spread: {ONE_RUN}"] if rounds else []),
             "whether the gain holds on live traffic",

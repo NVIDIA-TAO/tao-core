@@ -126,7 +126,7 @@ workflow; the `loop`: its steps, rounds, teachers and each teacher's loop time; 
 targets, deployment, datasets, budget; the GPU the plan runs on (`gpu`: its `type` and the workers
 that have it); the `methods`, each one's `name` and `source` and, for one
 using Astra, its configured `vlm` (`model`, `base_url` and `source`); the `model_preset` with
-its `description` from `model`; every `model_config` value by its path), and **every value from `defaults_applied`**, so the user can correct them. Or,
+its `description` from `model`; every `model_config` value by its path; every `warnings` entry), and **every value from `defaults_applied`**, so the user can correct them. Or,
 with nothing proposed, report the missing user facts or the operator setup required.
 
 ## Errors

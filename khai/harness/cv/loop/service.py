@@ -1841,6 +1841,12 @@ class CvService:
         by the latest judged stage), the budget, every attempt's Data Gear rounds, the model card."""
         stages = self._store.stages(plan.plan_id)
         attempts = self._store.attempts(plan.plan_id)
+        skipped = {
+            role
+            for stage in stages
+            for role in (((stage.outcome or {}).get("signals") or {}).get("skipped_datasets") or {})
+        }
+        data = run_record.data_of(plan.spec["source_task"]["data"], skipped)
         kpi = targets(plan.spec["gears"])[ACCURACY]
         judged = (card or {}).get("targets", {}).get(ACCURACY)
         if judged is None:
@@ -1852,7 +1858,7 @@ class CvService:
             "resumable": self._resumable(plan),
             "reason": plan.reason,
             "generated_at": _timestamp(self._ports.clock()),
-            "data": plan.spec["source_task"]["data"],
+            "data": data,
             "kpi": {
                 **kpi,
                 "value": judged.get("value"),

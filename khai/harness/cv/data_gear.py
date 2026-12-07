@@ -233,6 +233,7 @@ class DataGearSessions(GearSessions):
                 record.get("gpu_by_step"),
                 record.get("execution_by_step"),
             ),
+            "skipped_datasets": dict(spec.get("skipped_datasets") or {}),
             "report": f"{summary['stop_reason']}: {summary['stop_cause']}",
             "artifacts": {
                 **{
@@ -260,7 +261,9 @@ class DataGearSessions(GearSessions):
         host = context.host(job["binding"])
         workflow = resolve_workflow(job["workflow"], context.workflows)
         read = {role: data for role, data in job["data"].items() if _staged_role(workflow, role, data)}
-        staging, datasets, snapshots = self.staged({**job, "data": read}, bound, providers, control)
+        staging, datasets, snapshots, skipped = self.staged(
+            {**job, "data": read}, bound, providers, control
+        )
         goal = objective(context, {"task": [host.binding.profile], "kpi": job["kpi"]}, [host])
         experiment = {
             "binding": host.id,
@@ -296,6 +299,7 @@ class DataGearSessions(GearSessions):
             "binding": host.id,
             "checkpoint": job["checkpoint"],
             "datasets": datasets,
+            **({"skipped_datasets": skipped} if skipped else {}),
             "kpi": job["kpi"],
             "gear": Gear.DATA_GEAR.value,
             "budget": job["budget"],

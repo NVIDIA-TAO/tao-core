@@ -9,7 +9,7 @@ from typing import Any
 
 from khai.core.cv.defaults import method_params
 from khai.core.cv.request import normalize
-from khai.core.cv.vocab import ErrorCode, Role
+from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import KhaiError
 from khai.core.validation import validate_json
 from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
@@ -46,7 +46,7 @@ def validate_request(request: Mapping[str, Any], context: CvContext) -> dict[str
             "request": request,
         }
     issues = []
-    missing = set(workflow.dataset_roles) - set(request["data"]) - {Role.BENCHMARK}
+    missing = set(workflow.required_roles) - set(request["data"])
     if missing:
         issues.append(
             {
@@ -54,6 +54,18 @@ def validate_request(request: Mapping[str, Any], context: CvContext) -> dict[str
                 "message": f"Workflow {workflow.id} requires {sorted(missing)}",
             }
         )
+    for role, dataset in request["data"].items():
+        if (
+            isinstance(dataset, Mapping)
+            and dataset.get("if_present")
+            and role not in workflow.optional_roles
+        ):
+            issues.append(
+                {
+                    "code": ErrorCode.SCHEMA,
+                    "message": f"data.{role}: if_present is only allowed for an optional role",
+                }
+            )
     issues += workflow.settings_issues(request[workflow.id], [workflow.id])
     issues += _task_profile_issues(request, context.tasks)
     issues += _direction_issues(request, given_directions)

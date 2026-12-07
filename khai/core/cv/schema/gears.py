@@ -86,6 +86,8 @@ class DataGearResult(Document):
     metrics: dict[str, float]
     checkpoint: Text
     rounds: list[Object] = []  # the session's history, one entry per round
+    # the ``if_present`` roles the session left out because their location was not there
+    skipped_datasets: dict[Text, Text] = {}
     report: Optional[Text] = None
     # what the session made besides the checkpoint, by name -> location: the last training's files
     # (``training/<file>``: its log and state), the gap report (``gap_report``) and, for a workflow that

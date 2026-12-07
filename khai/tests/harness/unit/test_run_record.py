@@ -337,3 +337,28 @@ def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_
     }
     (round_,) = record["iterations"].values()
     assert round_["how"] == "trained on the user's training set"  # not a search of the data pool
+
+
+def test_a_run_given_no_benchmark_says_the_test_set_was_not_given():
+    plan = _plan([_round(1, [], 0.6, 0.62)])
+    plan["data"] = {role: location for role, location in DATA.items() if role != "benchmark"}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    assert record["header"]["test_set"] == run_record.TEST_NOT_GIVEN
+    assert record["header"]["main_caveat"].endswith(run_record.TEST_NOT_GIVEN)
+    assert "the test set: " + run_record.TEST_NOT_GIVEN in record["not_checked"]
+
+
+def test_a_skipped_if_present_benchmark_reads_as_not_given():
+    data = {
+        **DATA,
+        "benchmark": {"uri": "s3://root/benchmark", "if_present": True},
+    }
+    effective = run_record.data_of(data, {"benchmark"})
+    assert "benchmark" not in effective
+    record = run_record.build({**_plan([]), "data": effective}, run_record.FINAL)
+    assert record["header"]["test_set"] == run_record.TEST_NOT_GIVEN
+    # A benchmark that was not skipped stays given even when if_present was set.
+    kept = run_record.data_of(data, set())
+    assert "benchmark" in kept
