@@ -363,10 +363,11 @@ def test_site_defaults_fill_what_the_task_leaves_out_and_report_it(harness):
 
     assert draft["task"]["task"] == ["segmentation.semantic.v1"]
     assert draft["task"]["data"]["mining_pool"] == {"uri": "s3://data/mining_pool"}
-    assert draft["task"]["budget"] == {"gpu_hours": 4}
+    assert draft["task"]["budget"] == {"gpu_hours": 4, "wall_clock_s": 360000}  # planner.budget's runtime
     applied = draft["defaults_applied"]
     assert 'task = "segmentation.semantic.v1" (the task of teacher-a)' in applied
     assert 'budget = {"gpu_hours": 4} (default)' in applied
+    assert "budget.wall_clock_s = 360000 (planner.budget)" in applied
     assert any(line.startswith("kpi = ") and "default for" in line for line in applied)
     assert any(line.startswith("deployment = ") for line in applied)
 

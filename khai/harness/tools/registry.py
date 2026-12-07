@@ -47,8 +47,11 @@ class ToolContext:
     ``checkpoint`` persists original private progress before external effects, and
     ``last_checkpoint`` lets failure handling preserve pending calls without inventing results.
     ``user_prompts`` are the conversation's user prompts up to this turn's, oldest first
-    (``{"message_id", "text"}``): a plan the turn creates keeps those since the conversation's plan
-    before it in its record (``plan.json``).
+    (``{"message_id", "text"}``; a sub-agent's run sees its turn's): a plan the turn creates keeps those
+    since the conversation's plan before it in its record (``plan.json``), and a proposal or plan
+    command the turn makes names the last, this turn's, as the request it came from. ``handoff`` is the
+    task a sub-agent's run was handed (its ``to_input()``: the CV agent's ``instruction`` and
+    ``intent``), None in the gateway agent's own turn.
     """
 
     owner: str
@@ -64,6 +67,7 @@ class ToolContext:
     # Tool-supplied facts for the public reply, shared across handoffs within this turn.
     reply_notices: dict[str, str] = field(default_factory=dict)
     user_prompts: tuple[Mapping[str, str], ...] = ()
+    handoff: Mapping[str, Any] | None = None
 
 
 class ToolHandler(Protocol):

@@ -26,6 +26,8 @@ from khai.harness.cv.task import PlanCompiler
 GAP_ANALYSIS = {"evaluate": True, "analyze": True}
 TRAINING = {"train": "training"}
 TRAINING_DATA = {role: f"s3://data/{role}" for role in ("proxy", "training", "benchmark")}
+# A recorded gap report (the Mask Grounding DINO analyzer's): nine failure groups of three kinds
+GAP_REPORT = Path(__file__).resolve().parents[2] / "system" / "cv" / "fixtures" / "referring_analysis.json"
 
 
 def training_only(**changes):
@@ -184,7 +186,10 @@ def test_a_plan_that_keeps_the_better_checkpoint_still_needs_a_kpi_target(harnes
 
 @pytest.mark.parametrize(
     "budget, filled",
-    [(None, 'budget = {"gpu_hours": 200}'), ({"wall_clock_s": 600}, "budget.gpu_hours = 200")],
+    [
+        (None, 'budget = {"gpu_hours": 200, "wall_clock_s": 360000}'),
+        ({"wall_clock_s": 600}, "budget.gpu_hours = 200"),
+    ],
 )
 def test_a_plan_without_gpu_hours_gets_the_planners_default_budget(harness, budget, filled):
     request = without_target(GAP_ANALYSIS, data={"proxy": "s3://data/proxy"})
@@ -449,6 +454,57 @@ def test_a_gap_analysis_only_plan_delivers_its_report_and_no_model(tmp_path):
     record = json.loads(Path(finished["delivery"]["record"]).read_text())
     headline = record["header"]["headline"]
     assert (headline["end_is"], headline["start"]) == ("start", headline["end"])
+
+
+def test_a_gap_analysis_only_plans_report_says_what_its_evaluation_and_gap_analysis_found(tmp_path):
+    """The run record's ``outcome``: what the evaluation scored and a summary of the delivered gap report
+    (a recorded analyzer result, where the stage's gap report artifact points); the model card has no
+    candidate to compare with the baseline."""
+    harness = Harness(tmp_path)
+    plan_id = harness.create(without_target(GAP_ANALYSIS))
+    status = harness.reconcile_until_decision(plan_id)
+    running = json.loads((tmp_path / "work" / plan_id / "delivery" / "report.json").read_text())
+    analysis = tmp_path / "work" / plan_id / "attempt-1" / "data" / "mine" / "gap_report.json"
+    analysis.parent.mkdir(parents=True, exist_ok=True)
+    analysis.write_text(GAP_REPORT.read_text())
+
+    finished = harness.service.finish(
+        "finish-1", plan_id, {"kind": "completed", "judgment": judgment(status), "reason": "done"}
+    )
+
+    assert running["header"]["record_state"] == "running" and running["outcome"]["gap_analysis"] is None
+    record = json.loads(Path(finished["delivery"]["record"]).read_text())
+    outcome, end = record["outcome"], record["header"]["headline"]["end"]
+    workflow = compose(GAP_ANALYSIS)
+    assert outcome["workflow"] == {
+        "id": workflow["id"],
+        "title": workflow["title"],
+        "steps": ["evaluate", "analyze"],
+    }
+    evaluation = outcome["evaluation"]
+    kpi = evaluation["kpi"]
+    assert (evaluation["checkpoint"], kpi["value"], kpi["met"]) == ("start", end, None)
+    assert evaluation["metrics"] == {"miou": end}  # what the stage's KPI step measured
+    gap = outcome["gap_analysis"]
+    assert (gap["file"], gap["analyzed"], gap["failed"]) == ("gap_report.json", 5, 3)
+    assert gap["failure_groups"] == 9
+    assert outcome["mining"] is None
+    report = Path(finished["delivery"]["report"]).read_text()
+    assert f"miou {end:.3f}, no target given." in report
+    assert "5 tuning-set samples analysed; 3 have at least one failure (60%)." in report
+    assert "| 1 | referring.false_presence | the whole kind | 1 of 2 (50%) | 0.200 | [10, 1, 0] |" in report
+    card = json.loads(Path(finished["delivery"]["model_card"]).read_text())
+    assert card["kpi_change"] == {
+        "metric": "miou",
+        "data_role": "tuning",
+        "baseline": end,  # the start checkpoint's score: nothing was trained
+        "candidate": None,
+        "absolute_change": None,
+        "relative_change": None,
+    }
+    # what the plan supervisor's final report quotes
+    assert finished["delivery"]["outcome"] == outcome
+    assert finished["delivery"]["kpi_change"] == card["kpi_change"]
 
 
 def test_a_gap_analysis_only_plan_without_a_kpi_target_ends_completed_with_its_record(tmp_path):

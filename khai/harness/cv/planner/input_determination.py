@@ -47,7 +47,8 @@ class RequestInputDetermination:
 
 
 def _filled(given: Any, completed: Any, path: str = "") -> list[tuple[str, Any]]:
-    """``(path, value)`` of every value ``completed`` has and ``given`` lacks. A value given in a
+    """``(path, value)`` of every value ``completed`` has and ``given`` lacks, but an empty block
+    (``{}``: no methods chosen, no workflow settings), which fills in nothing. A value given in a
     shorthand form (a location string for ``{uri: ...}``, ``model.id`` for ``model.candidates``) is
     the user's, so nothing under it is.
     """
@@ -68,7 +69,8 @@ def _filled(given: Any, completed: Any, path: str = "") -> list[tuple[str, Any]]
     for key, value in completed.items():
         where = f"{path}.{key}" if path else str(key)
         if key not in given:
-            filled.append((where, value))
+            if value != {}:
+                filled.append((where, value))
         else:
             filled += _filled(given[key], value, where)
     return filled

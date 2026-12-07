@@ -214,9 +214,15 @@ the worker never holds S3 credentials).
    to the site, as resolved when you approved it: each CV method of the first teacher with every
    param (the gap analysis' VLM model, base URL and key variable, never the key), the teacher's
    whole configuration, the gateway's model endpoints (`llm_endpoint`, `vlm_endpoint`) and the CV
-   defaults. The plan's revisions for
+   defaults, and its request trace (`request_trace`). The plan's revisions for
    later teachers are not added to it, and each gear Job's `job.json` still records what that Job
    ran with (`<KHAI_WORK_DIR>/gears/compute/jobs/<plan id>.*/job.json`).
+   The request trace links the plan to the chat requests it came from. Each request is named by the
+   id the chat response gives its turn (`request:<id>`). The trace holds the confirmed TaskSpec,
+   your prompts, the request whose turn proposed the plan, the intent Intake wrote for the CV agent,
+   the TaskSpec the CV agent wrote from it, and the request that approved the plan (for a replan,
+   the change commands and their requests). It is also written to the plan's delivery folder as
+   `request_trace.json`. The plan itself names those request ids (its `trace`, shown by `status`).
 3. The executor starts the Data Gear stage: a gear session checks the worker (registry login, GPUs,
    disk space, how it gets the files), opens the gear containers, downloads the model files, stages
    the data and runs the Jobs of the plan's workflow on the worker (the DEFT loop unless the request
@@ -242,9 +248,9 @@ target unless it keeps the better checkpoint.
 | Kind | Sample request | Delivers |
 |---|---|---|
 | DEFT (default) | "Fine-tune the siglip2-pas model for PAS person re-identification on `<data>/` (proxy/ validation, mining_pool/ mining, benchmark/ held out). DEFT 2 rounds, 1 epoch per round. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | The best model, its run record, and the deployment when one was asked for |
-| Gap analysis only | "Run a gap analysis only of the siglip2-pas model on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy and analyze its failures. No training, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | `gap_report.json`, the run record and a model card with `"file": null` (no model file) |
+| Gap analysis only | "Run a gap analysis only of the siglip2-pas model on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy and analyze its failures. No training, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | `gap_report.json`, the run record (its Outcome section summarizes what the evaluation scored and what the gap analysis found) and a model card with `"file": null` (no model file) |
 | Training only | "Train the siglip2-pas model on the training set `<data>/mining_pool/`, validating on `<data>/proxy/`. Training only: 1 epoch, batch size 4, then evaluate the trained checkpoint on proxy, and keep the trained checkpoint as it is. No gap analysis, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | The trained model, `training/training.json` (the trainer's per-epoch log) and `training/resume.ckpt` (its resume state), and the run record |
-| Mining only | "Mine the pool `<data>/mining_pool/` for samples near the siglip2-pas model's failures on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy, analyze its failures and mine near them. No training, no deployment. Budget 5 GPU-hours. Propose the plan." Name failure kinds ("only for ...") to mine for those alone. | `gap_report.json`, `mined_samples.jsonl` (the mined pool rows), `mined_selection.json` (their ids, and per failure kind the failures they were mined for), the run record (its first screen says how many were mined) and a model card with `"file": null` |
+| Mining only | "Mine the pool `<data>/mining_pool/` for samples near the siglip2-pas model's failures on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy, analyze its failures and mine near them. No training, no deployment. Budget 5 GPU-hours. Propose the plan." Name failure kinds ("only for ...") to mine for those alone. | `gap_report.json`, `mined_samples.jsonl` (the mined pool rows), `mined_selection.json` (their ids, and per failure kind the failures they were mined for), the run record (its first screen says how many were mined, and its Outcome section summarizes the evaluation, the gap analysis and the mining) and a model card with `"file": null` |
 
 A gap analysis only, training only or mining only plan ends `completed` once its steps have run; it
 does not stop early at the KPI. A mining only plan also ends `completed`, with nothing mined, when the
@@ -261,7 +267,32 @@ resume, so the user fixes what the error names and asks for a new plan. A KPI ta
   model_card.json           "file": "siglip2-pas.model",
                             "files": {"training/resume.ckpt": ..., "training/training.json": ...}
   report.json, report.md    why it stopped: completed (stop when the workflow's steps have run)
+  request_trace.json        the confirmed TaskSpec and the chat requests and intent it came from
 ```
+
+Every run record gives the KPI on the tuning set at the start checkpoint (the baseline) and for the
+delivered model, with the absolute and relative change between them (0.70 to 0.77 is +0.07, +10%); the
+model card repeats them as `kpi_change`. A plan that trains nothing has no candidate, so it gives no
+change. The report of a gap analysis only, training only or mining only plan also has an Outcome
+section: what its evaluation scored, what its gap analysis found (samples analysed and failed, the
+failure groups per kind and the top-ranked groups) and what it mined. The plan supervisor's final
+message in the chat quotes the change and the outcome.
+
+### Ask about past plans
+
+Ask about the plans KHAI ran, in any conversation, in plain words: for example "compare the mAP of
+the plans of the last two days" or "which gap analysis method gives the best results". Intake hands
+the question to the Feedback agent. It searches the plan index with one read-only SQL query:
+`<KHAI_WORK_DIR>/state/loop.plan-index.sqlite`, one row per plan with its configuration (teacher,
+GPU type, gap analysis and mining methods, training settings, datasets), status, results (KPI
+baseline and value with the change, target met, rounds, root causes) and the paths of its files. A
+model then writes an observation of each plan it found from the plan's `plan.json`, `report.json`
+and model card, and the agent answers from the rows and the observations. Each row and each
+observation says whether the plan was a full DEFT loop or a single workflow (mining, an evaluation or
+a gap analysis on its own), and the agent compares results only within one kind. The index is derived
+from the plans: it is brought up to date before each search. Each row keeps the plan's whole
+configuration as one JSON document (JSONB on SQLite 3.45+), so any setting can be searched; the
+settings searched often are columns generated from it, and adding one needs no migration.
 
 The component maps go further: [apps](docs/apps/components.md), [harness](docs/harness/components.md),
 [integrations](docs/integrations/components.md), and the

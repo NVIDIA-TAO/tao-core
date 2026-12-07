@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The KHAI Feedback agent, which explains a failure or a plan's history from its evidence.
+"""The KHAI Feedback agent, which explains a failure or a plan's history from its evidence, and finds,
+compares and summarizes past plans.
 
 The Feedback agent never talks to the user and runs only inside Intake's turns. Each run gets one
 structured task, a ``FeedbackTask``, handed over by Intake through the ``feedback_agent`` tool: the
@@ -11,7 +12,10 @@ the failure (the CV agent's, when it could not propose), each when there is one.
 It gathers the evidence with the read-only khai-cv tools of ``FEEDBACK_ROLE`` (``diagnose``: the
 conversation's refused calls, or one plan attempt's stages, steps, gear sessions and Jobs;
 ``plan_history``, ``read_file``, ``search_logs``; a plan's state, the proposal, the catalog), finds the
-cause and reports it with that evidence; Intake tells the user. Nothing it can call changes anything.
+cause and reports it with that evidence; Intake tells the user. For a question about past plans (of
+every conversation on the gateway), it finds them with ``plan_search`` (a query over the plan index,
+``cv/loop/plan_index.py``), has each observed with ``plan_observations`` (``agents/plan_observations.py``)
+and compares them from those results. Nothing it can call changes anything.
 """
 
 from collections.abc import Mapping
@@ -30,6 +34,7 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_instructions,
     khai_cv_tool_refs,
 )
+from khai.harness.agents.plan_observations import PLAN_OBSERVATIONS_TOOL
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
 from khai.harness.tools.registry import BoundTool, ToolEffect
@@ -41,8 +46,8 @@ FEEDBACK_TOOL = ToolRef(name=FEEDBACK_TOOL_NAME, version="1")
 
 FEEDBACK_AGENT_RULES = """\
 You are the KHAI Feedback agent. You explain what went wrong, or what happened to a plan, from its
-evidence, with the read-only khai-cv tools, following your instructions below. You never create,
-change or stop anything.
+evidence, and you find, compare and summarize past plans and their results, with read-only tools,
+following your instructions below. You never create, change or stop anything.
 
 You are woken with a JSON task: the user's `question` (in Intake's words), the `plan_id` it is
 about and the `report` Intake got about the failure, when there are, and your `earlier_reports`.
@@ -59,9 +64,15 @@ Hand a question about an unexplained failure or a plan's history to the Feedback
 `plan_id` when it is about one plan, and the `report` you got about the failure, as you got it
 (for example the CV agent's report that it could not propose), when there is one.
 
-The Feedback agent reads the evidence (the gateway log, the plan store, the gear sessions' records,
-the Jobs' files) and changes nothing. It returns its `report`: what failed and when, why and whose
-cause it is (the request, the site or KHAI), the evidence, and what the user can do.
+Hand it a question about past plans the same way: finding, comparing or summarizing plans and their
+results, of any conversation (for example "compare the mAP of the plans of the last two days" or
+"which gap analysis method gives the best results"). Put in the `question` what to compare, over
+which plans or time, and which results.
+
+The Feedback agent reads the evidence (the gateway log, the plan store, the plan index, the gear
+sessions' records, the Jobs' files) and changes nothing. It returns its `report`: for a failure,
+what failed and when, why and whose cause it is (the request, the site or KHAI), the evidence, and
+what the user can do; for past plans, the answer with the plans and numbers it is based on.
 """
 
 DELEGATE_SCHEMA = {
@@ -72,8 +83,8 @@ DELEGATE_SCHEMA = {
         "question": {
             **TEXT_SCHEMA,
             "description": (
-                "What the user wants explained, in your words: what failed or which plan's history, "
-                "and what they asked about it."
+                "What the user wants explained or compared, in your words: what failed, which plan's "
+                "history, or which past plans to find and compare on which results, and what they asked."
             ),
         },
         "plan_id": {**TEXT_SCHEMA, "description": "The plan the question is about, when it is about one."},
@@ -120,7 +131,8 @@ def feedback_agent_definition(
     model: AgentModelConfig, limits: ExecutionLimits, retrieval: RetrievalPolicy | None = None
 ) -> AgentDefinition:
     """The Feedback agent: its rules, then the khai.cv tool rules and its agent instructions
-    (``instructions/feedback.md``); the Feedback-role khai.cv tools, which only read."""
+    (``instructions/feedback.md``); the Feedback-role khai.cv tools and ``plan_observations``, which
+    only read."""
     return AgentDefinition(
         ref=FEEDBACK_AGENT,
         task_name=FEEDBACK_TASK_NAME,
@@ -128,7 +140,7 @@ def feedback_agent_definition(
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=khai_cv_tool_refs(FEEDBACK_ROLE),
+        allowed_tools=(*khai_cv_tool_refs(FEEDBACK_ROLE), PLAN_OBSERVATIONS_TOOL),
         input_schema=TASK_SCHEMA,
         retrieval=retrieval,
     )
@@ -142,9 +154,10 @@ def feedback_agent_binding(agent: SubAgent) -> BoundTool:
         name=FEEDBACK_TOOL.name,
         version=FEEDBACK_TOOL.version,
         description=(
-            "Ask the KHAI Feedback agent why something failed or what happened to a plan. It reads "
-            "the evidence (the gateway log, the plan store, gear sessions, Jobs) and reports the "
-            "cause with that evidence."
+            "Ask the KHAI Feedback agent why something failed, what happened to a plan, or to find "
+            "and compare past plans and their results. It reads the evidence (the gateway log, the "
+            "plan store and index, gear sessions, Jobs) and reports the cause, or the comparison, "
+            "with that evidence."
         ),
         input_schema=DELEGATE_SCHEMA,
     )

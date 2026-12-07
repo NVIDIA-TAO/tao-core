@@ -23,9 +23,12 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
     the one candidate, ``max_candidates`` 1, its ``config`` kept); ``kpi`` in the objectives form with
     each objective's ``task``; a predefined ``workflow`` named by its id (not an alias) and its settings
     block named after that id (``{}`` when omitted; a custom workflow's block keeps its config's id;
-    ``workflow_id`` names it). The canonical form is itself a valid request, so normalizing it again
-    changes nothing. ``max_candidates`` and ``orientation`` stay unset unless given, so the planner's
-    defaults apply; a ``null`` model, KPI or deployment counts as omitted.
+    ``workflow_id`` names it); ``methods``, ``decisions`` and ``target`` always given (``methods`` ``{}``
+    when the request chooses none: every module runs its default method), so requests that leave them
+    out and requests that spell out their defaults have the same fields. The canonical form is itself a
+    valid request, so normalizing it again changes nothing. ``max_candidates`` and ``orientation`` stay
+    unset unless given, so the planner's defaults apply; a ``null`` model, KPI or deployment counts as
+    omitted.
     ``defaults`` are the caller's loaded khai.op defaults (the shipped ones when omitted). Raises
     ``ValueError`` naming the first invalid field.
     """
@@ -46,6 +49,7 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
         value["kpi"] = _canonical_kpi(value["kpi"], value["task"][0])
     if value.get("deployment") is None:
         value.pop("deployment", None)
+    value.setdefault("methods", {})
     value.setdefault("decisions", {"answerer": Answerer.AGENT.value})
     value.setdefault("target", {"kind": TargetKind.LOCAL.value})
     return value
