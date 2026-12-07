@@ -206,6 +206,7 @@ class RoundAnalysisStepsTests(unittest.TestCase):
             binding=SimpleNamespace(model="siglip2-pas", spec=spec),
             defaults=load({"methods": methods}), slots=slots,
             trained=[], dataset=lambda role: {"role": role},
+            datasets={role: {"role": role} for role in ("proxy", "mining_pool", "benchmark")},
             add=lambda step, call, stops=(): added.__setitem__(step, call),
             give=lambda slot, step: given.__setitem__(slot, step))
         return plan, added, given

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from khai.harness.cv.model_gear import ModelGearSession
 from khai.harness.cv.model_gear import run_job as run_model_gear_job
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import StageInputs, location
+from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.task import COMPILER_VERSION, PlanCompiler, PlanHeader
 
 HEADER = PlanHeader(plan_id="plan-1", compiled_at="2026-10-22T00:00:00Z")
@@ -679,3 +681,104 @@ def test_a_default_model_block_never_merges_into_the_one_the_task_gives(harness)
 
     assert draft["task"]["model"] == {"candidates": [TEACHER_B], "max_candidates": 1}
     assert not any(line.startswith("model") for line in draft["defaults_applied"])
+
+
+# --- the optional benchmark (the workflow declares it; the draft warns when none is given)
+
+
+def _without_benchmark(task_value: dict) -> dict:
+    """``task_value`` with only the required DEFT roles staged."""
+    return {
+        **task_value,
+        "data": {"proxy": "s3://data/proxy", "mining_pool": "s3://data/mining_pool"},
+    }
+
+
+def test_a_deft_task_without_a_benchmark_is_valid_and_the_draft_warns(harness):
+    draft = PlanCompiler(harness.context).draft(_without_benchmark(task()))
+
+    assert draft["summary"]["warnings"] == [
+        {
+            "code": "no_benchmark",
+            "message": (
+                "No benchmark (held-out test set) given: the plan is judged on the proxy "
+                "(validation) set only, and no samples are kept apart as a test set. Give a "
+                "benchmark location to add one, or approve to run without it."
+            ),
+        }
+    ]
+    assert draft["summary"]["datasets"] == {
+        "proxy": "s3://data/proxy",
+        "mining_pool": "s3://data/mining_pool",
+    }
+
+
+def test_a_benchmark_given_if_present_warns_that_it_is_conditional(harness):
+    value = task()
+    value["data"]["benchmark"] = {"uri": "s3://root/benchmark", "if_present": True}
+
+    draft = PlanCompiler(harness.context).draft(value)
+
+    assert draft["summary"]["warnings"] == [
+        {
+            "code": "benchmark_if_present",
+            "message": (
+                "The benchmark is taken from s3://root/benchmark if that folder exists when the "
+                "plan starts; without it the plan is judged on the proxy (validation) set only "
+                "and no samples are kept apart as a test set."
+            ),
+        }
+    ]
+
+
+def test_if_present_on_a_required_role_is_refused(harness):
+    value = task()
+    value["data"]["proxy"] = {"uri": "s3://data/proxy", "if_present": True}
+
+    with pytest.raises(ValidationError) as error:
+        PlanCompiler(harness.context).draft(value)
+
+    assert any("if_present" in issue for issue in _issues(error)), _issues(error)
+
+
+def test_the_draft_warns_only_when_a_step_reads_a_benchmark_the_task_lacks(harness):
+    compiler = PlanCompiler(harness.context)
+
+    assert "warnings" not in compiler.draft(task())["summary"]  # the benchmark is given
+    # Mining only and evaluation read no benchmark role, so they raise no warning without one.
+    mining = _without_benchmark(
+        task(workflow={"intent": {"mine": True}}, kpi={"objectives": [{"metric": "miou"}]})
+    )
+    del mining["deployment"]
+    assert "warnings" not in compiler.draft(mining)["summary"]
+    evaluate = _without_benchmark(task(workflow="evaluate", kpi={"objectives": [{"metric": "miou"}]}))
+    del evaluate["deployment"]
+    del evaluate["data"]["mining_pool"]
+    assert "warnings" not in compiler.draft(evaluate)["summary"]
+
+
+def test_a_deft_task_still_requires_the_mining_pool(harness):
+    with pytest.raises(ValidationError) as error:
+        PlanCompiler(harness.context).draft(
+            task(data={"proxy": "s3://data/proxy", "benchmark": "s3://data/benchmark"})
+        )
+
+    assert any("mining_pool" in issue for issue in _issues(error)), _issues(error)
+
+
+def test_a_custom_workflow_reading_benchmark_must_give_or_declare_it(harness):
+    """A workflow whose steps read the benchmark that does not declare it optional requires one."""
+    config = deepcopy(resolve_workflow("deft_mining").config)
+    config["id"] = "custom_deft"
+    del config["optional_roles"]
+
+    with pytest.raises(ValidationError) as error:
+        PlanCompiler(harness.context).draft(_without_benchmark(task(workflow=config)))
+
+    assert any("benchmark" in issue for issue in _issues(error)), _issues(error)
+    # Declared optional, the same workflow is valid without a benchmark.
+    config["id"] = "custom_deft_optional"
+    config["optional_roles"] = ["benchmark"]
+    assert "warnings" in PlanCompiler(harness.context).draft(
+        _without_benchmark(task(workflow=config))
+    )["summary"]

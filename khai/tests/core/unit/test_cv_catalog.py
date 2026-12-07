@@ -282,7 +282,9 @@ def test_run_digest_covers_only_the_identifying_fields():
         "settings": {"iterations": 2},
         "binding": "segformer",
     }
-    assert run_digest(spec) == run_digest({**spec, "plan_id": "p1", "revision": 2, "budget": {}})
+    assert run_digest(spec) == run_digest(
+        {**spec, "plan_id": "p1", "revision": 2, "budget": {}, "skipped_datasets": {"benchmark": "s3://r/benchmark"}}
+    )
     assert run_digest(spec) != run_digest({**spec, "settings": {"iterations": 3}})
 
 

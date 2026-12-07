@@ -185,7 +185,9 @@ def mine(plan, step_id, options):
                 "checkpoint": plan.slots[Slot.CHECKPOINT],
                 "proxy": plan.dataset(options["query"]),
                 "pool": plan.dataset(options["pool"]),
-                "heldout": [plan.dataset(role) for role in options["heldout"]],
+                "heldout": [
+                    plan.dataset(role) for role in options["heldout"] if role in plan.datasets
+                ],
                 "configuration": _configuration(plan, options),
                 "exclude": list(plan.trained),
                 "report": _from_slot(plan, Slot.REPORT, "provenance", "report"),

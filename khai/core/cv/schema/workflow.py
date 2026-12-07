@@ -85,7 +85,7 @@ class Workflow(Document):
     title: Text
     description: Text
     aliases: list[str] = []
-    optional_roles: list[Role] = []  # accepted by the planner, not read by the steps
+    optional_roles: list[Role] = []  # roles the planner accepts but does not require; a step may read one only as a held-out role to exclude
     settings: Object = {}  # the request block's settings: JSON Schema properties, or {$type: <type>}
     required_settings: list[str] = []
     gate: list[Step] = []
