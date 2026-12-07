@@ -149,15 +149,22 @@ the plan ends, go to the user through Intake.
    report. Intake gives it to the user.
    - **`candidate_found`**: the model to deploy (`deploy_model`), where it was delivered (the
      `finish` result's `delivery`: the folder, the model file and its `model_card.json`), which
-     attempt and stage produced it, what it measured against every target, and the GPU hours used.
+     attempt and stage produced it, what it measured against every target, its KPI against the
+     baseline (`delivery.kpi_change`, below), and the GPU hours used.
    - **`completed`**: what the workflow made, from the `delivery` folder: the trained model and its
      training files (`training/`) for training, the gap report (`gap_report.json`) for a gap analysis,
      and for mining only, how many pool samples were mined and for which failure kinds (the model
      card's `mined`), with `mined_samples.jsonl` (the mined pool rows) and `mined_selection.json`
-     (their ids and the failures they were mined for); and what was measured. A mining-only plan that
-     stopped with nothing to mine (no failure of the routed kinds, no unused pool sample) says so.
+     (their ids and the failures they were mined for); and what was measured. Take the numbers from
+     the `finish` result's `delivery.outcome`: what the evaluation scored (`evaluation`: the KPI against
+     its target and the other metrics), what the gap analysis found (`gap_analysis`: how many samples
+     it analysed and how many have a failure, the failure kinds and the top-ranked failure groups) and
+     what was mined (`mining`: how many pool samples, with which method, for which failure kinds). A
+     mining-only plan that stopped with nothing to mine (no failure of the routed kinds, no unused pool
+     sample) says so.
    - **`exhausted`**, or **`stopped`** because a budget ran out: what each teacher measured against
-     the targets and why none fits. Then name what the user could change in the task, for example
+     the targets, the delivered model's KPI against the baseline (after `finish`:
+     `delivery.kpi_change`, below) and why none fits. Then name what the user could change in the task, for example
      a lower KPI target, more GPU hours or teachers, other data, or another deployment target or
      precision. Intake asks the user, and their answer comes back to you as a `change` plan
      command.
@@ -167,6 +174,12 @@ the plan ends, go to the user through Intake.
      `use_default` policy and distinguish those deterministic defaults from the `llm_decisions`
      answered by the LLM. Missing legacy reasons are unavailable, never inferred. Carry this
      disclosure into progress reports as well as the final explanation.
+   - **KPI against the baseline**: from `delivery.kpi_change`, never computed by you: the start
+     checkpoint's tuning-set score (`baseline`), the delivered model's (`candidate`) and the change
+     between them, absolute (`absolute_change`) and relative (`relative_change`, a fraction: 0.1 is
+     +10%), rounded only for reading, e.g. "retrieval_map 0.70 -> 0.77, +0.07 (+10%)". A null
+     `candidate` means no delivered model was scored (the plan trained nothing, or its score is
+     missing): report no change. When only the changes are null, say the baseline was not measured.
    - **Always**: the `finish` result's `delivery` folder (the best weights and `report.md`), and per
      Data Gear iteration the root causes -> actions -> metric, numbers only from `signals.rounds`.
 

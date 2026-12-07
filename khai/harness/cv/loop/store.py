@@ -30,7 +30,7 @@ from khai.harness.cv.loop.records import (
 )
 from khai.harness.cv.targets import Gear
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 _REVISIONS_TABLE = """
 CREATE TABLE plan_revisions (
@@ -45,18 +45,21 @@ CREATE TABLE agent_runs (
     revision INTEGER NOT NULL, agent TEXT NOT NULL, report TEXT NOT NULL, created_at REAL NOT NULL);
 """
 
+# ``origin`` (JSON): what the command came from (``PlanCommand.origin``).
 _COMMANDS_TABLE = """
 CREATE TABLE plan_commands (
     command_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(plan_id), kind TEXT NOT NULL,
-    text TEXT NOT NULL, created_at REAL NOT NULL, handled_at REAL, report TEXT, reported_at REAL);
+    text TEXT NOT NULL, created_at REAL NOT NULL, handled_at REAL, report TEXT, reported_at REAL,
+    origin TEXT);
 CREATE INDEX plan_commands_plan ON plan_commands(plan_id);
 """
 
-# The plan proposal waiting for the owner's approval: at most one per owner, replaced by the next.
+# The plan proposal waiting for the owner's approval: at most one per owner, replaced by the next;
+# ``origin`` (JSON): what it came from (``Proposal.origin``).
 _PROPOSALS_TABLE = """
 CREATE TABLE proposals (
     owner TEXT PRIMARY KEY, task TEXT NOT NULL, digest TEXT NOT NULL, draft TEXT NOT NULL,
-    created_at REAL NOT NULL);
+    created_at REAL NOT NULL, origin TEXT);
 """
 
 _TABLES = f"""
@@ -204,7 +207,11 @@ UPDATE stages SET progress_reported_at = 0, decision_overdue_reported_at = 0
 """
 
 # Version 9 keeps the plan proposal each owner has not approved yet.
-_FROM_V8 = _PROPOSALS_TABLE
+_FROM_V8 = """
+CREATE TABLE proposals (
+    owner TEXT PRIMARY KEY, task TEXT NOT NULL, digest TEXT NOT NULL, draft TEXT NOT NULL,
+    created_at REAL NOT NULL);
+"""
 
 # Version 10 records a failed step's error code (``error_code``): a step whose worker failed its
 # preflight check fails the plan. Earlier failed steps have none.
@@ -225,10 +232,18 @@ ALTER TABLE plans ADD COLUMN auto_resume_at REAL;
 ALTER TABLE plans ADD COLUMN auto_resumes INTEGER NOT NULL DEFAULT 0;
 """
 
+# Version 13 records what each proposal and plan command came from (``origin``, JSON: the user's request
+# of the turn that made it and, for a proposal, the intent Intake handed the CV agent). Earlier ones have
+# none.
+_FROM_V12 = """
+ALTER TABLE proposals ADD COLUMN origin TEXT;
+ALTER TABLE plan_commands ADD COLUMN origin TEXT;
+"""
+
 # The migration from each version to the next, from version 1.
 _MIGRATIONS = (
     _FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8, _FROM_V9, _FROM_V10,
-    _FROM_V11,
+    _FROM_V11, _FROM_V12,
 )
 
 
@@ -244,12 +259,15 @@ class StoredResponse:
 @dataclass(frozen=True)
 class Proposal:
     """A plan waiting for the owner's approval: the partial TaskSpec as proposed, the digest of its
-    completed task, and the draft shown to the user (``task-draft``'s output)."""
+    completed task, the draft shown to the user (``task-draft``'s output) and what it came from
+    (``origin``: the user's ``request`` of the turn that proposed it, ``{message_id, text}``, and the
+    ``intent`` Intake handed the CV agent; None when not known)."""
 
     task: Any
     digest: str
     draft: Mapping[str, Any]
     created_at: float
+    origin: Mapping[str, Any] | None = None
 
 
 def _dump(value: Any) -> str | None:
@@ -348,6 +366,16 @@ class LoopStore:
         rows = self._connection.execute(f"{query} ORDER BY created_at, plan_id", parameters)
         return [_plan(row) for row in rows]
 
+    def plan_heads(self) -> list[tuple[str, str, str, float | None, int | None]]:
+        """Every plan's id, status, reason, start time and latest revision, oldest first, of every owner:
+        what tells whether a copy of a plan (the plan index) is current, without reading its spec."""
+        rows = self._connection.execute(
+            "SELECT plan_id, status, reason, started_at,"
+            " (SELECT MAX(revision) FROM plan_revisions WHERE plan_revisions.plan_id = plans.plan_id)"
+            " FROM plans ORDER BY created_at, plan_id"
+        )
+        return [tuple(row) for row in rows]
+
     def active_plans(self) -> list[Plan]:
         """Plans whose loop has not ended, of every owner, oldest first."""
         ended = [status.value for status in LoopStatus if status.terminal]
@@ -427,9 +455,16 @@ class LoopStore:
 
     def add_command(self, command: PlanCommand) -> None:
         self._connection.execute(
-            "INSERT INTO plan_commands (command_id, plan_id, kind, text, created_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (command.command_id, command.plan_id, command.kind.value, command.text, command.created_at),
+            "INSERT INTO plan_commands (command_id, plan_id, kind, text, created_at, origin)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                command.command_id,
+                command.plan_id,
+                command.kind.value,
+                command.text,
+                command.created_at,
+                _dump(command.origin),
+            ),
         )
 
     def update_command(self, command: PlanCommand) -> None:
@@ -466,7 +501,7 @@ class LoopStore:
 
     def _commands(self, where: str, parameters: tuple[Any, ...]) -> list[PlanCommand]:
         rows = self._connection.execute(
-            "SELECT command_id, plan_id, kind, text, created_at, handled_at, report, reported_at"
+            "SELECT command_id, plan_id, kind, text, created_at, handled_at, report, reported_at, origin"
             f" FROM plan_commands {where} ORDER BY created_at, command_id",
             parameters,
         ).fetchall()
@@ -480,6 +515,7 @@ class LoopStore:
                 handled_at=row[5],
                 report=row[6],
                 reported_at=row[7],
+                origin=_load(row[8]),
             )
             for row in rows
         ]
@@ -627,15 +663,25 @@ class LoopStore:
     def proposal(self, owner: str) -> Proposal | None:
         """The owner's plan proposal waiting for approval, if any."""
         row = self._connection.execute(
-            "SELECT task, digest, draft, created_at FROM proposals WHERE owner = ?", (owner,)
+            "SELECT task, digest, draft, created_at, origin FROM proposals WHERE owner = ?", (owner,)
         ).fetchone()
-        return None if row is None else Proposal(_load(row[0]), row[1], _load(row[2]), row[3])
+        if row is None:
+            return None
+        return Proposal(_load(row[0]), row[1], _load(row[2]), row[3], _load(row[4]))
 
     def put_proposal(self, owner: str, proposal: Proposal) -> None:
         """Store ``proposal`` as the owner's, replacing the one before."""
         self._connection.execute(
-            "INSERT OR REPLACE INTO proposals VALUES (?, ?, ?, ?, ?)",
-            (owner, _dump(proposal.task), proposal.digest, _dump(proposal.draft), proposal.created_at),
+            "INSERT OR REPLACE INTO proposals (owner, task, digest, draft, created_at, origin)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                owner,
+                _dump(proposal.task),
+                proposal.digest,
+                _dump(proposal.draft),
+                proposal.created_at,
+                _dump(proposal.origin),
+            ),
         )
 
     def delete_proposal(self, owner: str) -> None:

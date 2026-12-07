@@ -52,7 +52,9 @@ for that profile before drafting. Use these values and the tool's nested schema 
    A value you write counts as the user's. A value you leave out, `task_draft` fills and lists in
    `defaults_applied`, so the proposal shows the user what KHAI inferred: never write a value
    the user did not give that `task_draft` can fill (the task of a named model, the metric of a
-   target given without one).
+   target given without one). Never write `decisions`, `target` or a `methods` entry the user did not
+   name: `task_draft` fills them the same way every time, so the proposed TaskSpec has the same
+   fields whatever you leave out.
 
    | Field | From the intent |
    | --- | --- |
@@ -63,7 +65,7 @@ for that profile before drafting. Use these values and the tool's nested schema 
    | `data` | Instead of `data_root`, a location per role the user gives: `{"proxy": <uri>, "mining_pool": <uri>, "benchmark": <uri>}`; the user's own training set is `"training"`. |
    | `kpi` | `{"objectives": [{"metric", "target"}]}` with the user's metric and numbers **exactly**, the metric written as its id in the catalog row's `metrics`. A target given without a metric ("a retrieval quality of at least 0.07"): `{"objectives": [{"target": <number>}]}` with no `metric`; `task_draft` fills the task's primary metric. No target given (a gap analysis, an evaluation, training that keeps the trained model): `{"objectives": [{"metric": <id>}]}` with the metric the user named, else leave `kpi` out; never write a target the user did not give. Speed or memory limits are `guards`: `{"task": "system", "metric": "latency_ms", "max": <ms>}`, `{"task": "system", "metric": "memory_mb", "max": <MB>}`. A speed in FPS is `latency_ms` max `1000 / fps`. |
    | `deployment` | `{"device", "runtime" ("trt" or "ort"), "precision" ("fp32", "fp16", "fp8", "int8")}` as given. Missing values require configured defaults; runtime alone never implies a device. |
-   | `budget` | `{"gpu_hours", "wall_clock_s"}` as given; a number of teachers is `model.max_candidates`. |
+   | `budget` | `{"gpu_hours", "wall_clock_s"}` as given: `wall_clock_s` is the maximum runtime in seconds (how long the plan may run: "10 minutes" is `600`, "2 days" is `172800`); leave out what is "default" (`task_draft` fills the configured defaults, `catalog.planning.defaults.budget`). A number of teachers is `model.max_candidates`. |
    | `gpu_type` | From the request's `GPU:` line: the GPU type the user named, in their words (`"A100"`, `"H100"`); leave it out for "default". `task_draft` checks it against the workers registered with the gateway (`catalog.planning.workers`, each with its GPUs) and, without one, fills in the first registered worker's GPU. |
    | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the selected workflow id discovered above; do not draft merely to discover this id. Training epochs per round the user gives go in the same block: `"epochs": <epochs>`. |
    | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. The deterministic v2 gap analysis and mining (lowest-AP queries and their attribute confusions, positive and contrast pairs; no VLM) always together: `{"gap_analysis": {"name": "deterministic_v2"}, "mining": {"name": "deterministic_v2", "params": {<"neighbors_per_query", "max_samples" only as given>}}}`. For Astra, omit `model`, `base_url` and `api_key_env` from `params`. Never add a method the user did not ask for. |
@@ -91,6 +93,9 @@ for that profile before drafting. Use these values and the tool's nested schema 
    - If you added an Astra provider override, remove it and draft again. If the user requires a
      different inference profile, stop and report to Intake that the operator must change the
      DEFT profile through `/model` → `deft vlm` before proposing the plan.
+   - A `budget/wall_clock_s` issue (a maximum runtime of 1 minute or less) goes back to the user:
+     never change the number. Start your report with `Needs from the user:` and ask for a maximum
+     runtime of more than 1 minute.
    - **`gpu_type_unavailable`:** no registered worker has the GPU type the user asked for. Never
      pick another GPU type yourself. Start your report with `Needs from the user:`, say that the
      GPU type is not available, and list each GPU type `details.available` names (its memory, and
@@ -126,7 +131,7 @@ workflow; the `loop`: its steps, rounds, teachers and each teacher's loop time; 
 targets, deployment, datasets, budget; the GPU the plan runs on (`gpu`: its `type` and the workers
 that have it); the `methods`, each one's `name` and `source` and, for one
 using Astra, its configured `vlm` (`model`, `base_url` and `source`); the `model_preset` with
-its `description` from `model`; every `model_config` value by its path; every `warnings` entry), and **every value from `defaults_applied`**, so the user can correct them. Or,
+its `description` from `model`; every `model_config` value by its path), **every value from `defaults_applied`**, so the user can correct them, and **every `summary.warnings` entry** (a warning does not stop the proposal: the user decides). Or,
 with nothing proposed, report the missing user facts or the operator setup required.
 
 ## Errors

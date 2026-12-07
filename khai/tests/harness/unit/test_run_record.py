@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from harness_support import judgment
+from harness_support import LATENCY_GUARD, MODEL_A, Harness, judgment, scenario, task
 
 from khai.harness.cv.loop import run_record
 from khai.harness.cv.loop.store import LoopStore
@@ -296,7 +296,7 @@ def test_a_round_recorded_before_its_jobs_run_time_was_kept_has_no_gpu_hours():
     assert record["cost"]["gpu_hours_by_round"] == {"r1": None}
     row = (
         "| r1 | all failed searches | 1,000 | 600 | 0.600 → 0.620 (+0.020 ± 0.010, 100 searches)"
-        " | n/a | yes |"
+        " | +0.020 (+3.3%) | n/a | yes |"
     )
     assert row in run_record.render(record)
 
@@ -337,6 +337,315 @@ def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_
     }
     (round_,) = record["iterations"].values()
     assert round_["how"] == "trained on the user's training set"  # not a search of the data pool
+
+
+# --- the KPI's change from the baseline (US-032)
+
+
+def test_the_kpis_change_from_the_baseline_is_given_absolute_and_relative():
+    """The spec's example: a baseline of 0.70 and a candidate of 0.77 are +0.07, +10%."""
+    record = run_record.build(_plan([_round(1, [], 0.70, 0.77)], value=0.77), run_record.FINAL)
+
+    headline = record["header"]["headline"]
+    assert (headline["start"], headline["end"]) == (0.70, 0.77)
+    assert headline["absolute_change"] == pytest.approx(0.07)
+    assert headline["relative_change"] == pytest.approx(0.10)
+    iteration = record["iterations"]["r1"]
+    assert (iteration["absolute_change"], iteration["relative_change"]) == pytest.approx((0.07, 0.10))
+    change = run_record.kpi_change(record)
+    assert change == {
+        "metric": "retrieval_map",
+        "data_role": "tuning",
+        "baseline": 0.70,
+        "candidate": 0.77,
+        "absolute_change": pytest.approx(0.07),
+        "relative_change": pytest.approx(0.10),
+    }
+    report = run_record.render(record)
+    assert "- **Change from the baseline:** +0.070 (+10.0%)" in report
+    assert "| 0.700 → 0.770 (+0.070 ± 0.010, 100 searches) | +0.070 (+10.0%) |" in report
+    assert {"absolute_change", "relative_change", "change", "gain_over_failed"} <= set(record["vocabulary"])
+
+
+def test_a_change_from_a_baseline_of_zero_has_no_relative_change():
+    record = run_record.build(_plan([_round(1, [], 0.0, 0.62)]), run_record.FINAL)
+
+    headline = record["header"]["headline"]
+    assert (headline["absolute_change"], headline["relative_change"]) == (pytest.approx(0.62), None)
+    assert "- **Change from the baseline:** +0.620 (relative change n/a: the earlier score is 0)" in (
+        run_record.render(record)
+    )
+
+
+def test_a_change_needs_both_scores():
+    trained_only = _round(1, [], 0.0, 0.795, kept=None)
+    trained_only["effect"]["metric_before"] = {}  # the start checkpoint is not scored
+    plan = {**_plan([trained_only], status="completed", value=0.795), "unjudged": True}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    headline = record["header"]["headline"]
+    assert headline["start"] is None and headline["absolute_change"] is None
+    assert run_record.kpi_change(record)["candidate"] == 0.795  # a trained candidate, with no baseline
+    assert "Change from the baseline" not in run_record.render(record)
+
+
+def test_a_plan_that_trains_nothing_has_no_candidate_to_compare_with_the_baseline():
+    plan = {**_plan([], status="completed", value=0.78), "unjudged": True, "trains": False}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    headline = record["header"]["headline"]
+    assert (headline["start"], headline["end"]) == (0.78, 0.78)  # the start checkpoint's own score
+    assert (headline["absolute_change"], headline["relative_change"]) == (None, None)
+    assert run_record.kpi_change(record) == {
+        "metric": "retrieval_map",
+        "data_role": "tuning",
+        "baseline": 0.78,
+        "candidate": None,
+        "absolute_change": None,
+        "relative_change": None,
+    }
+    assert "Change from the baseline" not in run_record.render(record)
+
+
+def test_a_mining_only_round_trains_nothing_so_the_start_checkpoint_is_what_was_scored():
+    mined = _round(1, [], 0.60, 0.60, kept=None)
+    mined["effect"]["metric_after"], mined["effect"]["map_change"] = {}, None
+    plan = {**_plan([mined], status="completed", value=0.60), "unjudged": True, "trains": False}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    assert record["header"]["headline"]["end_is"] == run_record.START
+    assert record["final"]["checkpoints"]["selection_rule"] == run_record.NOTHING_TRAINED_RULE
+    assert record["iterations"]["r1"]["how"] == "searched the data pool"  # not "trained on ..."
+    assert record["header"]["main_caveat"] == run_record.TEST_NOT_SCORED  # no training run to repeat
+    assert not any("run-to-run" in item for item in record["not_checked"])
+
+
+# --- the outcome of a plan that runs one workflow
+
+GAP_REPORT = Path(__file__).resolve().parents[2] / "system" / "cv" / "fixtures" / "referring_analysis.json"
+GAP_ANALYSIS = {"id": "user_gap", "title": "Gap analysis (composed)", "steps": ["evaluate", "analyze"]}
+MINING = {"id": "user_mine", "title": "Gap analysis and mining (composed)",
+          "steps": ["evaluate", "analyze", "route", "mine"]}
+
+
+def _single(workflow=GAP_ANALYSIS, rounds=(), metrics=None, gap_report=None, files=None, mined=None, **kpi):
+    """A completed plan that runs one workflow and trains nothing, as the loop service assembles it."""
+    plan = {**_plan(list(rounds), status="completed", value=0.6), "unjudged": True, "trains": False}
+    plan["kpi"] = {**plan["kpi"], **kpi}
+    plan["delivered"] = {
+        **plan["delivered"],
+        "file": None,
+        "sha256": None,
+        **({"files": files} if files else {}),
+        **({"mined": mined} if mined else {}),
+    }
+    plan["outcome"] = {"workflow": workflow, "metrics": metrics or {}, "gap_report": gap_report}
+    return plan
+
+
+def test_the_outcome_of_a_gap_analysis_summarizes_the_analyzers_report():
+    report = json.loads(GAP_REPORT.read_text())
+
+    record = run_record.build(
+        _single(gap_report=report, files={"gap_report": "gap_report.json"}), run_record.FINAL
+    )
+
+    gap = record["outcome"]["gap_analysis"]
+    assert (gap["analyzed"], gap["failed"], gap["failed_share"]) == (5, 3, 0.6)
+    assert (gap["file"], gap["data_role"], gap["failure_groups"]) == ("gap_report.json", "tuning", 9)
+    assert (gap["analyzer_version"], gap["model"]) == ("1.1.0", "mask-grounding-dino")
+    assert gap["analyzer"].endswith(":ReferringGapAnalyzer")
+    # each kind: three groups (the kind as a whole and two slices) over the same one sample
+    assert gap["by_kind"] == [
+        {"kind": kind, "groups": 3, "affected": 1, "at_least": False}
+        for kind in ("referring.false_absence", "referring.false_presence", "referring.low_mask_iou")
+    ]
+    assert [row["rank"] for row in gap["top"]] == [1, 2, 3, 4, 5]
+    assert gap["top"][0] == {
+        "rank": 1,
+        "kind": "referring.false_presence",
+        "group": None,
+        "affected": 1,
+        "of": 2,
+        "share": 0.5,
+        "priority": 0.2,
+        "examples": ["[10, 1, 0]"],
+    }
+    assert gap["ranking"].startswith("affected-hardness") and len(gap["limitations"]) == 3
+    report_md = run_record.render(record)
+    assert "## Outcome\n\nThe plan ran Gap analysis (composed): evaluate → analyze." in report_md
+    assert (
+        "5 tuning-set samples analysed; 3 have at least one failure (60%). ReferringGapAnalyzer 1.1.0 found "
+        "9 failure groups of 3 kinds in the predictions of mask-grounding-dino; groups can overlap."
+    ) in report_md
+    assert "| referring.false_absence | 3 | 1 |" in report_md
+    assert "The top 5 of 9 failure groups by the analyzer's rank (affected-hardness" in report_md
+    first = "| 1 | referring.false_presence | the whole kind | 1 of 2 (50%) | 0.200 | [10, 1, 0] |"
+    assert first in report_md
+    assert "Limitations: Observed errors do not establish a cause" in report_md
+    assert "The whole report: gap_report.json." in report_md
+
+
+def test_a_gap_analysis_counted_by_a_hardness_threshold_gives_no_failed_count():
+    report = json.loads(GAP_REPORT.read_text())
+    report["gap_report"]["threshold"] = 0.5
+
+    gap = run_record.build(_single(gap_report=report), run_record.FINAL)["outcome"]["gap_analysis"]
+
+    assert (gap["failed"], gap["failed_share"], gap["analyzed"]) == (None, None, 5)
+
+
+def test_a_group_that_lists_fewer_samples_than_it_affects_gives_a_lower_bound():
+    report = json.loads(GAP_REPORT.read_text())
+    for failure in report["failures"]:
+        if failure["kind"] == "referring.low_mask_iou":
+            failure.update(affected_count=2, affected_fraction=2 / 3)  # one of its two samples listed
+
+    record = run_record.build(_single(gap_report=report), run_record.FINAL)
+
+    rows = {row["kind"]: row for row in record["outcome"]["gap_analysis"]["by_kind"]}
+    low_iou = rows["referring.low_mask_iou"]
+    assert (low_iou["affected"], low_iou["at_least"]) == (1, True)
+    assert "| referring.low_mask_iou | 3 | ≥ 1 |" in run_record.render(record)
+
+
+def test_the_outcome_of_an_evaluation_lists_what_it_scored_with_the_kpi_first():
+    metrics = {"pixel_accuracy": 0.93, "retrieval_map": 0.6, "flag": True}
+    plan = _single(workflow={"id": "evaluate", "title": "Evaluation", "steps": ["evaluate"]}, metrics=metrics)
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    evaluation = record["outcome"]["evaluation"]
+    assert evaluation == {
+        "data_role": "tuning",
+        "checkpoint": run_record.START,
+        "kpi": {
+            "metric": "retrieval_map",
+            "value": 0.6,
+            "target": 0.9,
+            "direction": "maximize",
+            "met": False,
+        },
+        "metrics": {"pixel_accuracy": 0.93, "retrieval_map": 0.6},  # numbers only
+    }
+    assert record["outcome"]["gap_analysis"] is None and record["outcome"]["mining"] is None
+    report = run_record.render(record)
+    assert (
+        "Scored the start checkpoint of siglip2-pas, as it is, on the tuning set: retrieval_map 0.600, "
+        "short of the target ≥ 0.900 by 0.300."
+    ) in report
+    table = "| Metric | Value |\n|---|---|\n| retrieval_map (KPI) | 0.600 |\n| pixel_accuracy | 0.930 |"
+    assert table in report
+    assert "### Gap analysis" not in report and "### Mining" not in report
+
+
+def test_an_evaluation_without_a_target_says_so():
+    plan = _single(metrics={"retrieval_map": 0.6}, target=None, met=None)
+
+    report = run_record.render(run_record.build(plan, run_record.FINAL))
+
+    assert "retrieval_map 0.600, no target given." in report
+
+
+def test_the_outcome_of_mining_says_what_was_mined_how_and_where_it_is():
+    mined_round = _round(1, [], 0.60, 0.60, kept=None)
+    mined_round["effect"]["metric_after"], mined_round["effect"]["map_change"] = {}, None
+    mined_round["action"] = {
+        "method": "knn_embedding",
+        "min_similarity": 0.5,
+        "max_samples": 200,
+        "top_k": 5,
+        "seeds": 3,
+        "selected": 7,
+        "similarity": {"min": 0.52, "max": 0.91},
+    }
+    by_kind = [{"kind": "referring.low_mask_iou", "failures": 2, "query_samples": 3}]
+    mined = {
+        "count": 7,
+        "by_kind": by_kind,
+        "selection": "mined_selection.json",
+        "samples": "mined_samples.jsonl",
+    }
+
+    record = run_record.build(_single(MINING, rounds=[mined_round], mined=mined), run_record.FINAL)
+
+    assert record["outcome"]["mining"] == {
+        "mined": 7,
+        "data_role": "pool",
+        "method": "knn_embedding",
+        "policy": {"top_k": 5, "max_samples": 200, "min_similarity": 0.5},
+        "query_samples": 3,
+        "similarity": {"min": 0.52, "max": 0.91},
+        "by_kind": by_kind,
+        "files": {"samples": "mined_samples.jsonl", "selection": "mined_selection.json"},
+    }
+    report = run_record.render(record)
+    assert (
+        "7 data-pool samples mined by knn_embedding (top_k 5, max_samples 200, min_similarity 0.500), "
+        "searching from 3 failed tuning-set samples; similarity 0.520 to 0.910."
+    ) in report
+    assert "| referring.low_mask_iou | 2 | 3 |" in report
+    assert "The mined pool samples: mined_samples.jsonl." in report
+    assert "Their ids and the failures they were mined for: mined_selection.json." in report
+
+
+def test_a_final_outcome_says_when_a_step_of_the_workflow_delivered_nothing():
+    final = run_record.render(run_record.build(_single(MINING), run_record.FINAL))
+    running = run_record.render(run_record.build({**_single(MINING), "delivered": None}, run_record.RUNNING))
+
+    assert "No gap report was delivered." in final
+    assert "Nothing was mined: the plan delivered no selection." in final
+    assert "## Outcome" in running and "No gap report" not in running and "Nothing was mined" not in running
+
+
+def test_the_deft_loop_has_no_outcome_section():
+    record = run_record.build(_plan([_round(1, [], 0.60, 0.62)]), run_record.FINAL)
+
+    assert record["outcome"] is None and "## Outcome" not in run_record.render(record)
+
+
+def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tmp_path):
+    """A plan that found its candidate: its start checkpoint scored 0.70 on the tuning set and the
+    delivered model 0.77 (a Data Gear session records the round; the scripted backend does not)."""
+    scores = {"baseline": 0.70, "evaluate": 0.77}
+    models = {MODEL_A: {step: {"metrics": {"miou": value}} for step, value in scores.items()}}
+    models[MODEL_A]["latency"] = {"metrics": {"latency_ms": 20.0}}
+    harness = Harness(tmp_path, scenario(models=models))
+    kpi = {"objectives": [{"metric": "miou", "target": 0.75}], "guards": [LATENCY_GUARD]}
+    plan_id = harness.create(task(kpi=kpi))
+    status = harness.reconcile_until_decision(plan_id)
+    trained = _round(1, [], 0.70, 0.77, execution_seconds=600.0)
+    trained["effect"].update(metric_before={"miou": 0.70}, metric_after={"miou": 0.77})
+    harness.record_session(plan_id, [trained])
+    latest = judgment(status)
+    candidate = {"attempt": latest["attempt"], "stage": latest["stage"]}
+    decision = {"kind": "candidate_found", "judgment": latest, "reason": "met", "candidate": candidate}
+
+    finished = harness.service.finish("finish-1", plan_id, decision)
+
+    card = json.loads(Path(finished["delivery"]["model_card"]).read_text())
+    assert card["kpi_change"] == {
+        "metric": "miou",
+        "data_role": "tuning",
+        "baseline": 0.70,
+        "candidate": 0.77,
+        "absolute_change": pytest.approx(0.07),
+        "relative_change": pytest.approx(0.10),
+    }
+    record = json.loads(Path(finished["delivery"]["record"]).read_text())
+    headline = record["header"]["headline"]
+    assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
+    assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
+    assert record["header"]["schema_version"] == "khai.run-record.v0.3"
+    assert record["outcome"] is None  # the DEFT loop reports its rounds instead
+    report = Path(finished["delivery"]["report"]).read_text()
+    assert "- **miou on the tuning set:** 0.700 → 0.770" in report
+    assert "- **Change from the baseline:** +0.070 (+10.0%)" in report
+    # what the plan supervisor's final report quotes
+    assert (finished["delivery"]["kpi_change"], finished["delivery"]["outcome"]) == (card["kpi_change"], None)
 
 
 def test_a_run_given_no_benchmark_says_the_test_set_was_not_given():

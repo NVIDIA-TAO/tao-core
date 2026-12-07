@@ -108,6 +108,17 @@ def mask_secrets(text: str) -> str:
     return SECRET.sub(lambda match: f"{match.group(1) or ''}[redacted]", text)
 
 
+def masked_json(value: Any) -> Any:
+    """A JSON value with the secrets of each of its strings masked (``mask_secrets``)."""
+    if isinstance(value, str):
+        return mask_secrets(value)
+    if isinstance(value, Mapping):
+        return {key: masked_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [masked_json(item) for item in value]
+    return value
+
+
 def masked_tail(text: str) -> str:
     """The last non-empty lines of a Job's output joined by `` | ``, bounded, secrets masked
     (``mask_secrets``)."""
@@ -867,6 +878,7 @@ __all__ = [
     "job_id",
     "job_usage",
     "mask_secrets",
+    "masked_json",
     "masked_tail",
     "StepOperations",
     "Submission",

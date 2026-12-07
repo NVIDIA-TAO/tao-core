@@ -17,6 +17,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.cv_agent import DELEGATE_TOOL
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_TOOL
+from khai.harness.agents.plan_observations import PLAN_OBSERVATIONS_TOOL
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
@@ -236,6 +237,11 @@ def test_intake_hands_failures_to_the_feedback_agent_which_only_reads_the_eviden
     feedback = binding.handler._agent._agent.definition
     assert feedback.ref == FEEDBACK_AGENT and feedback.retrieval is None
     assert {"diagnose", "plan_history", "read_file", "search_logs"} <= {tool.name for tool in feedback.allowed_tools}
+    # past plans: the search and the observations, which only the Feedback agent has
+    assert {"plan_search", "plan_observations"} <= {tool.name for tool in feedback.allowed_tools}
+    assert not {"plan_search", "plan_observations"} & set(intake)
+    registry = agents.intake._builder.dispatcher.registry
+    assert registry.resolve(PLAN_OBSERVATIONS_TOOL).effect is ToolEffect.READ_ONLY
 
 
 def test_stage_publish_query_and_retire_use_explicit_generation_and_preserve_citations(
