@@ -66,7 +66,21 @@ class FakeDatasets:
 
     def check_disjoint(self, datasets, data_format=None):
         if self.overlap:
-            fail(ErrorCode.ROLE_OVERLAP, "proxy and benchmark share a sample", path=["data"])
+            fail(
+                ErrorCode.ROLE_OVERLAP,
+                "Dataset roles proxy and benchmark overlap: 1 sample (e.g. s1)",
+                path=["datasets"],
+                details={
+                    "overlaps": [
+                        {
+                            "roles": ["proxy", "benchmark"],
+                            "samples": 1,
+                            "images": 0,
+                            "examples": {"samples": ["s1"], "images": []},
+                        }
+                    ]
+                },
+            )
         return {role: {"format": data_format} for role in datasets}
 
 
@@ -244,7 +258,13 @@ class CheckTests(StagingCase):
         self.assertEqual(self.codes(check_datasets(self.staging, self.inputs["datasets"])[1]), [])
         self.datasets.overlap = True
         _, issues = check_datasets(self.staging, self.inputs["datasets"])
-        self.assertEqual(self.codes(issues), [(ErrorCode.ROLE_OVERLAP, ["data"])])
+        self.assertEqual(self.codes(issues), [(ErrorCode.ROLE_OVERLAP, ["datasets"])])
+        (overlap,) = issues[0]["overlaps"]
+        self.assertEqual(
+            (tuple(overlap["roles"]), overlap["samples"], overlap["images"]),
+            (("proxy", "benchmark"), 1, 0),
+        )
+        self.assertEqual(list(overlap["examples"]["samples"]), ["s1"])
 
 
 if __name__ == "__main__":

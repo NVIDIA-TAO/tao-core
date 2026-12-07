@@ -547,7 +547,7 @@ def test_a_given_value_is_never_replaced_by_a_default(harness):
         ({"kpi": {"objectives": [{"metric": "miou"}]}}, "at least one objective needs a target"),
         (
             {"data": {"proxy": "s3://data/a", "mining_pool": "s3://data/a", "benchmark": "s3://b"}},
-            "different dataset",
+            "proxy and mining_pool overlap: both use s3://data/a",
         ),
         ({"data": {"proxy": "s3://data/proxy"}}, "requires ['mining_pool']"),
         ({"model": {"id": "ghost"}}, "No site binding serves"),
@@ -782,3 +782,53 @@ def test_a_custom_workflow_reading_benchmark_must_give_or_declare_it(harness):
     assert "warnings" in PlanCompiler(harness.context).draft(
         _without_benchmark(task(workflow=config))
     )["summary"]
+
+
+def test_overlapping_dataset_locations_name_the_roles_and_paths(harness):
+    """The same folder spelled two ways, or one role's folder inside another's, is one issue per pair."""
+    with pytest.raises(ValidationError) as error:
+        PlanCompiler(harness.context).check(
+            task(
+                data={
+                    "proxy": "file:///d/val",
+                    "mining_pool": "/d",
+                    "benchmark": "/d/val/",
+                }
+            )
+        )
+
+    issues = _issues(error)
+    assert any("proxy and benchmark overlap: both use /d/val" in issue for issue in issues), issues
+    assert any(
+        "proxy and mining_pool overlap: /d/val is inside /d" in issue for issue in issues
+    ), issues
+    assert any(
+        "mining_pool and benchmark overlap: /d/val is inside /d" in issue for issue in issues
+    ), issues
+
+    with pytest.raises(ValidationError) as error:
+        PlanCompiler(harness.context).check(
+            task(
+                data={
+                    "proxy": "/d/pool/val",
+                    "mining_pool": "/d/pool",
+                    "benchmark": "s3://data/benchmark",
+                }
+            )
+        )
+    assert any(
+        "proxy and mining_pool overlap: /d/pool/val is inside /d/pool" in issue
+        for issue in _issues(error)
+    ), _issues(error)
+
+
+def test_sibling_folders_under_one_data_root_are_not_an_overlap(harness):
+    PlanCompiler(harness.context).check(
+        task(
+            data={
+                "proxy": "/d/proxy",
+                "mining_pool": "/d/mining_pool",
+                "benchmark": "/d/benchmark",
+            }
+        )
+    )
