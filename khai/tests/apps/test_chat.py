@@ -140,7 +140,8 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
                 events = await self.turn(application.chat, request)
                 self.assertEqual([name for name, _ in events], ["accepted", "message", "done"])
                 self.assertEqual(events[1][1]["content"], (
-                    "The plan supervisor and all LLM-backed gear steps are configured to use operator/deft-vision."
+                    "The plan supervisor and all LLM-backed gear steps are configured to use operator/deft-vision"
+                    " at https://deft.example/v1."
                     # The data root gives the benchmark if_present, which the proposal states before approval.
                     f"\n\nWarning: The benchmark is taken from {self.directory / 'data' / 'benchmark'} if that"
                     " folder exists when the plan starts; without it the plan is judged on the proxy (validation)"
@@ -186,6 +187,40 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
             [{"message_id": message.message_id, "text": message.content} for message in users],
         )
         self.assertEqual([prompt["text"] for prompt in record["user_prompts"]], prompts)
+
+    async def test_the_reply_to_an_approval_names_the_real_plan_whatever_the_model_writes(self):
+        """A model may write a plan id it did not read (``kcv-0066``): the gateway shows the id
+        ``plan_approve`` returned above the reply."""
+        config, llm, task = self._deft_site()
+
+        def tool(name, **arguments):
+            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE,
+                           tool_calls=(ToolCall(call_id=name, name=name, arguments=arguments),))
+
+        invented = "Plan created: kcv-0066 \u2014 queued for execution."
+        turns = [
+            tool("cv_agent", instruction="propose", intent="Train a retrieval model"),
+            tool("plan_propose", task=task, idempotency_key="proposal-1"),
+            LLMTurn(text="Proposal ready.", finish_reason=FinishReason.END_TURN),
+            LLMTurn(text="Do you approve this plan?", finish_reason=FinishReason.END_TURN),
+            tool("plan_approve", idempotency_key="approve-1"),
+            LLMTurn(text=invented, finish_reason=FinishReason.END_TURN),
+        ]
+        with (
+            mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
+            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=turns),
+        ):
+            application = await ApplicationFactory(config).open()
+            self.addAsyncCleanup(application.close_resources)
+            await self.turn(application.chat, "Train a retrieval model to mAP 0.8")
+            events = await self.turn(application.chat, "Yes, approve it")
+            session = await application.sessions.restore("s1")
+
+        [plan_id] = session.plan_ids
+        self.assertRegex(plan_id, r"^plan-[0-9a-f]{12}$")
+        self.assertEqual(
+            events[1][1]["content"], f"Plan {plan_id} was created: queued for execution.\n\n{invented}"
+        )
 
     async def test_model_receives_system_prompt_then_history_then_new_message(self):
         llm = ScriptedLLM()
@@ -278,6 +313,18 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
                 self.assertEqual(events[1][1]["error"]["code"], code)
         _, session = await self.stored()
         self.assertEqual([m.role.value for m in session.transcript], ["user", "assistant"] * 2)
+
+    async def test_a_reply_that_used_its_whole_output_budget_says_to_raise_it_and_is_logged(self):
+        turn = LLMTurn(text="", finish_reason=FinishReason.MAX_TOKENS, provider_finish_reason="length")
+        service = make_chat_service(self.application, ScriptedLLM(turns=[turn]))
+        with self.assertLogs("khai.harness.agents.task_agent", "WARNING") as logs:
+            events = await self.turn(service, "hi")
+        error = events[1][1]["error"]
+        self.assertEqual(error["code"], "empty_model_reply")
+        self.assertIn("used its whole output budget", error["message"])
+        self.assertIn("Raise KHAI_LLM_MAX_OUTPUT_TOKENS", error["message"])
+        (record,) = [record for record in logs.records if record.getMessage() == "agent.empty_reply"]
+        self.assertEqual(record.levelname, "WARNING")
 
     async def test_invalid_requests_fail_before_anything_is_persisted(self):
         llm = ScriptedLLM()

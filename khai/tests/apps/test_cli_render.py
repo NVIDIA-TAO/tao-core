@@ -11,7 +11,7 @@ from unittest import mock
 
 from khai.apps.cli.client import GatewayError
 from khai.apps.cli.main import ChatView
-from khai.apps.cli.render import Renderer, live_lines, use_color
+from khai.apps.cli.render import Renderer, _pending_input, live_lines, use_color
 
 
 class Terminal(io.StringIO):
@@ -97,6 +97,45 @@ class RendererTests(unittest.TestCase):
         ):
             self.assertEqual(renderer.read_line(), "hi")
         self.assertEqual((seen, renderer.prompt_open), ([True], False))
+
+
+    def test_lines_waiting_after_a_line_are_the_same_pasted_message(self):
+        renderer, _, _ = plain()
+        prompts = []
+        typed = iter(["Fine-tune a model:", "", "* as", "* asdasd"])
+        with (
+            mock.patch("builtins.input", side_effect=lambda prompt: prompts.append(prompt) or next(typed)),
+            mock.patch("khai.apps.cli.render._pending_input", side_effect=[True, True, True, False]),
+        ):
+            self.assertEqual(renderer.read_line(), "Fine-tune a model:\n\n* as\n* asdasd")
+        self.assertEqual(prompts, ["you> ", "", "", ""])  # the paste's lines continue the prompt's
+        self.assertFalse(renderer.prompt_open)
+
+    def test_a_typed_line_with_nothing_waiting_is_read_alone(self):
+        renderer, _, _ = plain()
+        with (
+            mock.patch("builtins.input", side_effect=["first", "second"]),
+            mock.patch("khai.apps.cli.render._pending_input", return_value=False),
+        ):
+            self.assertEqual((renderer.read_line(), renderer.read_line()), ("first", "second"))
+
+    def test_a_paste_ending_the_input_keeps_what_was_read(self):
+        renderer, _, _ = plain()
+        with (
+            mock.patch("builtins.input", side_effect=["one", EOFError()]),
+            mock.patch("khai.apps.cli.render._pending_input", return_value=True),
+        ):
+            self.assertEqual(renderer.read_line(), "one")
+
+    def test_pending_input_is_what_waits_on_stdin(self):
+        read, write = os.pipe()
+        with os.fdopen(read) as stdin, mock.patch("sys.stdin", stdin):
+            self.assertFalse(_pending_input(0))
+            os.write(write, b"* as\n")
+            self.assertTrue(_pending_input(0))
+        os.close(write)
+        with mock.patch("sys.stdin", io.StringIO("x")):  # no file descriptor to wait on
+            self.assertFalse(_pending_input(0))
 
 
 PLAN = {

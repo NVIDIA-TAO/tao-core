@@ -17,13 +17,13 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration, has_gpu_type
+from khai.core.contracts.worker_channels import WorkerRegistration, has_gpu_devices, has_gpu_type
 from khai.core.errors import ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.backends._base import TransportComputePlugin
@@ -399,14 +399,22 @@ class WorkerComputes:
                 self._computes[worker_id] = compute
             return compute
 
-    def with_gpu_type(self, gpu_type: str | None) -> WorkerRegistration | None:
+    def with_gpu_type(
+        self, gpu_type: str | None, gpu_devices: Sequence[int] | None = None
+    ) -> WorkerRegistration | None:
         """The first worker, in registration order, with a GPU of ``gpu_type`` (``has_gpu_type``; any
-        worker when None), waited for up to ``timings.worker_wait_seconds``; None when none is connected by
-        then. Blocks: call it from a driver thread, never the event loop."""
+        worker when None) and, with ``gpu_devices``, a GPU at each of those host indexes, each of the type
+        (``has_gpu_devices``), waited for up to ``timings.worker_wait_seconds``; None when none is connected
+        by then. Blocks: call it from a driver thread, never the event loop."""
         deadline = time.monotonic() + self.timings.worker_wait_seconds
         while True:
             found = next(
-                (worker for worker in self.workers() if gpu_type is None or has_gpu_type(worker, gpu_type)),
+                (
+                    worker
+                    for worker in self.workers()
+                    if (gpu_type is None or has_gpu_type(worker, gpu_type))
+                    and (not gpu_devices or has_gpu_devices(worker, gpu_devices, gpu_type))
+                ),
                 None,
             )
             remaining = deadline - time.monotonic()

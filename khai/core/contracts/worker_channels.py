@@ -8,12 +8,16 @@ Transport security and connection ownership are implemented by providers.
 
 Registration version 2 added the worker's GPUs (``gpus``, or ``gpu_error`` when it could list none),
 which the host plans and routes by: a plan runs on a worker that has a GPU of its type
-(``has_gpu_type``, by ``gpu_matches``). Peers of different versions reject each other's registration,
-so the host and its workers upgrade together.
+(``has_gpu_type``, by ``gpu_matches``). Version 3 added the worker's machine (``machine_id``,
+``machine_identity``), by which the host tells a worker on its own machine. Peers of different versions
+reject each other's registration, so the host and its workers upgrade together.
 """
 
+import hashlib
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import ClassVar
 
 from khai.core.contracts._wire import WireRecord
@@ -21,7 +25,11 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ValidationError
 from khai.core.validation import require_non_empty
 
-REGISTRATION_VERSION = 2
+REGISTRATION_VERSION = 3
+# systemd's machine ID: the same for every process of one machine (and its system services), another on
+# another machine. Only its digest (``machine_identity``) leaves the machine.
+MACHINE_ID_FILE = Path("/etc/machine-id")
+_MACHINE_DIGEST = re.compile(r"[0-9a-f]{64}")
 # A registration lists at most MAX_GPUS GPUs, each named in at most MAX_GPU_TEXT_CHARS characters.
 MAX_GPUS = 64
 MAX_GPU_TEXT_CHARS = 128
@@ -65,7 +73,9 @@ class WorkerRegistration(WireRecord):
     routing within a trusted environment, not proof of authentication.
     instance_id changes on process restart; Project/Job identities do not.
     ``gpus``: each GPU the worker listed when it started, by index; ``gpu_error``: why it could list
-    none (an error code; ``gpus`` is then empty).
+    none (an error code; ``gpus`` is then empty). ``machine_id``: the worker's machine
+    (``machine_identity``; None when it could not read it), which the host compares with its own to know
+    a worker on its own machine.
     """
 
     WIRE_VERSION: ClassVar[int] = REGISTRATION_VERSION
@@ -76,8 +86,11 @@ class WorkerRegistration(WireRecord):
     target_id: str
     gpus: tuple[GpuInfo, ...] = ()
     gpu_error: str | None = None
+    machine_id: str | None = None
 
     def _validate(self) -> None:
+        if self.machine_id is not None and _MACHINE_DIGEST.fullmatch(self.machine_id) is None:
+            raise ValidationError("invalid_worker_identity", "A machine_id is a SHA-256 hex digest")
         for name in ("worker_id", "instance_id", "target_id"):
             value = getattr(self, name)
             require_non_empty(name, value)
@@ -94,6 +107,25 @@ class WorkerRegistration(WireRecord):
                 raise ValidationError(
                     "invalid_worker_gpus", "A worker that lists its GPUs gives no gpu_error"
                 )
+
+
+def machine_identity(path: Path = MACHINE_ID_FILE) -> str | None:
+    """This machine, as a worker registration names it (``machine_id``): the SHA-256 of KHAI's prefix and
+    systemd's machine ID (``path``), so the ID itself is not sent; None when it cannot be read or is empty.
+    Read on each call."""
+    try:
+        machine = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not machine:
+        return None
+    return hashlib.sha256(f"khai-machine:{machine}".encode()).hexdigest()
+
+
+def same_machine(registration: WorkerRegistration, machine_id: str | None) -> bool:
+    """Whether the worker runs on the machine ``machine_id`` names (``machine_identity`` of the host);
+    False when either is unknown."""
+    return machine_id is not None and registration.machine_id == machine_id
 
 
 def gpu_matches(name: str, gpu_type: str) -> bool:
@@ -115,3 +147,15 @@ def gpu_types(registration: WorkerRegistration) -> tuple[str, ...]:
 def has_gpu_type(registration: WorkerRegistration, gpu_type: str) -> bool:
     """Whether one of the worker's GPUs is of ``gpu_type`` (``gpu_matches``)."""
     return any(gpu_matches(gpu.name, gpu_type) for gpu in registration.gpus)
+
+
+def has_gpu_devices(
+    registration: WorkerRegistration, devices: Sequence[int], gpu_type: str | None = None
+) -> bool:
+    """Whether the worker lists a GPU at each index of ``devices`` (host indexes, ``nvidia-smi``'s), each
+    of ``gpu_type`` when one is given (``gpu_matches``)."""
+    listed = {gpu.index: gpu for gpu in registration.gpus}
+    return all(
+        index in listed and (gpu_type is None or gpu_matches(listed[index].name, gpu_type))
+        for index in devices
+    )

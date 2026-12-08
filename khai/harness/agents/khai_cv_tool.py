@@ -30,7 +30,7 @@ from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
 from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
-from khai.harness.cv.approval import PROPOSAL_NOTICES, proposal_notices
+from khai.harness.cv.approval import CREATED_NOTICE, PROPOSAL_NOTICES, created_notice, proposal_notices
 from khai.harness.cv.loop.actions import ACTIONS, ORIGIN, USER_PROMPTS, Action, Kind, Param, run_action
 from khai.harness.cv.loop.plan_index import MAX_ROWS, columns_help
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
@@ -331,7 +331,7 @@ class KhaiCvActionHandler:
     ) -> Mapping[str, Any] | ToolFailure:
         settings = self._settings
         if settings.current_settings and self._action in (
-            PLAN_CREATING_ACTIONS | {"task-draft", "plan-propose"}
+            PLAN_CREATING_ACTIONS | {"task-draft", PROPOSE_ACTION, PROPOSAL_ACTION}
         ):
             settings = settings.current_settings()
         if not settings.plans_enabled and self._action in EXECUTABLE_PLAN_ACTIONS:
@@ -372,6 +372,7 @@ class KhaiCvActionHandler:
             _show_proposal(context, output["proposal"])
         elif self._action == APPROVE_ACTION:
             _show_proposal(context, None)
+            context.reply_notices[CREATED_NOTICE] = created_notice(output)
         return {"result": output}
 
 

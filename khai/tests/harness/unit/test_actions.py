@@ -295,7 +295,9 @@ def test_a_tool_runs_its_action_in_process_and_records_the_created_plan(config):
     )
 
     assert created.ok and context.created_plan_id == created.output["result"]["plan_id"]
-    assert not context.reply_notices
+    # The proposal's notices are gone; the gateway names the created plan itself.
+    plan_id = created.output["result"]["plan_id"]
+    assert context.reply_notices == {"plan_created": f"Plan {plan_id} was created: queued for execution."}
     assert refused.failure.kind is ToolFailureKind.TOOL_ERROR
     assert refused.failure.details["error"]["code"] == "unknown_plan"
     assert "outcome" not in refused.failure.details
@@ -718,6 +720,59 @@ def test_approval_requires_a_new_proposal_when_the_deft_endpoint_changes(config)
     assert updated["summary"]["deft_base_url"] == changed["base_url"]
     approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a2"}, vlm_endpoint=changed)
     assert approved["plan_id"]
+
+
+def test_approval_refused_for_a_changed_deft_vlm_names_the_proposed_and_the_current_one(config):
+    proposal = {"task": task(), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
+    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
+
+    with pytest.raises(ConflictError) as refused:
+        run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, vlm_endpoint=changed)
+
+    assert refused.value.info.to_dict()["details"] == {
+        "proposed": {"model": VLM_ENDPOINT["model"], "base_url": VLM_ENDPOINT["base_url"]},
+        "current": {"model": changed["model"], "base_url": changed["base_url"]},
+    }
+    assert f"proposed with qwen3-vl at {VLM_URL}" in refused.value.info.message
+    assert "/model deft is now qwen3-vl at http://10.63.177.208:8000/v1" in refused.value.info.message
+    # Still waiting to be proposed again: nothing was created.
+    assert run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=changed)["proposal"]
+
+
+def test_a_shown_proposal_made_with_another_deft_vlm_says_to_propose_again(config):
+    proposal = {"task": task(), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
+    same = {**VLM_ENDPOINT, "base_url": VLM_URL + "/"}  # a trailing slash is the same endpoint
+    shown = run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=same)["proposal"]
+    assert "deft_profile_changed" not in [item["code"] for item in shown["summary"].get("warnings") or ()]
+
+    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
+    shown = run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=changed)["proposal"]
+
+    (stale,) = [item for item in shown["summary"]["warnings"] if item["code"] == "deft_profile_changed"]
+    assert stale["details"]["current"]["base_url"] == changed["base_url"]
+    assert "Propose the plan again" in stale["message"]
+
+
+def test_intake_reads_the_proposal_against_the_deft_vlm_set_with_model_now(config):
+    """The tool reads a stored proposal with the gateway's current settings (``current_settings``), not
+    those its agent was built with, and the gateway shows the stale warning and the proposed URL."""
+    proposal = {"task": task(), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
+    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
+    current = KhaiCvToolSettings(config_path=config, vlm_endpoint=changed)
+    built = KhaiCvToolSettings(
+        config_path=config, vlm_endpoint=VLM_ENDPOINT, current_settings=lambda: current
+    )
+    turn = ToolContext(owner="s1")
+
+    result = _dispatch(built, INTAKE_ROLE, _call("plan_proposal", {}), turn)
+
+    assert result.ok, result.failure
+    assert turn.reply_notices["proposal"].endswith(f"configured to use qwen3-vl at {VLM_URL}.")
+    warnings = turn.reply_notices["proposal_warnings"]
+    assert "/model deft is now qwen3-vl at http://10.63.177.208:8000/v1" in warnings
 
 
 def test_only_actions_with_the_plans_own_deft_profile_move_it(config):

@@ -370,6 +370,8 @@ def _request_payload(request: LLMRequest, token_parameter: OutputTokenParameter)
     }
     if request.model.reasoning_effort is not None:
         payload["reasoning_effort"] = request.model.reasoning_effort
+    if request.model.thinking is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": request.model.thinking}
     if request.tools:
         payload["tools"] = [
             {
@@ -559,8 +561,8 @@ def _parse_turn(document: dict[str, Any], binding: ModelRef) -> LLMTurn:
         raise ValueError("Expected message object")
     if message.get("role") != "assistant":
         raise ValueError("Expected assistant role")
-    if any(message.get(field) is not None for field in ("reasoning_content", "reasoning", "thinking")):
-        raise CapabilityError("unsupported_reasoning_payload", "Provider reasoning replay is not implemented")
+    # The model's reasoning (``reasoning_content``, ``reasoning``, ``thinking``, e.g. Qwen3 on vLLM) is
+    # dropped: it is never kept, logged or sent back on a later turn, as for Responses reasoning items.
     if message.get("function_call") is not None:
         raise CapabilityError(
             "unsupported_legacy_function", "Legacy function-call translation is not implemented"

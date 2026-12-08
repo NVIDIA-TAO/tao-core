@@ -298,7 +298,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(settings["KHAI_LLM_MODEL"], "gpt-test")
         self.assertEqual(settings["KHAI_LLM_BASE_URL"], "https://inference-api.nvidia.com/v1/")
         self.assertEqual(settings["KHAI_LLM_MAX_CONTEXT_TOKENS"], "1000000")  # .env.example's limits
-        self.assertEqual(settings["KHAI_LLM_MAX_OUTPUT_TOKENS"], "4096")
+        self.assertEqual(settings["KHAI_LLM_MAX_OUTPUT_TOKENS"], "16384")
         self.assertEqual(settings["KHAI_LLM_TIMEOUT_SECONDS"], "240")
         self.assertEqual(settings["KHAI_GATEWAY_PORT"], "8650")
         self.assertEqual(settings["KHAI_WORKER_LISTENER_ADDRESS"], "0.0.0.0")
@@ -917,7 +917,7 @@ class OnboardingTests(unittest.TestCase):
         env = self.root / ".env"
         text = env.read_text(encoding="utf-8")
         text = text.replace("KHAI_LLM_MAX_CONTEXT_TOKENS=1000000", "KHAI_LLM_MAX_CONTEXT_TOKENS=16000")
-        text = text.replace("KHAI_LLM_MAX_OUTPUT_TOKENS=4096", "KHAI_LLM_MAX_OUTPUT_TOKENS=512")
+        text = text.replace("KHAI_LLM_MAX_OUTPUT_TOKENS=16384", "KHAI_LLM_MAX_OUTPUT_TOKENS=512")
         text = text.replace("KHAI_LLM_TIMEOUT_SECONDS=240", "KHAI_LLM_TIMEOUT_SECONDS=90")
         env.write_text(text.rstrip("\n") + "\nKHAI_SANDBOX_MOUNTS=/srv/mirror:ro\n", encoding="utf-8")
 

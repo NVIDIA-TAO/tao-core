@@ -25,10 +25,17 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from khai.core.contracts.worker_channels import WorkerRegistration, gpu_types, has_gpu_type
+from khai.core.contracts.worker_channels import (
+    WorkerRegistration,
+    gpu_types,
+    has_gpu_devices,
+    has_gpu_type,
+    machine_identity,
+    same_machine,
+)
 from khai.core.cv.defaults import with_methods
 from khai.core.cv.schema import workflow_id
-from khai.core.cv.vocab import ErrorCode, Gear, Module
+from khai.core.cv.vocab import ComponentKind, ErrorCode, Gear, Method, Module
 from khai.core.cv.workflows.steps import steps
 from khai.core.errors import ConflictError, KhaiError, ValidationError
 from khai.harness import __version__
@@ -43,6 +50,7 @@ from khai.harness.cv.runner.gears import builder as step_builder
 from khai.harness.cv.runner.gears.common.base import not_built_reason
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import bound, targets
+from khai.harness.cv.vlm_check import loopback_hint
 
 COMPILER_VERSION = f"khai.harness {__version__}"
 
@@ -168,6 +176,7 @@ MIN_RUNTIME_S = 60.0
 SHORT_RUNTIME_S = 1800.0
 SUGGESTED_RUNTIME_S = 3600.0
 SHORT_RUNTIME = "short_runtime"
+LOOPBACK_VLM = "vlm_endpoint_loopback"  # the gap analysis' VLM URL names the machine itself
 # Whose a plan's maximum runtime is (``execution_constraints.runtime.source``): the request's, or a
 # default's (the site's task defaults, else the CV defaults' ``planner.budget``).
 FROM_REQUEST, FROM_DEFAULT = "request", "default"
@@ -299,7 +308,9 @@ class PlanCompiler:
         self._check_vlms(task, checked.applied)
         gears = self._first_gears(task)
         constraints = self.execution_constraints(task, checked.runtime_source)
-        warnings = _warnings(task, resolve_workflow(task["workflow"], self._context.workflows))
+        workflow = resolve_workflow(task["workflow"], self._context.workflows)
+        remote = self._remote_workers(task)
+        warnings = [*_warnings(task, workflow), *_vlm_warnings(task, workflow, self._context, remote)]
         return {
             "task": task,
             "defaults_applied": checked.applied,
@@ -389,7 +400,10 @@ class PlanCompiler:
         the GPU of the first worker registered (in registration order) that lists one, which the returned
         ``defaults_applied`` line names. ``gpu_type_unavailable`` for a type no registered worker has
         (``gpu_matches``), its details listing each GPU type they have and where (``available``);
-        ``no_gpu_worker`` when no registered worker lists a GPU. Nothing without ``workers``."""
+        ``no_gpu_worker`` when no registered worker lists a GPU. A task that names its GPUs
+        (``gpu_devices``, host indexes) needs a registered worker with a GPU of the type at each;
+        without a type it gets the type of its first GPU there (``_with_devices_type``);
+        ``gpu_devices_unavailable`` otherwise. Nothing without ``workers``."""
         if self._workers is None:
             return []
         workers = tuple(self._workers())
@@ -404,7 +418,9 @@ class PlanCompiler:
                 + ". Start a worker with a GPU, then ask again",
                 {"gpu_type": task.get("gpu_type"), "workers": unlisted},
             )
-        wanted = task.get("gpu_type")
+        wanted, devices = task.get("gpu_type"), task.get("gpu_devices")
+        if wanted is None and devices:
+            return self._with_devices_type(task, listing, devices)
         if wanted is None:
             first = listing[0]
             task["gpu_type"] = gpu_types(first)[0]
@@ -420,16 +436,58 @@ class PlanCompiler:
                 + "; ".join(f"{item['gpu_type']} ({', '.join(item['workers'])})" for item in available),
                 {"gpu_type": wanted, "available": available},
             )
+        if devices and not any(has_gpu_devices(worker, devices, wanted) for worker in listing):
+            _devices_unavailable(devices, wanted, listing)
         return []
+
+    def _with_devices_type(
+        self, task: dict[str, Any], listing: Sequence[WorkerRegistration], devices: Sequence[int]
+    ) -> list[str]:
+        """Give a task that names its GPUs (``gpu_devices``) but no GPU type the type of its first GPU on
+        the first registered worker with a GPU at each of its indexes, all of that type;
+        ``gpu_devices_unavailable`` when no registered worker has them."""
+        for worker in listing:
+            named = {gpu.index: gpu.name for gpu in worker.gpus}
+            if devices[0] in named and has_gpu_devices(worker, devices, named[devices[0]]):
+                task["gpu_type"] = named[devices[0]]
+                return [
+                    f"gpu_type: {task['gpu_type']} (the type of GPUs {_indexes(devices)} on worker"
+                    f" {worker.worker_id}, the first worker registered with them)"
+                ]
+        _devices_unavailable(devices, None, listing)
+        return []
+
+    def _remote_workers(self, task: Mapping[str, Any]) -> list[str] | None:
+        """The registered workers the plan may run on (``_gpu_summary``'s, or every one without a GPU
+        type) that are not on the gateway's machine (``same_machine``), by id; None when the workers
+        are not known (no ``workers``, or none registered): a loopback VLM URL then gets the warning."""
+        if self._workers is None:
+            return None
+        wanted, devices = task.get("gpu_type"), task.get("gpu_devices")
+        candidates = [
+            worker
+            for worker in self._workers()
+            if not wanted
+            or (has_gpu_type(worker, wanted) and (not devices or has_gpu_devices(worker, devices, wanted)))
+        ]
+        if not candidates:
+            return None
+        here = machine_identity()
+        return [worker.worker_id for worker in candidates if not same_machine(worker, here)]
 
     def _gpu_summary(self, task: Mapping[str, Any]) -> dict[str, Any]:
         """The draft's GPU: its type and the registered workers with a GPU of it (each gear session of the
-        plan runs on the first of them registered when it starts)."""
-        wanted = task.get("gpu_type")
+        plan runs on the first of them registered when it starts); with ``gpu_devices``, the GPU indexes
+        the plan's containers get (``devices``) and only the workers that have them."""
+        wanted, devices = task.get("gpu_type"), task.get("gpu_devices")
         workers = [
-            worker.worker_id for worker in self._workers() if wanted and has_gpu_type(worker, wanted)
+            worker.worker_id
+            for worker in self._workers()
+            if wanted
+            and has_gpu_type(worker, wanted)
+            and (not devices or has_gpu_devices(worker, devices, wanted))
         ]
-        return {"type": wanted, "workers": workers}
+        return {"type": wanted, "workers": workers, **({"devices": list(devices)} if devices else {})}
 
     def _check_vlms(self, task: Mapping[str, Any], applied: list[str]) -> None:
         """``invalid_task`` naming each VLM model the task's methods choose (``CvContext.vlm``: the
@@ -597,6 +655,30 @@ def _available_gpus(workers: Sequence[WorkerRegistration]) -> list[dict[str, Any
     return list(found.values())
 
 
+def _indexes(devices: Sequence[int]) -> str:
+    return ", ".join(str(index) for index in devices)
+
+
+def _devices_unavailable(
+    devices: Sequence[int], gpu_type: str | None, workers: Sequence[WorkerRegistration]
+) -> None:
+    """``gpu_devices_unavailable``: no registered worker has a GPU at each of ``devices`` (each of
+    ``gpu_type`` when given); its details list each worker's GPUs by index (``available``)."""
+    of_type = f" {gpu_type}" if gpu_type else ""
+    available = {worker.worker_id: [_gpu_row(gpu) for gpu in sorted(worker.gpus, key=lambda gpu: gpu.index)]
+                 for worker in workers}
+    raise ValidationError(
+        "gpu_devices_unavailable",
+        f"No worker registered with the gateway has{of_type} GPUs at indexes {_indexes(devices)}; the GPUs"
+        " registered now: "
+        + "; ".join(
+            f"{worker_id}: " + ", ".join(f"{gpu['index']} {gpu['name']}" for gpu in gpus)
+            for worker_id, gpus in available.items()
+        ),
+        {"gpu_devices": list(devices), "gpu_type": gpu_type, "available": available},
+    )
+
+
 def _invalid(issues: list[str], applied: list[str]) -> None:
     raise ValidationError(
         "invalid_task", "The task cannot be planned", {"issues": issues, "defaults_applied": applied}
@@ -745,6 +827,36 @@ def _warnings(task: Mapping[str, Any], workflow: Workflow) -> list[dict[str, Any
     ``message``, some with ``details``): the runtime's (``_runtime_warnings``), then the benchmark's
     (``_benchmark_warnings``)."""
     return [*_runtime_warnings(task), *_benchmark_warnings(task, workflow)]
+
+
+def _vlm_warnings(
+    task: Mapping[str, Any], workflow: Workflow, context: CvContext, remote: Sequence[str] | None = None
+) -> list[dict[str, Any]]:
+    """``vlm_endpoint_loopback`` when the workflow runs the gap analysis (its ``analyzer`` steps) with
+    Astra's VLM checks, their endpoint (the gateway's DEFT VLM, else the method's) names the gateway's
+    machine (``localhost``, a loopback address), and the plan may run on a worker on another machine
+    (``remote``: those workers' ids; None when not known): the gap analysis runs in a gear container,
+    which reaches its own worker's machine, so the Data Gear's VLM check (``GearSite.check_vlm``) would
+    fail there before the gear starts. None when every worker the plan may run on is on the gateway's
+    machine: its Jobs get the URL as their containers reach it (``GearSite._reachable``)."""
+    if ComponentKind.ANALYZER.value not in workflow.component_kinds:
+        return []
+    gap = with_methods(context.defaults, task.get("methods") or {})["methods"][Module.GAP_ANALYSIS.value]
+    if gap["default"] != Method.ASTRA_ATTRIBUTE or gap[Method.ASTRA_ATTRIBUTE.value].get("verify") is False:
+        return []
+    base_url = str((context.vlm_endpoint or gap[Method.ASTRA_ATTRIBUTE.value]).get("base_url") or "")
+    if remote is not None and not remote:
+        return []
+    hint = loopback_hint(base_url, remote or ())
+    if not hint:
+        return []
+    return [
+        {
+            "code": LOOPBACK_VLM,
+            "message": f"The gap analysis' VLM endpoint cannot be reached from the gear containers:{hint}.",
+            "details": {"base_url": base_url},
+        }
+    ]
 
 
 def _runtime_warnings(task: Mapping[str, Any]) -> list[dict[str, Any]]:
