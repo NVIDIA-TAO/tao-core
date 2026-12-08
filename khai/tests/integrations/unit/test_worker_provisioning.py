@@ -102,12 +102,17 @@ class FakeSystem:
         self.verify_fails = False
         self.verify_with_systemd = False
         self.watch = None
+        # Other units' (UnitFileState, ActiveState); a unit not listed is enabled.
+        self.units = {}
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
         assert kwargs["stdin"] == subprocess.DEVNULL
         if self.watch:
             self.watch(argv)
+        if argv[:2] == ["systemctl", "show"] and "--property=UnitFileState" in argv:
+            file_state, active = self.units.get(argv[-1], ("enabled", "inactive"))
+            return result(0, f"UnitFileState={file_state}\nActiveState={active}\n".encode())
         if argv[:2] == ["systemctl", "show"]:
             return self.show()
         if argv[:3] == ["systemctl", "is-active", "--quiet"]:
@@ -1226,6 +1231,42 @@ def test_unit_using_same_root_stops_installation_before_any_environment_change(m
     assert not (machine.root / "venv").exists()
 
 
+@pytest.mark.parametrize("states", [("disabled", "active"), ("enabled", "failed"), ("static", "inactive")])
+def test_another_unit_on_the_root_that_is_enabled_or_running_stops_setup(machine, capsys, states):
+    (machine.unit_dir / "khai-worker.service").write_text(f"WorkingDirectory={machine.root}\n")
+    machine.system.units["khai-worker.service"] = states
+
+    with failing_with(capsys, "worker_root_used_by_other_service"):
+        machine.install()
+
+    assert "KHAI_SETUP_ERROR:worker_root_used_by_other_service (" in machine.log.read_text()
+    assert "sudo systemctl disable --now khai-worker.service" in machine.log.read_text()
+    assert not (machine.root / "venv").exists()
+
+
+@pytest.mark.parametrize("states", [("disabled", "inactive"), ("disabled", "failed"), ("masked", "inactive")])
+def test_a_disabled_stopped_unit_on_the_root_does_not_stop_setup(machine, states):
+    """A legacy unit the operator disabled needs no manual ``rm``: setup notes it and carries on."""
+    legacy = machine.unit_dir / "khai-worker.service"
+    legacy.write_text(f"WorkingDirectory={machine.root}\n")
+    machine.system.units["khai-worker.service"] = states
+
+    machine.install()
+
+    assert machine.receipt.exists() and machine.system.active
+    assert legacy.exists()
+    assert f"ignoring {legacy}: it uses this root but is disabled and stopped" in machine.log.read_text()
+
+
+def test_every_installer_failure_is_written_to_the_setup_log(machine, capsys):
+    (machine.root / "user-data").write_text("keep")
+
+    with failing_with(capsys, "unmanaged_target_directory"):
+        machine.install()
+
+    assert machine.log.read_text().rstrip().endswith("KHAI_SETUP_ERROR:unmanaged_target_directory")
+
+
 def test_unmanaged_root_is_left_untouched(machine, capsys):
     stray = machine.root / "user-data"
     stray.write_text("keep")
@@ -1547,6 +1588,22 @@ def test_launcher_accepts_python_310_through_312(checkout, stubbed_machine, tmp_
 
     assert outcome.returncode == 1
     assert outcome.stderr.endswith(f"KHAI_SETUP_ERROR:{code}\n")
+
+
+def test_launcher_writes_its_failure_and_the_interpreter_to_the_setup_log(
+    checkout, stubbed_machine, tmp_path
+):
+    python = stub_python(tmp_path, "3.13")
+    environment = {**GOOD_MACHINE, **stubbed_machine, "KHAI_PYTHON": str(python)}
+
+    run_launcher(checkout, environment)
+
+    log = (Path(stubbed_machine["KHAI_TARGET_ROOT"]) / "setup.log").read_text()
+    assert f"setup started: KHAI_TARGET_ROOT={stubbed_machine['KHAI_TARGET_ROOT']}" in log
+    assert (
+        f"KHAI_SETUP_ERROR:unsupported_python_version ({python} is Python 3.13;"
+        " Python 3.10 to 3.12 is supported; set KHAI_PYTHON to one)"
+    ) in log
 
 
 # ---- packaging and import hygiene ---------------------------------------------------------------

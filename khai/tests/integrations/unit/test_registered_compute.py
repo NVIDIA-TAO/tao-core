@@ -299,6 +299,16 @@ class WorkerComputesTests(unittest.TestCase):
         self.assertIsNone(computes.with_gpu_type("H100"))  # none within the worker wait
         self.assertGreaterEqual(time.monotonic() - started, 0.05)
 
+    def test_a_worker_is_chosen_by_the_plans_gpus_when_it_names_them(self):
+        rtx = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+        two, eight = worker("w1", rtx, rtx), worker("w2", *[rtx] * 8)
+        computes = self.computes(two, eight)
+        self.assertEqual(computes.with_gpu_type("RTX PRO 6000", [0, 1]), two)
+        self.assertEqual(computes.with_gpu_type("RTX PRO 6000", [4, 5]), eight)  # w1 has no GPU 4
+        self.assertEqual(computes.with_gpu_type(None, [7]), eight)
+        self.assertIsNone(computes.with_gpu_type("A100", [0]))
+        self.assertIsNone(computes.with_gpu_type(None, [8]))
+
     def test_a_worker_that_registers_during_the_wait_is_chosen(self):
         computes = self.computes(worker("w1", "NVIDIA A100 80GB PCIe"))
         later = worker("w2", "NVIDIA H100 80GB HBM3")

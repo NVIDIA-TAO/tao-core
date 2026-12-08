@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from khai.core.contracts.agents import AgentRef
-from khai.core.contracts.llm import AgentModelConfig, Message, Role
+from khai.core.contracts.llm import AgentModelConfig, FinishReason, LLMTurn, Message, Role
 from khai.core.contracts.scope import SessionKey
 from khai.core.contracts.tools import ToolFailure, ToolFailureKind
 from khai.core.errors import KhaiError, ProviderError, ValidationError
@@ -171,9 +171,50 @@ class TaskAgent:
         run = replace(run, created_plan_id=own.created_plan_id, checkpoint=own.last_checkpoint)
         history = (task_message, *result.exchange)
         if not result.turn.text.strip():
-            empty = ProviderError("empty_model_reply", f"The {definition.ref.name} returned no report")
+            limit = definition.model.max_output_tokens
+            empty = empty_reply(definition.ref.name, result.turn, limit, "report")
             return replace(run, messages=history, error=empty)
         return replace(run, messages=(*history, result.turn.as_message()), report=result.turn.text)
+
+
+def empty_reply(agent: str, turn: LLMTurn, max_output_tokens: int, what: str = "text") -> ProviderError:
+    """``empty_model_reply`` for ``agent``'s reply ``turn`` that has no text, saying why when the model
+    used its whole output budget (``FinishReason.MAX_TOKENS``: a thinking model that reasoned until
+    ``max_output_tokens`` and never answered; its reasoning is dropped), and logged as
+    ``agent.empty_reply`` (a WARNING in the gateway log) with the finish reason and the token counts."""
+    output_tokens = turn.usage.output_tokens if turn.usage is not None else None
+    exhausted = turn.finish_reason is FinishReason.MAX_TOKENS
+    message = f"The {agent} returned no {what}"
+    if exhausted:
+        message += (
+            f": the model used its whole output budget ({max_output_tokens} tokens,"
+            " KHAI_LLM_MAX_OUTPUT_TOKENS) before writing a reply, most likely on its reasoning (a"
+            " thinking model). Raise KHAI_LLM_MAX_OUTPUT_TOKENS (/system, or the workspace config.yaml)"
+            " and restart the gateway"
+        )
+    else:
+        message += f" (finish reason {turn.finish_reason.value}, provider {turn.provider_finish_reason})"
+    log_event(
+        _LOGGER,
+        "agent.empty_reply",
+        level=logging.WARNING,
+        agent=agent,
+        finish_reason=turn.finish_reason.value,
+        provider_finish_reason=turn.provider_finish_reason,
+        output_tokens=output_tokens,
+        max_output_tokens=max_output_tokens,
+        reason=message,
+    )
+    return ProviderError(
+        "empty_model_reply",
+        message,
+        {
+            "agent": agent,
+            "finish_reason": turn.finish_reason.value,
+            "output_tokens": output_tokens,
+            "max_output_tokens": max_output_tokens,
+        },
+    )
 
 
 class SubAgent:

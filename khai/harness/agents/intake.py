@@ -18,6 +18,7 @@ instructions (``instructions/intake.md``) and its tools' rules.
 """
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
@@ -88,7 +89,9 @@ def intake_definition(
         task_name=CHAT_TASK_NAME,
         instructions=instructions,
         instruction_role=Role.SYSTEM,
-        model=model,
+        # Intake answers without thinking first, for fast chat turns; the CV, Feedback and plan agents
+        # keep the server's default (thinking on for a thinking model).
+        model=replace(model, thinking=False),
         limits=limits,
         allowed_tools=tools,
         handoff_targets=targets,

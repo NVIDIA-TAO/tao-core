@@ -56,13 +56,34 @@ class DatasetReader(Protocol):
 class StagingContext:
     """What staging reads: the CV context (``cv``), the dataset services (``datasets``), the host's
     artifact cache (``artifacts``: ``path``, ``read_json``) for checkpoints and the GPUs the Jobs can
-    use (``gpus``; None: not configured, not checked).
+    use (``gpus``; None: not configured, not checked). ``pinned``: the plan's containers get only
+    ``gpus`` GPUs (its ``gpu_devices``), so the binding's training is checked as it runs there
+    (``pin_gpus``).
     """
 
     cv: CvContext
     datasets: DatasetReader
     artifacts: Any
     gpus: int | None = None
+    pinned: bool = False
+
+
+# The configuration sections whose operations run on GPUs (``num_gpus``, ``gpu_ids``).
+GPU_SECTIONS = ("train", "evaluate", "inference")
+
+
+def pin_gpus(config: Mapping[str, Any], count: int) -> dict[str, Any]:
+    """``config`` for a container that sees ``count`` GPUs (a plan's ``gpu_devices``, numbered 0..count-1
+    inside it): each of its ``GPU_SECTIONS``, and each other section that names ``num_gpus`` or
+    ``gpu_ids``, runs on all of them (``num_gpus: count``, ``gpu_ids: [0..count-1]``). Sections the
+    config does not have are left to their defaults."""
+    pinned = dict(config)
+    for name, section in config.items():
+        if isinstance(section, Mapping) and (
+            name in GPU_SECTIONS or "num_gpus" in section or "gpu_ids" in section
+        ):
+            pinned[name] = {**section, "num_gpus": count, "gpu_ids": list(range(count))}
+    return pinned
 
 
 @dataclass(frozen=True)
@@ -238,10 +259,12 @@ def _check_binding(
         fail(ErrorCode.INCOMPATIBLE_DATASET, "Dataset format differs from the selected binding")
 
 
-def _check_gpus(host: HostBinding, gpus: int | None) -> None:
+def _check_gpus(host: HostBinding, gpus: int | None, pinned: bool = False) -> None:
     """The binding's training fits the GPUs: ``train.num_gpus`` processes, one per GPU of
-    ``train.gpu_ids``, all on the ``gpus`` the Jobs can use (unchecked when not configured)."""
-    train = host.binding.config.get("train")
+    ``train.gpu_ids``, all on the ``gpus`` the Jobs can use (unchecked when not configured); on
+    ``pinned`` GPUs, its training as the runner gives it them (``pin_gpus``)."""
+    config = pin_gpus(host.binding.config, gpus) if pinned and gpus else host.binding.config
+    train = config.get("train")
     if gpus is None or not isinstance(train, Mapping):
         return
     wanted = int(train.get("num_gpus") or 1)
@@ -284,7 +307,7 @@ def check_experiment(
     host = context.cv.host(experiment["binding"])
     context.cv.check_fresh(host)
     _check_binding(host, inputs.objective, inputs.snapshots)
-    _check_gpus(host, context.gpus)
+    _check_gpus(host, context.gpus, context.pinned)
     _check_checkpoint(context, experiment["checkpoint"])
     workflow = resolve_workflow(experiment["workflow"], context.cv.workflows)
     if not set(workflow.operations) <= set(host.operations):

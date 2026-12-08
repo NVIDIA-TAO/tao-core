@@ -36,7 +36,7 @@ from pydantic import ValidationError as DocumentValidationError
 
 from khai.core.contracts.jobs import ResourceRequirements
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration
+from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration, machine_identity
 from khai.core.errors import KhaiError, ValidationError
 from khai.integrations.compute.transport import validate_timeout
 from khai.integrations.compute.workers.policy import LaunchPolicy
@@ -483,6 +483,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 target_id=configuration.target_id,
                 gpus=gpus,
                 gpu_error=gpu_error,
+                machine_id=machine_identity(),
             ),
             configuration.host,
             configuration.host_port,

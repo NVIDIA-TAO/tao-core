@@ -158,6 +158,7 @@ class DataGearSession(Step):
             "budget": dict(gears["budget"]),
             "output": f"{inputs.plan_id}/revision-{inputs.revision}/{Gear.DATA_GEAR.value}",
             **({"gpu_type": inputs.gpu_type} if inputs.gpu_type else {}),
+            **({"gpu_devices": list(inputs.gpu_devices)} if inputs.gpu_devices else {}),
         }
         return {
             "request": request,
@@ -195,6 +196,17 @@ class DataGearSessions(GearSessions):
                 "params": {**params, **{key: astra[key] for key in ENDPOINT_PARAMS}},
             }
         return job
+
+    def vlm_endpoint(self, job: Mapping[str, Any]) -> Mapping[str, str] | None:
+        """The gap analysis' VLM endpoint when it runs Astra with its VLM checks (``verify``), else None:
+        the session checks it from inside its containers before staging (``GearSite.check_vlm``)."""
+        gap = with_methods(self._site.context.defaults, job.get("methods") or {})["methods"]["gap_analysis"]
+        if gap["default"] != Method.ASTRA_ATTRIBUTE:
+            return None
+        params = gap[Method.ASTRA_ATTRIBUTE.value]
+        if params.get("verify") is False or not all(params.get(key) for key in ("model", "base_url")):
+            return None
+        return {key: str(params.get(key) or "") for key in ENDPOINT_PARAMS}
 
     def workflow_sources(self, job: Mapping[str, Any]) -> WorkflowSources:
         """A custom workflow (a config in the job) by its sha256, for the run to resolve it."""
@@ -402,6 +414,7 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "budget": request["budget"],
         "deployment": request.get("deployment"),
         "gpu_type": request.get("gpu_type"),
+        "gpu_devices": request.get("gpu_devices"),
     }
 
 
