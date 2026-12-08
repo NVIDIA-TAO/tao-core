@@ -1058,7 +1058,7 @@ def test_read_file_reads_only_this_owners_plan_files_and_session_records_masked_
     harness = _two_owners(tmp_path, session_records=records)
     service = harness.service  # owns plan-2; plan-1 is someone else's
     mine = tmp_path / "work" / "plan-2" / "delivery" / "report.md"
-    mine.parent.mkdir(parents=True)
+    mine.parent.mkdir(parents=True, exist_ok=True)  # the plan's request trace is there
     mine.write_text(
         "".join(f"line {number}\n" for number in range(1, 451)) + "api_key=abc123 https://h/x?sig=1\n"
     )
@@ -1222,6 +1222,136 @@ def test_a_plan_keeps_the_user_prompts_since_the_conversations_plan_before_it(ha
     assert plan_record(harness, replaced["plan_id"])["user_prompts"] == []  # no user turn made it
     # The replan keeps none, so the prompts start after the plan before it that keeps some.
     assert plan_record(harness, third["plan_id"])["user_prompts"] == [again]
+
+
+def request_trace(harness, plan_id):
+    """The plan's request trace, ``<workspace>/<plan>/delivery/request_trace.json``."""
+    return json.loads((harness.root / "work" / plan_id / "delivery" / "request_trace.json").read_text())
+
+
+def test_an_approved_plan_is_traced_to_the_requests_and_the_intent_it_came_from(harness):
+    service = harness.service
+    asked = {"message_id": "request:aaa", "text": "Improve my segmenter to mIoU 0.9"}
+    shown = {"message_id": "request:bbb", "text": "use the int8 deployment"}
+    approved = {"message_id": "request:ccc", "text": "yes"}
+    intent = "Goal: improve the segmenter\nKPI: miou 0.9"
+    partial = task()
+    service.propose_plan("propose-1", partial, None, {"request": shown, "intent": intent})
+
+    created = service.approve_plan("approve-1", [asked, shown, approved])
+
+    plan_id = created["plan_id"]
+    ids = {
+        "requests": ["request:aaa", "request:bbb", "request:ccc"],
+        "proposed_in": "request:bbb",
+        "approved_in": "request:ccc",
+        "file": "delivery/request_trace.json",
+    }
+    folder = harness.root / "work" / plan_id
+    assert created["request_trace"] == {**ids, "file": str(folder / "delivery" / "request_trace.json")}
+    spec = service._store.plan(plan_id).spec
+    assert spec["trace"] == ids and service.status(plan_id)["request_trace"] == ids
+    trace = request_trace(harness, plan_id)
+    assert (trace["origin"], trace["trace"], trace["task"]) == ("approved", ids, spec["source_task"])
+    assert trace["task_digest"] == spec["task_digest"]
+    assert [request["message_id"] for request in trace["requests"]] == ids["requests"]
+    assert trace["requests"][0] == {"message_id": "request:aaa", "request_id": "aaa", "text": asked["text"]}
+    proposing = {"message_id": "request:bbb", "request_id": "bbb", "text": shown["text"]}
+    assert trace["proposal"]["request"] == proposing
+    assert (trace["proposal"]["intent"], trace["proposal"]["task_as_written"]) == (intent, partial)
+    assert trace["approval"] == {
+        "approved_at": trace["created_at"],
+        "request": {"message_id": "request:ccc", "request_id": "ccc", "text": "yes"},
+    }
+    assert trace["replan"] is None
+    assert plan_record(harness, plan_id)["request_trace"] == trace
+    # later revisions keep the trace
+    harness.service.start("start-1", plan_id, EXECUTOR)
+    _propose(harness, plan_id, harness.reconcile_until_decision(plan_id), idempotency_key="revise-1")
+    assert service._store.plan(plan_id).revision == 2 and service._store.plan(plan_id).spec["trace"] == ids
+
+
+def test_a_plan_proposed_and_approved_outside_a_chat_turn_is_traced_without_requests(harness):
+    service = harness.service
+    service.propose_plan("propose-1", task())
+
+    created = service.approve_plan("approve-1")
+
+    trace = request_trace(harness, created["plan_id"])
+    assert trace["trace"] == {"requests": [], "file": "delivery/request_trace.json"}
+    assert (trace["proposal"]["request"], trace["proposal"]["intent"]) == (None, None)
+    assert trace["approval"]["request"] is None
+
+
+def test_a_proposal_or_plan_command_with_a_malformed_origin_is_refused(harness):
+    plan_id = harness.create()
+    malformed = {"request": {"text": "no message id"}}
+
+    with pytest.raises(ValidationError) as proposed:
+        harness.service.propose_plan("propose-1", task(), None, malformed)
+    with pytest.raises(ValidationError) as posted:
+        harness.service.post_command("command-1", plan_id, {"kind": "stop", "text": "t"}, malformed)
+
+    assert proposed.value.code == posted.value.code == "invalid_arguments"
+    assert harness.service.proposal() == {"proposal": None}
+
+
+def test_a_replanned_plan_is_traced_to_the_change_commands_and_their_requests(harness):
+    service = harness.service
+    plan_id = harness.create()
+    asked = {"message_id": "request:ddd", "text": "give it 5 GPU hours"}
+    change = service.post_command(
+        "command-1", plan_id, {"kind": "change", "text": "5 GPU hours"}, {"request": asked}
+    )
+    service.post_command("command-2", plan_id, {"kind": "stop", "text": "not a change"})
+
+    replaced = service.replan("replan-1", plan_id, {"budget": {"gpu_hours": 5}}, "more GPU")
+
+    ids = {
+        "requests": ["request:ddd"],
+        "commands": [change["command_id"]],
+        "file": "delivery/request_trace.json",
+    }
+    trace = request_trace(harness, replaced["plan_id"])
+    assert (trace["origin"], trace["trace"]) == ("replan", ids)
+    assert (trace["proposal"], trace["approval"]) == (None, None)
+    assert trace["replan"] == {
+        "parent_plan_id": plan_id,
+        "reason": "more GPU",
+        "commands": [
+            {
+                "command_id": change["command_id"],
+                "kind": "change",
+                "text": "5 GPU hours",
+                "posted_at": trace["replan"]["commands"][0]["posted_at"],
+                "request": {"message_id": "request:ddd", "request_id": "ddd", "text": asked["text"]},
+            }
+        ],
+    }
+
+
+def test_a_default_maximum_runtime_bounds_a_plan_but_not_its_expected_run_time(harness):
+    service = harness.service
+    default = service.create_plan("create-1", task())["plan_id"]  # 100 hours: planner.budget's
+    given = service.create_plan("create-2", task(budget={"gpu_hours": 10, "wall_clock_s": 7200}))["plan_id"]
+
+    expected = {entry["plan_id"]: entry["expected_seconds"] for entry in service.queue()["queued"]}
+
+    assert expected == {default: None, given: 7200}  # no plan ran to its end yet: no typical time
+    assert service._store.plan(default).spec["budget"]["wall_clock_s"] == 360000
+    assert service._store.plan(default).deadline is None  # counted from the start
+
+
+@pytest.mark.parametrize("change, source", [({"budget": {"gpu_hours": 5}}, "default"),
+                                            ({"budget": {"wall_clock_s": 7200}}, "request")])
+def test_a_replan_keeps_a_default_maximum_runtime_a_default(harness, change, source):
+    plan_id = harness.create()
+
+    replaced = harness.service.replan("replan-1", plan_id, change, "the user changed it")
+
+    spec = harness.service._store.plan(replaced["plan_id"]).spec
+    assert spec["execution_constraints"]["runtime"]["source"] == source
+    assert spec["budget"]["wall_clock_s"] == (360000 if source == "default" else 7200)
 
 
 def test_a_plan_whose_record_cannot_be_written_is_not_created(harness):

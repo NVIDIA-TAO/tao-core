@@ -110,7 +110,8 @@ class Workflow:
     ``final``) with the views the planner and runner derive from it (roles, operations, kinds).
 
     ``rounds_spec`` is the config's ``rounds`` (a count or a setting reference; ``rounds`` resolves it);
-    ``optional_roles`` are dataset roles the planner accepts but no step reads; ``stops`` the stop
+    ``optional_roles`` are dataset roles the planner accepts but does not require (a step may read
+    one only as a held-out role to exclude); ``stops`` the stop
     reasons it can end with; ``source`` a ``vocab.WorkflowSource``. Derived from the steps:
     ``dataset_roles`` they read, the model ``operations`` they spend and the ``component_kinds`` they
     invoke.
@@ -141,6 +142,11 @@ class Workflow:
     def steps(self) -> tuple[dict[str, Any], ...]:
         """Every step entry, in the order the sections run."""
         return (*self.gate, *self.baseline, *self.round, *self.final)
+
+    @property
+    def required_roles(self) -> tuple:
+        """The dataset roles a run cannot start without: every role read minus the optional ones."""
+        return tuple(sorted(set(self.dataset_roles) - set(self.optional_roles)))
 
     def profile(self) -> PlanProfile:
         """The plan profile its steps give: a workflow that checks a deployment, or mines to train, is the

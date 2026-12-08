@@ -8,6 +8,7 @@ description: >-
   Evaluate on the proxy set and check; then per round: diagnose the proxy failures of the kept checkpoint's
   evaluation (no new proxy pass), route them to mining, mine pool samples near the failures, train the
   starting weights on every sample mined so far, re-evaluate, keep the better checkpoint and check again.
+optional_roles: [benchmark]
 settings:
   iterations: {type: integer, minimum: 1, maximum: 20, default: 1, description: "Maximum DEFT rounds"}
   epochs: {type: integer, minimum: 1, maximum: 100, description: "Training epochs per round; omit to use the model default"}

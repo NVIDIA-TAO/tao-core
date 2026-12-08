@@ -22,8 +22,15 @@ from typing import Any
 
 from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
+from khai.harness.cv.loop import plan_index
 from khai.harness.cv.loop.records import CommandKind
-from khai.harness.cv.loop.service import DEFAULT_LOG_LINES, MAX_LOG_LINES, REPORT_EVENTS, CvService
+from khai.harness.cv.loop.service import (
+    DEFAULT_LOG_LINES,
+    MAX_LOG_LINES,
+    PLAN_IDS_SCHEMA,
+    REPORT_EVENTS,
+    CvService,
+)
 from khai.harness.cv.loop.session import SessionConfig, service_session
 from khai.harness.cv.task_schema import draft_input_schema
 from khai.harness.logs import elapsed_ms, log_event
@@ -94,6 +101,16 @@ USER_PROMPTS = Param(
     required=False,
     internal=True,
 )
+# What a proposal or a plan command came from (``ToolContext``): the user's request of the turn that made
+# it (``request``: ``{message_id, text}``) and, for a proposal, the intent Intake handed the CV agent
+# (``intent``), which the agent tool adds; the plan's request trace keeps them (``CvService``).
+ORIGIN = Param(
+    "origin",
+    "What it came from: {request: {message_id, text}, intent}",
+    Kind.JSON,
+    required=False,
+    internal=True,
+)
 
 
 ACTIONS: dict[str, Action] = {
@@ -150,8 +167,11 @@ ACTIONS: dict[str, Action] = {
                 required=False,
             ),
             IDEMPOTENCY_KEY,
+            ORIGIN,
         ),
-        lambda service, v: service.propose_plan(v["idempotency_key"], v["task"], v.get("digest")),
+        lambda service, v: service.propose_plan(
+            v["idempotency_key"], v["task"], v.get("digest"), v.get("origin")
+        ),
         False,
     ),
     "plan-proposal": Action(
@@ -231,9 +251,10 @@ ACTIONS: dict[str, Action] = {
                 " reason; for stop the reason",
             ),
             IDEMPOTENCY_KEY,
+            ORIGIN,
         ),
         lambda service, v: service.post_command(
-            v["idempotency_key"], v["plan_id"], {"kind": v["kind"], "text": v["text"]}
+            v["idempotency_key"], v["plan_id"], {"kind": v["kind"], "text": v["text"]}, v.get("origin")
         ),
         False,
     ),
@@ -342,6 +363,23 @@ ACTIONS: dict[str, Action] = {
             ),
         ),
         lambda service, v: service.read_file(v["path"], v.get("start", 1)),
+        False,
+    ),
+    "plan-search": Action(
+        "Find past plans, of every conversation on this gateway: run one SQLite SELECT (or WITH ..."
+        " SELECT) over the table plans, one row per plan with its configuration, status, results and"
+        " files (its columns are in the rules). Returns the rows, at most"
+        f" {plan_index.MAX_ROWS}; reads only.",
+        (Param("sql", "One SQLite SELECT over the table plans, e.g. SELECT plan_id, kpi_value FROM plans"),),
+        lambda service, v: service.search_plans(v["sql"]),
+        False,  # reads only what was saved: running stages are not advanced around it
+    ),
+    # Not an agent tool: the plan_observations tool reads each plan's facts with it.
+    "plan-facts": Action(
+        "Show the facts of past plans, of any conversation, for observations of them: each plan's"
+        " configuration and results from its plan.json, report.json and model card.",
+        (Param("plan_ids", "The plans' ids, in order", Kind.JSON, schema=lambda: PLAN_IDS_SCHEMA),),
+        lambda service, v: service.plan_facts(v["plan_ids"]),
         False,
     ),
     "search-logs": Action(

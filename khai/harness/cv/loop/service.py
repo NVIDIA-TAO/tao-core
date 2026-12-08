@@ -90,7 +90,8 @@ from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
 from khai.harness.cv.documents import plain
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
-from khai.harness.cv.loop import run_record
+from khai.harness.cv.loop import plan_index, request_trace, run_record
+from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.loop.records import (
     DEFAULT_OWNER,
     SECONDS_PER_HOUR,
@@ -108,12 +109,13 @@ from khai.harness.cv.loop.records import (
 from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
-from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, resolve_workflow
+from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, Workflow, resolve_workflow
 from khai.harness.cv.runner.mining import mining_method
-from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets
+from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets, masked_json
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
+    FROM_DEFAULT,
     INVALID_PLAN_SPEC,
     INVALID_PLAN_SPEC_MESSAGE,
     PLAN_SPEC_SCHEMA,
@@ -183,11 +185,11 @@ EXECUTION_EVENTS = frozenset(
 EVENTS_SHOWN = 20  # a plan diagnosis' latest execution facts
 DRAFTS_KEPT = 20  # the latest drafts a refused task is matched with (``from_draft``)
 CHANGES_SHOWN = 20  # most of a draft's changes shown with a refusal
-DELIVERY_DIR = "delivery"
-# A plan's record, written when it is created: ``<workspace>/<plan>/plan.json`` (``_write_plan_record``).
-PLAN_FILE = "plan.json"
-PLAN_RECORD_VERSION = 1
-MODEL_CARD = "model_card.json"
+# A plan's record, written when it is created: ``<workspace>/<plan>/plan.json`` (``PLAN_FILE``,
+# ``_write_plan_record``). Version 2 adds the plan's request trace (``request_trace``).
+PLAN_RECORD_VERSION = 2
+# The plan's request trace (``request_trace``), relative to its folder: in its delivery folder.
+TRACE_PATH = f"{DELIVERY_DIR}/{request_trace.TRACE_FILE}"
 MODEL_SUFFIX = ".model"
 LEASE_SECONDS = 120.0
 REPORT_EVENTS = ("submitted", "ended", "handled", "progress", "decision_overdue")
@@ -254,15 +256,23 @@ MAX_AGENT_RUNS = 50
 _LOGGER = logging.getLogger(__name__)
 VALUE_TOLERANCE = 1e-6
 DECISION_KINDS = (LoopStatus.CANDIDATE_FOUND.value, LoopStatus.EXHAUSTED.value, LoopStatus.COMPLETED.value)
-GAP_REPORT_FILE = "gap_report.json"
+GAP_REPORT = "gap_report"  # the gap report's artifact name; ``GAP_REPORT_FILE`` is its delivered file
 # the delivery folder's name of a delivered stage's artifact (``DataGearResult.artifacts``), when not its own
 DELIVERY_FILES = {
-    "gap_report": GAP_REPORT_FILE,
+    GAP_REPORT: GAP_REPORT_FILE,
     "mined_selection": "mined_selection.json",
     "mined_samples": "mined_samples.jsonl",
 }
 
 _REASON = {"type": "string", "minLength": 1, "maxLength": 1000}
+MAX_FACTS_PLANS = 20  # plans one ``plan_facts`` call reads
+PLAN_IDS_SCHEMA = {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": MAX_FACTS_PLANS,
+    "uniqueItems": True,
+    "items": {"type": "string", "minLength": 1},
+}
 _STAGE_REF = {
     "attempt": {"type": "integer", "minimum": 1},
     "stage": {"enum": [gear.value for gear in Gear]},
@@ -427,6 +437,8 @@ class ServicePorts:
     workers: Callable[[], Sequence[WorkerRegistration]] | None = field(
         default=None, compare=False, repr=False
     )
+    # The plan index file (``plan_index.index_path``), which plan searches read; None: no search.
+    plan_index: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -499,8 +511,8 @@ class CvService:
             "task.drafted",
             session_id=self._owner,
             digest=draft["digest"],
-            task=_masked(task),
-            completed=_masked(draft["task"]),
+            task=masked_json(task),
+            completed=masked_json(draft["task"]),
         )
         return draft
 
@@ -516,7 +528,7 @@ class CvService:
                 level=logging.WARNING,
                 session_id=self._owner,
                 plan_id=plan_id,
-                issues=_masked(issues),
+                issues=masked_json(issues),
             )
             return {"valid": False, "issues": issues}
         return {"valid": True, "issues": [], "gears": self._teachers.compile(gears, context)}
@@ -610,10 +622,14 @@ class CvService:
             ],
         }
 
-    def post_command(self, idempotency_key: str, plan_id: str, command: Any) -> dict[str, Any]:
-        """Post the user's command about a plan (``change`` or ``stop``) for the plan supervisor."""
+    def post_command(
+        self, idempotency_key: str, plan_id: str, command: Any, origin: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Post the user's command about a plan (``change`` or ``stop``) for the plan supervisor.
+        ``origin``: the user's request of the turn that posted it (``request_trace.ORIGIN_SCHEMA``),
+        which the request trace of a plan that replaces this one keeps."""
         call = WriteCall(idempotency_key, "post_command", {"plan_id": plan_id, "command": command})
-        return self._once(call, lambda: self._post_command(self._owned_plan(plan_id), command))
+        return self._once(call, lambda: self._post_command(self._owned_plan(plan_id), command, origin))
 
     def reported(self, plan_id: str, event: str, ref: str | None = None) -> dict[str, Any]:
         """Record that the user was told about ``event`` (``REPORT_EVENTS``). ``ref`` is the
@@ -723,7 +739,7 @@ class CvService:
         }
         number = attempt if attempt is not None else len(self._store.attempts(plan_id))
         if number == 0:
-            return _masked({**found, "attempt": None, "stages": []})
+            return masked_json({**found, "attempt": None, "stages": []})
         chosen = self._attempt(plan_id, number)
         stages = []
         for stage in self._store.stages(plan_id):
@@ -734,7 +750,7 @@ class CvService:
                 session["log"] = self._log_lines([f"[khai-gear-{session['job_id']}]"], last=GEAR_LOG_LINES)
             stages.append({**self._stage_detail(stage), "sessions": sessions})
         attempt_facts = {"attempt": number, "revision": chosen.revision, "attempt_reason": chosen.reason}
-        return _masked({**found, **attempt_facts, "stages": stages})
+        return masked_json({**found, **attempt_facts, "stages": stages})
 
     def _conversation_evidence(self) -> dict[str, Any]:
         """``diagnose`` without a plan: this conversation's latest refused calls (``refusals``, from the
@@ -745,7 +761,7 @@ class CvService:
         plans = self._store.plans(self._owner)
         proposal = self._store.proposal(self._owner)
         log_dir = self._ports.log_dir
-        return _masked(
+        return masked_json(
             {
                 "log_dir": None if log_dir is None else str(log_dir),
                 "refusals": self._refusals(frozenset(plan.plan_id for plan in plans), conversation=True),
@@ -759,13 +775,57 @@ class CvService:
             }
         )
 
+    def search_plans(self, sql: str) -> dict[str, Any]:
+        """Find past plans: run ``sql``, one SQLite query a model wrote, over the plan index's ``plans``
+        table (``plan_index.QUERY_COLUMNS``): one row per plan this gateway has, of every conversation,
+        ``this_conversation`` 1 for this owner's. The index is brought up to date first. Returns
+        ``plan_index.run_query``'s result; ``invalid_query`` for a query it refuses."""
+        with self._plan_index() as index:
+            rows = index.rows(config=plan_index.names_config(sql))
+        visible = [{**row, "this_conversation": int(row["session_id"] == self._owner)} for row in rows]
+        return plan_index.run_query(visible, sql)
+
+    def plan_facts(self, plan_ids: Any) -> dict[str, Any]:
+        """The facts of each plan of ``plan_ids`` (``plan_index.plan_facts``), of any conversation, for an
+        observation of it: ``{"plans": [{plan_id, found, facts}]}`` in the order given. ``found`` is false,
+        with no facts, for a plan this gateway does not have or whose record (``plan.json``) or run record
+        (``report.json``) cannot be read."""
+        require_schema(PLAN_IDS_SCHEMA, plan_ids, "invalid_arguments", ARGUMENTS_MESSAGE)
+        found = []
+        for plan_id in plan_ids:
+            try:
+                plan = self._store.plan(plan_id)
+            except NotFoundError:
+                found.append({"plan_id": plan_id, "found": False, "facts": None})
+                continue
+            documents = plan_index.read_documents(self._workspace / plan_id)
+            if not (documents.record and documents.report):
+                found.append({"plan_id": plan_id, "found": False, "facts": None})
+                continue
+            facts = plan_index.plan_facts(plan, self._store.stages(plan_id), documents)
+            found.append({"plan_id": plan_id, "found": True, "facts": facts})
+        return {"plans": found}
+
+    @contextmanager
+    def _plan_index(self) -> Iterator[plan_index.PlanIndex]:
+        """The plan index, brought up to date with the loop store and the plans' folders."""
+        path = self._ports.plan_index
+        if path is None:
+            raise ValidationError("plan_search_unavailable", "This gateway keeps no plan index")
+        index = plan_index.PlanIndex(path)
+        try:
+            index.sync(self._store, self._workspace, self._ports.clock())
+            yield index
+        finally:
+            index.close()
+
     def plan_history(self, plan_id: str) -> dict[str, Any]:
         """The plan store's record of the plan: every attempt with its stages and steps (errors, codes,
         details) and every plan command with its handling. A typed read of the plan store: no other
         plan or owner can be reached through it. Secrets are masked."""
         plan = self._owned_plan(plan_id)
         stages = self._store.stages(plan_id)
-        return _masked(
+        return masked_json(
             {
                 "plan_id": plan_id,
                 "status": plan.status.value,
@@ -1012,17 +1072,23 @@ class CvService:
             )
 
     def propose_plan(
-        self, idempotency_key: str, task: Any, expected_digest: str | None = None
+        self,
+        idempotency_key: str,
+        task: Any,
+        expected_digest: str | None = None,
+        origin: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Complete and check the task like ``create_plan`` and keep it as this owner's plan
         proposal, replacing the one before. No plan exists until the user approves it
         (``approve_plan``). With ``expected_digest``, only the exact task of that draft is
-        proposed. Returns the draft (``task-draft``'s output). A refusal is logged with why and
-        the task (``plan.propose_failed``, ``_logged_refusal``)."""
+        proposed. ``origin`` (``request_trace.ORIGIN_SCHEMA``): what the proposal came from, the user's
+        request of the turn and the intent Intake handed the CV agent, which the plan's request trace
+        keeps. Returns the draft (``task-draft``'s output). A refusal is logged with why and the task
+        (``plan.propose_failed``, ``_logged_refusal``)."""
         call = WriteCall(idempotency_key, "propose_plan", {"task": task, "digest": expected_digest})
         refused = {"idempotency_key": idempotency_key, "digest": expected_digest, "task": task}
         with self._logged_refusal("plan.propose_failed", **refused):
-            return self._once(call, lambda: self._propose_plan(task, expected_digest))
+            return self._once(call, lambda: self._propose_plan(task, expected_digest, origin))
 
     def approve_plan(
         self, idempotency_key: str, user_prompts: Sequence[Mapping[str, str]] = ()
@@ -1078,7 +1144,9 @@ class CvService:
 
     def finish(self, idempotency_key: str, plan_id: str, decision: Any) -> dict[str, Any]:
         """End the loop with ``candidate_found`` or ``exhausted``, or ``completed`` (a workflow that judges no
-        candidate: ``Workflow.profile``)."""
+        candidate: ``Workflow.profile``). The result's ``delivery`` names the delivered files and gives
+        what the plan supervisor's final report quotes (``_deliver``): the KPI's change from the
+        baseline and, for a plan that runs one workflow, its outcome."""
         call = WriteCall(idempotency_key, "finish", {"plan_id": plan_id, "decision": decision})
         return self._once(call, lambda: self._finish(plan_id, decision))
 
@@ -1162,7 +1230,7 @@ class CvService:
         try:
             yield
         except KhaiError as error:
-            refused = _masked({**_reason(error), **fields})
+            refused = masked_json({**_reason(error), **fields})
             log_event(_LOGGER, event, level=logging.WARNING, session_id=self._owner, **refused)
             raise
 
@@ -1194,11 +1262,20 @@ class CvService:
         approved: Proposal | None = None,
         user_prompts: Sequence[Mapping[str, str]] = (),
     ) -> dict[str, Any]:
-        """Compile ``task`` into a new queued plan and keep its record (``_write_plan_record``;
-        ``approved``: the proposal the user approved, when the plan is one; ``user_prompts``: the
-        conversation's user prompts)."""
+        """Compile ``task`` into a new queued plan and keep its record and request trace
+        (``_write_plan_record``). ``approved``: the proposal the user approved, when the plan is one;
+        ``user_prompts``: the conversation's user prompts, whose last is then the request that approved
+        it; a ``replan`` comes from the change commands its parent has pending (``_change_commands``).
+        The PlanSpec names the user requests the plan came from (``trace``,
+        ``request_trace.spec_trace``), and so does the result (``request_trace``, with the trace
+        file's path)."""
         now = self._ports.clock()
-        header = PlanHeader(plan_id=self._ports.new_plan_id(), compiled_at=_timestamp(now), replan=replan)
+        plan_id = self._ports.new_plan_id()
+        prompts = self._prompts_since_last_plan(plan_id, user_prompts)
+        approval = user_prompts[-1] if approved is not None and user_prompts else None
+        commands = self._change_commands(replan.parent_plan_id) if replan is not None else []
+        trace = request_trace.spec_trace(prompts, TRACE_PATH, approved, approval, commands)
+        header = PlanHeader(plan_id=plan_id, compiled_at=_timestamp(now), replan=replan, trace=trace)
         spec = self._compiler.compile(task, expected_digest, header)
         plan = Plan(
             plan_id=header.plan_id,
@@ -1210,28 +1287,44 @@ class CvService:
             parent_plan_id=replan.parent_plan_id if replan else None,
         )
         self._store.add_plan(plan)
-        self._write_plan_record(plan, approved, user_prompts)
+        trace_file = self._write_plan_record(plan, prompts, approved, approval, commands)
         return {
             "plan_id": plan.plan_id,
             "status": plan.status.value,
             "task": spec["source_task"],
             "defaults_applied": spec["defaults_applied"],
+            "request_trace": {**spec["trace"], "file": str(trace_file)},
             **self._execution_facts(plan),
         }
 
+    def _change_commands(self, plan_id: str) -> list[PlanCommand]:
+        """The user's change commands the plan has pending, oldest first: what a plan that replaces it
+        comes from."""
+        pending = self._store.pending_commands(plan_id)
+        return [command for command in pending if command.kind is CommandKind.CHANGE]
+
     def _write_plan_record(
-        self, plan: Plan, approved: Proposal | None, user_prompts: Sequence[Mapping[str, str]] = ()
+        self,
+        plan: Plan,
+        prompts: Sequence[Mapping[str, str]],
+        approved: Proposal | None = None,
+        approval: Mapping[str, str] | None = None,
+        commands: Sequence[PlanCommand] = (),
     ) -> Path:
         """The new plan's record, ``<workspace>/<plan>/plan.json`` (``PLAN_FILE``, canonical JSON
         written atomically), the evidence of what it was created to run with: how it came to be
         (``origin``: ``approved`` from a proposal, ``replan`` of another plan, or ``created``), the
         proposal the user approved (``approved``: when it was proposed, its digest and the summary
-        shown), the user's prompts that led to it (``user_prompts``, ``_prompts_since_last_plan``),
-        the PlanSpec (``plan``), and what the PlanSpec leaves to the site, resolved now
-        (``resolved``: the first teacher's CV methods with their complete params and its whole
-        configuration, ``PlanCompiler.resolved``; the gateway's LLM endpoint and its gap analysis' VLM
-        endpoint, without their keys; the CV defaults). It is written in the plan's transaction: a plan
-        whose record cannot be written is not created. Later revisions are not added to it.
+        shown), the user's prompts that led to it (``user_prompts``: ``prompts``, those since the
+        owner's plan before, ``_prompts_since_last_plan``), the PlanSpec (``plan``), what the PlanSpec
+        leaves to the site, resolved now (``resolved``: the first teacher's CV methods with their
+        complete params and its whole configuration, ``PlanCompiler.resolved``; the gateway's LLM
+        endpoint and its gap analysis' VLM endpoint, without their keys; the CV defaults) and its request
+        trace (``request_trace``, ``request_trace.build``: the confirmed TaskSpec with the user requests,
+        the intent and the TaskSpec as the CV agent wrote it, the request that approved it, the change
+        commands a replan came from). The request trace is also written to the plan's delivery folder
+        (``TRACE_PATH``), and its path returned. Both are written in the plan's transaction: a plan whose
+        record cannot be written is not created. Later revisions are not added to them.
 
         The gateway log gets the record too (``plan.approved``, or ``plan.created`` for a replan or a
         direct create): the plan as JSON, its strings' secrets masked, without the CV defaults (its
@@ -1240,11 +1333,23 @@ class CvService:
             origin = "approved"
         else:
             origin = "replan" if plan.parent_plan_id is not None else "created"
+        created_at = _timestamp(plan.created_at)
+        trace = request_trace.build(
+            spec=plan.spec,
+            owner=plan.owner,
+            created_at=created_at,
+            origin=origin,
+            prompts=prompts,
+            timestamp=_timestamp,
+            proposal=approved,
+            approval=approval,
+            commands=commands,
+        )
         record = {
             "schema_version": PLAN_RECORD_VERSION,
             "plan_id": plan.plan_id,
             "owner": plan.owner,
-            "created_at": _timestamp(plan.created_at),
+            "created_at": created_at,
             "origin": origin,
             "approved": None
             if approved is None
@@ -1253,7 +1358,7 @@ class CvService:
                 "digest": approved.digest,
                 "summary": approved.draft["summary"],
             },
-            "user_prompts": self._prompts_since_last_plan(plan, user_prompts),
+            "user_prompts": [dict(prompt) for prompt in prompts],
             "plan": plan.spec,
             "resolved": {
                 **self._compiler.resolved(plan.spec["gears"]),
@@ -1261,8 +1366,10 @@ class CvService:
                 "vlm_endpoint": self._ports.context.vlm_endpoint,
                 "cv_defaults": self._ports.context.defaults,
             },
+            "request_trace": trace,
         }
         path = atomic_json(self._workspace / plan.plan_id / PLAN_FILE, record)
+        trace_file = atomic_json(self._workspace / plan.plan_id / TRACE_PATH, trace)
         resolved = {name: value for name, value in record["resolved"].items() if name != "cv_defaults"}
         log_event(
             _LOGGER,
@@ -1271,11 +1378,16 @@ class CvService:
             session_id=plan.owner,
             origin=origin,
             record=str(path),
-            plan=_masked({**record, "resolved": resolved}),
+            request_trace=str(trace_file),
+            plan=masked_json({**record, "resolved": resolved}),
         )
-        return path
+        return trace_file
 
-    def _propose_plan(self, task: Any, expected_digest: str | None) -> dict[str, Any]:
+    def _propose_plan(
+        self, task: Any, expected_digest: str | None, origin: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        if origin is not None:
+            require_schema(request_trace.ORIGIN_SCHEMA, origin, "invalid_arguments", ARGUMENTS_MESSAGE)
         draft = self._compiler.draft(task)
         if expected_digest is not None and draft["digest"] != expected_digest:
             raise ValidationError(
@@ -1283,17 +1395,17 @@ class CvService:
                 "The task differs from the draft with that digest",
                 {"expected_digest": draft["digest"]},
             )
-        proposal = Proposal(task, draft["digest"], draft, self._ports.clock())
+        proposal = Proposal(task, draft["digest"], draft, self._ports.clock(), origin or None)
         self._store.put_proposal(self._owner, proposal)
         return {**draft, "proposed": True}
 
     def _prompts_since_last_plan(
-        self, plan: Plan, user_prompts: Sequence[Mapping[str, str]]
+        self, plan_id: str, user_prompts: Sequence[Mapping[str, str]]
     ) -> list[dict[str, str]]:
-        """The prompts that led to ``plan``: those of ``user_prompts`` (the conversation's, oldest
-        first) after the latest one an earlier plan of this owner keeps in its record; all of them
+        """The prompts that led to the plan ``plan_id``: those of ``user_prompts`` (the conversation's,
+        oldest first) after the latest one an earlier plan of this owner keeps in its record; all of them
         when no earlier record keeps one (the first plan, or plans recorded before prompts were)."""
-        earlier = [other for other in self._store.plans(self._owner) if other.plan_id != plan.plan_id]
+        earlier = [other for other in self._store.plans(self._owner) if other.plan_id != plan_id]
         kept: set[str] = set()
         for other in reversed(earlier):
             try:
@@ -1365,8 +1477,12 @@ class CvService:
         self._store.update_plan(plan)
         return plan
 
-    def _post_command(self, plan: Plan, command: Any) -> dict[str, Any]:
+    def _post_command(
+        self, plan: Plan, command: Any, origin: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
         require_schema(COMMAND_SCHEMA, command, "invalid_command", ARGUMENTS_MESSAGE)
+        if origin is not None:
+            require_schema(request_trace.ORIGIN_SCHEMA, origin, "invalid_arguments", ARGUMENTS_MESSAGE)
         replaced_by = self._store.replaced_by(plan.plan_id)
         if replaced_by is not None:
             raise ConflictError(
@@ -1387,6 +1503,7 @@ class CvService:
             kind=kind,
             text=command["text"],
             created_at=self._ports.clock(),
+            origin=origin or None,
         )
         self._store.add_command(stored)
         return {
@@ -1441,15 +1558,17 @@ class CvService:
     @staticmethod
     def _expected_seconds(plan: Plan, typical: float | None, now: float) -> float | None:
         """How long ``plan`` is expected to run from ``now``: a queued plan the typical run time
-        (``typical``) and an executing one what is left of it, either way never past its wall-clock
-        budget (``budget.wall_clock_s``). None when neither is known, or when an executing plan without a
-        wall-clock budget has already run longer than the typical time."""
+        (``typical``) and an executing one what is left of it, either way never past the maximum runtime
+        the user gave it (``budget.wall_clock_s``; a default one, ``_default_runtime``, bounds the plan
+        but says nothing of how long it runs). None when neither is known, or when an executing plan
+        without such a limit has already run longer than the typical time."""
         bounds = []
+        limited = not _default_runtime(plan)
         if plan.started_at is None:
-            limit = plan.spec["budget"].get("wall_clock_s")
+            limit = plan.spec["budget"].get("wall_clock_s") if limited else None
             bounds += [value for value in (limit, typical) if value is not None]
         else:
-            if plan.deadline is not None:
+            if plan.deadline is not None and limited:
                 bounds.append(max(0.0, plan.deadline - now))
             if typical is not None and now - plan.started_at < typical:
                 bounds.append(typical - (now - plan.started_at))
@@ -1589,6 +1708,10 @@ class CvService:
                 {"replaced_by": replaced_by},
             )
         task = dict(old.spec["source_task"])
+        budget = change.get("budget")
+        if _default_runtime(old) and not (isinstance(budget, Mapping) and "wall_clock_s" in budget):
+            # a default maximum runtime stays a default: the new plan gets the one configured now
+            task["budget"] = {key: value for key, value in task["budget"].items() if key != "wall_clock_s"}
         if "workflow" in change:
             task.pop(workflow_id(task))  # the old workflow's settings go with it
         for block in REPLACED_BLOCKS:
@@ -1644,7 +1767,11 @@ class CvService:
 
     def _profile(self, plan: Plan) -> PlanProfile:
         """The plan profile of the plan's workflow (``Workflow.profile``)."""
-        return resolve_workflow(plan.spec["source_task"]["workflow"], self._context.workflows).profile()
+        return self._workflow(plan).profile()
+
+    def _workflow(self, plan: Plan) -> Workflow:
+        """The plan's workflow: its request's predefined id or composed config."""
+        return resolve_workflow(plan.spec["source_task"]["workflow"], self._context.workflows)
 
     def _judges_nothing(self, plan: Plan) -> bool:
         """Whether the plan's workflow judges no candidate: it ends ``completed`` once its steps ran."""
@@ -1773,8 +1900,11 @@ class CvService:
         finish: the deployable model (the candidate's, else the best Data Gear checkpoint; when it is
         a local file and the workflow delivers a checkpoint: a gap analysis alone delivers no model),
         its model card (``model_card.json``: the task, the deployed model, where it came from, every
-        target with its judged value and ``met``, and the file's sha256) and
+        target with its judged value and ``met``, the KPI's change from the baseline (``kpi_change``,
+        ``run_record.kpi_change``) and the file's sha256) and
         the plan's run record (``report.json``, final) and ``report.md`` printed from it (``run_record``).
+        Returns where they are, with the card's ``kpi_change`` and the record's ``outcome`` (None for the
+        DEFT loop), for the plan supervisor to report.
         """
         directory = self._workspace / plan.plan_id / DELIVERY_DIR
         directory.mkdir(parents=True, exist_ok=True)
@@ -1805,14 +1935,17 @@ class CvService:
             **({"files": files} if files else {}),
             **({"mined": mined} if (mined := _mined_summary(directory, files)) else {}),
         }
+        record = self._write_record(self._store.plan(plan.plan_id), card)
+        card["kpi_change"] = run_record.kpi_change(record)
         (directory / MODEL_CARD).write_text(json.dumps(card, indent=2))
-        self._write_record(self._store.plan(plan.plan_id), card)
         return {
             "directory": str(directory),
             "model": str(delivered) if delivered else None,
             "model_card": str(directory / MODEL_CARD),
             "report": str(directory / run_record.REPORT_FILE),
             "record": str(directory / run_record.RECORD_FILE),
+            "kpi_change": card["kpi_change"],
+            "outcome": record["outcome"],
         }
 
     def _made(self, plan_id: str, candidate: Mapping[str, Any]) -> dict[str, Any]:
@@ -1824,10 +1957,10 @@ class CvService:
         made = (stage.outcome or {}).get("artifacts") or {}
         return {name: location for name, location in made.items() if name != "checkpoint"}
 
-    def _write_record(self, plan: Plan, card: Mapping[str, Any] | None = None) -> None:
+    def _write_record(self, plan: Plan, card: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """The plan's run record and its report into the delivery folder: ``final`` with the delivered
         model ``card`` or once a failed workflow step ended the plan (``_step_failed``), else ``running``
-        (written each time a gear stage ends or its run finishes a step)."""
+        (written each time a gear stage ends or its run finishes a step). Returns the record."""
         directory = self._workspace / plan.plan_id / DELIVERY_DIR
         directory.mkdir(parents=True, exist_ok=True)
         final = card is not None or self._step_failed(plan)
@@ -1835,12 +1968,24 @@ class CvService:
         record = run_record.build(self._record_inputs(plan, card), state)
         (directory / run_record.RECORD_FILE).write_text(json.dumps(record, indent=2))
         (directory / run_record.REPORT_FILE).write_text(run_record.render(record))
+        return record
 
     def _record_inputs(self, plan: Plan, card: Mapping[str, Any] | None) -> dict[str, Any]:
         """What ``run_record.build`` reads, from the store: the KPI (judged by the delivered stage, else
-        by the latest judged stage), the budget, every attempt's Data Gear rounds, the model card."""
+        by the latest judged stage), the budget, every attempt's Data Gear rounds, the model card, and
+        for a plan that runs one workflow rather than the DEFT loop (its plan supervisor may only
+        finish it) its ``outcome``: the workflow, what its stage measured and the gap report it
+        delivered."""
         stages = self._store.stages(plan.plan_id)
         attempts = self._store.attempts(plan.plan_id)
+        workflow = self._workflow(plan)
+        profile = workflow.profile()
+        skipped = {
+            role
+            for stage in stages
+            for role in (((stage.outcome or {}).get("signals") or {}).get("skipped_datasets") or {})
+        }
+        data = run_record.data_of(plan.spec["source_task"]["data"], skipped)
         kpi = targets(plan.spec["gears"])[ACCURACY]
         judged = (card or {}).get("targets", {}).get(ACCURACY)
         if judged is None:
@@ -1852,7 +1997,7 @@ class CvService:
             "resumable": self._resumable(plan),
             "reason": plan.reason,
             "generated_at": _timestamp(self._ports.clock()),
-            "data": plan.spec["source_task"]["data"],
+            "data": data,
             "kpi": {
                 **kpi,
                 "value": judged.get("value"),
@@ -1874,11 +2019,31 @@ class CvService:
                 for attempt in attempts
             ],
             "delivered": card,
-            "unjudged": LoopStatus.COMPLETED.value in self._profile(plan).ends_as,
+            "unjudged": LoopStatus.COMPLETED.value in profile.ends_as,
+            "trains": CHECKPOINT in profile.delivers,
             "planning_model": self._model_usage(plan.plan_id),
             "progress": self._live_progress(stages),
             "decision_provenance": self._decision_provenance(stages),
             "wall_seconds": self._ports.clock() - plan.started_at if plan.started_at is not None else None,
+            "outcome": None if "propose" in profile.actions else self._outcome(plan, workflow, stages, card),
+        }
+
+    def _outcome(
+        self, plan: Plan, workflow: Workflow, stages: Sequence[Stage], card: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        """What ``run_record`` summarizes as the outcome of a plan that runs one workflow: the workflow
+        (its id, title and kinds of step in order), what its delivered stage measured (else its latest
+        stage that measured anything, ``_measured``) and the gap report it delivered."""
+        directory = self._workspace / plan.plan_id / DELIVERY_DIR
+        files = (card or {}).get("files") or {}
+        return {
+            "workflow": {
+                "id": workflow.id,
+                "title": workflow.title,
+                "steps": list(dict.fromkeys(step["step"] for step in workflow.steps())),
+            },
+            "metrics": _measured(stages, card),
+            "gap_report": _delivered_json(directory, files.get(GAP_REPORT)),
         }
 
     def _data_gear_methods(self, stages: list[Stage], attempt: int) -> Mapping[str, Any]:
@@ -2405,6 +2570,8 @@ class CvService:
             "reason": plan.reason,
             # when the plan executor started it (shifted past any time it spent failed)
             "started_at": None if plan.started_at is None else _timestamp(plan.started_at),
+            # the user requests the plan came from (plans created before it was kept have none)
+            "request_trace": plan.spec.get("trace"),
             "targets": targets(gears),
             "decision_provenance": self._decision_provenance(stages),
             "budget": self._budget_view(plan, len(attempts)),
@@ -2474,17 +2641,6 @@ class CvService:
             "judgment": stage.judgment,
             "steps": steps,
         }
-
-
-def _masked(value: Any) -> Any:
-    """A JSON value with the secrets of each of its strings masked (``mask_secrets``)."""
-    if isinstance(value, str):
-        return mask_secrets(value)
-    if isinstance(value, Mapping):
-        return {key: _masked(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_masked(item) for item in value]
-    return value
 
 
 def _reason(error: KhaiError) -> dict[str, Any]:
@@ -2606,6 +2762,13 @@ def _named_blocks(issues: Any, task: Any) -> list[str]:
         return []
     text = "\n".join(str(issue) for issue in issues)
     return [key for key in task if re.search(rf"(?<![\w./-]){re.escape(str(key))}(?=[/:.\[\s,]|$)", text)]
+
+
+def _default_runtime(plan: Plan) -> bool:
+    """Whether the plan's maximum runtime (``budget.wall_clock_s``) is a default's, not the user's
+    (``execution_constraints.runtime.source``, recorded when the plan was compiled)."""
+    runtime = (plan.spec.get("execution_constraints") or {}).get("runtime") or {}
+    return runtime.get("source") == FROM_DEFAULT
 
 
 def _with_proposed_gpu(proposal: Proposal) -> Any:
@@ -2733,13 +2896,8 @@ def _mined_summary(directory: Path, files: Mapping[str, str]) -> dict[str, Any] 
     """What a mining-only plan mined, from its delivered ``mined_selection.json``: the ``count`` of pool
     samples, ``by_kind`` (per failure kind routed to mining: its failures and their proxy samples) and
     the files holding the samples; None when the plan delivered no selection."""
-    if "mined_selection" not in files:
-        return None
-    try:
-        selection = json.loads((directory / files["mined_selection"]).read_text())
-    except (OSError, ValueError):
-        return None
-    if not isinstance(selection, Mapping):
+    selection = _delivered_json(directory, files.get("mined_selection"))
+    if selection is None:
         return None
     return {
         "count": selection.get("count"),
@@ -2747,6 +2905,34 @@ def _mined_summary(directory: Path, files: Mapping[str, str]) -> dict[str, Any] 
         "selection": files["mined_selection"],
         **({"samples": files["mined_samples"]} if "mined_samples" in files else {}),
     }
+
+
+def _delivered_json(directory: Path, name: str | None) -> Mapping[str, Any] | None:
+    """The JSON object the delivery folder holds at ``name`` (its path there), or None when there is none
+    or it does not read as one."""
+    if not name:
+        return None
+    try:
+        document = json.loads((directory / name).read_text())
+    except (OSError, ValueError):
+        return None
+    return document if isinstance(document, Mapping) else None
+
+
+def _measured(stages: Sequence[Stage], card: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The metrics the delivered stage measured (``card``'s ``from``; without a card, the latest stage
+    that measured any): those of its step that gave the KPI's value, else of its last step that
+    measured anything, as the stage outcome keeps them (``limits.report_metrics``)."""
+    delivered = (card or {}).get("from")
+    for stage in reversed(stages):
+        if delivered and (stage.attempt, stage.gear.value) != (delivered["attempt"], delivered["stage"]):
+            continue
+        outcome = stage.outcome or {}
+        steps = [step for step in outcome.get("steps") or () if step.get("metrics")]
+        if steps:
+            gave_kpi = ((outcome.get("targets") or {}).get(ACCURACY) or {}).get("step")
+            return dict(next((step for step in steps if step["step"] == gave_kpi), steps[-1])["metrics"])
+    return {}
 
 
 def _deliver_files(directory: Path, artifacts: Mapping[str, Any]) -> dict[str, str]:

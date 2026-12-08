@@ -127,24 +127,33 @@ def _location(role: str, entry: Any) -> tuple[str | None, list[Issue]]:
 
 def stage_datasets(
     context: StagingContext, data: Mapping[str, Any], data_format: str
-) -> tuple[dict[str, Any], list[Issue]]:
-    """Every role's snapshot reference, and an issue per role that cannot be staged (``data``: a
-    normalized request's ``data`` block).
+) -> tuple[dict[str, Any], list[Issue], dict[str, str]]:
+    """Every role's snapshot reference, an issue per role that cannot be staged, and the ``if_present``
+    roles skipped because their location was not there (``data``: a normalized request's ``data``
+    block). An ``if_present`` location that probes unreachable is left out without an issue; any other
+    staging failure of it is an issue like any role's.
     """
-    datasets, issues = {}, []
+    datasets, issues, skipped = {}, [], {}
     for role, entry in data.items():
         location, found = _location(role, entry)
         issues += found
         if location is None:
             continue
         try:
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("if_present")
+                and not context.datasets.probe(location)["reachable"]
+            ):
+                skipped[role] = location
+                continue
             datasets[role] = stage(context, Staging(role, location, data_format))
         except (KhaiError, ValueError, OSError) as error:
             message = f"{location} could not be staged as a {data_format} dataset: {error}"
             if not _job_failure(error):  # a failed Job's error says the cause; the data may be fine
                 message += f". Prepare it in the task's layout ({DATASET_MANIFEST_FILE} and images/)"
             issues.append({"code": ErrorCode.DATASET, "path": ["data", role], "message": message})
-    return datasets, issues
+    return datasets, issues, skipped
 
 
 def _job_failure(error: Exception) -> bool:
@@ -201,13 +210,14 @@ def check_datasets(
     try:
         return context.datasets.check_disjoint(datasets), []
     except KhaiError as error:
-        return {}, [
-            {
-                "path": list(error.detail.get("path") or ["datasets"]),
-                "code": error.code,
-                "message": error.message,
-            }
-        ]
+        issue = {
+            "path": list(error.detail.get("path") or ["datasets"]),
+            "code": error.code,
+            "message": error.message,
+        }
+        if error.detail.get("overlaps"):
+            issue["overlaps"] = error.detail["overlaps"]
+        return {}, [issue]
 
 
 def _check_binding(
@@ -283,10 +293,11 @@ def check_experiment(
         )
     settings = dict(experiment.get("settings", {}))
     _check_settings(workflow, settings)
-    if not set(workflow.dataset_roles) <= set(inputs.datasets):
+    missing = set(workflow.required_roles) - set(inputs.datasets)
+    if missing:
         fail(
             ErrorCode.MISSING_DATASETS,
-            f"Workflow {workflow.id} requires dataset roles {list(workflow.dataset_roles)}",
+            f"Workflow {workflow.id} requires dataset roles {sorted(missing)}",
         )
     return host, workflow, settings
 

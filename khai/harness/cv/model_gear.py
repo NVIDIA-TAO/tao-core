@@ -136,7 +136,7 @@ class ModelGearSessions(GearSessions):
         workflow, the trained teacher as the starting checkpoint.
         """
         context = self._site.context
-        _, datasets, _ = self.staged(job, bound, providers, control)
+        _, datasets, _, _ = self.staged(job, bound, providers, control)
         workflow = resolve_workflow(job["workflow"], context.workflows)
         issues = workflow.settings_issues(job["settings"], ["settings"])
         if issues:

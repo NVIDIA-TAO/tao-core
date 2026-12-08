@@ -76,6 +76,9 @@ class RunSpec(Document):
     model: Optional[RunModelConfig] = None
     checkpoint: Ref
     datasets: dict[Role, Ref]
+    # the ``if_present`` roles staging left out because their location was not there ({role: location});
+    # not identifying: the run is the same whether the optional role is there or not
+    skipped_datasets: Optional[dict[Role, Text]] = None
     scoring: Optional[Scoring] = None  # {task_id: options}: the same for every run spec
     # {module: {name, params}}: the request's methods over the CV defaults, the run's decision values
     methods: Optional[dict[Module, MethodSpec]] = None

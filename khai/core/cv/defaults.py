@@ -100,10 +100,11 @@ class DeploymentPlanning(Document):
 
 
 class PlanBudget(Document):
-    """The ``planner.budget`` section: the GPU-hour budget of a plan whose request and site task defaults
-    give none."""
+    """The ``planner.budget`` section: the GPU-hour budget and the maximum runtime (``wall_clock_s``, the
+    plan's wall time from its start) of a plan whose request and site task defaults give none."""
 
     gpu_hours: PositiveFloat
+    wall_clock_s: PositiveFloat
 
 
 class Planner(Document):
@@ -459,8 +460,9 @@ def default_values() -> dict[str, Any]:
                 "embedding_roles": ["proxy", "mining_pool"],
             },
             "workflows": {"data_gear": "deft_mining", "model_gear": "compress", "hpo_gear": "hpo"},
-            # a plan's GPU-hour budget when neither the request nor the site's task defaults give one
-            "budget": {"gpu_hours": 200},
+            # a plan's GPU-hour budget and maximum runtime (100 hours) when neither the request nor the
+            # site's task defaults give them
+            "budget": {"gpu_hours": 200, "wall_clock_s": 360000},
             "deployment": {
                 "budget_splits": {
                     "data_gear": {"teacher": 0.9, "reserve": 0.1},

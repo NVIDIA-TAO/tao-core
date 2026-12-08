@@ -7,8 +7,11 @@ One record per plan, rebuilt from the loop and gear-session records each time a 
 plan's records (Data Gear rounds, judged targets, budget, delivered model card) or computed here by a fixed
 rule; the plan supervisor's own words appear only as its labelled ``planner_note``. The stop case,
 each root cause's status and the next steps come from the rules in ``VOCABULARY``, never from a model.
-``check`` refuses a record that contradicts itself; ``render`` prints ``report.md`` from the record
-alone.
+The KPI's change from the start checkpoint (the baseline) to the delivered model is given absolute and
+relative, for the plan and for each round. A plan that runs one workflow rather than the DEFT loop (an
+evaluation, a gap analysis, mining or training on its own) also gets its ``outcome``: what its evaluation
+scored, a summary of its gap analysis and what it mined. ``check`` refuses a record that contradicts
+itself; ``render`` prints ``report.md`` from the record alone.
 
 Not in this version: the test-set (benchmark) score (the sealed benchmark is not scored by a plan yet),
 planning-model tokens per plan, and a root cause status outside the model.
@@ -19,12 +22,15 @@ from typing import Any
 
 from khai.harness.agents.decision_provenance import disclosure, summarize
 
-SCHEMA_VERSION = "khai.run-record.v0.2"
+SCHEMA_VERSION = "khai.run-record.v0.3"  # v0.3 adds the KPI's absolute and relative change and the outcome
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
 RUNNING, FINAL = "running", "final"
 IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets them
 PAUSE_AFTER = 2  # attempts without a clear improvement
 TOP_CAUSES = 5  # causes listed in the report and turned into next steps
+TOP_FAILURES = 5  # failure groups an outcome's gap analysis lists, by the analyzer's rank
+EXAMPLES = 3  # example sample ids of each listed failure group
+POLICY_KEYS = ("top_k", "max_samples", "min_similarity")  # the mining policy an outcome shows
 FIRST_SCREEN_ACTIONS = 3
 TUNING, POOL, TEST, TRAINING = "tuning", "pool", "test", "training"
 ROLES = {  # dataset role -> its data role and what KHAI may do with it
@@ -45,6 +51,7 @@ SENT_BY_METHOD = {
     ): "tuning-set images and attribute claims, to its VLM endpoint (verification)",
 }
 TEST_NOT_SCORED = "not scored (a plan does not score the sealed benchmark yet)"
+TEST_NOT_GIVEN = "not scored (no benchmark was given)"
 START = "start"  # the delivered checkpoint is the one the attempt started from
 KEEP_BEST_RULE = "keep a round only when it beats the best tuning-set score so far"
 KEEP_TRAINED_RULE = "keep the trained checkpoint as it is (the workflow judges no candidate)"
@@ -74,6 +81,22 @@ VOCABULARY = {
     },
     "group_map": "mean average precision over measured query IDs supplied for the group",
     "gain_over_failed": "the group's mAP change minus the change over measured mining seed queries",
+    "change": "the delivered round's mean AP change over the searches scored both before and after that "
+    "round, with the half-width of its 95% range (a paired bootstrap)",
+    "absolute_change": "the later tuning-set score minus the earlier one, in the metric's units: for the "
+    "plan, end minus start (the delivered model against the start checkpoint, the baseline); for a round, "
+    "after minus before. None when a score is missing or the plan trains no candidate",
+    "relative_change": "the absolute change divided by the earlier score (0.1 is 10%); also None when that "
+    "score is 0",
+    "outcome": "what a plan that runs one workflow (not the DEFT loop) found: what its evaluation scored, "
+    "its gap analysis summarized and what it mined, copied or counted from their results",
+    "gap_analysis": {
+        "failed": "tuning-set samples with at least one failure (the analyzer's count); None when the "
+        "analyzer counted them by a hardness threshold, which is not the population of its failure groups",
+        "affected": "distinct samples the kind's failure groups list; a lower bound (at_least) when a group "
+        "lists fewer samples than it affects",
+        "group": "the failure group's slice of the data; None for the failure kind as a whole",
+    },
     "verdicts": {
         "improved": f"the cause's gain over failed searches is {IMPROVED_BAR} or more mAP on the tuning set",
         "hurt": f"the cause's gain over failed searches is {HURT_BAR} or less",
@@ -91,6 +114,16 @@ VOCABULARY = {
 }
 
 
+def data_of(data: Mapping[str, Any], skipped: set[str]) -> dict[str, Any]:
+    """The request's ``data`` without the ``if_present`` roles a plan's staging skipped: a skipped
+    role reads as if it was never given (a skipped benchmark scores ``TEST_NOT_GIVEN``)."""
+    return {
+        role: entry
+        for role, entry in data.items()
+        if role not in skipped or not (isinstance(entry, Mapping) and entry.get("if_present"))
+    }
+
+
 def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     """The run record of ``plan``: a mapping the loop service assembles from its store, with
     ``plan_id``, ``status``, ``resumable`` (whether ``resume_plan`` takes it), ``reason`` (the plan
@@ -100,9 +133,13 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     ``budget`` (``gpu_hours``, ``gpu_hours_used``, ``max_teachers``, ``teachers_used``),
     ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``), ``delivered``
     (the model card, or None while the plan runs), ``unjudged`` (the workflow judges no candidate: it
-    keeps what it trained, ``Workflow.profile``), ``planning_model`` (its ``calls`` and tokens tagged
+    keeps what it trained, ``Workflow.profile``), ``trains`` (the workflow has a training step; True
+    when not given), ``planning_model`` (its ``calls`` and tokens tagged
     with the plan, or None when the telemetry cannot total them), ``progress`` (the running stage's,
-    or None) and ``wall_seconds`` (since the plan started, or None).
+    or None), ``wall_seconds`` (since the plan started, or None) and ``outcome``: for a plan that runs
+    one workflow rather than the DEFT loop, its ``workflow`` (``id``, ``title`` and ``steps``), the
+    ``metrics`` its delivered stage measured and the ``gap_report`` it delivered (the analyzer's
+    result, or None); None or absent for the DEFT loop.
     """
     rounds = [
         {**record, "attempt": attempt["number"], "key": _round_key(attempt, record, plan["attempts"])}
@@ -117,14 +154,20 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     if case == "worker_failed" and not plan["resumable"]:  # a failed workflow step: nothing to resume
         case = "step_failed"
     unjudged = bool(plan.get("unjudged"))
-    delivered_round = _delivered_round(rounds, plan.get("delivered"), unjudged)
+    trains = bool(plan.get("trains", True))
+    trained = bool(rounds) and trains  # a round trained a checkpoint (a mining-only round trains none)
+    delivered_round = _delivered_round(rounds, plan.get("delivered"), unjudged, trained)
     start = _metric(rounds[0]["effect"]["metric_before"], kpi["metric"]) if rounds else None
     end = kpi.get("value")
     if start is None and delivered_round == START:  # the end score is the start checkpoint's own
         start = end
-    rule = KEEP_BEST_RULE if not unjudged else KEEP_TRAINED_RULE if rounds else NOTHING_TRAINED_RULE
-    route = TRAINED if unjudged else MINED
-    spread = [f"{ONE_RUN}, so the run-to-run spread is not measured"] if rounds else []  # nothing trained
+    rule = KEEP_BEST_RULE if not unjudged else KEEP_TRAINED_RULE if trained else NOTHING_TRAINED_RULE
+    route = TRAINED if unjudged and trains else MINED
+    spread = [f"{ONE_RUN}, so the run-to-run spread is not measured"] if trained else []
+    test_set = TEST_NOT_SCORED if "benchmark" in plan["data"] else TEST_NOT_GIVEN
+    # A plan that trains nothing has no candidate to compare with its start checkpoint.
+    compared = changes(start, end) if rule != NOTHING_TRAINED_RULE else changes(None, None)
+    outcome = plan.get("outcome")
     record = {
         "header": {
             "schema_version": SCHEMA_VERSION,
@@ -144,14 +187,15 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
                 "data_role": TUNING,
                 "start": start,
                 "end": end,
+                **compared,
                 "change": _change(rounds, delivered_round),
                 "end_is": delivered_round,
                 "target": kpi["target"],
                 "direction": kpi["direction"],
                 "gap": _gap(kpi, end),
             },
-            "test_set": TEST_NOT_SCORED,
-            "main_caveat": "; ".join([*spread, TEST_NOT_SCORED]),
+            "test_set": test_set,
+            "main_caveat": "; ".join([*spread, test_set]),
         },
         "vocabulary": VOCABULARY,
         "constraints": {
@@ -169,6 +213,9 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             {"delivered": delivered_round, "selection_rule": rule},
             {"metric": kpi["metric"], "start": start, "end": end},
         ),
+        "outcome": (
+            _outcome(outcome, kpi, delivered_round, plan.get("delivered"), rounds) if outcome else None
+        ),
         "failure_base": base,
         "root_causes": causes,
         "unexplained_share": unexplained,
@@ -180,9 +227,9 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             if cause["status"] == "paused"
         ],
         "not_checked": [
-            "the test set: " + TEST_NOT_SCORED,
+            "the test set: " + test_set,
             "near copies and the same person across the tuning set and the data pool: not measured",
-            *([f"the run-to-run spread: {ONE_RUN}"] if rounds else []),
+            *([f"the run-to-run spread: {ONE_RUN}"] if trained else []),
             "whether the gain holds on live traffic",
             "what the planning model receives: not audited",
         ],
@@ -258,6 +305,24 @@ def check(record: Mapping[str, Any]) -> None:
         raise ValueError("The run record contradicts itself: " + "; ".join(issues))
 
 
+def kpi_change(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The KPI's change as the model card shows it, from the record's headline: the tuning-set score of
+    the start checkpoint (``baseline``) and of the delivered model (``candidate``: None when the plan
+    trains nothing, so it has no candidate), their difference (``absolute_change``) and that over the
+    baseline (``relative_change``)."""
+    headline = record["header"]["headline"]
+    checkpoints = (record.get("final") or {}).get("checkpoints") or {}
+    trained = checkpoints.get("selection_rule") != NOTHING_TRAINED_RULE
+    return {
+        "metric": headline["metric"],
+        "data_role": headline["data_role"],
+        "baseline": headline["start"],
+        "candidate": headline["end"] if trained else None,
+        "absolute_change": headline["absolute_change"],
+        "relative_change": headline["relative_change"],
+    }
+
+
 def render(record: Mapping[str, Any]) -> str:
     """``report.md`` from the record alone: the first screen, then the detail."""
     header, final = record["header"], record["final"]
@@ -273,6 +338,11 @@ def render(record: Mapping[str, Any]) -> str:
         f"- **{headline['metric']} on the tuning set:** {_fmt(headline['start'])} → {_fmt(headline['end'])}"
         f"{_change_text(headline['change'])}; target {_goal(headline)}"
         + (f", short by {_fmt(headline['gap'])}" if header["target_met"] is False else ""),
+        *(
+            [f"- **Change from the baseline:** {_change_pair(headline)}"]
+            if headline.get("absolute_change") is not None
+            else []
+        ),
         f"- **Test set:** {header['test_set']}",
         f"- **Model to use:** {_model_text(final, stop['case'])}",
         *_delivered_lines(final),
@@ -292,6 +362,7 @@ def render(record: Mapping[str, Any]) -> str:
         )
     if stop["planner_note"]:
         lines.append(f"- **Plan supervisor's note:** {stop['planner_note']}")
+    lines += _outcome_lines(record)
     base, causes = record["failure_base"], record["root_causes"]
     if header["schema_version"] == "khai.run-record.v0.1":
         base = None  # This report recorded a mining seed count as its failure population.
@@ -329,13 +400,14 @@ def render(record: Mapping[str, Any]) -> str:
         "",
         "## Rounds",
         "",
-        "| Round | Aimed at | Asked | Added | Tuning " + headline["metric"] + " | GPU-hours | Kept |",
-        "|---|---|---|---|---|---|---|",
+        f"| Round | Aimed at | Asked | Added | Tuning {headline['metric']} | Change | GPU-hours | Kept |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for key, it in record["iterations"].items():
         lines.append(
             f"| {key} | {it['aimed_at']} | {_fmt(it['asked'])} | {_fmt(it['added'])} "
             f"| {_fmt(it['tuning'][0])} → {_fmt(it['tuning'][1])}{_change_text(it['change'])} "
+            f"| {_change_pair(it) if it.get('absolute_change') is not None else 'n/a'} "
             f"| {_fmt(it['gpu_hours'])} | {_yes(it['kept'])} |"
         )
     budget = record["constraints"]["budget"]
@@ -491,12 +563,14 @@ def _failure_base(rounds: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] |
 
 def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
     effect, action = record["effect"], record["action"]
+    before, after = _metric(effect["metric_before"], metric), _metric(effect["metric_after"], metric)
     return {
         "asked": action.get("max_samples"),
         "added": action.get("selected"),
         "training_rows": action.get("training_rows"),
         "epochs": action.get("epochs"),
-        "tuning": [_metric(effect["metric_before"], metric), _metric(effect["metric_after"], metric)],
+        "tuning": [before, after],
+        **changes(before, after),
         "change": effect.get("map_change"),
         "gpu_hours": _hours(record),
         "kept": effect.get("kept"),
@@ -512,13 +586,16 @@ def _hours(record: Mapping[str, Any]) -> float | None:
 
 
 def _delivered_round(
-    rounds: Sequence[Mapping[str, Any]], card: Mapping[str, Any] | None, unjudged: bool
+    rounds: Sequence[Mapping[str, Any]], card: Mapping[str, Any] | None, unjudged: bool, trained: bool = True
 ) -> str | None:
     """The round whose checkpoint is delivered: the last kept round of the delivered attempt (its last
     round when the workflow judges no candidate: ``unjudged``, it keeps what it trained), else its
-    starting checkpoint (``START``); None while the plan runs."""
+    starting checkpoint (``START``, also for a workflow that judges none and trained nothing: ``trained``
+    false, e.g. mining on its own); None while the plan runs."""
     if card is None or card.get("from") is None:
         return None
+    if unjudged and not trained:
+        return START
     attempt = card["from"]["attempt"]
     kept = [r["key"] for r in rounds if r["attempt"] == attempt and (unjudged or r["effect"].get("kept"))]
     return kept[-1] if kept else START
@@ -530,6 +607,147 @@ def _change(rounds: Sequence[Mapping[str, Any]], delivered: str | None) -> dict[
         if record["key"] == delivered:
             return record["effect"].get("map_change")
     return None
+
+
+def changes(before: float | None, after: float | None) -> dict[str, float | None]:
+    """``absolute_change`` (``after`` minus ``before``) and ``relative_change`` (that over ``before``'s
+    size; None for a ``before`` of 0), both None without both scores."""
+    if before is None or after is None:
+        return {"absolute_change": None, "relative_change": None}
+    absolute = after - before
+    return {"absolute_change": absolute, "relative_change": absolute / abs(before) if before else None}
+
+
+def _outcome(
+    given: Mapping[str, Any],
+    kpi: Mapping[str, Any],
+    checkpoint: str | None,
+    card: Mapping[str, Any] | None,
+    rounds: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """What a plan that runs one workflow found (``build``'s ``outcome``): the workflow it ran, what its
+    evaluation scored, its gap analysis summarized and what it mined; each part None when the plan has
+    not delivered it (or its workflow has no such step)."""
+    workflow, files = given["workflow"], (card or {}).get("files") or {}
+    return {
+        "workflow": {"id": workflow["id"], "title": workflow["title"], "steps": list(workflow["steps"])},
+        "evaluation": _evaluation(given.get("metrics") or {}, kpi, checkpoint),
+        "gap_analysis": _gap_analysis(given.get("gap_report"), files.get("gap_report")),
+        "mining": _mining((card or {}).get("mined"), rounds),
+    }
+
+
+def _evaluation(
+    metrics: Mapping[str, Any], kpi: Mapping[str, Any], checkpoint: str | None
+) -> dict[str, Any] | None:
+    """What the plan's evaluation scored on the tuning set: which checkpoint (``START``, the round whose
+    checkpoint it scored, or None while the plan runs), the KPI against its target and every metric the
+    evaluation reported; None when it measured nothing."""
+    measured = {
+        name: value
+        for name, value in metrics.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+    if kpi.get("value") is None and not measured:
+        return None
+    return {
+        "data_role": TUNING,
+        "checkpoint": checkpoint,
+        "kpi": {key: kpi.get(key) for key in ("metric", "value", "target", "direction", "met")},
+        "metrics": dict(sorted(measured.items())),
+    }
+
+
+def _gap_analysis(report: Any, file: str | None) -> dict[str, Any] | None:
+    """A summary of the delivered gap analysis (the analyzer's result, ``gap_report.json``): the samples it
+    analysed and how many have a failure, the analyzer, its failure groups per kind and the first
+    ``TOP_FAILURES`` by its rank, and its limitations; None without one."""
+    if not isinstance(report, Mapping):
+        return None
+    nested, provenance = _mapping(report.get("gap_report")), _mapping(report.get("provenance"))
+    failures = sorted(
+        (failure for failure in report.get("failures") or () if isinstance(failure, Mapping)),
+        key=lambda failure: (failure.get("rank") or 0, str(failure.get("id"))),
+    )
+    analyzed = report.get("sample_count")
+    # As in the rounds: a hardness threshold counts another population than the failure groups.
+    failed = nested.get("bad_sample_count") if not nested.get("threshold") else None
+    role = _mapping(report.get("context")).get("dataset_role")
+    return {
+        "file": file,
+        "data_role": ROLES[role]["role"] if role in ROLES else TUNING,
+        "analyzer": nested.get("analyzer") or provenance.get("analyzer"),
+        "analyzer_version": nested.get("analyzer_version") or provenance.get("analyzer_version"),
+        "model": nested.get("model"),
+        "analyzed": analyzed,
+        "failed": failed,
+        "failed_share": failed / analyzed if isinstance(failed, int) and analyzed else None,
+        "failure_groups": len(failures),
+        "by_kind": _kinds(failures),
+        "top": [_failure_row(failure) for failure in failures[:TOP_FAILURES]],
+        "ranking": _mapping(report.get("ranking_policy")).get("description") or nested.get("ranking_policy"),
+        "limitations": [str(text) for text in report.get("limitations") or ()],
+    }
+
+
+def _kinds(failures: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Per failure kind, most affected first: its failure groups and the distinct samples they list
+    (``affected``; a lower bound, ``at_least``, when a group lists fewer samples than it affects)."""
+    kinds: dict[str, dict[str, Any]] = {}
+    for failure in failures:
+        kind = kinds.setdefault(str(failure.get("kind")), {"groups": 0, "samples": set(), "at_least": False})
+        listed = [str(sample) for sample in failure.get("sample_ids") or ()]
+        kind["groups"] += 1
+        kind["samples"].update(listed)
+        kind["at_least"] = kind["at_least"] or len(listed) < (failure.get("affected_count") or 0)
+    rows = [
+        {
+            "kind": name,
+            "groups": kind["groups"],
+            "affected": len(kind["samples"]),
+            "at_least": kind["at_least"],
+        }
+        for name, kind in kinds.items()
+    ]
+    return sorted(rows, key=lambda row: (-row["affected"], row["kind"]))
+
+
+def _failure_row(failure: Mapping[str, Any]) -> dict[str, Any]:
+    """One failure group as the outcome lists it: its rank, kind, group (its slice; None for the kind as
+    a whole), how many of its samples it affects, its priority and a few example sample ids."""
+    return {
+        "rank": failure.get("rank"),
+        "kind": failure.get("kind"),
+        "group": failure.get("slice"),
+        "affected": failure.get("affected_count"),
+        "of": failure.get("support"),
+        "share": failure.get("affected_fraction"),
+        "priority": failure.get("priority_score"),
+        "examples": [str(sample) for sample in failure.get("sample_ids") or ()][:EXAMPLES],
+    }
+
+
+def _mining(mined: Mapping[str, Any] | None, rounds: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """What a mining-only plan mined (the model card's ``mined``) and how (its round's action: the mining
+    method and policy, the failed tuning-set samples it searched from, the similarity of what it found);
+    None when it delivered no selection."""
+    if not mined:
+        return None
+    action = (rounds[-1].get("action") or {}) if rounds else {}
+    return {
+        "mined": mined.get("count"),
+        "data_role": POOL,
+        "method": action.get("method"),
+        "policy": {key: action[key] for key in POLICY_KEYS if action.get(key) is not None},
+        "query_samples": action.get("seeds"),
+        "similarity": action.get("similarity"),
+        "by_kind": [dict(kind) for kind in mined.get("by_kind") or ()],
+        "files": {key: mined[key] for key in ("samples", "selection") if mined.get(key)},
+    }
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
 
 
 def _final(
@@ -651,6 +869,154 @@ def _change_text(change: Mapping[str, Any] | None) -> str:
     return f" ({change['change']:+.3f} ± {change['ci95']:.3f}, {change['of']:,} searches)"
 
 
+def _change_pair(scores: Mapping[str, Any]) -> str:
+    """``+0.070 (+10.0%)``: a record part's ``absolute_change`` and ``relative_change`` (set)."""
+    relative = scores.get("relative_change")
+    shown = "relative change n/a: the earlier score is 0" if relative is None else f"{relative:+.1%}"
+    return f"{scores['absolute_change']:+.3f} ({shown})"
+
+
+def _outcome_lines(record: Mapping[str, Any]) -> list[str]:
+    """The ``Outcome`` section of a plan that runs one workflow: the workflow, then what its evaluation
+    scored, what its gap analysis found and what it mined (a final record also says when a step the
+    workflow has delivered nothing)."""
+    outcome = record.get("outcome")
+    if not outcome:
+        return []
+    workflow, final = outcome["workflow"], record["header"]["record_state"] == FINAL
+    lines = ["", "## Outcome", "", f"The plan ran {workflow['title']}: {' → '.join(workflow['steps'])}."]
+    if outcome["evaluation"]:
+        lines += _evaluation_lines(outcome["evaluation"], record)
+    if outcome["gap_analysis"]:
+        lines += _gap_lines(outcome["gap_analysis"])
+    elif final and "analyze" in workflow["steps"]:
+        lines += ["", "### Gap analysis", "", "No gap report was delivered."]
+    if outcome["mining"]:
+        lines += _mining_lines(outcome["mining"])
+    elif final and "mine" in workflow["steps"]:
+        lines += ["", "### Mining", "", "Nothing was mined: the plan delivered no selection."]
+    return lines
+
+
+def _evaluation_lines(evaluation: Mapping[str, Any], record: Mapping[str, Any]) -> list[str]:
+    kpi, checkpoint = evaluation["kpi"], evaluation["checkpoint"]
+    teachers = record.get("provenance", {}).get("teachers") or []
+    if checkpoint == START:
+        scored = f"the start checkpoint{f' of {teachers[-1]}' if teachers else ''}, as it is"
+    else:
+        scored = "the latest evaluation" if checkpoint is None else f"the checkpoint of round {checkpoint}"
+    if kpi["met"] is None:
+        verdict = "no target given"
+    elif kpi["met"]:
+        verdict = f"meets the target {_goal(kpi)}"
+    else:
+        short = f" by {_fmt(abs(kpi['target'] - kpi['value']))}" if kpi["value"] is not None else ""
+        verdict = f"short of the target {_goal(kpi)}{short}"
+    rows = dict(evaluation["metrics"])  # the KPI first, with its judged value
+    if kpi["value"] is not None:
+        rows = {kpi["metric"]: kpi["value"], **{name: v for name, v in rows.items() if name != kpi["metric"]}}
+    lines = [
+        "",
+        "### Evaluation",
+        "",
+        f"Scored {scored}, on the {evaluation['data_role']} set: "
+        f"{kpi['metric']} {_fmt(kpi['value'])}, {verdict}.",
+    ]
+    if rows:
+        lines += ["", "| Metric | Value |", "|---|---|"]
+        lines += [
+            f"| {_cell(name)}{' (KPI)' if name == kpi['metric'] else ''} | {_fmt(value)} |"
+            for name, value in rows.items()
+        ]
+    return lines
+
+
+def _gap_lines(gap: Mapping[str, Any]) -> list[str]:
+    analyzer = " ".join(str(part) for part in (_short(gap["analyzer"]), gap["analyzer_version"]) if part)
+    found = f"{_fmt(gap['analyzed'])} {gap['data_role']}-set samples analysed"
+    if gap["failed"] is not None:
+        found += f"; {_fmt(gap['failed'])} have at least one failure ({_pct(gap['failed_share'])})"
+    groups, kinds = gap["failure_groups"], len(gap["by_kind"])
+    model = f" in the predictions of {gap['model']}" if gap["model"] else ""
+    found_by = f"{analyzer or 'The analyzer'} found " + (
+        f"{groups} failure groups of {kinds} kinds{model}; groups can overlap."
+        if groups
+        else f"no failure{model}."
+    )
+    lines = ["", "### Gap analysis", "", f"{found}. {found_by}"]
+    if groups:
+        lines += ["", "| Failure kind | Groups | Samples affected |", "|---|---|---|"]
+        lines += [
+            f"| {_cell(row['kind'])} | {row['groups']} "
+            f"| {'≥ ' if row['at_least'] else ''}{_fmt(row['affected'])} |"
+            for row in gap["by_kind"]
+        ]
+        ranking = f" ({gap['ranking']})" if gap["ranking"] else ""
+        shown = len(gap["top"])
+        listed = f"The top {shown} of {groups} failure groups" if groups > shown else "The failure groups"
+        lines += [
+            "",
+            f"{listed} by the analyzer's rank{ranking}:",
+            "",
+            "| Rank | Kind | Group | Affected | Priority | Examples |",
+            "|---|---|---|---|---|---|",
+        ]
+        lines += [
+            f"| {_fmt(row['rank'])} | {_cell(row['kind'])} | {_cell(row['group'] or 'the whole kind')} "
+            f"| {_fmt(row['affected'])} of {_fmt(row['of'])} ({_pct(row['share'])}) "
+            f"| {_fmt(row['priority'])} | {_cell(', '.join(row['examples']))} |"
+            for row in gap["top"]
+        ]
+    if gap["limitations"]:
+        lines += ["", "Limitations: " + " ".join(_sentence(text) for text in gap["limitations"])]
+    if gap["file"]:
+        lines += ["", f"The whole report: {gap['file']}."]
+    return lines
+
+
+def _mining_lines(mining: Mapping[str, Any]) -> list[str]:
+    policy = ", ".join(f"{name} {_fmt(value)}" for name, value in mining["policy"].items())
+    text = f"{_fmt(mining['mined'])} data-pool samples mined by {mining['method'] or 'the mining method'}"
+    text += f" ({policy})" if policy else ""
+    if mining["query_samples"] is not None:
+        text += f", searching from {_fmt(mining['query_samples'])} failed tuning-set samples"
+    similarity = mining["similarity"]
+    if similarity:
+        text += f"; similarity {_fmt(similarity['min'])} to {_fmt(similarity['max'])}"
+    lines = ["", "### Mining", "", text + "."]
+    if mining["by_kind"]:
+        lines += [
+            "",
+            "| Failure kind | Failures routed to mining | Tuning-set samples searched from |",
+            "|---|---|---|",
+        ]
+        lines += [
+            f"| {_cell(row.get('kind'))} | {_fmt(row.get('failures'))} | {_fmt(row.get('query_samples'))} |"
+            for row in mining["by_kind"]
+        ]
+    files = mining["files"]
+    if files.get("samples"):
+        lines += ["", f"The mined pool samples: {files['samples']}."]
+    if files.get("selection"):
+        lines += ["", f"Their ids and the failures they were mined for: {files['selection']}."]
+    return lines
+
+
+def _cell(value: Any) -> str:
+    """``value`` as a Markdown table cell: ``n/a`` for None, a ``|`` escaped."""
+    return _fmt(value).replace("|", "\\|")
+
+
+def _short(name: Any) -> str | None:
+    """A component's name without its module (``pkg.module:Class`` -> ``Class``)."""
+    return None if not name else str(name).rsplit(":", 1)[-1]
+
+
+def _sentence(text: str) -> str:
+    text = text.strip()
+    return text if text.endswith((".", "!", "?")) else f"{text}."
+
+
 def _delivered_lines(final: Mapping[str, Any] | None) -> list[str]:
     """The first screen's lines on what the delivery folder holds besides the model: what a mining-only
     plan mined (how many pool samples, per failure kind, the file listing them) and the other files."""
@@ -692,7 +1058,9 @@ __all__ = [
     "RUNNING",
     "SCHEMA_VERSION",
     "build",
+    "changes",
     "check",
+    "kpi_change",
     "render",
     "stop_case",
 ]

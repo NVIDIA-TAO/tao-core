@@ -30,8 +30,9 @@ from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
 from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
-from khai.harness.cv.approval import proposal_model_notice
-from khai.harness.cv.loop.actions import ACTIONS, USER_PROMPTS, Action, Kind, Param, run_action
+from khai.harness.cv.approval import PROPOSAL_NOTICES, proposal_notices
+from khai.harness.cv.loop.actions import ACTIONS, ORIGIN, USER_PROMPTS, Action, Kind, Param, run_action
+from khai.harness.cv.loop.plan_index import MAX_ROWS, columns_help
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 
 DEFAULT_CV_MAX_TOOL_ROUNDS = 12
@@ -89,9 +90,11 @@ READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
 # What explains a failure: a plan attempt's evidence, the plan store's record, the text files and the
 # gateway log lines of the conversation's plans (each scoped to them, secrets masked).
 DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-logs"})
+# What finds and compares past plans, of every conversation on the gateway: the plan index's search.
+HISTORY_ACTIONS = frozenset({"plan-search"})
 # The actions that change nothing, bound as read-only tools: a failed call is never an unknown
 # outcome to reconcile.
-READ_ONLY_ACTIONS = READ_ACTIONS | DIAGNOSIS_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
+READ_ONLY_ACTIONS = READ_ACTIONS | DIAGNOSIS_ACTIONS | HISTORY_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
 APPROVAL_PENDING = "approval_pending"
 # The CV agent's name (``cv_agent.CV_AGENT``): only its run in a turn proposed the plan of that turn.
 CV_AGENT_NAME = "khai-cv-agent"
@@ -123,6 +126,20 @@ DIAGNOSIS_RULES = (
     " secrets come back masked.\n"
 )
 
+HISTORY_RULES = (
+    "- Past plans: `plan_search` and `plan_observations` see every plan this gateway ran, in every"
+    " conversation (the other tools see only this conversation's plans). `plan_search` runs one"
+    " SQLite `SELECT` (or `WITH` ... `SELECT`) over the table `plans`, one row per plan, and returns"
+    f" at most {MAX_ROWS} rows: select the columns you compare, filter with `WHERE`, order with"
+    " `ORDER BY`. Times are UTC text in SQLite's form (`created_at >= datetime('now', '-2 days')`);"
+    " JSON columns are read with `json_extract` (`json_extract(mining, '$.params.top_k')`), their"
+    " elements with `json_each` and their paths with `json_tree`; a configuration without a column is"
+    " in `plan_config`. `workflow_kind` tells a full DEFT loop from a single workflow. A refused"
+    " query (`invalid_query`) says why and lists the columns: fix it and run it again. Its columns:\n"
+    + columns_help()
+    + "\n"
+)
+
 # The CV agent proposes plans; it never creates one (only the user's approval does).
 CV_AGENT_ROLE = KhaiCvRole(
     actions=READ_ACTIONS | {"catalog", "model", "task-draft", PROPOSE_ACTION},
@@ -140,9 +157,9 @@ PLAN_SUPERVISOR_ROLE = KhaiCvRole(
 # The Feedback agent explains a failure or a plan's history from its evidence, for Intake: it reads
 # the conversation's plans, proposal and refused calls, and changes nothing.
 FEEDBACK_ROLE = KhaiCvRole(
-    actions=READ_ACTIONS | DIAGNOSIS_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION},
+    actions=READ_ACTIONS | DIAGNOSIS_ACTIONS | HISTORY_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION},
     instructions=FEEDBACK,
-    rules=DIAGNOSIS_RULES,
+    rules=DIAGNOSIS_RULES + HISTORY_RULES,
 )
 # Intake: creates the proposed plan the user approved, resumes a plan that failed its worker's
 # preflight check once the user fixed the worker, reads a plan's state, posts the user's commands
@@ -297,8 +314,10 @@ class KhaiCvActionHandler:
     conversation sees only its own plans and idempotency keys). An action's refusal is returned as
     a definite failure carrying the error, so the model can correct itself. A plan the action
     creates is recorded as ``context.created_plan_id``, and an action that keeps the user's prompts
-    (``USER_PROMPTS``: ``plan-create``, ``plan-approve``) gets ``context.user_prompts``; a posted
-    plan command or a resumed plan sets ``context.posted_command`` (both wake the plan scheduler).
+    (``USER_PROMPTS``: ``plan-create``, ``plan-approve``) gets ``context.user_prompts``; one that keeps
+    what it came from (``ORIGIN``: ``plan-propose``, ``plan-command``) gets ``_origin``: the turn's user
+    request and the CV agent's intent. A posted plan command or a resumed plan sets
+    ``context.posted_command`` (both wake the plan scheduler).
     ``plan-approve`` is refused (``approval_pending``) in a turn that ran the CV agent: the proposal
     it made has not been shown to the user yet.
     """
@@ -333,6 +352,8 @@ class KhaiCvActionHandler:
             )
         if USER_PROMPTS in ACTIONS[self._action].params:
             arguments = {**arguments, USER_PROMPTS.name: list(context.user_prompts)}
+        if ORIGIN in ACTIONS[self._action].params:
+            arguments = {**arguments, ORIGIN.name: _origin(context)}
         try:
             output = await run_action_async(settings, context.owner, self._action, arguments)
         except KhaiError as error:
@@ -345,16 +366,36 @@ class KhaiCvActionHandler:
         if self._action in (PLAN_COMMAND_ACTION, RESUME_ACTION):
             context.posted_command = True
         if self._action == PROPOSE_ACTION:
-            context.reply_notices["proposal"] = proposal_model_notice(output)
+            _show_proposal(context, output)
         elif self._action == PROPOSAL_ACTION and context.parent_invocation_id is None:
             # A Feedback agent may inspect the proposal privately while investigating a failure.
-            if proposal := output["proposal"]:
-                context.reply_notices["proposal"] = proposal_model_notice(proposal)
-            else:
-                context.reply_notices.pop("proposal", None)
+            _show_proposal(context, output["proposal"])
         elif self._action == APPROVE_ACTION:
-            context.reply_notices.pop("proposal", None)
+            _show_proposal(context, None)
         return {"result": output}
+
+
+def _origin(context: ToolContext) -> dict[str, Any]:
+    """What an action of this turn comes from (``ORIGIN``): the user's request of the turn (``request``:
+    the last of ``context.user_prompts``, ``{message_id, text}``) and, in a sub-agent's run, the intent
+    it was handed (``intent``: the request Intake wrote for the CV agent); each only when known."""
+    origin: dict[str, Any] = {}
+    if context.user_prompts:
+        prompt = context.user_prompts[-1]
+        origin["request"] = {"message_id": str(prompt["message_id"]), "text": str(prompt["text"])}
+    intent = (context.handoff or {}).get("intent")
+    if isinstance(intent, str):
+        origin["intent"] = intent
+    return origin
+
+
+def _show_proposal(context: ToolContext, proposal: Mapping[str, Any] | None) -> None:
+    """Replace the turn's proposal notices with those of ``proposal`` (``proposal_notices``: its
+    recorded DEFT model and its warnings); none when there is no proposal."""
+    for name in PROPOSAL_NOTICES:
+        context.reply_notices.pop(name, None)
+    if proposal:
+        context.reply_notices.update(proposal_notices(proposal))
 
 
 async def run_action_async(

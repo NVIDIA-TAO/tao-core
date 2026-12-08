@@ -12,6 +12,7 @@ from khai.harness.cv.loop.records import (
     CommandKind,
     LoopStatus,
     Plan,
+    PlanCommand,
     Stage,
     StageStatus,
     StepStatus,
@@ -70,12 +71,22 @@ def test_a_newer_store_schema_is_rejected(tmp_path):
         LoopStore(path)
 
 
-# A schema 11 store, made from a current one: plans without their automatic resume.
-_AS_SCHEMA_11 = """
+# A schema 12 store, made from a current one: proposals and plan commands without their origin.
+_AS_SCHEMA_12 = """
+ALTER TABLE proposals DROP COLUMN origin;
+ALTER TABLE plan_commands DROP COLUMN origin;
+PRAGMA user_version = 12;
+"""
+
+# A schema 11 store, made from a schema 12 one: plans without their automatic resume.
+_AS_SCHEMA_11 = (
+    _AS_SCHEMA_12
+    + """
 ALTER TABLE plans DROP COLUMN auto_resume_at;
 ALTER TABLE plans DROP COLUMN auto_resumes;
 PRAGMA user_version = 11;
 """
+)
 
 # A schema 10 store, made from a schema 11 one: steps without their error details.
 _AS_SCHEMA_10 = (
@@ -165,7 +176,48 @@ def test_a_schema_6_store_gets_plan_commands_idempotency_keys_and_decision_actio
     assert store.stored_response("o", "key-1").action == "start"
     assert store.revision("p", 2)["decision"] == {"action": "propose", "attempt": 2}
     version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
-    assert version == SCHEMA_VERSION == 12
+    assert version == SCHEMA_VERSION == 13
+
+
+ORIGIN = {"request": {"message_id": "request:abc", "text": "train it to 0.9"}, "intent": "Goal: x"}
+
+
+def test_a_proposal_and_a_plan_command_keep_what_they_came_from(tmp_path):
+    store = LoopStore(tmp_path / "loop.sqlite")
+    command = PlanCommand(
+        command_id="c", plan_id="p", kind=CommandKind.CHANGE, text="t", created_at=2.0, origin=ORIGIN
+    )
+    with store.transaction():
+        store.add_plan(PLAN)
+        store.put_proposal("owner", Proposal({"task": "t"}, "d", {"summary": {}}, 1.0, ORIGIN))
+        store.add_command(command)
+        store.add_command(replace(command, command_id="unknown", origin=None))
+
+    assert store.proposal("owner").origin == ORIGIN
+    assert [found.origin for found in store.plan_commands("p")] == [ORIGIN, None]
+
+
+def test_a_schema_12_store_gains_the_origin_of_proposals_and_plan_commands_none_for_its_own(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    store = LoopStore(path)
+    with store.transaction():
+        store.add_plan(PLAN)
+        store.put_proposal("owner", Proposal({"task": "t"}, "d", {"summary": {}}, 1.0, ORIGIN))
+        store.add_command(
+            PlanCommand(command_id="c", plan_id="p", kind=CommandKind.STOP, text="t", created_at=2.0)
+        )
+    store.close()
+    connection = sqlite3.connect(path)
+    connection.executescript(_AS_SCHEMA_12)
+    connection.close()
+
+    store = LoopStore(path)
+    assert store.proposal("owner") == Proposal({"task": "t"}, "d", {"summary": {}}, 1.0, None)
+    assert [command.origin for command in store.plan_commands("p")] == [None]
+    with store.transaction():
+        store.put_proposal("owner", Proposal({"task": "t"}, "d", {"summary": {}}, 1.0, ORIGIN))
+    assert store.proposal("owner").origin == ORIGIN
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_a_schema_11_store_gets_plans_without_an_automatic_resume(tmp_path):

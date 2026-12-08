@@ -152,6 +152,7 @@ def test_a_run_spec_names_its_plan_and_revision_optionally():
     }
     RunSpec.check(spec)
     RunSpec.check({**spec, "plan_id": "plan-1", "revision": 2})
+    RunSpec.check({**spec, "skipped_datasets": {"benchmark": "s3://root/benchmark"}})
     with pytest.raises(ValueError):
         RunSpec.check({**spec, "revision": 0})
 

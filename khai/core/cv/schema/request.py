@@ -75,6 +75,9 @@ class Dataset(Document):
     format: Optional[str] = None
     version: Optional[str] = None
     sealed: Optional[bool] = None
+    # use this location only if it exists when the plan stages its data; otherwise the role is left out
+    # (allowed only for a role the workflow marks optional)
+    if_present: Optional[bool] = None
 
 
 DatasetEntry = Union[Text, Dataset]

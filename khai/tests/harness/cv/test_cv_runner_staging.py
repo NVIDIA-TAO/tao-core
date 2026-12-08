@@ -66,7 +66,21 @@ class FakeDatasets:
 
     def check_disjoint(self, datasets, data_format=None):
         if self.overlap:
-            fail(ErrorCode.ROLE_OVERLAP, "proxy and benchmark share a sample", path=["data"])
+            fail(
+                ErrorCode.ROLE_OVERLAP,
+                "Dataset roles proxy and benchmark overlap: 1 sample (e.g. s1)",
+                path=["datasets"],
+                details={
+                    "overlaps": [
+                        {
+                            "roles": ["proxy", "benchmark"],
+                            "samples": 1,
+                            "images": 0,
+                            "examples": {"samples": ["s1"], "images": []},
+                        }
+                    ]
+                },
+            )
         return {role: {"format": data_format} for role in datasets}
 
 
@@ -118,7 +132,7 @@ class StagingTests(StagingCase):
         return stage_datasets(self.staging, data, "mgd.referring")
 
     def test_every_role_is_staged_in_the_bindings_format(self):
-        datasets, issues = self.stage(self.request["data"])
+        datasets, issues, _ = self.stage(self.request["data"])
         self.assertEqual((sorted(datasets), issues), (["benchmark", "mining_pool", "proxy"], []))
         self.assertEqual({kind["format"] for _, kind in self.datasets.staged}, {"mgd.referring"})
         self.assertTrue(
@@ -127,27 +141,49 @@ class StagingTests(StagingCase):
 
     def test_a_mining_pool_split_into_sources_uses_the_real_one(self):
         pool = self.partial["data"]["mining_pool"]
-        datasets, issues = self.stage({"mining_pool": {"real": pool}})
+        datasets, issues, _ = self.stage({"mining_pool": {"real": pool}})
         self.assertEqual((list(datasets), issues), (["mining_pool"], []))
         self.assertEqual(self.datasets.staged[0][0], pool)
 
     def test_a_location_that_cannot_be_staged_names_its_role(self):
         for location in ("/data/broken", "/data/missing"):
-            _, issues = self.stage({"benchmark": location})
+            _, issues, _ = self.stage({"benchmark": location})
             self.assertEqual(self.codes(issues), [(ErrorCode.DATASET, ["data", "benchmark"])])
 
     def test_only_a_data_problem_asks_for_the_tasks_layout(self):
-        _, broken = self.stage({"benchmark": "/data/broken"})
-        _, crashed = self.stage({"benchmark": "/data/crashed"})
+        _, broken, _ = self.stage({"benchmark": "/data/broken"})
+        _, crashed, _ = self.stage({"benchmark": "/data/crashed"})
         self.assertIn("Prepare it in the task's layout", broken[0]["message"])
         self.assertNotIn("Prepare it", crashed[0]["message"])
         self.assertIn("ImportError: no module", crashed[0]["message"])
 
     def test_a_synthetic_pool_is_not_supported_yet(self):
-        _, issues = self.stage({"mining_pool": {"real": "/p", "synthetic": "/s"}})
+        _, issues, _ = self.stage({"mining_pool": {"real": "/p", "synthetic": "/s"}})
         self.assertEqual(
             self.codes(issues), [(ErrorCode.NOT_IMPLEMENTED, ["data", "mining_pool", "synthetic"])]
         )
+
+    def test_an_if_present_role_that_is_not_there_is_skipped_without_an_issue(self):
+        datasets, issues, skipped = self.stage(
+            {"proxy": "/data/proxy", "benchmark": {"uri": "/data/missing", "if_present": True}}
+        )
+        self.assertEqual((sorted(datasets), issues, skipped),
+                         (["proxy"], [], {"benchmark": "/data/missing"}))
+        self.assertEqual([where for where, _ in self.datasets.staged], ["/data/proxy"])
+
+    def test_an_if_present_role_that_is_there_is_staged_like_any_role(self):
+        datasets, issues, skipped = self.stage(
+            {"proxy": "/data/proxy", "benchmark": {"uri": "/data/benchmark", "if_present": True}}
+        )
+        self.assertEqual((sorted(datasets), issues, skipped),
+                         (["benchmark", "proxy"], [], {}))
+
+    def test_an_if_present_role_that_cannot_be_staged_is_still_an_issue(self):
+        _, issues, skipped = self.stage(
+            {"benchmark": {"uri": "/data/broken", "if_present": True}}
+        )
+        self.assertEqual(skipped, {})
+        self.assertEqual(self.codes(issues), [(ErrorCode.DATASET, ["data", "benchmark"])])
 
 
 class CheckTests(StagingCase):
@@ -188,6 +224,20 @@ class CheckTests(StagingCase):
             self.check(datasets=datasets)
         self.assertEqual(raised.exception.code, ErrorCode.MISSING_DATASETS)
 
+    def test_an_optional_workflow_role_may_be_left_unstaged(self):
+        datasets = {k: v for k, v in self.inputs["datasets"].items() if k != "benchmark"}
+        host, workflow, _ = self.check(datasets=datasets)
+        self.assertEqual((host.id, workflow.id), (BINDING, self.request["workflow"]))
+        self.assertNotIn("benchmark", workflow.required_roles)
+
+    def test_a_required_workflow_role_without_staged_data_names_it(self):
+        datasets = {k: v for k, v in self.inputs["datasets"].items() if k != "mining_pool"}
+        with self.assertRaises(KhaiError) as raised:
+            self.check(datasets=datasets)
+        self.assertEqual(raised.exception.code, ErrorCode.MISSING_DATASETS)
+        self.assertIn("mining_pool", raised.exception.message)
+        self.assertNotIn("benchmark", raised.exception.message)
+
     def test_a_teacher_that_trains_on_more_gpus_than_configured_is_refused(self):
         def host(train):
             return SimpleNamespace(binding=SimpleNamespace(id="siglip2-so400m", config={"train": train}))
@@ -208,7 +258,13 @@ class CheckTests(StagingCase):
         self.assertEqual(self.codes(check_datasets(self.staging, self.inputs["datasets"])[1]), [])
         self.datasets.overlap = True
         _, issues = check_datasets(self.staging, self.inputs["datasets"])
-        self.assertEqual(self.codes(issues), [(ErrorCode.ROLE_OVERLAP, ["data"])])
+        self.assertEqual(self.codes(issues), [(ErrorCode.ROLE_OVERLAP, ["datasets"])])
+        (overlap,) = issues[0]["overlaps"]
+        self.assertEqual(
+            (tuple(overlap["roles"]), overlap["samples"], overlap["images"]),
+            (("proxy", "benchmark"), 1, 0),
+        )
+        self.assertEqual(list(overlap["examples"]["samples"]), ["s1"])
 
 
 if __name__ == "__main__":

@@ -393,6 +393,87 @@ def test_the_report_says_how_many_samples_were_mined_and_where_they_are():
     assert run_record._delivered_lines(None) == []
 
 
+def test_a_mining_only_plans_report_says_what_it_found_and_mined(tmp_path, report):
+    """The run record of a mining-only plan, from what its Data Gear session recorded (its round and what it
+    made: the gap report, the selection and the mined rows): the outcome's gap analysis and mining, and
+    a round that searched the data pool and trained nothing."""
+    harness = Harness(tmp_path)
+    plan_id = harness.create(mining_only())
+    status = harness.reconcile_until_decision(plan_id)
+    made = tmp_path / "made"
+    made.mkdir()
+    (made / "analysis.json").write_text(json.dumps(report))
+    by_kind = [{"kind": LOW_IOU, "failures": 3, "query_samples": 1}]
+    selection = {"count": 2, "sample_ids": ["p1", "p2"], "by_kind": by_kind}
+    (made / "selection.json").write_text(json.dumps(selection))
+    (made / "rows.jsonl").write_text("{}\n{}\n")
+    made_files = {
+        "gap_report": "analysis.json",
+        "mined_selection": "selection.json",
+        "mined_samples": "rows.jsonl",
+    }
+    harness.record_session(
+        plan_id, [MINING_ROUND], {name: (made / file).as_uri() for name, file in made_files.items()}
+    )
+
+    finished = harness.service.finish(
+        "finish-1", plan_id, {"kind": "completed", "judgment": judgment(status), "reason": "mined"}
+    )
+
+    record = json.loads(Path(finished["delivery"]["record"]).read_text())
+    assert record["header"]["headline"]["end_is"] == run_record.START  # nothing trained
+    assert record["iterations"]["r1"]["how"] == "searched the data pool"
+    outcome = record["outcome"]
+    assert outcome["workflow"]["steps"] == ["evaluate", "analyze", "route", "mine"]
+    assert outcome["gap_analysis"]["failure_groups"] == 9
+    assert outcome["mining"] == {
+        "mined": 2,
+        "data_role": "pool",
+        "method": "knn_embedding",
+        "policy": {"top_k": 5, "max_samples": 200, "min_similarity": 0.5},
+        "query_samples": 1,
+        "similarity": {"min": 0.6, "max": 0.9},
+        "by_kind": by_kind,
+        "files": {"samples": "mined_samples.jsonl", "selection": "mined_selection.json"},
+    }
+    text = Path(finished["delivery"]["report"]).read_text()
+    assert (
+        "### Mining\n\n2 data-pool samples mined by knn_embedding (top_k 5, max_samples 200, min_similarity "
+        "0.500), searching from 1 failed tuning-set samples; similarity 0.600 to 0.900."
+    ) in text
+    assert f"| {LOW_IOU} | 3 | 1 |" in text
+    assert finished["delivery"]["outcome"] == outcome  # what the plan supervisor's final report quotes
+
+
+# A mining-only round as a Data Gear session records it (``runner/report.iteration_records``): it analysed,
+# routed and mined, and trained and evaluated nothing.
+MINING_ROUND = {
+    "iteration": 1,
+    "root_causes": {
+        "failures": [],
+        "failed_queries": 3,
+        "analyzed_queries": 5,
+        "failed_map": {"before": None, "after": None},
+        "grouped_queries": None,
+        "top_confusions": [],
+    },
+    "action": {
+        "method": "knn_embedding",
+        "min_similarity": 0.5,
+        "max_samples": 200,
+        "top_k": 5,
+        "seeds": 1,
+        "selected": 2,
+        "similarity": {"min": 0.6, "max": 0.9},
+        "training_rows": None,
+        "epochs": None,
+    },
+    "effect": {"metric_before": {"miou": 0.8}, "metric_after": {}, "map_change": None, "kept": None},
+    "cost": {"gpu_seconds": 600.0, "execution_seconds": 600.0},
+    "decisions": [],
+}
+
+
 # --- the catalog
 
 
@@ -411,3 +492,40 @@ def test_the_catalog_marks_the_steps_and_workflows_a_plan_cannot_run_yet(harness
     # the Model Gear's fit ladder is not built either: neither of its workflows can run yet
     assert workflows["compress"]["not_built_steps"] == ["fit", "measure_students"]
     assert workflows["quantize"]["not_built_steps"] == ["fit"]
+
+
+def _deft_mine_heldout(datasets):
+    """The ``heldout`` of a DEFT mine step's request built against ``datasets`` staged."""
+    workflow = resolve_workflow("deft_mining")
+    step = next(step for step in workflow.round if step["step"] == "mine")
+    spec = SimpleNamespace(
+        analyzer="analyze.m", failure_kinds=(LOW_IOU,), supports_epochs=False
+    )
+    plan = StepPlan(
+        runner=None,
+        binding=SimpleNamespace(model="m", spec=spec),
+        checkpoint={"sha256": "c"},
+        datasets=datasets,
+        kpi={},
+        scoring=None,
+        snapshots={},
+        answerer=Answerer.AGENT,
+        defaults=load_cv_defaults(),
+        part="round",
+    )
+    plan.slots["routing"] = {"$from": "i1_route", "path": []}
+    plan.slots["report"] = {"$from": "i1_gap", "path": []}
+    plan.rounds, plan.round = workflow.rounds({}), 1
+    step_builder("mine")(plan, "i1_select", resolve(options(step), {}, workflow.settings))
+    return plan.steps[-1]["input"]["heldout"]
+
+
+def test_the_mine_step_holds_out_only_the_roles_staged():
+    """A DEFT run without a benchmark still builds: the role is optional, so the mine step holds out
+    only the roles staged (a missing one is skipped, not a KeyError)."""
+    staged = {"proxy": {"role": "proxy"}, "mining_pool": {"role": "mining_pool"}}
+
+    assert _deft_mine_heldout(staged) == []
+    assert _deft_mine_heldout({**staged, "benchmark": {"role": "benchmark"}}) == [
+        {"role": "benchmark"}
+    ]

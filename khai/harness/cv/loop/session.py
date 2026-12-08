@@ -67,6 +67,7 @@ from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
 from khai.harness.cv.execution.model_gear import UnavailableModelGear
 from khai.harness.cv.gear_session import JOBS_DIR, RUNNER_DIR, SESSIONS_DIR, GearSite, routes
+from khai.harness.cv.loop.plan_index import index_path
 from khai.harness.cv.loop.service import DECISION_OVERDUE_SECONDS, CvService, ServicePorts
 from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.model_gear import MODEL_GEAR_STEPS, ModelGearSessions
@@ -372,6 +373,7 @@ def service_session(
                 vlm_check=vlm_check,
                 # a compute over several workers lists them, with their GPUs: drafts check the GPU type
                 workers=compute.workers if routes(compute) else None,
+                plan_index=index_path(config.db),
             )
             yield CvService(ports, config.workspace, owner)
         finally:

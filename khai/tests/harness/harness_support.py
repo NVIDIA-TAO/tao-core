@@ -4,6 +4,7 @@
 scenario and a controllable clock."""
 
 import copy
+import dataclasses
 import itertools
 import json
 import sys
@@ -13,6 +14,7 @@ from typing import Any
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
+from khai.harness.cv.loop.plan_index import index_path
 from khai.harness.cv.loop.records import DEFAULT_OWNER
 from khai.harness.cv.loop.service import CvService, ServicePorts
 from khai.harness.cv.loop.store import LoopStore
@@ -152,7 +154,7 @@ class Harness:
             context=self.context,
             clock=self.clock,
             new_plan_id=lambda: f"plan-{next(self._plan_numbers)}",
-            **ports,
+            **{"plan_index": index_path(self.root / "loop.sqlite"), **ports},
         )
         self.service = CvService(service_ports, self.root / "work", owner)
         return self.service
@@ -175,6 +177,23 @@ class Harness:
             if status["next"] != "wait":
                 return status
         raise AssertionError("the loop never needed a decision")
+
+    def record_session(
+        self, plan_id: str, rounds: list[Any], artifacts: dict[str, str] | None = None
+    ) -> None:
+        """Record the plan's one stage as a Data Gear session would, which the scripted backend does not:
+        its ``rounds`` (``signals.rounds``) and what else it made (``artifacts``, name -> location); the
+        service is reopened on the store, as after a restart."""
+        store = LoopStore(self.root / "loop.sqlite")
+        (stage,) = store.stages(plan_id)
+        outcome = {
+            **stage.outcome,
+            "signals": {**stage.outcome["signals"], "rounds": rounds},
+            "artifacts": {**stage.outcome["artifacts"], **(artifacts or {})},
+        }
+        with store.transaction():
+            store.update_stage(dataclasses.replace(stage, outcome=outcome))
+        self.reopen(self.execution)
 
 
 def judgment(status: dict[str, Any]) -> dict[str, Any]:

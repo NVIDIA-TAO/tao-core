@@ -11,6 +11,7 @@ directory has to be configured.
 | `feedback.md` | Feedback agent | `agents/khai_cv_tool.py` `FEEDBACK_ROLE` |
 | `plan-supervisor.md` | plan supervisor | `agents/khai_cv_tool.py` `PLAN_SUPERVISOR_ROLE` |
 | `gear-agent.md` | gear agent | `agents/agent_tasks.py` `gear_agent_tasks` |
+| `plan-observer.md` | plan observer (one observation of a past plan) | `agents/plan_observations.py` `plan_observations_binding` |
 
 These are prompts for the product's agents, not developer skills: they have no front matter and are
 not named `SKILL.md`, so coding assistants do not load them. Each file follows one layout: a

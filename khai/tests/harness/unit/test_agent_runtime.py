@@ -29,7 +29,7 @@ from khai.harness.agents.cv_agent import cv_task
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.feedback_agent import feedback_task
 from khai.harness.agents.retrieval import MemoryRetrieval, RetrievalPolicy, RetrievalQuery
-from khai.harness.agents.task_agent import HANDOFFS_EXHAUSTED, SubAgentHandler
+from khai.harness.agents.task_agent import HANDOFFS_EXHAUSTED, SubAgent, SubAgentHandler, TaskAgent
 from khai.harness.context.builder import ContextBuilder, ContextInput, next_window
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.loop import run_tool_loop
@@ -315,6 +315,27 @@ def test_a_sub_agent_tool_refuses_more_handoffs_than_the_run_allows():
         failure = asyncio.run(SubAgentHandler(_NeverRuns(), label, task)(arguments, context))
         assert failure.details == {"code": HANDOFFS_EXHAUSTED}
         assert failure.message == f"No more {label} runs in this turn (at most 0)"
+
+
+def test_a_sub_agents_tools_see_the_turns_user_prompts_and_the_task_it_was_handed(monkeypatch):
+    seen = []
+
+    async def run(self, task, owner, earlier, session, context=None):
+        seen.append(context)
+        return SimpleNamespace(error=None, report="proposed")
+
+    monkeypatch.setattr(TaskAgent, "run", run)
+    prompts = ({"message_id": "request:a", "text": "Improve my detector"},)
+    turn = ToolContext(owner="s", max_handoffs=1, user_prompts=prompts)
+    handed = {"instruction": "propose", "intent": "Goal: improve my detector"}
+
+    agent = SubAgent(_definition(), _Model(), _builder())
+    asyncio.run(SubAgentHandler(agent, "CV agent", cv_task)(handed, turn))
+
+    [child] = seen
+    assert (child.user_prompts, child.handoff) == (prompts, handed)
+    assert child.parent_invocation_id == turn.invocation_id and child.reply_notices is turn.reply_notices
+    assert turn.handoff is None  # the gateway agent's own turn was handed nothing
 
 
 def test_the_feedback_agent_tool_hands_over_the_question_and_returns_the_report():

@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import harness_support
@@ -220,7 +221,7 @@ def test_the_diagnosis_actions_read_only_their_owners_plans(config, tmp_path):
     line = f"2026-11-19 08:00:00,000 INFO actions action.run plan_id={plan_id}"
     (logs / "20261119T080000Z.log").write_text(f"{line}\n2026-11-19 08:00:01,000 INFO actions other\n")
     report = tmp_path / "state" / "work" / plan_id / "delivery" / "report.md"
-    report.parent.mkdir(parents=True)
+    report.parent.mkdir(parents=True, exist_ok=True)  # the plan's request trace is there
     report.write_text("# Report\n")
     spec = tmp_path / "models" / "ngc" / "nvidia" / "tao" / "m" / "v1" / "experiment.yaml"
     spec.parent.mkdir(parents=True)
@@ -252,6 +253,16 @@ def test_each_agent_has_packaged_instructions_without_skill_front_matter(agent):
     assert text.startswith("# Agent: ")
     assert "## Execution Contract" in text
     assert not text.startswith("---")
+
+
+def test_the_plan_supervisor_reports_the_kpis_change_and_the_outcome_that_finish_returns():
+    """Its final report quotes what ``finish`` returns in ``delivery``: the KPI against the baseline
+    (QAA-132), copied rather than computed, and what a plan that runs one workflow found."""
+    text = agent_instructions(PLAN_SUPERVISOR)
+
+    assert "from `delivery.kpi_change`, never computed by you" in text
+    assert "`relative_change`, a fraction: 0.1 is\n     +10%" in text
+    assert "Take the numbers from\n     the `finish` result's `delivery.outcome`" in text
 
 
 def test_a_role_without_instructions_gets_only_the_tool_rules():
@@ -318,6 +329,80 @@ def test_an_approved_plan_keeps_the_turns_user_prompts_which_the_model_cannot_su
     plan_id = created.output["result"]["plan_id"]
     record = json.loads((config.parent / "state" / "work" / plan_id / "plan.json").read_text())
     assert record["user_prompts"] == list(prompts)
+
+
+def test_a_plan_names_the_request_and_intent_it_came_from_which_the_model_cannot_supply(config):
+    settings = _settings(config)
+    asked = {"message_id": "request:aaa", "text": "Improve my segmenter to mIoU 0.9"}
+    approved = {"message_id": "request:bbb", "text": "yes"}
+    intent = "Goal: improve my segmenter\nKPI: miou 0.9"
+    # the CV agent's run inside Intake's turn: it sees the turn's prompts and the intent it was handed
+    proposing = ToolContext(
+        owner="s1", user_prompts=(asked,), handoff={"instruction": "propose", "intent": intent}
+    )
+    forged = {"task": task(), "idempotency_key": "p0", "origin": {"intent": "never handed over"}}
+
+    refused = _dispatch(settings, CV_AGENT_ROLE, _call("plan_propose", forged), proposing)
+    proposed = _dispatch(
+        settings, CV_AGENT_ROLE, _call("plan_propose", {"task": task(), "idempotency_key": "p1"}), proposing
+    )
+    approving = ToolContext(owner="s1", user_prompts=(asked, approved))
+    created = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), approving)
+
+    assert not refused.ok and proposed.ok, proposed.failure  # not a tool argument
+    result = created.output["result"]
+    assert list(result["request_trace"]["requests"]) == ["request:aaa", "request:bbb"]
+    assert (result["request_trace"]["proposed_in"], result["request_trace"]["approved_in"]) == (
+        "request:aaa",
+        "request:bbb",
+    )
+    trace = json.loads(Path(result["request_trace"]["file"]).read_text())
+    assert (trace["proposal"]["intent"], trace["proposal"]["request"]["text"]) == (intent, asked["text"])
+    assert trace["approval"]["request"]["text"] == "yes"
+    spec = run_action(config, "s1", "plan", {"plan_id": result["plan_id"]})["spec"]
+    assert trace["task"] == spec["source_task"] and trace["trace"] == spec["trace"]
+    assert spec["trace"]["proposed_in"] == "request:aaa"
+
+
+def test_a_plan_command_names_the_request_it_was_posted_in(config):
+    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})["plan_id"]
+    asked = {"message_id": "request:ccc", "text": "Stop it, the data is wrong"}
+    context = ToolContext(owner="s1", user_prompts=(asked,))
+    arguments = {"plan_id": plan_id, "kind": "stop", "text": "wrong data", "idempotency_key": "k1"}
+
+    posted = _dispatch(_settings(config), INTAKE_ROLE, _call("plan_command", arguments), context)
+
+    assert posted.ok, posted.failure
+    with closing(LoopStore(config.parent / "state" / "loop.sqlite")) as store:
+        [command] = store.plan_commands(plan_id)
+    assert command.origin == {"request": asked}
+
+
+def test_a_proposal_with_a_short_maximum_runtime_is_shown_with_its_warning(config):
+    settings = _settings(config)
+    short = task(budget={"gpu_hours": 2, "wall_clock_s": 600})
+    proposing, reading = ToolContext(owner="s1"), ToolContext(owner="s1")
+    warning = (
+        "Warning: The maximum runtime of 10 minutes may be too short to run the plan: it is stopped when"
+        " the time is up, whatever it has reached by then. A maximum runtime of at least 1 hour is"
+        " suggested."
+    )
+
+    proposed = _dispatch(
+        settings, CV_AGENT_ROLE, _call("plan_propose", {"task": short, "idempotency_key": "p1"}), proposing
+    )
+    read = _dispatch(settings, INTAKE_ROLE, _call("plan_proposal", {}), reading)
+
+    assert proposed.ok and read.ok, proposed.failure
+    assert proposing.reply_notices["proposal_warnings"] == warning
+    assert reading.reply_notices["proposal_warnings"] == warning
+    assert [item["code"] for item in proposed.output["result"]["summary"]["warnings"]] == ["short_runtime"]
+    approved = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), reading)
+    assert approved.ok and "proposal_warnings" not in reading.reply_notices
+    plain = ToolContext(owner="s1")
+    again = {"task": task(), "idempotency_key": "p2"}
+    _dispatch(settings, CV_AGENT_ROLE, _call("plan_propose", again), plain)
+    assert set(plain.reply_notices) == {"proposal"}  # a 100-hour default warns of nothing
 
 
 def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(config):

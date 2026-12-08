@@ -187,12 +187,66 @@ def dataset_index(artifacts: Artifacts, reference: Mapping[str, Any], role: str 
     return bundle, indexed, groups
 
 
-def require_disjoint(left: Snapshot, right: Snapshot) -> None:
-    """Two role snapshots must share a format and no sample or image identity (else ValueError)."""
+class DatasetOverlap(ValueError):
+    """Two role snapshots share samples or image content: the ``roles`` compared (when known), the
+    counts (``samples``, ``images``) and up to five example sample ids and image paths (``examples``).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        roles: tuple[str, str] | None = None,
+        samples: int = 0,
+        images: int = 0,
+        examples: dict[str, list[str]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.roles = roles
+        self.samples = samples
+        self.images = images
+        self.examples = examples or {"samples": [], "images": []}
+
+
+def _overlap_part(count: int, noun: str, examples: list[str]) -> str:
+    """``3 samples (e.g. p01_003, p01_004)``: an overlap count with example ids, when there are any."""
+    part = f"{count} {noun}{'s' if count != 1 else ''}"
+    return f"{part} (e.g. {', '.join(examples)})" if examples else part
+
+
+def require_disjoint(
+    left: Snapshot, right: Snapshot, roles: tuple[str, str] | None = None
+) -> None:
+    """Two role snapshots must share a format and no sample or image identity (``ValueError`` on
+    different formats, ``DatasetOverlap`` naming what overlaps otherwise)."""
     if left[0]["format"] != right[0]["format"]:
         raise ValueError("Dataset formats differ")
-    if set(left[1]) & set(right[1]) or left[2] & right[2]:
-        raise ValueError("Dataset roles overlap in sample or image identity")
+    samples = set(left[1]) & set(right[1])
+    images = left[2] & right[2]
+    if not samples and not images:
+        return
+    layout = get_format(left[0]["format"])
+    image_by_group = {
+        left[0]["files"][image]["sha256"]: image
+        for row in left[1].values()
+        for image in (layout.identity(row)[1],)
+    }
+    examples = {
+        "samples": sorted(samples)[:5],
+        "images": sorted(path for group, path in image_by_group.items() if group in images)[:5],
+    }
+    parts = []
+    if samples:
+        parts.append(_overlap_part(len(samples), "sample", examples["samples"]))
+    if images:
+        parts.append(_overlap_part(len(images), "image", examples["images"]))
+    who = f"Dataset roles {roles[0]} and {roles[1]}" if roles else "Datasets"
+    raise DatasetOverlap(
+        f"{who} overlap: {' and '.join(parts)}",
+        roles=roles,
+        samples=len(samples),
+        images=len(images),
+        examples=examples,
+    )
 
 
 def load_embeddings(artifacts: Artifacts, bundle: Mapping[str, Any], rows: Mapping[str, Row]) -> dict[str, dict[str, Any]]:

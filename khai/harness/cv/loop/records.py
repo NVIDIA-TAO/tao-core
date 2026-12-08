@@ -172,7 +172,8 @@ class PlanCommand:
     """The user's command about an existing plan, waiting for the plan supervisor.
 
     ``text`` is the command in Intake's words. ``handled_at`` and ``report`` are set when the plan
-    supervisor has acted on it; ``reported_at`` when the user was told.
+    supervisor has acted on it; ``reported_at`` when the user was told. ``origin`` is what it came
+    from: the user's ``request`` of the turn that posted it (``{message_id, text}``; None when not known).
     """
 
     command_id: str
@@ -183,6 +184,7 @@ class PlanCommand:
     handled_at: float | None = None
     report: str | None = None
     reported_at: float | None = None
+    origin: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)

@@ -15,11 +15,14 @@ The compiler
 builds revision 1, the original plan, with the first teacher's gears; each later revision adds the CV
 agent's ``decision`` and ``revised_at``, and a ``propose`` decision brings the next teacher's gears.
 Earlier gears stay in earlier revisions; each attempt names the revision it ran. A plan that replaces
-another (a goal change) records ``parent_plan_id`` and ``replan_reason``.
+another (a goal change) records ``parent_plan_id`` and ``replan_reason``. Every plan records the user
+requests it came from (``trace``: their message ids, ``loop/request_trace.py``).
 """
 
+import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from khai.core.contracts.worker_channels import WorkerRegistration, gpu_types, has_gpu_type
@@ -29,7 +32,7 @@ from khai.core.cv.vocab import ErrorCode, Gear, Module
 from khai.core.cv.workflows.steps import steps
 from khai.core.errors import ConflictError, KhaiError, ValidationError
 from khai.harness import __version__
-from khai.harness.cv.approval import execution_disclosure
+from khai.harness.cv.approval import duration_text, execution_disclosure
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
@@ -90,6 +93,22 @@ GEARS_SCHEMA = {
     },
 }
 
+# The user requests a plan came from (``loop/request_trace.py``): their message ids (``request:<id>``),
+# oldest first, the one whose turn proposed it and the one whose turn approved it, the change commands a
+# replan came from and where the plan's whole request trace is (relative to the plan's folder).
+TRACE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["requests", "file"],
+    "properties": {
+        "requests": {"type": "array", "items": _TEXT},
+        "proposed_in": _TEXT,
+        "approved_in": _TEXT,
+        "commands": {"type": "array", "items": _TEXT},
+        "file": _TEXT,
+    },
+}
+
 # Revision 1 has no decision; every later revision records the decision that created it.
 PLAN_SPEC_SCHEMA = {
     "type": "object",
@@ -126,6 +145,7 @@ PLAN_SPEC_SCHEMA = {
         "compiled_at": _TEXT,
         "compiler_version": _TEXT,
         "execution_constraints": _OBJECT,
+        "trace": TRACE_SCHEMA,
         "parent_plan_id": _TEXT,
         "replan_reason": _TEXT,
         "decision": _OBJECT,
@@ -139,6 +159,18 @@ PLAN_SPEC_SCHEMA = {
 
 # The modules whose method a Data Gear runs (gap analysis, then mining near the failures).
 DATA_GEAR_MODULES = (Module.GAP_ANALYSIS.value, Module.MINING.value)
+
+# A plan's maximum runtime (``budget.wall_clock_s``: its wall time from its start, after which the plan is
+# stopped) must be more than ``MIN_RUNTIME_S``. One of at most ``SHORT_RUNTIME_S`` is kept, with a
+# warning (``SHORT_RUNTIME``) that it may be too short for the plan and a suggestion of at least
+# ``SUGGESTED_RUNTIME_S``.
+MIN_RUNTIME_S = 60.0
+SHORT_RUNTIME_S = 1800.0
+SUGGESTED_RUNTIME_S = 3600.0
+SHORT_RUNTIME = "short_runtime"
+# Whose a plan's maximum runtime is (``execution_constraints.runtime.source``): the request's, or a
+# default's (the site's task defaults, else the CV defaults' ``planner.budget``).
+FROM_REQUEST, FROM_DEFAULT = "request", "default"
 
 
 INVALID_PLAN_SPEC = "invalid_plan_spec"
@@ -160,17 +192,20 @@ class Replan:
 
 @dataclass(frozen=True)
 class PlanHeader:
-    """What the service assigns when it compiles a plan; ``replan`` when it replaces another."""
+    """What the service assigns when it compiles a plan; ``replan`` when it replaces another, ``trace``
+    the user requests it came from (``TRACE_SCHEMA``)."""
 
     plan_id: str
     compiled_at: str
     replan: Replan | None = None
+    trace: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
 class _Checked:
     task: dict[str, Any]
     applied: list[str]
+    runtime_source: str = FROM_REQUEST  # whose the maximum runtime is (``FROM_REQUEST``, ``FROM_DEFAULT``)
 
 
 class PlanCompiler:
@@ -255,12 +290,16 @@ class PlanCompiler:
 
     def draft(self, partial: Any) -> dict[str, Any]:
         """Complete and check ``partial``, each VLM model its methods choose included
-        (``_check_vlms``); return the TaskSpec, its defaults, summary and digest."""
+        (``_check_vlms``); return the TaskSpec, its defaults, summary and digest. The summary's
+        ``warnings`` (``_warnings``, left out when there is none) are what the user is told before
+        approving and do not block the plan, such as a maximum runtime that may be too short
+        (``short_runtime``) or no benchmark (``no_benchmark``)."""
         checked = self._checked(partial)
         task = checked.task
         self._check_vlms(task, checked.applied)
         gears = self._first_gears(task)
-        constraints = self.execution_constraints(task)
+        constraints = self.execution_constraints(task, checked.runtime_source)
+        warnings = _warnings(task, resolve_workflow(task["workflow"], self._context.workflows))
         return {
             "task": task,
             "defaults_applied": checked.applied,
@@ -275,6 +314,7 @@ class PlanCompiler:
                 "execution_constraints": constraints,
                 "execution_disclosure": execution_disclosure(constraints),
                 **({"gpu": self._gpu_summary(task)} if self._workers else {}),
+                **({"warnings": warnings} if warnings else {}),
             },
             "first_gears": gears,
         }
@@ -303,20 +343,29 @@ class PlanCompiler:
             "budget": task["budget"],
             "compiled_at": header.compiled_at,
             "compiler_version": COMPILER_VERSION,
-            "execution_constraints": self.execution_constraints(task),
+            "execution_constraints": self.execution_constraints(task, checked.runtime_source),
         }
+        if header.trace is not None:
+            spec["trace"] = dict(header.trace)
         if header.replan is not None:
             spec["parent_plan_id"] = header.replan.parent_plan_id
             spec["replan_reason"] = header.replan.reason
         require_plan_spec(spec)
         return spec
 
-    def execution_constraints(self, task: Mapping[str, Any]) -> dict[str, Any]:
-        """Approval facts from a checked TaskSpec, not evidence of worker admission or delivery."""
-        return _execution_constraints(task, self._loop(task))
+    def execution_constraints(
+        self, task: Mapping[str, Any], runtime_source: str = FROM_REQUEST
+    ) -> dict[str, Any]:
+        """Approval facts from a checked TaskSpec, not evidence of worker admission or delivery
+        (``runtime_source``: whose its maximum runtime is, ``FROM_REQUEST`` or ``FROM_DEFAULT``)."""
+        return _execution_constraints(task, self._loop(task), runtime_source)
 
     def _checked(self, partial: Any) -> _Checked:
-        """Complete ``partial``; raise ``invalid_task`` listing every issue that blocks compiling it."""
+        """Complete ``partial``; raise ``invalid_task`` listing every issue that blocks compiling it.
+        The maximum runtime is the request's (``runtime_source``) when ``partial`` gives one."""
+        given = (partial.get("budget") if isinstance(partial, Mapping) else None) or {}
+        runtime_given = isinstance(given, Mapping) and given.get("wall_clock_s") is not None
+        runtime_source = FROM_REQUEST if runtime_given else FROM_DEFAULT
         site = self._defaults.complete(partial, self._context)
         if not isinstance(site.task, Mapping):
             _invalid(["<root>: the TaskSpec is a JSON object (a CV request)"], site.applied)
@@ -333,7 +382,7 @@ class PlanCompiler:
             _invalid(issues, applied)
         applied += self._teachers.with_default_preset(task)
         applied += self._with_gpu_type(task)
-        return _Checked(task, applied)
+        return _Checked(task, applied, runtime_source)
 
     def _with_gpu_type(self, task: dict[str, Any]) -> list[str]:
         """Check the task's GPU type against the workers registered now (``workers``), or give it one:
@@ -555,23 +604,94 @@ def _invalid(issues: list[str], applied: list[str]) -> None:
 
 
 def _loop_issues(task: Mapping[str, Any], workflow: Workflow) -> list[str]:
-    """What the plan needs beyond a valid request: a GPU budget, a different dataset for every role and
-    what its workflow's profile requires (``Workflow.profile``): a deployment and a KPI target to judge
-    for the DEFT loop, a KPI target for a workflow that keeps the better checkpoint.
+    """What the plan needs beyond a valid request: a GPU budget, a maximum runtime of more than
+    ``MIN_RUNTIME_S`` when it has one, its own dataset location for every role (equal or nested
+    locations overlap) and what its workflow's profile requires (``Workflow.profile``): a deployment
+    and a KPI target to judge for the DEFT loop, a KPI target for a workflow that keeps the better
+    checkpoint.
     """
     issues = []
     requires = workflow.profile().requires
     if not (task.get("budget") or {}).get("gpu_hours"):
         issues.append("budget/gpu_hours: the plan needs a GPU-hour budget")
+    wall_clock_s = (task.get("budget") or {}).get("wall_clock_s")
+    if wall_clock_s is not None and wall_clock_s <= MIN_RUNTIME_S:
+        issues.append(
+            f"budget/wall_clock_s: the plan's maximum runtime must be more than "
+            f"{duration_text(MIN_RUNTIME_S)}; it is {duration_text(wall_clock_s)}"
+        )
     if "deployment" in requires and not task.get("deployment"):
         issues.append("deployment: the plan needs a deployment target (device and runtime)")
     objectives = (task.get("kpi") or {}).get("objectives", [])
     if "kpi_target" in requires and not any(o.get("target") is not None for o in objectives):
         issues.append("kpi/objectives: at least one objective needs a target")
-    uris = [dataset["uri"] for dataset in task["data"].values() if isinstance(dataset.get("uri"), str)]
-    if len(set(uris)) != len(uris):
-        issues.append("data: every role must use a different dataset")
+    locations = {
+        role: _data_path(dataset["uri"])
+        for role, dataset in task["data"].items()
+        if isinstance(dataset.get("uri"), str)
+    }
+    roles = list(locations)
+    for index, left in enumerate(roles):
+        for right in roles[index + 1 :]:
+            first, second = locations[left], locations[right]
+            if first == second:
+                issues.append(
+                    f"data: {left} and {right} overlap: both use {first}; "
+                    "give each role its own dataset"
+                )
+            elif PurePosixPath(first).is_relative_to(second):
+                issues.append(
+                    f"data: {left} and {right} overlap: {first} is inside {second}; "
+                    "give each role its own dataset"
+                )
+            elif PurePosixPath(second).is_relative_to(first):
+                issues.append(
+                    f"data: {left} and {right} overlap: {second} is inside {first}; "
+                    "give each role its own dataset"
+                )
     return issues
+
+
+_NO_BENCHMARK_WARNING = {
+    "code": "no_benchmark",
+    "message": (
+        "No benchmark (held-out test set) given: the plan is judged on the proxy (validation) set "
+        "only, and no samples are kept apart as a test set. Give a benchmark location to add one, "
+        "or approve to run without it."
+    ),
+}
+
+
+def _benchmark_warnings(task: Mapping[str, Any], workflow: Workflow) -> list[dict[str, Any]]:
+    """What the proposal must state before approval: ``no_benchmark`` when a step of the workflow
+    reads the benchmark (a held-out role, which ``optional_roles`` leaves optional) and the task gives
+    none, or ``benchmark_if_present`` when it is given conditionally."""
+    if "benchmark" not in workflow.dataset_roles:
+        return []
+    benchmark = task["data"].get("benchmark")
+    if benchmark is None:
+        return [dict(_NO_BENCHMARK_WARNING)]
+    if isinstance(benchmark, Mapping) and benchmark.get("if_present"):
+        return [
+            {
+                "code": "benchmark_if_present",
+                "message": (
+                    f"The benchmark is taken from {benchmark['uri']} if that folder exists when the "
+                    "plan starts; without it the plan is judged on the proxy (validation) set only "
+                    "and no samples are kept apart as a test set."
+                ),
+            }
+        ]
+    return []
+
+
+def _data_path(uri: str) -> str:
+    """A dataset location for the overlap check: a ``file://`` prefix stripped, the path normalized."""
+    path = uri.removeprefix("file://")
+    scheme, separator, rest = path.partition("://")
+    return (
+        f"{scheme}{separator}{posixpath.normpath(rest)}" if separator else posixpath.normpath(path)
+    )
 
 
 def _summary(task: Mapping[str, Any], gears: Mapping[str, Any]) -> dict[str, Any]:
@@ -616,12 +736,43 @@ def _budget_text(task: Mapping[str, Any]) -> str:
     budget = task["budget"]
     parts = [f"{budget['gpu_hours']} GPU hours"]
     if budget.get("wall_clock_s"):
-        parts.append(f"{budget['wall_clock_s']:g} seconds")
+        parts.append(f"a maximum runtime of {duration_text(budget['wall_clock_s'])}")
     return ", ".join(parts)
 
 
-def _execution_constraints(task: Mapping[str, Any], loop: Mapping[str, Any]) -> dict[str, Any]:
-    """Approval facts derived from the checked task; targets are not promised outcomes."""
+def _warnings(task: Mapping[str, Any], workflow: Workflow) -> list[dict[str, Any]]:
+    """What the user is told before approving that does not block the plan (each a ``code`` and
+    ``message``, some with ``details``): the runtime's (``_runtime_warnings``), then the benchmark's
+    (``_benchmark_warnings``)."""
+    return [*_runtime_warnings(task), *_benchmark_warnings(task, workflow)]
+
+
+def _runtime_warnings(task: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """A maximum runtime of at most ``SHORT_RUNTIME_S`` may be too short to run the plan
+    (``SHORT_RUNTIME``), with at least ``SUGGESTED_RUNTIME_S`` suggested."""
+    wall_clock_s = task["budget"].get("wall_clock_s")
+    if wall_clock_s is None or wall_clock_s > SHORT_RUNTIME_S:
+        return []
+    return [
+        {
+            "code": SHORT_RUNTIME,
+            "message": (
+                f"The maximum runtime of {duration_text(wall_clock_s)} may be too short to run the plan:"
+                " it is stopped when the time is up, whatever it has reached by then. A maximum runtime"
+                f" of at least {duration_text(SUGGESTED_RUNTIME_S)} is suggested."
+            ),
+            "details": {"wall_clock_s": wall_clock_s, "suggested_wall_clock_s": SUGGESTED_RUNTIME_S},
+        }
+    ]
+
+
+def _execution_constraints(
+    task: Mapping[str, Any], loop: Mapping[str, Any], runtime_source: str = FROM_REQUEST
+) -> dict[str, Any]:
+    """Approval facts derived from the checked task; targets are not promised outcomes. The maximum
+    runtime (``runtime``, when the task has one) is counted from the plan's start and stops the plan
+    once used up; ``source`` says whose it is (``runtime_source``)."""
+    wall_clock_s = task["budget"].get("wall_clock_s")
     return {
         "budget": {
             "limit_hours": task["budget"]["gpu_hours"],
@@ -640,6 +791,21 @@ def _execution_constraints(task: Mapping[str, Any], loop: Mapping[str, Any]) -> 
             "all_rounds_guaranteed": False,
             "early_stop_reasons": loop["early_stop_reasons"],
         },
+        **(
+            {
+                "runtime": {
+                    "limit_seconds": wall_clock_s,
+                    "limit_hours": wall_clock_s / 3600,
+                    "source": runtime_source,
+                    "counted_from": "plan_start",
+                    "action_at_limit": "request_stop_and_block_new_jobs",
+                    "exact_cutoff_guaranteed": False,
+                    "stop_latency": "Detection and confirmed worker shutdown can overshoot the limit.",
+                }
+            }
+            if wall_clock_s is not None
+            else {}
+        ),
         **(
             {
                 "deployment": {
