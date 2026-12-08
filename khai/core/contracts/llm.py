@@ -66,11 +66,16 @@ class ModelCapabilities(WireRecord):
 
 @dataclass(frozen=True, kw_only=True)
 class AgentModelConfig(WireRecord):
-    """None effort means provider default; effort names have no universal scale."""
+    """None effort means provider default; effort names have no universal scale.
+
+    ``thinking`` False asks a thinking model to answer without reasoning first (Chat Completions
+    ``chat_template_kwargs.enable_thinking``, e.g. Qwen3 on vLLM); None leaves the server's default.
+    """
 
     model: ModelRef
     max_output_tokens: int
     reasoning_effort: str | None = None
+    thinking: bool | None = None
 
     def _validate(self) -> None:
         if self.max_output_tokens <= 0:

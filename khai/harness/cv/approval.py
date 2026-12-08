@@ -9,13 +9,24 @@ from typing import Any
 # The notices the gateway shows with a proposal (``proposal_notices``), by name.
 MODEL_NOTICE, WARNINGS_NOTICE = "proposal", "proposal_warnings"
 PROPOSAL_NOTICES = (MODEL_NOTICE, WARNINGS_NOTICE)
+# The notice the gateway shows when a plan was created (``created_notice``).
+CREATED_NOTICE = "plan_created"
+
+
+def created_notice(created: Mapping[str, Any]) -> str:
+    """The created plan's id and state as the action returned them (``plan_id``, ``status``), shown by
+    the gateway itself so the reply names the real plan whatever the model writes."""
+    return f"Plan {created['plan_id']} was created: {created.get('status') or 'queued'} for execution."
 
 
 def proposal_model_notice(proposal: Mapping[str, Any]) -> str:
-    """Display the model recorded when the proposal was made, including for a stored proposal."""
-    model = proposal.get("summary", {}).get("deft_model")
+    """Display the DEFT model (and its endpoint) recorded when the proposal was made, including for a
+    stored proposal."""
+    summary = proposal.get("summary", {})
+    model, base_url = summary.get("deft_model"), summary.get("deft_base_url")
     if model:
-        return f"The plan supervisor and all LLM-backed gear steps are configured to use {model}."
+        where = f" at {base_url}" if base_url else ""
+        return f"The plan supervisor and all LLM-backed gear steps are configured to use {model}{where}."
     return "This proposal has no recorded DEFT model for the plan supervisor and LLM-backed gear steps."
 
 

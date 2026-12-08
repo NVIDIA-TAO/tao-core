@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from urllib.parse import urlsplit
 
@@ -48,10 +49,27 @@ READINESS_TIMEOUT_SECONDS = 90
 MAXIMUM_REASON_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
-def fail(code):
-    """Report a safe reason code and stop installation."""
+def fail(code, detail=None):
+    """Report a safe reason code and stop installation.
+
+    The code, and ``detail`` when given, also go to the setup log, so every failure leaves a trace
+    there; stderr keeps only the code.
+    """
+    log_line("KHAI_SETUP_ERROR:" + code + (f" ({detail})" if detail else ""))
     print("KHAI_SETUP_ERROR:" + code, file=sys.stderr)
     raise SystemExit(1)
+
+
+def log_line(text):
+    """Append one timestamped line to the setup log; a missing or unwritable log is skipped."""
+    if not os.environ.get("KHAI_SETUP_LOG", "").startswith("/"):
+        return
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        with diagnostic_log() as log:
+            log.write(f"{stamp} {text}\n".encode("utf-8", errors="replace"))
+    except (OSError, SystemExit):
+        pass
 
 
 def checkout_root():
@@ -147,7 +165,12 @@ def service_name():
 
 
 def check_service_root(root, name):
-    """Keep each installed worker unit paired with exactly one deployment directory."""
+    """Keep each installed worker unit paired with exactly one deployment directory.
+
+    Another unit on the same root blocks setup only while it is in use (enabled, or not stopped): a
+    unit that was disabled and stopped, such as a legacy ``khai-worker.service``, is left in place and
+    noted in the setup log, so its file need not be deleted by hand.
+    """
     working_directory = "WorkingDirectory=" + unit_directory(str(root))
     for unit in (SYSTEMD_UNIT_DIR / "khai-worker.service", *SYSTEMD_UNIT_DIR.glob("khai-worker-*.service")):
         try:
@@ -156,9 +179,35 @@ def check_service_root(root, name):
             continue
         same_root = working_directory in lines or working_directory.rstrip("/") in lines
         if unit.name == name and not same_root:
-            fail("worker_service_uses_different_root")
+            fail("worker_service_uses_different_root", f"{unit} has another WorkingDirectory")
         if unit.name != name and same_root:
-            fail("worker_root_used_by_other_service")
+            if unit_in_use(unit.name):
+                fail(
+                    "worker_root_used_by_other_service",
+                    f"{unit} uses this root and is enabled or running;"
+                    f" stop and disable it (sudo systemctl disable --now {unit.name}) or choose another root",
+                )
+            log_line(f"ignoring {unit}: it uses this root but is disabled and stopped")
+
+
+def unit_in_use(service_id):
+    """Whether a unit is enabled or not stopped; an unreadable state counts as in use."""
+    result = run_command(
+        ["systemctl", "show", "--property=UnitFileState", "--property=ActiveState", service_id],
+        check=False,
+        capture=True,
+    )
+    try:
+        fields = dict(line.split("=", 1) for line in result.stdout.decode("ascii").splitlines())
+    except (UnicodeError, ValueError):
+        return True
+    if result.returncode or "UnitFileState" not in fields or "ActiveState" not in fields:
+        return True
+    return fields["ActiveState"] not in ("inactive", "failed") or fields["UnitFileState"] not in (
+        "disabled",
+        "masked",
+        "masked-runtime",
+    )
 
 
 def require_docker_socket(endpoint):

@@ -103,6 +103,7 @@ class ModelGearSession(Step):
             "budget": dict(gears["budget"]),
             "output": f"{inputs.plan_id}/revision-{inputs.revision}/{Gear.MODEL_GEAR.value}",
             **({"gpu_type": inputs.gpu_type} if inputs.gpu_type else {}),
+            **({"gpu_devices": list(inputs.gpu_devices)} if inputs.gpu_devices else {}),
         }
         return {
             "request": request,
@@ -222,6 +223,7 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "decisions": envelope["decisions"],
         "budget": request["budget"],
         "gpu_type": request.get("gpu_type"),
+        "gpu_devices": request.get("gpu_devices"),
     }
 
 

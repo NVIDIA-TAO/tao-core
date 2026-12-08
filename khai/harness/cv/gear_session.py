@@ -8,7 +8,9 @@ backend (an ``ExecutionPort``): ``submit`` records the request and starts a driv
 driver checks the worker (``GearSite.preflight``, each time it starts or resumes: each image's
 registry login, the GPUs, the disk's free space, how it gets the files; a failure fails the session
 with ``worker_preflight_failed``, which fails the plan), opens the containers of the request's plan
-Project on the worker (``GearSite.open``), prepares the model files, builds the revision's run spec
+Project on the worker (``GearSite.open``), checks from inside them the VLM endpoint the gear names (the
+Data Gear's gap analysis: ``GearSite.check_vlm``, failing the same way), prepares the model files,
+builds the revision's run spec
 (the gear's ``spec``: staging its data first) and runs it (``runner.run_spec.run_revision``), its Jobs
 on the session's ``GearSite`` through ComputeController: on the folders the worker shares with the
 gateway, or through S3 when it shares none. A session the failed check ended resumes when its plan
@@ -42,7 +44,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -62,7 +64,7 @@ from khai.core.contracts.jobs import (
     TransferDirection,
 )
 from khai.core.contracts.jobs import JobState as ComputeState
-from khai.core.contracts.worker_channels import WorkerRegistration, gpu_types
+from khai.core.contracts.worker_channels import WorkerRegistration, gpu_types, machine_identity, same_machine
 from khai.core.contracts.workers import MOUNT_CHECK_FILE, READINESS_GPU, READINESS_IMAGE
 from khai.core.cv.container import (
     ENTRYPOINT,
@@ -118,11 +120,23 @@ from khai.harness.cv.runner.operations import (
     masked_tail,
 )
 from khai.harness.cv.runner.run_spec import WorkflowSources, revision_run_id, run_key, run_revision
-from khai.harness.cv.runner.staging import StagingContext, check_datasets, stage_datasets
+from khai.harness.cv.runner.staging import StagingContext, check_datasets, pin_gpus, stage_datasets
 from khai.harness.cv.runner.workflows import round_of
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import merged, schema_issues
 from khai.harness.cv.stores import ContainerPaths
+from khai.harness.cv.vlm_check import (
+    EXIT_BUSY,
+    VLM_CHECK_BASE_URL,
+    VLM_CHECK_KEY_ENV,
+    VLM_CHECK_MODEL,
+    VLM_CHECK_RUN,
+    VLM_CHECK_SECONDS,
+    VLM_CHECK_TIMEOUT,
+    VLM_PROBE,
+    container_url,
+    vlm_check_reason,
+)
 from khai.harness.logs import bind, log_event
 
 if TYPE_CHECKING:
@@ -133,6 +147,7 @@ SESSIONS_DIR = "sessions"
 RUNNER_DIR = "runner"  # the runner's workspace: the artifact cache, runs, work
 JOBS_DIR = "jobs"  # <execution.root>/jobs/<job id>: the Job folders, mounted at the jobs root
 IDLE_ARGV = (ENTRYPOINT, "idle")  # a gear container waits for its Jobs
+CUDA_VISIBLE_DEVICES = "CUDA_VISIBLE_DEVICES"  # the GPUs a container pinned to a plan's GPUs numbers 0..n-1
 LOG_LINES, LOG_BYTES = 40, 16384  # the log read back for a failed Job
 EVIDENCE_FILES = 50  # how many of a model release's files a session's evidence lists
 EVIDENCE_JOBS = 3  # how many of a failed step's latest Jobs a session's evidence shows
@@ -183,6 +198,8 @@ tar -C "$outputs" -chf - . | gzip -1 | split -b "$part" -d -a 5 - "$archive/part
 # answers at all, each image's registry login, the GPUs, the disk's free space, how it gets the files.
 PREFLIGHT_WORKER, PREFLIGHT_IMAGE, PREFLIGHT_GPU = "worker", "image", "GPU"
 PREFLIGHT_DISK, PREFLIGHT_FILES = "disk", "files"
+PREFLIGHT_VLM = "VLM"  # the Data Gear's check, once its containers are open (``GearSite.check_vlm``)
+WORKER_CHECKS_PASSED = "the worker's checks (images, GPU, disk, files)"
 PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value
 # A step's Job its VLM endpoint still rate-limited after its retries (the gap analysis): its session
 # fails with this code, and runs that step again once its plan is resumed.
@@ -196,7 +213,7 @@ WORKER = "worker_id"
 RETRIED_ON_RESUME = (RATE_LIMITED, JOB_KILLED)  # a resumed session runs its step failed with one again
 RETRY_ON_RESUME = "retry_on_resume"  # the record's flag: the error code of the step _recover retries once
 # What a session's driver is doing while it saves ``opening``: checking the worker, opening the containers.
-OPENING_WORKER, OPENING_CONTAINERS = "worker", "containers"
+OPENING_WORKER, OPENING_CONTAINERS, OPENING_VLM = "worker", "containers", "vlm"
 UNSHARED_REASONS = {  # why a folder is not shared, by the worker's or the gateway's error code
     "mount_source_unavailable": "missing on the worker",
     "mount_source_not_allowed": "outside the worker's allowed mount roots",
@@ -252,7 +269,9 @@ class GearSite:
     ComputeController, called from the driver threads); ``execution``: the ``GearExecution`` (the
     images, which one each operation uses, the Job folders and journals under its ``root``);
     ``paths``: the stores' container mounts and host-to-container rewrite; ``gpus``: the GPUs the
-    Jobs can use (None: not configured); ``model_store``: the site's injected models store;
+    Jobs can use (None: not configured); ``gpu_devices``: the worker's GPUs (host indexes) the
+    containers get, the plan's (None: every GPU; ``GearSessions._budget_site`` sets it and ``gpus``
+    from the session's job); ``model_store``: the site's injected models store;
     ``sharing``: how the worker gets the site's files (``open`` decides); ``credentials``: the
     secrets the gateway gives the worker for a Job, by the environment variable that holds each,
     with the endpoint (base URL) each may be sent to: the API keys of the gateway's LLM and of its gap
@@ -264,14 +283,22 @@ class GearSite:
     environment. A method that would send it to another ``base_url`` is refused
     (``credential_endpoint_mismatch``), so a plan cannot send the key elsewhere.
 
+    A method's ``localhost`` ``base_url`` (the gateway's machine) is sent to a worker on the gateway's
+    machine (``same_machine``: the ``machine_id`` it registered with is the gateway's) as the gear
+    containers reach that machine (``container_url``: ``HOST_GATEWAY_ALIAS``), in the ``job.json`` only:
+    the plan, the session and the credential check keep the URL as configured (``_reachable``). A worker on
+    another machine, or one that names none, gets it unchanged, so a key is never sent to another
+    machine's server.
+
     Each time a session starts or resumes its plan Project on the worker, ``preflight`` checks the
     worker afresh (each image's registry login, the GPUs, the free space of its disk, how it gets the
     site's files).
     A session ``open``s the containers of its plan Project (``r<revision>``) before its first Job: one
     compute Project per image, ``<project_id>.<image key>``, a container of the pinned image running
-    ``khai-op idle`` with every GPU. Each Job then runs in its operation's image (``submit``: ``khai-op
-    run`` as a ``docker exec`` in the open container), its inputs staged into its folder (hard links,
-    or copies across filesystems) and its ``job.json`` given container paths.
+    ``khai-op idle`` with every GPU, or only the plan's ``gpu_devices`` (seen inside as GPUs 0..n-1,
+    ``CUDA_VISIBLE_DEVICES`` set to them). Each Job then runs in its operation's image (``submit``:
+    ``khai-op run`` as a ``docker exec`` in the open container), its inputs staged into its folder (hard
+    links, or copies across filesystems) and its ``job.json`` given container paths.
 
     On a worker that shares the site's folders (``mounts``), the containers mount the Job folders
     (``<execution.root>/jobs``) read-write at the ``jobs`` root and the stores read-only (``mounts``).
@@ -297,6 +324,7 @@ class GearSite:
     execution: "GearExecution | None" = None
     paths: ContainerPaths | None = None
     gpus: int | None = None
+    gpu_devices: tuple[int, ...] | None = None
     model_store: Any = None
     sharing: str = SHARE_BY_MOUNTS
     telemetry: TelemetryRecorder | None = None
@@ -587,23 +615,144 @@ class GearSite:
         job = _transfers_job_spec(project.key, download.url.rsplit("/", 1)[1], (download,))
         return self._transfers_job(self._starting(project, job), PROBE_SECONDS)
 
+    def check_vlm(self, plan_id: str, project_id: str, endpoint: Mapping[str, str]) -> None:
+        """The Data Gear's ``VLM`` check, once the plan Project's containers are open: the gap
+        analysis' VLM endpoint (``endpoint``: its ``model``, ``base_url`` and ``api_key_env``) asked
+        once from inside the container of the image that runs the gap analysis, with its credential
+        (``vlm_check``). Passes when the endpoint answered, or was reached but is rate-limited or
+        overloaded (logged; the gap analysis retries those).
+
+        ``worker_preflight_failed`` (resumable) when it did not answer: the report names the endpoint,
+        what failed and the Job's last output, and for a ``localhost`` URL what to set or check. A
+        ``localhost`` URL is asked as the Jobs get it (``_reachable``): on a worker on the gateway's
+        machine, as ``container_url``.
+        """
+        base_url, key_env = endpoint["base_url"], endpoint.get("api_key_env") or ""
+        credentials: tuple[str, ...] = ()
+        if key_env in self.credentials:
+            if self.credentials[key_env].rstrip("/") != base_url.rstrip("/"):
+                raise ValidationError(
+                    "credential_endpoint_mismatch",
+                    f"The VLM check would send {key_env} to {base_url}; the gateway sends it only to"
+                    f" {self.credentials[key_env]}",
+                    {"credential": key_env, "base_url": base_url, "endpoint": self.credentials[key_env]},
+                )
+            credentials = (key_env,)
+        image_key = self.execution.key_for(Operation.ANALYZE.value)
+        name = f"vlm-check-{uuid.uuid4().hex}"
+        worker = self._worker()
+        reached = container_url(base_url) if self._on_this_machine(worker) else base_url
+        environment = {
+            VLM_CHECK_BASE_URL: reached,
+            VLM_CHECK_MODEL: endpoint["model"],
+            VLM_CHECK_KEY_ENV: key_env if credentials else "",
+            VLM_CHECK_TIMEOUT: f"{VLM_CHECK_SECONDS:g}",
+        }
+
+        async def start(controller: Any) -> Any:
+            project = self.project(_plan_project(controller, plan_id, project_id), image_key)
+            execution = ExecutionRef(
+                plan_id=plan_id, project_id=project.key.project_id, run_id=VLM_CHECK_RUN, job_id=name
+            )
+            container = replace(
+                project.container,
+                argv=("python3", "-c", VLM_PROBE),
+                environment={**project.container.environment, **environment},
+                credentials=credentials,
+            )
+            job = JobSpec(
+                key=JobKey(scope=project.key.scope, target_id=project.key.target_id, execution=execution),
+                submission_key=name,
+                container=container,
+            )
+            return await self._starting(project, job)(controller)
+
+        handle, snapshot = self._probe_job(start, VLM_CHECK_SECONDS + PROBE_SECONDS)
+        passed = snapshot is not None and snapshot.state is ComputeState.SUCCEEDED
+        busy = snapshot is not None and snapshot.exit_code == EXIT_BUSY
+        log_event(
+            _LOGGER,
+            "gear.vlm_check",
+            plan_id=plan_id,
+            project_id=project_id,
+            base_url=base_url,
+            **({"asked_as": reached} if reached != base_url else {}),
+            model=endpoint["model"],
+            passed=passed or busy,
+            exit_code=None if snapshot is None else snapshot.exit_code,
+        )
+        if passed:
+            return
+        failure = handle if snapshot is None else self._failure(handle, snapshot)
+        if busy:
+            _LOGGER.warning(
+                "The VLM check reached %s, which is busy (the gap analysis retries): %s", base_url, failure
+            )
+            return
+        worker_id = worker.worker_id
+        exit_code = None if snapshot is None else snapshot.exit_code
+        reason = vlm_check_reason(exit_code, base_url, failure, reached=reached, worker_id=worker_id)
+        raise ProviderError(
+            PREFLIGHT_FAILED,
+            _preflight_report(worker_id, plan_id, {PREFLIGHT_VLM: reason}, [WORKER_CHECKS_PASSED], []),
+            {
+                "plan_id": plan_id,
+                "project_id": project_id,
+                "worker_id": worker_id,
+                "failed": {PREFLIGHT_VLM: reason},
+                "vlm": {"model": endpoint["model"], "base_url": base_url},
+            },
+        )
+
+    def _probe_job(
+        self, start: Callable[[Any], Awaitable[Any]], seconds: float
+    ) -> tuple[Any, Any]:
+        """Run a check's Job (``start(controller)`` submits it) until it ends, waited at most ``seconds``
+        once submitted: its handle and last snapshot; ``(why not, None)`` when it could not be run or
+        did not end in time (an error code)."""
+        timings = self.compute.timings
+        try:
+            handle = self.compute.call(
+                start, timings.project_ready_seconds + timings.submit_seconds + CALL_SECONDS
+            )
+            deadline = time.monotonic() + seconds
+
+            async def observed(controller: Any) -> Any:
+                return await controller.get(handle)
+
+            while not (snapshot := self.compute.call(observed)).state.terminal:
+                if time.monotonic() > deadline:
+                    return "vlm_check_timeout: the check's Job did not end in time", None
+                time.sleep(timings.poll_seconds)
+        except KhaiError as error:
+            return f"{error.code}: {error.message}", None
+        return handle, snapshot
+
     def deliver(self, project: ProjectSpec, paths: Iterable[str]) -> None:
         """Over S3, give the worker the store files under ``paths`` (files or folders) before a Job in
         ``project`` reads them (``_deliver``); nothing on a worker that shares the folders."""
         if self.sharing == SHARE_BY_TRANSFERS:
             self._deliver(project, self._store_files(paths))
 
-    def choose_worker(self, plan_id: str, project_id: str, gpu_type: str | None) -> WorkerRegistration:
+    def choose_worker(
+        self, plan_id: str, project_id: str, gpu_type: str | None, gpu_devices: Sequence[int] | None = None
+    ) -> WorkerRegistration:
         """The worker a gear session of plan ``plan_id`` runs on, when the compute drives several
         (``routes``): the first, in the order they registered, with a GPU of ``gpu_type`` (the plan's;
-        any worker when None), waited for up to the compute's worker wait. ``worker_preflight_failed``
-        when none is registered by then, so the plan resumes like one any other check failed: its message
-        names the GPU type and the GPUs of the workers that are registered."""
-        worker = self.compute.with_gpu_type(gpu_type)
+        any worker when None) and, with ``gpu_devices`` (the plan's), one of the type at each of those
+        indexes, waited for up to the compute's worker wait. ``worker_preflight_failed`` when none is
+        registered by then, so the plan resumes like one any other check failed: its message names the
+        GPU type and the GPUs of the workers that are registered."""
+        if gpu_devices:
+            worker = self.compute.with_gpu_type(gpu_type, gpu_devices)
+        else:
+            worker = self.compute.with_gpu_type(gpu_type)
         if worker is not None:
             return worker
         registered = self.compute.workers()
         wanted = f"{gpu_type} GPUs" if gpu_type else "GPUs"
+        if gpu_devices:
+            wanted += " at indexes " + ", ".join(str(index) for index in gpu_devices)
         have = "; ".join(
             f"{item.worker_id}: {', '.join(gpu_types(item)) or 'no GPU listed'}" for item in registered
         )
@@ -617,6 +766,7 @@ class GearSite:
                 "project_id": project_id,
                 "worker": "worker_gpu_unavailable",
                 "gpu_type": gpu_type,
+                **({"gpu_devices": list(gpu_devices)} if gpu_devices else {}),
                 "available": {item.worker_id: list(gpu_types(item)) for item in registered},
             },
         )
@@ -1020,15 +1170,17 @@ class GearSite:
                 "but new work requires a new approved Plan/session using its saved checkpoint",
             )
         credentials = self._credentials(request)
-        site = replace(self, sharing=self._decided(self._worker(), request["plan_id"], request["project_id"]))
+        worker = self._worker()
+        site = replace(self, sharing=self._decided(worker, request["plan_id"], request["project_id"]))
         folder = site.folder(request)
         (folder / OUTPUTS_DIR).mkdir(parents=True, exist_ok=True)
         (folder / INPUTS_DIR).mkdir(exist_ok=True)
         (folder / TRANSFERS_FILE).unlink(missing_ok=True)  # an earlier attempt's, over S3
+        sent = site._reachable(request, worker)
         if site.sharing == SHARE_BY_TRANSFERS:
-            pre, post = site._over_s3(request, control)
+            pre, post = site._over_s3(sent, control)
         else:
-            atomic_json(folder / JOB_FILE, site.translate(dict(request)))
+            atomic_json(folder / JOB_FILE, site.translate(dict(sent)))
             pre, post = (), ()
         argv, timings = site.command(site.jobs_root / folder.name), self.compute.timings
 
@@ -1161,6 +1313,39 @@ class GearSite:
             size_bytes=(folder / JOB_FILE).stat().st_size,
         )
         return (download,), (ObjectTransfer(direction=TransferDirection.UPLOAD, url=archive),)
+
+    def _on_this_machine(self, worker: WorkerRegistration) -> bool:
+        """Whether ``worker`` runs on the gateway's machine (``same_machine``)."""
+        return same_machine(worker, machine_identity())
+
+    def _reachable(self, request: Mapping[str, Any], worker: WorkerRegistration) -> Mapping[str, Any]:
+        """``request`` as its Job on ``worker`` gets it: on the gateway's machine, each method param
+        ``base_url`` of its ``options.methods`` that names the machine itself (``localhost``) rewritten
+        as the gear containers reach it (``container_url``), each rewrite logged
+        (``gear.endpoint_rewritten``); else ``request`` itself."""
+        options = (request.get("payload") or {}).get("options") or {}
+        methods = options.get("methods") or {}
+        rewritten = {}
+        for module, method in methods.items():
+            params = method.get("params") if isinstance(method, Mapping) else None
+            if isinstance(params, Mapping) and isinstance(params.get("base_url"), str):
+                reached = container_url(params["base_url"])
+                if reached != params["base_url"]:
+                    rewritten[module] = {**method, "params": {**params, "base_url": reached}}
+        if not rewritten or not self._on_this_machine(worker):
+            return request
+        for module, method in rewritten.items():
+            log_event(
+                _LOGGER,
+                "gear.endpoint_rewritten",
+                job_id=job_id(request),
+                worker_id=worker.worker_id,
+                method=f"{module}.{method.get('name')}",
+                base_url=methods[module]["params"]["base_url"],
+                sent_as=method["params"]["base_url"],
+            )
+        payload = {**request["payload"], "options": {**options, "methods": {**methods, **rewritten}}}
+        return {**request, "payload": payload}
 
     def _credentials(self, request: Mapping[str, Any]) -> tuple[str, ...]:
         """The credentials the Job's operation gets: each of ``credentials`` that one of the methods
@@ -1332,16 +1517,22 @@ class GearSite:
 
     def _container(self, image_key: str, argv: tuple[str, ...]) -> ContainerSpec:
         """The image's pinned reference with the mounts (over S3, the worker's data directory at the
-        data root instead), every GPU and the configured Docker options."""
+        data root instead), every GPU or the plan's ``gpu_devices`` (which the container numbers
+        0..n-1: ``CUDA_VISIBLE_DEVICES`` names them) and the configured Docker options."""
         image = self.execution.images[image_key]
         over_s3 = self.sharing == SHARE_BY_TRANSFERS
+        environment = {IMAGE_DIGEST_ENV: image.rsplit("@", 1)[1]}
+        devices: tuple[str, ...] = ("all",)
+        if self.gpu_devices:
+            devices = tuple(str(index) for index in self.gpu_devices)
+            environment[CUDA_VISIBLE_DEVICES] = ",".join(str(index) for index in range(len(devices)))
         return ContainerSpec(
             image=image,
             argv=argv,
-            environment={IMAGE_DIGEST_ENV: image.rsplit("@", 1)[1]},
+            environment=environment,
             mounts=() if over_s3 else self.mounts,
             data_dir_mount=self._roots[Root.DATA.value] if over_s3 else None,
-            resources=ResourceRequirements(gpu_devices=("all",)),
+            resources=ResourceRequirements(gpu_devices=devices),
             docker_options=self.execution.docker_options(),
         )
 
@@ -1606,6 +1797,12 @@ class GearSessions:
         config gives it here, by its sha256)."""
         return WorkflowSources()
 
+    def vlm_endpoint(self, job: Mapping[str, Any]) -> Mapping[str, str] | None:
+        """The VLM endpoint the session checks from inside its containers once they are open
+        (``GearSite.check_vlm``: its ``model``, ``base_url`` and ``api_key_env``); None, the default,
+        checks none (the Data Gear names its gap analysis' VLM)."""
+        return None
+
     def submit(self, job_id: str, job: Mapping[str, Any]) -> None:
         record = self._load(job_id)
         if record is not None:
@@ -1686,11 +1883,16 @@ class GearSessions:
 
     def _budget_site(self, job: Mapping[str, Any]) -> GearSite:
         """The site for the session's ``job``: on the worker it runs on (``WORKER``) when the compute
-        drives several (``routes``), with the immutable allowance saved before the session starts any
-        external work."""
+        drives several (``routes``), its containers given only the plan's GPUs when it names them
+        (``gpu_devices``), with the immutable allowance saved before the session starts any external
+        work. The allowance counts wall time whatever the GPUs: a plan on 2 GPUs spends its GPU hours
+        as one on every GPU does."""
         site = self._site
         if job.get(WORKER) is not None and routes(site.compute):
             site = replace(site, compute=site.compute.for_worker(job[WORKER]))
+        if job.get("gpu_devices"):
+            devices = tuple(job["gpu_devices"])
+            site = replace(site, gpu_devices=devices, gpus=len(devices))
         if not (job.get("budget") or {}).get("gpu_hours"):
             return site
         return replace(
@@ -2133,7 +2335,9 @@ class GearSessions:
         restart, an answered decision, a resumed plan). The worker is checked again each time
         (``GearSite.preflight``: nothing an earlier check found is kept) and the record keeps the last
         check that passed (``preflight``); a failed check raises ``worker_preflight_failed`` and no
-        container opens. An open container is kept (``GearSite.open``)."""
+        container opens. An open container is kept (``GearSite.open``). Once they are open, a gear that
+        names a VLM endpoint (``vlm_endpoint``) checks it from inside them (``GearSite.check_vlm``,
+        saving ``OPENING_VLM`` meanwhile): it fails with ``worker_preflight_failed`` too."""
         job = record["job"]
         plan_id, project_id = job["plan_id"], execution_project_id(job["revision"], Stage.RUN)
         self._save(job_id, {**record, "opening": OPENING_WORKER})
@@ -2141,7 +2345,11 @@ class GearSessions:
             site = self._budget_site(self._bound(job_id, project_id))
             checked = site.preflight(plan_id, project_id)
             self._save(job_id, {**self._load(job_id), "preflight": checked, "opening": OPENING_CONTAINERS})
-            site.open(plan_id, project_id)
+            opened = site.open(plan_id, project_id)
+            endpoint = self.vlm_endpoint(job)
+            if endpoint is not None:
+                self._save(job_id, {**self._load(job_id), "opening": OPENING_VLM})
+                opened.check_vlm(plan_id, project_id, endpoint)
         finally:
             record = self._load(job_id)
             record.pop("opening", None)
@@ -2160,7 +2368,9 @@ class GearSessions:
             return job
         worker = _worker_of(record, checked=True)
         if worker is None:
-            chosen = self._site.choose_worker(job["plan_id"], project_id, job.get("gpu_type"))
+            chosen = self._site.choose_worker(
+                job["plan_id"], project_id, job.get("gpu_type"), job.get("gpu_devices")
+            )
             worker = chosen.worker_id
             log_event(
                 _LOGGER,
@@ -2170,6 +2380,7 @@ class GearSessions:
                 worker_id=worker,
                 gpu_type=job.get("gpu_type"),
                 gpus=list(gpu_types(chosen)),
+                gpu_devices=job.get("gpu_devices") or "all",
             )
         if job.get(WORKER) != worker:
             job = {**job, WORKER: worker}
@@ -2297,8 +2508,11 @@ class GearSessions:
             context.defaults["runner"]["default_run_id"],
             Stage.PLANNING,
         )
-        services = DatasetOperations(self._budget_site(job).client(providers), scope, control)
-        staging = StagingContext(context, services, bound.runner.artifacts, self._site.gpus)
+        site = self._budget_site(job)
+        services = DatasetOperations(site.client(providers), scope, control)
+        staging = StagingContext(
+            context, services, bound.runner.artifacts, site.gpus, pinned=site.gpu_devices is not None
+        )
         datasets, issues, skipped = stage_datasets(staging, job["data"], host.binding.format)
         for role, location in skipped.items():
             log_event(
@@ -2315,8 +2529,9 @@ class GearSessions:
         self, job: Mapping[str, Any], spec: Mapping[str, Any] | None = None
     ) -> tuple[BoundRunner, WorkspaceProviders]:
         """A runner of the session's revision with the teacher bound (its configuration overridden by
-        the request's ``config``), its steps and Jobs resolving their decision values from the CV
-        defaults with the run's methods (the staged ``spec``'s, else the job's) on top.
+        the request's ``config``, and run on all the plan's GPUs when it names them: ``pin_gpus``), its
+        steps and Jobs resolving their decision values from the CV defaults with the run's methods (the
+        staged ``spec``'s, else the job's) on top.
         """
         context = self._site.context
         host = context.host(job["binding"])
@@ -2324,6 +2539,8 @@ class GearSessions:
         registry = default_registry(context.models)
         pack = None if model.pack == model.model else model.pack
         config = merged(model.config, job["config"])
+        if job.get("gpu_devices"):
+            config = pin_gpus(config, len(job["gpu_devices"]))
         binding = register_model(
             registry, BindingRequest(model.model, pack, config, timeout_seconds=model.timeout_seconds)
         )
@@ -2416,6 +2633,8 @@ def _preparation_phase(record: Mapping[str, Any]) -> str:
     opening the containers, downloading model files, else staging data."""
     if record.get("opening") == OPENING_WORKER:
         return "checking the worker (its preflight check: registry login, GPUs, disk space, files)"
+    if record.get("opening") == OPENING_VLM:
+        return "checking the gap analysis' VLM endpoint from inside the gear container"
     if record.get("opening"):
         return "opening the gear containers (the worker pulls their images)"
     if "prepared" in record:

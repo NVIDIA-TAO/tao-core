@@ -529,6 +529,25 @@ def test_the_plans_gpu_type_goes_with_both_gear_sessions(harness, tmp_path):
     assert run_job(envelope)["gpu_type"] is None
 
 
+def test_the_plans_gpus_go_with_both_gear_sessions(harness, tmp_path):
+    """Each gear session's request and job carry the GPUs the plan names (host indexes), which its
+    containers get; a plan without them sends none (its containers get every GPU)."""
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    data = StageInputs(gears, host_binding(), tmp_path, "plan-1", 1, gpu_devices=(2, 3))
+    model = replace(data, binding=None, trained_teacher=(tmp_path / "trained.pth").as_uri())
+
+    envelope = DataGearSession().job(data, {})
+    assert DataGearRequest.check(envelope["request"], "request")["gpu_devices"] == [2, 3]
+    assert run_job(envelope)["gpu_devices"] == [2, 3]
+    envelope = ModelGearSession().job(model, {})
+    assert ModelGearRequest.check(envelope["request"], "request")["gpu_devices"] == [2, 3]
+    assert run_model_gear_job(envelope)["gpu_devices"] == [2, 3]
+
+    envelope = DataGearSession().job(replace(data, gpu_devices=None), {})
+    assert "gpu_devices" not in envelope["request"]
+    assert run_job(envelope)["gpu_devices"] is None
+
+
 def test_a_given_value_is_never_replaced_by_a_default(harness):
     defaults = SiteDefaults({"request": {"budget": {"gpu_hours": 4, "wall_clock_s": 600}}})
 

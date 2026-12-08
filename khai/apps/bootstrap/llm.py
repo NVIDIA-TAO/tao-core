@@ -72,6 +72,26 @@ def vlm_config(settings: LLMSettings, model: str, base_url: str) -> "ModelDiscov
     )
 
 
+def _fitted_output(output: int, context: int, reserve: int) -> int:
+    """``output``, lowered (logged as a warning) to half of what ``context`` leaves after ``reserve``
+    when output plus reserve would not fit: a model served with a small context (``--max-model-len``)
+    still starts, its requests keeping room for their input. A context no larger than the reserve is
+    left for the settings' own check to refuse."""
+    room = context - reserve
+    if output + reserve < context or room <= 1:
+        return output
+    fitted = room // 2
+    _LOGGER.warning(
+        "KHAI_LLM_MAX_OUTPUT_TOKENS lowered from %d to %d: the model's %d-token context must also hold"
+        " KHAI_LLM_CONTEXT_RESERVE_TOKENS (%d) and the request's input",
+        output,
+        fitted,
+        context,
+        reserve,
+    )
+    return fitted
+
+
 async def resolve_llm_settings(settings: LLMSettings, *, credential: str | None = None) -> LLMSettings:
     """The settings with their effective limits, after one discovery request to the endpoint.
 
@@ -126,6 +146,9 @@ async def resolve_llm_settings(settings: LLMSettings, *, credential: str | None 
     for field, _ in _LIMIT_SETTINGS:
         configured, reported = getattr(settings, field), getattr(discovered, field)
         limits[field] = reported if configured is None else min(configured, reported or configured)
+    limits["max_output_tokens"] = _fitted_output(
+        limits["max_output_tokens"], limits["max_context_tokens"], settings.context_reserve_tokens
+    )
     # Dataclass validation checks the effective limits, reserve and compaction summary cap
     # before any model capabilities or agents are constructed.
     return replace(settings, **limits)

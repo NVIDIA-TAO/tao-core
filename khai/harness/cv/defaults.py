@@ -42,9 +42,9 @@ from typing import Any
 
 from khai.core.cv.vocab import Gear
 from khai.core.cv.workflows.definitions import workflow_names
-from khai.core.errors import KhaiError
+from khai.core.errors import KhaiError, ValidationError
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.planner.compose import INTENT_FIELD, compose, is_intent
+from khai.harness.cv.planner.compose import INTENT_FIELD, INTENT_SCHEMA, compose, is_intent
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.schema import read_json, require_schema
 
@@ -141,13 +141,54 @@ def _other_workflows(task: Mapping[str, Any], defaults: Mapping[str, Any]) -> di
 
 
 def _compose_workflow(task: dict[str, Any], applied: list[str]) -> None:
-    """The workflow config composed from the request's intent (``planner.compose``), when it gives one."""
+    """The workflow config composed from the request's intent (``planner.compose``), when it gives one.
+    ``invalid_intent`` for a workflow object that is neither an intent alone nor a config with its text
+    ``id`` (``_misshapen_workflow``), naming the shape it meant."""
+    issue = _misshapen_workflow(task.get("workflow"))
+    if issue:
+        raise ValidationError("invalid_intent", "The workflow cannot be read", {"issues": [issue]})
     if not is_intent(task.get("workflow")):
         return
     config = compose(task["workflow"][INTENT_FIELD])
     task["workflow"] = config
     _note(applied, "workflow", {"id": config["id"], "description": config["description"]},
           "composed from the intent")
+
+
+def _misshapen_workflow(workflow: Any) -> str | None:
+    """What is wrong with a ``workflow`` object an agent wrote, or None: it is ``{"intent": {...}}``
+    alone, or a workflow config with its text ``id``; a text workflow (a predefined id) is not checked
+    here. The issue names the shape it meant: an intent with other fields beside it, intent fields not
+    wrapped in ``intent``, or a settings block put inside the workflow."""
+    if not isinstance(workflow, Mapping) or is_intent(workflow):
+        return None
+    if isinstance(workflow.get("id"), str) and workflow["id"].strip():
+        return None
+    keys = sorted(map(str, workflow))
+    if INTENT_FIELD in workflow:
+        others = ", ".join(key for key in keys if key != INTENT_FIELD)
+        return (
+            f"workflow: an intent is {{\"intent\": {{...}}}} alone; move {others} out of the workflow"
+            " (settings such as iterations or epochs go in the intent's own fields, or, for a predefined"
+            " workflow, in a top-level block named after it)"
+        )
+    intent_fields = set(INTENT_SCHEMA["properties"])
+    if set(workflow) <= intent_fields:
+        return f"workflow: wrap the steps in intent: {{\"intent\": {{{', '.join(keys)}: ...}}}}"
+    names = workflow_names()
+    blocks = [key for key in keys if key in names]
+    if blocks:
+        return (
+            f"workflow: give the predefined workflow's id as text (workflow: {names[blocks[0]]}) and put"
+            f" its settings in a top-level block named after it ({names[blocks[0]]}: {{...}}), not inside"
+            " the workflow"
+        )
+    predefined = ", ".join(sorted(set(names.values())))
+    return (
+        f"workflow: an object with {', '.join(keys) or 'no fields'} is neither an intent"
+        f" ({{\"intent\": {{...}}}} alone) nor a workflow config with its text id; give a predefined"
+        f" workflow's id as text (one of {predefined}) or one of those shapes"
+    )
 
 
 def _expand_data_root(task: dict[str, Any], root: Any, context: CvContext, applied: list[str]) -> None:

@@ -48,7 +48,7 @@ from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.cv_agent import CV_TASK_NAME
 from khai.harness.agents.intake import CHAT_TASK_NAME, IntakeAgent
 from khai.harness.agents.plan_supervisor import SUPERVISE_TASK_NAME
-from khai.harness.agents.task_agent import AgentRun
+from khai.harness.agents.task_agent import AgentRun, empty_reply
 from khai.harness.context.builder import next_window
 from khai.harness.context.checkpoints import LoopCheckpoint
 from khai.harness.context.summaries import ContextSummary, SummaryKind
@@ -660,7 +660,7 @@ class ChatService:
             with bind(agent=gateway.name):
                 summary = await self._history_summary(prepared, history)
                 answer = await self._agent.reply(context, history, text, window, summary=summary)
-            failure = self._unusable_reply(answer.turn)
+            failure = self._unusable_reply(answer.turn, gateway.name, self._agent.model.max_output_tokens)
         except KhaiError as error:
             failure = error
         current = await self._sessions.restore(key.session_id)
@@ -700,13 +700,13 @@ class ChatService:
         return TurnOutcome(error=failure)
 
     @staticmethod
-    def _unusable_reply(turn: LLMTurn) -> KhaiError | None:
+    def _unusable_reply(turn: LLMTurn, agent: str = "agent", max_output_tokens: int = 0) -> KhaiError | None:
         if turn.tool_calls or turn.finish_reason is FinishReason.TOOL_USE:
             return ProviderError(
                 "unexpected_tool_calls", "The model asked for tools, which this agent does not offer"
             )
         if not turn.text.strip():
-            return ProviderError("empty_model_reply", "The model returned no text")
+            return empty_reply(agent, turn, max_output_tokens)
         return None
 
     async def _complete(

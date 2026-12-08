@@ -4,7 +4,8 @@
 """The site's stores (``cv/stores.py``) and the container path rewrite of a Job request."""
 
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from unittest import mock
 
 import pytest
 
@@ -12,7 +13,7 @@ from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.loop.session import load_site
-from khai.harness.cv.planner.feasibility import dataset_location_issues
+from khai.harness.cv.planner.feasibility import _same_filesystem, dataset_location_issues
 from khai.harness.cv.stores import ContainerPaths, Stores
 
 ROOTS = load_cv_defaults()["packs"]["container"]["roots"]
@@ -77,6 +78,66 @@ def test_a_dataset_must_sit_under_the_data_store(tmp_path):
         ("dataset_outside_stores", ["data", "mining_pool", "local"]),
     ]
     assert dataset_location_issues(CvContext(bindings={}), data) == []
+
+
+def test_datasets_under_one_folder_outside_the_store_are_brought_in_together(tmp_path):
+    """The roles of one dataset folder (as a user names them) get one command for the folder, under a
+    name the store has not taken yet, and each role its path there."""
+    store, dataset = tmp_path / "store", tmp_path / "home" / "pas-v3.1-light"
+    for role in ("bm", "px", "mine"):
+        (dataset / role).mkdir(parents=True)
+    (store / "pas-v3.1-light").mkdir(parents=True)  # an earlier copy keeps its name
+    context = CvContext(bindings={}, stores=Stores(store, tmp_path / "m"))
+    roles = {"benchmark": "bm", "proxy": "px", "mining_pool": "mine"}
+    data = {role: str(dataset / folder) for role, folder in roles.items()}
+
+    issues = dataset_location_issues(context, data)
+
+    target = store / "pas-v3.1-light-2"
+    assert [issue["code"] for issue in issues] == ["dataset_outside_stores"] * 3
+    for issue in issues:
+        assert issue["commands"] == [f"cp -al {dataset} {target}", f"mv {dataset} {target}"]
+    suggested = [issue["suggested_location"] for issue in issues]
+    assert suggested == [str(target / name) for name in roles.values()]
+    message = issues[0]["message"]
+    assert f"is outside the site's data store {store}: the gear containers see only the data store" in message
+    assert f"`cp -al {dataset} {target}` (hard links on the same filesystem: no extra space" in message
+    assert f"then use {target / 'bm'}" in message
+
+
+def test_a_dataset_on_another_filesystem_is_copied_whole_and_paths_are_quoted(tmp_path):
+    store, dataset = tmp_path / "store", tmp_path / "my data"
+    dataset.mkdir()
+    store.mkdir()
+    context = CvContext(bindings={}, stores=Stores(store, tmp_path / "m"))
+    with mock.patch("khai.harness.cv.planner.feasibility._same_filesystem", return_value=False):
+        (issue,) = dataset_location_issues(context, {"proxy": str(dataset)})
+    target = store / "my data"
+    assert issue["commands"] == [f"cp -a '{dataset}' '{target}'", f"mv '{dataset}' '{target}'"]
+    assert "(a copy: another filesystem)" in issue["message"]
+
+
+def test_no_command_copies_a_folder_that_holds_the_store_or_a_relative_path(tmp_path):
+    """Datasets whose only common folder holds the store are brought in one by one; a folder that holds
+    the store itself, or a relative path, gets no command."""
+    store = tmp_path / "work" / "store"
+    store.mkdir(parents=True)
+    (tmp_path / "work" / "a").mkdir()
+    (tmp_path / "work" / "b").mkdir()
+    context = CvContext(bindings={}, stores=Stores(store, tmp_path / "m"))
+    data = {"proxy": str(tmp_path / "work" / "a"), "benchmark": str(tmp_path / "work" / "b")}
+    issues = dataset_location_issues(context, data)
+    assert [issue["suggested_location"] for issue in issues] == [str(store / "a"), str(store / "b")]
+
+    issues = dataset_location_issues(context, {"proxy": str(tmp_path / "work"), "benchmark": "relative/x"})
+    assert [issue["code"] for issue in issues] == ["dataset_outside_stores"] * 2
+    assert not any("commands" in issue for issue in issues)
+
+
+def test_the_same_filesystem_check_follows_the_nearest_existing_folder(tmp_path):
+    assert _same_filesystem(tmp_path / "missing" / "data", tmp_path)
+    with mock.patch.object(Path, "stat", side_effect=OSError):  # nothing can be read
+        assert not _same_filesystem(tmp_path, tmp_path)
 
 
 def test_store_paths_are_rewritten_to_the_container_roots_and_references_kept(tmp_path):

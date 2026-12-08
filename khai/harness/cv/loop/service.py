@@ -133,6 +133,8 @@ from khai.harness.runs.supervisor import (
 )
 
 QUEUED_REASON = "waiting for the plan executor"
+# A proposal made with another DEFT VLM than /model deft names now: refused at approval, flagged when shown.
+DEFT_PROFILE_CHANGED = "deft_profile_changed"
 # How many of the plans that most recently ran to their end give the typical run time a queued plan is
 # expected to take (their median), for the queue's wait estimates.
 TYPICAL_PLAN_SAMPLE = 20
@@ -1103,11 +1105,20 @@ class CvService:
 
     def proposal(self) -> dict[str, Any]:
         """This owner's plan proposal waiting for approval (its draft and when it was proposed),
-        or ``{"proposal": None}``."""
+        or ``{"proposal": None}``. A proposal made with another DEFT profile than the gateway's now
+        (``/model`` → ``deft vlm``, ``_deft_profile_change``) gets a ``deft_profile_changed`` warning in
+        its ``summary.warnings``, naming both: it cannot be approved until it is proposed again."""
         stored = self._store.proposal(self._owner)
         if stored is None:
             return {"proposal": None}
-        return {"proposal": {**stored.draft, "proposed_at": _timestamp(stored.created_at)}}
+        draft = stored.draft
+        change = self._deft_profile_change(draft["summary"])
+        if change is not None:
+            # Made before /model deft changed: show it as stale, so it is proposed again before approval.
+            summary = draft["summary"]
+            stale = {"code": DEFT_PROFILE_CHANGED, "message": _deft_change_text(change), "details": change}
+            draft = {**draft, "summary": {**summary, "warnings": [*(summary.get("warnings") or ()), stale]}}
+        return {"proposal": {**draft, "proposed_at": _timestamp(stored.created_at)}}
 
     def replan(self, idempotency_key: str, plan_id: str, change: Any, reason: str) -> dict[str, Any]:
         """Replace a plan because the user changed its goal: a new plan, linked to the old one.
@@ -1428,20 +1439,28 @@ class CvService:
         stored = self._store.proposal(self._owner)
         if stored is None:
             raise NotFoundError("no_proposal", "There is no plan proposal to approve", {})
-        summary = stored.draft["summary"]
-        current = self._ports.context.vlm_endpoint or {}
-        if summary.get("deft_model") != current.get("model") or (
-            (summary.get("deft_base_url") or "").rstrip("/") != (current.get("base_url") or "").rstrip("/")
-        ):
-            raise ConflictError(
-                "deft_profile_changed",
-                "The DEFT profile changed. Draft and show a new proposal before approval."
-            )
+        change = self._deft_profile_change(stored.draft["summary"])
+        if change is not None:
+            raise ConflictError(DEFT_PROFILE_CHANGED, _deft_change_text(change), change)
         created = self._create_plan(
             _with_proposed_gpu(stored), stored.digest, approved=stored, user_prompts=user_prompts
         )
         self._store.delete_proposal(self._owner)
         return created
+
+    def _deft_profile_change(self, summary: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The DEFT VLM a proposal was made with (``summary.deft_model``, ``summary.deft_base_url``) and the
+        gateway's now (``CvContext.vlm_endpoint``: ``/model`` → ``deft vlm``), ``{"proposed", "current"}``
+        each ``{model, base_url}``, when they differ (a trailing slash of the URL does not count); else
+        None."""
+        current = self._ports.context.vlm_endpoint or {}
+        proposed = {"model": summary.get("deft_model"), "base_url": summary.get("deft_base_url")}
+        now = {"model": current.get("model"), "base_url": current.get("base_url")}
+        if proposed["model"] == now["model"] and (
+            str(proposed["base_url"] or "").rstrip("/") == str(now["base_url"] or "").rstrip("/")
+        ):
+            return None
+        return {"proposed": proposed, "current": now}
 
     def _start(self, plan: Plan, executor: str) -> dict[str, Any]:
         if plan.status is not LoopStatus.QUEUED:
@@ -2449,6 +2468,7 @@ class CvService:
             mining_method=((attempt.gears.get("methods") or {}).get(Module.MINING.value) or {}).get("name")
             or mining_method(self._context.defaults),
             gpu_type=plan.spec["source_task"].get("gpu_type"),
+            gpu_devices=_gpu_devices(plan.spec["source_task"]),
         )
 
     def _stage_revision(self, plan: Plan, attempt: Attempt, gear: Gear) -> int:
@@ -2771,6 +2791,12 @@ def _default_runtime(plan: Plan) -> bool:
     return runtime.get("source") == FROM_DEFAULT
 
 
+def _gpu_devices(task: Mapping[str, Any]) -> tuple[int, ...] | None:
+    """The GPUs (host indexes) the task's gear containers get; None: every GPU."""
+    devices = task.get("gpu_devices")
+    return tuple(devices) if devices else None
+
+
 def _with_proposed_gpu(proposal: Proposal) -> Any:
     """The proposal's task with the GPU type its draft gave it (``PlanCompiler``'s default: the first
     registered worker's), so the plan runs on the GPU the user approved even when the workers registered
@@ -3018,6 +3044,21 @@ def _killed_failure(steps: list[StepRecord]) -> str | None:
 def _waits_to_resume(plan: Plan) -> bool:
     """Whether ``plan`` failed and the plan scheduler resumes it by itself."""
     return plan.status is LoopStatus.FAILED and plan.auto_resume_at is not None
+
+
+def _deft_change_text(change: Mapping[str, Mapping[str, Any]]) -> str:
+    """Why a proposal cannot be approved as it is (``CvService._deft_profile_change``)."""
+
+    def named(profile: Mapping[str, Any]) -> str:
+        if not profile.get("model"):
+            return "none"
+        return f"{profile['model']} at {profile.get('base_url') or 'no URL'}"
+
+    return (
+        f"The DEFT VLM changed since this plan was proposed (proposed with {named(change['proposed'])};"
+        f" /model deft is now {named(change['current'])}). Propose the plan again, so it uses the"
+        " current DEFT VLM, and show the new proposal before approval."
+    )
 
 
 def _same_profile(recorded: Mapping[str, Any], current: Mapping[str, Any]) -> bool:

@@ -19,6 +19,7 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
       objectives: [{metric: miou, target: 0.45}]
       guards: [{task: system, metric: latency_ms, max: 40}]
     budget: {gpu_hours: 20, wall_clock_s: 172800}
+    gpu_devices: [0, 1]       # optional: the worker GPUs (host indexes) the gears use; all when left out
 
 Your own workflow: put its config (``khai.cv.workflow.v1``) under ``workflow:`` and its settings under a block
 named after its ``id``; it must not reuse a predefined id. Role names other documents use (``validation``,
@@ -84,6 +85,9 @@ DatasetEntry = Union[Text, Dataset]
 Pool = Annotated[dict[PoolSource, DatasetEntry], Field(min_length=1)]
 # A GPU type: words of a GPU's name (``khai.core.contracts.worker_channels.gpu_matches``)
 GpuType = Annotated[str, Field(min_length=1, max_length=128, pattern=r"[A-Za-z0-9]")]
+# Host GPU indexes (``nvidia-smi``'s) a plan's gear containers get: distinct, at most ``MAX_GPU_DEVICES``.
+MAX_GPU_DEVICES = 64
+GpuDevices = Annotated[list[Annotated[int, Field(ge=0)]], Field(min_length=1, max_length=MAX_GPU_DEVICES)]
 
 
 class Candidates(OpenDocument):
@@ -182,6 +186,10 @@ class Requirements(Document):
     # draft refuses one no registered worker has, and gives a request without one the GPU of the first
     # worker registered with the gateway; the plan's gear sessions run on a worker with a GPU of the type.
     gpu_type: Optional[GpuType] = None
+    # The GPUs of the plan's worker its gear containers get, by host index (``nvidia-smi``'s: ``[0, 1]``);
+    # every GPU when left out. A draft refuses indexes no registered worker has with GPUs of the plan's
+    # type; the containers see them as GPUs 0..n-1 and the binding's ``num_gpus``/``gpu_ids`` follow.
+    gpu_devices: Optional[GpuDevices] = None
     target: Optional[Target] = None
     preferences: Optional[Object] = None
     decisions: Optional[Decisions] = None
@@ -189,16 +197,26 @@ class Requirements(Document):
 
     @model_validator(mode="after")
     def _known_blocks(self):
-        """Every extra top-level field is a mapping named after a predefined workflow (id or alias) or the
-        custom workflow's ``id``, and only the mining pool is split by source; ``ValueError`` otherwise.
+        """A workflow config has a text ``id``; every extra top-level field is a mapping named after a
+        predefined workflow (id or alias) or the custom workflow's ``id``, and only the mining pool is
+        split by source; ``ValueError`` otherwise.
         """
         custom = self.workflow.get("id") if isinstance(self.workflow, dict) else None
+        if isinstance(self.workflow, dict) and (not isinstance(custom, str) or not custom.strip()):
+            predefined = ", ".join(sorted(set(_workflow_names().values())))
+            raise ValueError(
+                "workflow: give a predefined workflow's id as text (one of "
+                f"{predefined}) with its settings in a top-level block named after it (for example"
+                " workflow: deft and deft: {...}), or your own workflow config with its text 'id'"
+            )
         allowed = {*_workflow_names(), *([custom] if custom else [])}
         for key, value in (self.model_extra or {}).items():
             if key not in allowed:
                 raise ValueError(f"unknown field {key!r} (a settings block must be named after a workflow)")
             if not isinstance(value, dict):
                 raise ValueError(f"settings block {key!r} must be a mapping")
+        if self.gpu_devices is not None and len(set(self.gpu_devices)) != len(self.gpu_devices):
+            raise ValueError("gpu_devices must name each GPU once")
         for key, value in (self.data or {}).items():
             role = canonical_role(key)
             split_by_source = isinstance(value, dict) and set(value) <= set(PoolSource.values())
