@@ -485,7 +485,7 @@ folder's `site.json` and add the endpoint with `khai storage endpoint add`
 ### What onboarding asks and does
 
 `.env.example` sets both model token limits (`KHAI_LLM_MAX_CONTEXT_TOKENS=1000000`,
-`KHAI_LLM_MAX_OUTPUT_TOKENS=4096`) and onboarding writes them into `.env`; at startup the gateway
+`KHAI_LLM_MAX_OUTPUT_TOKENS=16384`) and onboarding writes them into `.env`; at startup the gateway
 lowers either to what the endpoint reports for the model. Endpoints that report no limits, such as
 standard OpenAI-compatible ones, use them as they are, so check them against your model (see
 [model token limits](#model-token-limits)).
@@ -619,7 +619,8 @@ Requires the `apps` extra (already in the development install above). From the `
 ```sh
 cp .env.example .env     # fill in model/key and manual limits when metadata lacks them; .env is git-ignored
 khai gateway serve &     # 127.0.0.1:8650, database ~/.khai/khai.db, imports missing settings into the workspace config.yaml
-khai session new         # prints the session ID, then opens an interactive chat (/help, /history; /exit or Ctrl-D leaves)
+khai session new         # prints the session ID, then opens an interactive chat (/help, /history; /exit or Ctrl-D leaves;
+                         # a pasted multi-line paragraph is sent as one message)
 khai session list
 khai session resume <id-or-prefix>   # shows history, then continues the chat
 khai session new --no-chat           # create only
@@ -644,10 +645,11 @@ working directory, and mounts. Run the launcher scripts from the checkout's `kha
 | --- | --- | --- |
 | `/model` → `khai llm` | Intake and CV endpoint, model and optional key | After a successful Chat Completions check |
 | `/model` → `deft vlm` | Plan supervisor, gear decisions, and Astra endpoint, model and optional key | After successful Responses image and function-call checks |
+| `/effort high`, `/effort low` | Intake's reasoning effort: `high` (the default) lets a thinking model reason before each answer; `low` turns its reasoning off for faster turns | At the next turn, without a restart. `/effort` alone shows the current effort. |
 | `/hugging_face`, `/ngc_api` | Model-source credentials | After validation. An empty value clears the credential immediately. |
 | `/system` | Token ceilings, inference timeout, gateway port, worker address and port, telemetry enablement and queue capacity | After the gateway restarts. The CLI shows the command for the deployment mode. |
 
-The API exposes `GET /v1/config` and `PUT /v1/config/{group}`. Groups are `khai`, `deft`, `hugging_face`, `ngc_api`, and `system`. The two model groups take `base_url`, `model`, and `api_key`; registry groups take `api_key`. System updates take the names shown by `/system`. A failed probe preserves the saved profile. The read API returns only whether each credential is configured.
+The API exposes `GET /v1/config` and `PUT /v1/config/{group}`. Groups are `khai`, `deft`, `hugging_face`, `ngc_api`, `system`, and `effort`. The two model groups take `base_url`, `model`, and `api_key`; registry groups take `api_key`; `effort` takes `effort` (`high` or `low`). System updates take the names shown by `/system`. A failed probe preserves the saved profile. The read API returns only whether each credential is configured.
 
 The eight user settings live under `userconfig`. Secrets are stored in the owner-readable configuration file
 in the working directory. The gateway retains credentials for previously approved DEFT endpoints in a private
@@ -694,7 +696,7 @@ Astra is a gap analysis for person attribute search (PAS) data: its queries ask 
 ## Model token limits
 
 The harness, plan supervisor, and gear agents share the gateway settings
-`KHAI_LLM_MAX_CONTEXT_TOKENS` (1,000,000), `KHAI_LLM_MAX_OUTPUT_TOKENS` (4,096), and
+`KHAI_LLM_MAX_CONTEXT_TOKENS` (1,000,000), `KHAI_LLM_MAX_OUTPUT_TOKENS` (16,384), and
 `KHAI_LLM_TIMEOUT_SECONDS` (240 seconds per call). Onboarding writes these defaults into
 `.env` and preserves values already set there. The first gateway start imports them into
 `systemconfig`, filling in the default for a ceiling that `.env` omits, so every ceiling always has a
@@ -702,6 +704,15 @@ value; later `.env` edits are ignored, and `/system` changes them for the next r
 the gateway compares each token ceiling with the harness endpoint's reported limit and uses the
 smaller value. If the endpoint omits a limit, the configured ceiling applies. Each token ceiling
 must be a positive integer.
+
+The output ceiling counts a thinking model's reasoning (such as Qwen3 on vLLM), so it leaves room for
+the reasoning and the answer. When the model's context cannot also hold the output ceiling and
+`KHAI_LLM_CONTEXT_RESERVE_TOKENS` (a model served with a small `--max-model-len`), startup lowers the
+output ceiling to half of what the context leaves after the reserve and logs a warning naming it. A
+reply that ends at the output ceiling with no text (the model reasoned until it ran out) fails as
+`empty_model_reply`, whose message says to raise `KHAI_LLM_MAX_OUTPUT_TOKENS`; the gateway log has
+it as an `agent.empty_reply` warning with the agent, the finish reason and the token counts. An
+existing workspace keeps the ceiling its `config.yaml` already has: change it with `/system`.
 
 Discovery reads `GET <KHAI_LLM_BASE_URL>/models`, matches the exact `KHAI_LLM_MODEL` ID,
 and uses the harness API key (none for anonymous inference), timeout and response-size bound.
@@ -791,8 +802,25 @@ there. When no such worker registers within the worker wait (60 s), its prefligh
 plan resumes once one does. Every worker's Jobs are journaled in the gateway's same compute journals.
 `site.json`'s `data_gear.execution.worker_id` pins the gateway to that one worker.
 
-The worker registration carries the GPUs since its version 2: upgrade the gateway and its workers
-together, since each refuses the other's version.
+A request may also name the worker GPUs its plan uses ("run it on GPU 0 and 1"): `gpu_devices`, host
+indexes as `nvidia-smi` numbers them, such as `[0, 1]`. Without them a plan uses every GPU of its worker.
+
+- The draft refuses GPUs no registered worker has, of the plan's type (`gpu_devices_unavailable`, listing
+  each worker's GPUs by index); a request that names GPUs but no type gets the type of those GPUs. The
+  proposal shows the GPUs (`summary.gpu.devices`).
+- Each gear session runs on the first registered worker that has them. Its containers get only those GPUs
+  (Docker device IDs instead of every GPU), which they number 0..n-1 (`CUDA_VISIBLE_DEVICES`), so every
+  operation of the plan (training, evaluation, mining, ...) runs on them; the teacher's `train`,
+  `evaluate` and `inference` settings run on all of them (`num_gpus: n`, `gpu_ids: [0..n-1]`).
+- Nothing restarts: neither the gateway nor the worker service; each plan opens its own containers.
+- The GPU-hour budget counts a Job's wall time once, whatever its GPUs: a plan on 2 GPUs spends its
+  hours as one on every GPU does.
+- The GPUs are not reserved: another plan, or other work on the machine, may still use them. A plan's
+  GPUs are fixed when its containers open; other GPUs need a new plan.
+
+The worker registration carries the GPUs since its version 2, and the worker's machine since version 3
+(a digest of `/etc/machine-id`, by which the gateway tells a worker on its own machine): upgrade the
+gateway and its workers together, since each refuses the other's version.
 
 ## Gear-session Jobs on a worker
 
@@ -824,8 +852,26 @@ gateway runs the gear sessions' Jobs through its worker listener when `KHAI_WORK
   - **Files**: once the checks above pass, how the worker gets the gear's files (the mount check, else
     the transfers check, both below).
 
+  - **VLM** (Data Gear only, once its containers are open): when the gap analysis runs Astra with its VLM
+    checks, the gateway asks that VLM endpoint once from inside the container that runs the gap analysis
+    (`GearSite.check_vlm`): the same image, network, GPUs and API key as the gap analysis, one Responses
+    request with a tiny image, run with the image's own `python3` (nothing new in the gear images). An
+    endpoint that answers HTTP 429 or 5xx was reached and passes (the gap analysis retries those).
+
+    The gear containers do not run on the host's network, so `localhost` inside one is the container
+    itself. A DEFT VLM at `localhost` (or `127.0.0.1`) still works when the worker runs on the gateway's
+    machine: the gateway sends that worker's Jobs the URL as `host.docker.internal` (same port and path),
+    which every container the worker creates resolves to its machine (Docker's `host-gateway`, Docker
+    20.10 or later). `/model deft`, the proposal and `plan.json` keep `localhost`; only the `job.json`
+    the worker gets changes, and the VLM check asks the same rewritten URL. The model server must listen
+    on all interfaces (`0.0.0.0`), and the host firewall must accept connections from Docker's networks
+    to its port. A worker on another machine (or one that did not say which machine it is on) gets the URL
+    unchanged, so the key is never sent to another machine's server: for it, set `/model deft` to an
+    address its containers reach, such as the model server's LAN IP. The proposal warns about a
+    `localhost` VLM only when the plan may run on such a worker (`vlm_endpoint_loopback`).
+
   A failed check fails the plan (status `failed`, code `worker_preflight_failed`) before any container
-  opens, without a plan supervisor's decision, and the plan's containers are stopped. The user gets the
+  opens (the VLM check: before staging), without a plan supervisor's decision, and the plan's containers are stopped. The user gets the
   raw report (each failed check with its reason, what passed and what was not checked) as a plan update,
   and Intake explains it. Intake's later turns keep only its explanation, not the raw report. Once the
   worker is fixed, ask Intake to resume the plan (`plan-resume`): the same plan (the proposal you

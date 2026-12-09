@@ -148,6 +148,10 @@ class ResourceRequirements(WireRecord):
             raise ValidationError("invalid_gpu_devices", "Use distinct device IDs or the sole selector 'all'")
 
 
+# The name by which a container reaches the machine its worker runs on (``ContainerSpec``).
+HOST_GATEWAY_ALIAS = "host.docker.internal"
+
+
 @dataclass(frozen=True, kw_only=True)
 class ContainerSpec(WireRecord):
     """Pinned image and explicit entrypoint/arguments for a container operation.
@@ -175,6 +179,10 @@ class ContainerSpec(WireRecord):
     operation and puts it only in that operation's environment, so no value is
     part of this record, its request digest or a journal. A Project's startup
     container declares none.
+
+    Every container the worker creates with a network resolves ``HOST_GATEWAY_ALIAS`` to the
+    worker's own machine (Docker's ``host-gateway``), so an operation reaches a server on that
+    machine that listens on its network interfaces.
     """
 
     image: str

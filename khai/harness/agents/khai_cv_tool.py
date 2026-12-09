@@ -30,7 +30,7 @@ from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
 from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
-from khai.harness.cv.approval import PROPOSAL_NOTICES, proposal_notices
+from khai.harness.cv.approval import CREATED_NOTICE, PROPOSAL_NOTICES, created_notice, proposal_notices
 from khai.harness.cv.loop.actions import ACTIONS, ORIGIN, USER_PROMPTS, Action, Kind, Param, run_action
 from khai.harness.cv.loop.plan_index import MAX_ROWS, columns_help
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
@@ -187,7 +187,8 @@ INTAKE_ROLE = KhaiCvRole(
         " unchanged: only when the user says the worker is fixed and asks to run it again, call"
         " `plan_resume` with the `plan_id` and a new `idempotency_key`. The same plan continues"
         " where it stopped, its worker checked again first. A failed plan with a `resume_at` (its"
-        " gap analysis' VLM endpoint rate-limited it) resumes by itself then; call `plan_resume`"
+        " gap analysis' VLM endpoint rate-limited it, or its worker stopped its Jobs when the worker's"
+        " accounting database was unavailable) resumes by itself then; call `plan_resume`"
         " only when the user asks to run it now, and post a `stop` plan command when they want it"
         " stopped instead.\n"
         "- `catalog` lists every CV teacher available for training (`models`: each one's `id`, `name`,"
@@ -331,7 +332,7 @@ class KhaiCvActionHandler:
     ) -> Mapping[str, Any] | ToolFailure:
         settings = self._settings
         if settings.current_settings and self._action in (
-            PLAN_CREATING_ACTIONS | {"task-draft", "plan-propose"}
+            PLAN_CREATING_ACTIONS | {"task-draft", PROPOSE_ACTION, PROPOSAL_ACTION}
         ):
             settings = settings.current_settings()
         if not settings.plans_enabled and self._action in EXECUTABLE_PLAN_ACTIONS:
@@ -372,6 +373,7 @@ class KhaiCvActionHandler:
             _show_proposal(context, output["proposal"])
         elif self._action == APPROVE_ACTION:
             _show_proposal(context, None)
+            context.reply_notices[CREATED_NOTICE] = created_notice(output)
         return {"result": output}
 
 

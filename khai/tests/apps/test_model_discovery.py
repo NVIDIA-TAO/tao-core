@@ -24,7 +24,7 @@ ENVIRONMENT = {
     "KHAI_LLM_MODEL": "configured-model",
     "KHAI_LLM_BASE_URL": "https://models.example/v1",
 }
-DEFAULTS = {"max_context_tokens": 1_000_000, "max_output_tokens": 4096}  # .env.example's
+DEFAULTS = {"max_context_tokens": 1_000_000, "max_output_tokens": 16384}  # .env.example's
 FAILURES = [
     ProviderError("credential_unavailable", "Configured provider credential is unavailable"),
     ProviderError("model_discovery_http_error", "Catalog unavailable", {"status_code": 401}),
@@ -81,8 +81,9 @@ def test_explicit_environment_limits_never_trigger_discovery(name, invalid):
         ({"max_output_tokens": 1024}, (16000, None), (16000, 1024)),
         ({"max_context_tokens": 12000}, (None, 2048), (12000, 2048)),
         (DEFAULTS, (16000, 512), (16000, 512)),
-        (DEFAULTS, (1_048_576, 8192), (1_000_000, 4096)),
-        (DEFAULTS, (None, None), (1_000_000, 4096)),
+        (DEFAULTS, (1_048_576, 8192), (1_000_000, 8192)),
+        (DEFAULTS, (1_048_576, 32768), (1_000_000, 16384)),
+        (DEFAULTS, (None, None), (1_000_000, 16384)),
     ],
 )
 def test_each_limit_is_the_smaller_of_the_configured_and_reported_one(manual, reported, expected):
@@ -141,11 +142,32 @@ def test_incomplete_metadata_names_only_the_still_missing_settings(manual, repor
         assert (name in caught.value.message) == (name in missing)
 
 
-@pytest.mark.parametrize("context, output", [(4096, 1024), (5120, 1024), (16000, 16000)])
-def test_reported_limits_must_leave_room_for_output_and_unchanged_reserve(context, output):
-    result = DiscoveredModelLimits(max_context_tokens=context, max_output_tokens=output)
+@pytest.mark.parametrize("context", [4096, 4097])
+def test_a_context_no_larger_than_the_reserve_is_refused(context):
+    result = DiscoveredModelLimits(max_context_tokens=context, max_output_tokens=1024)
     with patch(DISCOVER, new_callable=AsyncMock, return_value=result), pytest.raises(ValidationError):
         asyncio.run(resolve_llm_settings(settings()))
+
+
+@pytest.mark.parametrize(
+    "context, output, fitted", [(5120, 1024, 512), (16000, 16000, 5952), (16384, None, 6144)]
+)
+def test_an_output_limit_the_context_cannot_hold_is_lowered_to_fit(caplog, context, output, fitted):
+    """The default output limit (16384) on a model served with a small context still starts: half of
+    what the context leaves after the reserve, with a warning naming the setting."""
+    result = DiscoveredModelLimits(max_context_tokens=context, max_output_tokens=output)
+    with patch(DISCOVER, new_callable=AsyncMock, return_value=result):
+        resolved = asyncio.run(resolve_llm_settings(settings(**DEFAULTS)))
+    assert (resolved.max_context_tokens, resolved.max_output_tokens) == (context, fitted)
+    assert "KHAI_LLM_MAX_OUTPUT_TOKENS lowered" in caplog.text
+
+
+def test_an_output_limit_that_fits_is_kept(caplog):
+    result = DiscoveredModelLimits(max_context_tokens=32768, max_output_tokens=None)
+    with patch(DISCOVER, new_callable=AsyncMock, return_value=result):
+        resolved = asyncio.run(resolve_llm_settings(settings(**DEFAULTS)))
+    assert resolved.max_output_tokens == 16384
+    assert "lowered" not in caplog.text
 
 
 def test_explicit_reserve_is_preserved_and_checked_against_discovered_limits():

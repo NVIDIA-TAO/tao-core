@@ -22,7 +22,7 @@ from khai.core.cv.document import Versioned
 from khai.core.cv.kpi import Kpi
 from khai.core.cv.schema.common import Budget, Document, Identifier, Object, Positive, Text
 from khai.core.cv.schema.methods import MethodSpec
-from khai.core.cv.schema.request import Dataset, GpuType
+from khai.core.cv.schema.request import Dataset, GpuDevices, GpuType
 from khai.core.cv.schema.workflow import Deployment, SearchSpace
 from khai.core.cv.vocab import Module, Role, RunResultStatus
 
@@ -74,6 +74,7 @@ class DataGearRequest(Versioned):
     budget: Budget  # the whole session's
     output: Text
     gpu_type: Optional[GpuType] = None  # the plan's: the session runs on a worker with a GPU of the type
+    gpu_devices: Optional[GpuDevices] = None  # the plan's: the worker GPUs its containers get (all when None)
 
 
 class DataGearResult(Document):
@@ -114,6 +115,7 @@ class ModelGearRequest(Versioned):
     budget: Budget
     output: Text
     gpu_type: Optional[GpuType] = None  # the plan's: the session runs on a worker with a GPU of the type
+    gpu_devices: Optional[GpuDevices] = None  # the plan's: the worker GPUs its containers get (all when None)
 
 
 class Student(Document):

@@ -38,10 +38,14 @@ response and propagates. HTTP/transport/protocol errors expose safe typed codes
 without response bodies, credentials, raw argument text or provider exception
 messages. A retryable error describes an observation; this adapter does not retry.
 
-This initial adapter handles text and function tools. Images, legacy
-`function_call`, and provider reasoning/thinking replay are rejected explicitly;
-do not declare image capability or configure an endpoint that requires thinking
-payload replay. Response-token streaming, fallback, token-budget estimation and
+This initial adapter handles text and function tools. Images and legacy
+`function_call` are rejected explicitly. A Chat Completions answer that carries
+the model's reasoning (`reasoning_content`, `reasoning` or `thinking`, e.g. Qwen3
+on vLLM with a reasoning parser) is accepted and its reasoning dropped: it is
+never kept, logged or sent back, so the model reasons afresh on every turn. Do
+not configure an endpoint that requires thinking payload replay. An agent whose
+model setting has `thinking` set sends `chat_template_kwargs: {"enable_thinking": ...}`
+(Intake sends false at `/effort low`, nothing at `high`, the default); an endpoint that rejects unknown request fields will refuse it. Response-token streaming, fallback, token-budget estimation and
 reasoning-state reconstruction are not implemented in this adapter. Startup
 limit discovery and local token counting are separate helpers described below.
 Endpoint-specific structured-output schema restrictions must

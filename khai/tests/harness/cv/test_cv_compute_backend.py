@@ -67,6 +67,15 @@ from khai.harness.cv.runner.operations import (
 )
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.stores import ContainerPaths, Stores
+from khai.harness.cv.vlm_check import (
+    EXIT_BUSY,
+    EXIT_UNREACHABLE,
+    VLM_CHECK_BASE_URL,
+    VLM_CHECK_KEY_ENV,
+    VLM_CHECK_MODEL,
+    VLM_CHECK_RUN,
+    VLM_PROBE,
+)
 from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
 from khai.integrations.compute.controller import ComputeController
 from khai.integrations.compute.workers.transfers import WorkerTransfers
@@ -104,6 +113,7 @@ class FakeWorker:
     readiness_error: Exception | None = None
     readiness_asked: list = field(default_factory=list)
     registered: bool = True
+    machine_id: str | None = None  # the machine it registered with (None: it named none)
 
     @property
     def listener(self):
@@ -113,7 +123,11 @@ class FakeWorker:
         if not self.registered:
             raise ProviderError("worker_connection_unavailable", "The worker is not connected")
         return WorkerRegistration(
-            worker_id=worker_id, instance_id=self.instance_id, scope=SCOPE, target_id=TARGET
+            worker_id=worker_id,
+            instance_id=self.instance_id,
+            scope=SCOPE,
+            target_id=TARGET,
+            machine_id=self.machine_id,
         )
 
     async def check_readiness(self, spec):
@@ -184,6 +198,8 @@ class FakeController:
     jobs: dict = field(default_factory=dict)
     calls: list = field(default_factory=list)
     mounted_requests: list = field(default_factory=list)
+    vlm_exit: int = 0  # how the VLM check's probe ends (``vlm_check``: 0 answered, else its exit code)
+    vlm_checks: list = field(default_factory=list)  # the containers of the VLM check's Jobs
 
     async def prepare_project(self, spec):
         self.calls.append(("prepare_project", spec.key.project_id))
@@ -313,6 +329,14 @@ class FakeController:
         end as ``outcome`` says; the failure that ends the Job, or None."""
         if container is None:
             return None
+        if container.argv[:2] == ("python3", "-c"):  # the VLM check's probe
+            self.vlm_checks.append(container)
+            if self.vlm_exit:
+                error = ErrorInfo(
+                    code="container_exit", message=f"exited {self.vlm_exit}", category=ErrorCategory.PROVIDER
+                )
+                return ComputeState.FAILED, self.vlm_exit, error
+            return None
         host = self._host(container)
         packed = container.argv[:3] == ("bash", "-c", PACK_SCRIPT)  # over S3: khai-op, then outputs packed
         command = container.argv[7:] if packed else container.argv
@@ -396,6 +420,7 @@ def astra_method(params):
 
 
 JOB = job_id(request())
+HERE = "a" * 64  # the gateway's machine (``machine_identity``)
 IMAGES = GearExecution(
     {"pytorch": PYTORCH, "data_services": DATA_SERVICES}, "pytorch", {"probe": "data_services"}
 )
@@ -731,6 +756,29 @@ class LostJobTests(ComputeBackendTestCase):
         self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_execution_uncertain"))
 
 
+    def test_a_job_its_worker_stopped_on_an_accounting_failure_is_not_killed_and_resumes_by_itself(self):
+        """The worker stopped every Project when its accounting database failed (their stop reason
+        ``accounting_unavailable``; the Job's exit code 137 comes from that stop, not from the host):
+        the Job fails with ``worker_accounting_unavailable``, cancelled or failed, so its plan resumes
+        by itself."""
+        self.controller.hold = True
+        self.site.submit(request())
+        (job,) = self.controller.jobs.values()
+        (project,) = self.controller.projects.values()
+        STOPPED = "worker_accounting_unavailable"
+        project.state, project.stop_reason = ProjectState.CANCELLED, "accounting_unavailable"
+        job.state, job.exit_code = ComputeState.CANCELLED, 137
+        status = self.site.status(request())
+        self.assertEqual((status.state, status.error_code), (JobState.FAILED, STOPPED))
+        self.assertIn("accounting database was unavailable", status.error)
+        job.state, job.exit_code, job.error = failed("operation_failed", 137)
+        status = self.site.status(request())
+        self.assertEqual((status.state, status.error_code), (JobState.FAILED, STOPPED))
+        project.stop_reason = "cancel"  # a Job cancelled for any other reason stays cancelled
+        job.state, job.exit_code, job.error = ComputeState.CANCELLED, 137, None
+        self.assertEqual(self.site.status(request()).state, JobState.CANCELLED)
+
+
 class ProjectLifecycleTests(ComputeBackendTestCase):
     def test_each_image_gets_its_own_project_prepared_on_its_first_job(self):
         for number, operation in enumerate(("probe", "profile", "snapshot")):
@@ -786,6 +834,31 @@ class OpenTests(ComputeBackendTestCase):
             self.assertEqual((len(token.read_text()), token.stat().st_mode & 0o777), (64, 0o644))
         self.site.submit(request())
         self.assertEqual(len(self.controller.projects), 2)  # the Job ran in an open container
+
+    def test_a_plan_that_names_its_gpus_gets_containers_and_jobs_with_only_those_gpus(self):
+        """``gpu_devices`` (host indexes) become the containers' Docker device IDs, which the container
+        numbers 0..n-1 (``CUDA_VISIBLE_DEVICES``); the readiness check asks for the same GPUs."""
+        site = replace(self.site, gpu_devices=(4, 5), gpus=2)
+        site.preflight("plan-a", "r1")
+        for spec in self.worker().readiness_asked:
+            self.assertEqual(spec.container.resources.gpu_devices, ("4", "5"))
+        site.open("plan-a", "r1")
+        site.submit(request())
+        containers = [project.spec.container for project in self.controller.projects.values()]
+        containers += [job.spec.container for job in self.controller.jobs.values()]
+        self.assertEqual(len(containers), 3)
+        for container in containers:
+            self.assertEqual(container.resources.gpu_devices, ("4", "5"))
+            self.assertEqual(container.environment["CUDA_VISIBLE_DEVICES"], "0,1")
+
+    def test_a_plan_that_names_no_gpus_gets_every_gpu_as_before(self):
+        self.site.open("plan-a", "r1")
+        self.site.submit(request())
+        containers = [project.spec.container for project in self.controller.projects.values()]
+        containers += [job.spec.container for job in self.controller.jobs.values()]
+        for container in containers:
+            self.assertEqual(container.resources.gpu_devices, ("all",))
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", container.environment)
 
     def test_opening_logs_the_pinned_reference_and_digest_of_each_image(self):
         with self.assertLogs("khai.harness.cv.gear_session", "INFO") as logs:
@@ -873,6 +946,126 @@ class OpenTests(ComputeBackendTestCase):
         self.worker().instance_id = "restarted"
         site.open("plan-a", "r3")
         self.assertEqual(len(self.worker().asked), 2)
+
+    def vlm_site(self, credentials=None):
+        site = self.site.open("plan-a", "r1")
+        return replace(site, credentials=credentials or {})
+
+    def test_the_vlm_check_asks_the_vlm_from_the_gap_analysis_container_with_its_key(self):
+        site = self.vlm_site({"KHAI_DEFT_API_KEY": "http://10.0.0.5:8000/v1/"})
+        url = "http://10.0.0.5:8000/v1"
+        endpoint = {"model": "qwen-vl", "base_url": url, "api_key_env": "KHAI_DEFT_API_KEY"}
+
+        site.check_vlm("plan-a", "r1", endpoint)
+
+        (container,) = self.controller.vlm_checks
+        (job,) = [job.spec for job in self.controller.jobs.values() if job.spec.container is container]
+        gap_image = self.execution.key_for("analyze")
+        self.assertEqual(job.key.execution.project_id, f"r1.{gap_image}.1")  # its open container
+        self.assertEqual(job.key.execution.run_id, VLM_CHECK_RUN)
+        self.assertEqual(container.argv, ("python3", "-c", VLM_PROBE))
+        self.assertEqual(container.credentials, ("KHAI_DEFT_API_KEY",))
+        asked = (VLM_CHECK_BASE_URL, VLM_CHECK_MODEL, VLM_CHECK_KEY_ENV)
+        self.assertEqual(
+            [container.environment[name] for name in asked], [url, "qwen-vl", "KHAI_DEFT_API_KEY"]
+        )
+        project = site.project(_plan_project(self.controller, "plan-a", "r1"), gap_image).container
+        self.assertEqual((container.image, container.mounts), (project.image, project.mounts))
+
+    def test_a_vlm_endpoint_without_a_key_is_checked_without_one(self):
+        endpoint = {"model": "m", "base_url": "http://h:1/v1", "api_key_env": "K"}
+        self.vlm_site().check_vlm("plan-a", "r1", endpoint)
+        (container,) = self.controller.vlm_checks
+        self.assertEqual((container.credentials, container.environment[VLM_CHECK_KEY_ENV]), ((), ""))
+
+    def test_an_unreachable_localhost_vlm_fails_the_preflight_check_saying_what_to_set(self):
+        self.controller.vlm_exit = EXIT_UNREACHABLE
+        endpoint = {"model": "qwen-vl", "base_url": "http://localhost:8000/v1", "api_key_env": ""}
+        with self.assertRaises(ProviderError) as raised:
+            self.vlm_site().check_vlm("plan-a", "r1", endpoint)
+
+        self.assertEqual(raised.exception.code, "worker_preflight_failed")
+        message = raised.exception.info.message
+        unreachable = "the endpoint cannot be reached from the gear container (http://localhost:8000/v1)"
+        self.assertIn(f"- VLM: {unreachable}", message)
+        self.assertIn("names the gateway's machine, which gear containers reach only when", message)
+        self.assertIn(f"worker {TARGET} is not on the gateway's machine", message)
+        self.assertIn("(exit code 11)", message)
+        self.assertNotIn("sk-secretsecret12345", message)  # the Job's output is masked
+        details = raised.exception.info.to_dict()["details"]
+        self.assertEqual(details["vlm"], {"model": "qwen-vl", "base_url": "http://localhost:8000/v1"})
+
+    def on_the_gateways_machine(self, machine=HERE):
+        """The worker registers with ``machine``; the gateway is on ``HERE``."""
+        self.worker().machine_id = machine
+        return mock.patch("khai.harness.cv.gear_session.machine_identity", return_value=HERE)
+
+    def test_a_localhost_vlm_is_checked_as_the_host_from_a_worker_on_the_gateways_machine(self):
+        site = self.vlm_site({"KHAI_DEFT_API_KEY": "http://localhost:8000/v1/"})
+        url = "http://localhost:8000/v1/"
+        endpoint = {"model": "qwen-vl", "base_url": url, "api_key_env": "KHAI_DEFT_API_KEY"}
+        with self.on_the_gateways_machine():
+            site.check_vlm("plan-a", "r1", endpoint)
+
+        (container,) = self.controller.vlm_checks
+        self.assertEqual(container.environment[VLM_CHECK_BASE_URL], "http://host.docker.internal:8000/v1/")
+        self.assertEqual(container.credentials, ("KHAI_DEFT_API_KEY",))  # the key goes to the same machine
+
+    def test_a_localhost_vlm_the_container_cannot_reach_on_the_gateways_machine_says_what_to_check(self):
+        self.controller.vlm_exit = EXIT_UNREACHABLE
+        endpoint = {"model": "qwen-vl", "base_url": "http://127.0.0.1:8000/v1", "api_key_env": ""}
+        with self.on_the_gateways_machine(), self.assertRaises(ProviderError) as raised:
+            self.vlm_site().check_vlm("plan-a", "r1", endpoint)
+
+        message = raised.exception.info.message
+        self.assertIn("(http://127.0.0.1:8000/v1, asked as http://host.docker.internal:8000/v1)", message)
+        self.assertIn("must listen on all interfaces (0.0.0.0), not only 127.0.0.1", message)
+        self.assertIn("host firewall must accept connections from Docker's networks", message)
+
+    def test_a_worker_on_another_machine_gets_the_localhost_vlm_unchanged(self):
+        endpoint = {"model": "qwen-vl", "base_url": "http://localhost:8000/v1", "api_key_env": ""}
+        for machine in ("b" * 64, None):  # another machine, or one the worker did not name
+            self.controller.vlm_checks.clear()
+            with self.on_the_gateways_machine(machine):
+                self.vlm_site().check_vlm("plan-a", "r1", endpoint)
+            (container,) = self.controller.vlm_checks
+            self.assertEqual(container.environment[VLM_CHECK_BASE_URL], "http://localhost:8000/v1")
+
+    def test_a_jobs_localhost_endpoint_is_sent_as_the_host_only_to_a_worker_on_the_gateways_machine(self):
+        """Only the ``job.json`` the worker gets changes: the credential check and the request keep the
+        URL as configured, and a worker on another machine gets it unchanged."""
+        astra = {"model": "vlm", "base_url": "http://localhost:8000/v1", "api_key_env": "KHAI_DEFT_API_KEY"}
+        site = replace(self.site, credentials={"KHAI_DEFT_API_KEY": "http://localhost:8000/v1"})
+        sent = {}
+        for machine, key in ((HERE, "a"), ("b" * 64, "b")):
+            job = request("analyze", key=key * 64, methods={"gap_analysis": astra_method(astra)})
+            with (
+                self.on_the_gateways_machine(machine),
+                self.assertLogs("khai.harness.cv.gear_session", "INFO") as logs,
+            ):
+                site.submit(job)
+            written = json.loads((site.folder(job) / "job.json").read_text())
+            sent[machine] = written["payload"]["options"]["methods"]["gap_analysis"]["params"]["base_url"]
+            self.assertEqual(job["payload"]["options"]["methods"]["gap_analysis"]["params"], astra)
+            rewritten = [line for line in logs.output if "gear.endpoint_rewritten" in line]
+            self.assertEqual(len(rewritten), 1 if machine == HERE else 0)
+        self.assertEqual(sent[HERE], "http://host.docker.internal:8000/v1")
+        self.assertEqual(sent["b" * 64], "http://localhost:8000/v1")
+        declared = [job.spec.container.credentials for job in self.controller.jobs.values()]
+        self.assertEqual(declared, [("KHAI_DEFT_API_KEY",)] * 2)
+
+    def test_a_busy_vlm_was_reached_so_the_check_passes(self):
+        self.controller.vlm_exit = EXIT_BUSY
+        with self.assertLogs("khai.harness.cv.gear_session", "WARNING"):
+            self.vlm_site().check_vlm("plan-a", "r1", {"model": "m", "base_url": "http://h:1/v1"})
+
+    def test_the_vlm_check_never_sends_a_key_to_another_endpoint(self):
+        site = self.vlm_site({"KHAI_DEFT_API_KEY": "http://10.0.0.5:8000/v1"})
+        endpoint = {"model": "m", "base_url": "http://elsewhere:1/v1", "api_key_env": "KHAI_DEFT_API_KEY"}
+        with self.assertRaises(ValidationError) as raised:
+            site.check_vlm("plan-a", "r1", endpoint)
+        self.assertEqual(raised.exception.code, "credential_endpoint_mismatch")
+        self.assertEqual(self.controller.vlm_checks, [])
 
     def test_the_transfers_check_downloads_a_new_probe_object_by_its_size_and_sha256(self):
         site = self.transfers_site()
@@ -1378,6 +1571,22 @@ class OperationClientTests(ComputeBackendTestCase):
         run_id = request_["run_id"]
         self.assertEqual(job_usage(self.workspace.work, run_id), {"planning.probe": 100.0})
         self.assertEqual(job_execution(self.workspace.work, run_id), {"planning.probe": 12.5})
+
+    def test_the_budget_counts_a_jobs_wall_time_whether_it_ran_on_2_gpus_or_every_gpu(self):
+        """A plan pinned to 2 GPUs spends its GPU hours as one on every GPU: wall time, not GPU time."""
+        for plan_id, gpu_seconds in (("plan-two", 25.0), ("plan-all", 100.0)):  # 12.5 s on 2 or 8 GPUs
+            self.controller.usage = {"gpu_seconds": gpu_seconds, "wall_seconds": 12.5}
+            submission = Submission(OperationScope(plan_id, 1, "default", Stage.PLANNING), "planning.probe")
+            self.client.run(submission, Job(PAYLOAD))
+        receipts = [json.loads(path.read_text()) for path in Path(self.workspace.work).rglob("*.json")]
+        counted = {receipt["request"]["plan_id"]: receipt["usage"] for receipt in receipts}
+        self.assertEqual(
+            counted,
+            {
+                "plan-two": {"gpu_s": 25.0, "execution_s": 12.5},
+                "plan-all": {"gpu_s": 100.0, "execution_s": 12.5},
+            },
+        )
 
     def test_a_job_without_a_gpu_or_that_failed_counts_no_budget_time(self):
         self.controller.usage = {"gpu_seconds": 0.0, "wall_seconds": 5.0}

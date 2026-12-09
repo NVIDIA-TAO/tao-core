@@ -43,6 +43,7 @@ from khai.harness.cv.loop.service import (
     LEASE_SECONDS,
     MAX_AUTO_RESUMES,
     RATE_LIMIT_RESUME_SECONDS,
+    WORKER_STOPPED_RESUME_SECONDS,
     CvService,
     _overdue_summary,
 )
@@ -805,6 +806,57 @@ def test_after_its_automatic_resumes_a_rate_limited_plan_waits_for_the_user(tmp_
     harness.service.resume_plan("resume-1", plan_id)  # the user's resume starts the count again
     status = harness.reconcile_until_decision(plan_id)
     assert (status["status"], status["resume_at"]) == ("failed", _iso(harness.clock.now + 600))
+
+
+def test_a_job_its_worker_stopped_on_accounting_failure_fails_the_plan_until_it_resumes(tmp_path):
+    """The worker stopped every Project when its accounting database failed (a disk stall) and restarts:
+    the plan fails without a decision, resumes by itself ``WORKER_STOPPED_RESUME_SECONDS`` later (counted
+    against the same automatic resumes) and runs the stopped step again where it stopped."""
+    harness, plan_id, status = _failed_plan(tmp_path, code="worker_accounting_unavailable")
+    resume_at = _iso(harness.clock.now + WORKER_STOPPED_RESUME_SECONDS)
+    assert (status["status"], status["next"], status["reason"]) == ("failed", "done", REPORT)
+    assert status["resume_at"] == resume_at
+    queue = harness.service.queue()
+    assert [(item["plan_id"], item["resume_at"]) for item in queue["resuming"]] == [(plan_id, resume_at)]
+    (ended,) = queue["to_report"]
+    assert (ended["event"], ended["raw_error"]) == ("ended", REPORT)
+    assert ended["text"] == (
+        f"Plan {plan_id} has failed for now: its worker stopped its Jobs because the worker's accounting"
+        " database was unavailable (most often the disk stalled), and the worker restarts. Nothing runs"
+        f" until the plan resumes by itself at {resume_at} (automatic resume 1 of 3), checks its worker"
+        " again and continues where it stopped. Until then the user can resume it at once, or stop it."
+    )
+    harness.service.reported(plan_id, "ended")
+    harness.clock.now += WORKER_STOPPED_RESUME_SECONDS
+    assert harness.service.queue()["resuming"][0]["due"] is True
+    harness.execution.fixed = True  # the worker is back
+
+    assert harness.service.resume_plan("auto-resume-1", plan_id, automatic=True)["status"] == "running"
+
+    assert harness.service.status(plan_id)["reason"] == (
+        "resumed by itself (1 of 3): attempt 1 data gear checks its worker again and runs the step it"
+        " stopped again"
+    )
+    status = harness.reconcile_until_decision(plan_id)
+    assert (status["status"], _stage(status, 1, "data")["status"]) == ("awaiting_decision", "succeeded")
+    assert harness.execution.resumed == ["plan-1.1.data.baseline"]
+
+
+def test_after_its_automatic_resumes_a_plan_its_worker_kept_stopping_waits_for_the_user(tmp_path):
+    harness, plan_id, _ = _failed_plan(tmp_path, code="worker_accounting_unavailable")
+    for number in range(1, MAX_AUTO_RESUMES + 1):
+        harness.service.reported(plan_id, "ended")
+        harness.service.resume_plan(f"auto-resume-{number}", plan_id, automatic=True)
+        status = harness.reconcile_until_decision(plan_id)  # the worker stops it again
+        assert status["status"] == "failed"
+    assert "resume_at" not in status
+    (ended,) = harness.service.queue()["to_report"]
+    assert ended["text"] == (
+        f"Plan {plan_id} has failed: its worker stopped its Jobs again because the worker's accounting"
+        " database was unavailable, after 3 automatic resumes, so the plan stopped and nothing more"
+        " runs. Once the worker's disk keeps up (see the worker's log: System health), the user can"
+        " resume the plan, which continues where it stopped."
+    )
 
 
 def test_stopping_a_plan_waiting_for_its_automatic_resume_cancels_the_resume(tmp_path):

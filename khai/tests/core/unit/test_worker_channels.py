@@ -3,6 +3,8 @@
 
 """Worker registration remains a strict domain record outside the RPC envelope."""
 
+import hashlib
+
 import pytest
 
 from khai.core.contracts.scope import AccessScope
@@ -13,6 +15,8 @@ from khai.core.contracts.worker_channels import (
     gpu_matches,
     gpu_types,
     has_gpu_type,
+    machine_identity,
+    same_machine,
 )
 from khai.core.errors import SchemaVersionError, ValidationError
 
@@ -49,7 +53,7 @@ def test_bad_registration_identity(field, value):
 
 def test_schema_unknown_fields_and_nested_scope_fail_closed():
     wire = registration().to_dict()
-    for version in (1, 3):  # version 2 added the GPUs: peers of other versions reject each other
+    for version in (2, 4):  # version 3 added the machine: peers of other versions reject each other
         with pytest.raises(SchemaVersionError):
             WorkerRegistration.from_dict({**wire, "schema_version": version})
     with pytest.raises(ValidationError):
@@ -60,17 +64,17 @@ def test_schema_unknown_fields_and_nested_scope_fail_closed():
 
 
 def test_a_registration_carries_the_workers_gpus_or_why_it_lists_none():
-    """Version 2: each GPU with its name and memory (a GPU without memory of its own reports the system's,
-    marked shared), or the error code of a worker that could list none."""
+    """Since version 2: each GPU with its name and memory (a GPU without memory of its own reports the
+    system's, marked shared), or the error code of a worker that could list none."""
     listed = registration(gpus=(A100, GpuInfo(index=1, name="NVIDIA A100 80GB PCIe", memory_mib=81920)))
     shared = registration(gpus=(GB10,))
     unlisted = registration(gpu_error="nvidia_driver_missing")
     for record in (listed, shared, unlisted, registration()):
         wire = record.to_dict()
-        assert wire["schema_version"] == 2
+        assert wire["schema_version"] == 3
         assert WorkerRegistration.from_dict(wire) == record
     assert shared.to_dict()["gpus"][0] == {
-        "schema_version": 2,
+        "schema_version": 3,
         "index": 0,
         "name": "NVIDIA GB10",
         "memory_mib": 122_571,
@@ -132,3 +136,32 @@ def test_a_worker_has_a_gpu_type_when_one_of_its_gpus_is_of_it():
     assert has_gpu_type(mixed, "L4") and has_gpu_type(mixed, "A100")
     assert not has_gpu_type(mixed, "H100")
     assert not has_gpu_type(registration(gpu_error="nvidia_driver_missing"), "A100")
+
+
+def test_a_worker_names_its_machine_by_a_digest_of_its_machine_id(tmp_path):
+    """Version 3: the worker's machine, as the SHA-256 of KHAI's prefix and systemd's machine ID (the ID
+    itself is not sent), by which the host tells a worker on its own machine."""
+    machine = tmp_path / "machine-id"
+    machine.write_text("0123456789abcdef0123456789abcdef\n")
+    here = machine_identity(machine)
+    assert here == hashlib.sha256(b"khai-machine:0123456789abcdef0123456789abcdef").hexdigest()
+    assert "0123456789abcdef" not in here
+    worker = registration(machine_id=here)
+    assert WorkerRegistration.from_dict(worker.to_dict()) == worker
+    assert same_machine(worker, here)
+    assert not same_machine(worker, "b" * 64)
+    assert not same_machine(registration(), here)  # a worker that named no machine
+    assert not same_machine(worker, None)  # a host that cannot read its own
+
+
+def test_an_unreadable_or_empty_machine_id_names_no_machine(tmp_path):
+    assert machine_identity(tmp_path / "missing") is None
+    (tmp_path / "empty").write_text("\n")
+    assert machine_identity(tmp_path / "empty") is None
+
+
+@pytest.mark.parametrize("machine_id", ["", "A" * 64, "a" * 63, "0123456789abcdef0123456789abcdef"])
+def test_a_machine_id_that_is_not_a_digest_is_refused(machine_id):
+    with pytest.raises(ValidationError) as refused:
+        registration(machine_id=machine_id)
+    assert refused.value.code == "invalid_worker_identity"

@@ -41,9 +41,19 @@ KHAI_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 KHAI_CHECKOUT=$(CDPATH= cd -- "$KHAI_SCRIPT_DIR/../../.." && pwd)
 
 # ---- Helpers ----------------------------------------------------------------
+# Stop with reason code $1. Once the setup log exists, the code and the optional
+# detail $2 are also appended to it, so every failure leaves a trace there.
 fail() {
+    if [ -n "${KHAI_SETUP_LOG:-}" ]; then
+        log_line "KHAI_SETUP_ERROR:$1${2:+ ($2)}"
+    fi
     printf '%s\n' "KHAI_SETUP_ERROR:$1" >&2
     exit 1
+}
+
+# Append one timestamped line to the setup log, ignoring a log that cannot be written.
+log_line() {
+    printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" 2>/dev/null >> "$KHAI_SETUP_LOG" || :
 }
 
 # Succeed when $1 is one of the space-separated words in $2.
@@ -109,6 +119,7 @@ KHAI_SETUP_LOG="$KHAI_TARGET_ROOT/setup.log"
 : >> "$KHAI_SETUP_LOG"
 export KHAI_SETUP_LOG
 printf '%s\n' "KHAI_SETUP_LOG:$KHAI_SETUP_LOG" >&2
+log_line "setup started: KHAI_TARGET_ROOT=$KHAI_TARGET_ROOT, KHAI_PYTHON=$KHAI_PYTHON"
 
 # ---- Docker -----------------------------------------------------------------
 # Docker installation is a human decision. Setup only reports readiness, and
@@ -130,13 +141,17 @@ if ! command -v "$KHAI_PYTHON" >/dev/null; then
     install_apt_packages python3 python3-venv
 fi
 
+python_path=$(command -v "$KHAI_PYTHON" || printf '%s' "$KHAI_PYTHON")
 python_version=$("$KHAI_PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])') \
-    || fail unsupported_python_version
-version_at_least "$python_version" "$MIN_PYTHON_VERSION" || fail unsupported_python_version
-version_at_least "$MAX_PYTHON_VERSION" "$python_version" || fail unsupported_python_version
+    || fail unsupported_python_version "$python_path did not report its version"
+python_range="Python $MIN_PYTHON_VERSION to $MAX_PYTHON_VERSION is supported; set KHAI_PYTHON to one"
+version_at_least "$python_version" "$MIN_PYTHON_VERSION" \
+    || fail unsupported_python_version "$python_path is Python $python_version; $python_range"
+version_at_least "$MAX_PYTHON_VERSION" "$python_version" \
+    || fail unsupported_python_version "$python_path is Python $python_version; $python_range"
 
 if ! "$KHAI_PYTHON" -c 'import ensurepip, venv' >/dev/null 2>&1; then
-    [ "$KHAI_PYTHON" = python3 ] || fail configured_python_venv_missing
+    [ "$KHAI_PYTHON" = python3 ] || fail configured_python_venv_missing "$python_path cannot import venv"
     install_apt_packages python3-venv
 fi
 

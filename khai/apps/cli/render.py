@@ -17,7 +17,9 @@ stage and the step it runs. The block is redrawn in place as it changes and as i
 """
 
 import re
+import select
 import shutil
+import sys
 import textwrap
 import threading
 import time
@@ -36,6 +38,9 @@ LIVE_FRAMES = (
     "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"  # braille dots, on a UTF-8 terminal
 )
 LIVE_TICK_SECONDS = 0.25  # how often the live status's spinner turns
+# How long after a line more input may arrive and still be the same paste (a terminal sends a paste at
+# once, in chunks over SSH): the lines that arrive within it are one message (``Renderer.read_line``).
+PASTE_SECONDS = 0.1
 _GEARS = {"data": "Data Gear", "model": "Model Gear"}
 _LIVE_STATUS = {"awaiting_decision": "waiting for a decision"}
 _SAVE_CURSOR, _RESTORE_CURSOR = "\0337", "\0338"
@@ -119,8 +124,10 @@ class Renderer:
             self._drawn = 0
 
     def read_line(self) -> str:
-        """Read one line at the prompt (readline editing and history when available), the live
-        status above it while it is open."""
+        """Read one message at the prompt (readline editing and history when available), the live
+        status above it while it is open. A pasted paragraph is one message: the lines already waiting
+        when a line was read (``_pending_input``) are read too and joined with newlines, so each of its
+        lines is not sent as a turn of its own."""
         try:
             # Imported for its effect: input() gets line editing and history.
             import readline  # noqa: F401  # pylint: disable=unused-import
@@ -131,7 +138,13 @@ class Renderer:
             self._draw_live()
         text = None
         try:
-            text = input(self.prompt())
+            lines = [input(self.prompt())]
+            while _pending_input():
+                try:
+                    lines.append(input(""))
+                except EOFError:
+                    break
+            text = "\n".join(lines)
             return text
         finally:
             with self.lock:
@@ -223,7 +236,7 @@ class Renderer:
 
     def _fits(self, typed: str) -> bool:
         """Whether the prompt with ``typed`` takes one line of the terminal."""
-        return (
+        return "\n" not in typed and (
             len(_strip_codes(self.prompt(for_readline=False))) + len(typed)
             < shutil.get_terminal_size((80, 24)).columns
         )
@@ -339,6 +352,17 @@ _CODES = re.compile(r"\033\[[0-9;]*m")
 
 def _strip_codes(text: str) -> str:
     return _CODES.sub("", text)
+
+
+def _pending_input(seconds: float = PASTE_SECONDS) -> bool:
+    """Whether more input is already waiting on stdin, or arrives within ``seconds``: the rest of a
+    paste, which the terminal sends at once, not a line the user is still typing. False when stdin
+    cannot be waited on (not a file descriptor)."""
+    try:
+        ready, _, _ = select.select([sys.stdin.fileno()], [], [], seconds)
+    except (AttributeError, ValueError, OSError):
+        return False
+    return bool(ready)
 
 
 def _typed() -> str:

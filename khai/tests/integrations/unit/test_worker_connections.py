@@ -2928,3 +2928,45 @@ def test_the_listener_lists_its_connected_workers_with_their_gpus_in_registratio
             await host.close()
 
     asyncio.run(scenario())
+
+
+def test_the_gateway_logs_slow_and_failed_worker_commands(binding, monkeypatch, caplog):
+    """The gateway logs a worker command that took long or failed, with its action."""
+    from khai.integrations.compute import connections
+
+    monkeypatch.setattr(connections, "_HOST_SLOW_CALL_SECONDS", 0.05)
+
+    async def scenario():
+        async def dispatch(command):
+            if command.request_id == "slow":
+                await asyncio.sleep(0.1)
+            if command.request_id == "refused":
+                return WorkerReply(
+                    request_id=command.request_id,
+                    action=command.action,
+                    error=ProviderError("worker_unavailable", "Worker is not accepting commands").info,
+                )
+            return reply(command)
+
+        host = listener(binding)
+        await host.start()
+        stop = asyncio.Event()
+        connection = worker(binding, host, dispatch)
+        running = asyncio.create_task(connection.run(stop))
+        try:
+            await host.wait_for_worker(binding.worker_id)
+            for request_id in ("quick", "slow", "refused"):
+                await host.transport(binding.worker_id).call(request(binding, request_id))
+        finally:
+            stop.set()
+            await running
+            await connection.drain()
+            await host.close()
+
+    with caplog.at_level(logging.WARNING, logger=connections.__name__):
+        asyncio.run(scenario())
+
+    messages = [record.getMessage() for record in caplog.records if " command '" in record.getMessage()]
+    assert not any("'quick'" in message for message in messages), messages
+    assert any("'slow'" in message and "answered after" in message for message in messages), messages
+    assert any("'refused'" in message and "failed (worker_unavailable)" in message for message in messages)

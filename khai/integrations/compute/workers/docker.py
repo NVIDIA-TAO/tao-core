@@ -18,7 +18,7 @@ from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit
 
-from khai.core.contracts.jobs import ContainerSpec, ResourceRequirements
+from khai.core.contracts.jobs import HOST_GATEWAY_ALIAS, ContainerSpec, ResourceRequirements
 from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.workers.runtime import ContainerObservation, ExecObservation
 from khai.integrations.preflight.probes import require_gpu_prerequisites, run_gpu_probe
@@ -415,6 +415,9 @@ class DockerRuntime:
         self._require_image(profile)
         host_options: dict[str, Any] = {
             **extra_host,
+            # The worker's machine, for a server there (``ContainerSpec``); a container without a
+            # network has no hosts to resolve.
+            **({} if extra_host.get("network_mode") == "none" else {"extra_hosts": dict(_HOST_GATEWAY)}),
             "auto_remove": False,
             "restart_policy": {"Name": "no"},
             "mounts": [
@@ -640,6 +643,9 @@ def _pull_access_error(error: Exception, image: str, registry: str) -> KhaiError
         details,
         retryable=True,
     )
+
+
+_HOST_GATEWAY = MappingProxyType({HOST_GATEWAY_ALIAS: "host-gateway"})  # Docker 20.10 or later
 
 
 def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, Any]]:

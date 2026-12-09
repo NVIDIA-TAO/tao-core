@@ -154,6 +154,7 @@ def test_create_preserves_explicit_startup_profile_without_pull_or_shell():
         "nano_cpus": 1_500_000_000,
         "mem_limit": 1024**3,
         "device_requests": [{"Driver": "nvidia", "Capabilities": [["gpu"]], "DeviceIDs": ["GPU-123"]}],
+        "extra_hosts": {"host.docker.internal": "host-gateway"},  # the worker's machine
     }
     launch = next(kwargs for method, _, kwargs in engine.calls if method == "create_container")
     assert launch["image"] == IMAGE
@@ -720,6 +721,9 @@ def test_allowed_isolated_or_named_docker_networks(network):
     )
     host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
     assert host["network_mode"] == network
+    # Only a container with a network resolves the worker's machine.
+    expected = None if network == "none" else {"host.docker.internal": "host-gateway"}
+    assert host.get("extra_hosts") == expected
 
 
 def test_container_exit_observation_and_bounded_diagnostic_tail():

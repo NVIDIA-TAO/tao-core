@@ -23,6 +23,28 @@ def show_registry_status(client, renderer):
         renderer.info("NGC downloads need a key. Set one with /ngc_api.")
 
 
+EFFORTS = {
+    "high": "high: khai reasons before it answers (best answers and tool use; slower)",
+    "low": "low: khai answers without reasoning first (faster turns)",
+}
+
+
+def configure_effort(choice, client, renderer):
+    """Show khai's reasoning effort, or set it to ``choice`` (high or low; asked when empty)."""
+    current = client.configuration()["userconfig"].get("KHAI_LLM_EFFORT") or "high"
+    if not choice:
+        renderer.info(f"Reasoning effort is {current}. " + "; ".join(EFFORTS.values()) + ".")
+        choice = input(f"Effort [high, low] ({current}): ").strip()
+        if not choice:
+            return
+    choice = choice.lower()
+    if choice not in EFFORTS:
+        renderer.info("Choose high or low.")
+        return
+    client.update_configuration("effort", {"effort": choice})
+    renderer.info(f"Reasoning effort set to {EFFORTS[choice]}.")
+
+
 def configure(command, client, renderer):
     state = client.configuration()
     if command == "/model":

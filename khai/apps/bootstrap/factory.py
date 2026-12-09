@@ -17,6 +17,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.errors import KhaiError, ProviderError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.telemetry.resource_monitoring import SystemHealth
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
 from khai.core.interfaces.knowledge import KnowledgePort
 from khai.harness.agents.agent_tasks import AgentTasks, gear_agent_tasks
@@ -113,6 +114,8 @@ class Application:
     knowledge: KnowledgeResources | None = None
     telemetry_store: SQLiteTelemetryStore | None = None
     telemetry: TelemetryRecorder | None = None
+    # The gateway's system health check (its probe file in the work folder), run by the app's lifespan.
+    health: SystemHealth | None = None
 
     async def close_resources(self) -> None:
         """Close application-owned RAG resources after chat/plan work has stopped."""
@@ -303,6 +306,11 @@ class ApplicationFactory:
                     live.profiles.publish_credentials(config.llm, live.active, history)
                 activate = await prepare(config.llm)
                 activate()
+            # The health check's folder: the work folder, else the database's (none for an in-memory one).
+            work_dir = config.cv.work_dir if config.cv is not None else None
+            database = Path(config.database.path).parent if config.database.path else None
+            folders = [Path(folder) for folder in (work_dir, database) if folder]
+            health = SystemHealth(folders[0], "gateway", databases=tuple(folders)) if folders else None
             return Application(
                 config=config,
                 store=store,
@@ -316,6 +324,7 @@ class ApplicationFactory:
                 knowledge=resources,
                 telemetry_store=telemetry_store,
                 telemetry=recorder,
+                health=health,
             )
         except BaseException:
             try:
@@ -589,6 +598,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             limits,
             llm.history_messages,
             retrieval=agent_knowledge_policy(settings.rag, None, "text"),
+            effort=llm.effort,
         )
         if policy is not None:
             definition = replace(definition, compaction=policy)
@@ -609,6 +619,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
                 llm.history_messages,
                 cv,
                 agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
+                effort=llm.effort,
             ),
         )
     )

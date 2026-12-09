@@ -98,6 +98,7 @@ async def relay(
         except (KhaiError, OSError, ConnectionError, TimeoutError) as error:
             code = error.code if isinstance(error, KhaiError) else "telemetry_delivery_unavailable"
             if code != last_reported:
-                LOGGER.warning("Worker telemetry retained for retry (error=%s)", code)
+                # The exception itself, not only its code.
+                LOGGER.warning("Worker telemetry retained for retry (error=%s: %r)", code, error)
                 last_reported = code
             await asyncio.sleep(retry_seconds)

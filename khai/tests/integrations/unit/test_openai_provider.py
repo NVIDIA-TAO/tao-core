@@ -123,6 +123,7 @@ def test_explicit_binding_roles_settings_and_unknown_usage(config, model_request
     assert payload["reasoning_effort"] == "low"
     assert payload["stream"] is False
     assert "n" not in payload  # redundant optional fields can be rejected by compatible endpoints
+    assert "chat_template_kwargs" not in payload  # thinking left to the server's default
     assert turn.finish_reason is FinishReason.END_TURN
     assert turn.effective_model.name == "reported-resolved-model"
     assert turn.effective_model.endpoint_ref is None
@@ -334,9 +335,35 @@ def test_invalid_responses_are_normalized(config, model_request, document) -> No
     assert failure.value.code == "invalid_provider_response"
 
 
-@pytest.mark.parametrize("field", ["reasoning_content", "thinking", "reasoning", "function_call"])
-def test_unsupported_replay_payloads_are_not_silently_discarded(config, model_request, field) -> None:
-    response = _completion({"role": "assistant", "content": "answer", field: "private-replay-data"})
+@pytest.mark.parametrize("thinking", [False, True])
+def test_a_thinking_setting_is_sent_as_the_chat_templates_enable_thinking(
+    config, model_request, thinking
+) -> None:
+    captured = []
+
+    def handle(submitted: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(submitted.content))
+        return httpx.Response(200, json=_completion())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            request = replace(model_request, model=replace(model_request.model, thinking=thinking))
+            return await OpenAICompatibleProvider(config, client).generate(request)
+
+    asyncio.run(run())
+    assert captured[0]["chat_template_kwargs"] == {"enable_thinking": thinking}
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "thinking", "reasoning"])
+def test_the_models_reasoning_is_accepted_and_dropped(config, model_request, field) -> None:
+    response = _completion({"role": "assistant", "content": "answer", field: "private-reasoning"})
+    turn = asyncio.run(_generate(config, model_request, response))
+    assert turn.text == "answer"
+    assert "private-reasoning" not in repr(turn)
+
+
+def test_legacy_function_calls_are_not_silently_discarded(config, model_request) -> None:
+    response = _completion({"role": "assistant", "content": "answer", "function_call": "private-replay-data"})
     with pytest.raises(CapabilityError) as failure:
         asyncio.run(_generate(config, model_request, response))
     assert "private-replay-data" not in str(failure.value)

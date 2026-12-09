@@ -48,7 +48,7 @@ from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.cv_agent import CV_TASK_NAME
 from khai.harness.agents.intake import CHAT_TASK_NAME, IntakeAgent
 from khai.harness.agents.plan_supervisor import SUPERVISE_TASK_NAME
-from khai.harness.agents.task_agent import AgentRun
+from khai.harness.agents.task_agent import AgentRun, empty_reply
 from khai.harness.context.builder import next_window
 from khai.harness.context.checkpoints import LoopCheckpoint
 from khai.harness.context.summaries import ContextSummary, SummaryKind
@@ -70,7 +70,8 @@ _END = object()
 
 @dataclass(frozen=True, kw_only=True)
 class ChatEvent:
-    """One server-sent event: ``accepted``, then ``message`` or ``error``, then ``done``."""
+    """One server-sent event: ``accepted``, then ``message`` or ``error``, then ``done``; a stream that
+    asks for them also gets a ``keepalive`` for each silent interval."""
 
     name: str
     data: dict[str, Any]
@@ -126,10 +127,18 @@ class TurnHandle:
         self._task = task
         self._channel = channel
 
-    async def events(self) -> AsyncIterator[ChatEvent]:
-        """Yield events in order until the turn ends."""
+    async def events(self, keepalive_seconds: float | None = None) -> AsyncIterator[ChatEvent]:
+        """Yield events in order until the turn ends; with ``keepalive_seconds``, a ``keepalive`` event
+        marks each interval that long without one, so a long turn does not look like a dead stream."""
         while True:
-            item = await self._channel.get()
+            if keepalive_seconds is None:
+                item = await self._channel.get()
+            else:
+                try:
+                    item = await asyncio.wait_for(self._channel.get(), keepalive_seconds)
+                except TimeoutError:
+                    yield ChatEvent(name="keepalive", data={})
+                    continue
             if item is _END:
                 return
             yield item
@@ -660,7 +669,7 @@ class ChatService:
             with bind(agent=gateway.name):
                 summary = await self._history_summary(prepared, history)
                 answer = await self._agent.reply(context, history, text, window, summary=summary)
-            failure = self._unusable_reply(answer.turn)
+            failure = self._unusable_reply(answer.turn, gateway.name, self._agent.model.max_output_tokens)
         except KhaiError as error:
             failure = error
         current = await self._sessions.restore(key.session_id)
@@ -700,13 +709,13 @@ class ChatService:
         return TurnOutcome(error=failure)
 
     @staticmethod
-    def _unusable_reply(turn: LLMTurn) -> KhaiError | None:
+    def _unusable_reply(turn: LLMTurn, agent: str = "agent", max_output_tokens: int = 0) -> KhaiError | None:
         if turn.tool_calls or turn.finish_reason is FinishReason.TOOL_USE:
             return ProviderError(
                 "unexpected_tool_calls", "The model asked for tools, which this agent does not offer"
             )
         if not turn.text.strip():
-            return ProviderError("empty_model_reply", "The model returned no text")
+            return empty_reply(agent, turn, max_output_tokens)
         return None
 
     async def _complete(

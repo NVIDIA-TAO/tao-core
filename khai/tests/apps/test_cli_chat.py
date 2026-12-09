@@ -67,6 +67,21 @@ class ChatCliTests(TemporaryDirectoryMixin, unittest.TestCase):
         for expected in ("you> hello", "khai> echo: hello", "you> how are you", "khai> echo: how are you"):
             self.assertIn(expected, saved)
 
+    def test_a_pasted_paragraph_is_one_turn(self):
+        """The lines of a paste arrive at once (more input waiting after each): they are sent as one
+        message, blank lines kept, not one turn per line."""
+        self.start(ScriptedLLM())
+        pasted = ["Fine-tune a model on pas-v3.1-light in these dirs:", "", "* as", "* asdasd"]
+        waiting = iter([True, True, True, False, False])  # after each line read; then "/exit" is typed
+
+        with mock.patch("khai.apps.cli.render._pending_input", side_effect=lambda: next(waiting)):
+            code, out, err = self.run_cli("session", "new", typed=[*pasted, "/exit"])
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.count("khai> echo:"), 1)
+        # The one reply echoes the whole paragraph (its list rendered as bullets).
+        self.assertIn("khai> echo: " + pasted[0] + "\n\n  - as\n  - asdasd\n", out)
+
     def test_no_chat_flag_only_creates_the_session(self):
         self.start(ScriptedLLM())
         code, out, _ = self.run_cli("session", "new", "--no-chat")
@@ -232,6 +247,23 @@ class ServerSentEventClientTests(unittest.TestCase):
             with self.subTest(body=body[:20]), self.assertRaises(GatewayError) as caught:
                 list(self.stream(body).chat_stream("s", "x"))
             self.assertEqual(caught.exception.code, "stream_interrupted")
+
+    def test_a_silent_stream_is_no_answer_and_leaves_the_chat_open(self):
+        # A read timeout is a gateway that answers nothing, not one that cannot be reached.
+        import httpx
+
+        from khai.apps.cli.client import GatewayClient, GatewayError
+        from khai.apps.cli.main import _FATAL_CHAT_ERRORS
+
+        def handler(request):
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        client = GatewayClient("http://gateway.test", transport=httpx.MockTransport(handler))
+        with self.assertRaises(GatewayError) as caught:
+            list(client.chat_stream("s", "x"))
+        self.assertEqual(caught.exception.code, "gateway_no_answer")
+        self.assertIn("/history", caught.exception.message)
+        self.assertNotIn("gateway_no_answer", _FATAL_CHAT_ERRORS)
 
     def test_bad_events_are_rejected(self):
         from khai.apps.cli.client import GatewayError

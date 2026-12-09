@@ -80,6 +80,27 @@ class GatewayChatTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(events[2][1]["status"], "completed")
         self.assertEqual(self.history(client, session_id), [("user", "hello"), ("assistant", "echo: hello")])
 
+    def test_a_long_turn_streams_keepalive_comments_until_its_reply(self):
+        # A turn silent past the CLI's read timeout looked like an unreachable gateway and closed the chat.
+        from unittest import mock
+
+        class SlowLLM(ScriptedLLM):
+            async def generate(self, request):
+                await asyncio.sleep(0.3)
+                return await super().generate(request)
+
+        client = self.build(SlowLLM())
+        session_id = self.new_session(client)
+
+        with mock.patch("khai.apps.gateway.app.CHAT_KEEPALIVE_SECONDS", 0.05):
+            with client.stream("POST", f"/v1/sessions/{session_id}/chat/stream", json={"text": "hello"}) as response:
+                frames = "".join(response.iter_text()).strip().split("\n\n")
+
+        self.assertIn(": keepalive", frames)
+        events = parse_sse("\n\n".join(frame for frame in frames if not frame.startswith(":")))
+        self.assertEqual([name for name, _ in events], ["accepted", "message", "done"])
+        self.assertEqual(events[1][1]["content"], "echo: hello")
+
     def test_conversation_continues_across_requests_and_transports(self):
         llm = ScriptedLLM()
         client = self.build(llm)

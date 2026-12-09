@@ -119,7 +119,7 @@ This disables and stops `khai-worker-<username>.service`, removes its unit and t
 
 ### Diagnostics
 
-The launcher creates `<root>/setup.log` (mode `0660`, readable by the root's group) before anything can fail and announces it on stderr as `KHAI_SETUP_LOG:<path>`. A failure prints one `KHAI_SETUP_ERROR:<reason_code>` line. Package-manager, pip and driver output goes only to the log, never to the terminal. Installer exceptions record their type and stack locations without exception values or configuration locals. The log is kept after a successful run; copy it privately if you need to share it.
+The launcher creates `<root>/setup.log` (mode `0660`, readable by the root's group) before anything can fail and announces it on stderr as `KHAI_SETUP_LOG:<path>`. A failure prints one `KHAI_SETUP_ERROR:<reason_code>` line, and also appends that line to the log with a timestamp and, where useful, a short detail (for example the interpreter path and version behind `unsupported_python_version`, or the unit file behind `worker_root_used_by_other_service`); each run starts with a `setup started` line. Package-manager, pip and driver output goes only to the log, never to the terminal. Installer exceptions record their type and stack locations without exception values or configuration locals. The log is kept after a successful run; copy it privately if you need to share it.
 
 The running service writes `LEVEL logger: message` lines to stderr, which systemd keeps in its journal with timestamps: `journalctl -u "khai-worker-$(id -un).service" -f`. KHAI components log at `INFO`; other libraries log only warnings and errors. Lines carry identifiers, host addresses, states and reason codes, never configuration values or command arguments. Unless `KHAI_FORWARD_JOB_OUTPUT` is `false`, each Job's output follows too, one record per line: `Job <plan>/<project>/<run>/<job> output: <line>` (a progress bar redrawn on one line shows its last state, colour codes are dropped, a line is cut at 2000 characters, at most 1200 lines a minute per Job reach the journal and the rest are counted in one warning, and the credential values the worker gave that Job are masked as `[masked]`). `khai-op` writes its own log records to that output as well (`LEVEL logger: message`), the same records it keeps in the Job's `operation.log`; images built before this change write only what their operations print. To follow one Job: `journalctl -u "khai-worker-$(id -un).service" -f | grep '<job id>'`.
 
@@ -132,6 +132,25 @@ The running service writes `LEVEL logger: message` lines to stderr, which system
 | Job admission | `INFO` accepted; `WARNING` refused | `Job plan/project/run/job: accepted`, `Job plan/project/run/job: refused (error=image_not_allowed)` |
 | Safeguards | `WARNING`; `ERROR` for accounting | `Host contact expired (last contact 901s ago, limit 900s); stopping every active Project`, `Host contact restored; new Projects may be prepared`, `Project plan/project used its execution budget (1000s of 1000s); stopping it`, `Worker accounting is unavailable (error=…); stopping every Project` |
 | Fatal startup or service error | `ERROR` | `Worker service failed: worker_already_running` |
+
+#### System health and disk-stall diagnostics
+
+The worker and the gateway check the machine's health every five minutes (`SystemHealth`, `integrations/telemetry/resource_monitoring.py`). Each check writes and fsyncs one 4 KiB file, `.io-probe-<worker|gateway>`, in the process's working folder (the worker's target root; the gateway's `KHAI_WORK_DIR`, else its database's folder): it is overwritten in place, never grown, and removed when the process stops. The check then reads kernel pressure, memory and pending writes. The worker's `ResourceMonitoring` runs the check on each of its samples, all the time; the gateway runs its own from when its app starts until it stops.
+
+A check is **abnormal** when the write+fsync took over 1 s, did not finish within 10 s (later checks report it as stuck until it finishes, without starting another), or failed; when less than 10% of the RAM is available; when the last minute's pressure is at least 20% for `io.full` (IO stall), 10% for `memory.full` or 80% for `cpu.some` (CPU stall); when pending writes (`Dirty` + `Writeback`) reach 80% of the kernel's write-back limit; or when the working folder's filesystem has less than 5% free.
+
+A snapshot (`integrations/telemetry/resources.py` `snapshot`) is: kernel pressure, memory and pending writes, the kernel's write-back limits, the disk's counters (in-flight requests, writes, time busy), the load, the size and change time of the SQLite files (the worker's `state` folder; the gateway's database and work folders), the POSIX locks on them (on a WAL database's `-shm` file byte 120 is the write lock) and which other processes have them open, every thread on the machine waiting on the disk (state `D`, with its kernel wait channel) and, where noted, every Python thread's stack.
+
+| Where | Level | What |
+| --- | --- | --- |
+| Worker and gateway | `INFO` | `System health (worker|gateway): normal` on the first check, then once every three checks (15 minutes): a headline (`check <n>; probe <s> s; cpu …; ram available …; gpus …; disk <free> of <total>; disk activity since the last check: <device> write <MiB/s>, busy <%>, avg write <ms>, in_flight <n>`) and a snapshot. CPU, RAM and GPUs are the worker's. |
+| Worker and gateway | `WARNING` | `System health (worker|gateway): ABNORMAL: <reasons>` at every abnormal check, with the headline and a snapshot with every Python thread's stack. |
+| Worker | `WARNING` | `Worker accounting <operation> took <s> s (reached connect|statements|commit; last statement '…')` for an accounting operation slower than 2 s. |
+| Worker | `ERROR` | `Worker accounting <operation> failed after <s> s in <phase>: OperationalError: database is locked (sqlite SQLITE_BUSY, code 5); last statement '…'; thread …; other accounting operations running: …` with a snapshot and every Python thread's stack. Then `Worker accounting is unavailable …` carries the traceback (its cause is the SQLite error), followed by the event loop's tasks, and `Worker service failed: …` its traceback. |
+| Worker and gateway | `WARNING` | `Telemetry store telemetry.sqlite did not answer in <s> s (queue <n>)`, then `System snapshot (telemetry store telemetry.sqlite did not answer; after <s> s, queue <n>)` with thread stacks; `Resource checkpoint write to <path> failed: <error>` and `System snapshot (resource checkpoint write failed)`. At most one snapshot per reason every 30 s. `Worker telemetry retained for retry` also names the exception. |
+| Gateway | `WARNING` | `Worker <id> command '<request>' (<action>) answered|failed (<code>)|raised <code> after <s> s` for each worker command that took over 5 s or did not succeed. |
+
+When the worker's accounting fails, it stops every Project (their stop reason `accounting_unavailable`) and exits; systemd restarts it 5 s later. The gateway's gear session reports each Job it stopped so, cancelled or failed (its exit code 137 comes from that stop, not the host), as `worker_accounting_unavailable`: the plan fails without a decision and the plan scheduler resumes it by itself five minutes later, at most three times in a row, checking the worker again first and running the stopped step again (see the CV service in [harness components](../harness/components.md)).
 
 New reason codes:
 
@@ -148,7 +167,7 @@ New reason codes:
 | `unsupported_python_version` | `KHAI_PYTHON` is older than Python 3.10 or newer than 3.12. Replaces `python_310_required`. |
 | `worker_entry_point_missing` | `compute/workers/bootstrap.py`, the unit's `-m` target, is not a regular in-checkout file. |
 | `invalid_service_template` | `khai-worker.service.in` is unreadable, names an unknown placeholder or has a placeholder left after rendering. |
-| `worker_root_used_by_other_service` | Another unit already manages this root. Choose a separate root. When migrating your own legacy `khai-worker.service`, verify its `WorkingDirectory`, uninstall it using the previous installer, then rerun setup using the retained root. |
+| `worker_root_used_by_other_service` | Another unit on this root is enabled or running (the log names it). Choose a separate root, or, when migrating your own legacy `khai-worker.service`, verify its `WorkingDirectory`, run `sudo systemctl disable --now khai-worker.service`, then rerun setup using the retained root. A unit that is disabled and stopped does not block setup: it is left in place, noted in the log, and can be deleted at leisure. |
 | `worker_service_uses_different_root` | Your named unit is installed for another root. Use its original root to upgrade or uninstall it. |
 | `mount_root_contains_worker_sources` | An allowed mount root contains the target root or the checkout. |
 
@@ -224,7 +243,7 @@ If the host application runs inside a sandbox, configure an address reachable fr
 
 ### Docker options
 
-`ContainerSpec.docker_options` is an immutable JSON mapping supplied by the caller, suitable for application/CLI forwarding. The Docker adapter validates and translates `shm_size` (positive bytes or a size such as `2g`), `ipc_mode`, `network_mode`, `ulimits` (`name`, `soft`, `hard`), `init`, `read_only`, `user` and `hostname`. Host and container-sharing IPC/network modes are rejected. Use `shm_size` for shared-memory capacity, and `bridge`, `none` or a named Docker network for network selection. Unknown settings are rejected rather than silently ignored. `user` may explicitly select container root; it can modify writable approved bind mounts in this trusted-environment design. Configure non-root users and read-only mounts when that access is inappropriate.
+`ContainerSpec.docker_options` is an immutable JSON mapping supplied by the caller, suitable for application/CLI forwarding. The Docker adapter validates and translates `shm_size` (positive bytes or a size such as `2g`), `ipc_mode`, `network_mode`, `ulimits` (`name`, `soft`, `hard`), `init`, `read_only`, `user` and `hostname`. Host and container-sharing IPC/network modes are rejected. Use `shm_size` for shared-memory capacity, and `bridge`, `none` or a named Docker network for network selection. Unknown settings are rejected rather than silently ignored. Every container the adapter creates with a network (any mode but `none`) also gets the host entry `host.docker.internal:host-gateway` (`HOST_GATEWAY_ALIAS`; Docker 20.10 or later), framework-owned, so its operations reach a server on the worker's machine that listens on its interfaces; containers created before this keep their hosts until their Project ends. `user` may explicitly select container root; it can modify writable approved bind mounts in this trusted-environment design. Configure non-root users and read-only mounts when that access is inappropriate.
 
 Framework-managed fields—image, command, mounts, GPU/resource selection, container identity, ownership labels and removal/restart lifecycle—remain explicit contract fields. Extra options cannot override them or bypass the mount/image launch policy. Docker options participate in the immutable Project profile and request digest.
 
@@ -297,7 +316,8 @@ Real Ubuntu provisioning, Docker/GPU execution, worker enrollment over a real ne
   uncertain accounting and reports a lost monotonic timer as unavailable.
 - `ResourceMonitoring` belongs to the ExecutionWorker. It takes a baseline after the first Project's durable
   reservation and before image pull/container startup, then samples internally every `worker.json`
-  `telemetry_sample_seconds` (default `5.0`, minimum one second). No sampling runs while the worker is idle.
+  `telemetry_sample_seconds` (default `300.0`, five minutes; minimum one second). No window sample is taken while
+  the worker is idle; the system health check still runs on the same interval.
   Overlapping Projects share one active window; only the last Project's terminal state **and confirmed container
   cleanup** end it. One resource summary is emitted for that window, rather than a telemetry row for every sample.
 - The summary describes worker CPU/RAM, GPU/VRAM and filesystem capacity/usage for the configured worker data
