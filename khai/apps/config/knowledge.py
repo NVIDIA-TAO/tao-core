@@ -3,6 +3,7 @@
 
 """Explicit optional RAG settings; import neither models nor indexes during configuration."""
 
+import fnmatch
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -85,6 +86,10 @@ class KnowledgeSettings:
     # The knowledge_search tool's similarity floor (cosine): below it a search answers not found. Calibrate it
     # with `khai knowledge evaluate --min-similarity` on the site's embedding model; None: no floor.
     tool_min_similarity: float | None = None
+    # Floors for some collections, (fnmatch pattern, floor), the first match wins: the TAO cards score
+    # unrelated questions higher than the KHAI cards, so one floor cannot fit both
+    # (KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY=0.35,tao-*=0.5).
+    tool_collection_floors: tuple[tuple[str, float], ...] = ()
     # The collections Intake pre-retrieves from; None: the configured ones except the CV knowledge collections
     # (khai-*, tao-*), which the CV agent, the plan supervisor and Feedback search with their tools.
     intake_collections: tuple[str, ...] | None = None
@@ -135,13 +140,24 @@ class KnowledgeSettings:
             raise ValidationError(
                 "invalid_rag_setting", "Intake collections must be among the configured collections"
             )
-        if self.tool_min_similarity is not None and (
-            type(self.tool_min_similarity) not in (int, float)
-            or not math.isfinite(self.tool_min_similarity)
-            or not -1 <= self.tool_min_similarity <= 1
+        floors = [self.tool_min_similarity, *(floor for _, floor in self.tool_collection_floors)]
+        if any(
+            floor is not None
+            and (type(floor) not in (int, float) or not math.isfinite(floor) or not -1 <= floor <= 1)
+            for floor in floors
         ):
             raise ValidationError(
                 "invalid_rag_setting", "The knowledge tool similarity floor must be between -1 and 1"
+            )
+        unmatched = [
+            pattern
+            for pattern, _ in self.tool_collection_floors
+            if not any(fnmatch.fnmatchcase(name, pattern) for name in self.collections)
+        ]
+        if unmatched:
+            raise ValidationError(
+                "invalid_rag_setting",
+                f"KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY names no configured collection: {', '.join(unmatched)}",
             )
         if (self.rerank_url is None) != (self.rerank_model is None):
             raise ValidationError("invalid_rag_setting", "Set the reranker URL and model together")
@@ -244,8 +260,7 @@ class KnowledgeSettings:
         try:
             timeout = float(environment.get("KHAI_RAG_TIMEOUT_SECONDS", "15"))
             min_similarity = float(environment.get("KHAI_RAG_MIN_COSINE_SIMILARITY", "0"))
-            tool_floor = environment.get("KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY")
-            tool_floor = float(tool_floor) if tool_floor not in (None, "") else None
+            tool_floor, collection_floors = _tool_floors(environment.get("KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY"))
         except ValueError:
             raise ValidationError(
                 "invalid_rag_setting",
@@ -286,6 +301,7 @@ class KnowledgeSettings:
             query_input_type=environment.get("KHAI_RAG_EMBEDDING_QUERY_INPUT_TYPE"),
             truncate=environment.get("KHAI_RAG_EMBEDDING_TRUNCATE"),
             tool_min_similarity=tool_floor,
+            tool_collection_floors=collection_floors,
             rerank_url=environment.get("KHAI_RAG_RERANK_URL") or None,
             rerank_model=environment.get("KHAI_RAG_RERANK_MODEL") or None,
             rerank_api_key_env_var=environment.get("KHAI_RAG_RERANK_API_KEY_ENV_VAR") or None,
@@ -294,3 +310,33 @@ class KnowledgeSettings:
             if "KHAI_RAG_INTAKE_COLLECTIONS" in environment
             else None,
         )
+
+
+def tool_floors(settings: "KnowledgeSettings") -> dict[str, float | None]:
+    """Each configured collection's knowledge_search floor: the first matching pattern's, else the default."""
+    return {
+        name: next(
+            (floor for pattern, floor in settings.tool_collection_floors if fnmatch.fnmatchcase(name, pattern)),
+            settings.tool_min_similarity,
+        )
+        for name in settings.collections
+    }
+
+
+def _tool_floors(value: str | None) -> tuple[float | None, tuple[tuple[str, float], ...]]:
+    """``KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY``: a floor for every collection, then optional
+    ``<collection pattern>=<floor>`` items (``0.35,tao-*=0.5``). ``ValueError`` for a malformed item."""
+    if value is None or not value.strip():
+        return None, ()
+    default, overrides = None, []
+    for item in (part.strip() for part in value.split(",")):
+        pattern, separator, floor = item.rpartition("=")
+        if not separator:
+            if default is not None:
+                raise ValueError(item)
+            default = float(item)
+        elif pattern.strip():
+            overrides.append((pattern.strip(), float(floor)))
+        else:
+            raise ValueError(item)
+    return default, tuple(overrides)

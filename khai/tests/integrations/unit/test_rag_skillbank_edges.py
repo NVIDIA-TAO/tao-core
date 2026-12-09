@@ -62,6 +62,17 @@ def test_tilde_fences_are_stripped_like_backtick_fences(tmp_path):
     assert "secret-command" not in text and "A100 works." in text and "~~~" not in text
 
 
+def test_the_line_leading_into_a_dropped_block_is_dropped_with_it(tmp_path):
+    """QA: deploy cards kept "Recommended starting overrides:" with nothing after it."""
+    body = (
+        "## Hardware\n\nNeeds 16 GB.\n\nRecommended starting overrides:\n\n```python\n{'batch': 4}\n```\n\n"
+        "- Supported: FP16:\n\n```yaml\nx: 1\n```\n\nA100 works.\n"
+    )
+    text = card(convert(bank(tmp_path, {"m": (body, None)})), "skillbank:models/m")
+    assert "Recommended starting overrides" not in text and "Needs 16 GB." in text and "A100 works." in text
+    assert "- Supported: FP16:" in text  # a list item keeps its text
+
+
 def test_indented_fence_inside_a_list_item_is_stripped(tmp_path):
     body = (
         "## Hardware\n\n- Check the GPU:\n\n   ```bash\n   python check_gpu.py --leak-me\n   ```\n\n"

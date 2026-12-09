@@ -120,16 +120,16 @@ def test_the_recipe_card_shows_presets_variants_licence_evidence_and_alternative
         assert fragment in text
 
 
-def test_the_error_card_lists_every_error_code_with_its_meaning():
-    _, text = body(docs()["khai:errors"])
-    rows = {
-        line.split("|")[1].strip(" `"): line.split("|")[2].strip()
-        for line in text.splitlines()
-        if line.startswith("| `")
-    }
-    assert set(rows) == {code.value for code in ErrorCode}
-    assert not [code for code, meaning in rows.items() if not meaning]
-    assert "allowed licences" in rows["licence_not_allowed"]
+def test_every_error_code_has_its_own_card_with_its_meaning_and_the_index_lists_them():
+    """PM: the error table split into character chunks lost a code's row; one card per code keeps it whole."""
+    generated = docs()
+    _, index = body(generated["khai:errors"])
+    assert all(f"`{code.value}`" in index for code in ErrorCode)
+    for code in ErrorCode:
+        _, text = body(generated[f"khai:errors/{code.value}"])
+        assert f"# Error code `{code.value}`" in text and text.rstrip().splitlines()[-1] != "-", code.value
+    _, text = body(generated["khai:errors/licence_not_allowed"])
+    assert "allowed licences" in text and "not a /system setting" in text
 
 
 def test_a_comment_inside_a_member_wrapped_over_several_lines_is_its_meaning(tmp_path):

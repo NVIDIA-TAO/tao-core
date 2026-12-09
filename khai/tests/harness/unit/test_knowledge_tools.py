@@ -61,7 +61,7 @@ def search(knowledge, arguments, **options):
         knowledge,
         SCOPE,
         ("khai-methods", "khai-astra"),
-        min_similarity=options.get("floor", 0.4),
+        floors=options.get("floors", {"khai-methods": 0.4, "khai-astra": 0.4}),
         record_request=lambda **values: requests.append(values),
     )
     return binding, asyncio.run(binding.handler(arguments, CONTEXT)), requests
@@ -113,7 +113,7 @@ def test_knowledge_search_reports_an_unavailable_store_as_a_tool_failure():
 
 
 def test_without_a_knowledge_store_the_search_says_so():
-    binding = knowledge_search_binding(None, SCOPE, (), min_similarity=None, record_request=None)
+    binding = knowledge_search_binding(None, SCOPE, (), floors={}, record_request=None)
     result = asyncio.run(binding.handler({"query": "x"}, CONTEXT))
     assert isinstance(result, ToolFailure) and "not configured" in result.message
 
@@ -193,3 +193,26 @@ def test_an_answer_run_cannot_draft_or_propose_a_plan():
         assert (
             isinstance(result, ToolFailure) and result.details["error"]["code"] == "answer_proposes_nothing"
         )
+
+
+def test_each_collection_is_searched_at_its_own_floor_and_the_passages_interleave_by_rank():
+    """QA: one floor cannot fit both the KHAI and the TAO cards; a collection with its own floor is
+    searched in its own query, and the best passage of each query comes first."""
+
+    class ByCollection(Knowledge):
+        async def retrieve(self, query):
+            self.queries.append(query)
+            return tuple(chunk(collection=query.collections[0], source=f"{query.collections[0]}:{rank}")
+                         for rank in range(3))
+
+    knowledge = ByCollection()
+    _, result, _ = search(
+        knowledge, {"query": "q", "limit": 4}, floors={"khai-methods": 0.35, "khai-astra": 0.5}
+    )
+    assert sorted((query.collections, query.min_similarity) for query in knowledge.queries) == [
+        (("khai-astra",), 0.5),
+        (("khai-methods",), 0.35),
+    ]
+    assert [passage["source_id"] for passage in result["passages"]] == [
+        "khai-methods:0", "khai-astra:0", "khai-methods:1", "khai-astra:1"
+    ]

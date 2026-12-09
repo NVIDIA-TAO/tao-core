@@ -69,7 +69,7 @@ from khai.apps.bootstrap.knowledge import (
 from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
 from khai.apps.config.app import DEFAULT_WORKSPACE_ID, DUMMY_USER_ID, AppConfig
 from khai.apps.config.cv import PlanRuntimeSettings
-from khai.apps.config.knowledge import KnowledgeSettings
+from khai.apps.config.knowledge import KnowledgeSettings, tool_floors
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.config.workspace import RESTART
@@ -197,6 +197,7 @@ class ApplicationFactory:
         try:
             if config.knowledge is not None:
                 resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
+                await _warn_unpublished(resources.store.collections, config.scope, config.knowledge.collections)
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
             if config.worker_listener is not None:
@@ -539,12 +540,31 @@ def _knowledge_tools(settings: "_AgentSettings", retrieval: RetrievalPorts, regi
             retrieval.knowledge if rag is not None else None,
             settings.scope,
             rag.collections if rag is not None else (),
-            min_similarity=rag.tool_min_similarity if rag is not None else None,
+            floors=tool_floors(rag) if rag is not None else {},
             record_request=settings.record_request,
         )
     )
     registry.register(model_facts_binding(site_facts))
     return KNOWLEDGE_TOOLS
+
+
+async def _warn_unpublished(collections: Any, scope: AccessScope, names: tuple[str, ...]) -> list[str]:
+    """Log each configured collection with no published snapshot (a misspelt name in KHAI_RAG_COLLECTIONS
+    or one not built yet): knowledge_search finds nothing there. Returns those names."""
+    from khai.core.contracts.knowledge_collections import CollectionKey
+
+    empty = [
+        name
+        for name in names
+        if (await collections.get_head(CollectionKey(scope=scope, collection=name))).current_snapshot is None
+    ]
+    if empty:
+        _LOGGER.warning(
+            "Knowledge collections with no published snapshot (knowledge_search finds nothing there; check "
+            "KHAI_RAG_COLLECTIONS or build them with khai knowledge refresh): %s",
+            ", ".join(empty),
+        )
+    return empty
 
 
 async def _catalog_knowledge(

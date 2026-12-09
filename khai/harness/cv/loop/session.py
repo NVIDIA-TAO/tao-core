@@ -445,10 +445,6 @@ def load_site(
         llm_endpoint=dict(llm_endpoint) if llm_endpoint is not None else None,
         vlm_endpoint=dict(vlm_endpoint) if vlm_endpoint is not None else None,
     )
-    try:
-        context.registry()  # a broken knowledge registry fails here, not in the middle of a plan
-    except ValueError as error:
-        raise ValidationError("invalid_config", f"{path}: {error}", {"path": str(path)}) from None
     return context
 
 

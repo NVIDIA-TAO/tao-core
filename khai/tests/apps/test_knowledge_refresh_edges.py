@@ -66,6 +66,30 @@ def test_no_evaluation_publishes_a_collection_no_question_covers(tmp_path):
     assert head(tmp_path, "tao-models")["current_snapshot"] == "t1"
 
 
+def test_a_published_refresh_is_reported_when_its_telemetry_cannot_be_saved(tmp_path, monkeypatch):
+    """QA: the telemetry store timed out on close after the snapshot was published; the command printed
+    an error and exited 1 although `head` showed the new snapshot."""
+    from khai.core.errors import ProviderError
+    from khai.integrations.telemetry.store import SQLiteTelemetryStore
+
+    async def close(self):
+        raise ProviderError("telemetry_unavailable", "Telemetry did not answer in time")
+
+    monkeypatch.setattr(SQLiteTelemetryStore, "close", close)
+    code, result, error = refresh(
+        tmp_path,
+        "t1",
+        0,
+        f"skillbank:{SKILL_BANK}@7.3.1",
+        collections="tao-models",
+        collection="tao-models",
+        extra=("--no-evaluation",),
+    )
+    assert code == 0, error
+    assert result["published"] is True
+    assert result["telemetry"] == "not saved: telemetry_unavailable: Telemetry did not answer in time"
+
+
 def test_without_no_evaluation_an_uncovered_collection_stays_staged_with_the_reason(tmp_path):
     code, result, _ = refresh(
         tmp_path, "t1", 0, f"skillbank:{SKILL_BANK}@7.3.1", collections="tao-models", collection="tao-models"

@@ -31,9 +31,9 @@ khai knowledge skillbank --path ~/tao-skill-bank --ref 7.3.1 --registry-out /srv
 # Build a new snapshot, evaluate it staged, publish only when it holds the floors and is not worse than the current one
 khai knowledge refresh --collection tao-models --snapshot tao-7.3.1 --from skillbank:$HOME/tao-skill-bank@7.3.1 \
   --approved-by "<reviewer>" --operation-id tao-7.3.1 --expected-generation 0 \
-  --questions site-questions.yaml --min-recall 0.8 --min-no-answer 0.8 --min-similarity 0.35
+  --min-recall 0.8 --min-no-answer 0.8 --min-similarity 0.5      # the shipped TAO questions; 0.35 for khai-*
 khai knowledge rollback --collection tao-models --snapshot tao-7.3.0 --operation-id back --expected-generation 1
-khai knowledge evaluate --questions site-questions.yaml --collection khai-methods   # recall@k, MRR, no-answer
+khai knowledge evaluate --collection khai-methods   # recall@k, MRR, no-answer and the snapshot read
 khai knowledge requests --limit 50     # questions the tools could not answer (first 200 characters each)
 khai knowledge stale --days 180 [--site site.json]   # not verified within 180 days: exit 3 (1: a bad call)
 ```
@@ -46,12 +46,19 @@ update request instead. The shipped question set covers the `khai-*` collections
 100 questions) and the `tao-*` collections converted from tao-skill-bank 7.3.1 (`eval/tao.yaml`, 30 questions, 3 of
 them unanswerable); `--questions` replaces it with a site file. Measure `evaluate` on the site's embedding model
 and set `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` from it: the TAO cards are longer and score unrelated questions higher,
-so the floor that keeps no-answer accuracy on the `tao-*` collections can sit above the one for `khai-*`.
+so a collection pattern can have its own floor. With `all-MiniLM-L6-v2`, `0.35,tao-*=0.5` kept recall@5 at 0.97
+(`khai-*`) and 1.0 (`tao-*`) with no-answer accuracy 0.8 and 1.0; one floor of 0.35 left `tao-models` at 0.0
+no-answer, one of 0.5 dropped `khai-errors` and `khai-workflows` recall below 0.2. A configured collection with
+no published snapshot is named in a warning when the gateway starts.
+
+Skill bank facts are dated (`verified_at`) on the day `skillbank` reads the checkout: `stale` counts from the
+last conversion, so convert each release when it is adopted.
 
 `khai-formats` holds one card per dataset format and field (the field's type, the format's description and the
 task's default for it, a valid and an invalid row) and `khai:formats/layout`: the role folders (`proxy`,
 `benchmark`, `mining_pool`, `training`, `calibration` and their aliases), `annotations.jsonl` and `images/`, and the
-PAS `vocab/` folder. `khai-errors` gives every error code's meaning, from the comments on `ErrorCode`.
+PAS `vocab/` folder. `khai-errors` holds one card per error code (`khai:errors/<code>`: its meaning and fix, from
+the comments on `ErrorCode`) and an index of the codes.
 
 ## Tools
 
@@ -68,7 +75,11 @@ is not configured.
 - Catalog rows and the CV agent's catalog records carry the model's `performance_evidence` and `licence`.
 - The site's licence policy (`knowledge.licences` in the site file: `allowed` licence ids, `require_known`)
   refuses a teacher whose licence is not allowed (`licence_not_allowed`) or unknown (`licence_unknown`). Default:
-  any licence, unknown allowed.
+  any licence, unknown allowed. The policy and the registry directory are site file settings, not `/system`
+  ones: the operator edits `site.json` and the next request reads it.
+- An invalid site registry file fails, with `invalid_config` naming the file and field, only what needs the
+  registry (a licence check, the catalog's rows, `model_facts`, the HPO prior); plans already running keep
+  running, and a model card delivered meanwhile records the error in `knowledge.error`.
 - `model_card.json` carries the teacher's licence and the digest of the registry read at delivery.
 - The HPO Gear narrows its search space with the model's hyperparameter findings (an explicit workflow range
   wins) and records their ids in each trial request (`prior`).

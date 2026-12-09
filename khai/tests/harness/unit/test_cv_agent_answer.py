@@ -109,3 +109,20 @@ def test_plan_approve_after_an_answer_run_in_the_same_turn_is_not_blocked():
         return
     details = getattr(result, "details", {}) or {}
     assert (details.get("error") or {}).get("code") != APPROVAL_PENDING, result
+
+
+def test_the_plan_supervisor_instructions_name_the_knowledge_tools_it_is_given():
+    """PM: the plan supervisor got model_facts and knowledge_search, but its instructions never named them."""
+    text = " ".join((INSTRUCTIONS / "plan-supervisor.md").read_text().split())
+    assert "| `model_facts`, `knowledge_search` |" in text
+    step = text.split("Propose the next teacher.**", 1)[1]
+    assert "check the candidate's facts first" in step and "cite the fact id" in step
+
+
+def test_intake_sends_an_error_code_question_to_the_cv_agent_and_site_settings_to_the_operator():
+    text = " ".join((INSTRUCTIONS / "intake.md").read_text().split())
+    step = text.split("10. **[TOOL — `cv_agent`] Answer CV knowledge questions.**", 1)[1].split("11. **", 1)[
+        0
+    ]
+    assert "what an error code means and how to fix it" in step
+    assert "`knowledge.licences`) are not `/system` settings" in text

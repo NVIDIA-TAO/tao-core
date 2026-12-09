@@ -196,15 +196,33 @@ def test_unknown_licence_message_names_the_model():
     assert issues[0]["code"] == ErrorCode.LICENCE_UNKNOWN and "siglip2-pas" in issues[0]["message"]
 
 
-def test_a_site_file_naming_a_missing_or_invalid_registry_dir_fails_when_the_site_is_loaded(tmp_path):
-    # Otherwise the error surfaces later, as a bare ValueError, from feasibility checks or model card
-    # delivery.
+def test_an_invalid_site_registry_fails_the_calls_that_need_it_with_invalid_config(tmp_path):
+    """QA: an eager check in load_site made one malformed site registry file fail every plan scheduler
+    round. The site loads; the licence check (and every other registry read) fails with ``invalid_config``
+    naming the problem, never a bare ValueError."""
     import json
 
-    from khai.core.errors import KhaiError
+    from khai.core.errors import ValidationError
     from khai.harness.cv.loop.session import load_site
 
     site_file = tmp_path / "site.json"
     site_file.write_text(json.dumps({"knowledge": {"registry_dir": "absent"}}))
-    with pytest.raises((KhaiError, ValueError)):
-        load_site(site_file)
+    context = load_site(site_file)
+    with pytest.raises(ValidationError) as raised:
+        licence_issues(context, "siglip2-pas")
+    assert raised.value.info.code == "invalid_config" and "does not exist" in raised.value.info.message
+
+def test_a_registry_made_invalid_during_a_plan_is_recorded_on_the_model_card(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from khai.harness.cv.loop.service import CvService
+    from khai.harness.cv.loop.session import load_site
+
+    site_file = tmp_path / "site.json"
+    site_file.write_text(json.dumps({"knowledge": {"registry_dir": "absent"}}))
+    context = load_site(site_file)
+    service = SimpleNamespace(_context=context, _licence=lambda teacher: CvService._licence(service, teacher))
+    card = CvService._card_knowledge(service, "siglip2-pas")
+    assert card["licence"] is None and card["knowledge"]["registry_digest"] is None
+    assert "does not exist" in card["knowledge"]["error"]

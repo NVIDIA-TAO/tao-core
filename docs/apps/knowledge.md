@@ -52,7 +52,7 @@ egress in the deployment before enabling RAG.
 | `KHAI_RAG_MIN_COSINE_SIMILARITY` | Vector candidate floor, default 0.0. Calibrate per model/corpus; a cosine score is not answer confidence. Keyword matches may independently qualify. |
 | `KHAI_RAG_FAILURE_MODE` | `required` by default; explicit `omit_unavailable` allows configured availability failures to omit document evidence. Invalid evidence still fails. |
 | `KHAI_RAG_INTAKE_COLLECTIONS` | Collections Intake pre-retrieves from. Default: the configured ones except the CV knowledge collections (`khai-*`, `tao-*`), which the CV agent, plan supervisor and Feedback search with their tools. |
-| `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` | `knowledge_search`'s cosine floor: below it the tool answers not found (and records an update request). Unset: no floor. Calibrate with `khai knowledge evaluate --min-similarity`. |
+| `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` | `knowledge_search`'s cosine floor: below it the tool answers not found (and records an update request). A floor, then optional `<collection pattern>=<floor>` items, first match wins (`0.35,tao-*=0.5`); a pattern that names no configured collection is refused. Unset: no floor. Calibrate with `khai knowledge evaluate --min-similarity`. |
 | `KHAI_RAG_RERANK_URL`, `KHAI_RAG_RERANK_MODEL` | Optional reranker (NIM ranking API shape) over the fused candidates; set both or neither. `KHAI_RAG_RERANK_API_KEY_ENV_VAR` names the key's variable; `KHAI_RAG_RERANK_CANDIDATES` (default 20) is how many candidates it orders. Keep it only when `evaluate` improves. |
 
 For an OpenAI-compatible `/embeddings` endpoint, also set

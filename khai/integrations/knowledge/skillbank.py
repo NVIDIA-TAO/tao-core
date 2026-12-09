@@ -203,14 +203,16 @@ def _sections(text: str) -> tuple[dict[str, Any], dict[str, str]]:
 
 
 def _without_fences(text: str) -> str:
-    """The text without its fenced code blocks: a fence (``` or ~~~, any indentation) closes only with the
-    same character at least as long; an unterminated fence drops the rest of the file."""
+    """The text without its fenced code blocks and the line that leads into one ("Recommended starting
+    overrides:", which says nothing once the block is gone): a fence (``` or ~~~, any indentation) closes
+    only with the same character at least as long; an unterminated fence drops the rest of the file."""
     kept, fence = [], None
     for line in text.splitlines():
         opened = FENCE_OPEN.match(line)
         if fence is None:
             if opened:
                 fence = opened.group(1)
+                _drop_lead_in(kept)
             else:
                 kept.append(line)
         elif (
@@ -221,6 +223,16 @@ def _without_fences(text: str) -> str:
         ):
             fence = None
     return "\n".join(kept)
+
+
+def _drop_lead_in(kept: list[str]) -> None:
+    """Remove the last paragraph line of ``kept`` (and the blank lines after it) when it ends with a colon."""
+    last = len(kept)
+    while last and not kept[last - 1].strip():
+        last -= 1
+    line = kept[last - 1].strip() if last else ""
+    if line.endswith(":") and not line.startswith(("#", "|", "-", "*")) and not line[:1].isdigit():
+        del kept[last - 1 :]
 
 
 def _blocks(text: str) -> list[str]:

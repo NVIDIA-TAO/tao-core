@@ -14,6 +14,7 @@ from khai.core.cv.knowledge import FactKind, load_registry
 from khai.core.cv.schema.common import ParamRange
 from khai.core.cv.schema.workflow import HyperparameterSpace
 from khai.core.cv.vocab import ComponentId, ErrorCode, HpoMethod, Operation, Slot
+from khai.core.errors import ValidationError
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.errors import fail
 from khai.harness.cv.runner.engine import output_of
@@ -91,7 +92,12 @@ def knowledge_prior(plan, space, explicit):
     (``explicit``). A finding that would leave nothing to search is skipped. Returns the space and the refs of
     the findings applied, which the trial request records."""
     site_dir = plan.defaults["planner"]["knowledge"]["registry_dir"]
-    registry = load_registry(Path(site_dir) if site_dir else None)
+    try:
+        registry = load_registry(Path(site_dir) if site_dir else None)
+    except ValueError as error:
+        raise ValidationError(
+            "invalid_config", f"The site's knowledge registry is invalid: {error}", {"path": site_dir}
+        ) from None
     params, applied = dict(space.params), []
     for fact in registry.facts(FactKind.HPARAM_FINDING, model=plan.binding.model):
         path, found = fact.entry["parameter"], fact.entry.get("range")

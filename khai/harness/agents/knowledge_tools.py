@@ -15,6 +15,8 @@ that serve each model (``on_site``: empty when the model is not available here),
 decision that used them can record.
 """
 
+import asyncio
+import itertools
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -49,8 +51,9 @@ KNOWLEDGE_TOOL_RULES = """Knowledge tools (read only):
 - knowledge_search: passages from the TAO and KHAI knowledge collections (methods, Astra, dataset formats,
   workflows, model packs, findings, error codes, TAO models and formats). Use it to explain how something
   works.
-- Answer from what they return and cite each fact or passage you use by its id or citation. When a search
-  returns found: false, the answer is not in the knowledge base: say that, and never fill in from memory.
+- Answer from what they return and cite each fact or passage you use by its id or citation, only for what
+  that fact or passage states. When a search returns found: false, the answer is not in the knowledge base:
+  say that, and never fill in from memory.
 - Quote a finding's conditions (dataset, rounds, settings) with its numbers; a number without its conditions
   can mislead."""
 
@@ -95,12 +98,12 @@ class KnowledgeSearchHandler:
         knowledge: KnowledgePort | None,
         scope: AccessScope,
         collections: Sequence[str],
-        min_similarity: float | None,
+        floors: Mapping[str, float | None],
         record_request: Callable[..., Any] | None,
     ) -> None:
         self._knowledge, self._scope = knowledge, scope
         self._collections = tuple(collections)
-        self._min_similarity, self._record_request = min_similarity, record_request
+        self._floors, self._record_request = dict(floors), record_request
 
     async def __call__(
         self, arguments: Mapping[str, Any], context: ToolContext
@@ -120,16 +123,27 @@ class KnowledgeSearchHandler:
             )
         session = context.session or SessionKey(scope=self._scope, session_id=context.invocation_id)
         filters = {name: arguments.get(name) for name in ("model", "task", "stage")}
+        limit = arguments.get("limit", DEFAULT_LIMIT)
+        groups: dict[float | None, list[str]] = {}
+        for name in collections:  # one query per floor: a collection's passages are held to its own floor
+            groups.setdefault(self._floors.get(name), []).append(name)
         try:
-            query = KnowledgeQuery(
-                session=SessionKey(scope=self._scope, session_id=session.session_id),
-                text=arguments["query"],
-                collections=collections,
-                limit=arguments.get("limit", DEFAULT_LIMIT),
-                min_similarity=self._min_similarity,
-                **filters,
+            found = await asyncio.gather(
+                *(
+                    self._knowledge.retrieve(
+                        KnowledgeQuery(
+                            session=SessionKey(scope=self._scope, session_id=session.session_id),
+                            text=arguments["query"],
+                            collections=tuple(names),
+                            limit=limit,
+                            min_similarity=floor,
+                            **filters,
+                        )
+                    )
+                    for floor, names in groups.items()
+                )
             )
-            evidence = await self._knowledge.retrieve(query)
+            evidence = _interleave(found, limit)
         except KhaiError as error:
             info = error.info
             return ToolFailure(
@@ -152,6 +166,13 @@ class KnowledgeSearchHandler:
                     _LOGGER.warning("Knowledge update request not recorded: %s", error.info.code)
             return {"found": False, "message": NOT_FOUND, "searched": list(collections)}
         return {"found": True, "passages": [passage(item) for item in evidence]}
+
+
+def _interleave(ranked: Sequence[Sequence[EvidenceChunk]], limit: int) -> list[EvidenceChunk]:
+    """The passages of several ranked lists, best first by rank (the first of each list, then the second ...),
+    at most ``limit``."""
+    merged = [item for rank in itertools.zip_longest(*ranked) for item in rank if item is not None]
+    return merged[:limit]
 
 
 def passage(item: EvidenceChunk) -> dict[str, Any]:
@@ -226,7 +247,7 @@ def knowledge_search_binding(
     scope: AccessScope,
     collections: Sequence[str],
     *,
-    min_similarity: float | None,
+    floors: Mapping[str, float | None],
     record_request: Callable[..., Any] | None,
 ) -> BoundTool:
     """``knowledge_search`` over ``collections`` of ``knowledge`` (None: not configured)."""
@@ -242,7 +263,7 @@ def knowledge_search_binding(
             ),
             input_schema=SEARCH_SCHEMA,
         ),
-        handler=KnowledgeSearchHandler(knowledge, scope, collections, min_similarity, record_request),
+        handler=KnowledgeSearchHandler(knowledge, scope, collections, floors, record_request),
         effect=ToolEffect.READ_ONLY,
         max_output_bytes=MAX_OUTPUT_BYTES,
     )

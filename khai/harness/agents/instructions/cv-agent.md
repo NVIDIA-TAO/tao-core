@@ -181,5 +181,8 @@ With `instruction` `answer`, answer the question and do nothing else: no `task_d
 2. Then `knowledge_search` for how something works (methods, Astra, dataset formats, workflows, model
    packs, findings, TAO models and formats); `catalog` for what this site has.
 3. Report the answer in plain words with each fact's id or passage citation, and a finding's
-   conditions with its numbers. When neither tool has the answer, report that it is not in the
-   knowledge base; never answer from memory.
+   conditions with its numbers. A method card's "Default on this site" column is this gateway's
+   setting, generated from its configuration: give it as this site's default. Cite a passage only for
+   what it states; something you know from these instructions (which agent does what) is said
+   without a citation. When neither tool has the answer, report that it is not in the knowledge base;
+   never answer from memory.

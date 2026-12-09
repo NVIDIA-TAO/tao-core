@@ -14,7 +14,7 @@ from typing import TextIO
 from khai.core.contracts.knowledge import KnowledgeQuery
 from khai.core.contracts.knowledge_collections import CollectionKey, SnapshotKey
 from khai.core.contracts.scope import AccessScope, SessionKey
-from khai.core.errors import CapabilityError, ValidationError
+from khai.core.errors import CapabilityError, KhaiError, ValidationError
 
 from khai.apps.bootstrap.knowledge import open_knowledge
 from khai.apps.config.app import DEFAULT_WORKSPACE_ID, DUMMY_USER_ID
@@ -79,9 +79,8 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
     skillbank.add_argument(
         "--cards-out", type=Path, help="directory for the Markdown cards, one folder per collection"
     )
-    stale = commands.add_parser(
-        "stale", help="list registry facts and findings not verified within --days (exit 3 when any: for CI)"
-    )
+    stale_help = "list registry facts and findings not verified within --days (exit 3 when any: for CI)"
+    stale = commands.add_parser("stale", help=stale_help, description=stale_help)
     stale.add_argument("--days", type=int, default=180)
     stale.add_argument("--as-of", help="ISO date to count from (default: today)")
     stale.add_argument("--site", type=Path, help="CV site file: its knowledge registry layer too")
@@ -118,7 +117,7 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
     refresh.add_argument("--operation-id", required=True)
     refresh.add_argument("--expected-generation", type=int, required=True)
     refresh.add_argument("--site", type=Path, help="CV site file (for --from khai)")
-    refresh.add_argument("--questions", type=Path, help="question set YAML (default: the shipped khai set)")
+    refresh.add_argument("--questions", type=Path, help="question set YAML (default: the shipped KHAI and TAO sets)")
     refresh.add_argument("--limit", type=int, default=5)
     refresh.add_argument("--min-similarity", type=float)
     refresh.add_argument("--min-recall", type=float, default=0.0)
@@ -132,7 +131,7 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
         "evaluate",
         help="score retrieval on a question set (recall@k, MRR, no-answer accuracy) against floors",
     )
-    evaluate.add_argument("--questions", type=Path, help="question set YAML (default: the shipped khai set)")
+    evaluate.add_argument("--questions", type=Path, help="question set YAML (default: the shipped KHAI and TAO sets)")
     evaluate.add_argument("--session-id", default="knowledge-evaluation")
     evaluate.add_argument("--collection", help="only the questions of this collection, searched alone")
     evaluate.add_argument("--snapshot", help="pin this snapshot of --collection")
@@ -486,7 +485,14 @@ async def _evaluate(
         provider = SimpleNamespace(retrieve=lambda query: store.knowledge.retrieve_snapshot(query, key))
     result = await evaluate_retrieval(provider, tuple(cases), telemetry)
     recall, no_answer = result["mean_recall_at_k"], result["no_answer_accuracy"]
+    searched_collections = sorted({name for case in cases for name in case.query.collections})
     result.update(
+        # the snapshot each searched collection was read at: the named one, else its published head
+        snapshots={
+            name: arguments.snapshot
+            or (await store.collections.get_head(CollectionKey(scope=scope, collection=name))).current_snapshot
+            for name in searched_collections
+        },
         skipped=skipped,
         floors={"recall_at_k": arguments.min_recall, "no_answer_accuracy": arguments.min_no_answer},
         passed=(recall is None or recall >= arguments.min_recall)
@@ -517,7 +523,11 @@ def _stale(arguments: argparse.Namespace) -> dict:
         if arguments.site is not None:
             from khai.harness.cv.loop.session import load_site
 
-            registry = load_site(arguments.site.expanduser().resolve()).registry()
+            site = load_site(arguments.site.expanduser().resolve())
+            try:
+                registry = site.registry()
+            except ValidationError as error:  # the site's registry layer, read on first use
+                raise ValidationError("invalid_knowledge_registry", error.info.message) from None
         else:
             registry = load_registry()
     except ValueError as error:
@@ -736,10 +746,26 @@ async def _execute(
             raise ValidationError("invalid_config", "Telemetry needs its own database")
         telemetry_store = await SQLiteTelemetryStore.open(path, queue_capacity=config.queue_capacity)
         recorder = TelemetryRecorder(telemetry_store, scope, source_id=f"knowledge-cli:{uuid4()}")
+    result = None
     try:
         with observe(recorder, "knowledge.command", component="knowledge_cli", category="knowledge",
                      attributes={"operation": arguments.command}):
-            return await _execute_with_telemetry(arguments, settings, scope, environment, recorder)
+            result = await _execute_with_telemetry(arguments, settings, scope, environment, recorder)
     finally:
-        if telemetry_store is not None:
-            await telemetry_store.close()
+        # The command's own outcome wins: a published snapshot is not reported as a failure because its
+        # telemetry could not be saved, and a failed command keeps its own error.
+        closed = await _close_telemetry(telemetry_store)
+    if closed is not None:
+        result = {**result, "telemetry": closed}
+    return result
+
+
+async def _close_telemetry(store) -> str | None:
+    """Close the command's telemetry store; the reason when its events may not be saved, else None."""
+    if store is None:
+        return None
+    try:
+        await store.close()
+    except KhaiError as error:
+        return f"not saved: {error.info.code}: {error.info.message}"
+    return None

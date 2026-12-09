@@ -638,12 +638,14 @@ class ErrorCode(Name):
     # A step's Job the worker's host killed (SIGKILL, exit code 137: most often out of host memory): the plan
     # fails, and the step runs again as a new attempt once the user resumes it.
     JOB_KILLED = "job_killed"
-    # The model's licence is not among the site's allowed licences: add it to `knowledge.licences.allowed`
-    # in the site file (planner.knowledge.licences.allowed in the CV defaults), or choose another model.
+    # The model's licence is not among the site's allowed licences: the gateway's operator adds it to
+    # `knowledge.licences.allowed` in the site file (site.json in the gateway's working folder, not a /system
+    # setting; read again by the next request), or choose another model.
     LICENCE_NOT_ALLOWED = "licence_not_allowed"
-    # The site requires a known licence and the knowledge registry has none for the model: add a licences
-    # entry for it to the site's knowledge registry, set `knowledge.licences.require_known` to false in the
-    # site file, or choose another model.
+    # The site requires a known licence and the knowledge registry has none for the model: the gateway's
+    # operator adds a licences entry for it to the site's knowledge registry or sets
+    # `knowledge.licences.require_known` to false in the site file (site.json in the gateway's working
+    # folder, not a /system setting), or choose another model.
     LICENCE_UNKNOWN = "licence_unknown"
     # The workflow requires dataset roles the request (or the run) does not give: add those roles to the
     # request's data.

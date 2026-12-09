@@ -941,9 +941,24 @@ def test_evaluate_a_staged_snapshot_before_publishing_it_and_report_the_gate(tmp
     code, result, error = _knowledge_command(tmp_path, collections, *arguments)
     assert code == 0, error
     assert result["case_count"] == 2 and result["skipped"] == ["other"] and result["passed"] is True
+    assert result["snapshots"] == {"khai-methods": "g1"}  # the snapshot the report scores
     assert "sourdough" not in json.dumps(result)
     code, result, _ = _knowledge_command(tmp_path, collections, *arguments[:-4], "--min-recall", "1.1")
     assert code != 0
+
+
+def test_evaluate_names_the_published_snapshot_it_read(tmp_path):
+    collections = "khai-methods"
+    build = ("build", "--generated", "--collection", "khai-methods", "--snapshot", "g1", "--approved-by", "gen")
+    assert _knowledge_command(tmp_path, collections, *build)[0] == 0
+    publish = ("publish", "--collection", "khai-methods", "--snapshot", "g1", "--operation-id", "p1",
+               "--expected-generation", "0")
+    assert _knowledge_command(tmp_path, collections, *publish)[0] == 0
+    code, result, error = _knowledge_command(
+        tmp_path, collections, "evaluate", "--questions", str(_questions(tmp_path, QUESTIONS))
+    )
+    assert code == 0, error
+    assert result["snapshots"] == {"khai-methods": "g1"}
 
 
 def test_evaluate_refuses_a_staged_run_without_a_snapshot(tmp_path):

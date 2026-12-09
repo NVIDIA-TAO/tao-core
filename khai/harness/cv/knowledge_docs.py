@@ -48,7 +48,7 @@ def generate(defaults: Mapping[str, Any], registry: Registry) -> tuple[Knowledge
         _layout_doc(),
         *_workflow_docs(),
         *_recipe_docs(registry),
-        _error_doc(),
+        *_error_docs(),
         *_finding_docs(),
     ]
     return tuple(sorted(docs, key=lambda doc: doc.source_id))
@@ -712,21 +712,46 @@ def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
 # -----------------------------------------------------------------------------------
 
 
-def _error_doc() -> KnowledgeDoc:
-    rows = [f"| `{code.value}` | {_cell(_vocab_comment(ErrorCode, code.name))} |" for code in ErrorCode]
-    text = [
-        _front_matter(
-            title="KHAI error codes", source_url=f"{REPO_PREFIX}/vocab.py", source_revision=__version__
-        ),
-        "# KHAI error codes",
-        "",
-        "Every error a CV component raises and every issue it reports has one of these stable codes.",
-        "",
-        "| Code | Meaning |",
-        "| --- | --- |",
-        *rows,
+def _error_docs() -> list[KnowledgeDoc]:
+    """One card per error code (its meaning and fix, from the comment on ``ErrorCode``), so a search for a
+    code finds its whole meaning, and one card that lists every code."""
+    source = {"source_url": f"{REPO_PREFIX}/vocab.py", "source_revision": __version__}
+    codes = ", ".join(f"`{code.value}`" for code in ErrorCode)
+    docs = [
+        KnowledgeDoc(
+            "khai:errors",
+            "khai-errors",
+            "errors.md",
+            "\n".join(
+                [
+                    _front_matter(title="KHAI error codes", **source),
+                    "# KHAI error codes",
+                    "",
+                    "Every error a CV component raises and every issue it reports has one of these stable "
+                    "codes; each code has its own card (error:<code>) with its meaning and how to fix it.",
+                    "",
+                    codes,
+                ]
+            )
+            + "\n",
+        )
     ]
-    return KnowledgeDoc("khai:errors", "khai-errors", "errors.md", "\n".join(text) + "\n")
+    for code in ErrorCode:
+        meaning = _vocab_comment(ErrorCode, code.name)
+        text = [
+            _front_matter(title=f"error {code.value}", **source),
+            f"# Error code `{code.value}`",
+            "",
+            f"Reference: error:{code.value}.",
+            "",
+            _prose(meaning) or MISSING,
+        ]
+        docs.append(
+            KnowledgeDoc(
+                f"khai:errors/{code.value}", "khai-errors", f"errors/{code.value}.md", "\n".join(text) + "\n"
+            )
+        )
+    return docs
 
 
 def _finding_docs() -> list[KnowledgeDoc]:

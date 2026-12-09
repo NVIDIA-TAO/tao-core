@@ -65,7 +65,7 @@ def call(binding, arguments, context=None):
 def test_search_without_a_session_uses_the_configured_scope_and_the_default_limit():
     knowledge = Knowledge((chunk(),))
     binding = knowledge_search_binding(
-        knowledge, SCOPE, ("khai-methods",), min_similarity=None, record_request=None
+        knowledge, SCOPE, ("khai-methods",), floors={"khai-methods": None}, record_request=None
     )
     result = call(binding, {"query": "knn"}, ToolContext(owner="u", session=None))
     assert result["found"] is True
@@ -81,7 +81,7 @@ def test_search_awaits_an_async_record_request_with_the_filters():
         recorded.append(values)
 
     binding = knowledge_search_binding(
-        Knowledge(), SCOPE, ("khai-methods",), min_similarity=0.5, record_request=record
+        Knowledge(), SCOPE, ("khai-methods",), floors={"khai-methods": 0.5}, record_request=record
     )
     result = call(
         binding, {"query": "q" * 2000, "model": "siglip2-pas", "limit": MAX_LIMIT}, ToolContext(owner="u")
@@ -103,7 +103,7 @@ def test_a_failing_update_request_does_not_turn_not_found_into_a_crash():
         raise ProviderError("knowledge_store_unavailable", "database is locked")
 
     binding = knowledge_search_binding(
-        Knowledge(), SCOPE, ("khai-methods",), min_similarity=0.5, record_request=record
+        Knowledge(), SCOPE, ("khai-methods",), floors={"khai-methods": 0.5}, record_request=record
     )
     try:
         result = call(binding, {"query": "anything"})
@@ -119,7 +119,7 @@ def test_limit_schema_bounds():
 def test_a_full_page_of_default_sized_passages_fits_the_output_limit():
     evidence = tuple(chunk(index, "x" * 680) for index in range(MAX_LIMIT))
     binding = knowledge_search_binding(
-        Knowledge(evidence), SCOPE, ("khai-methods",), min_similarity=None, record_request=None
+        Knowledge(evidence), SCOPE, ("khai-methods",), floors={"khai-methods": None}, record_request=None
     )
     result = call(binding, {"query": "q", "limit": MAX_LIMIT})
     assert len(json.dumps(result, ensure_ascii=False).encode()) < MAX_OUTPUT_BYTES

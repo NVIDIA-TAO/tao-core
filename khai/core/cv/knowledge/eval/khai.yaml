@@ -564,42 +564,42 @@ questions:
   collections:
   - khai-errors
   expected_sources:
-  - khai:errors
+  - khai:errors/job_killed
 - id: q080
   kind: error
   question: What does licence_not_allowed mean?
   collections:
   - khai-errors
   expected_sources:
-  - khai:errors
+  - khai:errors/licence_not_allowed
 - id: q081
   kind: error
   question: What does dataset_outside_stores mean?
   collections:
   - khai-errors
   expected_sources:
-  - khai:errors
+  - khai:errors/dataset_outside_stores
 - id: q082
   kind: error
   question: What is a checksum_mismatch error?
   collections:
   - khai-errors
   expected_sources:
-  - khai:errors
+  - khai:errors/checksum_mismatch
 - id: q083
   kind: error
   question: What does deadline_passed mean for a Job?
   collections:
   - khai-errors
   expected_sources:
-  - khai:errors
+  - khai:errors/deadline_passed
 - id: q084
   kind: error
   question: What does model_source_missing mean?
   collections:
   - khai-errors
   expected_sources:
-  - khai:errors
+  - khai:errors/model_source_missing
 - id: q085
   kind: finding
   question: Which DEFT plan scored best on pas-v3.1-light?

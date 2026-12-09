@@ -1957,6 +1957,17 @@ class CvService:
             return None
         return registry_licence(self._context, self._context.host(binding_key).binding.model)
 
+    def _card_knowledge(self, teacher: str | None) -> dict[str, Any]:
+        """The model card's ``licence`` and ``knowledge``; a site registry made invalid while the plan ran is
+        recorded as the card's ``knowledge.error`` instead of failing the delivery."""
+        try:
+            return {
+                "licence": self._licence(teacher) if teacher else None,
+                "knowledge": {"registry_digest": self._context.registry().digest},
+            }
+        except ValidationError as error:
+            return {"licence": None, "knowledge": {"registry_digest": None, "error": error.info.message}}
+
     def _deliver(
         self, plan: Plan, candidate: Mapping[str, Any] | None, decision: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -1999,8 +2010,7 @@ class CvService:
             "source": candidate.get("checkpoint"),
             # the teacher's licence (its knowledge registry entry, None when the registry has none) and the
             # registry content the plan was checked against
-            "licence": self._licence(teacher) if teacher else None,
-            "knowledge": {"registry_digest": self._context.registry().digest},
+            **self._card_knowledge(teacher),
             **({"files": files} if files else {}),
             **({"mined": mined} if (mined := _mined_summary(directory, files)) else {}),
         }
