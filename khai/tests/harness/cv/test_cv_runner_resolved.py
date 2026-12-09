@@ -42,7 +42,7 @@ class Captured:
 
     def run(self, job):
         self.jobs.append(job)
-        return SimpleNamespace(document=lambda cache: {})
+        return SimpleNamespace(document=lambda cache: {}, files={})
 
 
 def sent(component_id, request, defaults, registry=None):
@@ -134,7 +134,7 @@ class ComponentJobTests(unittest.TestCase):
         client = SimpleNamespace(defaults=load(OVERRIDES), cache=None, run=None)
         jobs = []
         client.run = lambda submission, job: (
-            jobs.append(job) or SimpleNamespace(document=lambda cache: {})
+            jobs.append(job) or SimpleNamespace(document=lambda cache: {}, files={})
         )
         DatasetOperations(client, OperationScope("plan", 1, "run")).probe("/data")
         options = dict(jobs[0].payload["options"])
