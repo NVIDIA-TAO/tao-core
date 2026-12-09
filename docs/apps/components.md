@@ -92,8 +92,8 @@ Every JSON body carries `api_version` (currently 1) and the CLI rejects any othe
 The gateway imports initial settings into the working directory's `config.yaml`. The CLI operates on the
 loopback configuration REST API. Model and registry changes take effect after validation. System changes
 take effect when the gateway restarts. The current DEFT profile supplies new proposals and approved plans
-retain their selected model and endpoint. See [gateway configuration](../../README.md#gateway-configuration)
-and [model token limits](../../README.md#model-token-limits).
+retain their selected model and endpoint. See [gateway configuration](../../Knowledge.md#gateway-configuration)
+and [model token limits](../../Knowledge.md#model-token-limits).
 
 Every turn is persisted twice in the session's SQLite records: before the model call (user request, the harness-prepared transcript entry, AWAITING_MODEL invocation) and after it (reply, public event, COMPLETED invocation, in one atomic commit). Each turn is one invocation of the configured gateway agent. If a commit fails, the service looks it up with `get_commit` in case it succeeded without an acknowledgement; nothing is retried. The completed invocation keeps the model's actual outcome (including an empty reply) in its private history, and its checkpoint state records the fingerprint of Intake's definition and tool bindings (instructions, model, limits, tools, history window size, retrieval policy), the history window used (`history_window`), the content-free context report when Intake retrieved evidence (`context`: history kept, each source's status and the retrieved references, never content), plus the finish reason, token usage and the model the provider reported using, under a `chat_state_version` key (currently 2). The fingerprint does not cover the endpoint URL or output-token dialect. Tool-call replies are the exception to "keeps the model's actual outcome": only their call IDs and names are kept in checkpoint state.
 
