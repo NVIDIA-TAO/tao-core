@@ -96,7 +96,7 @@ from khai.harness.cv.documents import plain
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
 from khai.harness.cv.loop import plan_index, request_trace, run_record
-from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
+from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE, VERDICTS_DETAILED_FILE
 from khai.harness.cv.loop.records import (
     DEFAULT_OWNER,
     SECONDS_PER_HOUR,
@@ -284,9 +284,11 @@ _LOGGER = logging.getLogger(__name__)
 VALUE_TOLERANCE = 1e-6
 DECISION_KINDS = (LoopStatus.CANDIDATE_FOUND.value, LoopStatus.EXHAUSTED.value, LoopStatus.COMPLETED.value)
 GAP_REPORT = "gap_report"  # the gap report's artifact name; ``GAP_REPORT_FILE`` is its delivered file
+VERDICTS_DETAILED = "astra_verdicts_detailed"  # the VLM checks' artifact name; ``VERDICTS_DETAILED_FILE`` is its delivered file
 # the delivery folder's name of a delivered stage's artifact (``DataGearResult.artifacts``), when not its own
 DELIVERY_FILES = {
     GAP_REPORT: GAP_REPORT_FILE,
+    VERDICTS_DETAILED: VERDICTS_DETAILED_FILE,
     "mined_selection": "mined_selection.json",
     "mined_samples": "mined_samples.jsonl",
 }
@@ -1998,6 +2000,7 @@ class CvService:
             "record": str(directory / run_record.RECORD_FILE),
             "kpi_change": card["kpi_change"],
             "outcome": record["outcome"],
+            **({"vlm_checks": str(directory / files[VERDICTS_DETAILED])} if VERDICTS_DETAILED in files else {}),
         }
 
     def _made(self, plan_id: str, candidate: Mapping[str, Any]) -> dict[str, Any]:
@@ -2096,6 +2099,7 @@ class CvService:
             },
             "metrics": _measured(stages, card),
             "gap_report": _delivered_json(directory, files.get(GAP_REPORT)),
+            "vlm_checks": _delivered_jsonl(directory, files.get(VERDICTS_DETAILED)),
         }
 
     def _data_gear_methods(self, stages: list[Stage], attempt: int) -> Mapping[str, Any]:
@@ -2988,6 +2992,26 @@ def _delivered_json(directory: Path, name: str | None) -> Mapping[str, Any] | No
     except (OSError, ValueError):
         return None
     return document if isinstance(document, Mapping) else None
+
+
+def _delivered_jsonl(directory: Path, name: str | None) -> list[Mapping[str, Any]]:
+    """The JSON objects on the lines of the delivery folder's file ``name`` (its path there); none when
+    there is no such file, and a line that does not read as an object is skipped."""
+    if not name:
+        return []
+    try:
+        lines = (directory / name).read_text().splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, Mapping):
+            rows.append(row)
+    return rows
 
 
 def _measured(stages: Sequence[Stage], card: Mapping[str, Any] | None) -> dict[str, Any]:
