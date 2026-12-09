@@ -106,7 +106,7 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    ```text
    Goal: <one sentence: what the model must do, in the user's words>
    Workflow: <"improve to the KPI (DEFT)", or the steps the user asked for, each yes or no: score the model first, analyse where it fails, train on the training set, score the trained model, keep it only if better, mine the pool near the failures (with the failure kinds when named); with the epochs when given>
-   Model: <the CV teacher to train or analyse, or the vision task the user named, or "default">
+   Model: <the CV teacher to train or analyse, or the vision task the user named, or "default">; with the checkpoint file to start from (its absolute path) when the user names one
    Data: <one location, or "<role>: <location>" for each role the user gave; name a role only when the user named it ("the proxy set at X"): a folder the user calls the data is one location>
    KPI: <metric> <target>, or "<metric>, no target" / "none" when the user gave no target
    DEFT loops: <number, or "none" when the plan is not DEFT>
@@ -182,6 +182,9 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    - the CV methods (the gap analysis and the mining method, and whether each is the user's, the
      model's own or khai's default). For Astra, report the configured `model` and `base_url`
      from `vlm`. The operator controls that DEFT profile for the whole loop;
+   - the checkpoint file the plan starts from and its sha256 (`summary.start_checkpoint`), when the
+     user named one: the plan evaluates, analyses or trains that file, not the model's catalog
+     checkpoint;
    - the model preset the plan uses (`model_preset`), with what it sets;
    - the model's settings the proposal lists (`model_config`, such as its augmentation, batch size
      and learning rates), each with its value;
@@ -222,6 +225,8 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
      takes them from `/model`), show the new proposal with its VLM and ask again. A proposal from
      `plan_proposal` whose `summary.warnings` has `deft_profile_changed` is the same, and so is a user
      who says they changed the DEFT VLM: propose again before asking for approval.
+   - `checkpoint_changed`: the checkpoint file the user named changed since the proposal (another
+     sha256): tell the user, propose again with the same request, show the new proposal and ask again.
    - `gpu_type_unavailable`, `gpu_devices_unavailable` or `no_gpu_worker`: the worker with the
      proposal's GPU left the gateway
      since the proposal: tell the user, list the GPU types registered now (step 3) and ask which to

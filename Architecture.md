@@ -139,6 +139,18 @@ resume, so the user fixes what the error names and asks for a new plan. A KPI ta
   request_trace.json        the confirmed TaskSpec and the chat requests and intent it came from
 ```
 
+A plan starts from the model's catalog checkpoint unless you name your own file to start from
+("... starting from `<KHAI_WORK_DIR>/state/work/<plan id>/delivery/siglip2-pas.model`"), which the
+request carries as `model.checkpoint`. A gap analysis only plan then evaluates and analyzes that
+model, for example the one an earlier training plan delivered. The file must be on the gateway's
+machine (an absolute path or a `file:///` URI; a URI such as `hf://` is refused with
+`not_implemented`), and the request must name one model. The proposal shows the file and its sha256
+(`start_checkpoint`), which pins it: approval is refused (`checkpoint_changed`) when the file changed
+since the proposal, and the run reads exactly those bytes or fails its checks. Name the
+delivered model file, not `training/resume.ckpt` (the trainer's resume state), and keep the preset
+and model settings it was trained with: KHAI does not check that they match. Only the plan's first
+teacher starts from it.
+
 Every run record gives the KPI on the tuning set at the start checkpoint (the baseline) and for the
 delivered model, with the absolute and relative change between them (0.70 to 0.77 is +0.07, +10%); the
 model card repeats them as `kpi_change`. A plan that trains nothing has no candidate, so it gives no
