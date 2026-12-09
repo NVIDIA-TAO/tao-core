@@ -192,6 +192,15 @@ class KilledJobTests(unittest.TestCase):
         self.assertIn("its host killed it", error.info.message)
         self.assertIn("resume the plan", error.info.details["remediation"])
 
+    def test_a_job_its_worker_stopped_fails_its_step_with_its_code_and_is_not_retried_by_itself(self):
+        """The worker stopped it when its accounting database failed: the plan fails and resumes by itself."""
+        request = {"plan_id": "plan-a", "project_id": "r1.run", "idempotency_key": "a" * 64}
+        code = "worker_accounting_unavailable"
+        status = JobStatus(JobState.FAILED, f"{code}: the worker stopped it", 0.0, code)
+        error = OperationClient.__new__(OperationClient)._failed(request, status)
+        self.assertEqual((error.info.code, error.info.retryable), (code, False))
+        self.assertIn("resumes by itself", error.info.details["remediation"])
+
 
 if __name__ == "__main__":
     unittest.main()

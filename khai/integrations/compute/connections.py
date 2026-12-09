@@ -81,6 +81,7 @@ _MAX_PENDING_REQUESTS = 64
 # the worker for good.
 _BUSY_ABANDONED_SECONDS = 300.0
 _SLOW_COMMAND_SECONDS = 10.0  # a worker logs each host command that took longer
+_HOST_SLOW_CALL_SECONDS = 5.0  # the gateway logs each worker command that took longer
 _MAX_PENDING_OBJECT_URLS = 16
 _MAX_PENDING_CREDENTIALS = 16
 _MAX_PENDING_CONTACTS = 64
@@ -912,6 +913,29 @@ class HostWorkerListener:
         return reply
 
     async def _call(self, worker_id: str, request: WorkerRequest) -> WorkerReply:
+        # Log each worker command that took long or failed, as the gateway saw it.
+        started = time.monotonic()
+        outcome = "cancelled"
+        try:
+            reply = await self._call_once(worker_id, request)
+            outcome = f"failed ({reply.error.code})" if reply.error is not None else "answered"
+            return reply
+        except KhaiError as error:
+            outcome = f"raised {error.code}"
+            raise
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed > _HOST_SLOW_CALL_SECONDS or outcome not in ("answered", "cancelled"):
+                _LOGGER.warning(
+                    "Worker %s command %r (%s) %s after %.1f s",
+                    worker_id,
+                    request.request_id,
+                    request.action.value,
+                    outcome,
+                    elapsed,
+                )
+
+    async def _call_once(self, worker_id: str, request: WorkerRequest) -> WorkerReply:
         message = rpc_request("worker." + request.action.value, request.to_dict(), request.request_id)
         try:
             encode_message(message)

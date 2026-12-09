@@ -52,6 +52,11 @@ plan resumes by itself: ``queue`` lists it under ``resuming`` with its ``resume_
 failed until the user resumes it (which starts the count again). Meanwhile the user can resume it
 at once, or stop it (``stop``: the automatic resume is cancelled and the plan is ``stopped``).
 
+A step whose Job its worker stopped because the worker's accounting database was unavailable (a step
+failed with ``worker_accounting_unavailable``: most often a disk stall; the worker restarts) fails the
+plan the same way and it resumes by itself too, ``ServicePorts.worker_stopped_resume_seconds`` after it
+failed, counted against the same ``max_auto_resumes``; the resume checks the worker again first.
+
 One plan executor drives a started plan at a time: ``start`` and ``status`` with ``lease`` take or renew
 its lease (``LEASE_SECONDS``), and a plan leased to another executor is refused with
 ``plan_leased``.
@@ -235,6 +240,21 @@ REPORT_TEXTS = {
         " (automatic resume {number} of {most}) and continues where it stopped. Until then the user"
         " can resume it at once, or stop it."
     ),
+    # The end of a plan whose Job its worker stopped when its accounting database failed: it resumes by
+    # itself.
+    "worker_stopped": (
+        "Plan {plan_id} has failed for now: its worker stopped its Jobs because the worker's accounting"
+        " database was unavailable (most often the disk stalled), and the worker restarts. Nothing runs"
+        " until the plan resumes by itself at {resume_at} (automatic resume {number} of {most}), checks"
+        " its worker again and continues where it stopped. Until then the user can resume it at once,"
+        " or stop it."
+    ),
+    "worker_stopped_final": (
+        "Plan {plan_id} has failed: its worker stopped its Jobs again because the worker's accounting"
+        " database was unavailable, after {most} automatic resumes, so the plan stopped and nothing"
+        " more runs. Once the worker's disk keeps up (see the worker's log: System health), the user"
+        " can resume the plan, which continues where it stopped."
+    ),
     # The same end once the automatic resumes are used up.
     "rate_limited_final": (
         "Plan {plan_id} has failed: the VLM endpoint of its gap analysis still rate-limited it"
@@ -248,8 +268,13 @@ PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value  # a step's error cod
 RATE_LIMITED = ErrorCode.VLM_RATE_LIMITED.value
 # A step's error code that fails its plan until the user resumes it: its Job's host killed it (out of memory).
 JOB_KILLED = ErrorCode.JOB_KILLED.value
-RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED)  # the failed steps resume_plan runs again
+# A step's error code that fails its plan until the plan scheduler resumes it by itself: its worker stopped
+# its Job when the worker's accounting database was unavailable.
+WORKER_STOPPED = ErrorCode.WORKER_ACCOUNTING_UNAVAILABLE.value
+# the failed steps resume_plan runs again
+RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED, WORKER_STOPPED)
 RATE_LIMIT_RESUME_SECONDS = 600.0
+WORKER_STOPPED_RESUME_SECONDS = 300.0
 MAX_AUTO_RESUMES = 3
 # How long a plan may wait for the plan supervisor's decision after a stage ended before the user is
 # told (once per stage).
@@ -428,6 +453,9 @@ class ServicePorts:
     # A plan its rate-limited gap analysis failed resumes by itself this long after it failed, at
     # most ``max_auto_resumes`` times in a row (a resume by the user starts the count again).
     rate_limit_resume_seconds: float = RATE_LIMIT_RESUME_SECONDS
+    # A plan whose Job its worker stopped (its accounting database was unavailable) resumes by itself this
+    # long after it failed, counted against the same ``max_auto_resumes``.
+    worker_stopped_resume_seconds: float = WORKER_STOPPED_RESUME_SECONDS
     max_auto_resumes: int = MAX_AUTO_RESUMES
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
     # What a diagnosis reads: the gateway's log folder, the gear sessions' records folder and the Job
@@ -1653,7 +1681,8 @@ class CvService:
             return False
         steps = self._store.steps(stages[-1])
         return all(
-            found(steps) is None for found in (_preflight_failure, _killed_failure, _rate_limited_failure)
+            found(steps) is None
+            for found in (_preflight_failure, _killed_failure, _rate_limited_failure, _worker_stopped_failure)
         )
 
     def _failed_report(self, plan: Plan) -> dict[str, Any]:
@@ -1667,13 +1696,17 @@ class CvService:
             return self._report(plan, "ended", text="killed")
         if self._step_failed(plan):
             return self._report(plan, "ended", text="step_failed")
-        if not stages or _rate_limited_failure(self._store.steps(stages[-1])) is None:
+        if stages and _worker_stopped_failure(self._store.steps(stages[-1])) is not None:
+            text = "worker_stopped"
+        elif stages and _rate_limited_failure(self._store.steps(stages[-1])) is not None:
+            text = "rate_limited"
+        else:
             return self._report(plan, "ended", text="failed")
         if plan.auto_resume_at is None:
-            return self._report(plan, "ended", text="rate_limited_final", most=most)
+            return self._report(plan, "ended", text=f"{text}_final", most=most)
         resume_at = _timestamp(plan.auto_resume_at)
         number = plan.auto_resumes + 1
-        return self._report(plan, "ended", text="rate_limited", resume_at=resume_at, number=number, most=most)
+        return self._report(plan, "ended", text=text, resume_at=resume_at, number=number, most=most)
 
     def _unreported_stages(self, plan: Plan) -> list[dict[str, Any]]:
         """The running plan's ended stages the user was not told about (``progress``), and its
@@ -2185,6 +2218,7 @@ class CvService:
             self._change_runtime_config(stage, runtime_config)
         rate_limited = _rate_limited_failure(self._store.steps(stage)) is not None
         killed = _killed_failure(self._store.steps(stage)) is not None
+        worker_stopped = _worker_stopped_failure(self._store.steps(stage)) is not None
         for step in self._store.steps(stage):
             if step.status is StepStatus.FAILED and (
                 step.error_code in RESUMABLE_CODES or killed_job(step.error_code, step.error)
@@ -2204,11 +2238,14 @@ class CvService:
             )
         )
         failed_for = now - (stage.ended_at if stage.ended_at is not None else now)
-        what = (
-            "runs its rate-limited gap analysis again"
-            if rate_limited
-            else "runs its killed step again" if killed else "checks its worker again"
-        )
+        if rate_limited:
+            what = "runs its rate-limited gap analysis again"
+        elif killed:
+            what = "runs its killed step again"
+        elif worker_stopped:
+            what = "checks its worker again and runs the step it stopped again"
+        else:
+            what = "checks its worker again"
         by = f"by itself ({plan.auto_resumes + 1} of {self._ports.max_auto_resumes})" if automatic else ""
         reason = f"resumed{' ' + by if by else ''}: attempt {stage.attempt} {stage.gear.value} gear {what}"
         if runtime_config:
@@ -2236,6 +2273,7 @@ class CvService:
             failed_for_s=round(failed_for, 1),
             automatic=automatic,
             rate_limited=rate_limited,
+            worker_stopped=worker_stopped,
             auto_resumes=plan.auto_resumes,
             runtime_config=dict(runtime_config) if runtime_config else None,
         )
@@ -2309,7 +2347,9 @@ class CvService:
         host killed a step's Job (``failed`` with the step's error as its reason: no teacher is counted
         as tried, and the user resumes it once the host has the memory) or its gap analysis was
         rate-limited (``failed`` with the step's error as its reason, and an automatic resume
-        ``rate_limit_resume_seconds`` later while ``max_auto_resumes`` allows). A failed stage of a
+        ``rate_limit_resume_seconds`` later while ``max_auto_resumes`` allows) or its worker stopped a
+        step's Job when its accounting database failed (the same, ``worker_stopped_resume_seconds``
+        later). A failed stage of a
         plan that judges no candidate fails the plan, its failed steps' errors as its reason: such a
         plan has no other teacher to try, and ``completed`` would claim its steps ran."""
         attempt = self._attempt(plan.plan_id, stage.attempt)
@@ -2320,6 +2360,7 @@ class CvService:
         preflight = _preflight_failure(self._store.steps(stage))
         killed = _killed_failure(self._store.steps(stage))
         rate_limited = _rate_limited_failure(self._store.steps(stage))
+        worker_stopped = _worker_stopped_failure(self._store.steps(stage))
         failed_unjudged = stage.status is StageStatus.FAILED and self._judges_nothing(plan)
         now = self._ports.clock()
         with self._store.transaction():
@@ -2330,16 +2371,20 @@ class CvService:
                 self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=preflight))
             elif killed is not None:
                 self._store.update_plan(replace(plan, status=LoopStatus.FAILED, reason=killed))
-            elif rate_limited is not None:
+            elif worker_stopped is not None or rate_limited is not None:
                 resumes = plan.auto_resumes < self._ports.max_auto_resumes
-                resume_at = now + self._ports.rate_limit_resume_seconds if resumes else None
-                failed = LoopStatus.FAILED
-                self._store.update_plan(
-                    replace(plan, status=failed, reason=rate_limited, auto_resume_at=resume_at)
+                delay = (
+                    self._ports.worker_stopped_resume_seconds
+                    if worker_stopped is not None
+                    else self._ports.rate_limit_resume_seconds
                 )
+                resume_at = now + delay if resumes else None
+                failed = LoopStatus.FAILED
+                reason = worker_stopped if worker_stopped is not None else rate_limited
+                self._store.update_plan(replace(plan, status=failed, reason=reason, auto_resume_at=resume_at))
                 log_event(
                     _LOGGER,
-                    "plan.rate_limited",
+                    "plan.worker_stopped" if worker_stopped is not None else "plan.rate_limited",
                     level=logging.WARNING,
                     plan_id=plan.plan_id,
                     attempt=stage.attempt,
@@ -3029,6 +3074,15 @@ def _settings(config: Mapping[str, Any], prefix: str = "") -> list[tuple[str, An
         path = f"{prefix}{key}"
         found.extend(_settings(value, f"{path}.") if isinstance(value, Mapping) else [(path, value)])
     return found
+
+
+def _worker_stopped_failure(steps: list[StepRecord]) -> str | None:
+    """The error of a step failed with ``worker_accounting_unavailable`` (its worker stopped its Job when
+    the worker's accounting database was unavailable), or None."""
+    for step in steps:
+        if step.status is StepStatus.FAILED and step.error_code == WORKER_STOPPED:
+            return step.error or "its worker stopped it: the worker's accounting database was unavailable"
+    return None
 
 
 def _killed_failure(steps: list[StepRecord]) -> str | None:

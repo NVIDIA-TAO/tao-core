@@ -14,8 +14,9 @@ Projects, Runs, Jobs, checkpoints, knowledge or artifacts.
 | `KHAI_TELEMETRY_QUEUE_CAPACITY` | `10000` | Bound on queued events; pressure/failures are exposed as incomplete collection. |
 
 Resource monitoring runs on ExecutionWorkers only, while at least one Project is active. The
-gateway performs no periodic resource sampling. Workers use `worker.json`
-`telemetry_sample_seconds` (default `5.0`, minimum `1`) to poll counters internally. CPU/RAM
+gateway performs no periodic resource sampling (its system health check only writes log lines; see
+[compute](../integrations/compute.md#system-health-and-disk-stall-diagnostics)). Workers use `worker.json`
+`telemetry_sample_seconds` (default `300.0`, five minutes; minimum `1`) to poll counters internally. CPU/RAM
 sampling uses the Python standard library and operating-system interfaces; telemetry
 adds no third-party Python dependencies. GPU sampling uses an installed `nvidia-smi` with a bounded
 timeout. No monitoring or database server is required. Missing measurements produce

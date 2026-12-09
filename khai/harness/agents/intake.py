@@ -60,6 +60,12 @@ def intake_tool_rules() -> str:
     return f"{DELEGATE_RULES}\n\n{FEEDBACK_DELEGATE_RULES}\n\n{khai_cv_instructions(INTAKE_ROLE)}"
 
 
+# Intake's reasoning effort (the CLI's /effort): ``high`` leaves the server's default (a thinking model
+# such as Qwen3 on vLLM reasons before it answers); ``low`` asks it to answer without reasoning first
+# (``AgentModelConfig.thinking`` False), for faster turns. The other agents always keep the default.
+EFFORTS = ("high", "low")
+DEFAULT_EFFORT = "high"
+
 PLANS_UNAVAILABLE_RULE = (
     "Plans are not available yet. Never state or invent the status, progress or history of any plan "
     "or run; if asked, say that plan features are not available yet."
@@ -73,11 +79,14 @@ def intake_definition(
     history_messages: int,
     settings: KhaiCvToolSettings | None = None,
     retrieval: RetrievalPolicy | None = None,
+    effort: str = DEFAULT_EFFORT,
 ) -> AgentDefinition:
     """Intake as the gateway agent. With the khai.cv settings: ``INTAKE_BASE_PROMPT``, its agent
     instructions and its tools' rules, and the ``cv_agent`` and ``feedback_agent`` tools plus the
     Intake-role khai.cv tools. Without them: ``INTAKE_BASE_PROMPT`` and ``PLANS_UNAVAILABLE_RULE``,
-    and no tools."""
+    and no tools. ``effort`` (``EFFORTS``): ``low`` turns the model's thinking off for Intake."""
+    if effort not in EFFORTS:
+        raise ValueError(f"Intake effort must be one of {', '.join(EFFORTS)}")
     if settings is None:
         instructions, tools, targets = f"{INTAKE_BASE_PROMPT}\n\n{PLANS_UNAVAILABLE_RULE}", (), ()
     else:
@@ -89,9 +98,9 @@ def intake_definition(
         task_name=CHAT_TASK_NAME,
         instructions=instructions,
         instruction_role=Role.SYSTEM,
-        # Intake answers without thinking first, for fast chat turns; the CV, Feedback and plan agents
-        # keep the server's default (thinking on for a thinking model).
-        model=replace(model, thinking=False),
+        # high keeps the server's default (thinking on for a thinking model): without thinking, Qwen once
+        # answered an approval without calling plan_approve and said the plan was queued.
+        model=model if effort == "high" else replace(model, thinking=False),
         limits=limits,
         allowed_tools=tools,
         handoff_targets=targets,

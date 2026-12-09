@@ -72,6 +72,8 @@ def _envelope(
 
 
 def _sse(event: ChatEvent) -> str:
+    if event.name == "keepalive":
+        return ": keepalive\n\n"
     return f"event: {event.name}\ndata: {json.dumps(event.data)}\n\n"
 
 
@@ -84,6 +86,8 @@ def _smoke_sse(event: "SmokeEvent") -> str:
 
 
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+# A chat stream silent this long gets a keepalive comment; well under the CLI's read timeout (600 s).
+CHAT_KEEPALIVE_SECONDS = 15.0
 _SSE_RESPONSES = {
     200: {"description": "Server-sent events", "content": {"text/event-stream": {"schema": {"type": "string"}}}}
 }
@@ -112,6 +116,7 @@ def create_app(
     telemetry: Any = None,
     telemetry_scope: Any = None,
     configuration: Any = None,
+    health: Any = None,
 ) -> "FastAPI":
     """Build the gateway app; fastapi is imported here so importing this module stays cheap.
 
@@ -120,7 +125,8 @@ def create_app(
     workers on request; an active run is cancelled when the app stops, before the listener closes.
     ``storage_endpoints`` holds the S3 credentials users manage through ``/v1/storage/endpoints``.
     ``cv_compute`` (the gear sessions' compute backend) runs its calls on the app's event loop from
-    when the app starts, before the plans start.
+    when the app starts, before the plans start. ``health`` (the gateway's ``SystemHealth``) checks
+    the machine from when the app starts until it stops.
     """
     from fastapi import Body, FastAPI, Query, Request
     from fastapi.exceptions import RequestValidationError
@@ -169,6 +175,9 @@ def create_app(
                 if current:
                     await current.close()
             cleanup.push_async_callback(close_chat)
+            if health is not None:
+                await health.start()
+                cleanup.push_async_callback(health.close)
             if worker_listener is not None:
                 await worker_listener.start()
                 cleanup.push_async_callback(worker_listener.close)
@@ -258,18 +267,20 @@ def create_app(
 
         @app.put("/v1/config/{group}")
         async def update_configuration(
-            group: Literal["khai", "deft", "hugging_face", "ngc_api", "system"],
+            group: Literal["khai", "deft", "hugging_face", "ngc_api", "system", "effort"],
             body: dict = Body(
                 ...,
                 description=(
                     "Model profiles require base_url, model and api_key (which may be empty). "
                     "Registry profiles take api_key. An empty string clears the credential. "
-                    "System updates take one or more editable systemconfig fields from GET /v1/config."
+                    "System updates take one or more editable systemconfig fields from GET /v1/config. "
+                    "Effort takes effort: high (Intake reasons first, the default) or low (it answers at once)."
                 ),
                 openapi_examples={
                     "model": {"value": {"base_url": "http://localhost:8000/v1", "model": "my-model", "api_key": ""}},
                     "registry": {"value": {"api_key": ""}},
                     "system": {"value": {"KHAI_GATEWAY_PORT": 8650}},
+                    "effort": {"value": {"effort": "low"}},
                 },
             ),
         ) -> dict:
@@ -312,7 +323,9 @@ def create_app(
         handle = await require_chat().start_turn(session_id, body.text)
 
         async def events() -> AsyncIterator[str]:
-            async for event in handle.events():
+            # A turn can think for minutes (the CV agent drafting a plan); keepalives keep the client's
+            # read timeout from taking the silence for a dead gateway.
+            async for event in handle.events(keepalive_seconds=CHAT_KEEPALIVE_SECONDS):
                 yield _sse(event)
 
         return StreamingResponse(

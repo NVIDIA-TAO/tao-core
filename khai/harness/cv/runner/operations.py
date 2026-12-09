@@ -83,6 +83,8 @@ JOB_ID_DIGITS = 32  # hex digits of the key that name a Job
 JOB_LOST = "job_execution_uncertain"  # a restarted worker's Job whose execution outcome is unknown
 RETRYABLE_JOB_CODES = frozenset({JOB_LOST})
 JOB_KILLED = ErrorCode.JOB_KILLED.value  # a Job its host killed (out of memory): the plan fails, resumable
+# A Job its worker stopped when its accounting database was unavailable: the plan fails and resumes by itself.
+WORKER_STOPPED = ErrorCode.WORKER_ACCOUNTING_UNAVAILABLE.value
 KILLED_EXIT = 128 + signal.SIGKILL  # the exit code of a process killed by SIGKILL (the kernel's OOM killer)
 
 # A failed Job's error ends with the last lines of its output (its traceback), bounded.
@@ -582,6 +584,15 @@ class OperationClient:
                     message=f"Job {job_id(request)} {status.state.value}: {status.error}",
                     category=ErrorCategory.PROVIDER,
                     details={"remediation": "Free memory on the worker's host, then resume the plan"},
+                )
+            )
+        if status.error_code == WORKER_STOPPED:  # not its work's failure: the step runs again on resume
+            return OperationFailed(
+                ErrorInfo(
+                    code=WORKER_STOPPED,
+                    message=f"Job {job_id(request)} {status.state.value}: {status.error}",
+                    category=ErrorCategory.PROVIDER,
+                    details={"remediation": "The plan resumes by itself once the worker is back"},
                 )
             )
         result = self.compute.outputs(request) / RESULT_FILE

@@ -1,11 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Worker activity-window aggregates with one durable, retryable summary.
+"""Worker activity-window aggregates with one durable, retryable summary, and the system health check.
 
 Samples stay in bounded in-memory histograms and an atomic local checkpoint, never
 in the telemetry database. Host/device values include other workloads and are not
 exclusive Project consumption. Recovery preserves aggregates and marks a gap.
+
+``SystemHealth`` checks the machine every ``HEALTH_INTERVAL_SECONDS`` (five minutes): it writes and
+fsyncs one 4 KiB file (``.io-probe-<name>``) in its folder, reads kernel pressure, memory, pending
+writes and the disk, and logs a snapshot only when something is abnormal (a slow or stuck write, low
+RAM, an IO, memory or CPU stall, pending writes near the kernel's limit, a nearly full disk), and
+otherwise once every ``HEALTH_PRINT_EVERY`` checks. The worker's ``ResourceMonitoring`` runs it on each
+of its samples, all the time; the gateway runs its own (``start``).
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -27,6 +35,7 @@ from uuid import uuid4
 
 from khai.core.contracts.telemetry import TelemetryEvent, normalize_timestamp, utc_now
 from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.telemetry import resources as system
 from khai.integrations.telemetry.resources import ResourceSample, ResourceSampler
 
 _LOG = logging.getLogger(__name__)
@@ -36,6 +45,23 @@ _MAX_PENDING = 32
 _MAX_ACTIVE = 4096
 _IO_TIMEOUT = 2
 _PROBE_TIMEOUT = 3
+# How often the worker samples its resources and checks the system's health.
+RESOURCE_INTERVAL_SECONDS = 300.0
+HEALTH_INTERVAL_SECONDS = 300.0
+HEALTH_PRINT_EVERY = 3  # a healthy system is logged once every this many checks (15 minutes)
+_HEALTH_PROBE_BYTES = b"\0" * 4096
+_HEALTH_SLOW_SECONDS = 1.0  # a 4 KiB write+fsync slower than this is abnormal
+_HEALTH_WAIT_SECONDS = 10.0  # how long a check waits for its write+fsync, or for reading the system
+_HEALTH_SNAPSHOT_SECONDS = 30.0
+_LOW_RAM_SHARE = 0.10  # less available RAM than this share of the total is abnormal
+_LOW_DISK_SHARE = 0.05  # less free space than this share of the folder's filesystem is abnormal
+_DIRTY_SHARE = 0.80  # pending writes above this share of the kernel's limit are abnormal
+# Kernel pressure (percent of the last minute) above which a resource is stalled.
+_STALLS = {
+    "io.full": ("IO stall", 20.0),
+    "memory.full": ("memory stall", 10.0),
+    "cpu.some": ("CPU stall", 80.0),
+}
 
 
 def _daemon_call(function: Callable[..., Any], *args: Any) -> asyncio.Future[Any]:
@@ -233,10 +259,11 @@ class ResourceMonitoring:
         *,
         disk_path: Path,
         state_dir: Path,
-        interval_seconds: float = 5,
+        interval_seconds: float = RESOURCE_INTERVAL_SECONDS,
         sampler: ResourceSampler | None = None,
         disk_usage: Callable[..., Any] = shutil.disk_usage,
         clock: Callable[[], str] = utc_now,
+        health: SystemHealth | None = None,
     ) -> None:
         if isinstance(interval_seconds, bool) or not isfinite(interval_seconds) or interval_seconds < 1:
             raise ValueError("Resource interval must be finite and at least one second")
@@ -266,11 +293,21 @@ class ResourceMonitoring:
         self._write_future: asyncio.Future[Any] | None = None
         self._retry_stop = asyncio.Event()
         self._retry_task: asyncio.Task[None] | None = None
+        # With a health check the loop runs from ``start`` to ``close``, a window or not.
+        self._health = health
+        self._checking_health = False
+        self._last_sample: ResourceSample | None = None
 
     def _warn(self, reason: str) -> None:
         if reason not in self._warned:
             self._warned.add(reason)
             _LOG.warning("Resource monitoring incomplete; reason=%s", reason)
+
+    async def start(self) -> None:
+        """Run the health check from now until ``close``, with or without an activity window (without
+        a health check, the loop only runs while a window does)."""
+        if self._health is not None and not self._closed:
+            self._start_loop()
 
     async def project_started(self, project_id: str) -> None:
         """Await an idle baseline before the first Project can create side effects."""
@@ -309,7 +346,8 @@ class ResourceMonitoring:
                     return True
                 await self._capture(final=True)
                 event = self._summary()
-                self._stop.set()
+                if self._health is None:
+                    self._stop.set()
                 if len(self._pending) >= _MAX_PENDING:
                     self._warn("summary_outbox_full")
                     # Keep the previous outbox intact; lost windows are explicit in health logs.
@@ -355,8 +393,16 @@ class ResourceMonitoring:
         self._stop.set()
         self._retry_stop.set()
         if self._task is not None:
-            await self._task
+            if self._checking_health:
+                self._task.cancel()  # a stalled disk must not hold up the worker's shutdown
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                if not self._task.cancelled():
+                    raise
             self._task = None
+        if self._health is not None:
+            await self._health.close()
         if self._retry_task is not None:
             await self._retry_task
             self._retry_task = None
@@ -389,21 +435,47 @@ class ResourceMonitoring:
 
     async def _loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
-            try:
-                await asyncio.wait_for(stop.wait(), self._interval)
-                return
-            except TimeoutError:
-                pass
-            async with self._lock:
-                if stop.is_set() or self._closed or self._window is None or not self._window.active:
-                    return
+            if self._health is None or self._health.checks:  # the first health check runs at once
                 try:
-                    await self._capture()
-                    await self._save()
-                    await self._deliver_pending()
-                except Exception:
-                    self._window.problem("resource_monitoring_failed")
-                    self._warn("resource_monitoring_failed")
+                    await asyncio.wait_for(stop.wait(), self._interval)
+                    return
+                except TimeoutError:
+                    pass
+            sample = None
+            async with self._lock:
+                if stop.is_set() or self._closed:
+                    return
+                if self._window is not None and self._window.active:
+                    try:
+                        await self._capture()
+                        sample = self._last_sample
+                        await self._save()
+                        await self._deliver_pending()
+                    except Exception:
+                        self._window.problem("resource_monitoring_failed")
+                        self._warn("resource_monitoring_failed")
+                elif self._health is None:
+                    return
+            if self._health is None:
+                continue
+            self._checking_health = True
+            try:
+                if sample is None:
+                    sample = await self._idle_sample()
+                await self._health.check(sample)
+            except Exception:
+                self._warn("system_health_failed")
+            finally:
+                self._checking_health = False
+
+    async def _idle_sample(self) -> ResourceSample | None:
+        """A sample for the health check outside a window; it counts toward no summary."""
+        try:
+            observation = _daemon_call(self._observation)
+            sample, _, _ = await asyncio.wait_for(asyncio.shield(observation), _PROBE_TIMEOUT)
+        except Exception:
+            return None
+        return sample
 
     def _observation(self) -> tuple[ResourceSample, Any, int | None]:
         sample = self._sampler.sample()
@@ -418,6 +490,7 @@ class ResourceMonitoring:
         window = self._window
         assert window is not None
         window.samples += 1
+        self._last_sample = None
         try:
             if self._probe_task is not None:
                 if not self._probe_task.done():
@@ -431,6 +504,7 @@ class ResourceMonitoring:
             self._probe_task = _daemon_call(self._observation)
             sample, disk, device = await asyncio.wait_for(asyncio.shield(self._probe_task), _PROBE_TIMEOUT)
             self._probe_task = None
+            self._last_sample = sample
         except asyncio.CancelledError:
             window.failed_samples += 1
             window.problem("monitoring_interrupted")
@@ -687,6 +761,15 @@ class ResourceMonitoring:
             if self._window is not None:
                 self._window.problem("resource_checkpoint_unavailable")
             self._warn("resource_checkpoint_unavailable")
+            # Why the checkpoint write failed, and the disk's state then (at most every 30 s).
+            _LOG.warning("Resource checkpoint write to %s failed: %r", self._state_path, error)
+            snapshot = _daemon_call(
+                system.log_snapshot, "resource checkpoint write failed", self._state_path.parent
+            )
+            try:
+                await asyncio.wait_for(asyncio.shield(snapshot), _HEALTH_SNAPSHOT_SECONDS)
+            except Exception:
+                pass
 
     def _write_state(self, payload: bytes, generation: int) -> None:
         with self._io_lock:
@@ -705,3 +788,211 @@ class ResourceMonitoring:
                 self._written_generation = generation
             finally:
                 Path(temporary).unlink(missing_ok=True)
+
+
+class SystemHealth:
+    """Check the machine's health every ``interval_seconds`` and log it (see the module docstring).
+
+    ``directory`` is the process's working folder: each ``check`` writes and fsyncs a 4 KiB file there
+    (``.io-probe-<name>``, overwritten in place, never grown; removed by ``close``), and the snapshot
+    describes its disk. ``databases`` are the folders whose SQLite files (and who holds their locks)
+    the snapshot lists. An abnormal check logs a WARNING with the reasons and a snapshot with every
+    Python thread's stack; a normal one logs at INFO, the first and then every ``print_every``-th. A
+    write+fsync not finished after ``wait_seconds`` is a stall: the next checks report it as stuck,
+    without starting another, until it finishes. ``check`` never raises for what it cannot read.
+    """
+
+    def __init__(
+        self,
+        directory: Path,
+        name: str,
+        *,
+        databases: Iterable[Path] = (),
+        interval_seconds: float = HEALTH_INTERVAL_SECONDS,
+        print_every: int = HEALTH_PRINT_EVERY,
+        slow_seconds: float = _HEALTH_SLOW_SECONDS,
+        wait_seconds: float = _HEALTH_WAIT_SECONDS,
+    ) -> None:
+        if not isfinite(interval_seconds) or interval_seconds <= 0 or print_every < 1:
+            raise ValueError("Health check interval and print cadence must be positive")
+        self.directory = Path(directory)
+        self.name = name
+        self.path = self.directory / f".io-probe-{name}"
+        self.databases = tuple(Path(folder) for folder in databases)
+        self.checks = 0
+        self._interval = interval_seconds
+        self._print_every = print_every
+        self._slow = slow_seconds
+        self._wait = wait_seconds
+        self._write: asyncio.Future[Any] | None = None
+        self._write_started = 0.0
+        self._disk: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._stop: asyncio.Event | None = None
+
+    async def start(self) -> None:
+        """Check now and then every ``interval_seconds`` until ``close`` (for a process without a
+        ``ResourceMonitoring`` to run the checks: the gateway)."""
+        if self._task is None:
+            self._stop = asyncio.Event()
+            self._task = asyncio.create_task(self._run(self._stop), name=f"khai-system-health-{self.name}")
+
+    async def close(self) -> None:
+        """Stop checking and remove the probe file (left alone while a write to it is stuck)."""
+        if self._task is not None:
+            assert self._stop is not None
+            self._stop.set()
+            self._task.cancel()  # a check waiting on a stalled disk must not hold up shutdown
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        if self._write is None or self._write.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(_daemon_call(self.path.unlink, True)), _IO_TIMEOUT)
+            except Exception:
+                pass
+
+    async def _run(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await self.check()
+            except Exception:
+                _LOG.warning("System health check (%s) failed", self.name, exc_info=True)
+            try:
+                await asyncio.wait_for(stop.wait(), self._interval)
+            except TimeoutError:
+                pass
+
+    async def check(self, sample: ResourceSample | None = None) -> list[str]:
+        """Check once, log as the class docstring says and return what was abnormal. ``sample`` is the
+        resource monitor's sample at this moment (CPU, RAM, GPUs), when it has one."""
+        self.checks += 1
+        reasons: list[str] = []
+        probe = await self._probe(reasons)
+        try:
+            state = await asyncio.wait_for(asyncio.shield(_daemon_call(self._read_state)), self._wait)
+        except Exception as error:
+            state = None
+            reasons.append(f"system state unreadable: {error!r}")
+        if state is not None:
+            reasons.extend(self._abnormal(state))
+        if not reasons and (self.checks - 1) % self._print_every:
+            return reasons
+        headline = self._headline(probe, state, sample)
+        abnormal = bool(reasons)
+        try:
+            text = await asyncio.wait_for(
+                asyncio.shield(_daemon_call(self._snapshot, abnormal)), _HEALTH_SNAPSHOT_SECONDS
+            )
+        except Exception as error:
+            text = f"snapshot unavailable: {error!r}"
+        if abnormal:
+            _LOG.warning(
+                "System health (%s): ABNORMAL: %s\n%s\n%s", self.name, "; ".join(reasons), headline, text
+            )
+        else:
+            _LOG.info("System health (%s): normal\n%s\n%s", self.name, headline, text)
+        return reasons
+
+    async def _probe(self, reasons: list[str]) -> float | None:
+        """Write and fsync the probe file; its duration, or None when it failed or did not finish."""
+        now = time.monotonic()
+        if self._write is not None and not self._write.done():
+            reasons.append(
+                f"IO stall: a 4 KiB write+fsync in {self.directory} has been stuck for "
+                f"{now - self._write_started:.0f} s"
+            )
+            return None
+        self._write_started = now
+        self._write = _daemon_call(self._write_probe)
+        try:
+            await asyncio.wait_for(asyncio.shield(self._write), self._wait)
+        except TimeoutError:
+            reasons.append(
+                f"IO stall: a 4 KiB write+fsync in {self.directory} unfinished after {self._wait:.0f} s"
+            )
+            return None
+        except Exception as error:
+            reasons.append(f"IO probe in {self.directory} failed: {error!r}")
+            return None
+        elapsed = time.monotonic() - now
+        if elapsed > self._slow:
+            reasons.append(f"IO slow: a 4 KiB write+fsync in {self.directory} took {elapsed:.2f} s")
+        return elapsed
+
+    def _write_probe(self) -> None:
+        descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            os.pwrite(descriptor, _HEALTH_PROBE_BYTES, 0)  # in place: the file stays 4 KiB
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _read_state(self) -> dict[str, Any]:
+        try:
+            usage = shutil.disk_usage(self.directory)
+        except OSError:
+            usage = None
+        now, disk = time.monotonic(), system.diskstats(self.directory)
+        previous, self._disk = self._disk, (now, disk)
+        return {
+            "pressure": system.pressure_values(),
+            "memory": system.meminfo(),
+            "limits": system.writeback_limits(),
+            "usage": usage,
+            "activity": system.disk_rates(previous[1], disk, now - previous[0]) if previous else None,
+        }
+
+    def _abnormal(self, state: dict[str, Any]) -> list[str]:
+        reasons = []
+        memory = state["memory"]
+        total, available = memory.get("MemTotal"), memory.get("MemAvailable")
+        if total and available is not None and available < total * _LOW_RAM_SHARE:
+            reasons.append(f"low RAM: {available / 1024:.0f} MiB of {total / 1024:.0f} MiB available")
+        for name, (label, limit) in _STALLS.items():
+            value = state["pressure"].get(name, {}).get("avg60")
+            if value is not None and value >= limit:
+                reasons.append(f"{label}: {name} avg60={value:.1f}%")
+        limit = system.dirty_limit_bytes(memory, state["limits"])
+        pending = (memory.get("Dirty", 0) + memory.get("Writeback", 0)) * 1024
+        if limit and pending >= limit * _DIRTY_SHARE:
+            reasons.append(
+                f"pending writes near the kernel's limit: Dirty+Writeback {pending / 2**20:.0f} MiB of"
+                f" {limit / 2**20:.0f} MiB"
+            )
+        usage = state["usage"]
+        if usage is not None and usage.total and usage.free < usage.total * _LOW_DISK_SHARE:
+            reasons.append(
+                f"low disk: {usage.free / 2**30:.1f} GiB free of {usage.total / 2**30:.1f} GiB"
+                f" in {self.directory}"
+            )
+        return reasons
+
+    def _headline(
+        self, probe: float | None, state: dict[str, Any] | None, sample: ResourceSample | None
+    ) -> str:
+        parts = [f"check {self.checks}", f"probe {probe:.2f} s" if probe is not None else "probe -"]
+        if sample is not None:
+            cpu = sample.host.get("cpu_utilization_percent")
+            ram = sample.host.get("system_ram_available_bytes")
+            parts.append(f"cpu {cpu:.0f}%" if type(cpu) in (int, float) else "cpu -")
+            parts.append(f"ram available {ram / 2**30:.1f} GiB" if type(ram) in (int, float) else "ram -")
+            gpus = [
+                f"{reading.utilization_percent:.0f}%/{reading.vram_used_bytes / 2**30:.1f}GiB"
+                if reading.utilization_percent is not None and reading.vram_used_bytes is not None
+                else "-"
+                for reading in sample.gpu
+            ]
+            parts.append("gpus " + (", ".join(gpus) if gpus else (sample.gpu_reason or "none")))
+        if state is not None:
+            usage = state["usage"]
+            if usage is not None:
+                parts.append(f"disk {usage.free / 2**30:.1f} GiB free of {usage.total / 2**30:.1f} GiB")
+            if state["activity"] is not None:
+                parts.append(f"disk activity since the last check: {state['activity']}")
+        return "; ".join(parts)
+
+    def _snapshot(self, stacks: bool) -> str:
+        return system.snapshot(self.directory, system.state_files(*self.databases), stacks=stacks)
