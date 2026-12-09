@@ -45,7 +45,7 @@ on vLLM with a reasoning parser) is accepted and its reasoning dropped: it is
 never kept, logged or sent back, so the model reasons afresh on every turn. Do
 not configure an endpoint that requires thinking payload replay. An agent whose
 model setting has `thinking` set sends `chat_template_kwargs: {"enable_thinking": ...}`
-(Intake sends false); an endpoint that rejects unknown request fields will refuse it. Response-token streaming, fallback, token-budget estimation and
+(Intake sends false at `/effort low`, nothing at `high`, the default); an endpoint that rejects unknown request fields will refuse it. Response-token streaming, fallback, token-budget estimation and
 reasoning-state reconstruction are not implemented in this adapter. Startup
 limit discovery and local token counting are separate helpers described below.
 Endpoint-specific structured-output schema restrictions must

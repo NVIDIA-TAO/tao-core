@@ -84,7 +84,9 @@ class WorkerConfiguration:
     max_active_projects: int = 100
     stop_timeout_seconds: int = 10
     data_dir: Path | None = None
-    telemetry_sample_seconds: float = 5.0
+    # How often the worker samples its resources and checks the system's health (resource_monitoring's
+    # RESOURCE_INTERVAL_SECONDS: five minutes).
+    telemetry_sample_seconds: float = 300.0
     forward_job_output: bool = True  # each Job's output is also written to the service's log (the journal)
     # How long the worker journals keep a plan whose Projects have all ended (default three days).
     finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS
@@ -373,7 +375,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     from khai.integrations.compute.workers.entrypoint import ExecutionWorker
     from khai.integrations.compute.workers.service import WorkerService
     from khai.integrations.compute.workers.transfers import WorkerTransfers
-    from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring
+    from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring, SystemHealth
     from khai.integrations.telemetry.store import SQLiteTelemetryStore
 
     _LOGGER.info(
@@ -393,6 +395,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     worker = None
     service = None
     telemetry_store = None
+    own_health = None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     registered_signals = []
@@ -443,6 +446,12 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         except asyncio.CancelledError:
             worker = await construction
             raise
+        # The system health check: its probe file in the worker's working folder (the target root), and
+        # the state folder's databases (accounting, journals, telemetry) in its snapshots. The resource
+        # monitor runs it; without one (no telemetry), it runs on its own.
+        health = SystemHealth(
+            configuration.state_dir.parent, "worker", databases=(configuration.state_dir,)
+        )
         try:
             telemetry_store = await SQLiteTelemetryStore.open(configuration.state_dir / "telemetry.sqlite")
         except (KhaiError, OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -462,6 +471,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                     disk_path=configuration.data_dir or configuration.state_dir,
                     state_dir=configuration.state_dir,
                     interval_seconds=configuration.telemetry_sample_seconds,
+                    health=health,
                 )
             except Exception:
                 # Diagnostic configuration must not disable existing-container
@@ -474,6 +484,11 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 attributes={"target_id": configuration.target_id, "worker_id": configuration.worker_id},
             )
         await worker.start()
+        if worker.resource_monitor is not None:
+            await worker.resource_monitor.start()
+        else:
+            await health.start()
+            own_health = health
         service = WorkerService(worker)
         connection = WorkerConnection(
             WorkerRegistration(
@@ -529,6 +544,8 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                         attributes={"worker_id": configuration.worker_id},
                     )
                     await telemetry_store.close()
+            if own_health is not None:
+                await own_health.close()
             _LOGGER.info("Worker service stopped")
 
 
@@ -554,7 +571,8 @@ def main() -> int:
         _LOGGER.info("Worker configuration loaded from %s", args.config)
         asyncio.run(run_service(configuration))
     except KhaiError as error:
-        _LOGGER.error("Worker service failed: %s", error.code)
+        # The traceback, with its cause chain, says where the service failed.
+        _LOGGER.error("Worker service failed: %s", error.code, exc_info=error)
         return 1
     except KeyboardInterrupt:
         return 130

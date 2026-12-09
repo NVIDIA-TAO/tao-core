@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 DEFAULT_TIMEOUT_SECONDS = 10.0
 SUPPORTED_API_VERSION = 1
-STREAM_READ_TIMEOUT_SECONDS = 300.0
+STREAM_READ_TIMEOUT_SECONDS = 600.0
 
 
 class GatewayError(Exception):
@@ -151,6 +151,13 @@ class GatewayClient:
                     yield name, data
                 if not finished:
                     raise GatewayError("stream_interrupted", interrupted)
+        except httpx.ReadTimeout:
+            # The gateway was reached, but sent nothing (not even a keepalive) for this long.
+            raise GatewayError(
+                "gateway_no_answer",
+                f"The gateway sent nothing for {STREAM_READ_TIMEOUT_SECONDS:.0f} s; its work may still"
+                " finish: check /history, and the gateway log",
+            ) from None
         except httpx.TransportError:
             raise GatewayError("gateway_unreachable", "Could not reach the gateway") from None
 

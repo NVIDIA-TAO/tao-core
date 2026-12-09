@@ -87,6 +87,7 @@ from khai.integrations.compute.workers.settings import (
     MAX_FINISHED_PLAN_RETENTION_SECONDS,
     MIN_FINISHED_PLAN_RETENTION_SECONDS,
 )
+from khai.integrations.telemetry import resources as system_state
 
 if TYPE_CHECKING:
     from khai.integrations.compute.workers.transfers import WorkerTransfers
@@ -645,7 +646,11 @@ class ExecutionWorker:
         _LOGGER.error(
             "Worker accounting is unavailable (error=%s); stopping every Project",
             self._accounting_error.code,
+            # The traceback says which call failed; its cause is the SQLite error.
+            exc_info=self._accounting_error,
         )
+        # What the worker's event loop was doing when the accounting failed.
+        _LOGGER.error("Worker event loop tasks at the accounting failure:\n%s", system_state.asyncio_tasks())
         entries = await asyncio.to_thread(self.projects.entries)
         for entry in entries:
             if not entry.snapshot.state.terminal:

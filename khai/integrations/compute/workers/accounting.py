@@ -3,13 +3,59 @@
 
 """Worker-local durable host lease and conservative Project execution accounting."""
 
+import logging
 import math
 import sqlite3
+import threading
+import time
 from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 
 from khai.core.errors import ProviderError, SchemaVersionError, ValidationError
+from khai.integrations.telemetry import resources as system
+
+_LOGGER = logging.getLogger(__name__)
+# An accounting operation slower than this logs a WARNING.
+_SLOW_SECONDS = 2.0
+# The accounting operations running now in this process, by thread.
+_IN_FLIGHT: dict[int, tuple[str, float]] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
+
+
+def _accounting_failure(
+    path: Path, operation: str, phase: str, statement: list[str], error: sqlite3.Error, elapsed: float
+) -> None:
+    """Log, at ERROR, everything known when an accounting operation fails: the SQLite error, the step
+    and statement it failed in, the other accounting operations running and a system snapshot."""
+    now = time.monotonic()
+    me = threading.get_ident()
+    names = {thread.ident: thread.name for thread in threading.enumerate()}
+    with _IN_FLIGHT_LOCK:
+        others = [
+            f"{names.get(ident, ident)}: {name} for {now - began:.1f} s"
+            for ident, (name, began) in _IN_FLIGHT.items()
+            if ident != me
+        ]
+    try:
+        text = system.snapshot(path.parent, system.state_files(path.parent), stacks=True)
+    except Exception as failure:  # diagnostics never change behaviour
+        text = f"snapshot failed: {failure!r}"
+    _LOGGER.error(
+        "Worker accounting %s failed after %.1f s in %s: %s: %s (sqlite %s, code %s); last statement %r; "
+        "thread %s; other accounting operations running: %s\n%s",
+        operation,
+        elapsed,
+        phase,
+        type(error).__name__,
+        error,
+        getattr(error, "sqlite_errorname", "?"),
+        getattr(error, "sqlite_errorcode", "?"),
+        statement[0] if statement else None,
+        threading.current_thread().name,
+        "; ".join(others) or "none",
+        text,
+    )
 
 
 class WorkerAccounting:
@@ -26,7 +72,7 @@ class WorkerAccounting:
             raise ProviderError(
                 "worker_accounting_missing", "Existing execution history requires its accounting journal"
             )
-        with self._db() as db:
+        with self._db("__init__") as db:
             db.execute("PRAGMA journal_mode=WAL")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -57,19 +103,43 @@ class WorkerAccounting:
                 )
 
     @contextmanager
-    def _db(self):
+    def _db(self, operation: str = "?"):
+        # Each operation is timed and named, a slow one is logged, and a SQLite error
+        # logs what this process and the machine were doing (``_accounting_failure``) and stays the
+        # ProviderError's cause.
         db = None
+        started = time.monotonic()
+        ident = threading.get_ident()
+        phase = "connect"
+        statement: list[str] = []
+        with _IN_FLIGHT_LOCK:
+            _IN_FLIGHT[ident] = (operation, started)
         try:
             db = sqlite3.connect(self.path, timeout=30)
+            db.set_trace_callback(lambda sql: statement.__setitem__(slice(None), [sql]))
+            phase = "statements"
             with db:
                 yield db
-        except sqlite3.Error:
+                phase = "commit"
+        except sqlite3.Error as error:
+            _accounting_failure(self.path, operation, phase, statement, error, time.monotonic() - started)
             raise ProviderError(
                 "worker_accounting_unavailable", "Worker accounting cannot be persisted"
-            ) from None
+            ) from error
         finally:
+            with _IN_FLIGHT_LOCK:
+                _IN_FLIGHT.pop(ident, None)
             if db is not None:
                 db.close()
+            elapsed = time.monotonic() - started
+            if elapsed > _SLOW_SECONDS:
+                _LOGGER.warning(
+                    "Worker accounting %s took %.1f s (reached %s; last statement %r)",
+                    operation,
+                    elapsed,
+                    phase,
+                    statement[0] if statement else None,
+                )
 
     @staticmethod
     def _valid_time(now: float) -> None:
@@ -79,7 +149,7 @@ class WorkerAccounting:
     def tick(self, now: float, *, recover: bool = False) -> tuple[float, float, bool]:
         """Advance durable accounting time and detect clock rollback."""
         self._valid_time(now)
-        with self._db() as db:
+        with self._db("tick") as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT high_water,last_contact,expired FROM clock WHERE id=1").fetchone()
             if row is None:
@@ -113,7 +183,7 @@ class WorkerAccounting:
         self._valid_time(timeout)
         if timeout <= 0:
             raise ValidationError("invalid_worker_timeout", "Host timeout must be positive")
-        with self._db() as db:
+        with self._db("contact") as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT high_water,last_contact,expired FROM clock WHERE id=1").fetchone()
             if row is None:
@@ -137,7 +207,7 @@ class WorkerAccounting:
         Existing per-Project stop intents are never cleared here.
         """
         if 0 <= now - contact < timeout:
-            with self._db() as db:
+            with self._db("acknowledge_expiry") as db:
                 db.execute(
                     "UPDATE clock SET expired=0 WHERE id=1 AND last_contact=? AND high_water<=?",
                     (contact, now),
@@ -145,19 +215,19 @@ class WorkerAccounting:
 
     def expire(self) -> None:
         """Latch host expiry until Project stop fences are durable."""
-        with self._db() as db:
+        with self._db("expire") as db:
             db.execute("UPDATE clock SET expired=1 WHERE id=1")
 
     def begin(self, job: str, project: str, now: float) -> None:
         """Record the first GPU execution interval for a Job."""
-        with self._db() as db:
+        with self._db("begin") as db:
             db.execute(
                 "INSERT OR IGNORE INTO intervals(job,project,started) VALUES(?,?,?)", (job, project, now)
             )
 
     def finish(self, job: str, now: float, *, uncertain: bool = False) -> None:
         """Close a GPU interval once, preserving uncertain timing evidence."""
-        with self._db() as db:
+        with self._db("finish") as db:
             db.execute(
                 "UPDATE intervals SET ended=MAX(started,?),uncertain=MAX(uncertain,?) "
                 "WHERE job=? AND ended IS NULL",
@@ -168,14 +238,14 @@ class WorkerAccounting:
         """Delete the intervals of Projects (``project_identity`` digests) whose plan was pruned
         from the worker journals; how many were deleted."""
         deleted = 0
-        with self._db() as db:
+        with self._db("forget_projects") as db:
             for project in projects:
                 deleted += db.execute("DELETE FROM intervals WHERE project=?", (project,)).rowcount
         return deleted
 
     def require_interval(self, job: str) -> None:
         """Reject missing execution timing evidence during recovery."""
-        with self._db() as db:
+        with self._db("require_interval") as db:
             if db.execute("SELECT job FROM intervals WHERE job=?", (job,)).fetchone() is None:
                 raise ProviderError(
                     "worker_accounting_missing", "GPU execution interval evidence is missing"
@@ -183,7 +253,7 @@ class WorkerAccounting:
 
     def totals(self, project: str, now: float) -> tuple[float, bool]:
         """Return accumulated Project duration and whether any interval is uncertain."""
-        with self._db() as db:
+        with self._db("totals") as db:
             rows = db.execute(
                 "SELECT started,ended,uncertain FROM intervals WHERE project=?", (project,)
             ).fetchall()
@@ -205,7 +275,7 @@ class WorkerAccounting:
 
     def completed_interval(self, job: str) -> tuple[float, bool, float] | None:
         """Read a closed GPU execution interval for diagnostics without changing its accounting."""
-        with self._db() as db:
+        with self._db("completed_interval") as db:
             row = db.execute("SELECT started,ended,uncertain FROM intervals WHERE job=?", (job,)).fetchone()
         if row is None or row[1] is None:
             return None

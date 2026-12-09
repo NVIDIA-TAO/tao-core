@@ -267,6 +267,14 @@ class AgentLimitSettingsTests(unittest.TestCase):
                 AppConfig.from_environment({**self.MODEL, "KHAI_LLM_MAX_RETRIES": value})
             self.assertEqual(caught.exception.code, "invalid_llm_setting")
 
+    def test_intakes_reasoning_effort_defaults_to_high_and_is_read_from_the_environment(self):
+        self.assertEqual(AppConfig.from_environment(self.MODEL).llm.effort, "high")
+        self.assertEqual(AppConfig.from_environment({**self.MODEL, "KHAI_LLM_EFFORT": ""}).llm.effort, "high")
+        self.assertEqual(AppConfig.from_environment({**self.MODEL, "KHAI_LLM_EFFORT": "Low"}).llm.effort, "low")
+        with self.assertRaises(ValidationError) as caught:
+            AppConfig.from_environment({**self.MODEL, "KHAI_LLM_EFFORT": "medium"})
+        self.assertEqual(caught.exception.code, "invalid_llm_setting")
+
     def test_a_working_folder_needs_no_chat_model(self):
         config = AppConfig.from_environment({**AGENT, "KHAI_WORK_DIR": "/x/work"})
         self.assertIsNone(config.llm)

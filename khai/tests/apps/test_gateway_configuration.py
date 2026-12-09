@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from khai.apps.bootstrap.factory import ApplicationFactory
-from khai.apps.cli.configuration import configure, show_registry_status
+from khai.apps.cli.configuration import configure, configure_effort, show_registry_status
 from khai.apps.cli.main import _with_gateway_address_from_env_file
 from khai.apps.config.app import AppConfig
 from khai.apps.config.workspace import WorkspaceConfig
@@ -119,12 +119,28 @@ def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
     monkeypatch.setattr("khai.integrations.llm.discovery.discover_model_limits", limits)
     with patch.dict(os.environ):
         opened = asyncio.run(ApplicationFactory(AppConfig.from_environment(env), live).open())
+        # the gateway's system health check writes its probe file in the work folder
+        assert (opened.health.directory, opened.health.path.name) == (tmp_path, ".io-probe-gateway")
         gateway = create_app(SessionService(opened.sessions), configuration=live, close_resources=opened.close_resources)
         with TestClient(gateway, base_url="http://127.0.0.1") as api:
             def put(group, **values):
                 return api.put("/v1/config/" + group, json=values)
             assert put("khai", model="chat", base_url="http://h/v1", api_key="").status_code == 200
             assert live.chat is not None and "Authorization" not in requests[-1].headers
+            # /effort: high (the default) keeps the server's thinking default; low turns it off for
+            # Intake only, at once and without an endpoint check, and a later /model keeps it.
+            assert live.profiles.current[2].intake._definition.model.thinking is None
+            assert put("effort", effort="medium").status_code == 422
+            count = len(requests)
+            assert put("effort", effort="low").status_code == 200 and len(requests) == count
+            assert live.profiles.current[0].effort == "low"
+            assert live.profiles.current[2].intake._definition.model.thinking is False
+            assert store.read()["userconfig"]["KHAI_LLM_EFFORT"] == "low"
+            assert api.get("/v1/config").json()["userconfig"]["KHAI_LLM_EFFORT"] == "low"
+            assert put("khai", model="chat", base_url="http://h/v1", api_key="").status_code == 200
+            assert live.profiles.current[2].intake._definition.model.thinking is False
+            assert put("effort", effort="high").status_code == 200
+            assert live.profiles.current[2].intake._definition.model.thinking is None
             assert put("deft", model="old", base_url="http://old/v1", api_key="first").status_code == 200
             assert requests[-1].headers["Authorization"] == "Bearer first"
             snapshot = live.profiles.current[1].vlm_endpoint
@@ -217,3 +233,22 @@ def test_cli_uses_config_api_and_keeps_keys_out_of_output(monkeypatch):
     client.configuration.return_value = {"userconfig": {"NGC_API_KEY": False, "HF_TOKEN": False}}
     show_registry_status(client, renderer)
     assert "/hugging_face" in str(renderer.mock_calls) and "/ngc_api" in str(renderer.mock_calls)
+
+
+def test_cli_effort_shows_and_sets_khais_reasoning_effort(monkeypatch):
+    client, renderer = Mock(), Mock()
+    client.configuration.return_value = {"userconfig": {"KHAI_LLM_EFFORT": ""}}
+    configure_effort("LOW", client, renderer)
+    client.update_configuration.assert_called_once_with("effort", {"effort": "low"})
+    client.update_configuration.reset_mock()
+    configure_effort("medium", client, renderer)
+    client.update_configuration.assert_not_called()
+    assert "Choose high or low." in str(renderer.mock_calls)
+    answers = iter(("",))
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    configure_effort("", client, renderer)  # shows the effort (high when unset); Enter keeps it
+    client.update_configuration.assert_not_called()
+    assert "Reasoning effort is high." in str(renderer.mock_calls)
+    answers = iter(("high",))
+    configure_effort("", client, renderer)
+    client.update_configuration.assert_called_once_with("effort", {"effort": "high"})

@@ -5,6 +5,7 @@
 
 import asyncio
 import os
+from dataclasses import replace
 
 from khai.core.errors import ValidationError
 from khai.integrations.llm.config_probe import check_setting
@@ -12,7 +13,7 @@ from khai.integrations.llm.config_probe import check_setting
 from khai.apps.bootstrap.llm import resolve_llm_settings
 from khai.apps.bootstrap.profiles import PlanProfiles
 from khai.apps.config.app import AppConfig
-from khai.apps.config.llm import LLMSettings
+from khai.apps.config.llm import LLM_EFFORTS, LLMSettings
 from khai.apps.config.workspace import PROFILES, RESTART, SYSTEM_DEFAULTS, TOKENS, atomic_text
 
 # The launchers read these from config.yaml too, so they are saved as plain decimal numbers.
@@ -58,6 +59,8 @@ class GatewayConfiguration:
         async with self.lock:
             if kind == "system":
                 self._stage_system(body)
+            elif kind == "effort":
+                await self._update_effort(body)
             else:
                 await self._update_user(kind, body)
             return self.public()
@@ -79,6 +82,21 @@ class GatewayConfiguration:
         if self.mode == "openshell" and checked.worker_listener.port == 0:
             raise ValidationError("invalid_config", "OpenShell needs a fixed port to forward the worker listener")
         self.store.update("systemconfig", patch)
+
+    async def _update_effort(self, body):
+        """Save Intake's reasoning effort and apply it at once: the agents are rebuilt with it from the
+        current model settings, so the next turn uses it (no restart, no endpoint check)."""
+        if set(body) != {"effort"} or body["effort"] not in LLM_EFFORTS:
+            raise ValidationError("invalid_config", "Choose effort high or low")
+        patch = {"KHAI_LLM_EFFORT": body["effort"]}
+        activate = None
+        if self.profiles.current is not None and self.prepare is not None:
+            llm = replace(self.profiles.current[0], effort=body["effort"])
+            activate = await self.prepare(llm)
+        self.store.update("userconfig", patch)
+        self.active.update(patch)
+        if activate:
+            activate()
 
     async def _update_user(self, kind, body):
         if kind not in {*PROFILES, *TOKENS}:

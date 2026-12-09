@@ -261,7 +261,8 @@ ACTIONS: dict[str, Action] = {
     "plan-resume": Action(
         "Resume a failed plan: one whose worker failed the preflight check, once the user fixed the"
         " worker; one whose Job its host killed (most often out of memory), once it has the memory; or"
-        " one whose gap analysis the VLM endpoint rate-limited (it also resumes by itself at its"
+        " one whose gap analysis the VLM endpoint rate-limited, or whose Job its worker stopped when the"
+        " worker's accounting database was unavailable (both also resume by themselves at their"
         " resume_at). The same plan continues where it stopped, its worker checked again first.",
         (
             PLAN,

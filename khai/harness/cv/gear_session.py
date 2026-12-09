@@ -207,10 +207,17 @@ RATE_LIMITED = ErrorCode.VLM_RATE_LIMITED.value
 # A step's Job its worker's host killed (``KILLED_EXIT``, most often out of host memory): its session fails
 # with this code, and runs that step again once its plan is resumed.
 JOB_KILLED = ErrorCode.JOB_KILLED.value
-RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED)  # a failed session with one of these resumes
+# A step's Job its worker stopped because the worker's accounting database was unavailable (the Project's
+# stop reason ``ACCOUNTING_STOP``): its session fails with this code, and runs that step again once its
+# plan is resumed (by the plan scheduler, by itself).
+WORKER_STOPPED = ErrorCode.WORKER_ACCOUNTING_UNAVAILABLE.value
+ACCOUNTING_STOP = "accounting_unavailable"  # the worker's stop reason for the Projects it stopped so
+# a failed session with one of these resumes
+RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED, WORKER_STOPPED)
 # The session job's field for the worker it runs on, when the site's compute drives several (``routes``)
 WORKER = "worker_id"
-RETRIED_ON_RESUME = (RATE_LIMITED, JOB_KILLED)  # a resumed session runs its step failed with one again
+# a resumed session runs its step failed with one again
+RETRIED_ON_RESUME = (RATE_LIMITED, JOB_KILLED, WORKER_STOPPED)
 RETRY_ON_RESUME = "retry_on_resume"  # the record's flag: the error code of the step _recover retries once
 # What a session's driver is doing while it saves ``opening``: checking the worker, opening the containers.
 OPENING_WORKER, OPENING_CONTAINERS, OPENING_VLM = "worker", "containers", "vlm"
@@ -1240,8 +1247,8 @@ class GearSite:
             if handle in (None, UNCERTAIN):
                 return handle
             job = await controller.get(handle)
-            stopped = None  # why the Job's Project stopped, for a failed Job
-            if job.state is ComputeState.FAILED:
+            stopped = None  # why the Job's Project stopped, for a failed or cancelled Job
+            if job.state in (ComputeState.FAILED, ComputeState.CANCELLED):
                 project = await controller.lookup_project(project_key(handle.key))
                 stopped = (await controller.get_project(project)).stop_reason if project is not None else None
             return handle, job, stopped
@@ -1263,6 +1270,14 @@ class GearSite:
             # died under it: the Job is lost (not running, not its work's failure)
             reason = snapshot_.error.message if snapshot_.error is not None else "its container stopped"
             return JobStatus(JobState.FAILED, f"{JOB_LOST}: {reason}", 0.0, JOB_LOST)
+        if stopped == ACCOUNTING_STOP and snapshot_.state in (ComputeState.FAILED, ComputeState.CANCELLED):
+            # the worker stopped every Project when its accounting database failed (exit code 137 from that
+            # stop, not from its host): the plan resumes by itself once the worker is back
+            reason = (
+                f"{WORKER_STOPPED}: the worker stopped it because its accounting database was unavailable"
+                " (most often a disk stall); the worker restarts and the plan resumes by itself"
+            )
+            return JobStatus(JobState.FAILED, reason, self._gpu_seconds(request), WORKER_STOPPED)
         if snapshot_.state is ComputeState.FAILED and snapshot_.exit_code == Exit.CANCELLED:
             state = JobState.CANCELLED  # khai-op's cancelled exit
         else:

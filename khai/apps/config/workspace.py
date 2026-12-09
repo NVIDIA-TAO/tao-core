@@ -16,7 +16,12 @@ from khai.core.errors import ValidationError
 
 PROFILES = {"khai": "KHAI_LLM_", "deft": "KHAI_DEFT_"}
 TOKENS = {"hugging_face": "HF_TOKEN", "ngc_api": "NGC_API_KEY"}
-USER_KEYS = {prefix + field for prefix in PROFILES.values() for field in ("BASE_URL", "MODEL", "API_KEY")} | set(TOKENS.values())
+# KHAI_LLM_EFFORT: Intake's reasoning effort (high or low; empty means high), set with /effort.
+USER_KEYS = (
+    {prefix + field for prefix in PROFILES.values() for field in ("BASE_URL", "MODEL", "API_KEY")}
+    | set(TOKENS.values())
+    | {"KHAI_LLM_EFFORT"}
+)
 SECRETS = {"KHAI_LLM_API_KEY", "KHAI_DEFT_API_KEY", *TOKENS.values()}
 SYSTEM_DEFAULTS = {
     "KHAI_LLM_MAX_CONTEXT_TOKENS": "1000000", "KHAI_LLM_MAX_OUTPUT_TOKENS": "16384",

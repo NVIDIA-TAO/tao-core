@@ -15,6 +15,9 @@ from khai.core.errors import ValidationError
 from khai.apps.config.compaction import CompactionSettings
 
 DEFAULT_LLM_API_KEY_ENV_VAR = "KHAI_LLM_API_KEY"
+# Intake's reasoning effort (KHAI_LLM_EFFORT, the CLI's /effort; harness.agents.intake.EFFORTS).
+LLM_EFFORTS = ("high", "low")
+DEFAULT_LLM_EFFORT = "high"
 # The gateway and Astra workers resolve the plan credential through this reference.
 DEFT_API_KEY_ENV_VAR = "KHAI_DEFT_API_KEY"
 DEFAULT_LLM_TIMEOUT_SECONDS = 240.0
@@ -92,6 +95,9 @@ class LLMSettings:
     (``KHAI_LLM_MAX_RETRIES``) is how often an agent's rate-limited model call is retried, with
     exponential backoff or the endpoint's ``Retry-After`` (``khai.core.llm.retry``), before it fails.
 
+    ``effort`` (``KHAI_LLM_EFFORT``, ``high`` by default) is Intake's reasoning effort: ``low`` turns
+    a thinking model's reasoning off for Intake's turns.
+
     The optional DEFT profile owns inference for plan execution.
     """
 
@@ -111,6 +117,7 @@ class LLMSettings:
     max_retries: int = DEFAULT_LLM_MAX_RETRIES
     compaction: CompactionSettings | None = None
     deft: DeftModelSettings | None = None
+    effort: str = DEFAULT_LLM_EFFORT
 
     def __post_init__(self) -> None:
         for name in ("model_name", "base_url", "api_key_env_var"):
@@ -147,6 +154,8 @@ class LLMSettings:
             raise ValidationError("invalid_llm_setting", "history_messages must be zero or more")
         if type(self.max_retries) is not int or self.max_retries < 0:
             raise ValidationError("invalid_llm_setting", "KHAI_LLM_MAX_RETRIES must be zero or more")
+        if self.effort not in LLM_EFFORTS:
+            raise ValidationError("invalid_llm_setting", "KHAI_LLM_EFFORT must be high or low")
         if self.output_token_parameter not in ("max_completion_tokens", "max_tokens"):
             raise ValidationError(
                 "invalid_llm_setting", "output_token_parameter must be max_completion_tokens or max_tokens"
@@ -201,6 +210,7 @@ class LLMSettings:
             max_retries=_int_from(environment, "KHAI_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES),
             compaction=compaction,
             deft=deft,
+            effort=(environment.get("KHAI_LLM_EFFORT") or DEFAULT_LLM_EFFORT).strip().lower(),
         )
 
 
