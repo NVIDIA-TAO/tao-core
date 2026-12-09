@@ -4,7 +4,9 @@
 
 * ``serving_bindings``: the site bindings that serve the request's task (and the models it names);
 * ``task_issues``: why no binding can start the request at all;
-* ``teacher_issues``: why one binding cannot be the request's teacher.
+* ``teacher_issues``: why one binding cannot be the request's teacher;
+* ``checkpoint_issues`` and ``request_checkpoint``: the request's own starting checkpoint
+  (``model.checkpoint``), a local file, and its artifact reference, which pins it by its sha256.
 
 The checks on staged data are the runner's (``runner.staging``). Worker readiness (runtime, devices) is
 the image's ``khai-op check``.
@@ -13,16 +15,22 @@ the image's ``khai-op check``.
 import os
 import shlex
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from khai.core.cv.vocab import ErrorCode
+from khai.core.cv.validation import file_sha256
+from khai.core.cv.vocab import ArtifactSchema, ErrorCode
 from khai.core.errors import KhaiError
 from khai.harness.cv.context import CvContext
+from khai.harness.cv.errors import fail
 from khai.harness.cv.registries.bindings import HostBinding, starting_checkpoint, weight_source
 from khai.harness.cv.registries.workflows import resolve_workflow
 
 Issue = dict[str, Any]
+CHECKPOINT_PATH = ["model", "checkpoint"]
+FILE_URI_PREFIX = "file://"
+HASHED_FILES = 32  # how many checkpoint files' digests the process keeps (``_file_digest``)
 
 
 def serving_bindings(context: CvContext, request: Mapping[str, Any]) -> list[HostBinding]:
@@ -47,8 +55,9 @@ def _candidate_ids(candidates: Any) -> list[str]:
 
 
 def task_issues(context: CvContext, request: Mapping[str, Any]) -> list[Issue]:
-    """Why no binding can start the normalized request: none serves its task, the request names its own
-    checkpoint (not supported yet), or the serving bindings read different data formats.
+    """Why no binding can start the normalized request: none serves its task, the request's own
+    checkpoint cannot start it (``checkpoint_issues``), or the serving bindings read different data
+    formats.
     """
     hosts = serving_bindings(context, request)
     if not hosts:
@@ -59,16 +68,7 @@ def task_issues(context: CvContext, request: Mapping[str, Any]) -> list[Issue]:
                 "message": f"No site binding serves {request['task'][0]}",
             }
         ]
-    issues = []
-    if (request.get("model") or {}).get("checkpoint"):
-        issues.append(
-            {
-                "code": ErrorCode.NOT_IMPLEMENTED,
-                "path": ["model", "checkpoint"],
-                "message": "A request cannot name its own checkpoint yet; leave it out to start from "
-                "the site's",
-            }
-        )
+    issues = checkpoint_issues((request.get("model") or {}).get("checkpoint"), hosts)
     issues += dataset_location_issues(context, request.get("data") or {})
     formats = sorted({host.binding.format for host in hosts})
     if len(formats) > 1:
@@ -81,6 +81,84 @@ def task_issues(context: CvContext, request: Mapping[str, Any]) -> list[Issue]:
             }
         )
     return issues
+
+
+def checkpoint_file(location: str) -> Path | None:
+    """The file a request's own checkpoint names: the path itself, or a ``file://`` URI's path (read as a
+    dataset location is); None for a URI of another scheme (a model source such as ``hf://``)."""
+    path = location.removeprefix(FILE_URI_PREFIX)
+    return None if "://" in path else Path(path)
+
+
+def checkpoint_issues(location: Any, hosts: Sequence[HostBinding]) -> list[Issue]:
+    """Why the request's own starting checkpoint (``model.checkpoint``; nothing when it names none) cannot
+    start it: more than one model serves the request (a checkpoint is one model's), or the file cannot be
+    read (``_file_issues``). The file is not checked against the model's configuration: the plan must run
+    with the settings the checkpoint was trained with.
+    """
+    if not location:
+        return []
+    if len(hosts) > 1:
+        message = (
+            f"A checkpoint starts one model, and {len(hosts)} serve this request; name the checkpoint's"
+            " model with model.id"
+        )
+        return [_checkpoint_issue(ErrorCode.INVALID_CHECKPOINT, message)]
+    return _file_issues(location)
+
+
+def request_checkpoint(request: Mapping[str, Any]) -> dict[str, str] | None:
+    """The artifact reference of the request's own checkpoint (``model.checkpoint``): its ``file://`` URI,
+    its sha256 and the ``model-checkpoint`` schema; None when the request names none. The digest pins the
+    file: a run reads exactly those bytes (the artifact store's copy, else the file while it matches) or
+    fails its checks. The first of ``_file_issues`` is raised for a file that cannot be read.
+    """
+    location = (request.get("model") or {}).get("checkpoint")
+    if not location:
+        return None
+    file, issues = checkpoint_file(location), _file_issues(location)
+    if issues or file is None:  # no file: a source URI, which _file_issues refuses
+        fail(issues[0]["code"], issues[0]["message"])
+    stat = file.stat()
+    return {
+        "uri": file.as_uri(),
+        "sha256": _file_digest(str(file), stat.st_size, stat.st_mtime_ns, stat.st_ino),
+        "schema": ArtifactSchema.CHECKPOINT.value,
+    }
+
+
+def _file_issues(location: str) -> list[Issue]:
+    """Why a checkpoint location cannot be read: a model source's URI (not supported yet), not an absolute
+    path or ``file:///`` URI, or not a nonempty file the gateway can read on its machine."""
+    file = checkpoint_file(location)
+    if file is None:
+        message = (
+            "A request's checkpoint can only be a local file for now (an absolute path or a file:/// URI),"
+            f" not {location}; leave it out to start from the site's"
+        )
+        return [_checkpoint_issue(ErrorCode.NOT_IMPLEMENTED, message)]
+    if not file.is_absolute():
+        message = f"The checkpoint {location} is not an absolute path or a file:/// URI"
+        return [_checkpoint_issue(ErrorCode.INVALID_CHECKPOINT, message)]
+    try:
+        readable = file.is_file() and file.stat().st_size > 0 and os.access(file, os.R_OK)
+    except OSError:  # a folder on the way the gateway may not search
+        readable = False
+    if not readable:
+        message = f"The checkpoint {file} is not a nonempty file the gateway can read on its machine"
+        return [_checkpoint_issue(ErrorCode.INVALID_CHECKPOINT, message)]
+    return []
+
+
+def _checkpoint_issue(code: ErrorCode, message: str) -> Issue:
+    return {"code": code, "path": list(CHECKPOINT_PATH), "message": message}
+
+
+@lru_cache(maxsize=HASHED_FILES)
+def _file_digest(path: str, size: int, modified_ns: int, inode: int) -> str:
+    """A file's sha256, hashed again only once its size, modification time or inode changed (a draft and
+    the plan it becomes each pin the checkpoint)."""
+    return file_sha256(path)
 
 
 def teacher_issues(context: CvContext, key: str, request: Mapping[str, Any]) -> list[Issue]:

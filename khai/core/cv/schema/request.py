@@ -12,7 +12,7 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
       mining: {name: knn_embedding, params: {max_samples: 500}}   # params left out stay the defaults'
       gap_analysis: {name: astra_attribute}
     task: segmentation.semantic.v1   # the task profile; a list when one model serves several tasks
-    model: {id: segformer, checkpoint: hf://nvidia/segformer-b2-ade}
+    model: {id: segformer, checkpoint: /models/segformer-b2-ade.pth}   # checkpoint: optional, a local file
     # model: {candidates: [segformer, oneformer], max_candidates: 2}   # ... or let the planner pick
     data: {proxy: /data/val, benchmark: /data/test, mining_pool: {real: /data/pool}}
     kpi:                      # met = every objective reached and every guard held

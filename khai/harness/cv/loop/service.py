@@ -140,6 +140,8 @@ from khai.harness.runs.supervisor import (
 QUEUED_REASON = "waiting for the plan executor"
 # A proposal made with another DEFT VLM than /model deft names now: refused at approval, flagged when shown.
 DEFT_PROFILE_CHANGED = "deft_profile_changed"
+# A proposal whose own checkpoint file changed since it was shown (another sha256): refused at approval.
+CHECKPOINT_CHANGED = "checkpoint_changed"
 # How many of the plans that most recently ran to their end give the typical run time a queued plan is
 # expected to take (their median), for the queue's wait estimates.
 TYPICAL_PLAN_SAMPLE = 20
@@ -1316,6 +1318,8 @@ class CvService:
         trace = request_trace.spec_trace(prompts, TRACE_PATH, approved, approval, commands)
         header = PlanHeader(plan_id=plan_id, compiled_at=_timestamp(now), replan=replan, trace=trace)
         spec = self._compiler.compile(task, expected_digest, header)
+        if approved is not None:
+            _refuse_changed_checkpoint(approved.draft, spec)
         plan = Plan(
             plan_id=header.plan_id,
             spec=spec,
@@ -2840,6 +2844,22 @@ def _gpu_devices(task: Mapping[str, Any]) -> tuple[int, ...] | None:
     """The GPUs (host indexes) the task's gear containers get; None: every GPU."""
     devices = task.get("gpu_devices")
     return tuple(devices) if devices else None
+
+
+def _refuse_changed_checkpoint(draft: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
+    """Refuse to create an approved plan whose own checkpoint file (``summary.start_checkpoint``) is no
+    longer the one its proposal showed: its sha256 changed since (``checkpoint_changed``; propose again).
+    """
+    shown = (draft.get("summary") or {}).get("start_checkpoint")
+    pinned = spec["gears"]["model"]["checkpoint"]
+    if shown is not None and shown["sha256"] != pinned["sha256"]:
+        now = {"uri": pinned["uri"], "sha256": pinned["sha256"]}
+        raise ConflictError(
+            CHECKPOINT_CHANGED,
+            f"The checkpoint {pinned['uri']} changed since the plan was proposed (its sha256 was"
+            f" {shown['sha256']}, it is {pinned['sha256']}); propose the plan again",
+            {"proposed": dict(shown), "now": now},
+        )
 
 
 def _with_proposed_gpu(proposal: Proposal) -> Any:

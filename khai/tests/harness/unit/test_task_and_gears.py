@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -51,6 +52,48 @@ def test_draft_summarizes_what_the_user_confirms(harness):
     assert draft["first_gears"]["model"] == {"model_id": TEACHER_A, "checkpoint": checkpoint("a")}
     assert draft["task"]["kpi"]["objectives"][0]["direction"] == "maximize"
     assert len(draft["digest"]) == 64
+
+
+def test_a_request_starts_its_first_teacher_from_its_own_checkpoint_file_by_its_sha256(harness, tmp_path):
+    own = tmp_path / "trained.model"
+    own.write_bytes(b"trained weights")
+    reference = {
+        "uri": own.as_uri(),
+        "sha256": hashlib.sha256(b"trained weights").hexdigest(),
+        "schema": "model-checkpoint",
+    }
+    compiler = PlanCompiler(harness.context)
+
+    draft = compiler.draft(task(model={"id": TEACHER_A, "checkpoint": str(own)}))
+    spec = compiler.compile(draft["task"], draft["digest"], HEADER)
+
+    assert draft["task"]["model"]["checkpoint"] == str(own)  # the request keeps the path the user gave
+    assert draft["first_gears"]["model"] == {"model_id": TEACHER_A, "checkpoint": reference}
+    assert draft["summary"]["start_checkpoint"] == {"uri": reference["uri"], "sha256": reference["sha256"]}
+    assert spec["gears"]["model"]["checkpoint"] == reference
+    # Without one, the teacher starts from its binding's checkpoint, and the proposal names none.
+    plain = compiler.draft(task(model={"id": TEACHER_A}))
+    assert plain["first_gears"]["model"]["checkpoint"] == checkpoint("a")
+    assert "start_checkpoint" not in plain["summary"]
+
+
+def test_a_request_checkpoint_that_cannot_be_read_is_refused_before_anything_is_planned(harness, tmp_path):
+    compiler = PlanCompiler(harness.context)
+
+    with pytest.raises(ValidationError) as missing:
+        compiler.draft(task(model={"id": TEACHER_A, "checkpoint": str(tmp_path / "missing.model")}))
+    with pytest.raises(ValidationError) as source:
+        compiler.draft(task(model={"id": TEACHER_A, "checkpoint": "hf://nvidia/x"}))
+
+    assert (missing.value.code, source.value.code) == ("invalid_task", "invalid_task")
+    assert [issue for issue in _issues(missing) if issue.startswith("model/checkpoint: ")] == [
+        f"model/checkpoint: The checkpoint {tmp_path / 'missing.model'} is not a nonempty file the"
+        " gateway can read on its machine"
+    ]
+    assert any(
+        issue.startswith("model/checkpoint: ") and "only be a local file" in issue
+        for issue in _issues(source)
+    )
 
 
 def test_the_proposal_shows_the_teachers_methods_and_settings_and_the_request_changes_them(harness):
