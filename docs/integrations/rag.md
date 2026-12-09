@@ -7,7 +7,8 @@ Application composition owns source selection, approval and provider configurati
 ## Components
 
 1. **Read and prepare:** explicit local files or objects fetched through an injected
-   `Storage`; UTF-8 text/Markdown and text-bearing PDF. No OCR or link crawling.
+   `Storage`; UTF-8 text/Markdown (with optional YAML front-matter), HTML (text and headings) and
+   text-bearing PDF. No OCR or link crawling.
 2. **Normalize and chunk:** NFC/newline normalization, overlapping chunks, page and
    heading locations. Original-byte SHA-256 is kept separately from chunk identity.
    Local CPU chunking checks the model tokenizer, including prefixes/special tokens.
@@ -112,3 +113,29 @@ PDF parsing has input/page/extracted-text bounds; it is not a hostile-document
 CPU/RAM sandbox. Source approval and access controls belong to the application.
 Platform availability of dependencies is not proof of platform qualification;
 report actual CPU/OS, endpoint and storage testing separately.
+
+## Versioned knowledge
+
+- **Source provenance.** Records keep `source_url`, `source_revision` and `fetched_at` (ISO) when the source
+  states them (Markdown front-matter, or the source readers below); unset fields are left out of the record, so
+  identities and manifests of other sources are unchanged. Markdown front-matter also sets the `task`, `model`
+  and `stage` filters; it is parsed with every scalar kept as text and is not indexed.
+- **HTML** sources (`.html`, `.htm`) are read with the standard library parser: text, headings as `#`, list
+  items, table rows; scripts, styles and navigation dropped.
+- **Rollback.** `CollectionManager.restore` points the head back at an earlier PUBLISHED snapshot (same CAS
+  generation and idempotent operation id as publish); a building, retired or current snapshot, or one in another
+  embedding space, is refused.
+- **Staged evaluation.** `KnowledgeProvider.retrieve_snapshot(query, key)` reads one snapshot that is published
+  or still building with every declared record staged, so a new build is evaluated before publication. It is not
+  part of `KnowledgePort`.
+- **Similarity floor.** `KnowledgeQuery.min_similarity`: only passages whose cosine reaches it count (keyword
+  matches included); none → an empty result. The `knowledge_search` tool uses it for "not found".
+- **Telemetry.** `knowledge.retrieve` names the snapshots that answered (`snapshot_id`: `collection:snapshot`).
+- **Update requests.** `rag_requests` keeps questions the tools could not answer (200 characters, model, task,
+  stage, time); `SQLiteRAGStore.record_request` / `requests`. An additive table: the schema version stays 1.
+- **Reranker.** `SQLiteRAGStore.open(..., reranker=)` takes an optional `rerank(query, passages)`;
+  `integrations/knowledge/rerank.py` is the NIM ranking API client. It orders `rerank_candidates` fused
+  candidates before the limit applies.
+- **Sources fetched by commands.** `remote_sources.fetch_hf_model_card("org/repo@rev")` reads a model card at the
+  revision's commit; `skillbank.convert_skill_bank(root, revision=...)` turns a tao-skill-bank checkout into cards
+  and a registry layer. Agents never call either.

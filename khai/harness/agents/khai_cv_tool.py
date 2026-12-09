@@ -307,6 +307,15 @@ def khai_cv_instructions(role: KhaiCvRole) -> str:
     return f"{rules}\n{agent_instructions(role.instructions)}"
 
 
+ANSWER_INSTRUCTION = "answer"  # cv_agent.CvInstruction.ANSWER: a knowledge question, no plan
+
+
+def _proposed(run: Any) -> bool:
+    """Whether a CV agent run of this turn may have proposed a plan (every run but an ``answer``)."""
+    instruction = getattr(getattr(run, "task", None), "instruction", None)
+    return getattr(instruction, "value", instruction) != ANSWER_INSTRUCTION
+
+
 class KhaiCvActionHandler:
     """Run one khai.cv action for a tool call and return its JSON output as ``{"result": …}``.
 
@@ -341,8 +350,17 @@ class KhaiCvActionHandler:
                 message="Use /model (deft vlm) to set KHAI_DEFT_MODEL and KHAI_DEFT_BASE_URL.",
                 details={"error": {"code": "deft_not_configured"}},
             )
+        if (context.handoff or {}).get("instruction") == ANSWER_INSTRUCTION and self._action in (
+            "task-draft",
+            PROPOSE_ACTION,
+        ):
+            return ToolFailure(
+                kind=ToolFailureKind.NOT_ALLOWED,
+                message="This run answers a question: it drafts and proposes no plan",
+                details={"error": {"code": "answer_proposes_nothing"}},
+            )
         if self._action == APPROVE_ACTION and any(
-            run.agent.name == CV_AGENT_NAME for run in context.agent_runs
+            run.agent.name == CV_AGENT_NAME and _proposed(run) for run in context.agent_runs
         ):
             return ToolFailure(
                 kind=ToolFailureKind.TOOL_ERROR,

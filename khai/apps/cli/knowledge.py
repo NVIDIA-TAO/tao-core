@@ -38,9 +38,17 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
         action="append",
         help="read through configured Storage Controller",
     )
-    build.add_argument(
-        "--expected-sha256", help="optional integrity pin for one storage object"
+    sources.add_argument("--skillbank", type=Path, help="a tao-skill-bank checkout at a release tag")
+    sources.add_argument(
+        "--generated",
+        action="store_true",
+        help="KHAI's own cards for --collection, generated from this release (see generate)",
     )
+    build.add_argument(
+        "--site", type=Path, help="CV site file: its knowledge registry layer (with --generated)"
+    )
+    build.add_argument("--skillbank-ref", help="the skill bank's tag or commit (with --skillbank)")
+    build.add_argument("--expected-sha256", help="optional integrity pin for one storage object")
     _add_storage_arguments(build)
     build.add_argument("--collection", required=True)
     build.add_argument("--snapshot", required=True)
@@ -50,26 +58,92 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
     build.add_argument("--publish", action="store_true")
     build.add_argument("--operation-id")
     build.add_argument("--expected-generation", type=int)
-    for name in ("publish", "retire"):
-        command = commands.add_parser(
-            name, help=f"{name} an exact snapshot with a generation check"
-        )
+    for name, text in (
+        ("publish", "publish an exact snapshot with a generation check"),
+        ("retire", "retire an exact snapshot with a generation check"),
+        ("rollback", "make an earlier published snapshot current again, with a generation check"),
+    ):
+        command = commands.add_parser(name, help=text)
         command.add_argument("--collection", required=True)
         command.add_argument("--snapshot", required=True)
         command.add_argument("--operation-id", required=True)
         command.add_argument("--expected-generation", type=int, required=True)
-    head = commands.add_parser(
-        "head", help="show a collection's current snapshot and generation"
+    skillbank = commands.add_parser(
+        "skillbank", help="convert a tao-skill-bank checkout: site registry facts and TAO knowledge cards"
     )
+    skillbank.add_argument("--path", type=Path, required=True)
+    skillbank.add_argument("--ref", required=True, help="the checkout's release tag or commit")
+    skillbank.add_argument(
+        "--registry-out", type=Path, required=True, help="directory for the site registry YAML"
+    )
+    skillbank.add_argument(
+        "--cards-out", type=Path, help="directory for the Markdown cards, one folder per collection"
+    )
+    stale = commands.add_parser(
+        "stale", help="list registry facts and findings not verified within --days (exit 1 when any: for CI)"
+    )
+    stale.add_argument("--days", type=int, default=180)
+    stale.add_argument("--as-of", help="ISO date to count from (default: today)")
+    stale.add_argument("--site", type=Path, help="CV site file: its knowledge registry layer too")
+    generate = commands.add_parser(
+        "generate", help="write KHAI's generated knowledge cards to a directory, one folder per collection"
+    )
+    generate.add_argument("--out", type=Path, required=True)
+    generate.add_argument("--site", type=Path, help="CV site file: its knowledge registry layer")
+    requests = commands.add_parser(
+        "requests", help="list the questions the knowledge tools could not answer (newest first)"
+    )
+    requests.add_argument("--limit", type=int, default=100)
+    head = commands.add_parser("head", help="show a collection's current snapshot and generation")
     head.add_argument("--collection", required=True)
     rebuild = commands.add_parser(
         "rebuild-index", help="rebuild keyword index from stored records"
     )
     rebuild.add_argument("--collection", required=True)
     rebuild.add_argument("--snapshot", required=True)
-    query = commands.add_parser(
-        "query", help="retrieve evidence without calling a chat model"
+    refresh = commands.add_parser(
+        "refresh",
+        help="build a new snapshot from sources, evaluate it staged, and publish only if it is not worse",
     )
+    refresh.add_argument("--collection", required=True)
+    refresh.add_argument("--snapshot", required=True)
+    refresh.add_argument(
+        "--from",
+        dest="sources",
+        action="append",
+        required=True,
+        help="khai | skillbank:PATH@REF | hf:ORG/REPO@REVISION | docs:DIR (repeatable)",
+    )
+    refresh.add_argument("--approved-by", required=True)
+    refresh.add_argument("--operation-id", required=True)
+    refresh.add_argument("--expected-generation", type=int, required=True)
+    refresh.add_argument("--site", type=Path, help="CV site file (for --from khai)")
+    refresh.add_argument("--questions", type=Path, help="question set YAML (default: the shipped khai set)")
+    refresh.add_argument("--limit", type=int, default=5)
+    refresh.add_argument("--min-similarity", type=float)
+    refresh.add_argument("--min-recall", type=float, default=0.0)
+    refresh.add_argument("--min-no-answer", type=float, default=0.0)
+    refresh.add_argument(
+        "--no-evaluation",
+        action="store_true",
+        help="publish without evaluating (when no question covers the collection)",
+    )
+    evaluate = commands.add_parser(
+        "evaluate",
+        help="score retrieval on a question set (recall@k, MRR, no-answer accuracy) against floors",
+    )
+    evaluate.add_argument("--questions", type=Path, help="question set YAML (default: the shipped khai set)")
+    evaluate.add_argument("--session-id", default="knowledge-evaluation")
+    evaluate.add_argument("--collection", help="only the questions of this collection, searched alone")
+    evaluate.add_argument("--snapshot", help="pin this snapshot of --collection")
+    evaluate.add_argument(
+        "--staged", action="store_true", help="the --snapshot is still building (not published)"
+    )
+    evaluate.add_argument("--limit", type=int, default=5, help="k of recall@k")
+    evaluate.add_argument("--min-similarity", type=float, help="a passage must reach this cosine to count")
+    evaluate.add_argument("--min-recall", type=float, default=0.0)
+    evaluate.add_argument("--min-no-answer", type=float, default=0.0)
+    query = commands.add_parser("query", help="retrieve evidence without calling a chat model")
     query.add_argument("--text", required=True)
     query.add_argument(
         "--session-id", required=True, help="session identity for the configured scope"
@@ -141,6 +215,12 @@ def run(
     arguments: argparse.Namespace, environment: Mapping[str, str], out: TextIO
 ) -> int:
     """Execute local administration with configured scope; never contact the chat gateway."""
+    if arguments.command in LOCAL_COMMANDS:  # read the shipped and site knowledge only: no RAG store needed
+        result = {"generate": _generate, "stale": _stale, "skillbank": _skillbank}[arguments.command](
+            arguments
+        )
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True), file=out)
+        return STALE_EXIT if result.get("stale") else 0
     env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
     dotenv = load_dotenv_file(env_file) if env_file.is_file() else {}
     if environment is os.environ:
@@ -158,16 +238,31 @@ def run(
     _validate_command(arguments, configured)
     result = asyncio.run(_execute(arguments, configured, scope, settings))
     print(json.dumps(result, ensure_ascii=False, sort_keys=True), file=out)
-    return 0
+    return 1 if result.get("passed") is False or result.get("published") is False else 0
 
 
-def _validate_command(
-    arguments: argparse.Namespace, settings: KnowledgeSettings
-) -> None:
+def _validate_command(arguments: argparse.Namespace, settings: KnowledgeSettings) -> None:
+    if arguments.command == "requests":
+        return
+    if arguments.command == "evaluate":
+        if (arguments.staged or arguments.snapshot) and not (arguments.snapshot and arguments.collection):
+            raise ValidationError(
+                "invalid_evaluation", "--staged and --snapshot need both --snapshot and --collection"
+            )
+        if not 1 <= arguments.limit <= 100:
+            raise ValidationError("invalid_evaluation", "--limit must be between 1 and 100")
+        for name in ("min_recall", "min_no_answer"):
+            if not 0 <= getattr(arguments, name) <= 1:
+                raise ValidationError("invalid_evaluation", "Quality floors must be between 0 and 1")
     if arguments.command == "build":
         from khai.apps.bootstrap.knowledge_sources import validate_source_count
 
-        validate_source_count(len(arguments.storage_key or arguments.source))
+        if bool(arguments.skillbank) != bool(arguments.skillbank_ref):
+            raise ValidationError("invalid_skill_bank", "--skillbank and --skillbank-ref go together")
+        if not arguments.generated and not arguments.skillbank:
+            validate_source_count(len(arguments.storage_key or arguments.source))
+        elif arguments.site is not None and not arguments.site.is_file():
+            raise ValidationError("invalid_site_file", "The --site file does not exist")
         _storage_values(arguments)
     requested = arguments.collection
     names = (
@@ -180,7 +275,15 @@ def _validate_command(
             "knowledge_collection_disabled",
             "Collection is not configured for this application",
         )
-    publishes = arguments.command in {"publish", "retire"} or (
+    if arguments.command in ("refresh", "evaluate"):
+        if not 1 <= arguments.limit <= 100:
+            raise ValidationError("invalid_evaluation", "--limit must be between 1 and 100")
+        if arguments.min_similarity is not None and not -1 <= arguments.min_similarity <= 1:
+            raise ValidationError("invalid_evaluation", "--min-similarity must be between -1 and 1")
+        for name in ("min_recall", "min_no_answer"):
+            if not 0 <= getattr(arguments, name) <= 1:
+                raise ValidationError("invalid_evaluation", "Quality floors must be between 0 and 1")
+    publishes = arguments.command in {"publish", "retire", "rollback", "refresh"} or (
         arguments.command == "build" and arguments.publish
     )
     if publishes and (
@@ -256,12 +359,19 @@ async def _execute_with_telemetry(
             )
             evidence = await store.knowledge.retrieve(query)
             return {"evidence": [item.to_dict() for item in evidence]}
+        if arguments.command == "evaluate":
+            return await _evaluate(arguments, settings, scope, store, telemetry)
+        if arguments.command == "requests":
+            return {"requests": await store.requests(limit=arguments.limit)}
+        if arguments.command == "refresh":
+            return await _refresh(arguments, settings, scope, resources, telemetry)
         collection = CollectionKey(scope=scope, collection=arguments.collection)
         if arguments.command == "head":
             return (await store.collections.get_head(collection)).to_dict()
         key = SnapshotKey(collection=collection, snapshot=arguments.snapshot)
-        if arguments.command in {"publish", "retire"}:
-            operation = getattr(store.collections, arguments.command)
+        if arguments.command in {"publish", "retire", "rollback"}:
+            name = "restore" if arguments.command == "rollback" else arguments.command
+            operation = getattr(store.collections, name)
             return (
                 await operation(
                     key,
@@ -278,7 +388,17 @@ async def _execute_with_telemetry(
             stage_snapshot,
         )
 
-        if arguments.storage_key:
+        if arguments.generated:
+            from khai.apps.bootstrap.knowledge_sources import generated_sources
+
+            sources = await asyncio.to_thread(generated_sources, arguments.collection, arguments.site)
+        elif arguments.skillbank:
+            from khai.apps.bootstrap.knowledge_sources import skill_bank_sources
+
+            sources = await asyncio.to_thread(
+                skill_bank_sources, arguments.skillbank, arguments.skillbank_ref, arguments.collection
+            )
+        elif arguments.storage_key:
             from khai.apps.bootstrap.knowledge_sources import read_storage_sources
 
             sources = await read_storage_sources(
@@ -318,6 +438,280 @@ async def _execute_with_telemetry(
         return report.to_dict()
     finally:
         await resources.close()
+
+
+async def _evaluate(
+    arguments: argparse.Namespace, settings: KnowledgeSettings, scope: AccessScope, store, telemetry
+) -> dict:
+    """Score retrieval on the question set; ``passed`` says whether both floors hold. Case ids only, no text."""
+    from types import SimpleNamespace
+
+    from khai.core.cv.knowledge.questions import load_questions
+    from khai.integrations.knowledge.evaluation import RetrievalCase, evaluate_retrieval
+
+    try:
+        questions = await asyncio.to_thread(load_questions, arguments.questions)
+    except ValueError as error:
+        raise ValidationError("invalid_question_set", str(error)) from None
+    searched = (arguments.collection,) if arguments.collection else settings.collections
+    session = SessionKey(session_id=arguments.session_id, scope=scope)
+    cases, skipped = [], []
+    for question in questions:
+        collections = tuple(name for name in question.collections if name in searched)
+        if not collections:
+            skipped.append(question.id)
+            continue
+        cases.append(
+            RetrievalCase(
+                case_id=question.id,
+                query=KnowledgeQuery(
+                    session=session,
+                    text=question.question,
+                    collections=collections,
+                    snapshots=(arguments.snapshot,) if arguments.snapshot else (),
+                    limit=arguments.limit,
+                    min_similarity=arguments.min_similarity,
+                ),
+                relevant_sources=frozenset(question.expected_sources),
+            )
+        )
+    if not cases:
+        raise ValidationError("invalid_evaluation", "No question searches the selected collections")
+    provider = store.knowledge
+    if arguments.staged:
+        key = SnapshotKey(
+            collection=CollectionKey(scope=scope, collection=arguments.collection),
+            snapshot=arguments.snapshot,
+        )
+        provider = SimpleNamespace(retrieve=lambda query: store.knowledge.retrieve_snapshot(query, key))
+    result = await evaluate_retrieval(provider, tuple(cases), telemetry)
+    recall, no_answer = result["mean_recall_at_k"], result["no_answer_accuracy"]
+    result.update(
+        skipped=skipped,
+        floors={"recall_at_k": arguments.min_recall, "no_answer_accuracy": arguments.min_no_answer},
+        passed=(recall is None or recall >= arguments.min_recall)
+        and (no_answer is None or no_answer >= arguments.min_no_answer),
+    )
+    return result
+
+
+LOCAL_COMMANDS = ("generate", "stale", "skillbank")
+STALE_EXIT = 3  # `stale` found entries to re-verify (1 stays an invocation error), for CI
+
+
+def _stale(arguments: argparse.Namespace) -> dict:
+    """Registry facts and findings last verified more than ``--days`` before ``--as-of`` (today by default)."""
+    from datetime import date, timedelta
+
+    from khai.core.cv.knowledge import FINDINGS_DIR, load_registry
+    from khai.integrations.knowledge.sources import split_front_matter
+
+    if arguments.days < 0:
+        raise ValidationError("invalid_staleness", "--days must not be negative")
+    try:
+        as_of = date.fromisoformat(arguments.as_of) if arguments.as_of else date.today()
+    except ValueError:
+        raise ValidationError("invalid_staleness", "--as-of must be an ISO date") from None
+    before = as_of - timedelta(days=arguments.days)
+    try:
+        if arguments.site is not None:
+            from khai.harness.cv.loop.session import load_site
+
+            registry = load_site(arguments.site.expanduser().resolve()).registry()
+        else:
+            registry = load_registry()
+    except ValueError as error:
+        raise ValidationError("invalid_knowledge_registry", str(error)) from None
+    stale = [
+        {
+            "id": fact.id,
+            "kind": fact.kind.value,
+            "layer": fact.layer,
+            "verified_at": fact.entry["verified_at"],
+        }
+        for fact in registry.stale(before=before)
+    ]
+    for path in sorted(FINDINGS_DIR.glob("*.md")):
+        metadata, _ = split_front_matter(path.read_text(encoding="utf-8"))
+        verified = metadata.get("verified_at")
+        if verified is None or date.fromisoformat(verified[:10]) < before:
+            stale.append(
+                {
+                    "id": f"khai:findings/{path.stem}",
+                    "kind": "finding",
+                    "layer": "core",
+                    "verified_at": verified,
+                }
+            )
+    return {"before": before.isoformat(), "stale": stale}
+
+
+async def _refresh_sources(arguments: argparse.Namespace, telemetry) -> tuple:
+    """The sources ``--from`` names, in order; ``invalid_knowledge_source`` for a spec it cannot read."""
+    from khai.apps.bootstrap import knowledge_sources
+
+    sources = []
+    for spec in arguments.sources:
+        kind, _, value = spec.partition(":")
+        if spec == "khai":
+            sources += await asyncio.to_thread(
+                knowledge_sources.generated_sources, arguments.collection, arguments.site
+            )
+        elif kind == "skillbank" and "@" in value:
+            path, _, ref = value.rpartition("@")
+            sources += await asyncio.to_thread(
+                knowledge_sources.skill_bank_sources, Path(path), ref, arguments.collection
+            )
+        elif kind == "hf" and value:
+            from khai.integrations.knowledge.remote_sources import fetch_hf_model_card
+
+            sources.append(await fetch_hf_model_card(value))
+        elif kind == "docs" and value:
+            directory = Path(value).expanduser().resolve()
+            if not directory.is_dir():
+                raise ValidationError("invalid_knowledge_source", f"{spec}: not a directory")
+            files = sorted(
+                path
+                for path in directory.rglob("*")
+                if path.is_file()
+                and path.suffix.lower() in (".md", ".markdown", ".txt", ".pdf", ".html", ".htm")
+            )
+            sources += await knowledge_sources.read_local_sources(tuple(files), telemetry=telemetry)
+        else:
+            raise ValidationError(
+                "invalid_knowledge_source",
+                f"Unknown source {spec}: use khai, skillbank:PATH@REF, hf:ORG/REPO@REV or docs:DIR",
+            )
+    if len({source.source_id for source in sources}) != len(sources):
+        raise ValidationError("duplicate_knowledge_source", "Two --from sources give the same source id")
+    return tuple(sources)
+
+
+async def _refresh(
+    arguments: argparse.Namespace, settings: KnowledgeSettings, scope: AccessScope, resources, telemetry
+) -> dict:
+    """Stage a new snapshot, evaluate it against the floors and against the current head on the same questions,
+    and publish it only when it holds both; otherwise it stays staged and the report says why."""
+    from khai.integrations.knowledge.workflow import prepare_snapshot, stage_snapshot
+
+    store = resources.store
+    sources = await _refresh_sources(arguments, telemetry)
+    prepared = await asyncio.to_thread(
+        prepare_snapshot,
+        sources,
+        scope=scope,
+        collection=arguments.collection,
+        snapshot=arguments.snapshot,
+        approved_by=arguments.approved_by,
+        embedding_space=resources.embedder.space,
+        fits_document=resources.embedder.fits_document,
+        telemetry=telemetry,
+    )
+    staged = await stage_snapshot(store, prepared)
+    collection = CollectionKey(scope=scope, collection=arguments.collection)
+    head = await store.collections.get_head(collection)
+    report = {"staged": staged.to_dict(), "evaluation": {"staged": None, "current": None}, "published": False}
+    if not arguments.no_evaluation:
+        evaluation = argparse.Namespace(
+            questions=arguments.questions,
+            session_id="knowledge-refresh",
+            collection=arguments.collection,
+            snapshot=arguments.snapshot,
+            staged=True,
+            limit=arguments.limit,
+            min_similarity=arguments.min_similarity,
+            min_recall=arguments.min_recall,
+            min_no_answer=arguments.min_no_answer,
+        )
+        try:
+            new = await _evaluate(evaluation, settings, scope, store, telemetry)
+        except ValidationError as error:
+            report["reason"] = f"Not published: {error.info.message} (use --no-evaluation to publish anyway)"
+            return report
+        report["evaluation"]["staged"] = new
+        if head.current_snapshot is not None:
+            current = await _evaluate(
+                argparse.Namespace(
+                    **{**vars(evaluation), "snapshot": head.current_snapshot, "staged": False}
+                ),
+                settings,
+                scope,
+                store,
+                telemetry,
+            )
+            report["evaluation"]["current"] = current
+        else:
+            current = None
+        if not new["passed"]:
+            report["reason"] = "Not published: below the quality floors"
+            return report
+        for metric in ("mean_recall_at_k", "no_answer_accuracy"):
+            if (
+                current is not None
+                and current[metric] is not None
+                and (new[metric] or 0.0) + 1e-9 < current[metric]
+            ):
+                report["reason"] = (
+                    f"Not published: {metric} is worse than the current snapshot {head.current_snapshot}"
+                )
+                return report
+    receipt = await store.collections.publish(
+        prepared.spec.key,
+        operation_id=arguments.operation_id,
+        expected_generation=arguments.expected_generation,
+    )
+    report.update(published=True, receipt=receipt.to_dict())
+    return report
+
+
+def _skillbank(arguments: argparse.Namespace) -> dict:
+    """Write the skill bank's registry layer (``tao-skill-bank.yaml``) and, when asked, its cards."""
+    import yaml
+
+    from khai.core.cv.knowledge.schema import RegistryDocument
+    from khai.integrations.knowledge.skillbank import convert_skill_bank
+
+    try:
+        converted = convert_skill_bank(arguments.path.expanduser().resolve(), revision=arguments.ref)
+        RegistryDocument.check(converted.registry, "tao-skill-bank registry layer")
+    except ValueError as error:
+        raise ValidationError("invalid_skill_bank", str(error)) from None
+    registry = arguments.registry_out.expanduser().resolve()
+    registry.mkdir(parents=True, exist_ok=True)
+    (registry / "tao-skill-bank.yaml").write_text(
+        "# Generated by `khai knowledge skillbank`: facts from tao-skill-bank "
+        + arguments.ref
+        + "\n"
+        + yaml.safe_dump(converted.registry, sort_keys=False),
+        encoding="utf-8",
+    )
+    counts: dict[str, int] = {}
+    for doc in converted.documents:
+        counts[doc.collection] = counts.get(doc.collection, 0) + 1
+        if arguments.cards_out is not None:
+            target = arguments.cards_out.expanduser().resolve() / doc.collection / doc.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(doc.markdown, encoding="utf-8")
+    facts = sum(len(converted.registry.get(kind, ())) for kind in ("deploy_support", "hparam_findings"))
+    return {"registry": str(registry / "tao-skill-bank.yaml"), "facts": facts, "collections": counts}
+
+
+def _generate(arguments: argparse.Namespace) -> dict:
+    """Write every generated card to ``<out>/<collection>/<name>``; report the counts, never the text."""
+    from khai.apps.bootstrap.knowledge_sources import generated_documents
+
+    counts: dict[str, int] = {}
+    root = arguments.out.expanduser().resolve()
+    for doc in generated_documents(arguments.site):
+        target = (root / doc.collection / doc.name).resolve()
+        if not target.is_relative_to(root):
+            raise ValidationError(
+                "invalid_knowledge_card", f"Card {doc.source_id} would be written outside --out"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(doc.markdown, encoding="utf-8")
+        counts[doc.collection] = counts.get(doc.collection, 0) + 1
+    return {"out": str(root), "written": sum(counts.values()), "collections": counts}
 
 
 async def _execute(

@@ -1,0 +1,46 @@
+{
+  "models": {
+    "tao-train-dino": {
+      "actions": [
+        "distill",
+        "evaluate",
+        "export",
+        "gen_trt_engine",
+        "inference",
+        "quantize",
+        "train"
+      ],
+      "automl_enabled": true,
+      "failures": {},
+      "network_arch": "dino"
+    },
+    "tao-train-grounding-dino": {
+      "actions": [
+        "evaluate",
+        "export",
+        "gen_trt_engine",
+        "inference",
+        "quantize",
+        "train"
+      ],
+      "automl_enabled": true,
+      "failures": {},
+      "network_arch": "grounding_dino"
+    },
+    "tao-train-rtdetr": {
+      "actions": [
+        "distill",
+        "evaluate",
+        "export",
+        "gen_trt_engine",
+        "inference",
+        "quantize",
+        "train"
+      ],
+      "automl_enabled": true,
+      "failures": {},
+      "network_arch": "rtdetr"
+    }
+  },
+  "schema_version": 1
+}

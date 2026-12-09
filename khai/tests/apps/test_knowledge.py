@@ -711,3 +711,505 @@ def test_gateway_construction_failure_closes_rag_resources(tmp_path):
             stderr=io.StringIO(),
         )
     application.close_resources.assert_awaited_once()
+
+
+def _endpoint_environment(tmp_path, **changes):
+    return {
+        **environment(tmp_path),
+        "KHAI_RAG_EMBEDDING_BACKEND": "endpoint",
+        "KHAI_RAG_EMBEDDING_MODEL": "nvidia/llama-nemotron-embed-1b-v2",
+        "KHAI_RAG_EMBEDDING_BASE_URL": "https://inference.example/v1",
+        "KHAI_RAG_EMBEDDING_REVISION": "hosted-2026-12",
+        "KHAI_RAG_EMBEDDING_DIMENSIONS": "2048",
+        **changes,
+    }
+
+
+def test_endpoint_input_types_truncate_and_timeout_reach_the_embedding_client(tmp_path):
+    settings = KnowledgeSettings.from_environment(
+        _endpoint_environment(
+            tmp_path,
+            KHAI_RAG_EMBEDDING_DOCUMENT_INPUT_TYPE="passage",
+            KHAI_RAG_EMBEDDING_QUERY_INPUT_TYPE="query",
+            KHAI_RAG_EMBEDDING_TRUNCATE="END",
+            KHAI_RAG_TIMEOUT_SECONDS="45",
+        )
+    )
+
+    async def exercise():
+        resources = await open_knowledge(settings, AccessScope(user_id="u", workspace_id="w"))
+        try:
+            config = resources.embedder.config
+            assert (config.document_input_type, config.query_input_type, config.truncate) == (
+                "passage",
+                "query",
+                "END",
+            )
+            assert config.timeout_seconds == 45
+        finally:
+            await resources.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"KHAI_RAG_EMBEDDING_DOCUMENT_INPUT_TYPE": "passage"},
+        {"KHAI_RAG_EMBEDDING_TRUNCATE": "END"},
+    ],
+)
+def test_input_types_and_truncate_are_endpoint_only_settings(tmp_path, changes):
+    with pytest.raises(ValidationError):
+        KnowledgeSettings.from_environment({**environment(tmp_path), **changes})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"KHAI_RAG_EMBEDDING_QUERY_INPUT_TYPE": "query"}, {"KHAI_RAG_EMBEDDING_TRUNCATE": "MIDDLE"}],
+)
+def test_endpoint_input_types_come_in_pairs_and_truncate_is_known(tmp_path, changes):
+    with pytest.raises(ValidationError):
+        KnowledgeSettings.from_environment(_endpoint_environment(tmp_path, **changes))
+
+
+def _build(tmp_path, snapshot, *publish):
+    source = tmp_path / f"{snapshot}.md"
+    source.write_text(f"# Detection {snapshot}\n\nDetection improves with labelled examples ({snapshot}).\n")
+    return command(
+        tmp_path,
+        "build",
+        "--source",
+        str(source),
+        "--collection",
+        "cv-docs",
+        "--snapshot",
+        snapshot,
+        "--approved-by",
+        "test-reviewer",
+        *publish,
+    )
+
+
+def test_rollback_makes_an_earlier_published_snapshot_current_with_a_generation_check(tmp_path):
+    assert _build(tmp_path, "one", "--publish", "--operation-id", "p1", "--expected-generation", "0")[0] == 0
+    assert _build(tmp_path, "two", "--publish", "--operation-id", "p2", "--expected-generation", "1")[0] == 0
+    arguments = ("rollback", "--collection", "cv-docs", "--snapshot", "one", "--operation-id", "r1")
+    code, receipt, error = command(tmp_path, *arguments, "--expected-generation", "2")
+    assert code == 0, error
+    assert receipt["head"]["current_snapshot"] == "one" and receipt["head"]["generation"] == 3
+    code, results, error = command(tmp_path, "query", "--text", "Detection", "--session-id", "cli")
+    assert {item["record"]["ref"]["snapshot"] for item in results["evidence"]} == {"one"}
+    with pytest.raises(SystemExit):  # argparse: --expected-generation is required
+        command(tmp_path, *arguments)
+
+
+def _knowledge_command(tmp_path, collections, *args):
+    out, err = io.StringIO(), io.StringIO()
+    with patch(
+        "khai.integrations.knowledge.embeddings.LocalCPUEmbeddingProvider.open",
+        new=AsyncMock(return_value=Embeddings()),
+    ):
+        code = main(
+            ["knowledge", *args],
+            environment={**environment(tmp_path), "KHAI_RAG_COLLECTIONS": collections},
+            stdout=out,
+            stderr=err,
+        )
+    return code, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
+
+
+def test_generate_writes_the_khai_cards_by_collection(tmp_path):
+    code, result, error = _knowledge_command(
+        tmp_path, "khai-methods", "generate", "--out", str(tmp_path / "cards")
+    )
+    assert code == 0, error
+    card = tmp_path / "cards" / "khai-methods" / "methods" / "gap_analysis" / "astra_attribute.md"
+    assert card.is_file() and "max_calls" in card.read_text()
+    assert result["collections"]["khai-methods"] >= 1 and result["written"] == sum(
+        result["collections"].values()
+    )
+
+
+def test_build_from_the_generated_cards_fills_one_collection_with_filters_and_provenance(tmp_path):
+    code, report, error = _knowledge_command(
+        tmp_path,
+        "khai-methods",
+        "build",
+        "--generated",
+        "--collection",
+        "khai-methods",
+        "--snapshot",
+        "g1",
+        "--approved-by",
+        "generator",
+        "--publish",
+        "--operation-id",
+        "g1",
+        "--expected-generation",
+        "0",
+    )
+    assert code == 0, error
+    assert report["record_count"] >= 22 and report["receipt"]["head"]["current_snapshot"] == "g1"
+    code, results, error = _knowledge_command(
+        tmp_path, "khai-methods", "query", "--text", "max_calls", "--session-id", "cli"
+    )
+    record = results["evidence"][0]["record"]
+    assert record["ref"]["collection"] == "khai-methods" and record["provenance"]["source_id"].startswith(
+        "khai:methods/"
+    )
+    assert record["stage"] and record["provenance"]["source_url"].startswith("khai/core/cv/")
+
+
+def test_generated_build_refuses_a_collection_with_no_generated_cards(tmp_path):
+    code, _, error = _knowledge_command(
+        tmp_path,
+        "cv-docs",
+        "build",
+        "--generated",
+        "--collection",
+        "cv-docs",
+        "--snapshot",
+        "g1",
+        "--approved-by",
+        "generator",
+    )
+    assert code != 0 and "no_generated_knowledge" in error
+
+
+def _questions(tmp_path, rows):
+    import yaml
+
+    path = tmp_path / "questions.yaml"
+    path.write_text(yaml.safe_dump({"schema_version": 1, "questions": rows}))
+    return path
+
+
+QUESTIONS = [
+    {
+        "id": "astra",
+        "kind": "method",
+        "question": "astra_attribute max_calls",
+        "collections": ["khai-methods"],
+        "expected_sources": ["khai:methods/gap_analysis/astra_attribute"],
+    },
+    {
+        "id": "none",
+        "kind": "unanswerable",
+        "question": "sourdough bread",
+        "collections": ["khai-methods"],
+        "expected_sources": [],
+    },
+    {
+        "id": "other",
+        "kind": "workflow",
+        "question": "deft steps",
+        "collections": ["khai-workflows"],
+        "expected_sources": ["khai:workflows/deft"],
+    },
+]
+
+
+def test_evaluate_a_staged_snapshot_before_publishing_it_and_report_the_gate(tmp_path):
+    collections = "khai-methods"
+    build = (
+        "build",
+        "--generated",
+        "--collection",
+        "khai-methods",
+        "--snapshot",
+        "g1",
+        "--approved-by",
+        "gen",
+    )
+    assert _knowledge_command(tmp_path, collections, *build)[0] == 0
+    questions = _questions(tmp_path, QUESTIONS)
+    arguments = (
+        "evaluate",
+        "--questions",
+        str(questions),
+        "--collection",
+        "khai-methods",
+        "--snapshot",
+        "g1",
+        "--staged",
+        "--min-recall",
+        "0",
+        "--min-no-answer",
+        "0",
+    )
+    code, result, error = _knowledge_command(tmp_path, collections, *arguments)
+    assert code == 0, error
+    assert result["case_count"] == 2 and result["skipped"] == ["other"] and result["passed"] is True
+    assert "sourdough" not in json.dumps(result)
+    code, result, _ = _knowledge_command(tmp_path, collections, *arguments[:-4], "--min-recall", "1.1")
+    assert code != 0
+
+
+def test_evaluate_refuses_a_staged_run_without_a_snapshot(tmp_path):
+    questions = _questions(tmp_path, QUESTIONS)
+    code, _, error = _knowledge_command(
+        tmp_path, "khai-methods", "evaluate", "--questions", str(questions), "--staged"
+    )
+    assert code != 0 and "staged" in error
+
+
+def _agents_with(rag):
+    return _build_agents(
+        _AgentSettings(
+            llm=LLMSettings(
+                model_name="fake",
+                max_context_tokens=8000,
+                max_output_tokens=100,
+                base_url="https://example.invalid/v1",
+                api_key_env_var="FAKE_KEY",
+            ),
+            cv=KhaiCvToolSettings(config_path=Path("/configured/cv.json")),
+            gateway=AgentRef(name="intake", version="1"),
+            knowledge=catalog_policy("catalog-v1"),
+            rag=rag,
+        ),
+        RetrievalPorts(knowledge=CompositionKnowledge()),
+    )
+
+
+def test_the_cv_and_feedback_agents_get_the_knowledge_tools_and_intake_does_not():
+    agents = _agents_with(KnowledgeSettings(collections=("cv-docs", "khai-methods", "tao-models")))
+    registry = agents.intake._builder.dispatcher.registry
+    intake = {tool.name for tool in agents.intake.definition.allowed_tools}
+    cv_agent = registry.resolve(DELEGATE_TOOL).handler._agent._agent.definition
+    feedback = registry.resolve(FEEDBACK_TOOL).handler._agent._agent.definition
+    for definition in (cv_agent, feedback):
+        assert {"knowledge_search", "model_facts"} <= {tool.name for tool in definition.allowed_tools}
+        assert "cite" in definition.instructions
+    assert not {"knowledge_search", "model_facts"} & intake
+    # Intake pre-retrieves only the general documents, not the CV knowledge collections
+    assert [source.collections for source in agents.intake.definition.retrieval.knowledge_sources] == [
+        ("cv-docs",)
+    ]
+
+
+def test_without_rag_model_facts_still_answers_and_knowledge_search_says_it_is_not_configured():
+    agents = _agents_with(None)
+    registry = agents.intake._builder.dispatcher.registry
+    feedback = registry.resolve(FEEDBACK_TOOL).handler._agent._agent.definition
+    assert {"knowledge_search", "model_facts"} <= {tool.name for tool in feedback.allowed_tools}
+    from khai.harness.agents.knowledge_tools import KNOWLEDGE_SEARCH_TOOL
+    from khai.harness.tools.registry import ToolContext
+
+    result = asyncio.run(
+        registry.resolve(KNOWLEDGE_SEARCH_TOOL).handler({"query": "x"}, ToolContext(owner="u"))
+    )
+    assert "not configured" in result.message
+
+
+def test_intake_collections_can_be_set_explicitly(tmp_path):
+    settings = KnowledgeSettings.from_environment(
+        {
+            **environment(tmp_path),
+            "KHAI_RAG_COLLECTIONS": "cv-docs,khai-methods",
+            "KHAI_RAG_INTAKE_COLLECTIONS": "khai-methods",
+        }
+    )
+    assert settings.intake_collections == ("khai-methods",)
+    with pytest.raises(ValidationError):
+        KnowledgeSettings.from_environment(
+            {**environment(tmp_path), "KHAI_RAG_INTAKE_COLLECTIONS": "not-configured"}
+        )
+
+
+def test_the_tool_similarity_floor_is_a_cosine(tmp_path):
+    assert (
+        KnowledgeSettings.from_environment(
+            {**environment(tmp_path), "KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY": "0.35"}
+        ).tool_min_similarity
+        == 0.35
+    )
+    with pytest.raises(ValidationError):
+        KnowledgeSettings.from_environment(
+            {**environment(tmp_path), "KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY": "2"}
+        )
+
+
+def test_requests_lists_the_questions_the_knowledge_base_could_not_answer(tmp_path):
+    async def record():
+        from khai.apps.bootstrap.knowledge import open_knowledge
+
+        settings = KnowledgeSettings.from_environment(environment(tmp_path))
+        with patch(
+            "khai.integrations.knowledge.embeddings.LocalCPUEmbeddingProvider.open",
+            new=AsyncMock(return_value=Embeddings()),
+        ):
+            resources = await open_knowledge(
+                settings, AccessScope(user_id="dummy-user", workspace_id="test-workspace")
+            )
+        await resources.store.record_request(
+            question="INT8 on Orin?", collections=("cv-docs",), model=None, task=None, stage=None
+        )
+        await resources.close()
+
+    asyncio.run(record())
+    code, result, error = command(tmp_path, "requests", "--limit", "5")
+    assert code == 0, error
+    assert [item["question"] for item in result["requests"]] == ["INT8 on Orin?"]
+
+
+def _local(*args):
+    out, err = io.StringIO(), io.StringIO()
+    code = main(["knowledge", *args], environment={"KHAI_ENV_FILE": "/absent.env"}, stdout=out, stderr=err)
+    return code, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
+
+
+def test_stale_lists_facts_and_findings_not_verified_within_the_window_and_fails_ci():
+    code, result, error = _local("stale", "--as-of", "2026-12-01", "--days", "0")
+    assert code == 3, error
+    ids = {item["id"] for item in result["stale"]}
+    assert "siglip2_pas_no_augmentation" in ids  # verified 2026-11-24
+    assert "khai:findings/astra-knn-mining-queries" in ids  # verified 2026-11-23
+    assert "siglip2_pas_lora_pas_v31" not in ids  # verified 2026-12-09
+    code, result, error = _local("stale", "--as-of", "2026-12-09", "--days", "365")
+    assert code == 0 and result["stale"] == []
+
+
+def test_generate_and_stale_need_no_rag_configuration(tmp_path):
+    assert _local("generate", "--out", str(tmp_path / "cards"))[0] == 0
+
+
+SKILL_BANK = Path(__file__).parents[1] / "integrations" / "fixtures" / "skillbank"
+
+
+def test_skillbank_writes_a_site_registry_layer_and_cards(tmp_path):
+    from khai.core.cv.knowledge import FactKind, load_registry
+
+    code, result, error = _local(
+        "skillbank",
+        "--path",
+        str(SKILL_BANK),
+        "--ref",
+        "7.3.1",
+        "--registry-out",
+        str(tmp_path / "registry"),
+        "--cards-out",
+        str(tmp_path / "cards"),
+    )
+    assert code == 0, error
+    registry = load_registry(tmp_path / "registry")
+    assert (
+        registry.facts(FactKind.DEPLOY_SUPPORT, model="grounding_dino", precision="int8")[0].layer == "site"
+    )
+    assert (tmp_path / "cards" / "tao-models" / "models" / "tao-train-rtdetr.md").is_file()
+    assert result["facts"] > 0 and result["collections"]["tao-models"] == 2
+
+
+def test_build_from_the_skill_bank_fills_a_tao_collection_pinned_to_its_tag(tmp_path):
+    code, report, error = _knowledge_command(
+        tmp_path,
+        "tao-models",
+        "build",
+        "--skillbank",
+        str(SKILL_BANK),
+        "--skillbank-ref",
+        "7.3.1",
+        "--collection",
+        "tao-models",
+        "--snapshot",
+        "t1",
+        "--approved-by",
+        "converter",
+    )
+    assert code == 0, error
+    assert report["record_count"] > 0 and report["source_count"] == 2
+
+
+def _refresh(tmp_path, snapshot, generation, *sources, extra=()):
+    questions = _questions(tmp_path, QUESTIONS[:2])
+    arguments = [
+        "refresh",
+        "--collection",
+        "khai-methods",
+        "--snapshot",
+        snapshot,
+        "--approved-by",
+        "admin",
+        "--operation-id",
+        f"refresh-{snapshot}",
+        "--expected-generation",
+        str(generation),
+        "--questions",
+        str(questions),
+    ]
+    for source in sources:
+        arguments += ["--from", source]
+    return _knowledge_command(tmp_path, "khai-methods", *arguments, *extra)
+
+
+def test_refresh_publishes_a_new_snapshot_only_when_its_evaluation_holds(tmp_path):
+    code, result, error = _refresh(tmp_path, "r1", 0, "khai")
+    assert code == 0, error
+    assert result["published"] is True and result["receipt"]["head"]["current_snapshot"] == "r1"
+    assert (
+        result["evaluation"]["staged"]["mean_recall_at_k"] == 1.0 and result["evaluation"]["current"] is None
+    )
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "other.md").write_text("# Unrelated\n\nNothing about the gap analysis methods.\n")
+    code, result, error = _refresh(tmp_path, "r2", 1, f"docs:{docs}")
+    assert code == 1 and result["published"] is False and "worse" in result["reason"]
+    code, head, _ = _knowledge_command(tmp_path, "khai-methods", "head", "--collection", "khai-methods")
+    assert head["current_snapshot"] == "r1"
+
+
+def test_refresh_refuses_to_publish_below_the_floors(tmp_path):
+    code, result, _ = _refresh(tmp_path, "r1", 0, "khai", extra=("--min-no-answer", "1"))
+    assert code == 1 and result["published"] is False and "floor" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "source", ["unknown:x", "hf:not-a-repo", "skillbank:/missing@7.3.1", "docs:/missing"]
+)
+def test_refresh_refuses_an_invalid_source(tmp_path, source):
+    code, _, error = _refresh(tmp_path, "r1", 0, source)
+    assert code != 0 and error
+
+
+def test_a_configured_reranker_reaches_the_store(tmp_path):
+    settings = KnowledgeSettings.from_environment(
+        {
+            **environment(tmp_path),
+            "KHAI_RAG_RERANK_URL": "https://rank.example/v1/ranking",
+            "KHAI_RAG_RERANK_MODEL": "nvidia/nemotron-3.5-rerank-8b",
+            "KHAI_RAG_RERANK_API_KEY_ENV_VAR": "RERANK_KEY",
+            "KHAI_RAG_RERANK_CANDIDATES": "30",
+        }
+    )
+
+    async def exercise():
+        with patch(
+            "khai.integrations.knowledge.embeddings.LocalCPUEmbeddingProvider.open",
+            new=AsyncMock(return_value=Embeddings()),
+        ):
+            resources = await open_knowledge(settings, AccessScope(user_id="u", workspace_id="w"))
+        try:
+            assert resources.store.reranker.config.model == "nvidia/nemotron-3.5-rerank-8b"
+            assert resources.store.config.rerank_candidates == 30
+        finally:
+            await resources.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"KHAI_RAG_RERANK_URL": "https://rank.example/v1/ranking"},  # no model
+        {"KHAI_RAG_RERANK_MODEL": "m"},  # no URL
+        {
+            "KHAI_RAG_RERANK_URL": "https://r.example/x",
+            "KHAI_RAG_RERANK_MODEL": "m",
+            "KHAI_RAG_RERANK_CANDIDATES": "0",
+        },
+    ],
+)
+def test_reranker_settings_come_together(tmp_path, changes):
+    with pytest.raises(ValidationError):
+        KnowledgeSettings.from_environment({**environment(tmp_path), **changes})

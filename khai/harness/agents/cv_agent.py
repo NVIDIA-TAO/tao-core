@@ -13,11 +13,14 @@ structured task, a ``CvTask``, handed over by Intake through the ``cv_agent`` to
   that plan (``plan-approve``), which waits queued until the plan scheduler submits it to the plan
   executor. When the request lacks something that neither it nor the defaults give, the run ends
   with a report saying what it needs; Intake asks the user and hands over the completed request.
+- ``answer``: the intent is a CV knowledge question. The CV agent answers it from the knowledge
+  tools (``model_facts``, ``knowledge_search``) and the catalog, with citations; ``task-draft`` and
+  ``plan-propose`` are refused in such a run, and it does not hold back an approval in the turn.
 
-The CV agent only proposes plans. Everything after (judging each gear stage, deciding the next
-step, and the user's commands to change or stop a plan, posted as plan commands) is the plan
-supervisor's work in the plan executor (``agents/plan_supervisor.py``). The plan state always
-comes from the khai.cv tools.
+The CV agent only proposes plans and answers questions. Everything after (judging each gear stage,
+deciding the next step, and the user's commands to change or stop a plan, posted as plan commands)
+is the plan supervisor's work in the plan executor (``agents/plan_supervisor.py``). The plan state
+always comes from the khai.cv tools.
 """
 
 from collections.abc import Mapping
@@ -38,6 +41,7 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_instructions,
     khai_cv_tool_refs,
 )
+from khai.harness.agents.knowledge_tools import KNOWLEDGE_TOOL_RULES
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
 from khai.harness.tools.registry import BoundTool, ToolEffect
@@ -53,9 +57,12 @@ khai-cv tools, following your instructions below. You never create, run, change 
 the user approves your proposal through Intake, then the plan executor and the plan supervisor
 run it.
 
-You are woken with a JSON task: the `instruction` (`propose`), the `intent` (the request Intake
-wrote from what the user said) and your `earlier_reports`. Propose a plan from the intent (the
-Execution Contract below).
+You are woken with a JSON task: the `instruction` (`propose` or `answer`), the `intent` (the request
+Intake wrote from what the user said) and your `earlier_reports`. With `propose`, propose a plan from
+the intent (the Execution Contract below). With `answer`, the intent is a CV knowledge question (a
+model, method, Astra, dataset format, licence, deployment, TAO model or past finding): answer it from
+`model_facts`, `knowledge_search` and `catalog` only, citing what you use, and never propose,
+draft or change a plan; when they do not have the answer, report that it is not in the knowledge base.
 
 You never talk to the user and never ask questions. End with a short report:
 
@@ -72,7 +79,10 @@ DELEGATE_RULES = f"""\
 ## The `{DELEGATE_TOOL_NAME}` tool
 
 Hand a new plan to the CV agent with one `{DELEGATE_TOOL_NAME}` call: `instruction` `propose` and
-the `intent`, the request you wrote from what the user said.
+the `intent`, the request you wrote from what the user said. Hand a CV knowledge question (how a
+method or Astra works, what a dataset format needs, a model's licence, deploy support or measured
+results, a TAO model) with `instruction` `answer` and the question as the `intent`: the CV agent
+answers it from the knowledge base with citations and creates no proposal.
 
 The CV agent only proposes plans: it keeps the proposal for the user's approval and creates
 nothing. Once the user approves it, `plan_approve` creates exactly that plan; it is then queued
@@ -85,6 +95,7 @@ The CV agent reports the proposal, missing user inputs, or the operator setup re
 
 class CvInstruction(str, Enum):
     PROPOSE = "propose"
+    ANSWER = "answer"  # a CV knowledge question: answered from the knowledge tools, no plan
 
 
 DELEGATE_SCHEMA = {
@@ -96,9 +107,10 @@ DELEGATE_SCHEMA = {
         "intent": {
             **TEXT_SCHEMA,
             "description": (
-                "The user's training goal, CV teacher, data, KPI, DEFT loops, methods, training "
-                "settings, deployment and budget. Preserve their numbers and mark omitted values "
-                "as defaults. Exclude inference profile settings and credentials."
+                "With propose: the user's training goal, CV teacher, data, KPI, DEFT loops, methods, "
+                "training settings, deployment and budget. Preserve their numbers and mark omitted "
+                "values as defaults. With answer: the user's CV knowledge question. Exclude inference "
+                "profile settings and credentials."
             ),
         },
     },
@@ -129,18 +141,22 @@ class CvTask:
 
 
 def cv_agent_definition(
-    model: AgentModelConfig, limits: ExecutionLimits, retrieval: RetrievalPolicy | None = None
+    model: AgentModelConfig,
+    limits: ExecutionLimits,
+    retrieval: RetrievalPolicy | None = None,
+    knowledge_tools: tuple[ToolRef, ...] = (),
 ) -> AgentDefinition:
     """The CV agent: its rules, then the khai.cv tool rules and its agent instructions
     (``instructions/cv-agent.md``); the CV-agent-role khai.cv tools."""
     return AgentDefinition(
         ref=CV_AGENT,
         task_name=CV_TASK_NAME,
-        instructions=f"{CV_AGENT_RULES}\n{khai_cv_instructions(CV_AGENT_ROLE)}",
+        instructions=f"{CV_AGENT_RULES}\n{khai_cv_instructions(CV_AGENT_ROLE)}"
+        + (f"\n{KNOWLEDGE_TOOL_RULES}" if knowledge_tools else ""),
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=khai_cv_tool_refs(CV_AGENT_ROLE),
+        allowed_tools=(*khai_cv_tool_refs(CV_AGENT_ROLE), *knowledge_tools),
         input_schema=TASK_SCHEMA,
         retrieval=retrieval,
     )
@@ -159,8 +175,9 @@ def cv_agent_binding(agent: SubAgent) -> BoundTool:
         name=DELEGATE_TOOL.name,
         version=DELEGATE_TOOL.version,
         description=(
-            "Hand the KHAI CV agent the user's request to propose a plan for their approval. It "
-            "reports the proposal, missing user inputs, or required operator setup."
+            "Hand the KHAI CV agent the user's request to propose a plan for their approval (instruction "
+            "propose), or a CV knowledge question to answer with citations (instruction answer). It "
+            "reports the proposal, missing user inputs, required operator setup, or the cited answer."
         ),
         input_schema=DELEGATE_SCHEMA,
     )

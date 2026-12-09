@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from typing import Any
 
+from khai.core.cv.knowledge import FactKind, plain
 from khai.core.cv.vocab import CatalogKind, Operation
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.registries.bindings import HostBinding, by_priority
@@ -58,8 +59,46 @@ def _model_row(context: CvContext, key: str, host: HostBinding) -> Row:
         "options": deepcopy(binding.options),
         "simulation": host.simulation,
         "priority": host.priority,
-        "performance_evidence": [],
+        "performance_evidence": performance_evidence(context, binding.model),
         "fit_evidence": context.defaults["planner"]["catalog"]["fit_evidence"],
+        "licence": licence(context, binding.model),
+    }
+
+
+# What a row says about a measured result: enough to quote it with its conditions and to cite its fact id.
+EVIDENCE_FIELDS = (
+    "id",
+    "preset",
+    "variant",
+    "dataset",
+    "split",
+    "metric",
+    "value",
+    "baseline",
+    "hardware",
+    "latency_ms",
+    "conditions",
+    "verified_at",
+)
+
+
+def performance_evidence(context: CvContext, model: str) -> list[Row]:
+    """The knowledge registry's measured results of ``model`` (benchmark facts), each with its fact id."""
+    return [
+        {name: plain(fact.entry[name]) for name in EVIDENCE_FIELDS if fact.entry.get(name) is not None}
+        for fact in context.registry().facts(FactKind.BENCHMARK, model=model)
+    ]
+
+
+def licence(context: CvContext, model: str) -> Row | None:
+    """The registry's licence of ``model`` (with its fact id), or None when the registry has none."""
+    entry = context.registry().licence(model)
+    if entry is None:
+        return None
+    return {
+        name: plain(entry[name])
+        for name in ("id", "licence_id", "url", "commercial_use", "derivatives", "attribution", "upstream")
+        if entry.get(name) is not None
     }
 
 

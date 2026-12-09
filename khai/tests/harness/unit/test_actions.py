@@ -1155,3 +1155,19 @@ def test_actions_pass_the_gateways_endpoints_and_keys_into_the_session(config, m
     endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT, "credentials": credentials}
     assert run_action(config, "owner", "status", {}, **endpoints)["plans"] == []
     assert seen == [endpoints]
+
+
+def test_a_cv_agent_answer_run_in_the_turn_does_not_hold_back_the_approval(config):
+    from khai.harness.agents.cv_agent import CV_AGENT, CvInstruction
+
+    run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"})
+    turn = ToolContext(owner="s1")
+    # the user asked a CV knowledge question in the same turn
+    answer = SimpleNamespace(instruction=CvInstruction.ANSWER)
+    turn.agent_runs.append(SimpleNamespace(agent=CV_AGENT, task=answer))
+
+    approved = _dispatch(
+        _settings(config), INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), turn
+    )
+
+    assert approved.ok and approved.output["result"]["status"] == "queued"

@@ -1,0 +1,157 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""KHAI's own knowledge, generated from code: methods, Astra, formats, workflows, recipes, error codes,
+findings."""
+
+from khai.core.cv.defaults import load as load_cv_defaults
+from khai.core.cv.knowledge import load_registry
+from khai.core.cv.schema.methods import PARAMS
+from khai.core.cv.vocab import ErrorCode
+from khai.core.cv.workflows.definitions import predefined_workflows
+from khai.harness.cv.knowledge_docs import COLLECTIONS, generate
+from khai.harness.cv.registries.tasks import default_tasks
+from khai.integrations.knowledge.sources import SourceInput, parse_source
+
+
+def docs():
+    return {doc.source_id: doc for doc in generate(load_cv_defaults(), load_registry())}
+
+
+def body(doc):
+    parsed = parse_source(
+        SourceInput(source_id=doc.source_id, source_version="v", name=doc.name, data=doc.markdown.encode())
+    )
+    return parsed.metadata, parsed.pages[0].text
+
+
+def test_every_khai_collection_is_filled_and_every_doc_names_a_known_collection():
+    generated = docs().values()
+    assert {doc.collection for doc in generated} == {name for name in COLLECTIONS if name.startswith("khai-")}
+    assert all(doc.collection in COLLECTIONS for doc in generated)
+    assert all(doc.name.endswith(".md") and doc.source_id.startswith("khai:") for doc in generated)
+
+
+def test_one_card_per_method_of_each_module_keyed_by_module_and_method():
+    generated = docs()
+    for module, methods in PARAMS.items():
+        for method in methods:
+            assert f"khai:methods/{module}/{method}" in generated
+    # deterministic_v2 is both a gap analysis and a mining method: two cards
+    assert {"khai:methods/gap_analysis/deterministic_v2", "khai:methods/mining/deterministic_v2"} <= set(
+        generated
+    )
+
+
+def test_a_method_card_lists_every_parameter_with_its_meaning_and_site_default():
+    metadata, text = body(docs()["khai:methods/gap_analysis/astra_attribute"])
+    assert metadata["stage"] == "gap_analysis" and metadata["source_url"].endswith(
+        "schema/methods/gap_analysis.py"
+    )
+    assert "verified by a VLM" in text
+    for name in PARAMS["gap_analysis"]["astra_attribute"].model_fields:
+        assert f"`{name}`" in text
+    assert "| `max_calls` | 800 | VLM calls per analysis |" in text
+    assert "default method of gap_analysis is `task_metrics`" in text
+
+
+def test_the_astra_card_names_its_roles_from_the_code_and_its_limits():
+    metadata, text = body(docs()["khai:astra"])
+    for role in ("astra_attribute", "agent", "astra_enhanced", "astra_direct", "agentic_edit"):
+        assert role in text
+    assert "800" in text and "gpt-6-astra" in text
+
+
+def test_one_format_card_per_task_profile_and_one_chunk_per_field_with_samples():
+    generated = docs()
+    tasks = default_tasks()
+    for task_id in tasks.ids():
+        data_format = tasks.describe(task_id)["annotation"]["data_format"]
+        assert f"khai:formats/{data_format}" in generated
+    metadata, text = body(generated["khai:formats/retrieval.identities/identity"])
+    assert metadata["task"] == "embedding.retrieval.v1"
+    assert "format:retrieval.identities#identity" in text and "Required: yes" in text
+    assert "Valid row" in text and "Invalid row" in text
+
+
+def test_the_pas_fields_from_the_registry_are_format_cards_of_the_pas_model():
+    metadata, text = body(docs()["khai:formats/retrieval.identities/text_attr_values"])
+    assert metadata["model"] == "siglip2-pas" and "wildcard" in text
+
+
+def test_one_card_per_predefined_workflow_with_its_steps():
+    generated = docs()
+    for name in predefined_workflows():
+        assert f"khai:workflows/{name}" in generated
+    _, text = body(generated["khai:workflows/deft_mining"])
+    assert "DEFT loop, mining path (data gear)" in text
+    for step in ("check_pool", "analyze", "route", "mine", "train", "keep_best"):
+        assert f"`{step}`" in text
+
+
+def test_the_recipe_card_shows_presets_variants_licence_evidence_and_alternatives():
+    metadata, text = body(docs()["khai:recipes/siglip2-pas"])
+    assert metadata["model"] == "siglip2-pas"
+    for fragment in (
+        "lora",
+        "full_finetune",
+        "siglip2-so400m-patch16-256",
+        "Apache-2.0",
+        "0.803",
+        "siglip2_pas_alt_full_finetune",
+    ):
+        assert fragment in text
+
+
+def test_the_error_card_lists_every_error_code():
+    _, text = body(docs()["khai:errors"])
+    assert all(f"`{code.value}`" in text for code in ErrorCode)
+
+
+def test_findings_are_shipped_reviewed_documents_with_conditions():
+    findings = [doc for doc in docs().values() if doc.collection == "khai-findings"]
+    assert findings
+    for doc in findings:
+        metadata, text = body(doc)
+        assert metadata["verified_at"] and "Conditions" in text
+
+
+def test_generation_is_deterministic():
+    first = [(doc.source_id, doc.markdown) for doc in generate(load_cv_defaults(), load_registry())]
+    assert first == [(doc.source_id, doc.markdown) for doc in generate(load_cv_defaults(), load_registry())]
+
+
+def test_source_ids_and_file_names_are_unique_even_when_tasks_share_a_format():
+    generated = generate(load_cv_defaults(), load_registry())
+    assert len({doc.source_id for doc in generated}) == len(generated)
+    assert len({(doc.collection, doc.name) for doc in generated}) == len(generated)
+    shared = next(doc for doc in generated if doc.source_id == "khai:formats/depth.raster")
+    assert "depth.relative" in shared.markdown and "depth.metric" in shared.markdown
+
+
+def test_the_shipped_questions_point_at_generated_cards_in_known_collections():
+    from khai.core.cv.knowledge.questions import load_questions
+
+    questions = load_questions()
+    sources = set(docs())
+    assert len(questions) >= 100
+    for question in questions:
+        assert set(question.collections) <= set(COLLECTIONS)
+        assert set(question.expected_sources) <= sources, question.id
+    kinds = {question.kind for question in questions}
+    assert {"model", "format", "tradeoff", "deploy", "alternative", "unanswerable"} <= kinds
+    assert sum(not question.expected_sources for question in questions) >= 10
+
+
+def test_an_invalid_question_set_is_refused(tmp_path):
+    import pytest
+
+    from khai.core.cv.knowledge.questions import load_questions
+
+    bad = tmp_path / "q.yaml"
+    bad.write_text(
+        "schema_version: 1\nquestions:\n- "
+        "{id: a, kind: method, question: q, collections: [], expected_sources: []}\n"
+    )
+    with pytest.raises(ValueError):
+        load_questions(bad)

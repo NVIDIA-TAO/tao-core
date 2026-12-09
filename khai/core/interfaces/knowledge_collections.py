@@ -84,3 +84,14 @@ class KnowledgeCollectionPort(Protocol):
         already started against a consistent earlier snapshot may complete.
         """
         ...
+
+    async def restore(
+        self, key: SnapshotKey, *, operation_id: str, expected_generation: int
+    ) -> CollectionReceipt:
+        """Make an earlier PUBLISHED snapshot current again (rollback) in one durable transaction.
+
+        Check the expected generation and increment it. Refuse a BUILDING, RETIRED or
+        missing snapshot, the snapshot that is already current, and one whose embedding
+        space is not the configured one. Same idempotency rules as publish.
+        """
+        ...

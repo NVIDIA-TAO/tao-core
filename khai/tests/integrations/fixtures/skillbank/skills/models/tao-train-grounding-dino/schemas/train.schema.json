@@ -1,0 +1,814 @@
+{
+  "automl_default_parameters": [
+    "train.optim.lr_step_size",
+    "model.enc_layers",
+    "dataset.augmentation.train_random_crop_min",
+    "model.dec_layers",
+    "train.optim.weight_decay",
+    "train.optim.lr_linear_proj_mult",
+    "train.optim.lr_decay",
+    "train.optim.lr_backbone",
+    "train.optim.momentum",
+    "dataset.augmentation.train_random_crop_max",
+    "train.optim.lr",
+    "dataset.augmentation.horizontal_flip_prob",
+    "model.num_select"
+  ],
+  "automl_disabled_parameters": [
+    "quantize",
+    "train.cudnn",
+    "quantize.backend_kwargs",
+    "train.gpu_ids",
+    "model.return_interm_indices",
+    "dataset.train_data_sources",
+    "wandb.tags",
+    "dataset.eval_class_ids",
+    "quantize.skip_names",
+    "inference.color_map",
+    "evaluate",
+    "inference",
+    "train",
+    "model.loss_types",
+    "dataset.val_data_sources",
+    "dataset.augmentation",
+    "gen_trt_engine",
+    "gen_trt_engine.tensorrt.layers_precision",
+    "dataset",
+    "gen_trt_engine.tensorrt",
+    "quantize.layers",
+    "dataset.augmentation.input_mean",
+    "model.backbone_names",
+    "model",
+    "train.optim.lr_steps",
+    "train.freeze",
+    "dataset.augmentation.input_std",
+    "train.optim",
+    "evaluate.gpu_ids",
+    "dataset.augmentation.train_random_resize",
+    "model.hidden_dim",
+    "model.linear_proj_names",
+    "export",
+    "dataset.augmentation.test_random_resize",
+    "wandb",
+    "dataset.infer_data_sources",
+    "dataset.augmentation.scales",
+    "inference.gpu_ids",
+    "dataset.test_data_sources",
+    "dataset.quant_calibration_data_sources"
+  ],
+  "default": {
+    "dataset": {
+      "augmentation": {
+        "fixed_padding": true,
+        "fixed_random_crop": 1024,
+        "horizontal_flip_prob": 0.5,
+        "input_mean": [
+          0.485,
+          0.456,
+          0.406
+        ],
+        "input_std": [
+          0.229,
+          0.224,
+          0.225
+        ],
+        "random_resize_max_size": 1333,
+        "scales": [
+          480,
+          512,
+          544,
+          576,
+          608,
+          640,
+          672,
+          704,
+          736,
+          768,
+          800
+        ],
+        "test_random_resize": 800,
+        "train_random_crop_max": 600,
+        "train_random_crop_min": 384,
+        "train_random_resize": [
+          400,
+          500,
+          600
+        ]
+      },
+      "batch_size": 4,
+      "dataset_type": "serialized",
+      "eval_class_ids": [
+        1
+      ],
+      "infer_data_sources": {
+        "captions": [
+          ""
+        ],
+        "image_dir": [
+          ""
+        ]
+      },
+      "max_labels": 50,
+      "pin_memory": true,
+      "quant_calibration_data_sources": {
+        "image_dir": "",
+        "json_file": ""
+      },
+      "test_data_sources": {
+        "image_dir": "",
+        "json_file": ""
+      },
+      "train_data_sources": [
+        {
+          "image_dir": "",
+          "json_file": "",
+          "label_map": ""
+        },
+        {
+          "image_dir": "",
+          "json_file": ""
+        }
+      ],
+      "val_data_sources": {
+        "image_dir": "",
+        "json_file": ""
+      },
+      "workers": 8
+    },
+    "encryption_key": "",
+    "model": {
+      "aux_loss": true,
+      "backbone": "swin_tiny_224_1k",
+      "backbone_names": [
+        "backbone.0",
+        "bert"
+      ],
+      "bbox_loss_coef": 5.0,
+      "class_embed_bias": false,
+      "clip_max_norm": 0.1,
+      "cls_loss_coef": 2.0,
+      "dec_layers": 6,
+      "dec_n_points": 4,
+      "decoder_sa_type": "sa",
+      "dilation": false,
+      "dim_feedforward": 2048,
+      "dn_box_noise_scale": 1.0,
+      "dn_label_noise_ratio": 0.5,
+      "dn_number": 0,
+      "dropout_ratio": 0.0,
+      "embed_init_tgt": true,
+      "enc_layers": 6,
+      "enc_n_points": 4,
+      "fix_refpoints_hw": -1,
+      "focal_alpha": 0.25,
+      "focal_gamma": 2.0,
+      "giou_loss_coef": 2.0,
+      "hidden_dim": 256,
+      "interm_loss_coef": 1.0,
+      "linear_proj_names": [
+        "reference_points",
+        "sampling_offsets"
+      ],
+      "log_scale": "none",
+      "loss_types": [
+        "labels",
+        "boxes"
+      ],
+      "max_text_len": 256,
+      "nheads": 8,
+      "no_interm_box_loss": false,
+      "num_feature_levels": 4,
+      "num_queries": 900,
+      "num_select": 300,
+      "pe_temperatureH": 20,
+      "pe_temperatureW": 20,
+      "pre_norm": false,
+      "pretrained_backbone_path": "",
+      "return_interm_indices": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "set_cost_bbox": 5.0,
+      "set_cost_class": 1.0,
+      "set_cost_giou": 2.0,
+      "text_encoder_type": "bert-base-uncased",
+      "train_backbone": true,
+      "two_stage_type": "standard",
+      "use_dn": true
+    },
+    "model_name": "",
+    "quantize": {
+      "algorithm": "minmax",
+      "backend": "torchao",
+      "backend_kwargs": {},
+      "device": "cuda",
+      "layers": [],
+      "mode": "weight_only_ptq",
+      "model_path": "",
+      "results_dir": "",
+      "skip_names": []
+    },
+    "results_dir": "",
+    "train": {
+      "activation_checkpoint": true,
+      "checkpoint_interval": 1,
+      "checkpoint_interval_unit": "epoch",
+      "clip_grad_norm": 0.1,
+      "cudnn": {
+        "benchmark": false,
+        "deterministic": true
+      },
+      "distributed_strategy": "ddp",
+      "freeze": [],
+      "gpu_ids": [
+        0
+      ],
+      "is_dry_run": false,
+      "num_epochs": 10,
+      "num_gpus": 1,
+      "num_nodes": 1,
+      "optim": {
+        "lr": 0.0002,
+        "lr_backbone": 2e-05,
+        "lr_decay": 0.1,
+        "lr_linear_proj_mult": 0.1,
+        "lr_scheduler": "MultiStep",
+        "lr_step_size": 10,
+        "lr_steps": [
+          10
+        ],
+        "momentum": 0.9,
+        "monitor_name": "val_loss",
+        "optimizer": "AdamW",
+        "weight_decay": 0.0001
+      },
+      "precision": "fp32",
+      "pretrained_model_path": "",
+      "results_dir": "",
+      "resume_training_checkpoint_path": "",
+      "seed": 1234,
+      "validation_interval": 1
+    },
+    "wandb": {
+      "enable": true,
+      "entity": "",
+      "group": "",
+      "name": "TAO Toolkit Training",
+      "project": "TAO Toolkit",
+      "reinit": false,
+      "run_id": "",
+      "save_code": false,
+      "sync_tensorboard": false,
+      "tags": [
+        "tao-toolkit"
+      ]
+    }
+  },
+  "popular": {
+    "evaluate": {
+      "gpu_ids": [
+        0
+      ],
+      "num_gpus": 1,
+      "num_nodes": 1
+    },
+    "gen_trt_engine": {
+      "batch_size": -1,
+      "gpu_id": 0,
+      "tensorrt": {
+        "min_batch_size": 1,
+        "opt_batch_size": 1
+      }
+    },
+    "inference": {
+      "gpu_ids": [
+        0
+      ],
+      "num_gpus": 1,
+      "num_nodes": 1
+    },
+    "model": {
+      "backbone": "swin_tiny_224_1k",
+      "bbox_loss_coef": 5.0,
+      "cls_loss_coef": 2.0,
+      "giou_loss_coef": 2.0,
+      "num_queries": 900,
+      "num_select": 300,
+      "set_cost_bbox": 5.0,
+      "set_cost_class": 1.0,
+      "set_cost_giou": 2.0
+    },
+    "train": {
+      "checkpoint_interval": 1,
+      "gpu_ids": [
+        0
+      ],
+      "num_epochs": 10,
+      "num_gpus": 1,
+      "num_nodes": 1,
+      "optim": {
+        "lr_backbone": 2e-05,
+        "lr_linear_proj_mult": 0.1,
+        "momentum": 0.9,
+        "weight_decay": 0.0001
+      },
+      "validation_interval": 1
+    }
+  },
+  "properties": {
+    "automl_disabled_parameters": [
+      "wandb",
+      "model",
+      "dataset",
+      "train",
+      "evaluate",
+      "inference",
+      "export",
+      "gen_trt_engine",
+      "quantize"
+    ],
+    "dataset": {
+      "automl_disabled_parameters": [
+        "dataset.train_data_sources",
+        "dataset.val_data_sources",
+        "dataset.test_data_sources",
+        "dataset.infer_data_sources",
+        "dataset.quant_calibration_data_sources",
+        "dataset.eval_class_ids",
+        "dataset.augmentation"
+      ],
+      "automl_enabled": false,
+      "default": {
+        "augmentation": {
+          "fixed_padding": true,
+          "fixed_random_crop": 1024,
+          "horizontal_flip_prob": 0.5,
+          "input_mean": [
+            0.485,
+            0.456,
+            0.406
+          ],
+          "input_std": [
+            0.229,
+            0.224,
+            0.225
+          ],
+          "random_resize_max_size": 1333,
+          "scales": [
+            480,
+            512,
+            544,
+            576,
+            608,
+            640,
+            672,
+            704,
+            736,
+            768,
+            800
+          ],
+          "test_random_resize": 800,
+          "train_random_crop_max": 600,
+          "train_random_crop_min": 384,
+          "train_random_resize": [
+            400,
+            500,
+            600
+          ]
+        },
+        "batch_size": 4,
+        "dataset_type": "serialized",
+        "eval_class_ids": [
+          1
+        ],
+        "infer_data_sources": {
+          "captions": [
+            ""
+          ],
+          "image_dir": [
+            ""
+          ]
+        },
+        "max_labels": 50,
+        "pin_memory": true,
+        "quant_calibration_data_sources": {
+          "image_dir": "",
+          "json_file": ""
+        },
+        "test_data_sources": {
+          "image_dir": "",
+          "json_file": ""
+        },
+        "train_data_sources": [
+          {
+            "image_dir": "",
+            "json_file": "",
+            "label_map": ""
+          },
+          {
+            "image_dir": "",
+            "json_file": ""
+          }
+        ],
+        "val_data_sources": {
+          "image_dir": "",
+          "json_file": ""
+        },
+        "workers": 8
+      },
+      "description": "Configurable parameters to construct the dataset for a Grounding DINO experiment.",
+      "properties": {
+        "batch_size": {
+          "default": 4,
+          "description": "The batch size for training and validation",
+          "maximum": Infinity,
+          "minimum": 1,
+          "title": "batch size",
+          "type": "int"
+        },
+        "max_labels": {
+          "default": 50,
+          "description": "The total number of labels to sample from. After sampling positive labels, we randomly sample negative samples so that total number of labels equal to `max_labels`. For detection dataset, negative labels are categories not present in the image. For grounding dataset, negative labels are phrases in the original caption not present in the image. Setting higher `max_labels` may improve robustness of the model with the cost of longer training time.",
+          "math_cond": ">0",
+          "maximum": Infinity,
+          "minimum": 1,
+          "title": "max labels",
+          "type": "int"
+        },
+        "workers": {
+          "default": 8,
+          "description": "The number of parallel workers processing data",
+          "maximum": Infinity,
+          "minimum": 1,
+          "title": "batch size",
+          "type": "int"
+        }
+      },
+      "type": "collection"
+    },
+    "model": {
+      "automl_default_parameters": [
+        "model.num_select",
+        "model.enc_layers",
+        "model.dec_layers"
+      ],
+      "automl_disabled_parameters": [
+        "model.return_interm_indices",
+        "model.hidden_dim",
+        "model.loss_types",
+        "model.backbone_names",
+        "model.linear_proj_names"
+      ],
+      "automl_enabled": false,
+      "default": {
+        "aux_loss": true,
+        "backbone": "swin_tiny_224_1k",
+        "backbone_names": [
+          "backbone.0",
+          "bert"
+        ],
+        "bbox_loss_coef": 5.0,
+        "class_embed_bias": false,
+        "clip_max_norm": 0.1,
+        "cls_loss_coef": 2.0,
+        "dec_layers": 6,
+        "dec_n_points": 4,
+        "decoder_sa_type": "sa",
+        "dilation": false,
+        "dim_feedforward": 2048,
+        "dn_box_noise_scale": 1.0,
+        "dn_label_noise_ratio": 0.5,
+        "dn_number": 0,
+        "dropout_ratio": 0.0,
+        "embed_init_tgt": true,
+        "enc_layers": 6,
+        "enc_n_points": 4,
+        "fix_refpoints_hw": -1,
+        "focal_alpha": 0.25,
+        "focal_gamma": 2.0,
+        "giou_loss_coef": 2.0,
+        "hidden_dim": 256,
+        "interm_loss_coef": 1.0,
+        "linear_proj_names": [
+          "reference_points",
+          "sampling_offsets"
+        ],
+        "log_scale": "none",
+        "loss_types": [
+          "labels",
+          "boxes"
+        ],
+        "max_text_len": 256,
+        "nheads": 8,
+        "no_interm_box_loss": false,
+        "num_feature_levels": 4,
+        "num_queries": 900,
+        "num_select": 300,
+        "pe_temperatureH": 20,
+        "pe_temperatureW": 20,
+        "pre_norm": false,
+        "pretrained_backbone_path": "",
+        "return_interm_indices": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "set_cost_bbox": 5.0,
+        "set_cost_class": 1.0,
+        "set_cost_giou": 2.0,
+        "text_encoder_type": "bert-base-uncased",
+        "train_backbone": true,
+        "two_stage_type": "standard",
+        "use_dn": true
+      },
+      "description": "Configurable parameters to construct the model for a Grounding DINO experiment.",
+      "popular": [
+        "backbone",
+        "bbox_loss_coef",
+        "set_cost_giou",
+        "set_cost_class",
+        "cls_loss_coef",
+        "num_queries",
+        "giou_loss_coef",
+        "set_cost_bbox",
+        "num_select"
+      ],
+      "properties": {
+        "backbone": {
+          "default": "swin_tiny_224_1k",
+          "description": "The backbone name of the model.\n                    TAO implementation of DINO support Swin and ResNet50.",
+          "enum": [
+            "swin_tiny_224_1k",
+            "swin_base_224_22k",
+            "swin_base_384_22k",
+            "swin_large_224_22k",
+            "swin_large_384_22k",
+            "resnet_50"
+          ],
+          "popular": true,
+          "title": "backbone",
+          "type": "categorical"
+        },
+        "max_text_len": {
+          "default": 256,
+          "description": "Maximum text length of BERT.",
+          "minimum": 1,
+          "title": "Maximum text length",
+          "type": "int"
+        },
+        "num_queries": {
+          "default": 900,
+          "description": "The number of queries",
+          "maximum": Infinity,
+          "minimum": 1,
+          "parent_param": "TRUE",
+          "popular": true,
+          "title": "number of queries",
+          "type": "int"
+        },
+        "num_select": {
+          "automl_enabled": true,
+          "default": 300,
+          "depends_on": "model.num_queries",
+          "description": "The number of top-K predictions selected during post-process. Must be < num_queries * num_classes",
+          "maximum": 1000,
+          "minimum": 1,
+          "popular": true,
+          "title": "num select",
+          "type": "int"
+        }
+      },
+      "type": "collection"
+    },
+    "quantize": {
+      "automl_disabled_parameters": [
+        "quantize.layers",
+        "quantize.skip_names",
+        "quantize.backend_kwargs"
+      ],
+      "automl_enabled": false,
+      "default": {
+        "algorithm": "minmax",
+        "backend": "torchao",
+        "backend_kwargs": {},
+        "device": "cuda",
+        "layers": [],
+        "mode": "weight_only_ptq",
+        "model_path": "",
+        "results_dir": "",
+        "skip_names": []
+      },
+      "description": "Configurable parameters to run model quantization for a Grounding DINO experiment.",
+      "properties": {
+        "mode": {
+          "default": "weight_only_ptq",
+          "description": "The quantization mode to use",
+          "enum": [
+            "static_ptq",
+            "weight_only_ptq"
+          ],
+          "title": "Quantization mode",
+          "type": "categorical"
+        }
+      },
+      "required": [
+        "model_path",
+        "results_dir"
+      ],
+      "type": "collection"
+    },
+    "train": {
+      "automl_disabled_parameters": [
+        "train.gpu_ids",
+        "train.cudnn",
+        "train.freeze",
+        "train.optim"
+      ],
+      "automl_enabled": false,
+      "default": {
+        "activation_checkpoint": true,
+        "checkpoint_interval": 1,
+        "checkpoint_interval_unit": "epoch",
+        "clip_grad_norm": 0.1,
+        "cudnn": {
+          "benchmark": false,
+          "deterministic": true
+        },
+        "distributed_strategy": "ddp",
+        "freeze": [],
+        "gpu_ids": [
+          0
+        ],
+        "is_dry_run": false,
+        "num_epochs": 10,
+        "num_gpus": 1,
+        "num_nodes": 1,
+        "optim": {
+          "lr": 0.0002,
+          "lr_backbone": 2e-05,
+          "lr_decay": 0.1,
+          "lr_linear_proj_mult": 0.1,
+          "lr_scheduler": "MultiStep",
+          "lr_step_size": 10,
+          "lr_steps": [
+            10
+          ],
+          "momentum": 0.9,
+          "monitor_name": "val_loss",
+          "optimizer": "AdamW",
+          "weight_decay": 0.0001
+        },
+        "precision": "fp32",
+        "pretrained_model_path": "",
+        "results_dir": "",
+        "resume_training_checkpoint_path": "",
+        "seed": 1234,
+        "validation_interval": 1
+      },
+      "description": "Configurable parameters to construct the trainer for a Grounding DINO experiment.",
+      "popular": [
+        "optim",
+        "validation_interval",
+        "checkpoint_interval",
+        "num_gpus",
+        "num_nodes",
+        "num_epochs",
+        "gpu_ids"
+      ],
+      "properties": {
+        "checkpoint_interval": {
+          "default": 1,
+          "description": "The interval (in epochs) at which a checkpoint will be saved. Helps resume training.",
+          "minimum": 1,
+          "popular": true,
+          "title": "Checkpoint interval",
+          "type": "int"
+        },
+        "gpu_ids": {
+          "automl_enabled": false,
+          "default": [
+            0
+          ],
+          "description": "\n        List of GPU IDs to run the training on. The length of this list\n        must be equal to the number of gpus in train.num_gpus.",
+          "popular": true,
+          "title": "GPU IDs",
+          "type": "list"
+        },
+        "num_epochs": {
+          "default": 10,
+          "description": "Number of epochs to run the training.",
+          "maximum": Infinity,
+          "minimum": 1,
+          "popular": true,
+          "title": "Number of epochs",
+          "type": "int"
+        },
+        "num_gpus": {
+          "default": 1,
+          "description": "The number of GPUs to run the train job.",
+          "minimum": 1,
+          "popular": true,
+          "title": "Number of GPUs",
+          "type": "int"
+        },
+        "optim": {
+          "automl_default_parameters": [
+            "train.optim.lr",
+            "train.optim.lr_backbone",
+            "train.optim.lr_linear_proj_mult",
+            "train.optim.momentum",
+            "train.optim.weight_decay",
+            "train.optim.lr_step_size",
+            "train.optim.lr_decay"
+          ],
+          "automl_disabled_parameters": [
+            "train.optim.lr_steps"
+          ],
+          "automl_enabled": false,
+          "default": {
+            "lr": 0.0002,
+            "lr_backbone": 2e-05,
+            "lr_decay": 0.1,
+            "lr_linear_proj_mult": 0.1,
+            "lr_scheduler": "MultiStep",
+            "lr_step_size": 10,
+            "lr_steps": [
+              10
+            ],
+            "momentum": 0.9,
+            "monitor_name": "val_loss",
+            "optimizer": "AdamW",
+            "weight_decay": 0.0001
+          },
+          "description": "Hyper parameters to configure the optimizer.",
+          "popular": [
+            "momentum",
+            "weight_decay",
+            "lr_backbone",
+            "lr_linear_proj_mult"
+          ],
+          "properties": {
+            "lr": {
+              "automl_enabled": true,
+              "default": 0.0002,
+              "description": "The initial learning rate for training the model, excluding the backbone.",
+              "maximum": Infinity,
+              "minimum": 0.0,
+              "title": "learning rate",
+              "type": "float"
+            },
+            "lr_backbone": {
+              "automl_enabled": true,
+              "default": 2e-05,
+              "description": "The initial learning rate for training the backbone.",
+              "maximum": Infinity,
+              "minimum": 0.0,
+              "popular": true,
+              "title": "learning rate - backbone",
+              "type": "float"
+            },
+            "optimizer": {
+              "default": "AdamW",
+              "description": "Type of optimizer used to train the network.",
+              "enum": [
+                "AdamW",
+                "SGD"
+              ],
+              "type": "categorical"
+            }
+          },
+          "title": "optimizer",
+          "type": "collection"
+        },
+        "precision": {
+          "default": "fp32",
+          "description": "Precision to run the training on.",
+          "enum": [
+            "fp16",
+            "fp32",
+            "bf16"
+          ],
+          "title": "precision",
+          "type": "categorical"
+        }
+      },
+      "type": "collection"
+    }
+  },
+  "required": [
+    "quantize"
+  ],
+  "type": "object",
+  "x_tao_schema": {
+    "action": "train",
+    "core_module": "grounding_dino",
+    "model": "grounding-dino",
+    "network_arch": "grounding_dino",
+    "schema_action": "train",
+    "schema_version": 1,
+    "source": "tao-core dataclass config"
+  }
+}

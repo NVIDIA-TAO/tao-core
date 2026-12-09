@@ -194,6 +194,7 @@ def teacher_issues(context: CvContext, key: str, request: Mapping[str, Any]) -> 
             }
         )
     issues.extend(_source_issues(context, host, request))
+    issues.extend(licence_issues(context, host.binding.model))
     workflow = resolve_workflow(request["workflow"], context.workflows)
     if not set(workflow.operations) <= set(host.operations):
         issues.append(
@@ -338,3 +339,34 @@ def _locations(entry: Any, path: tuple[str, ...]) -> list[tuple[list[str], str]]
     for key, value in entry.items():
         found += _locations(value, (*path, str(key)))
     return found
+
+
+def licence_issues(context: CvContext, model: str) -> list[Issue]:
+    """Why the site's licence policy (``planner.knowledge.licences``) refuses ``model``: its licence in the
+    knowledge registry is not among the allowed ones, or the registry has none and a known one is required.
+    """
+    policy = context.defaults["planner"]["knowledge"]["licences"]
+    entry = context.registry().licence(model)
+    if entry is None:
+        if not policy["require_known"]:
+            return []
+        return [
+            {
+                "code": ErrorCode.LICENCE_UNKNOWN,
+                "path": ["model"],
+                "message": f"The knowledge registry has no licence for {model}, and this site requires one: "
+                "add a"
+                " licences entry for it to the site's knowledge registry, or choose another model",
+            }
+        ]
+    allowed = policy["allowed"]
+    if allowed is not None and entry["licence_id"] not in allowed:
+        return [
+            {
+                "code": ErrorCode.LICENCE_NOT_ALLOWED,
+                "path": ["model"],
+                "message": f"{model} is licensed {entry['licence_id']}; this site allows "
+                f"{', '.join(allowed)}",
+            }
+        ]
+    return []

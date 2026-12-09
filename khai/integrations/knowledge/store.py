@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from khai.core.contracts.embeddings import EmbeddingSpace
 from khai.core.contracts.knowledge import KnowledgeRecord
@@ -46,7 +46,14 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS rag_receipts("
     "scope TEXT NOT NULL,operation_id TEXT NOT NULL,command TEXT NOT NULL,payload TEXT NOT NULL,"
     "PRIMARY KEY(scope,operation_id))",
+    # Questions the knowledge tools could not answer, for an administrator (an additive table: schema 1
+    # still).
+    "CREATE TABLE IF NOT EXISTS rag_requests("
+    "id INTEGER PRIMARY KEY,scope TEXT NOT NULL,created_at TEXT NOT NULL,question TEXT NOT NULL,"
+    "collections TEXT NOT NULL,model TEXT,task TEXT,stage TEXT)",
 )
+MAX_REQUEST_CHARS = 200
+MAX_REQUESTS_LISTED = 1000
 
 
 def canonical(record: object) -> str:
@@ -74,6 +81,7 @@ class SQLiteRAGConfig:
     max_query_characters: int = 8192
     candidate_limit: int = 100
     min_cosine_similarity: float = 0.0
+    rerank_candidates: int = 20  # candidates a configured reranker orders before the limit applies
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Path) or not self.path.is_absolute():
@@ -115,6 +123,7 @@ class SQLiteRAGStore:
         config: SQLiteRAGConfig,
         embedding_port: EmbeddingPort,
         telemetry: TelemetryRecorder | None = None,
+        reranker: Any = None,
     ) -> None:
         from khai.integrations.knowledge.collections import CollectionManager
         from khai.integrations.knowledge.index import SQLiteHybridIndex
@@ -123,6 +132,7 @@ class SQLiteRAGStore:
         self.telemetry = telemetry
         self.config = config
         self.embedding_port = embedding_port
+        self.reranker = reranker  # optional: ``rerank(query, passages)`` → indices, best first
         self.index = SQLiteHybridIndex(config.scope, telemetry=telemetry)
         self.collections = CollectionManager(self)
         self.knowledge = KnowledgeProvider(self)
@@ -135,11 +145,14 @@ class SQLiteRAGStore:
         config: SQLiteRAGConfig,
         embedding_port: EmbeddingPort,
         telemetry: TelemetryRecorder | None = None,
+        reranker: Any = None,
     ) -> "SQLiteRAGStore":
         """Create or validate the dedicated schema and its FTS5 capability."""
         if not isinstance(config, SQLiteRAGConfig) or not isinstance(embedding_port, EmbeddingPort):
             raise ValidationError("invalid_rag_config", "Expected RAG configuration and embedding port")
-        store = cls(config, embedding_port, telemetry=telemetry)
+        if reranker is not None and not callable(getattr(reranker, "rerank", None)):
+            raise ValidationError("invalid_rag_config", "A reranker needs a rerank method")
+        store = cls(config, embedding_port, telemetry=telemetry, reranker=reranker)
         await store._work(store._initialize)
         return store
 
@@ -183,6 +196,66 @@ class SQLiteRAGStore:
             return self._records(connection, key)
 
         return await self._call(read, write=False)
+
+    async def record_request(
+        self,
+        *,
+        question: str,
+        collections: tuple[str, ...],
+        model: str | None,
+        task: str | None,
+        stage: str | None,
+    ) -> None:
+        """Keep a question the knowledge base could not answer (its first 200 characters) for an
+        administrator.
+        It changes no knowledge; nothing is fetched."""
+        from datetime import datetime, timezone
+
+        if not isinstance(question, str) or not question.strip():
+            raise ValidationError("invalid_knowledge_request", "A request needs its question")
+        row = (
+            canonical(self.config.scope),
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            question[:MAX_REQUEST_CHARS],
+            json.dumps(list(collections)),
+            model,
+            task,
+            stage,
+        )
+        await self._call(
+            lambda connection: connection.execute(
+                "INSERT INTO rag_requests(scope,created_at,question,collections,model,task,stage) "
+                "VALUES(?,?,?,?,?,?,?)",
+                row,
+            )
+        )
+
+    async def requests(self, *, limit: int = 100) -> list[dict]:
+        """The recorded update requests of this scope, newest first."""
+        if type(limit) is not int or not 1 <= limit <= MAX_REQUESTS_LISTED:
+            raise ValidationError(
+                "invalid_request_limit", f"List between 1 and {MAX_REQUESTS_LISTED} requests"
+            )
+
+        def listed(connection: sqlite3.Connection) -> list[dict]:
+            rows = connection.execute(
+                "SELECT created_at,question,collections,model,task,stage FROM rag_requests WHERE scope=? "
+                "ORDER BY id DESC LIMIT ?",
+                (canonical(self.config.scope), limit),
+            ).fetchall()
+            return [
+                {
+                    "created_at": row[0],
+                    "question": row[1],
+                    "collections": json.loads(row[2]),
+                    "model": row[3],
+                    "task": row[4],
+                    "stage": row[5],
+                }
+                for row in rows
+            ]
+
+        return await self._call(listed, write=False)
 
     async def rebuild_fts(self, key: SnapshotKey) -> None:
         """Atomically rebuild derived keyword data from the same immutable records."""

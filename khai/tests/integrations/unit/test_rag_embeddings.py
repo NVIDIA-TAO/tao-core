@@ -384,3 +384,71 @@ def test_embedding_telemetry_preserves_failure_and_never_records_content():
     assert events[1].outcome == "error" and events[1].attributes["purpose"] == "query"
     assert "vector_count" not in events[1].measurements
     assert "PRIVATE_" not in json.dumps([event.to_dict() for event in events])
+
+
+@pytest.mark.parametrize(
+    "purpose,expected", [(EmbeddingPurpose.DOCUMENT, "passage"), (EmbeddingPurpose.QUERY, "query")]
+)
+def test_asymmetric_endpoint_sends_the_input_type_of_each_purpose_and_truncate(purpose, expected):
+    seen = []
+
+    async def scenario():
+        def handle(req):
+            seen.append(json.loads(req.content))
+            return httpx.Response(200, json={"model": "mini", "data": [{"index": 0, "embedding": [1, 0]}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            provider = EndpointEmbeddingProvider(
+                endpoint(document_input_type="passage", query_input_type="query", truncate="NONE"), client
+            )
+            await provider.embed(request(provider, texts=("text",), purpose=purpose))
+
+    asyncio.run(scenario())
+    assert seen == [
+        {
+            "model": "mini",
+            "input": ["text"],
+            "encoding_format": "float",
+            "input_type": expected,
+            "truncate": "NONE",
+        }
+    ]
+
+
+def test_symmetric_endpoint_sends_no_input_type():
+    seen = []
+
+    async def scenario():
+        def handle(req):
+            seen.append(json.loads(req.content))
+            return httpx.Response(200, json={"model": "mini", "data": [{"index": 0, "embedding": [1, 0]}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            provider = EndpointEmbeddingProvider(endpoint(), client)
+            await provider.embed(request(provider, texts=("text",)))
+
+    asyncio.run(scenario())
+    assert "input_type" not in seen[0] and "truncate" not in seen[0]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"document_input_type": "passage", "query_input_type": "query"}, {"truncate": "END"}],
+)
+def test_input_type_and_truncate_are_part_of_the_embedding_space(changes):
+    assert EndpointEmbeddingProvider(endpoint()).space != EndpointEmbeddingProvider(endpoint(**changes)).space
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"document_input_type": "passage"},  # both purposes or neither
+        {"query_input_type": "query"},
+        {"document_input_type": " ", "query_input_type": "query"},
+        {"document_input_type": "passage", "query_input_type": 3},
+        {"truncate": "MIDDLE"},
+    ],
+)
+def test_invalid_input_type_or_truncate_is_rejected(changes):
+    with pytest.raises(ValidationError):
+        endpoint(**changes)

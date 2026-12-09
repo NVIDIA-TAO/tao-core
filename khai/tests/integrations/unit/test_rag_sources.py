@@ -60,7 +60,7 @@ def test_code_fence_does_not_create_heading_and_inline_instructions_remain_data(
     [
         (b"\xff", "a.txt", "knowledge_source_encoding"),
         (b"   ", "a.md", "knowledge_source_no_text"),
-        (b"x", "a.html", "knowledge_source_format"),
+        (b"x", "a.docx", "knowledge_source_format"),
         (b"not PDF", "a.pdf", "knowledge_source_invalid_pdf"),
         (b"x\x00y", "a.txt", "knowledge_source_encoding"),
     ],

@@ -141,6 +141,7 @@ class SQLiteHybridIndex:
         candidate_limit: int,
         minimum_cosine: float,
         limit: int,
+        require_dense: bool = False,
     ) -> tuple[int, ...]:
         """Rank eligible records only; refuse oversize inputs before this bounded operation."""
         with observe(
@@ -183,6 +184,12 @@ class SQLiteHybridIndex:
                 (vector_blob(vector), *parameters, 1.0 - minimum_cosine, candidate_limit),
             ).fetchall()
             dense = [row[0] for row in found]
+            if require_dense:
+                # The caller's similarity floor: a keyword match counts only when its passage also reaches it.
+                if not dense:
+                    return ()
+                close = set(dense)
+                lexical = [identifier for identifier in lexical if identifier in close]
             fused: dict[int, float] = {}
             for ranking in (lexical, dense):
                 for position, identifier in enumerate(ranking, 1):

@@ -14,6 +14,10 @@ from khai.core.validation import require_non_empty
 DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_MODEL_DIRECTORY = Path("/opt/khai/models/all-MiniLM-L6-v2")
 DEFAULT_KNOWLEDGE_DATABASE = Path.home() / ".khai" / "knowledge.db"
+CV_KNOWLEDGE_PREFIXES = (
+    "khai-",
+    "tao-",
+)  # the generated and TAO knowledge collections (khai.core.cv.knowledge)
 
 
 def _flag(environment: Mapping[str, str], name: str, default: bool = False) -> bool:
@@ -75,6 +79,27 @@ class KnowledgeSettings:
     max_content_chars: int = 20000
     failure_mode: str = "required"
     min_cosine_similarity: float = 0.0
+    document_input_type: str | None = None
+    query_input_type: str | None = None
+    truncate: str | None = None
+    # The knowledge_search tool's similarity floor (cosine): below it a search answers not found. Calibrate it
+    # with `khai knowledge evaluate --min-similarity` on the site's embedding model; None: no floor.
+    tool_min_similarity: float | None = None
+    # The collections Intake pre-retrieves from; None: the configured ones except the CV knowledge collections
+    # (khai-*, tao-*), which the CV agent, the plan supervisor and Feedback search with their tools.
+    intake_collections: tuple[str, ...] | None = None
+    # An optional reranker (NIM ranking API) that orders the fused candidates; off unless both are set.
+    rerank_url: str | None = None
+    rerank_model: str | None = None
+    rerank_api_key_env_var: str | None = None
+    rerank_candidates: int = 20
+
+    @property
+    def intake(self) -> tuple[str, ...]:
+        """The collections Intake's pre-retrieval reads."""
+        if self.intake_collections is not None:
+            return self.intake_collections
+        return tuple(name for name in self.collections if not name.startswith(CV_KNOWLEDGE_PREFIXES))
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Path) or not self.path.is_absolute():
@@ -106,6 +131,22 @@ class KnowledgeSettings:
                 "invalid_rag_setting",
                 "Select 1–16 document collections; cv-catalog is reserved",
             )
+        if self.intake_collections is not None and not set(self.intake_collections) <= set(self.collections):
+            raise ValidationError(
+                "invalid_rag_setting", "Intake collections must be among the configured collections"
+            )
+        if self.tool_min_similarity is not None and (
+            type(self.tool_min_similarity) not in (int, float)
+            or not math.isfinite(self.tool_min_similarity)
+            or not -1 <= self.tool_min_similarity <= 1
+        ):
+            raise ValidationError(
+                "invalid_rag_setting", "The knowledge tool similarity floor must be between -1 and 1"
+            )
+        if (self.rerank_url is None) != (self.rerank_model is None):
+            raise ValidationError("invalid_rag_setting", "Set the reranker URL and model together")
+        if type(self.rerank_candidates) is not int or not 1 <= self.rerank_candidates <= 100:
+            raise ValidationError("invalid_rag_setting", "Reranker candidates must be between 1 and 100")
         if self.backend not in {"local", "endpoint"}:
             raise ValidationError(
                 "invalid_rag_setting", "Embedding backend must be local or endpoint"
@@ -162,9 +203,14 @@ class KnowledgeSettings:
             for name in ("base_url", "revision"):
                 require_non_empty(name, getattr(self, name))
             if type(self.dimensions) is not int or self.dimensions <= 0:
+                raise ValidationError("invalid_rag_setting", "Endpoint embedding dimensions are required")
+            if (self.document_input_type is None) != (self.query_input_type is None):
                 raise ValidationError(
-                    "invalid_rag_setting", "Endpoint embedding dimensions are required"
+                    "invalid_rag_setting",
+                    "Set both embedding input types (document and query), or neither",
                 )
+            if self.truncate is not None and self.truncate not in ("NONE", "START", "END"):
+                raise ValidationError("invalid_rag_setting", "Embedding truncate must be NONE, START or END")
         elif (
             any(
                 value is not None
@@ -173,6 +219,9 @@ class KnowledgeSettings:
                     self.revision,
                     self.dimensions,
                     self.api_key_env_var,
+                    self.document_input_type,
+                    self.query_input_type,
+                    self.truncate,
                 )
             )
             or self.allow_http
@@ -194,9 +243,9 @@ class KnowledgeSettings:
         ).strip()
         try:
             timeout = float(environment.get("KHAI_RAG_TIMEOUT_SECONDS", "15"))
-            min_similarity = float(
-                environment.get("KHAI_RAG_MIN_COSINE_SIMILARITY", "0")
-            )
+            min_similarity = float(environment.get("KHAI_RAG_MIN_COSINE_SIMILARITY", "0"))
+            tool_floor = environment.get("KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY")
+            tool_floor = float(tool_floor) if tool_floor not in (None, "") else None
         except ValueError:
             raise ValidationError(
                 "invalid_rag_setting",
@@ -233,4 +282,15 @@ class KnowledgeSettings:
             timeout_seconds=timeout,
             failure_mode=environment.get("KHAI_RAG_FAILURE_MODE", "required"),
             min_cosine_similarity=min_similarity,
+            document_input_type=environment.get("KHAI_RAG_EMBEDDING_DOCUMENT_INPUT_TYPE"),
+            query_input_type=environment.get("KHAI_RAG_EMBEDDING_QUERY_INPUT_TYPE"),
+            truncate=environment.get("KHAI_RAG_EMBEDDING_TRUNCATE"),
+            tool_min_similarity=tool_floor,
+            rerank_url=environment.get("KHAI_RAG_RERANK_URL") or None,
+            rerank_model=environment.get("KHAI_RAG_RERANK_MODEL") or None,
+            rerank_api_key_env_var=environment.get("KHAI_RAG_RERANK_API_KEY_ENV_VAR") or None,
+            rerank_candidates=_integer(environment, "KHAI_RAG_RERANK_CANDIDATES", 20),
+            intake_collections=_names(environment, "KHAI_RAG_INTAKE_COLLECTIONS")
+            if "KHAI_RAG_INTAKE_COLLECTIONS" in environment
+            else None,
         )

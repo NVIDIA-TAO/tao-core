@@ -51,6 +51,9 @@ egress in the deployment before enabling RAG.
 | `KHAI_RAG_MAX_CONTENT_CHARS` | Document evidence character allowance, default 20,000; additive to the catalog allowance. This is not a model tokenizer. |
 | `KHAI_RAG_MIN_COSINE_SIMILARITY` | Vector candidate floor, default 0.0. Calibrate per model/corpus; a cosine score is not answer confidence. Keyword matches may independently qualify. |
 | `KHAI_RAG_FAILURE_MODE` | `required` by default; explicit `omit_unavailable` allows configured availability failures to omit document evidence. Invalid evidence still fails. |
+| `KHAI_RAG_INTAKE_COLLECTIONS` | Collections Intake pre-retrieves from. Default: the configured ones except the CV knowledge collections (`khai-*`, `tao-*`), which the CV agent, plan supervisor and Feedback search with their tools. |
+| `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` | `knowledge_search`'s cosine floor: below it the tool answers not found (and records an update request). Unset: no floor. Calibrate with `khai knowledge evaluate --min-similarity`. |
+| `KHAI_RAG_RERANK_URL`, `KHAI_RAG_RERANK_MODEL` | Optional reranker (NIM ranking API shape) over the fused candidates; set both or neither. `KHAI_RAG_RERANK_API_KEY_ENV_VAR` names the key's variable; `KHAI_RAG_RERANK_CANDIDATES` (default 20) is how many candidates it orders. Keep it only when `evaluate` improves. |
 
 For an OpenAI-compatible `/embeddings` endpoint, also set
 `KHAI_RAG_EMBEDDING_BASE_URL`, `KHAI_RAG_EMBEDDING_REVISION` and
@@ -59,6 +62,11 @@ variable named by `KHAI_RAG_EMBEDDING_API_KEY_ENV_VAR`; put no key value in comm
 source files. `KHAI_RAG_EMBEDDING_ALLOW_HTTP=true` explicitly opts into unencrypted
 trusted-network HTTP. `KHAI_RAG_MAX_INPUT_CHARS` bounds endpoint input (default 8192).
 The deployment revision must change when the endpoint's embedding model changes.
+Asymmetric embedding models (NVIDIA NeMo Retriever, e.g. on NVIDIA inference) need the purpose of each
+input: set `KHAI_RAG_EMBEDDING_DOCUMENT_INPUT_TYPE=passage` and `KHAI_RAG_EMBEDDING_QUERY_INPUT_TYPE=query`
+(both or neither), and optionally `KHAI_RAG_EMBEDDING_TRUNCATE` (`NONE`, `START` or `END`). They are sent as
+`input_type` and `truncate`, are part of the embedding identity (a change needs a new snapshot), and the
+endpoint call uses `KHAI_RAG_TIMEOUT_SECONDS`.
 
 ## Build, publish and inspect
 
@@ -93,9 +101,16 @@ chunking or embedding models, build a **new snapshot** and publish it explicitly
 
 `retire` uses the same snapshot/operation/generation arguments. It removes that
 snapshot from future retrieval; it does not delete existing conversation evidence
-or choose an older snapshot as a replacement. Exact pins are never silently
+or choose an older snapshot as a replacement. `rollback` (same arguments) makes an
+earlier, still published snapshot current again: the rollback after a bad publish. Exact pins are never silently
 redirected. Query output intentionally contains retrieved evidence, source versions
 and citation locations; ordinary telemetry contains only metadata.
+
+Markdown sources may start with YAML front-matter (`task`, `model`, `stage`, `source_url`,
+`source_revision`, `fetched_at`, `verified_at`, `title`, `licence`): the first three become the
+records' exact filters, the next three their provenance; the block is not indexed. HTML pages
+(`.html`, `.htm`) are read as text with their headings. The CV knowledge base built on these is described in
+[CV knowledge](cv-knowledge.md).
 
 ## Read source objects through Storage Controller
 

@@ -11,9 +11,11 @@ tunable value is read from it.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from khai.core.cv.defaults import load as load_defaults
+from khai.core.cv.knowledge import Registry, load_registry
 from khai.harness.cv.registries.bindings import BindingCatalog, HostBinding
 from khai.harness.cv.registries.models import ModelRegistry
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks
@@ -47,6 +49,14 @@ class CvContext:
     stores: Stores | None = None
     llm_endpoint: Mapping[str, str] | None = None
     vlm_endpoint: Mapping[str, str] | None = None
+    knowledge: Registry | None = None  # the CV knowledge registry; read from the defaults when not given
+
+    def registry(self) -> Registry:
+        """The CV knowledge facts: the shipped registry plus ``planner.knowledge.registry_dir``, read once."""
+        if self.knowledge is None:
+            site_dir = self.defaults["planner"]["knowledge"]["registry_dir"]
+            self.knowledge = load_registry(Path(site_dir) if site_dir else None)
+        return self.knowledge
 
     @property
     def models(self) -> ModelRegistry:

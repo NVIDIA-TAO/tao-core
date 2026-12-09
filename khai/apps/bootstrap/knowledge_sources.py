@@ -163,3 +163,70 @@ async def read_storage_sources(
         return tuple(sources)
     finally:
         await controller.close()
+
+
+def generated_documents(site: Path | None = None) -> tuple:
+    """KHAI's generated knowledge cards (``khai.harness.cv.knowledge_docs``) for the shipped CV defaults and
+    registry, or for a CV site file's (its knowledge registry layer and licence policy)."""
+    from khai.core.cv.defaults import load as load_cv_defaults
+    from khai.core.cv.knowledge import load_registry
+    from khai.harness.cv.knowledge_docs import generate
+
+    try:
+        if site is None:
+            return generate(load_cv_defaults(), load_registry())
+        from khai.harness.cv.loop.session import load_site
+
+        context = load_site(site.expanduser().resolve())
+        return generate(context.defaults, context.registry())
+    except ValueError as error:
+        raise ValidationError("invalid_knowledge_registry", str(error)) from None
+
+
+def generated_sources(collection: str, site: Path | None = None) -> tuple["SourceInput", ...]:
+    """The generated cards of one collection as build sources: source id ``khai:<card>``, version the card's
+    digest (an unchanged card keeps its records). ``no_generated_knowledge`` when the collection has none."""
+    import hashlib
+
+    from khai.integrations.knowledge.sources import SourceInput
+
+    documents = [doc for doc in generated_documents(site) if doc.collection == collection]
+    if not documents:
+        raise CapabilityError(
+            "no_generated_knowledge", f"KHAI generates no knowledge for the collection {collection}"
+        )
+    validate_source_count(len(documents))
+    return tuple(
+        SourceInput(
+            source_id=doc.source_id,
+            source_version=hashlib.sha256(doc.markdown.encode()).hexdigest()[:16],
+            name=Path(doc.name).name,
+            data=doc.markdown.encode(),
+        )
+        for doc in documents
+    )
+
+
+def skill_bank_sources(root: Path, revision: str, collection: str) -> tuple["SourceInput", ...]:
+    """The tao-skill-bank cards (``khai.integrations.knowledge.skillbank``) of one collection as build sources,
+    each versioned by the skill bank's ``revision``. ``no_generated_knowledge`` when the collection has none."""
+    from khai.integrations.knowledge.skillbank import convert_skill_bank
+    from khai.integrations.knowledge.sources import SourceInput
+
+    try:
+        converted = convert_skill_bank(root.expanduser().resolve(), revision=revision)
+    except ValueError as error:
+        raise CapabilityError("invalid_skill_bank", str(error)) from None
+    documents = [doc for doc in converted.documents if doc.collection == collection]
+    if not documents:
+        raise CapabilityError("no_generated_knowledge", f"The skill bank has no knowledge for {collection}")
+    validate_source_count(len(documents))
+    return tuple(
+        SourceInput(
+            source_id=doc.source_id,
+            source_version=revision,
+            name=Path(doc.name).name,
+            data=doc.markdown.encode(),
+        )
+        for doc in documents
+    )

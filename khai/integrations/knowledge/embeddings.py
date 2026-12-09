@@ -32,6 +32,7 @@ MAX_EMBEDDING_TEXTS = 256
 MAX_LOCAL_INPUT_CHARS = 65536
 MAX_PENDING_CPU_REQUESTS = 8
 MAX_MODEL_FILES = 10000
+TRUNCATE_MODES = ("NONE", "START", "END")  # NVIDIA embedding APIs
 
 
 def fingerprint(value: Any) -> str:
@@ -322,6 +323,11 @@ class EndpointEmbeddingConfig:
     timeout_seconds: float = 30.0
     max_response_bytes: int = 8 * 1024 * 1024
     send_dimensions: bool = False
+    # Asymmetric models (NVIDIA NeMo Retriever embeddings) need the purpose of each input: set both
+    # input types or neither. ``truncate`` is sent as given (NONE refuses over-long input).
+    document_input_type: str | None = None
+    query_input_type: str | None = None
+    truncate: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.base_url, str) or any(c.isspace() or ord(c) < 32 for c in self.base_url):
@@ -359,6 +365,17 @@ class EndpointEmbeddingConfig:
         for name in ("allow_http", "send_dimensions"):
             if type(getattr(self, name)) is not bool:
                 raise ValidationError("invalid_embedding_config", "Embedding flags must be boolean")
+        input_types = (self.document_input_type, self.query_input_type)
+        if (input_types[0] is None) != (input_types[1] is None):
+            raise ValidationError(
+                "invalid_embedding_config", "Set both document and query input types, or neither"
+            )
+        if any(
+            value is not None and (not isinstance(value, str) or not value.strip()) for value in input_types
+        ):
+            raise ValidationError("invalid_embedding_config", "Input types must be nonempty strings")
+        if self.truncate is not None and self.truncate not in TRUNCATE_MODES:
+            raise ValidationError("invalid_embedding_config", "Truncate must be NONE, START or END")
 
 
 class EndpointEmbeddingProvider:
@@ -382,6 +399,15 @@ class EndpointEmbeddingProvider:
                     "max_input_chars": config.max_input_chars,
                     "send_dimensions": config.send_dimensions,
                     "encoding_format": "float",
+                    **(
+                        {
+                            "document_input_type": config.document_input_type,
+                            "query_input_type": config.query_input_type,
+                        }
+                        if config.document_input_type is not None
+                        else {}
+                    ),
+                    **({"truncate": config.truncate} if config.truncate is not None else {}),
                 }
             ),
         )
@@ -428,6 +454,14 @@ class EndpointEmbeddingProvider:
         payload = {"model": self.config.model, "input": texts, "encoding_format": "float"}
         if self.config.send_dimensions:
             payload["dimensions"] = self.config.dimensions
+        if self.config.document_input_type is not None:
+            payload["input_type"] = (
+                self.config.document_input_type
+                if request.purpose is EmbeddingPurpose.DOCUMENT
+                else self.config.query_input_type
+            )
+        if self.config.truncate is not None:
+            payload["truncate"] = self.config.truncate
         failure = None
         try:
             import httpx

@@ -588,6 +588,12 @@ class ErrorCode(Name):
     # A step's Job the worker's host killed (SIGKILL, exit code 137: most often out of host memory): the plan
     # fails, and the step runs again as a new attempt once the user resumes it.
     JOB_KILLED = "job_killed"
+    LICENCE_NOT_ALLOWED = (
+        "licence_not_allowed"  # the model's licence is not among the site's allowed licences
+    )
+    LICENCE_UNKNOWN = (
+        "licence_unknown"  # the site requires a known licence and the knowledge registry has none
+    )
     MISSING_DATASETS = "missing_datasets"
     MISSING_DEPLOYMENT = "missing_deployment"
     MODEL_SOURCE_MISSING = "model_source_missing"  # a model needs files no catalog source provides

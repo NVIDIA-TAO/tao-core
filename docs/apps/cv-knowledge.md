@@ -1,0 +1,69 @@
+# CV knowledge
+
+The CV knowledge base answers the agents' questions about models, methods, Astra, dataset formats,
+workflows, licences and past findings with cited, versioned sources. It has two parts:
+
+- **Registry** (`khai.core.cv.knowledge`, [details](../core/cv-knowledge.md)): typed facts (deploy support,
+  benchmarks, alternatives, hyperparameter findings, licences, dataset format fields), each with its source and
+  `verified_at`. Shipped with KHAI; a site adds or replaces entries in its own registry directory.
+- **Document collections** in the RAG store ([document knowledge](knowledge.md)): Markdown cards, one snapshot
+  per update, searched with the `knowledge_search` tool.
+
+## Collections
+
+| Collection | Source | Built with |
+| --- | --- | --- |
+| `khai-methods`, `khai-astra`, `khai-formats`, `khai-workflows`, `khai-recipes`, `khai-errors` | Generated from this release's code (method params and defaults, task contracts, workflows, model packs, error codes) and the registry | `--from khai` |
+| `khai-findings` | Reviewed experiment results (`core/cv/knowledge/findings/*.md`) with their conditions | `--from khai` |
+| `tao-models`, `tao-deploy`, `tao-data` | tao-skill-bank at a release tag: fact sections and parameter tables; run instructions and code blocks are left out | `--from skillbank:PATH@TAG` |
+| any | Hugging Face model cards pinned to a commit; TAO documentation pages (HTML/Markdown) | `--from hf:ORG/REPO@REV`, `--from docs:DIR` |
+
+List the collections in `KHAI_RAG_COLLECTIONS`. Intake does not pre-retrieve the `khai-*`/`tao-*` collections
+(`KHAI_RAG_INTAKE_COLLECTIONS`): it hands CV knowledge questions to the CV agent (`instruction: answer`).
+
+## Updating on demand
+
+```sh
+# Write the generated cards to review them (no RAG configuration needed)
+khai knowledge generate --out /tmp/cards [--site /path/to/site.json]
+# The skill bank's registry layer (put the directory in the site file's knowledge.registry_dir) and cards
+khai knowledge skillbank --path ~/tao-skill-bank --ref 7.3.1 --registry-out /srv/khai/knowledge --cards-out /tmp/tao
+# Build a new snapshot, evaluate it staged, publish only when it holds the floors and is not worse than the current one
+khai knowledge refresh --collection tao-models --snapshot tao-7.3.1 --from skillbank:$HOME/tao-skill-bank@7.3.1 \
+  --approved-by "<reviewer>" --operation-id tao-7.3.1 --expected-generation 0 \
+  --questions site-questions.yaml --min-recall 0.8 --min-no-answer 0.8 --min-similarity 0.35
+khai knowledge rollback --collection tao-models --snapshot tao-7.3.0 --operation-id back --expected-generation 1
+khai knowledge evaluate --questions site-questions.yaml --collection khai-methods   # recall@k, MRR, no-answer
+khai knowledge requests --limit 50     # questions the tools could not answer (first 200 characters each)
+khai knowledge stale --days 180 [--site site.json]   # not verified within 180 days: exit 3 (1: a bad call)
+```
+
+`--from hf:` reads `HF_TOKEN` for gated repositories. A collection no question covers (a new `tao-*` one, before
+the site writes its questions) needs `refresh --no-evaluation`, which publishes without the gate.
+`refresh` never changes a published snapshot: a snapshot that fails the gate stays staged and the report says
+why. Agents never fetch or write knowledge; a `knowledge_search` that finds nothing close enough records an
+update request instead. The shipped question set (`core/cv/knowledge/eval/khai.yaml`, 100 questions) covers the
+`khai-*` collections; keep a site file for the TAO collections. No embedding model's numbers are recorded here:
+measure them with `evaluate` on the site's model and set `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` from them.
+
+## Tools
+
+| Tool | Agents | Returns |
+| --- | --- | --- |
+| `model_facts` | CV agent, plan supervisor, Feedback | Registry facts with id, source, `verified_at`, layer (`core`/`site`); `on_site` bindings per model; the registry digest |
+| `knowledge_search` | CV agent, plan supervisor, Feedback | Passages with citation (collection/snapshot/id), source id, URL and revision; or `found: false` |
+
+Both only read. Without RAG, `model_facts` still answers and `knowledge_search` reports that the knowledge base
+is not configured.
+
+## Where the service uses the registry
+
+- Catalog rows and the CV agent's catalog records carry the model's `performance_evidence` and `licence`.
+- The site's licence policy (`knowledge.licences` in the site file: `allowed` licence ids, `require_known`)
+  refuses a teacher whose licence is not allowed (`licence_not_allowed`) or unknown (`licence_unknown`). Default:
+  any licence, unknown allowed.
+- `model_card.json` carries the teacher's licence and the digest of the registry read at delivery.
+- The HPO Gear narrows its search space with the model's hyperparameter findings (an explicit workflow range
+  wins) and records their ids in each trial request (`prior`).
+- The Model Gear's fit ladder skips a precision a reviewed (non-skill-bank) fact marks unsupported, with the fact
+  id in its reason (`ladder_evidence`); the fit step itself is not built yet.

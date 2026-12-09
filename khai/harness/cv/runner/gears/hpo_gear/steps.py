@@ -6,7 +6,12 @@ trial proposer with the resolved search space, the method and the finished trial
 """
 
 
+import math
+from pathlib import Path
+
 from khai.core.cv.config.tuning import default_space, merge_space
+from khai.core.cv.knowledge import FactKind, load_registry
+from khai.core.cv.schema.common import ParamRange
 from khai.core.cv.schema.workflow import HyperparameterSpace
 from khai.core.cv.vocab import ComponentId, ErrorCode, HpoMethod, Operation, Slot
 from khai.harness.cv.documents import SCHEMA_VERSION
@@ -62,6 +67,8 @@ def prepare_propose_trial(plan, options):
             "The workflow fixes train epochs while the search space also tunes them",
             remediation="Drop the workflow's epochs setting or remove the epochs param from the space",
         )
+    explicit = set((options.get("space") or {}).get("params") or {})
+    space, plan.hpo_prior = knowledge_prior(plan, space, explicit)
     hpo = plan.defaults["runner"]["hpo"]
     if options.get("method") == HpoMethod.GRID:
         points = grid_size(
@@ -76,6 +83,38 @@ def prepare_propose_trial(plan, options):
                 remediation="Widen the space, raise grid_points or lower the trials setting",
             )
     plan.hpo_space = space
+
+
+def knowledge_prior(plan, space, explicit):
+    """``space`` narrowed by the knowledge registry's hyperparameter findings for the bound model: a finding's
+    range intersects a searched param's range (or its choices), unless the workflow set that param itself
+    (``explicit``). A finding that would leave nothing to search is skipped. Returns the space and the refs of
+    the findings applied, which the trial request records."""
+    site_dir = plan.defaults["planner"]["knowledge"]["registry_dir"]
+    registry = load_registry(Path(site_dir) if site_dir else None)
+    params, applied = dict(space.params), []
+    for fact in registry.facts(FactKind.HPARAM_FINDING, model=plan.binding.model):
+        path, found = fact.entry["parameter"], fact.entry.get("range")
+        current = params.get(path)
+        if found is None or current is None or path in explicit:
+            continue
+        if found.get("choices") is not None and current.choices is not None:
+            choices = tuple(choice for choice in current.choices if choice in found["choices"])
+            if not choices:
+                continue
+            narrowed = current.model_copy(update={"choices": choices})
+        elif found.get("low") is not None and current.low is not None:
+            low, high = max(current.low, found["low"]), min(current.high, found["high"])
+            if current.type == "integer":  # whole values inside the finding's range only
+                low, high = float(math.ceil(low)), float(math.floor(high))
+            if low >= high:
+                continue
+            narrowed = current.model_copy(update={"low": low, "high": high})
+        else:
+            continue
+        params[path] = ParamRange.model_validate(narrowed.model_dump(exclude_unset=True))
+        applied.append(fact.ref())
+    return space.model_copy(update={"params": params}), applied
 
 
 def propose_trial(plan, step_id, options):
@@ -109,6 +148,7 @@ def propose_trial(plan, step_id, options):
                 "grid_points": space.grid_points or hpo["grid_points"],
                 "sample_attempts": space.sample_attempts or hpo["sample_attempts"],
                 "history": list(plan.trial_history),
+                **({"prior": list(plan.hpo_prior)} if plan.hpo_prior else {}),
             },
         ),
     )
