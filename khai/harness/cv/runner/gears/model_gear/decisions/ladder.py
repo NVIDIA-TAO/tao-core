@@ -144,7 +144,8 @@ def ladder_evidence(registry: Any, model: str) -> dict[FitAction, str]:
     for fact in registry.facts(FactKind.DEPLOY_SUPPORT, model=model):
         entry = fact.entry
         rung = PRECISION_RUNGS.get(entry["precision"])
-        if rung is None or entry["runtime"] != Runtime.TENSORRT or entry["source"]["kind"] == "tao_skill_bank":
+        converted = entry["source"]["kind"] == "tao_skill_bank"
+        if rung is None or entry["runtime"] != Runtime.TENSORRT or converted:
             continue
         if entry["supported"]:
             supported.add((rung, fact.layer))
