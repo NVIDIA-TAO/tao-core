@@ -3,6 +3,7 @@
 """The planner's loop ports (``khai.harness.cv.planner``): the model catalog over the site's bindings,
 input determination with the filled values listed, and teacher selection with its checks."""
 
+import hashlib
 import tempfile
 import unittest
 from dataclasses import replace
@@ -21,6 +22,7 @@ from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import KhaiError, NotFoundError
 from khai.harness.cv.context import CvContext
+from khai.harness.cv.planner.feasibility import checkpoint_issues, request_checkpoint
 from khai.harness.cv.planner.input_determination import RequestInputDetermination
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.planner.model_selection import TeacherSelection
@@ -120,12 +122,72 @@ class TeacherSelectionTests(PortsCase):
             [(ErrorCode.UNKNOWN_MODEL, ["model"])],
         )
 
-    def test_a_request_naming_its_own_checkpoint_is_not_supported_yet(self):
-        request = {**self.request, "model": {**self.request["model"], "checkpoint": "hf://nvidia/x"}}
+    def with_checkpoint(self, location):
+        return {**self.request, "model": {**self.request["model"], "checkpoint": location}}
+
+    def test_a_request_checkpoint_from_a_model_source_is_not_supported_yet(self):
+        for location in ("hf://nvidia/x", "ngc://nvidia/x:1", "s3://bucket/model.pth"):
+            with self.subTest(location=location):
+                self.assertEqual(
+                    self.codes(TeacherSelection(self.context).task_issues(self.with_checkpoint(location))),
+                    [(ErrorCode.NOT_IMPLEMENTED, ["model", "checkpoint"])],
+                )
+
+    def test_a_request_may_start_from_its_own_checkpoint_file(self):
+        own = Path(self.temporary.name) / "trained.model"
+        own.write_bytes(b"trained weights")
+        for location in (str(own), own.as_uri()):
+            with self.subTest(location=location):
+                request = self.with_checkpoint(location)
+                self.assertEqual(TeacherSelection(self.context).task_issues(request), [])
+
+    def test_a_request_checkpoint_must_be_a_nonempty_file_at_an_absolute_path(self):
+        root = Path(self.temporary.name)
+        (root / "empty.model").touch()
+        for location in (
+            "trained.model",  # relative
+            "file://host/trained.model",  # a file URI on another machine
+            str(root / "missing.model"),
+            str(root / "empty.model"),
+            str(root),  # a folder
+        ):
+            with self.subTest(location=location):
+                self.assertEqual(
+                    self.codes(TeacherSelection(self.context).task_issues(self.with_checkpoint(location))),
+                    [(ErrorCode.INVALID_CHECKPOINT, ["model", "checkpoint"])],
+                )
+
+    def test_a_checkpoint_is_one_models_so_a_request_several_models_serve_cannot_name_one(self):
+        own = Path(self.temporary.name) / "trained.model"
+        own.write_bytes(b"trained weights")
+        host = self.context.host(BINDING)
+
+        self.assertEqual(checkpoint_issues(str(own), [host]), [])
         self.assertEqual(
-            self.codes(TeacherSelection(self.context).task_issues(request)),
-            [(ErrorCode.NOT_IMPLEMENTED, ["model", "checkpoint"])],
+            self.codes(checkpoint_issues(str(own), [host, host])),
+            [(ErrorCode.INVALID_CHECKPOINT, ["model", "checkpoint"])],
         )
+
+    def test_the_request_checkpoint_is_pinned_by_its_sha256(self):
+        own = Path(self.temporary.name) / "trained.model"
+        own.write_bytes(b"trained weights")
+        expected = {
+            "uri": own.as_uri(),
+            "sha256": hashlib.sha256(b"trained weights").hexdigest(),
+            "schema": "model-checkpoint",
+        }
+
+        self.assertEqual(request_checkpoint(self.with_checkpoint(str(own))), expected)
+        self.assertEqual(request_checkpoint(self.with_checkpoint(own.as_uri())), expected)
+        self.assertIsNone(request_checkpoint(self.request))
+        own.write_bytes(b"retrained weights")  # a changed file is hashed again
+        self.assertEqual(
+            request_checkpoint(self.with_checkpoint(str(own)))["sha256"],
+            hashlib.sha256(b"retrained weights").hexdigest(),
+        )
+        with self.assertRaises(KhaiError) as missing:
+            request_checkpoint(self.with_checkpoint(str(own.with_name("missing.model"))))
+        self.assertEqual(missing.exception.code, ErrorCode.INVALID_CHECKPOINT)
 
 
 if __name__ == "__main__":

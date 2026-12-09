@@ -788,6 +788,9 @@ def _summary(task: Mapping[str, Any], gears: Mapping[str, Any]) -> dict[str, Any
         "datasets": {role: _location(dataset) for role, dataset in task["data"].items()},
         "budget": _budget_text(task),
     }
+    if (task.get("model") or {}).get("checkpoint"):  # the request's own file, not the model's catalog one
+        start = gears["model"]["checkpoint"]
+        summary["start_checkpoint"] = {"uri": start["uri"], "sha256": start["sha256"]}
     if "deployment" in task:
         deployment = task["deployment"]
         summary["deployment"] = (

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import hashlib
 import json
 import logging
 from contextlib import closing
@@ -720,6 +721,30 @@ def test_approval_requires_a_new_proposal_when_the_deft_endpoint_changes(config)
     assert updated["summary"]["deft_base_url"] == changed["base_url"]
     approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a2"}, vlm_endpoint=changed)
     assert approved["plan_id"]
+
+
+def test_approval_requires_a_new_proposal_when_the_own_checkpoint_file_changed(config, tmp_path):
+    own = tmp_path / "trained.model"
+    own.write_bytes(b"trained weights")
+    asked = task(model={"id": MODEL_A, "checkpoint": str(own)})
+    proposed = run_action(config, "s1", "plan-propose", {"task": asked, "idempotency_key": "p1"})
+    own.write_bytes(b"retrained weights")  # the same file, other bytes
+
+    with pytest.raises(ConflictError) as refused:
+        run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"})
+    run_action(config, "s1", "plan-propose", {"task": asked, "idempotency_key": "p2"})
+    approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a2"})
+    plan = run_action(config, "s1", "plan", {"plan_id": approved["plan_id"]})["spec"]
+
+    retrained = hashlib.sha256(b"retrained weights").hexdigest()
+    assert proposed["summary"]["start_checkpoint"]["sha256"] == hashlib.sha256(b"trained weights").hexdigest()
+    assert refused.value.code == "checkpoint_changed"
+    assert refused.value.detail["now"] == {"uri": own.as_uri(), "sha256": retrained}
+    assert plan["gears"]["model"]["checkpoint"] == {
+        "uri": own.as_uri(),
+        "sha256": retrained,
+        "schema": "model-checkpoint",
+    }
 
 
 def test_approval_refused_for_a_changed_deft_vlm_names_the_proposed_and_the_current_one(config):

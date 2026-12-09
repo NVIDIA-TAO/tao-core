@@ -7,7 +7,8 @@ The CV agent proposes only what may change between revisions (a gears draft: the
 Data Gear settings and its budget). The service compiles the full gears, copying the workflow,
 datasets, KPI and deployment from the plan's TaskSpec (the CV request), so an agent cannot alter
 them. A teacher is a binding of the catalog (``CvContext.bindings``); it starts from the binding's checkpoint
-unless the draft names another artifact reference.
+unless the draft names another artifact reference. Attempt 1's draft names the request's own checkpoint
+file (``model.checkpoint``) when it gives one.
 """
 
 from collections.abc import Mapping
@@ -21,6 +22,7 @@ from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
+from khai.harness.cv.planner.feasibility import request_checkpoint
 from khai.harness.cv.planner.model_selection import TeacherSelection
 from khai.harness.cv.registries.bindings import starting_checkpoint
 from khai.harness.cv.registries.workflows import resolve_workflow
@@ -119,10 +121,14 @@ class Teachers:
         return [f"model/{issue.removeprefix('data_gear/')}" for issue in issues]
 
     def first_draft(self, task: Mapping[str, Any]) -> dict[str, Any]:
-        """Attempt 1's draft: the first teacher, with the request's changes to its configuration over the
-        settings of its preset (``preset``)."""
+        """Attempt 1's draft: the first teacher, starting from the request's own checkpoint when it names
+        one (``feasibility.request_checkpoint``: the file pinned by its sha256), with the request's changes
+        to its configuration over the settings of its preset (``preset``)."""
         key = self.first(task)
         draft = default_draft(key)
+        own = request_checkpoint(task)
+        if own is not None:
+            draft["model"]["checkpoint"] = own
         config = dict(task.get("model", {}).get(CONFIG_FIELD) or {})
         name = self.preset(task)
         if name:
