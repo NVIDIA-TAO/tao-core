@@ -70,7 +70,8 @@ _END = object()
 
 @dataclass(frozen=True, kw_only=True)
 class ChatEvent:
-    """One server-sent event: ``accepted``, then ``message`` or ``error``, then ``done``."""
+    """One server-sent event: ``accepted``, then ``message`` or ``error``, then ``done``; a stream that
+    asks for them also gets a ``keepalive`` for each silent interval."""
 
     name: str
     data: dict[str, Any]
@@ -126,10 +127,18 @@ class TurnHandle:
         self._task = task
         self._channel = channel
 
-    async def events(self) -> AsyncIterator[ChatEvent]:
-        """Yield events in order until the turn ends."""
+    async def events(self, keepalive_seconds: float | None = None) -> AsyncIterator[ChatEvent]:
+        """Yield events in order until the turn ends; with ``keepalive_seconds``, a ``keepalive`` event
+        marks each interval that long without one, so a long turn does not look like a dead stream."""
         while True:
-            item = await self._channel.get()
+            if keepalive_seconds is None:
+                item = await self._channel.get()
+            else:
+                try:
+                    item = await asyncio.wait_for(self._channel.get(), keepalive_seconds)
+                except TimeoutError:
+                    yield ChatEvent(name="keepalive", data={})
+                    continue
             if item is _END:
                 return
             yield item

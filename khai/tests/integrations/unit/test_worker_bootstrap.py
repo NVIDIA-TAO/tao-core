@@ -551,7 +551,9 @@ def test_service_startup_and_shutdown_release_owned_resources(
     assert calls[0] == "docker.group"
     if failure_point is None:
         assert calls.index("worker.start") < calls.index("connection") < calls.index("service.run")
-        assert caplog.messages == [
+        # The system health check logs its own lines, not part of the service's lifecycle.
+        lifecycle = [r.getMessage() for r in caplog.records if not r.getMessage().startswith("System health")]
+        assert lifecycle == [
             "Starting worker worker for target target; host 192.0.2.10:43123",
             "Docker ready; required GPU devices: none",
             "Received SIGINT; stopping the worker service",

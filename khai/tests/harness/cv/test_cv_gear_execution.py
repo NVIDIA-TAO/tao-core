@@ -630,6 +630,16 @@ def test_a_step_its_host_killed_runs_again_only_once_its_plan_was_resumed():
     assert recovered(steps, retry_code="job_killed") == (True, [("retry", "i4_train")])
 
 
+def test_a_step_its_worker_stopped_on_an_accounting_failure_runs_again_only_once_its_plan_was_resumed():
+    """Its worker stopped every Project (and restarts): the step is not retried by the session itself,
+    whose containers are gone; it runs again as a new attempt once the plan resumed (by itself)."""
+    detail = {"error_code": "worker_accounting_unavailable"}
+    stopped = {"status": "failed", "attempt": 0, "error_detail": detail}
+    steps = {"baseline": {"status": "completed", "attempt": 0}, "i4_train": stopped}
+    assert recovered(steps) == (False, [])
+    assert recovered(steps, retry_code="worker_accounting_unavailable") == (True, [("retry", "i4_train")])
+
+
 def test_a_step_killed_before_job_killed_existed_runs_again_once_its_plan_was_resumed():
     """Recorded as ``op_failed`` with exit code 137, it is a killed Job's step all the same."""
     message = "Job j failed: operation_failed: Container operation returned a nonzero exit code (exit code 137)"
@@ -672,7 +682,7 @@ def test_a_session_takes_new_runtime_settings_for_its_steps_still_to_run_and_rec
     assert record["state"] == SessionState.FAILED  # resuming it is the plan's resume
 
 
-@pytest.mark.parametrize("code", ["vlm_rate_limited", "job_killed"])
+@pytest.mark.parametrize("code", ["vlm_rate_limited", "job_killed", "worker_accounting_unavailable"])
 def test_a_session_a_rate_limit_or_a_killed_job_ended_resumes_with_its_step_retried_once(code):
     sessions = GearSessions.__new__(GearSessions)
     sessions.part = "Data Gear"

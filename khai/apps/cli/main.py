@@ -45,6 +45,7 @@ DEFAULT_WATCH_SECONDS = 3.0
 _HELP = """Commands:
   /help      show this help
   /model     configure khai llm or deft vlm
+  /effort    show or set khai's reasoning effort: /effort high (the default) or /effort low
   /hugging_face  update the Hugging Face token
   /ngc_api   update the NGC API key
   /system    view or change gateway system settings
@@ -364,6 +365,7 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
             telemetry=application.telemetry_store,
             telemetry_scope=config.scope,
             configuration=live,
+            health=getattr(application, "health", None),
         )
         # uvicorn uses the application logging handlers.
         uvicorn.run(
@@ -579,6 +581,15 @@ def _read_and_send(view: ChatView, renderer: Renderer) -> int:
             return 0
         if text == "/help":
             renderer.info(_HELP)
+        elif text.split(" ", 1)[0] == "/effort":
+            from khai.apps.cli.configuration import configure_effort
+
+            try:
+                configure_effort(text.split(" ", 1)[1].strip() if " " in text else "", view.client, renderer)
+            except (GatewayError, KhaiError) as error:
+                renderer.info(f"{error.code}: {error.message}")
+            except (EOFError, KeyboardInterrupt):
+                renderer.info("Configuration cancelled.")
         elif text.split(" ", 1)[0] in ("/model", "/hugging_face", "/ngc_api", "/system"):
             from khai.apps.cli.configuration import configure
 

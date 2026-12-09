@@ -248,6 +248,23 @@ class ServerSentEventClientTests(unittest.TestCase):
                 list(self.stream(body).chat_stream("s", "x"))
             self.assertEqual(caught.exception.code, "stream_interrupted")
 
+    def test_a_silent_stream_is_no_answer_and_leaves_the_chat_open(self):
+        # A read timeout is a gateway that answers nothing, not one that cannot be reached.
+        import httpx
+
+        from khai.apps.cli.client import GatewayClient, GatewayError
+        from khai.apps.cli.main import _FATAL_CHAT_ERRORS
+
+        def handler(request):
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        client = GatewayClient("http://gateway.test", transport=httpx.MockTransport(handler))
+        with self.assertRaises(GatewayError) as caught:
+            list(client.chat_stream("s", "x"))
+        self.assertEqual(caught.exception.code, "gateway_no_answer")
+        self.assertIn("/history", caught.exception.message)
+        self.assertNotIn("gateway_no_answer", _FATAL_CHAT_ERRORS)
+
     def test_bad_events_are_rejected(self):
         from khai.apps.cli.client import GatewayError
 

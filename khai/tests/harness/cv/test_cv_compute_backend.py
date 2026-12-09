@@ -756,6 +756,29 @@ class LostJobTests(ComputeBackendTestCase):
         self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_execution_uncertain"))
 
 
+    def test_a_job_its_worker_stopped_on_an_accounting_failure_is_not_killed_and_resumes_by_itself(self):
+        """The worker stopped every Project when its accounting database failed (their stop reason
+        ``accounting_unavailable``; the Job's exit code 137 comes from that stop, not from the host):
+        the Job fails with ``worker_accounting_unavailable``, cancelled or failed, so its plan resumes
+        by itself."""
+        self.controller.hold = True
+        self.site.submit(request())
+        (job,) = self.controller.jobs.values()
+        (project,) = self.controller.projects.values()
+        STOPPED = "worker_accounting_unavailable"
+        project.state, project.stop_reason = ProjectState.CANCELLED, "accounting_unavailable"
+        job.state, job.exit_code = ComputeState.CANCELLED, 137
+        status = self.site.status(request())
+        self.assertEqual((status.state, status.error_code), (JobState.FAILED, STOPPED))
+        self.assertIn("accounting database was unavailable", status.error)
+        job.state, job.exit_code, job.error = failed("operation_failed", 137)
+        status = self.site.status(request())
+        self.assertEqual((status.state, status.error_code), (JobState.FAILED, STOPPED))
+        project.stop_reason = "cancel"  # a Job cancelled for any other reason stays cancelled
+        job.state, job.exit_code, job.error = ComputeState.CANCELLED, 137, None
+        self.assertEqual(self.site.status(request()).state, JobState.CANCELLED)
+
+
 class ProjectLifecycleTests(ComputeBackendTestCase):
     def test_each_image_gets_its_own_project_prepared_on_its_first_job(self):
         for number, operation in enumerate(("probe", "profile", "snapshot")):

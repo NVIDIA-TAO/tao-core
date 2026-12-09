@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -33,10 +34,12 @@ from khai.core.contracts.telemetry import (
     utc_now,
 )
 from khai.core.errors import ProviderError, ValidationError
+from khai.integrations.telemetry import resources as system
 
 _LOG = logging.getLogger(__name__)
 _APPLICATION_ID = 0x4B48544D
 _SCHEMA_VERSION = 1
+_SNAPSHOT_SECONDS = 30.0  # how long a stalled call waits for its system snapshot
 _MAX_CURSOR = (1 << 63) - 1
 _FILTERS = frozenset({"component", "category", "event_name", "outcome", "source_id", *CORRELATION_FIELDS})
 _COLUMNS = tuple(sorted(CORRELATION_FIELDS))
@@ -124,9 +127,31 @@ class SQLiteTelemetryStore:
                 raise ProviderError("telemetry_closed", "Telemetry collector is closed")
         future: Future[Any] = Future()
         self._queue.put_nowait(_Command(function, future))
+        started = time.monotonic()
         try:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout)
         except TimeoutError as error:
+            # A WARNING with what the disk and this process were doing when telemetry stalled (at most
+            # every 30 s), bounded so a stalled disk cannot hold the caller up much longer.
+            _LOG.warning(
+                "Telemetry store %s did not answer in %.1f s (queue %d)",
+                self.path.name,
+                time.monotonic() - started,
+                self._queue.qsize(),
+            )
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        system.log_snapshot,
+                        f"telemetry store {self.path.name} did not answer",
+                        self.path.parent,
+                        detail=f"after {time.monotonic() - started:.1f} s, queue {self._queue.qsize()}",
+                        stacks=True,
+                    ),
+                    _SNAPSHOT_SECONDS,
+                )
+            except TimeoutError:
+                pass
             raise ProviderError("telemetry_unavailable", "Telemetry persistence did not complete") from error
 
     async def flush(self, *, timeout_seconds: float = 10) -> None:

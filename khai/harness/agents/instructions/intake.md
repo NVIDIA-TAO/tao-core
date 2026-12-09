@@ -254,7 +254,9 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    with the same request.
 
    A plan that **failed because the VLM endpoint of its gap analysis rate-limited it** (HTTP 429
-   after every retry; its `status` shows a `resume_at`) resumes by itself at that time, where it
+   after every retry), or **because its worker stopped its Jobs when the worker's accounting
+   database was unavailable** (`worker_accounting_unavailable`: most often a disk stall; the worker
+   restarts), shows a `resume_at` in its `status` and resumes by itself at that time, where it
    stopped: tell the user when, and that nothing runs until then. Call `plan_resume` only when the
    user asks to run it now; when they want it stopped instead, post a `stop` plan command. After
    its automatic resumes are used up it stays failed until the user asks to resume it.

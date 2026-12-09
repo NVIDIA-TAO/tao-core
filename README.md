@@ -645,10 +645,11 @@ working directory, and mounts. Run the launcher scripts from the checkout's `kha
 | --- | --- | --- |
 | `/model` → `khai llm` | Intake and CV endpoint, model and optional key | After a successful Chat Completions check |
 | `/model` → `deft vlm` | Plan supervisor, gear decisions, and Astra endpoint, model and optional key | After successful Responses image and function-call checks |
+| `/effort high`, `/effort low` | Intake's reasoning effort: `high` (the default) lets a thinking model reason before each answer; `low` turns its reasoning off for faster turns | At the next turn, without a restart. `/effort` alone shows the current effort. |
 | `/hugging_face`, `/ngc_api` | Model-source credentials | After validation. An empty value clears the credential immediately. |
 | `/system` | Token ceilings, inference timeout, gateway port, worker address and port, telemetry enablement and queue capacity | After the gateway restarts. The CLI shows the command for the deployment mode. |
 
-The API exposes `GET /v1/config` and `PUT /v1/config/{group}`. Groups are `khai`, `deft`, `hugging_face`, `ngc_api`, and `system`. The two model groups take `base_url`, `model`, and `api_key`; registry groups take `api_key`. System updates take the names shown by `/system`. A failed probe preserves the saved profile. The read API returns only whether each credential is configured.
+The API exposes `GET /v1/config` and `PUT /v1/config/{group}`. Groups are `khai`, `deft`, `hugging_face`, `ngc_api`, `system`, and `effort`. The two model groups take `base_url`, `model`, and `api_key`; registry groups take `api_key`; `effort` takes `effort` (`high` or `low`). System updates take the names shown by `/system`. A failed probe preserves the saved profile. The read API returns only whether each credential is configured.
 
 The eight user settings live under `userconfig`. Secrets are stored in the owner-readable configuration file
 in the working directory. The gateway retains credentials for previously approved DEFT endpoints in a private
