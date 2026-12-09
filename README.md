@@ -8,7 +8,7 @@
 - [OpenShell support](#openshell-support)
 - [Onboarding](#onboarding): deploy from a fresh clone, with a local GPU worker, with or without OpenShell
 - Reference: [working folder](#working-folder), [model sources](#model-sources),
-  [development](#development), [sessions and chat](#sessions-and-chat-quick-start),
+  [dataset layout](#dataset-layout), [development](#development), [sessions and chat](#sessions-and-chat-quick-start),
   [model token limits](#model-token-limits), [object storage](#object-storage-check),
   [S3 endpoints](#s3-endpoints-and-transfer-jobs), [worker listener](#worker-listener),
   [workers and GPU types](#workers-and-gpu-types), [gear-session Jobs](#gear-session-jobs-on-a-worker),
@@ -592,6 +592,61 @@ When a plan's gear stage starts, the harness downloads the teacher's files into 
 - `HF_TOKEN`: public repositories download without one. Without it the Hub refuses a gated or private repository (and answers a repository that does not exist the same way).
 
 When a source requires a missing credential, the gateway points to `/hugging_face` or `/ngc_api`. Public Hugging Face models support anonymous downloads. Validated replacements apply to subsequent requests.
+
+## Dataset layout
+
+KHAI reads a dataset only in its prepared layout. Put the dataset in the working folder's `data/` store
+([Working folder](#working-folder)) as one folder per dataset role, each holding an `annotations.jsonl` file
+and an `images/` folder:
+
+```text
+<data>/
+├── proxy/                  validation set: drives the DEFT loop
+│   ├── annotations.jsonl
+│   └── images/
+├── benchmark/              held-out test set, kept out of the loop
+│   ├── annotations.jsonl
+│   └── images/
+├── mining_pool/            candidates the loop mines from
+│   ├── annotations.jsonl
+│   └── images/
+└── vocab/                  PAS only: attribute_vocab.json, accessory_vocab.json
+```
+
+The `proxy` set drives the loop: the gap analysis, the KPI check and which checkpoint is kept. A plan reads
+only the roles its steps need ([Kinds of plans](#kinds-of-plans)); a training only plan reads its training
+set, in the same layout, as the `training` role. The folder names are the ones the sample requests use: the
+request says which folder plays which role. The `vocab/` folder beside `proxy/` is the PAS vocabulary the
+gap analysis reads ([Harness and DEFT inference](#harness-and-deft-inference)).
+
+In each role folder:
+
+- `annotations.jsonl` has one JSON object per line, one row per sample.
+- A row's `file_name` is its image's path inside `images/`: the row `{"file_name": "cam01/0001.jpg", …}`
+  reads `images/cam01/0001.jpg`. It must be a plain relative path that stays inside `images/` (no leading
+  `/`, no `..`, no `./`), and `images/` must hold every image the rows name.
+- `sample_id` is a nonempty string, unique within the folder.
+- The other fields are the task's. For `embedding.retrieval.v1` (`siglip2-pas`) a row needs `sample_id`,
+  `file_name` and `identity` (a gallery image is relevant to a query of the same identity) and may set
+  `role`: `query`, `gallery` or `both` (the default). PAS rows add `caption`, `query_type`, `dataset`,
+  `image_attr_values`, `text_attr_values`, `image_accessory_ids` and `text_accessory_ids`; a query's
+  relevant images are then those whose attributes and accessories match the ones its caption asks for,
+  within the query's own `dataset`.
+- Mining refuses a `mining_pool` that shares a sample id or an image (compared by content) with `proxy`.
+
+A PAS row of a `benchmark/` folder (PAS exports keep their own `images/` level, so its image is
+`benchmark/images/images/CUHK_PEDES/11811/p8795_s17600.jpg`):
+
+```json
+{"sample_id": "eval-image-1", "file_name": "images/CUHK_PEDES/11811/p8795_s17600.jpg", "identity": "11811_CUHK_PEDES", "caption": "green camisole, white dress", "query_type": "easy", "dataset": "CUHK_PEDES", "image_attr_values": [6, 1, 13, 1, 8, 5, 2], "text_attr_values": [6, 1, 13, 1, -1, -1, -1], "image_accessory_ids": [], "text_accessory_ids": [], "role": "gallery"}
+```
+
+**Current limitation:** this is the only layout KHAI reads, and it does not convert other layouts. A dataset
+in any other form, for example one JSON file that lists each label's images with the images loose in one
+folder, or a COCO annotation file, cannot be staged: KHAI reports `<folder> could not be staged as a
+retrieval.identities dataset: <error>. Prepare it in the task's layout (annotations.jsonl and images/)`.
+Convert such a dataset to this layout before you name it in a request. This limitation will be fixed in an
+upcoming release.
 
 ## Development
 
