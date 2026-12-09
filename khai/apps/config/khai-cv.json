@@ -9,7 +9,7 @@
       "images": {
         "pytorch": "ghcr.io/nvidia-tao/khai-pytorch@sha256:f65642ada6c7820caf9c568aced9d9548b794d64502cf3e3e7d5a3f4bea8fcec",
         "deploy": "ghcr.io/nvidia-tao/khai-deploy@sha256:a5afc822b8662b64a299d3a12ae50bdf5fd6573c49727d273c9afa74dceb07a8",
-        "data_services": "ghcr.io/nvidia-tao/khai-data-services@sha256:d8ad4a3e01757340c9b8f71092728e6fb5700c7b73554ae46105ffc0f2b4f90d"
+        "data_services": "ghcr.io/nvidia-tao/khai-data-services@sha256:d0c0e1d078c7d35b32d5cd49bf37433ca7e2f740deb8a3bd1e0b70ea16f4e6a9"
       },
       "default_image": "pytorch",
       "operation_images": {
