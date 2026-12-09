@@ -38,13 +38,20 @@ khai knowledge requests --limit 50     # questions the tools could not answer (f
 khai knowledge stale --days 180 [--site site.json]   # not verified within 180 days: exit 3 (1: a bad call)
 ```
 
-`--from hf:` reads `HF_TOKEN` for gated repositories. A collection no question covers (a new `tao-*` one, before
-the site writes its questions) needs `refresh --no-evaluation`, which publishes without the gate.
+`--from hf:` reads `HF_TOKEN` for gated repositories. A collection no question covers (one the site added, before
+it writes its questions) needs `refresh --no-evaluation`, which publishes without the gate.
 `refresh` never changes a published snapshot: a snapshot that fails the gate stays staged and the report says
 why. Agents never fetch or write knowledge; a `knowledge_search` that finds nothing close enough records an
-update request instead. The shipped question set (`core/cv/knowledge/eval/khai.yaml`, 100 questions) covers the
-`khai-*` collections; keep a site file for the TAO collections. No embedding model's numbers are recorded here:
-measure them with `evaluate` on the site's model and set `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` from them.
+update request instead. The shipped question set covers the `khai-*` collections (`core/cv/knowledge/eval/khai.yaml`,
+100 questions) and the `tao-*` collections converted from tao-skill-bank 7.3.1 (`eval/tao.yaml`, 30 questions, 3 of
+them unanswerable); `--questions` replaces it with a site file. Measure `evaluate` on the site's embedding model
+and set `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` from it: the TAO cards are longer and score unrelated questions higher,
+so the floor that keeps no-answer accuracy on the `tao-*` collections can sit above the one for `khai-*`.
+
+`khai-formats` holds one card per dataset format and field (the field's type, the format's description and the
+task's default for it, a valid and an invalid row) and `khai:formats/layout`: the role folders (`proxy`,
+`benchmark`, `mining_pool`, `training`, `calibration` and their aliases), `annotations.jsonl` and `images/`, and the
+PAS `vocab/` folder. `khai-errors` gives every error code's meaning, from the comments on `ErrorCode`.
 
 ## Tools
 

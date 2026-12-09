@@ -169,10 +169,23 @@ def test_stale_refuses_an_invalid_as_of(as_of):
     code, result, error = local("stale", "--as-of", as_of)
     if as_of == "":
         # an empty --as-of falls back to today (falsy); accepted
-        assert code in (0, 1) and result is not None
+        assert code in (0, 3) and result is not None
     else:
-        # exit 1 is also "stale facts found" (CI); the error text is what tells them apart
+        # exit 1 is an invocation error; stale entries found exit 3 (STALE_EXIT)
         assert code == 1 and result is None and "ISO" in error, (code, error)
+
+
+def test_the_stale_help_names_the_exit_code_it_returns():
+    import argparse
+
+    from khai.apps.cli.knowledge import STALE_EXIT, add_commands
+
+    groups = argparse.ArgumentParser().add_subparsers()
+    add_commands(groups)
+    knowledge = next(iter(groups.choices.values()))
+    commands = next(a for a in knowledge._actions if isinstance(a, argparse._SubParsersAction))
+    stale = next(action for action in commands._choices_actions if action.dest == "stale")
+    assert f"exit {STALE_EXIT} when any" in stale.help
 
 
 def test_stale_refuses_negative_days():

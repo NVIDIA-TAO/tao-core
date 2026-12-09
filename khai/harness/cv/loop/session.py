@@ -237,8 +237,7 @@ SITE_SCHEMA = {
         "stores": STORES_SCHEMA,
         "data_gear": SITE_DATA_GEAR_SCHEMA,
         # The site's layer of the CV knowledge registry (a directory, relative to the site file) and its
-        # licence
-        # policy: planner.knowledge in the CV defaults.
+        # licence policy: planner.knowledge in the CV defaults.
         "knowledge": {
             "type": "object",
             "additionalProperties": False,

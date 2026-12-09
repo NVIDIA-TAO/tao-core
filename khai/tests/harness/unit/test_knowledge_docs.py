@@ -74,6 +74,23 @@ def test_one_format_card_per_task_profile_and_one_chunk_per_field_with_samples()
     assert "Valid row" in text and "Invalid row" in text
 
 
+def test_the_layout_card_names_every_role_its_aliases_and_the_pas_vocabulary():
+    from khai.core.cv.vocab import ROLE_ALIASES, Role
+
+    _, text = body(docs()["khai:formats/layout"])
+    for role in Role:
+        assert f"| `{role.value}` |" in text
+    assert all(f"`{alias}`" in text for alias in ROLE_ALIASES)
+    assert "vocab/" in text and "attribute_vocab.json" in text and "`astra_attribute`" in text
+
+
+def test_a_field_card_gives_the_protocol_default():
+    _, text = body(docs()["khai:formats/retrieval.identities/role"])
+    assert "Default when a row has no `role`: `both`." in text
+    _, text = body(docs()["khai:formats/retrieval.identities/identity"])
+    assert "Default when" not in text
+
+
 def test_the_pas_fields_from_the_registry_are_format_cards_of_the_pas_model():
     metadata, text = body(docs()["khai:formats/retrieval.identities/text_attr_values"])
     assert metadata["model"] == "siglip2-pas" and "wildcard" in text
@@ -103,9 +120,35 @@ def test_the_recipe_card_shows_presets_variants_licence_evidence_and_alternative
         assert fragment in text
 
 
-def test_the_error_card_lists_every_error_code():
+def test_the_error_card_lists_every_error_code_with_its_meaning():
     _, text = body(docs()["khai:errors"])
-    assert all(f"`{code.value}`" in text for code in ErrorCode)
+    rows = {
+        line.split("|")[1].strip(" `"): line.split("|")[2].strip()
+        for line in text.splitlines()
+        if line.startswith("| `")
+    }
+    assert set(rows) == {code.value for code in ErrorCode}
+    assert not [code for code, meaning in rows.items() if not meaning]
+    assert "allowed licences" in rows["licence_not_allowed"]
+
+
+def test_a_comment_inside_a_member_wrapped_over_several_lines_is_its_meaning(tmp_path):
+    from khai.harness.cv.knowledge_docs import _comments
+
+    source = tmp_path / "vocab.py"
+    source.write_text(
+        "class Code:\n"
+        "    WRAPPED = (\n"
+        '        "wrapped"  # the meaning inside the parentheses\n'
+        "    )\n"
+        "    # the meaning above\n"
+        '    ABOVE = "above"\n'
+        '    BARE = "bare"\n'
+    )
+    assert _comments(source) == {
+        ("Code", "WRAPPED"): "the meaning inside the parentheses",
+        ("Code", "ABOVE"): "the meaning above",
+    }
 
 
 def test_findings_are_shipped_reviewed_documents_with_conditions():
@@ -132,7 +175,7 @@ def test_source_ids_and_file_names_are_unique_even_when_tasks_share_a_format():
 def test_the_shipped_questions_point_at_generated_cards_in_known_collections():
     from khai.core.cv.knowledge.questions import load_questions
 
-    questions = load_questions()
+    questions = [question for question in load_questions() if question.id.startswith("q")]
     sources = set(docs())
     assert len(questions) >= 100
     for question in questions:

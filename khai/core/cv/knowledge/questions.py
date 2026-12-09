@@ -3,8 +3,9 @@
 """The knowledge evaluation question set (``schema_version: 1``): questions with the sources that answer them.
 
 ``expected_sources`` are knowledge source ids (``khai:methods/mining/knn_embedding``); an empty list marks a
-question the knowledge base must not answer. The shipped set (``eval/khai.yaml``) covers KHAI's generated
-collections; a site keeps its own file for the TAO collections it builds.
+question the knowledge base must not answer. The shipped set is ``eval/khai.yaml`` (KHAI's generated
+collections) and ``eval/tao.yaml`` (the TAO collections converted from tao-skill-bank 7.3.1); a site that
+builds other collections keeps its own file.
 """
 
 from pathlib import Path
@@ -18,7 +19,10 @@ from khai.core.cv.schema.common import Text
 
 __all__ = ["Question", "QuestionSet", "SHIPPED_QUESTIONS", "load_questions"]
 
-SHIPPED_QUESTIONS = Path(__file__).parent / "eval" / "khai.yaml"
+SHIPPED_QUESTIONS = (
+    Path(__file__).parent / "eval" / "khai.yaml",
+    Path(__file__).parent / "eval" / "tao.yaml",
+)
 
 Kind = Literal[
     "model",
@@ -53,15 +57,18 @@ class QuestionSet(Versioned):
 
 
 def load_questions(path: Optional[Path] = None) -> tuple[Question, ...]:
-    """The questions of ``path`` (the shipped set when None); ``ValueError`` for an invalid file or a
+    """The questions of ``path`` (every shipped set when None); ``ValueError`` for an invalid file or a
     repeated id."""
-    path = path or SHIPPED_QUESTIONS
+    questions = [question for each in ((path,) if path else SHIPPED_QUESTIONS) for question in _read(each)]
+    ids = [question.id for question in questions]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"The question set {path.name if path else 'shipped'} repeats a question id")
+    return tuple(questions)
+
+
+def _read(path: Path) -> list[Question]:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as error:
         raise ValueError(f"Cannot read the question set {path.name}: {type(error).__name__}") from None
-    questions = QuestionSet.parse(data, f"question set {path.name}").questions
-    ids = [question.id for question in questions]
-    if len(set(ids)) != len(ids):
-        raise ValueError(f"The question set {path.name} repeats a question id")
-    return tuple(questions)
+    return QuestionSet.parse(data, f"question set {path.name}").questions

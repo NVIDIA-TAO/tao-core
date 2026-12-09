@@ -80,7 +80,7 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
         "--cards-out", type=Path, help="directory for the Markdown cards, one folder per collection"
     )
     stale = commands.add_parser(
-        "stale", help="list registry facts and findings not verified within --days (exit 1 when any: for CI)"
+        "stale", help="list registry facts and findings not verified within --days (exit 3 when any: for CI)"
     )
     stale.add_argument("--days", type=int, default=180)
     stale.add_argument("--as-of", help="ISO date to count from (default: today)")

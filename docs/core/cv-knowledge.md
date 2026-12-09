@@ -10,7 +10,7 @@ number never comes without where it was measured and when a person last checked 
 | `core/cv/knowledge/schema.py` | The registry document (`schema_version: 1`) |
 | `core/cv/knowledge/registry/*.yaml` | The shipped entries (layer `core`) |
 | `core/cv/knowledge/findings/*.md` | Reviewed experiment results, Markdown with front-matter (`verified_at`, conditions) |
-| `core/cv/knowledge/questions.py`, `eval/khai.yaml` | The evaluation question set and its loader |
+| `core/cv/knowledge/questions.py`, `eval/khai.yaml`, `eval/tao.yaml` | The evaluation question sets (KHAI's generated collections; the TAO collections at tao-skill-bank 7.3.1) and their loader |
 | `core/cv/knowledge/__init__.py` | `load_registry(site_dir)`, `Registry`, `FactKind`, `COLLECTIONS`, `KnowledgeDoc` |
 
 ## Entries

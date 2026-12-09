@@ -28,8 +28,9 @@ from khai import __version__
 from khai.core.cv.catalog.reader import model_manifests, task_profiles
 from khai.core.cv.knowledge import COLLECTIONS, FINDINGS_DIR, FactKind, KnowledgeDoc, Registry
 from khai.core.cv.schema.methods import PARAMS
-from khai.core.cv.vocab import Answerer, ErrorCode, Method, Strategy
+from khai.core.cv.vocab import ROLE_ALIASES, Answerer, ErrorCode, Method, Role, Strategy
 from khai.core.cv.workflows.definitions import predefined_workflows
+from khai.harness.cv.data_gear import VOCABULARY_METHODS
 
 __all__ = ["COLLECTIONS", "KnowledgeDoc", "generate"]
 
@@ -44,6 +45,7 @@ def generate(defaults: Mapping[str, Any], registry: Registry) -> tuple[Knowledge
         *_method_docs(defaults),
         _astra_doc(defaults),
         *_format_docs(registry),
+        _layout_doc(),
         *_workflow_docs(),
         *_recipe_docs(registry),
         _error_doc(),
@@ -83,8 +85,8 @@ def _prose(text: str | None) -> str:
 
 @cache
 def _comments(path: Path) -> dict[tuple[str, str], str]:
-    """``{(class, member): comment}`` of a module: the comment on a member's line, else the comment lines just
-    above it."""
+    """``{(class, member): comment}`` of a module: the comments on a member's lines (a member wrapped over
+    several lines may carry it on any of them), else the comment lines just above it."""
     source = path.read_text(encoding="utf-8")
     source_lines = source.splitlines()
     lines = {
@@ -107,7 +109,9 @@ def _comments(path: Path) -> dict[tuple[str, str], str]:
                 name = statement.targets[0].id
             else:
                 continue
-            text = lines.get(statement.end_lineno) or lines.get(statement.lineno)
+            text = " ".join(
+                lines[line] for line in range(statement.lineno, statement.end_lineno + 1) if line in lines
+            )
             if not text:
                 above, line = [], statement.lineno - 1
                 while line in lines and source_lines[line - 1].lstrip().startswith("#"):
@@ -427,6 +431,13 @@ def _format_docs(registry: Registry) -> list[KnowledgeDoc]:
                 "\n".join(text) + "\n",
             )
         )
+        defaults = {
+            name: value
+            for _, profile in profiles
+            for key, value in (profile.get("protocol_params") or {}).items()
+            for name in [key.removeprefix("default_")]
+            if key.startswith("default_") and name in properties
+        }
         for name, spec in properties.items():
             docs.append(
                 _field_doc(
@@ -439,6 +450,9 @@ def _format_docs(registry: Registry) -> list[KnowledgeDoc]:
                     base={k: v for k, v in base.items() if k != name},
                     description=spec.get("description", ""),
                     source=source,
+                    note=(
+                        f"Default when a row has no `{name}`: `{defaults[name]}`." if name in defaults else ""
+                    ),
                 )
             )
     json_types = {"string": "string", "list of integers": "array", "integer": "integer", "number": "number"}
@@ -467,6 +481,62 @@ def _format_docs(registry: Registry) -> list[KnowledgeDoc]:
             )
         )
     return docs
+
+
+def _layout_doc() -> KnowledgeDoc:
+    """The dataset folder layout: one folder per role (``Role`` and its aliases) and the PAS vocabulary."""
+    aliases: dict[str, list[str]] = {}
+    for alias, role in ROLE_ALIASES.items():
+        aliases.setdefault(role.value, []).append(f"`{alias}`")
+    rows = [
+        f"| `{role.value}` | {_cell(_vocab_comment(Role, role.name))} | "
+        f"{', '.join(aliases.get(role.value, ['-']))} |"
+        for role in Role
+    ]
+    methods = " and ".join(f"`{method.value}`" for method in VOCABULARY_METHODS)
+    text = [
+        _front_matter(
+            title="dataset layout", source_url=f"{REPO_PREFIX}/vocab.py", source_revision=__version__
+        ),
+        "# Dataset folder layout",
+        "",
+        "KHAI reads a dataset only in its prepared layout, in the working folder's `data/` store: one "
+        "folder per "
+        "dataset role, each holding an `annotations.jsonl` file (one JSON object per line, one row per "
+        "sample, in "
+        "the task's format: see its format card) and an `images/` folder.",
+        "A row's `file_name` is its image's path inside `images/` (a plain relative path that stays inside "
+        "`images/`: no leading `/`, no `..`), and `images/` holds every image the rows name. `sample_id` "
+        "is unique "
+        "within the folder.",
+        "",
+        "The request's `data` block says which folder plays which role. A plan reads only the roles its "
+        "steps "
+        "need: a DEFT loop reads `proxy`, `benchmark` and `mining_pool`; the `train` workflow reads "
+        "`training`.",
+        "",
+        "| Role | Use | Also accepted as |",
+        "| --- | --- | --- |",
+        *rows,
+        "",
+        f"PAS vocabulary: the gap analyses {methods} read the folder `vocab/` beside the `proxy` folder "
+        "(`attribute_vocab.json`, `accessory_vocab.json`); a plan with one of them fails when it is missing.",
+        "Mining refuses a `mining_pool` that shares a sample id or an image with `proxy`.",
+        "",
+        "```text",
+        "<data>/",
+        "├── proxy/          annotations.jsonl, images/",
+        "├── benchmark/      annotations.jsonl, images/",
+        "├── mining_pool/    annotations.jsonl, images/",
+        "├── training/       annotations.jsonl, images/   (the train workflow only)",
+        "└── vocab/          attribute_vocab.json, accessory_vocab.json   (PAS only)",
+        "```",
+        "",
+        "KHAI does not convert other layouts (a COCO file, images loose in one folder): convert the "
+        "dataset to "
+        "this layout before naming it in a request.",
+    ]
+    return KnowledgeDoc("khai:formats/layout", "khai-formats", "formats/layout.md", "\n".join(text) + "\n")
 
 
 # --- Workflows

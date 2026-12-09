@@ -104,3 +104,25 @@ def _facts(document):
         for kind in FactKind
         for entry in document.get(kind.value, ())
     ]
+
+
+def test_the_shipped_tao_questions_name_cards_the_conversion_makes():
+    """Every TAO question searches the collection its expected card is in; the cards of the skills in the
+    fixture (trimmed tao-skill-bank 7.3.1) are made by the conversion; the shipped set holds questions the
+    knowledge base must not answer."""
+    from khai.core.cv.knowledge.questions import load_questions
+
+    questions = [question for question in load_questions() if question.id.startswith("t")]
+    assert len(questions) >= 30
+    folders = {"models": "tao-models", "deploy": "tao-deploy", "data": "tao-data"}
+    made = docs()
+    skills = {path.name for path in (ROOT / "skills").glob("*/*") if path.is_dir()}
+    for question in questions:
+        assert set(question.collections) <= set(folders.values()) <= set(COLLECTIONS)
+        for source in question.expected_sources:
+            folder, _, skill = source.removeprefix("skillbank:").partition("/")
+            assert folders[folder] in question.collections, question.id
+            if skill in skills:
+                assert made[source].collection == folders[folder], question.id
+    assert sum(not question.expected_sources for question in questions) >= 3
+    assert any(source in made for question in questions for source in question.expected_sources)

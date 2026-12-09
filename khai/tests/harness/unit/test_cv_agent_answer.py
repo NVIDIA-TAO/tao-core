@@ -75,6 +75,24 @@ def test_intake_step_references_point_at_the_right_steps():
             assert "step 11" in line, line
 
 
+def test_a_question_with_a_plan_request_gets_the_answer_and_the_plan_part():
+    text = " ".join((INSTRUCTIONS / "intake.md").read_text().split())
+    step = text.split("10. **[TOOL — `cv_agent`] Answer CV knowledge questions.**", 1)[1]
+    step = step.split("11. **", 1)[0]
+    assert "asks a question and also asks for a plan" in step
+    assert "never drop the answer" in step
+
+
+def test_feedback_adds_the_reviewed_findings_to_past_plans():
+    """A "which method did best" question goes to Feedback: with no plan to compare it must still
+    search the reviewed findings instead of answering "no recorded plans"."""
+    text = " ".join((INSTRUCTIONS / "feedback.md").read_text().split())
+    assert "| `knowledge_search`, `model_facts` |" in text
+    past_plans = text.split("## Past plans", 1)[1].split("## Output", 1)[0]
+    assert "4. **[TOOL — `knowledge_search`] Add the reviewed findings.**" in past_plans
+    assert '`["khai-findings"]`' in past_plans and "found no plan" in past_plans
+
+
 def test_plan_approve_after_an_answer_run_in_the_same_turn_is_not_blocked():
     """The user approves the shown proposal and asks a knowledge question in one message: Intake runs
     cv_agent(answer) then plan_approve. The approval guard refuses any turn that ran the CV agent,
