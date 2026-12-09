@@ -3,15 +3,15 @@
 KHAI lives in this `khai/` folder of the tao-khai repository (TAO Core). The folder is one Python distribution,
 `khai`, and it is also the import package `khai`, which holds four packages. KHAI and the TAO code
 elsewhere in this repository are independent: neither imports the other. KHAI's documentation is at
-the repository root: `../README.md` (deployment, architecture, reference) and `../docs/` (one folder
-per package); `README.md` here is the distribution's short readme.
+the repository root: `../README.md` (onboarding), `../Architecture.md`, `../OpenShell.md`, `../Knowledge.md`
+(reference) and `../docs/` (one folder per package); `README.md` here is the distribution's short readme.
 
 | Package | Folder | Tests | Docs |
 |---|---|---|---|
 | `khai.core` | `core/` | `tests/core/` | `../docs/core/` |
 | `khai.harness` | `harness/` | `tests/harness/` | `../docs/harness/` |
 | `khai.integrations` | `integrations/` | `tests/integrations/` | `../docs/integrations/` |
-| `khai.apps` | `apps/` | `tests/apps/` | `../docs/apps/`, `../README.md` |
+| `khai.apps` | `apps/` | `tests/apps/` | `../docs/apps/`, `../README.md`, `../Knowledge.md` |
 
 The CV operation package (formerly `khai.cv`: `khai-op` and the GPU operation image) is no longer in
 this folder; it is moving to the TAO repositories. The rules below still set its boundaries.

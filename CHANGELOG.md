@@ -183,5 +183,5 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
   not yet in the `khai-data-services` image that khai pins.
 - KHAI reads a dataset only in its prepared layout: a folder per role (`proxy/`, `benchmark/`,
   `mining_pool/`), each with an `annotations.jsonl` file whose rows name their images in its
-  `images/` folder ([Dataset layout](README.md#dataset-layout)). It does not convert datasets in
+  `images/` folder ([Dataset layout](Knowledge.md#dataset-layout)). It does not convert datasets in
   other layouts, which cannot be staged; this will be fixed in an upcoming release.
