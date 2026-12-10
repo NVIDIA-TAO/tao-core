@@ -55,10 +55,18 @@ and set `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` from it: the TAO cards are longer a
 so a collection pattern can have its own floor. With `all-MiniLM-L6-v2`, `0.35,tao-*=0.5` kept recall@5 at 0.97
 (`khai-*`) and 1.0 (`tao-*`) with no-answer accuracy 0.8 and 1.0; one floor of 0.35 left `tao-models` at 0.0
 no-answer, one of 0.5 dropped `khai-errors` and `khai-workflows` recall below 0.2. A configured collection with
-no published snapshot is named in a warning when the gateway starts. The gateway copies its `KHAI_*` settings,
-these included, into the working folder's `config.yaml` on its first start and reads them from there afterwards:
-change a floor or a RAG setting with `/system`, since a later `.env` edit is not read (the `khai knowledge`
-commands read `.env`, so keep both the same).
+no published snapshot is named in a warning when the gateway starts.
+
+The gateway copies each `KHAI_*` setting its working folder's `config.yaml` does not have yet into that file's
+`systemconfig` when it starts, and reads them from there: a later `.env` edit of a setting already copied is not
+read, and `/system` edits only the token ceilings, timeout, ports and telemetry, not these. The gateway image
+sets `KHAI_RAG_DATABASE_PATH` (`/var/lib/khai/knowledge.db`, inside the sandbox or container) and the bundled
+model's `KHAI_RAG_MODEL_DIRECTORY`, so an OpenShell or Docker gateway copies those on its first start even when
+`.env` has no RAG settings. To change a copied setting: stop the gateway, delete its line from `systemconfig` in
+`config.yaml`, set it in `.env` and start the gateway, which copies the `.env` value. The `khai knowledge`
+commands read `.env` and never `config.yaml`, so they and the gateway use the same database only when both name
+the same file. Under OpenShell and Docker that file must be in `KHAI_WORK_DIR`, the one folder mounted at the
+same path, and so must the model folder the commands embed with.
 
 Skill bank facts are dated (`verified_at`) by the commit date of `--ref` in the checkout's git history, and
 the conversion is refused when the checkout is at another commit (check out the tag first). A folder that is not

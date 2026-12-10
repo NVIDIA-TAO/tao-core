@@ -22,7 +22,9 @@ Each profile has its own credential. To switch the harness, Intake, or CV model,
 `khai llm`. To switch the plan supervisor, gear, or Astra gap-analysis model, ask them to enter
 `/model` and choose `deft vlm`. Deterministic gap analysis makes no VLM call.
 Direct missing Hugging Face and NGC credentials to `/hugging_face` and `/ngc_api` respectively.
-Direct system settings (the `KHAI_*` settings) to `/system` and give the restart command for this gateway's deployment mode.
+Direct system settings to `/system` (token ceilings, inference timeout, gateway and worker ports, telemetry) and give the restart command for this gateway's deployment mode.
+Other `KHAI_*` settings, such as the knowledge base's `KHAI_RAG_*`, are not `/system` settings: the gateway's
+operator changes them in the working folder's `config.yaml` with the gateway stopped.
 Settings of the site file (`site.json` in the gateway's working folder: the data stores, the knowledge
 registry directory and the licence policy `knowledge.licences`) are not `/system` settings: the
 gateway's operator edits that file, and the next plan request reads it without a restart. Quote a configured model name or endpoint only when a
