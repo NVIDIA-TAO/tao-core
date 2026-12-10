@@ -227,24 +227,23 @@ class KnowledgeSettings:
                 )
             if self.truncate is not None and self.truncate not in ("NONE", "START", "END"):
                 raise ValidationError("invalid_rag_setting", "Embedding truncate must be NONE, START or END")
-        elif (
-            any(
-                value is not None
-                for value in (
-                    self.base_url,
-                    self.revision,
-                    self.dimensions,
-                    self.api_key_env_var,
-                    self.document_input_type,
-                    self.query_input_type,
-                    self.truncate,
+        else:
+            endpoint_only = {
+                "KHAI_RAG_EMBEDDING_BASE_URL": self.base_url,
+                "KHAI_RAG_EMBEDDING_REVISION": self.revision,
+                "KHAI_RAG_EMBEDDING_DIMENSIONS": self.dimensions,
+                "KHAI_RAG_EMBEDDING_API_KEY_ENV_VAR": self.api_key_env_var,
+                "KHAI_RAG_EMBEDDING_DOCUMENT_INPUT_TYPE": self.document_input_type,
+                "KHAI_RAG_EMBEDDING_QUERY_INPUT_TYPE": self.query_input_type,
+                "KHAI_RAG_EMBEDDING_TRUNCATE": self.truncate,
+                "KHAI_RAG_EMBEDDING_ALLOW_HTTP": self.allow_http or None,
+            }
+            named = [name for name, value in endpoint_only.items() if value is not None]
+            if named:
+                raise ValidationError(
+                    "invalid_rag_setting",
+                    f"{', '.join(named)} apply only with KHAI_RAG_EMBEDDING_BACKEND=endpoint",
                 )
-            )
-            or self.allow_http
-        ):
-            raise ValidationError(
-                "invalid_rag_setting", "Endpoint-only settings require endpoint backend"
-            )
 
     @classmethod
     def from_environment(
@@ -260,11 +259,18 @@ class KnowledgeSettings:
         try:
             timeout = float(environment.get("KHAI_RAG_TIMEOUT_SECONDS", "15"))
             min_similarity = float(environment.get("KHAI_RAG_MIN_COSINE_SIMILARITY", "0"))
+        except ValueError:
+            raise ValidationError(
+                "invalid_rag_setting",
+                "KHAI_RAG_TIMEOUT_SECONDS and KHAI_RAG_MIN_COSINE_SIMILARITY must be numbers",
+            ) from None
+        try:
             tool_floor, collection_floors = _tool_floors(environment.get("KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY"))
         except ValueError:
             raise ValidationError(
                 "invalid_rag_setting",
-                "Retrieval timeout and similarity must be numbers",
+                "KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY must be a number, then optional <pattern>=<number> items"
+                " separated by commas (for example 0.35,tao-*=0.5)",
             ) from None
         return cls(
             collections=_names(environment, "KHAI_RAG_COLLECTIONS"),

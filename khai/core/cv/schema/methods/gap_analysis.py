@@ -35,7 +35,7 @@ class AstraAttribute(Document):
     attribute_prior_strength: NonNegativeFloat  # >0: shrink towards the group's attribute rate instead
     max_groups_per_attribute: Count  # weak groups per attribute name (0: no cap)
     excluded_attributes: list[Text]  # attribute names never reported
-    verify: bool  # false: metadata only, no VLM call (confirmation rate 1)
+    verify: bool  # VLM checks the groups; false: runs without calling the VLM (metadata only, rate 1)
     max_calls: Positive  # VLM calls per analysis
     workers: Positive  # parallel VLM calls
     model: Text  # VLM model name

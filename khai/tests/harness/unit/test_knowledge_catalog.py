@@ -45,6 +45,14 @@ def test_a_model_the_registry_does_not_know_has_no_evidence_and_an_unknown_licen
     assert other["performance_evidence"] == [] and other["licence"] is None
 
 
+def test_an_invalid_site_registry_leaves_the_catalog_up_with_the_error_on_each_row(tmp_path):
+    """QA2: a malformed site registry turned the catalog knowledge off until a restart."""
+    (tmp_path / "bad.yaml").write_text("schema_version: 1\nbenchmarks: [{id: x}]\n")
+    pas = row(pas_site(registry_dir=str(tmp_path)), "pas")
+    assert pas["performance_evidence"] == [] and pas["licence"] is None
+    assert "bad.yaml" in pas["knowledge_error"]
+
+
 def test_the_cv_catalog_record_shows_the_evidence_and_the_licence_to_the_agent():
     records = catalog_records(CvModelCatalog(pas_site()), AccessScope(user_id="u", workspace_id="w"))
     content = json.loads(next(record.content for record in records if record.model == "pas"))

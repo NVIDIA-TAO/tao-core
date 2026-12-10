@@ -15,6 +15,7 @@ from typing import Any
 
 from khai.core.cv.knowledge import FactKind, plain
 from khai.core.cv.vocab import CatalogKind, Operation
+from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.registries.bindings import HostBinding, by_priority
 
@@ -59,10 +60,22 @@ def _model_row(context: CvContext, key: str, host: HostBinding) -> Row:
         "options": deepcopy(binding.options),
         "simulation": host.simulation,
         "priority": host.priority,
-        "performance_evidence": performance_evidence(context, binding.model),
         "fit_evidence": context.defaults["planner"]["catalog"]["fit_evidence"],
-        "licence": licence(context, binding.model),
+        **_registry_rows(context, binding.model),
     }
+
+
+def _registry_rows(context: CvContext, model: str) -> Row:
+    """The row's registry facts; an invalid site registry leaves them out with its error
+    (``knowledge_error``) instead of failing the whole catalog, so the catalog stays available and
+    recovers once the file is fixed."""
+    try:
+        return {
+            "performance_evidence": performance_evidence(context, model),
+            "licence": licence(context, model),
+        }
+    except ValidationError as error:
+        return {"performance_evidence": [], "licence": None, "knowledge_error": error.info.message}
 
 
 # What a row says about a measured result: enough to quote it with its conditions and to cite its fact id.

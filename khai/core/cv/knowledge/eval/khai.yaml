@@ -86,6 +86,7 @@ questions:
   - khai-methods
   - khai-astra
   expected_sources:
+  - khai:astra/settings/max_calls
   - khai:methods/gap_analysis/astra_attribute
   - khai:astra
 - id: q013
@@ -95,6 +96,7 @@ questions:
   - khai-methods
   - khai-astra
   expected_sources:
+  - khai:astra/settings/min_confirm
   - khai:methods/gap_analysis/astra_attribute
   - khai:astra
 - id: q014
@@ -237,6 +239,7 @@ questions:
   - khai-astra
   - khai-methods
   expected_sources:
+  - khai:astra/settings/verify
   - khai:astra
   - khai:methods/gap_analysis/astra_attribute
 - id: q034
@@ -245,6 +248,7 @@ questions:
   collections:
   - khai-astra
   expected_sources:
+  - khai:astra/settings/workers
   - khai:astra
 - id: q035
   kind: astra
@@ -252,6 +256,7 @@ questions:
   collections:
   - khai-astra
   expected_sources:
+  - khai:astra/settings/image_side
   - khai:astra
 - id: q036
   kind: astra
@@ -259,6 +264,7 @@ questions:
   collections:
   - khai-astra
   expected_sources:
+  - khai:astra/settings/timeout_s
   - khai:astra
 - id: q037
   kind: format

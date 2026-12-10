@@ -14,7 +14,7 @@ from typing import TextIO
 from khai.core.contracts.knowledge import KnowledgeQuery
 from khai.core.contracts.knowledge_collections import CollectionKey, SnapshotKey
 from khai.core.contracts.scope import AccessScope, SessionKey
-from khai.core.errors import CapabilityError, KhaiError, ValidationError
+from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 
 from khai.apps.bootstrap.knowledge import open_knowledge
 from khai.apps.config.app import DEFAULT_WORKSPACE_ID, DUMMY_USER_ID
@@ -511,7 +511,10 @@ def _stale(arguments: argparse.Namespace) -> dict:
         as_of = date.fromisoformat(arguments.as_of) if arguments.as_of else date.today()
     except ValueError:
         raise ValidationError("invalid_staleness", "--as-of must be an ISO date") from None
-    before = as_of - timedelta(days=arguments.days)
+    try:
+        before = as_of - timedelta(days=arguments.days)
+    except (OverflowError, ValueError):  # past year 1 or beyond timedelta's range
+        raise ValidationError("invalid_staleness", "--days reaches before year 1") from None
     try:
         if arguments.site is not None:
             from khai.harness.cv.loop.session import load_site
@@ -741,7 +744,14 @@ async def _execute(
         path = config.database_path(state_path)
         if path.resolve() in {settings.path.resolve(), state_path.resolve()}:
             raise ValidationError("invalid_config", "Telemetry needs its own database")
-        telemetry_store = await SQLiteTelemetryStore.open(path, queue_capacity=config.queue_capacity)
+        try:
+            telemetry_store = await SQLiteTelemetryStore.open(path, queue_capacity=config.queue_capacity)
+        except KhaiError as error:
+            raise ProviderError(
+                error.code,
+                f"The telemetry database {path} could not be opened: it is beside KHAI_RAG_DATABASE_PATH unless"
+                " KHAI_TELEMETRY_PATH names another file, so that folder must exist and be writable",
+            ) from None
         recorder = TelemetryRecorder(telemetry_store, scope, source_id=f"knowledge-cli:{uuid4()}")
     result = None
     try:

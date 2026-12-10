@@ -138,6 +138,13 @@ def test_the_layout_card_opens_with_the_role_folders_and_that_other_layouts_are_
     assert "KHAI does not convert other layouts" in first and "<data>/" in first and "├── proxy/" in first
 
 
+def test_each_astra_setting_has_its_own_card_with_the_khai_default():
+    """A settings row shared its chunk with nine others and fell below the similarity floor."""
+    _, text = body(docs()["khai:astra/settings/image_side"])
+    assert "longest image side sent to the VLM" in text and "KHAI default: 512" in text
+    assert len(text) < 600
+
+
 def test_cards_hold_the_release_defaults_never_a_sites():
     """A site's overrides change without a knowledge build: cards give KHAI's defaults and say a site may
     override them."""

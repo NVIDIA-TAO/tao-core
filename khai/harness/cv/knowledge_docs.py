@@ -50,6 +50,7 @@ def generate(defaults: Mapping[str, Any], registry: Registry) -> tuple[Knowledge
     docs = [
         *_method_docs(defaults),
         _astra_doc(defaults),
+        *_astra_setting_docs(defaults),
         *_format_docs(registry),
         _layout_doc(),
         *_workflow_docs(),
@@ -243,6 +244,42 @@ ASTRA_LIMITS = (
     "timeout_s",
     "image_side",
 )
+
+
+def _astra_setting_docs(defaults: Mapping[str, Any]) -> list[KnowledgeDoc]:
+    """One short card per Astra setting: a row of the settings table shares its chunk with nine others, and
+    its embedding is too diluted to pass the similarity floor for a question about that one setting."""
+    model = _params_model("gap_analysis", Method.ASTRA_ATTRIBUTE.value)
+    values = defaults["methods"]["gap_analysis"].get(Method.ASTRA_ATTRIBUTE.value, {})
+    docs = []
+    for name in ASTRA_LIMITS:
+        if name not in model.model_fields:
+            continue
+        default = _cell(values[name]) if name in values else MISSING
+        text = [
+            _front_matter(
+                stage="gap_analysis",
+                title=f"Astra setting {name}",
+                source_url=_source(Path(__import__(model.__module__, fromlist=["_"]).__file__)),
+                source_revision=__version__,
+            ),
+            f"# Astra setting `{name}`",
+            "",
+            f"`{name}` of the Astra gap analysis (`{Method.ASTRA_ATTRIBUTE.value}`): "
+            f"{_prose(_field_meaning(model, name))}. KHAI default: {default}.",
+            "",
+            f"A request sets it under `methods.gap_analysis.params.{name}`. A site can override this default"
+            " in its site file; the plan proposal shows the value a plan uses.",
+        ]
+        docs.append(
+            KnowledgeDoc(
+                f"khai:astra/settings/{name}",
+                "khai-astra",
+                f"astra/settings/{name}.md",
+                "\n".join(text) + "\n",
+            )
+        )
+    return docs
 
 
 def _astra_doc(defaults: Mapping[str, Any]) -> KnowledgeDoc:

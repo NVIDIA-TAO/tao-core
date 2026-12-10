@@ -1046,6 +1046,40 @@ def test_the_tool_similarity_floor_is_a_cosine(tmp_path):
         )
 
 
+def test_a_bad_setting_is_named_in_its_error(tmp_path):
+    with pytest.raises(ValidationError) as raised:
+        KnowledgeSettings.from_environment({**environment(tmp_path), "KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY": "x"})
+    assert "KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY" in raised.value.info.message
+    with pytest.raises(ValidationError) as raised:
+        KnowledgeSettings.from_environment({**environment(tmp_path), "KHAI_RAG_EMBEDDING_REVISION": "abc"})
+    assert "KHAI_RAG_EMBEDDING_REVISION" in raised.value.info.message
+
+
+def test_a_telemetry_database_that_cannot_be_opened_is_named(tmp_path):
+    """A knowledge database path in a folder that cannot be created put telemetry there too, with no path in
+    the error (a mistyped home folder)."""
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o555)
+    missing = locked / "no-such-folder"
+    out, err = io.StringIO(), io.StringIO()
+    with patch(
+        "khai.integrations.knowledge.embeddings.LocalCPUEmbeddingProvider.open",
+        new=AsyncMock(return_value=Embeddings()),
+    ):
+        code = main(
+            ["knowledge", "head", "--collection", "cv-docs"],
+            environment={
+                **environment(tmp_path),
+                "KHAI_RAG_DATABASE_PATH": str(missing / "knowledge.db"),
+                "KHAI_TELEMETRY_ENABLED": "true",
+            },
+            stdout=out,
+            stderr=err,
+        )
+    locked.chmod(0o755)
+    assert code == 1 and str(missing / "telemetry.sqlite") in err.getvalue()
+
+
 def test_requests_lists_the_questions_the_knowledge_base_could_not_answer(tmp_path):
     async def record():
         from khai.apps.bootstrap.knowledge import open_knowledge

@@ -73,6 +73,19 @@ def test_the_line_leading_into_a_dropped_block_is_dropped_with_it(tmp_path):
     assert "- Supported: FP16:" in text  # a list item keeps its text
 
 
+def test_a_numbered_step_leading_into_a_dropped_block_is_dropped_and_run_sections_are_left_out(tmp_path):
+    """QA2: "2. Validate the spec:" stayed with nothing after it; Preflight and Execution Order sections are
+    run instructions, not knowledge."""
+    body = "## Hardware\n\nNeeds 16 GB.\n\n2. Validate the spec:\n\n```bash\nx\n```\n\nA100 works.\n"
+    text = card(convert(bank(tmp_path, {"m": (body, None)})), "skillbank:models/m")
+    assert "Validate the spec" not in text and "Needs 16 GB." in text and "A100 works." in text
+    from khai.integrations.knowledge.skillbank import RUN_HEADING
+
+    for heading in ("Preflight", "Execution Order", "Reference invocation", "Reference Python Recipe"):
+        assert RUN_HEADING.search(heading)
+    assert not any(RUN_HEADING.search(heading) for heading in ("Inputs", "Outputs", "Purpose", "Method"))
+
+
 def test_indented_fence_inside_a_list_item_is_stripped(tmp_path):
     body = (
         "## Hardware\n\n- Check the GPU:\n\n   ```bash\n   python check_gpu.py --leak-me\n   ```\n\n"

@@ -55,7 +55,10 @@ and set `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` from it: the TAO cards are longer a
 so a collection pattern can have its own floor. With `all-MiniLM-L6-v2`, `0.35,tao-*=0.5` kept recall@5 at 0.97
 (`khai-*`) and 1.0 (`tao-*`) with no-answer accuracy 0.8 and 1.0; one floor of 0.35 left `tao-models` at 0.0
 no-answer, one of 0.5 dropped `khai-errors` and `khai-workflows` recall below 0.2. A configured collection with
-no published snapshot is named in a warning when the gateway starts.
+no published snapshot is named in a warning when the gateway starts. The gateway copies its `KHAI_*` settings,
+these included, into the working folder's `config.yaml` on its first start and reads them from there afterwards:
+change a floor or a RAG setting with `/system`, since a later `.env` edit is not read (the `khai knowledge`
+commands read `.env`, so keep both the same).
 
 Skill bank facts are dated (`verified_at`) by the commit date of `--ref` in the checkout's git history, and
 the conversion is refused when the checkout is at another commit (check out the tag first). A folder that is not
@@ -85,7 +88,8 @@ is not configured.
   any licence, unknown allowed. The policy and the registry directory are site file settings, not `/system`
   ones: the operator edits `site.json` and the next request reads it.
 - An invalid site registry file fails, with `invalid_config` naming the file and field, only what needs the
-  registry (a licence check, the catalog's rows, `model_facts`, the HPO prior); plans already running keep
+  registry (a licence check, `model_facts`, the HPO prior); the catalog's rows leave out their evidence and
+  licence and carry the error as `knowledge_error`, so the catalog stays up; plans already running keep
   running, and a model card delivered meanwhile records the error in `knowledge.error`.
 - `model_card.json` carries the teacher's licence and the digest of the registry read at delivery.
 - The HPO Gear narrows its search space with the model's hyperparameter findings (an explicit workflow range

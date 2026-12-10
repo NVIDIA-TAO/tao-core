@@ -128,3 +128,6 @@ def test_generated_cards_take_no_site_file(tmp_path, command):
 def test_stale_with_a_negative_window_or_bad_date_is_refused():
     assert _local("stale", "--days", "-1")[0] == 1
     assert _local("stale", "--as-of", "12/09/2026")[0] == 1
+    for days in ("1000000", "99999999999"):  # QA2: a raw OverflowError traceback before
+        code, _, error = _local("stale", "--days", days)
+        assert code == 1 and "invalid_staleness" in error and "Traceback" not in error

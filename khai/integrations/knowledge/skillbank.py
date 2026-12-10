@@ -48,7 +48,9 @@ FACT_SECTIONS = (
 )
 DEPLOY_SECTIONS = ("Export / TRT Defaults",)
 RUN_HEADING = re.compile(
-    r"quick ?start|command|usage|launch|install|setup|workflow|instruction|troubleshoot|run\b", re.I
+    r"quick ?start|command|usage|launch|install|setup|workflow|instruction|troubleshoot|run\b|preflight"
+    r"|execution order|invocation|python recipe|generate a spec|runtime image|reference files",
+    re.I,
 )
 # A line that tells an agent how to run something (container, launcher, scheduler) is not knowledge.
 RUN_LINE = re.compile(
@@ -227,12 +229,15 @@ def _without_fences(text: str) -> str:
 
 
 def _drop_lead_in(kept: list[str]) -> None:
-    """Remove the last paragraph line of ``kept`` (and the blank lines after it) when it ends with a colon."""
+    """Remove the last paragraph or numbered-step line of ``kept`` (and the blank lines after it) when it ends
+    with a colon: it introduced the code block that was dropped."""
     last = len(kept)
     while last and not kept[last - 1].strip():
         last -= 1
     line = kept[last - 1].strip() if last else ""
-    if line.endswith(":") and not line.startswith(("#", "|", "-", "*")) and not line[:1].isdigit():
+    numbered_step = re.match(r"\d+[.)]\s", line) is not None
+    plain = not line.startswith(("#", "|", "-", "*")) and (numbered_step or not line[:1].isdigit())
+    if line.endswith(":") and plain:
         del kept[last - 1 :]
 
 
