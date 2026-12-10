@@ -13,10 +13,15 @@ workflows, licences and past findings with cited, versioned sources. It has two 
 
 | Collection | Source | Built with |
 | --- | --- | --- |
-| `khai-methods`, `khai-astra`, `khai-formats`, `khai-workflows`, `khai-recipes`, `khai-errors` | Generated from this release's code (method params and defaults, task contracts, workflows, model packs, error codes) and the registry | `--from khai` |
+| `khai-methods`, `khai-astra`, `khai-formats`, `khai-workflows`, `khai-recipes`, `khai-errors` | Generated from this release's code (method params and KHAI's defaults, task contracts, workflows, model packs and one card per preset, error codes) and the shipped registry | `--from khai` |
 | `khai-findings` | Reviewed experiment results (`core/cv/knowledge/findings/*.md`) with their conditions | `--from khai` |
 | `tao-models`, `tao-deploy`, `tao-data` | tao-skill-bank at a release tag: fact sections and parameter tables; run instructions and code blocks are left out | `--from skillbank:PATH@TAG` |
 | any | Hugging Face model cards pinned to a commit; TAO documentation pages (HTML/Markdown) | `--from hf:ORG/REPO@REV`, `--from docs:DIR` |
+
+Cards hold only what the release ships. A site's own values (its CV defaults overrides in the site file, its
+registry layer) change without a knowledge build, so they are never written into a card: the agents read them
+live (`model_facts` gives the site layer's facts, the plan proposal the values a plan uses), and the same
+`khai-*` snapshot serves every site of a release.
 
 List the collections in `KHAI_RAG_COLLECTIONS`. Intake does not pre-retrieve the `khai-*`/`tao-*` collections
 (`KHAI_RAG_INTAKE_COLLECTIONS`): it hands CV knowledge questions to the CV agent (`instruction: answer`).
@@ -25,7 +30,7 @@ List the collections in `KHAI_RAG_COLLECTIONS`. Intake does not pre-retrieve the
 
 ```sh
 # Write the generated cards to review them (no RAG configuration needed)
-khai knowledge generate --out /tmp/cards [--site /path/to/site.json]
+khai knowledge generate --out /tmp/cards
 # The skill bank's registry layer (put the directory in the site file's knowledge.registry_dir) and cards
 khai knowledge skillbank --path ~/tao-skill-bank --ref 7.3.1 --registry-out /srv/khai/knowledge --cards-out /tmp/tao
 # Build a new snapshot, evaluate it staged, publish only when it holds the floors and is not worse than the current one

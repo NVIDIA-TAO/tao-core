@@ -116,17 +116,13 @@ def test_generate_twice_is_idempotent(tmp_path):
     assert len(snapshot) == first[1]["written"]
 
 
-def test_generate_with_a_site_whose_registry_is_broken_is_a_clean_error(tmp_path):
-    layer = tmp_path / "knowledge"
-    layer.mkdir()
-    (layer / "bad.yaml").write_text("schema_version: 1\nbenchmarks: [{id: x}]\n")
-    site = tmp_path / "site.json"
-    site.write_text(json.dumps({"knowledge": {"registry_dir": "knowledge"}}))
-    try:
-        code, _, error = _local("generate", "--out", str(tmp_path / "cards"), "--site", str(site))
-    except ValueError as raised:
-        raise AssertionError(f"generate --site raised ValueError: {raised}") from raised
-    assert code == 1 and "bad.yaml" in error
+@pytest.mark.parametrize("command", ["generate", "refresh", "build"])
+def test_generated_cards_take_no_site_file(tmp_path, command):
+    """Cards hold what the release ships: a site's settings and registry layer change without a knowledge
+    build, so no command writes them into a card (the agents read them live)."""
+    with pytest.raises(SystemExit) as raised:
+        _local(command, "--out", str(tmp_path / "cards"), "--site", str(tmp_path / "site.json"))
+    assert raised.value.code == 2
 
 
 def test_stale_with_a_negative_window_or_bad_date_is_refused():

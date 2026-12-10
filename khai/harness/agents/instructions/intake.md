@@ -80,8 +80,9 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
 1. **[INLINE] Make the intent clear.** Each kind of plan needs things that only the user can
    give:
    - DEFT: **the data** (one location, or one per dataset role: the proxy set and the mining pool are
-     required; a benchmark — a held-out test set — is optional, so ask for it once when the user does
-     not give one but do not block on it), **the accuracy KPI** (the metric and its target) and
+     required; a benchmark — a held-out test set — is optional: never ask for it on its own; when the
+     user gives none, call the CV agent anyway and ask about it once, in the same message that shows the
+     proposal), **the accuracy KPI** (the metric and its target) and
      **the DEFT loops** (how many rounds to run);
    - gap analysis only: **the model** and **the proxy set** to analyse it on;
    - training only: **the model**, **the training set** and **the proxy set** to validate on, and
@@ -115,7 +116,7 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    DEFT loops: <number, or "none" when the plan is not DEFT>
    Methods: <the gap analysis or mining method the user chose, or "default">
    Model config: <the model preset the user chose (for example LoRA training), then each model setting the user changed and its new value, or "default">
-   Deployment: <device, runtime, precision, latency or FPS, memory, or "default">
+   Deployment: <device, runtime, precision, latency or FPS, memory, or "default">; a device the user names with the runtime or precision ("TensorRT fp16 on any GPU") is the deployment's device: write it here, never on the GPU line
    GPU: <the GPU type the user wants the plan to run on, such as A100 or H100, or "default">
    GPU devices: <the GPUs of the machine the user wants the plan to use, by index as nvidia-smi numbers them (for example "0, 1"), or "all">
    Budget: <GPU hours, maximum runtime (how long the plan may run, in the user's words), number of teachers, or "default">

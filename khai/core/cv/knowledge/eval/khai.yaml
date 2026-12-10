@@ -486,6 +486,7 @@ questions:
   - khai-recipes
   expected_sources:
   - khai:recipes/siglip2-pas
+  - khai:recipes/siglip2-pas/presets/lora
 - id: q069
   kind: model
   question: What does the LoRA preset of siglip2-pas train?
@@ -493,6 +494,7 @@ questions:
   - khai-recipes
   expected_sources:
   - khai:recipes/siglip2-pas
+  - khai:recipes/siglip2-pas/presets/lora
 - id: q070
   kind: tradeoff
   question: How does the LoRA preset compare with full fine-tuning on PAS?
@@ -500,6 +502,8 @@ questions:
   - khai-recipes
   expected_sources:
   - khai:recipes/siglip2-pas
+  - khai:recipes/siglip2-pas/presets/lora
+  - khai:recipes/siglip2-pas/presets/full_finetune
 - id: q071
   kind: model
   question: Which SigLIP2 variants can siglip2-pas use?

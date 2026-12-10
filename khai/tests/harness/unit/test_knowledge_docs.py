@@ -120,6 +120,33 @@ def test_the_recipe_card_shows_presets_variants_licence_evidence_and_alternative
         assert fragment in text
 
 
+def test_each_preset_has_a_short_card_of_its_own_retrieved_whole():
+    """PM R1: the LoRA preset's line split across two chunks, so its batch and epochs were found apart; a
+    card per preset, under one chunk, carries every setting together."""
+    generated = docs()
+    _, text = body(generated["khai:recipes/siglip2-pas/presets/lora"])
+    assert "(the default)" in text and "batch 64 with 8 accumulation steps" in text and "5 epochs" in text
+    assert len(text) < 600
+    _, pack = body(generated["khai:recipes/siglip2-pas"])
+    assert "card khai:recipes/siglip2-pas/presets/full_finetune" in pack
+
+
+def test_the_layout_card_opens_with_the_role_folders_and_that_other_layouts_are_not_converted():
+    """PM F7: the retrieved first passage must carry the per-role tree and the conversion limit."""
+    _, text = body(docs()["khai:formats/layout"])
+    first = text[:600]
+    assert "KHAI does not convert other layouts" in first and "<data>/" in first and "├── proxy/" in first
+
+
+def test_cards_hold_the_release_defaults_never_a_sites():
+    """A site's overrides change without a knowledge build: cards give KHAI's defaults and say a site may
+    override them."""
+    generated = docs()
+    assert not any("on this site" in doc.markdown for doc in generated.values())
+    _, text = body(generated["khai:methods/mining/knn_embedding"])
+    assert "| Parameter | KHAI default | Meaning |" in text and "A site can override these defaults" in text
+
+
 def test_every_error_code_has_its_own_card_with_its_meaning_and_the_index_lists_them():
     """PM: the error table split into character chunks lost a code's row; one card per code keeps it whole."""
     generated = docs()

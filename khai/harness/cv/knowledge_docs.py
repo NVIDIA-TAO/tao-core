@@ -4,7 +4,7 @@
 format and field, workflow, model recipe, the error codes, and the reviewed findings.
 
 Generated, never hand-written, so the knowledge base says what the running code does: a method card is its
-params model's docstring and per-field comments with the site's defaults; a format card is the task's
+params model's docstring and per-field comments with KHAI's shipped defaults; a format card is the task's
 annotation contract (``row_schema``) with a valid and an invalid row; a workflow card is its definition with
 each step type's summary. Each card carries YAML front-matter (``task``, ``model``, ``stage`` filters and the
 source file) that the knowledge build turns into record metadata and provenance. Agent instructions are not
@@ -37,10 +37,16 @@ __all__ = ["COLLECTIONS", "KnowledgeDoc", "generate"]
 CORE = Path(core_cv.__file__).parent
 REPO_PREFIX = "khai/core/cv"  # where the core CV sources are in the tao-khai repository
 MISSING = "-"
+# Cards hold what the release ships; a site's own values are read where they apply, not from a card.
+SITE_OVERRIDES = (
+    "A site can override these defaults in its site file; the plan proposal shows the values a plan uses."
+)
 
 
 def generate(defaults: Mapping[str, Any], registry: Registry) -> tuple[KnowledgeDoc, ...]:
-    """Every KHAI card, in a stable order, for ``defaults`` (the site's CV defaults) and ``registry``."""
+    """Every KHAI card, in a stable order, for ``defaults`` (CV defaults) and ``registry``. A build passes
+    what the release ships (``knowledge_sources.generated_documents``): a site's overrides and registry layer
+    are read live by the agents, never written into a card."""
     docs = [
         *_method_docs(defaults),
         _astra_doc(defaults),
@@ -182,7 +188,7 @@ def _method_docs(defaults: Mapping[str, Any]) -> list[KnowledgeDoc]:
             elif default:
                 default_line = f"The default method of {module} is `{default}`."
             else:
-                default_line = f"{module} has no default method on this site."
+                default_line = f"{module} has no default method in KHAI's defaults."
             vocab = (
                 _vocab_comment(Method, _member_name(Method, method))
                 if method in {m.value for m in Method}
@@ -203,12 +209,12 @@ def _method_docs(defaults: Mapping[str, Any]) -> list[KnowledgeDoc]:
                 "",
                 "## Parameters",
                 "",
-                "| Parameter | Default on this site | Meaning |",
+                "| Parameter | KHAI default | Meaning |",
                 "| --- | --- | --- |",
                 *rows,
                 "",
                 f"A request overrides a parameter under `methods.{module}.params`; the defaults are "
-                f"`methods.{module}.{method}` in the CV defaults.",
+                f"`methods.{module}.{method}` in KHAI's CV defaults. {SITE_OVERRIDES}",
             ]
             docs.append(
                 KnowledgeDoc(
@@ -267,7 +273,7 @@ def _astra_doc(defaults: Mapping[str, Any]) -> KnowledgeDoc:
         f"- NAS method `{Method.AGENTIC_EDIT.value}`: {_vocab_comment(Method, 'AGENTIC_EDIT')}.",
         f"- Verification `{Method.VLM_VERIFY.value}`: {_prose(verify.__doc__)}",
         "",
-        "## Settings and limits (gap analysis defaults on this site)",
+        "## Settings and limits (KHAI's gap analysis defaults)",
         "",
         "| Setting | Default | Meaning |",
         "| --- | --- | --- |",
@@ -275,6 +281,7 @@ def _astra_doc(defaults: Mapping[str, Any]) -> KnowledgeDoc:
         "",
         "Every VLM call costs time and inference quota; the measured cost of an Astra gap analysis against a "
         "deterministic one is in the khai-findings collection. With `verify: false` no VLM is called.",
+        SITE_OVERRIDES,
     ]
     return KnowledgeDoc("khai:astra", "khai-astra", "astra.md", "\n".join(text) + "\n")
 
@@ -500,28 +507,10 @@ def _layout_doc() -> KnowledgeDoc:
         ),
         "# Dataset folder layout",
         "",
-        "KHAI reads a dataset only in its prepared layout, in the working folder's `data/` store: one "
-        "folder per "
-        "dataset role, each holding an `annotations.jsonl` file (one JSON object per line, one row per "
-        "sample, in "
-        "the task's format: see its format card) and an `images/` folder.",
-        "A row's `file_name` is its image's path inside `images/` (a plain relative path that stays inside "
-        "`images/`: no leading `/`, no `..`), and `images/` holds every image the rows name. `sample_id` "
-        "is unique "
-        "within the folder.",
-        "",
-        "The request's `data` block says which folder plays which role. A plan reads only the roles its "
-        "steps "
-        "need: a DEFT loop reads `proxy`, `benchmark` and `mining_pool`; the `train` workflow reads "
-        "`training`.",
-        "",
-        "| Role | Use | Also accepted as |",
-        "| --- | --- | --- |",
-        *rows,
-        "",
-        f"PAS vocabulary: the gap analyses {methods} read the folder `vocab/` beside the `proxy` folder "
-        "(`attribute_vocab.json`, `accessory_vocab.json`); a plan with one of them fails when it is missing.",
-        "Mining refuses a `mining_pool` that shares a sample id or an image with `proxy`.",
+        "KHAI reads a dataset only in this prepared layout, in the working folder's `data/` store: "
+        "one folder per dataset role, each holding an `annotations.jsonl` file and an `images/` "
+        "folder. KHAI does not convert other layouts (a COCO file, images loose in one folder): "
+        "convert the dataset to this layout before naming it in a request.",
         "",
         "```text",
         "<data>/",
@@ -532,9 +521,22 @@ def _layout_doc() -> KnowledgeDoc:
         "└── vocab/          attribute_vocab.json, accessory_vocab.json   (PAS only)",
         "```",
         "",
-        "KHAI does not convert other layouts (a COCO file, images loose in one folder): convert the "
-        "dataset to "
-        "this layout before naming it in a request.",
+        "`annotations.jsonl` holds one JSON object per line, one row per sample, in the task's "
+        "format (see its format card). A row's `file_name` is its image's path inside `images/` (a "
+        "plain relative path that stays inside `images/`: no leading `/`, no `..`), and `images/` "
+        "holds every image the rows name. `sample_id` is unique within the folder.",
+        "",
+        "The request's `data` block says which folder plays which role. A plan reads only the roles its "
+        "steps need: a DEFT loop reads `proxy`, `benchmark` and `mining_pool`; the `train` workflow reads "
+        "`training`.",
+        "",
+        "| Role | Use | Also accepted as |",
+        "| --- | --- | --- |",
+        *rows,
+        "",
+        f"PAS vocabulary: the gap analyses {methods} read the folder `vocab/` beside the `proxy` folder "
+        "(`attribute_vocab.json`, `accessory_vocab.json`); a plan with one of them fails when it is missing.",
+        "Mining refuses a `mining_pool` that shares a sample id or an image with `proxy`.",
     ]
     return KnowledgeDoc("khai:formats/layout", "khai-formats", "formats/layout.md", "\n".join(text) + "\n")
 
@@ -606,13 +608,39 @@ def _workflow_docs() -> list[KnowledgeDoc]:
 # ----------------------------------------------------------------------------------------------------
 
 
+def _preset_doc(pack: str, model: str, name: str, spec: Mapping[str, Any]) -> KnowledgeDoc:
+    """One preset of a model pack on its own card, short enough to be retrieved whole (a preset's settings
+    split across two passages were found apart)."""
+    default = " (the default)" if spec.get("default") else ""
+    text = [
+        _front_matter(
+            model=model,
+            title=f"{model} preset {name}",
+            source_url=f"{REPO_PREFIX}/config/models/{pack}/catalog.yaml",
+            source_revision=__version__,
+        ),
+        f"# Preset `{name}` of the model pack `{model}`{default}",
+        "",
+        _prose(spec.get("description")),
+    ]
+    return KnowledgeDoc(
+        f"khai:recipes/{model}/presets/{name}",
+        "khai-recipes",
+        f"recipes/{model}/presets/{name}.md",
+        "\n".join(text) + "\n",
+    )
+
+
 def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
     docs = []
     for pack, manifest in sorted(model_manifests().items()):
         model = manifest["id"]
-        presets = [
-            f"- `{name}`{' (default)' if spec.get('default') else ''}: {_prose(spec.get('description'))}"
-            for name, spec in sorted(manifest.get("presets", {}).items())
+        presets = sorted(manifest.get("presets", {}).items())
+        docs += [_preset_doc(pack, model, name, spec) for name, spec in presets]
+        preset_lines = [
+            f"- `{name}`{' (default)' if spec.get('default') else ''}: "
+            f"{_prose(spec.get('description')).partition(':')[0]} (card khai:recipes/{model}/presets/{name})"
+            for name, spec in presets
         ]
         licence = registry.licence(model)
         facts = [
@@ -679,7 +707,16 @@ def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
             "",
             "## Presets",
             "",
-            *(presets or ["None."]),
+            *(preset_lines or ["None."]),
+            *(
+                [
+                    "",
+                    "A request names a preset as `model.preset`; its own `model.config` settings win "
+                    "over it.",
+                ]
+                if preset_lines
+                else []
+            ),
             "",
             "## Variants",
             "",

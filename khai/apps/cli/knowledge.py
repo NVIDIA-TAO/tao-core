@@ -44,9 +44,6 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
         action="store_true",
         help="KHAI's own cards for --collection, generated from this release (see generate)",
     )
-    build.add_argument(
-        "--site", type=Path, help="CV site file: its knowledge registry layer (with --generated)"
-    )
     build.add_argument("--skillbank-ref", help="the skill bank's tag or commit (with --skillbank)")
     build.add_argument("--expected-sha256", help="optional integrity pin for one storage object")
     _add_storage_arguments(build)
@@ -88,7 +85,6 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
         "generate", help="write KHAI's generated knowledge cards to a directory, one folder per collection"
     )
     generate.add_argument("--out", type=Path, required=True)
-    generate.add_argument("--site", type=Path, help="CV site file: its knowledge registry layer")
     requests = commands.add_parser(
         "requests", help="list the questions the knowledge tools could not answer (newest first)"
     )
@@ -116,7 +112,6 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
     refresh.add_argument("--approved-by", required=True)
     refresh.add_argument("--operation-id", required=True)
     refresh.add_argument("--expected-generation", type=int, required=True)
-    refresh.add_argument("--site", type=Path, help="CV site file (for --from khai)")
     refresh.add_argument("--questions", type=Path, help="question set YAML (default: the shipped KHAI and TAO sets)")
     refresh.add_argument("--limit", type=int, default=5)
     refresh.add_argument("--min-similarity", type=float)
@@ -260,8 +255,6 @@ def _validate_command(arguments: argparse.Namespace, settings: KnowledgeSettings
             raise ValidationError("invalid_skill_bank", "--skillbank and --skillbank-ref go together")
         if not arguments.generated and not arguments.skillbank:
             validate_source_count(len(arguments.storage_key or arguments.source))
-        elif arguments.site is not None and not arguments.site.is_file():
-            raise ValidationError("invalid_site_file", "The --site file does not exist")
         _storage_values(arguments)
     requested = arguments.collection
     names = (
@@ -390,7 +383,7 @@ async def _execute_with_telemetry(
         if arguments.generated:
             from khai.apps.bootstrap.knowledge_sources import generated_sources
 
-            sources = await asyncio.to_thread(generated_sources, arguments.collection, arguments.site)
+            sources = await asyncio.to_thread(generated_sources, arguments.collection)
         elif arguments.skillbank:
             from khai.apps.bootstrap.knowledge_sources import skill_bank_sources
 
@@ -565,7 +558,7 @@ async def _refresh_sources(arguments: argparse.Namespace, telemetry) -> tuple:
         kind, _, value = spec.partition(":")
         if spec == "khai":
             sources += await asyncio.to_thread(
-                knowledge_sources.generated_sources, arguments.collection, arguments.site
+                knowledge_sources.generated_sources, arguments.collection
             )
         elif kind == "skillbank" and "@" in value:
             path, _, ref = value.rpartition("@")
@@ -716,7 +709,7 @@ def _generate(arguments: argparse.Namespace) -> dict:
 
     counts: dict[str, int] = {}
     root = arguments.out.expanduser().resolve()
-    for doc in generated_documents(arguments.site):
+    for doc in generated_documents():
         target = (root / doc.collection / doc.name).resolve()
         if not target.is_relative_to(root):
             raise ValidationError(
