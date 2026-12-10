@@ -69,14 +69,15 @@ class SkillBank:
     registry: dict[str, Any] = field(repr=False)
 
 
-def convert_skill_bank(root: Path, *, revision: str, today: str | None = None) -> SkillBank:
-    """Convert the skill bank checked out at ``root`` (its tag or commit is ``revision``)."""
+def convert_skill_bank(root: Path, *, revision: str, verified_at: str | None = None) -> SkillBank:
+    """Convert the skill bank checked out at ``root`` (its tag or commit is ``revision``); its facts are dated
+    ``verified_at`` (the release's date, ``skill_bank_release``; today when not given)."""
     models = root / "skills" / "models"
     if not (models / "schemas.manifest.json").is_file():
         raise ValueError(
             f"{root} is not a tao-skill-bank checkout: skills/models/schemas.manifest.json is missing"
         )
-    today = today or date.today().isoformat()
+    verified_at = verified_at or date.today().isoformat()
     manifest = json.loads((models / "schemas.manifest.json").read_text(encoding="utf-8")).get("models", {})
     documents, deploy, findings = [], [], []
     for skill in sorted(path for path in models.iterdir() if (path / "SKILL.md").is_file()):
@@ -133,14 +134,14 @@ def convert_skill_bank(root: Path, *, revision: str, today: str | None = None) -
                     revision,
                 )
             )
-        deploy += _deploy_facts(arch, sections, source, revision, today, key=skill.name)
+        deploy += _deploy_facts(arch, sections, source, revision, verified_at, key=skill.name)
         findings += _findings(
             arch,
             parameters,
             set(schema.get("automl_default_parameters") or ()),
             source,
             revision,
-            today,
+            verified_at,
             key=skill.name,
         )
     for skill in sorted(
@@ -355,7 +356,7 @@ def _source(ref: str, revision: str) -> dict[str, str]:
 
 
 def _deploy_facts(
-    arch: str, sections: dict[str, str], source: str, revision: str, today: str, *, key: str
+    arch: str, sections: dict[str, str], source: str, revision: str, verified_at: str, *, key: str
 ) -> list[dict]:
     line = next(
         (line for line in sections.get("Export / TRT Defaults", "").splitlines() if "TRT data types" in line),
@@ -380,7 +381,7 @@ def _deploy_facts(
                 "supported": not unsupported,
                 "notes": _prose(line.lstrip("- ")),
                 "source": _source(source, revision),
-                "verified_at": today,
+                "verified_at": verified_at,
                 "verified_by": f"{REPO} {revision} conversion",
             }
         )
@@ -393,7 +394,7 @@ def _findings(
     tuned: set[str],
     source: str,
     revision: str,
-    today: str,
+    verified_at: str,
     *,
     key: str,
 ) -> list[dict]:
@@ -417,7 +418,7 @@ def _findings(
                 "conditions": f"TAO {revision} default {json.dumps(spec.get('default'))}; "
                 "TAO AutoML tunes it by default.",
                 "source": _source(source.replace("SKILL.md", "schemas/train.schema.json"), revision),
-                "verified_at": today,
+                "verified_at": verified_at,
                 "verified_by": f"{REPO} {revision} conversion",
             }
         )

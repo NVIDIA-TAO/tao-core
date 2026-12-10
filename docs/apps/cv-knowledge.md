@@ -35,10 +35,11 @@ khai knowledge refresh --collection tao-models --snapshot tao-7.3.1 --from skill
 khai knowledge rollback --collection tao-models --snapshot tao-7.3.0 --operation-id back --expected-generation 1
 khai knowledge evaluate --collection khai-methods   # recall@k, MRR, no-answer and the snapshot read
 khai knowledge requests --limit 50     # questions the tools could not answer (first 200 characters each)
-khai knowledge stale --days 180 [--site site.json]   # not verified within 180 days: exit 3 (1: a bad call)
+khai knowledge stale --days 180 [--site site.json]   # stale: exit 3 (1: a bad value, 2: a bad option)
 ```
 
-`--from hf:` reads `HF_TOKEN` for gated repositories. A collection no question covers (one the site added, before
+`--from hf:` reads `HF_TOKEN` for gated repositories and goes through `HTTPS_PROXY` when it is set, as model
+downloads from the Hub do. A collection no question covers (one the site added, before
 it writes its questions) needs `refresh --no-evaluation`, which publishes without the gate.
 `refresh` never changes a published snapshot: a snapshot that fails the gate stays staged and the report says
 why. Agents never fetch or write knowledge; a `knowledge_search` that finds nothing close enough records an
@@ -51,8 +52,9 @@ so a collection pattern can have its own floor. With `all-MiniLM-L6-v2`, `0.35,t
 no-answer, one of 0.5 dropped `khai-errors` and `khai-workflows` recall below 0.2. A configured collection with
 no published snapshot is named in a warning when the gateway starts.
 
-Skill bank facts are dated (`verified_at`) on the day `skillbank` reads the checkout: `stale` counts from the
-last conversion, so convert each release when it is adopted.
+Skill bank facts are dated (`verified_at`) by the commit date of `--ref` in the checkout's git history, and
+the conversion is refused when the checkout is at another commit (check out the tag first). A folder that is not
+a git checkout (an unpacked archive) keeps the conversion date.
 
 `khai-formats` holds one card per dataset format and field (the field's type, the format's description and the
 task's default for it, a valid and an invalid row) and `khai:formats/layout`: the role folders (`proxy`,

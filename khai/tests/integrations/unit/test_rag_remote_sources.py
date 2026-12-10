@@ -81,3 +81,17 @@ def test_the_spec_must_be_a_repository_at_a_revision(spec):
 def test_an_oversized_card_is_refused():
     with pytest.raises(ValidationError):
         fetch(readme="x" * MAX_SOURCE_BYTES)
+
+
+def test_without_a_client_the_fetch_uses_the_environment_proxy_like_model_downloads(monkeypatch):
+    options = {}
+
+    class Recording(httpx.AsyncClient):
+        def __init__(self, **given):
+            options.update(given)
+            super().__init__(**given, transport=transport())
+
+    monkeypatch.setattr(httpx, "AsyncClient", Recording)
+    source = asyncio.run(fetch_hf_model_card("google/siglip2-base-patch16-224@main", today="2026-12-09"))
+    assert source.source_version == SHA
+    assert options.get("trust_env", True) is True

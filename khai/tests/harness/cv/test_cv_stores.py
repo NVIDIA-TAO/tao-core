@@ -43,7 +43,7 @@ def test_the_site_file_declares_its_stores(tmp_path):
     site.write_text(
         json.dumps({"bindings": [], "stores": {"data": local("d"), "models": local("m"), "sources": {}}})
     )
-    assert load_site(site).stores == Stores(tmp_path / "d", tmp_path / "m", {})
+    assert load_site(site).stores == Stores(tmp_path / "d", tmp_path / "m", {}, tmp_path.resolve())
     site.write_text(json.dumps({"bindings": []}))
     assert load_site(site).stores is None
 

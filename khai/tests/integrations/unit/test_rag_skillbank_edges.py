@@ -46,7 +46,7 @@ def bank(tmp_path, skills, manifest=None, data_skills=()):
 
 
 def convert(root):
-    return convert_skill_bank(root, revision="9.9.9", today="2026-12-09")
+    return convert_skill_bank(root, revision="9.9.9", verified_at="2026-12-09")
 
 
 def card(converted, source_id):
@@ -124,7 +124,7 @@ def test_run_lines_are_dropped_from_fact_sections(tmp_path, line):
 def test_a_run_line_inside_a_wrapped_bullet_leaves_no_dangling_fragment(tmp_path):
     """The real tao-validate-dataset-format Prerequisites bullet wraps over two lines; dropping only the
     line naming ``pip install`` leaves the second half of the sentence in the card."""
-    converted = convert_skill_bank(FIXTURE, revision="7.3.1", today="2026-12-09")
+    converted = convert_skill_bank(FIXTURE, revision="7.3.1", verified_at="2026-12-09")
     text = card(converted, "skillbank:data/tao-validate-dataset-format")
     assert "is enough, no source repo)" not in text, text
 
@@ -132,7 +132,7 @@ def test_a_run_line_inside_a_wrapped_bullet_leaves_no_dangling_fragment(tmp_path
 def test_data_skill_cards_carry_no_shell_commands(tmp_path):
     """The module promises the planner's knowledge never suggests a shell command; the data skill's
     'Instructions' section (not a RUN_HEADING) is kept with `tao-daft validate ...` invocations."""
-    converted = convert_skill_bank(FIXTURE, revision="7.3.1", today="2026-12-09")
+    converted = convert_skill_bank(FIXTURE, revision="7.3.1", verified_at="2026-12-09")
     text = card(converted, "skillbank:data/tao-validate-dataset-format")
     assert "--help" not in text and "tao-daft validate <format>" not in text
 
@@ -167,8 +167,8 @@ def test_a_bank_without_data_folder_converts(tmp_path):
 
 
 def test_conversion_is_deterministic():
-    first = convert_skill_bank(FIXTURE, revision="7.3.1", today="2026-12-09")
-    second = convert_skill_bank(FIXTURE, revision="7.3.1", today="2026-12-09")
+    first = convert_skill_bank(FIXTURE, revision="7.3.1", verified_at="2026-12-09")
+    second = convert_skill_bank(FIXTURE, revision="7.3.1", verified_at="2026-12-09")
     assert first.documents == second.documents
     assert json.dumps(first.registry, sort_keys=True) == json.dumps(second.registry, sort_keys=True)
 

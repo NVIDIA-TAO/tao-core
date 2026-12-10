@@ -678,11 +678,15 @@ def _skillbank(arguments: argparse.Namespace) -> dict:
     """Write the skill bank's registry layer (``tao-skill-bank.yaml``) and, when asked, its cards."""
     import yaml
 
+    from khai.apps.bootstrap.knowledge_sources import skill_bank_release
     from khai.core.cv.knowledge.schema import RegistryDocument
     from khai.integrations.knowledge.skillbank import convert_skill_bank
 
     try:
-        converted = convert_skill_bank(arguments.path.expanduser().resolve(), revision=arguments.ref)
+        root = arguments.path.expanduser().resolve()
+        converted = convert_skill_bank(
+            root, revision=arguments.ref, verified_at=skill_bank_release(root, arguments.ref)
+        )
         RegistryDocument.check(converted.registry, "tao-skill-bank registry layer")
     except ValueError as error:
         raise ValidationError("invalid_skill_bank", str(error)) from None

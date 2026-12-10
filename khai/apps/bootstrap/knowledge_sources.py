@@ -3,6 +3,7 @@
 
 """Optional source acquisition through Storage Controller; no direct object SDK access."""
 
+import subprocess
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -207,6 +208,44 @@ def generated_sources(collection: str, site: Path | None = None) -> tuple["Sourc
     )
 
 
+GIT_TIMEOUT_SECONDS = 10
+
+
+def skill_bank_release(root: Path, revision: str) -> str | None:
+    """The commit date (``YYYY-MM-DD``) of ``revision`` in the tao-skill-bank git checkout at ``root``, so its
+    facts are dated by the release, not by the day they are converted; None for a folder that is not a git
+    checkout (an unpacked archive: the conversion date stands). ``ValueError`` when the checkout is at another
+    commit, whose files would be converted under the wrong name, or ``revision`` names no commit in it."""
+    if not (root / ".git").exists():
+        return None
+    if revision.startswith("-"):
+        raise ValueError(f"{revision} is not a tag or commit")
+
+    def git(*arguments: str) -> str | None:
+        done = subprocess.run(
+            ["git", "-C", str(root), *arguments],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    try:
+        wanted = git("rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+        if wanted is None:
+            raise ValueError(f"The skill bank checkout {root} has no tag or commit {revision}")
+        head = git("rev-parse", "HEAD")
+        if head != wanted:
+            raise ValueError(
+                f"The skill bank checkout {root} is at {(head or 'no commit')[:12]}, not {revision}: check out"
+                f" {revision} first"
+            )
+        return git("show", "-s", "--format=%cs", wanted)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def skill_bank_sources(root: Path, revision: str, collection: str) -> tuple["SourceInput", ...]:
     """The tao-skill-bank cards (``khai.integrations.knowledge.skillbank``) of one collection as build sources,
     each versioned by the skill bank's ``revision``. ``no_generated_knowledge`` when the collection has none."""
@@ -214,7 +253,8 @@ def skill_bank_sources(root: Path, revision: str, collection: str) -> tuple["Sou
     from khai.integrations.knowledge.sources import SourceInput
 
     try:
-        converted = convert_skill_bank(root.expanduser().resolve(), revision=revision)
+        root = root.expanduser().resolve()
+        converted = convert_skill_bank(root, revision=revision, verified_at=skill_bank_release(root, revision))
     except ValueError as error:
         raise CapabilityError("invalid_skill_bank", str(error)) from None
     documents = [doc for doc in converted.documents if doc.collection == collection]

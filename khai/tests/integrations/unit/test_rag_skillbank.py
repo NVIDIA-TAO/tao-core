@@ -17,7 +17,7 @@ ROOT = Path(__file__).parents[1] / "fixtures" / "skillbank"
 
 
 def converted():
-    return convert_skill_bank(ROOT, revision="7.3.1", today="2026-12-09")
+    return convert_skill_bank(ROOT, revision="7.3.1", verified_at="2026-12-09")
 
 
 def docs():

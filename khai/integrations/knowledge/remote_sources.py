@@ -6,8 +6,9 @@ read at.
 ``fetch_hf_model_card("org/repo@revision")``: the Hub resolves the revision to its commit, and the model card
 (``README.md``) is read at that commit. The result is a Markdown source whose front-matter records the card's
 URL at the commit, the commit, the fetch date and the card's licence; the Hub's own front-matter is dropped.
-The optional token is ``HF_TOKEN`` (read per call, never logged). Agents never call this: knowledge reaches
-them only through a reviewed, evaluated snapshot.
+The optional token is ``HF_TOKEN`` (read per call, never logged); the request goes through ``HTTPS_PROXY``
+when the environment sets one. Agents never call this: knowledge reaches them only through a reviewed,
+evaluated snapshot.
 """
 
 import os
@@ -99,7 +100,9 @@ async def fetch_hf_model_card(
 
     if client is not None:
         return await run(client)
-    async with httpx.AsyncClient(trust_env=False, follow_redirects=True, timeout=TIMEOUT_SECONDS) as http:
+    # The environment's HTTPS_PROXY and CA bundle apply, as they do to model downloads from the Hub
+    # (khai.integrations.model_sources): a site behind a proxy reaches the Hub the same way for both.
+    async with httpx.AsyncClient(follow_redirects=True, timeout=TIMEOUT_SECONDS) as http:
         return await run(http)
 
 
