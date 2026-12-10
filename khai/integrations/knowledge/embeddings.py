@@ -225,6 +225,18 @@ class LocalCPUEmbeddingProvider:
     def _token_count(self, text: str) -> int:
         return len(self._model.tokenizer(text, add_special_tokens=True, truncation=False)["input_ids"])
 
+    def _query_within_limit(self, text: str) -> str:
+        """A query keeps the words that fit max_input_tokens (special tokens included), as the model would
+        truncate it; documents are never cut, the chunker splits them to fit."""
+        if self._token_count(text) <= self.config.max_input_tokens:
+            return text
+        encoded = self._model.tokenizer(
+            text, add_special_tokens=True, truncation=True, max_length=self.config.max_input_tokens,
+            return_offsets_mapping=True,
+        )
+        ends = [end for start, end in encoded["offset_mapping"] if end > start]
+        return text[: ends[-1]] if ends else ""
+
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
         """Embed one batch with content-free latency, cardinality and space attribution."""
         with observe(
@@ -281,7 +293,9 @@ class LocalCPUEmbeddingProvider:
         )
         texts = [prefix + text for text in request.texts]
         with self._lock:
-            if any(self._token_count(text) > self.config.max_input_tokens for text in texts):
+            if request.purpose is EmbeddingPurpose.QUERY:
+                texts = [self._query_within_limit(text) for text in texts]
+            elif any(self._token_count(text) > self.config.max_input_tokens for text in texts):
                 raise CapabilityError("embedding_input_limit", "Input exceeds embedding token limit")
             failure = None
             try:

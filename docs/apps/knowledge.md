@@ -44,7 +44,7 @@ egress in the deployment before enabling RAG.
 | `KHAI_RAG_SNAPSHOTS` | Optional exact snapshot pins. Unset means each collection's current published snapshot. Missing/retired pins fail explicitly. |
 | `KHAI_RAG_EMBEDDING_BACKEND` | `local` (default) or `endpoint`. |
 | `KHAI_RAG_EMBEDDING_MODEL` | Local model identity; explicit model name is required for endpoint mode. |
-| `KHAI_RAG_MAX_INPUT_TOKENS` | Local model/chunk input bound, default 256. Oversized chunks are split; queries are not silently truncated. |
+| `KHAI_RAG_MAX_INPUT_TOKENS` | Local model/chunk input bound, default 256. Oversized chunks are split. A longer query is cut to this many tokens for the vector search, as the model itself would, and the keyword search uses its first 128 distinct terms. |
 | `KHAI_RAG_DOCUMENT_PREFIX`, `KHAI_RAG_QUERY_PREFIX` | Explicit model-specific prefixes; empty by default. Included in embedding identity. |
 | `KHAI_RAG_LIMIT` | Document evidence limit, default 5. Combined catalog/document retrieval is bounded. |
 | `KHAI_RAG_TIMEOUT_SECONDS` | Retrieval timeout, default 15 seconds. |

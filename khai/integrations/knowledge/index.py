@@ -48,12 +48,16 @@ def decode_vector(blob: bytes, dimensions: int) -> tuple[float, ...]:
     return values
 
 
+MAX_QUERY_TERMS = 128
+
+
 def _terms(text: str) -> str | None:
-    """Make a bounded OR query of literal terms; input cannot inject FTS operators."""
+    """Make a bounded OR query of literal terms; input cannot inject FTS operators.
+
+    A longer query (a whole paragraph) keeps its first MAX_QUERY_TERMS distinct terms rather than failing.
+    """
     tokens = tuple(dict.fromkeys(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())))
-    if len(tokens) > 128:
-        raise CapabilityError("knowledge_query_limit", "Query contains too many search terms")
-    return " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens) or None
+    return " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens[:MAX_QUERY_TERMS]) or None
 
 
 class SQLiteHybridIndex:
