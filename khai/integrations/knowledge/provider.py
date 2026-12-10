@@ -244,7 +244,7 @@ class KnowledgeProvider:
             where, parameters = self._selection(connection, keys, query)
             config = self._store.config
             rows = connection.execute(
-                "SELECT r.id,r.ref,r.vector,r.space FROM rag_records r "
+                "SELECT r.id,r.ref,length(r.vector) AS vector_bytes,r.space FROM rag_records r "
                 f"WHERE {where} ORDER BY r.ref LIMIT ?",
                 (*parameters, config.max_records_per_query + 1),
             ).fetchall()

@@ -612,3 +612,23 @@ def test_cancelled_embedding_never_partially_stages_record(tmp_path):
         await store.close()
 
     asyncio.run(scenario())
+
+
+def test_query_reads_no_stored_vector_and_still_refuses_a_wrong_sized_one(tmp_path):
+    async def scenario():
+        store = await open_store(tmp_path)
+        await publish(store, (record("a"), record("b")))
+        assert await store.knowledge.retrieve(query())
+        await store.close()
+        connection = sqlite3.connect(tmp_path / "rag.db")
+        connection.execute(
+            "UPDATE rag_records SET vector=zeroblob(4) WHERE id=(SELECT min(id) FROM rag_records)"
+        )
+        connection.commit()
+        connection.close()
+        reopened = await open_store(tmp_path)
+        with raises_code(ValidationError, "embedding_dimension_mismatch"):
+            await reopened.knowledge.retrieve(query())
+        await reopened.close()
+
+    asyncio.run(scenario())

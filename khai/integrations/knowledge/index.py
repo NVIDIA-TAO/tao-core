@@ -177,8 +177,10 @@ class SQLiteHybridIndex:
             lexical = sorted(
                 lexical_positions, key=lambda identifier: (lexical_positions[identifier], keys[identifier])
             )[:candidate_limit]
-            for row in rows:
-                decode_vector(row["vector"], len(vector))
+            # Publication decoded and checked every stored vector; per query only the size is compared, in
+            # SQLite, so the vectors themselves are never copied into Python.
+            if any(row["vector_bytes"] != 4 * len(vector) for row in rows):
+                raise ValidationError("embedding_dimension_mismatch", "Stored index dimensions differ")
             # Scalar sqlite-vec search applies every SQL scope/version/metadata filter
             # before ordering and limiting. No global KNN followed by post-filtering.
             found = connection.execute(
