@@ -153,3 +153,40 @@ questions:
   question: What is the price of an NVIDIA H100 GPU?
   collections: [tao-models, tao-deploy, tao-data]
   expected_sources: []
+# Parameter tables ("Tuned parameters"): their chunks score lower than a card's description, so these keep the
+# tao-models floor low enough to reach them.
+- id: t031
+  kind: model
+  question: Which backbones does TAO Deformable DETR support?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-deformable-detr]
+- id: t032
+  kind: model
+  question: What is the default backbone of TAO Grounding DINO, and which other backbones can I choose?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-grounding-dino]
+- id: t033
+  kind: model
+  question: Which RADIO backbone sizes can TAO RT-DETR use as its frozen foundation model?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-rtdetr]
+- id: t034
+  kind: model
+  question: How many decoder layers does TAO Mask2Former use by default?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-mask2former]
+- id: t035
+  kind: model
+  question: What are the default learning rate and number of epochs for TAO CenterPose training?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-centerpose]
+- id: t036
+  kind: model
+  question: What horizontal flip probability does TAO DINO training augmentation use by default?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-dino]
+- id: t037
+  kind: model
+  question: What batch size does TAO Deformable DETR train with by default?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-deformable-detr]

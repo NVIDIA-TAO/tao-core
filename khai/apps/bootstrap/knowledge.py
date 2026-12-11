@@ -75,29 +75,16 @@ async def open_knowledge(
             ),
             telemetry=telemetry,
         )
-    reranker = None
-    if settings.rerank_url is not None:
-        from khai.integrations.knowledge.rerank import EndpointReranker, EndpointRerankerConfig
-
-        reranker = EndpointReranker(
-            EndpointRerankerConfig(
-                url=settings.rerank_url,
-                model=settings.rerank_model,
-                api_key_env_var=settings.rerank_api_key_env_var,
-                timeout_seconds=settings.timeout_seconds,
-            )
-        )
     store = await SQLiteRAGStore.open(
         SQLiteRAGConfig(
             path=settings.path,
             scope=scope,
             embedding_space=embedder.space,
             min_cosine_similarity=settings.min_cosine_similarity,
-            rerank_candidates=settings.rerank_candidates,
+            lexical_weight=settings.fusion_lexical_weight,
         ),
         embedder,
         telemetry=telemetry,
-        reranker=reranker,
     )
     return KnowledgeResources(store=store, embedder=embedder)
 

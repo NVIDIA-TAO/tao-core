@@ -89,6 +89,11 @@ def add_commands(groups: argparse._SubParsersAction) -> None:
         "requests", help="list the questions the knowledge tools could not answer (newest first)"
     )
     requests.add_argument("--limit", type=int, default=100)
+    commands.add_parser(
+        "install-pack",
+        help="install the shipped knowledge pack's snapshots of the configured collections (the gateway does"
+        " this when it starts)",
+    )
     head = commands.add_parser("head", help="show a collection's current snapshot and generation")
     head.add_argument("--collection", required=True)
     rebuild = commands.add_parser(
@@ -236,7 +241,7 @@ def run(
 
 
 def _validate_command(arguments: argparse.Namespace, settings: KnowledgeSettings) -> None:
-    if arguments.command == "requests":
+    if arguments.command in ("requests", "install-pack"):
         return
     if arguments.command == "evaluate":
         if (arguments.staged or arguments.snapshot) and not (arguments.snapshot and arguments.collection):
@@ -355,6 +360,8 @@ async def _execute_with_telemetry(
             return await _evaluate(arguments, settings, scope, store, telemetry)
         if arguments.command == "requests":
             return {"requests": await store.requests(limit=arguments.limit)}
+        if arguments.command == "install-pack":
+            return await _install_pack(settings, store)
         if arguments.command == "refresh":
             return await _refresh(arguments, settings, scope, resources, telemetry)
         collection = CollectionKey(scope=scope, collection=arguments.collection)
@@ -430,6 +437,20 @@ async def _execute_with_telemetry(
         return report.to_dict()
     finally:
         await resources.close()
+
+
+async def _install_pack(settings: KnowledgeSettings, store) -> dict:
+    from khai.integrations.knowledge.pack import KnowledgePack, install_pack
+
+    if settings.pack_directory is None:
+        raise CapabilityError("knowledge_pack_unavailable", "KHAI_RAG_PACK_DIRECTORY is empty: no knowledge pack")
+    pack = KnowledgePack.load(settings.pack_directory)
+    if pack is None:
+        raise CapabilityError(
+            "knowledge_pack_unavailable", f"{settings.pack_directory} holds no knowledge pack (pack.json)"
+        )
+    result = await install_pack(store, pack, settings.collections)
+    return {"pack": str(pack.directory), "installed": list(result.installed), "kept": list(result.kept)}
 
 
 async def _evaluate(

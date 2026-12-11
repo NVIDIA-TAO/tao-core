@@ -24,6 +24,7 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.telemetry import observe
+from khai.integrations.knowledge.chunking import embedding_text
 from khai.integrations.knowledge.index import vector_blob
 from khai.integrations.knowledge.store import canonical
 
@@ -92,7 +93,7 @@ class KnowledgeProvider:
         request = EmbeddingRequest(
             space=self._store.config.embedding_space,
             purpose=EmbeddingPurpose.DOCUMENT,
-            texts=(record.content,),
+            texts=(embedding_text(record.citation.heading_path if record.citation else (), record.content),),
         )
         result = await self._store.embedding_port.embed(request)
         if not isinstance(result, EmbeddingResult):
@@ -230,11 +231,6 @@ class KnowledgeProvider:
             raise ValidationError("invalid_embedding_result", "Expected a typed embedding result")
         result.require_matches(request)
 
-        reranker = self._store.reranker
-        fetched = (
-            max(query.limit, self._store.config.rerank_candidates) if reranker is not None else query.limit
-        )
-
         def retrieve(connection: sqlite3.Connection) -> tuple[EvidenceChunk, ...]:
             for key in keys:
                 if staged is not None:
@@ -269,8 +265,9 @@ class KnowledgeProvider:
                 minimum_cosine=config.min_cosine_similarity
                 if query.min_similarity is None
                 else max(config.min_cosine_similarity, query.min_similarity),
-                limit=fetched,
+                limit=query.limit,
                 require_dense=query.min_similarity is not None,
+                lexical_weight=config.lexical_weight,
             )
             if not identifiers:
                 return ()
@@ -290,13 +287,7 @@ class KnowledgeProvider:
                 query.require_matches(item)
             return evidence
 
-        evidence = await self._store._call(retrieve, write=False)
-        if reranker is not None and len(evidence) > 1:
-            order = list(await reranker.rerank(query.text, [item.record.content for item in evidence]))
-            # candidates the reranker left unranked follow in their fused order
-            order += [index for index in range(len(evidence)) if index not in set(order)]
-            evidence = tuple(evidence[index] for index in order)
-        return evidence[: query.limit]
+        return await self._store._call(retrieve, write=False)
 
     def _resolve(self, connection: sqlite3.Connection, query: KnowledgeQuery) -> tuple[SnapshotKey, ...]:
         keys = []

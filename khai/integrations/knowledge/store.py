@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from khai.core.contracts.embeddings import EmbeddingSpace
 from khai.core.contracts.knowledge import KnowledgeRecord
@@ -81,7 +81,8 @@ class SQLiteRAGConfig:
     max_query_characters: int = 8192
     candidate_limit: int = 100
     min_cosine_similarity: float = 0.0
-    rerank_candidates: int = 20  # candidates a configured reranker orders before the limit applies
+    # The keyword ranking's weight in the fusion: 0 ranks by vector similarity alone, 1 is equal-weight RRF.
+    lexical_weight: float = 1.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Path) or not self.path.is_absolute():
@@ -107,6 +108,9 @@ class SQLiteRAGConfig:
         floor = self.min_cosine_similarity
         if type(floor) not in (int, float) or not math.isfinite(floor) or not -1 <= floor <= 1:
             raise ValidationError("invalid_rag_similarity", "Cosine threshold must be between -1 and 1")
+        weight = self.lexical_weight
+        if type(weight) not in (int, float) or not math.isfinite(weight) or not 0 <= weight <= 1:
+            raise ValidationError("invalid_rag_lexical_weight", "Keyword weight must be between 0 and 1")
 
 
 class SQLiteRAGStore:
@@ -123,7 +127,6 @@ class SQLiteRAGStore:
         config: SQLiteRAGConfig,
         embedding_port: EmbeddingPort,
         telemetry: TelemetryRecorder | None = None,
-        reranker: Any = None,
     ) -> None:
         from khai.integrations.knowledge.collections import CollectionManager
         from khai.integrations.knowledge.index import SQLiteHybridIndex
@@ -132,7 +135,6 @@ class SQLiteRAGStore:
         self.telemetry = telemetry
         self.config = config
         self.embedding_port = embedding_port
-        self.reranker = reranker  # optional: ``rerank(query, passages)`` → indices, best first
         self.index = SQLiteHybridIndex(config.scope, telemetry=telemetry)
         self.collections = CollectionManager(self)
         self.knowledge = KnowledgeProvider(self)
@@ -145,14 +147,11 @@ class SQLiteRAGStore:
         config: SQLiteRAGConfig,
         embedding_port: EmbeddingPort,
         telemetry: TelemetryRecorder | None = None,
-        reranker: Any = None,
     ) -> "SQLiteRAGStore":
         """Create or validate the dedicated schema and its FTS5 capability."""
         if not isinstance(config, SQLiteRAGConfig) or not isinstance(embedding_port, EmbeddingPort):
             raise ValidationError("invalid_rag_config", "Expected RAG configuration and embedding port")
-        if reranker is not None and not callable(getattr(reranker, "rerank", None)):
-            raise ValidationError("invalid_rag_config", "A reranker needs a rerank method")
-        store = cls(config, embedding_port, telemetry=telemetry, reranker=reranker)
+        store = cls(config, embedding_port, telemetry=telemetry)
         await store._work(store._initialize)
         return store
 

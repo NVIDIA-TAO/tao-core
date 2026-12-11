@@ -447,7 +447,7 @@ def test_factory_closes_new_rag_store_when_later_composition_fails(tmp_path):
             scope=AccessScope(user_id="u", workspace_id="w"),
             gateway_agent=AgentRef(name="intake", version="1"),
             database=DatabaseConfig(path=tmp_path / "chat.db"),
-            knowledge=KnowledgeSettings(collections=("docs",)),
+            knowledge=KnowledgeSettings(collections=("docs",), pack_directory=None),
             llm=LLMSettings(
                 model_name="fake",
                 max_context_tokens=8000,
@@ -650,7 +650,7 @@ def test_factory_closes_rag_when_worker_composition_fails_before_chat(tmp_path):
             scope=AccessScope(user_id="u", workspace_id="w"),
             gateway_agent=AgentRef(name="intake", version="1"),
             database=DatabaseConfig(path=tmp_path / "chat.db"),
-            knowledge=KnowledgeSettings(collections=("docs",)),
+            knowledge=KnowledgeSettings(collections=("docs",), pack_directory=None),
             worker_listener=WorkerListenerConfig(),
             llm=LLMSettings(
                 model_name="fake",
@@ -1221,44 +1221,29 @@ def test_refresh_refuses_an_invalid_source(tmp_path, source):
     assert code != 0 and error
 
 
-def test_a_configured_reranker_reaches_the_store(tmp_path):
-    settings = KnowledgeSettings.from_environment(
-        {
-            **environment(tmp_path),
-            "KHAI_RAG_RERANK_URL": "https://rank.example/v1/ranking",
-            "KHAI_RAG_RERANK_MODEL": "nvidia/nemotron-3.5-rerank-8b",
-            "KHAI_RAG_RERANK_API_KEY_ENV_VAR": "RERANK_KEY",
-            "KHAI_RAG_RERANK_CANDIDATES": "30",
-        }
-    )
+def test_gateway_start_installs_the_pack_and_survives_one_it_cannot_install(tmp_path, caplog):
+    from khai.apps.bootstrap.factory import _install_knowledge_pack
+    from khai.core.errors import CapabilityError
 
-    async def exercise():
-        with patch(
-            "khai.integrations.knowledge.embeddings.LocalCPUEmbeddingProvider.open",
-            new=AsyncMock(return_value=Embeddings()),
-        ):
-            resources = await open_knowledge(settings, AccessScope(user_id="u", workspace_id="w"))
-        try:
-            assert resources.store.reranker.config.model == "nvidia/nemotron-3.5-rerank-8b"
-            assert resources.store.config.rerank_candidates == 30
-        finally:
-            await resources.close()
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"KHAI_RAG_RERANK_URL": "https://rank.example/v1/ranking"},  # no model
-        {"KHAI_RAG_RERANK_MODEL": "m"},  # no URL
-        {
-            "KHAI_RAG_RERANK_URL": "https://r.example/x",
-            "KHAI_RAG_RERANK_MODEL": "m",
-            "KHAI_RAG_RERANK_CANDIDATES": "0",
-        },
-    ],
-)
-def test_reranker_settings_come_together(tmp_path, changes):
-    with pytest.raises(ValidationError):
-        KnowledgeSettings.from_environment({**environment(tmp_path), **changes})
+    settings = KnowledgeSettings(collections=("docs",), pack_directory=tmp_path)
+    store = object()
+    pack = SimpleNamespace()
+    with (
+        patch("khai.integrations.knowledge.pack.KnowledgePack.load", return_value=pack) as load,
+        patch(
+            "khai.integrations.knowledge.pack.install_pack",
+            new=AsyncMock(return_value=SimpleNamespace(installed=("docs",), kept=())),
+        ) as install,
+    ):
+        assert asyncio.run(_install_knowledge_pack(store, settings)) == ["docs"]
+    load.assert_called_once_with(tmp_path)
+    install.assert_awaited_once_with(store, pack, ("docs",))
+    failure = CapabilityError("embedding_space_mismatch", "another model")
+    with (
+        patch("khai.integrations.knowledge.pack.KnowledgePack.load", return_value=pack),
+        patch("khai.integrations.knowledge.pack.install_pack", new=AsyncMock(side_effect=failure)),
+    ):
+        assert asyncio.run(_install_knowledge_pack(store, settings)) == []
+    assert "embedding_space_mismatch: another model" in caplog.text
+    no_pack = KnowledgeSettings(collections=("docs",), pack_directory=None)
+    assert asyncio.run(_install_knowledge_pack(store, no_pack)) == []

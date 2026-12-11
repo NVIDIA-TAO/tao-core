@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Embedded FTS5 and sqlite-vec cosine search with deterministic rank fusion."""
+"""Embedded FTS5 and sqlite-vec cosine search with deterministic, weighted rank fusion."""
 
 import hashlib
 import importlib
@@ -146,8 +146,13 @@ class SQLiteHybridIndex:
         minimum_cosine: float,
         limit: int,
         require_dense: bool = False,
+        lexical_weight: float = 1.0,
     ) -> tuple[int, ...]:
-        """Rank eligible records only; refuse oversize inputs before this bounded operation."""
+        """Rank eligible records only; refuse oversize inputs before this bounded operation.
+
+        Each record scores 1/(60 + its dense rank) + lexical_weight/(60 + its keyword rank). A weight of 0
+        ranks by vector similarity alone and skips the keyword search; 1 is plain reciprocal rank fusion.
+        """
         with observe(
             self._telemetry,
             "knowledge.index_search",
@@ -158,7 +163,7 @@ class SQLiteHybridIndex:
             observation.measurements.update(
                 eligible_records=len(rows), candidate_limit=candidate_limit, requested_count=limit
             )
-            terms = _terms(text)
+            terms = _terms(text) if lexical_weight else None
             keys = {row["id"]: row["ref"] for row in rows}
             lexical_positions = {}
             if terms is not None:
@@ -197,7 +202,7 @@ class SQLiteHybridIndex:
                 close = set(dense)
                 lexical = [identifier for identifier in lexical if identifier in close]
             fused: dict[int, float] = {}
-            for ranking in (lexical, dense):
+            for ranking, weight in ((lexical, lexical_weight), (dense, 1.0)):
                 for position, identifier in enumerate(ranking, 1):
-                    fused[identifier] = fused.get(identifier, 0.0) + 1.0 / (60 + position)
+                    fused[identifier] = fused.get(identifier, 0.0) + weight / (60 + position)
             return tuple(sorted(fused, key=lambda identifier: (-fused[identifier], keys[identifier]))[:limit])

@@ -13,7 +13,6 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,7 +26,7 @@ from khai.core.contracts.embeddings import (
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
 
-DEFAULT_CPU_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_CPU_MODEL = "ibm-granite/granite-embedding-english-r2"
 MAX_EMBEDDING_TEXTS = 256
 MAX_LOCAL_INPUT_CHARS = 65536
 MAX_PENDING_CPU_REQUESTS = 8
@@ -132,6 +131,22 @@ def model_directory_sha256(directory: Path) -> str:
     return digest.hexdigest()
 
 
+def local_configuration_sha256(config: LocalCPUEmbeddingConfig) -> str:
+    """How a local model is run, beside its files (the space's revision). The library version is not part of
+    it: the files, the inputs and float32 inference define the vectors, so a shipped knowledge pack works with
+    any installed sentence-transformers."""
+    return fingerprint(
+        {
+            "document_prefix": config.document_prefix,
+            "query_prefix": config.query_prefix,
+            "max_input_tokens": config.max_input_tokens,
+            "normalize": True,
+            "backend": "torch-cpu",
+            "dtype": "float32",
+        }
+    )
+
+
 class LocalCPUEmbeddingProvider:
     """One CPU SentenceTransformer, serialized across callers including cancelled callers.
 
@@ -175,12 +190,14 @@ class LocalCPUEmbeddingProvider:
         try:
             from sentence_transformers import SentenceTransformer
 
+            # float32 whatever dtype the model's config names: a bfloat16 config (Granite) is slow on most
+            # CPUs and would not reproduce the vectors a shipped knowledge pack was built with.
             model = SentenceTransformer(
                 str(config.model_directory),
                 device="cpu",
                 local_files_only=True,
                 trust_remote_code=False,
-                model_kwargs={"use_safetensors": True},
+                model_kwargs={"use_safetensors": True, "dtype": "float32"},
             )
             dimension_reader = getattr(model, "get_embedding_dimension", None)
             if dimension_reader is None:
@@ -202,16 +219,7 @@ class LocalCPUEmbeddingProvider:
             model=config.model,
             revision=revision,
             dimensions=dimensions,
-            configuration_sha256=fingerprint(
-                {
-                    "document_prefix": config.document_prefix,
-                    "query_prefix": config.query_prefix,
-                    "max_input_tokens": config.max_input_tokens,
-                    "normalize": True,
-                    "sentence_transformers": version("sentence-transformers"),
-                    "backend": "torch-cpu",
-                }
-            ),
+            configuration_sha256=local_configuration_sha256(config),
         )
         return cls(config, model, space)
 

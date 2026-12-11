@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from khai.core.contracts.retrieval import RetrievalProvenance
 from khai.core.contracts.scope import AccessScope, SessionKey
 from khai.core.errors import ConflictError, NotFoundError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.knowledge.chunking import ChunkingConfig
 from khai.integrations.knowledge.sources import SourceInput
 from khai.integrations.knowledge.store import SQLiteRAGConfig, SQLiteRAGStore
 from khai.integrations.knowledge.workflow import build_snapshot, prepare_snapshot, stage_snapshot
@@ -246,6 +248,35 @@ def test_a_query_similarity_floor_returns_nothing_when_no_passage_is_close(tmp_p
     asyncio.run(scenario())
 
 
+def test_a_chunk_is_embedded_under_its_headings_and_stored_as_the_source_text(tmp_path):
+    """A table row far below its heading names no topic itself; its vector comes from the breadcrumb, so a
+    floored query for the card's subject still finds it. The stored text and FTS entry stay the source's."""
+    table = "\n".join(f"| field_{n} | value_{n} |" for n in range(12))
+    data = f"# Budget\n## Fields\n{table}".encode()
+    card = SourceInput(source_id="budget-card", source_version="v1", name="card.md", data=data)
+
+    async def scenario():
+        store = await opened(tmp_path)
+        built = prepare_snapshot(
+            [card],
+            scope=SCOPE,
+            collection="docs",
+            snapshot="s1",
+            approved_by="t",
+            embedding_space=SPACE,
+            chunking=ChunkingConfig(max_chars=60, overlap_chars=10),
+        )
+        last = built.records[-1]
+        assert "Budget" not in last.content and last.citation.heading_path == ("Budget", "Fields")
+        await build_snapshot(store, built, operation_id="p1", expected_generation=0)
+        found = await store.knowledge.retrieve(replace(query("quota", min_similarity=0.9), limit=10))
+        assert last.ref in {item.record.ref for item in found}
+        assert {item.record.content for item in found} == {record.content for record in built.records}
+        await store.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("value", [1.5, -2.0, float("nan")])
 def test_query_similarity_floor_must_be_a_cosine(value):
     with pytest.raises(ValidationError):
@@ -333,37 +364,3 @@ def test_an_html_page_becomes_text_with_its_headings_and_no_scripts():
     ).records
     assert any("## KITTI" in r.content for r in record)
     assert all(r.citation.heading_path[0] == "Data Annotation Format" for r in record)
-
-
-class Reverse:
-    """A reranker that puts the fused order upside down (so its effect is visible)."""
-
-    def __init__(self):
-        self.calls = []
-
-    async def rerank(self, query, passages):
-        self.calls.append((query, len(passages)))
-        return tuple(reversed(range(len(passages))))
-
-
-def test_an_optional_reranker_reorders_the_candidates_and_the_limit_still_holds(tmp_path):
-    async def scenario():
-        reranker = Reverse()
-        config = SQLiteRAGConfig(
-            path=tmp_path / "rag.sqlite", scope=SCOPE, embedding_space=SPACE, rerank_candidates=5
-        )
-        store = await SQLiteRAGStore.open(config, Embedder(), reranker=reranker)
-        await build_snapshot(store, prepared("s1"), operation_id="p1", expected_generation=0)
-        found = await store.knowledge.retrieve(
-            KnowledgeQuery(
-                session=SessionKey(scope=SCOPE, session_id="s"),
-                text="project budget",
-                collections=("docs",),
-                limit=1,
-            )
-        )
-        assert len(found) == 1 and reranker.calls == [("project budget", 2)]
-        assert found[0].record.provenance.source_id == "cancel-guide"  # the reranker's first pick
-        await store.close()
-
-    asyncio.run(scenario())

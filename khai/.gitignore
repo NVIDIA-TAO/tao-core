@@ -8,6 +8,8 @@
 
 # Local databases, run state and operator-supplied data
 *.db
+# The knowledge pack shipped with KHAI (scripts/build_knowledge_pack.py).
+!apps/knowledge_pack/knowledge.db
 *.db-*
 *.sqlite
 *.sqlite-*

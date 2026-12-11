@@ -67,7 +67,7 @@ version = { attr = "khai.__version__" }
 [tool.setuptools.package-data]
 khai = ["py.typed"]
 "khai.core" = ["cv/**/*.yaml", "cv/knowledge/findings/*.md"]
-"khai.apps" = ["config/*.json"]
+"khai.apps" = ["config/*.json", "knowledge_pack/*"]
 "khai.harness.agents.instructions" = ["*.md"]
 "khai.integrations" = ["compute/scripts/*.sh", "compute/scripts/*.py", "compute/scripts/*.service.in"]
 

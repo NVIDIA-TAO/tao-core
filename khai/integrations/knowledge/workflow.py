@@ -121,7 +121,8 @@ def prepare_snapshot(
         pipeline = fingerprint(
             {
                 "workflow": "document-rag-v1",
-                "chunker": "characters-model-fit-v1",
+                "chunker": "markdown-sections-model-fit-v2",
+                "embedded_text": "heading-breadcrumb-v1",
                 "chunking": asdict(chunking),
                 "parsers": sorted(set(source.parser for source in parsed)),
                 "embedding_space": embedding_space.to_dict(),

@@ -197,6 +197,7 @@ class ApplicationFactory:
         try:
             if config.knowledge is not None:
                 resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
+                await _install_knowledge_pack(resources.store, config.knowledge)
                 await _warn_unpublished(resources.store.collections, config.scope, config.knowledge.collections)
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
@@ -546,6 +547,28 @@ def _knowledge_tools(settings: "_AgentSettings", retrieval: RetrievalPorts, regi
     )
     registry.register(model_facts_binding(site_facts))
     return KNOWLEDGE_TOOLS
+
+
+async def _install_knowledge_pack(store: Any, settings: KnowledgeSettings) -> list[str]:
+    """Install the shipped knowledge pack's snapshots of the configured collections (a no-op once they are
+    current). A pack that cannot be installed (another embedding model, a damaged file) is logged and the
+    gateway starts without it."""
+    from khai.integrations.knowledge.pack import KnowledgePack, install_pack
+
+    if settings.pack_directory is None:
+        return []
+    try:
+        pack = KnowledgePack.load(settings.pack_directory)
+        if pack is None:
+            _LOGGER.warning("KHAI_RAG_PACK_DIRECTORY %s holds no knowledge pack (pack.json)", settings.pack_directory)
+            return []
+        return list((await install_pack(store, pack, settings.collections)).installed)
+    except KhaiError as error:
+        _LOGGER.warning(
+            "The knowledge pack in %s was not installed: %s: %s",
+            settings.pack_directory, error.info.code, error.info.message,
+        )
+        return []
 
 
 async def _warn_unpublished(collections: Any, scope: AccessScope, names: tuple[str, ...]) -> list[str]:

@@ -632,3 +632,228 @@ def test_query_reads_no_stored_vector_and_still_refuses_a_wrong_sized_one(tmp_pa
         await reopened.close()
 
     asyncio.run(scenario())
+
+
+def test_keyword_weight_zero_ranks_by_vectors_alone(tmp_path):
+    async def scenario():
+        # "beta" is a keyword match for b only; the query's vector is a's.
+        vectors = {"alpha words": (1.0, 0.0), "beta words": (0.8, 0.6)}
+        orders = {}
+        for weight in (0.0, 1.0):
+            folder = tmp_path / str(weight)
+            folder.mkdir()
+            store = await open_store(folder, Embedder(vectors), lexical_weight=weight)
+            await publish(store, (record("a", "alpha words"), record("b", "beta words")))
+            found = await store.knowledge.retrieve(query("beta"))
+            orders[weight] = [item.record.ref.knowledge_id for item in found]
+            await store.close()
+        assert orders == {0.0: ["a", "b"], 1.0: ["b", "a"]}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("weight", (-0.1, 1.5, float("nan"), "1"))
+def test_keyword_weight_is_between_zero_and_one(tmp_path, weight):
+    with raises_code(ValidationError, "invalid_rag_lexical_weight"):
+        SQLiteRAGConfig(path=tmp_path / "rag.db", scope=SCOPE, embedding_space=SPACE, lexical_weight=weight)
+
+
+async def _pack(tmp_path, records, name="pack"):
+    """A knowledge pack built the way scripts/build_knowledge_pack.py builds one: published snapshots."""
+    import json
+
+    from khai.integrations.knowledge.pack import file_sha256
+
+    source = await open_store(tmp_path / f"{name}-build")
+    await publish(source, records)
+    await source.close()
+    folder = tmp_path / name
+    folder.mkdir()
+    connection = sqlite3.connect(tmp_path / f"{name}-build" / "rag.db")
+    connection.execute("DELETE FROM rag_receipts")
+    connection.commit()
+    connection.execute("VACUUM INTO ?", (str(folder / "knowledge.db"),))
+    connection.close()
+    first = records[0].ref
+    manifest = {
+        "format": 1,
+        "database": "knowledge.db",
+        "database_sha256": file_sha256(folder / "knowledge.db"),
+        "model": {"id": "fixture", "revision": "one", "license": "Apache-2.0"},
+        "embedding_space": SPACE.to_dict(),
+        "collections": [{"name": first.collection, "snapshot": first.snapshot, "records": len(records),
+                         "source": "fixture", "license": "Apache-2.0"}],
+    }
+    (folder / "pack.json").write_text(json.dumps(manifest))
+    return folder
+
+
+def test_a_shipped_pack_installs_once_and_is_retrieved(tmp_path):
+    from khai.integrations.knowledge.pack import KnowledgePack, PackInstall, install_pack
+
+    async def scenario():
+        (tmp_path / "pack-build").mkdir()
+        shipped = record(content="alpha shipped")
+        pack = KnowledgePack.load(await _pack(tmp_path, (shipped,)))
+        (tmp_path / "site").mkdir()
+        store = await open_store(tmp_path / "site")
+        assert await install_pack(store, pack, ("docs",)) == PackInstall(installed=("docs",), kept=())
+        assert [item.record for item in await store.knowledge.retrieve(query())] == [shipped]
+        assert await install_pack(store, pack, ("docs",)) == PackInstall(installed=(), kept=())  # every start
+        nothing = PackInstall(installed=(), kept=())
+        assert await install_pack(store, pack, ("other",)) == nothing  # not a configured collection
+        head = await store.collections.get_head(key().collection)
+        assert (head.current_snapshot, head.generation) == ("one", 1)
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_newer_pack_replaces_the_shipped_snapshot_and_an_older_one_is_restored(tmp_path):
+    from khai.integrations.knowledge.pack import KnowledgePack, install_pack
+
+    async def scenario():
+        for name in ("old-build", "new-build", "site"):
+            (tmp_path / name).mkdir()
+        old = KnowledgePack.load(await _pack(tmp_path, (record(content="alpha one"),), "old"))
+        new = KnowledgePack.load(await _pack(tmp_path, (record(snapshot="two", content="alpha two"),), "new"))
+        store = await open_store(tmp_path / "site")
+        await install_pack(store, old, ("docs",))
+        assert (await install_pack(store, new, ("docs",))).installed == ("docs",)
+        assert (await store.knowledge.retrieve(query()))[0].record.content == "alpha two"
+        # Going back to the older release's pack restores its snapshot, still in the store.
+        assert (await install_pack(store, old, ("docs",))).installed == ("docs",)
+        head = await store.collections.get_head(key().collection)
+        assert (head.current_snapshot, head.generation) == ("one", 3)
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_pack_of_another_embedding_model_is_refused(tmp_path):
+    from khai.integrations.knowledge.pack import KnowledgePack, install_pack
+
+    async def scenario():
+        (tmp_path / "pack-build").mkdir()
+        (tmp_path / "site").mkdir()
+        pack = KnowledgePack.load(await _pack(tmp_path, (record(),)))
+        store = await open_store(tmp_path / "site", embedding_space=replace(SPACE, revision="two"))
+        with raises_code(CapabilityError, "embedding_space_mismatch") as caught:
+            await install_pack(store, pack, ("docs",))
+        assert "fixture at revision one" in caught.value.info.message
+        assert (await store.collections.get_head(key().collection)).current_snapshot is None
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_damaged_pack_is_refused_and_a_folder_without_one_is_none(tmp_path):
+    from khai.integrations.knowledge.pack import KnowledgePack
+
+    async def scenario():
+        (tmp_path / "pack-build").mkdir()
+        folder = await _pack(tmp_path, (record(),))
+        assert KnowledgePack.load(tmp_path) is None
+        # A Git LFS pointer in place of the database.
+        (folder / "knowledge.db").write_bytes(b"version https://git-lfs.github.com/spec/v1\n")
+        with raises_code(ValidationError, "invalid_knowledge_pack"):
+            KnowledgePack.load(folder)
+        (folder / "pack.json").write_text("{")
+        with raises_code(ValidationError, "invalid_knowledge_pack"):
+            KnowledgePack.load(folder)
+
+    asyncio.run(scenario())
+
+
+def test_a_pack_never_replaces_a_snapshot_an_operator_published(tmp_path):
+    from khai.integrations.knowledge.pack import KnowledgePack, PackInstall, install_pack
+
+    async def scenario():
+        (tmp_path / "pack-build").mkdir()
+        (tmp_path / "site").mkdir()
+        pack = KnowledgePack.load(await _pack(tmp_path, (record(content="alpha shipped"),)))
+        store = await open_store(tmp_path / "site")
+        await install_pack(store, pack, ("docs",))
+        # The operator refreshes the shipped collection: every later start keeps it.
+        reviewed = record(snapshot="mine", content="alpha reviewed")
+        await publish(store, (reviewed,), generation=1, operation="op")
+        assert await install_pack(store, pack, ("docs",)) == PackInstall(installed=(), kept=("docs",))
+        assert (await store.knowledge.retrieve(query()))[0].record.content == "alpha reviewed"
+        # Rolling back to the pack's snapshot hands the collection back: the next release's pack moves it.
+        await store.collections.restore(key("one"), operation_id="back", expected_generation=2)
+        assert await install_pack(store, pack, ("docs",)) == PackInstall(installed=(), kept=())
+        (tmp_path / "next-build").mkdir()
+        next_release = (record(snapshot="two", content="alpha next"),)
+        newer = KnowledgePack.load(await _pack(tmp_path, next_release, "next"))
+        assert await install_pack(store, newer, ("docs",)) == PackInstall(installed=("docs",), kept=())
+        # An operator who cleared the collection keeps it cleared.
+        await store.collections.retire(key("two"), operation_id="off", expected_generation=4)
+        assert await install_pack(store, pack, ("docs",)) == PackInstall(installed=(), kept=("docs",))
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_pack_replaces_a_snapshot_of_an_older_embedding_model(tmp_path):
+    from khai.integrations.knowledge.pack import KnowledgePack, install_pack
+
+    async def scenario():
+        (tmp_path / "pack-build").mkdir()
+        (tmp_path / "site").mkdir()
+        pack = KnowledgePack.load(await _pack(tmp_path, (record(content="alpha shipped"),)))
+        old_space = replace(SPACE, model="old-model")
+        older = await open_store(tmp_path / "site", embedding_space=old_space)
+        old = record(snapshot="old", content="alpha old")
+        await older.collections.begin(replace(spec((old,)), embedding_space=old_space))
+        await older.knowledge.ingest(old)
+        await older.collections.publish(key("old"), operation_id="site", expected_generation=0)
+        await older.close()
+        store = await open_store(tmp_path / "site")
+        assert (await install_pack(store, pack, ("docs",))).installed == ("docs",)
+        assert (await store.knowledge.retrieve(query()))[0].record.content == "alpha shipped"
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_pack_installs_into_another_workspace_scope(tmp_path):
+    from khai.integrations.knowledge.pack import KnowledgePack, install_pack
+
+    async def scenario():
+        (tmp_path / "pack-build").mkdir()
+        (tmp_path / "site").mkdir()
+        pack = KnowledgePack.load(await _pack(tmp_path, (record(content="alpha shipped"),)))
+        other = AccessScope(user_id="bob", workspace_id="site-a")
+        store = await open_store(tmp_path / "site", scope=other)
+        assert (await install_pack(store, pack, ("docs",))).installed == ("docs",)
+        found = await store.knowledge.retrieve(query(scope=other))
+        assert [(item.record.content, item.record.ref.scope) for item in found] == [("alpha shipped", other)]
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        lambda manifest: manifest.pop("collections"),
+        lambda manifest: manifest["collections"][0].update(extra=1),
+        lambda manifest: manifest.update(collections="docs"),
+        lambda manifest: manifest.update(model=None),
+    ),
+)
+def test_a_manifest_of_another_shape_is_refused(tmp_path, change):
+    import json
+
+    from khai.integrations.knowledge.pack import KnowledgePack
+
+    async def scenario():
+        (tmp_path / "pack-build").mkdir()
+        folder = await _pack(tmp_path, (record(),))
+        manifest = json.loads((folder / "pack.json").read_text())
+        change(manifest)
+        (folder / "pack.json").write_text(json.dumps(manifest))
+        with raises_code(ValidationError, "invalid_knowledge_pack"):
+            KnowledgePack.load(folder)
+
+    asyncio.run(scenario())
