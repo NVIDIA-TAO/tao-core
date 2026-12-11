@@ -67,9 +67,9 @@ from khai.apps.bootstrap.knowledge import (
     open_knowledge,
 )
 from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
-from khai.apps.config.app import AppConfig
+from khai.apps.config.app import DEFAULT_WORKSPACE_ID, DUMMY_USER_ID, AppConfig
 from khai.apps.config.cv import PlanRuntimeSettings
-from khai.apps.config.knowledge import KnowledgeSettings
+from khai.apps.config.knowledge import KnowledgeSettings, tool_floors
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.config.workspace import RESTART
@@ -197,6 +197,8 @@ class ApplicationFactory:
         try:
             if config.knowledge is not None:
                 resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
+                await _install_knowledge_pack(resources.store, config.knowledge)
+                await _warn_unpublished(resources.store.collections, config.scope, config.knowledge.collections)
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
             if config.worker_listener is not None:
@@ -270,11 +272,20 @@ class ApplicationFactory:
                     )
                 retrieval = RetrievalPorts(memory=store.memory, knowledge=provider)
                 def build(model_settings, cv_settings):
-                    return _build_agents(_AgentSettings(
-                        llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
-                        knowledge=catalog, rag=config.knowledge, telemetry=recorder,
-                        restart_command=RESTART[live.mode] if live else "",
-                    ), retrieval)
+                    return _build_agents(
+                        _AgentSettings(
+                            llm=model_settings,
+                            cv=cv_settings,
+                            gateway=config.gateway_agent,
+                            knowledge=catalog,
+                            rag=config.knowledge,
+                            telemetry=recorder,
+                            restart_command=RESTART[live.mode] if live else "",
+                            scope=config.scope,
+                            record_request=resources.store.record_request if resources is not None else None,
+                        ),
+                        retrieval,
+                    )
 
                 agents = await asyncio.to_thread(build, llm, cv)
 
@@ -503,6 +514,80 @@ class _AgentSettings:
     restart_command: str = ""
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
+    scope: AccessScope = AccessScope(user_id=DUMMY_USER_ID, workspace_id=DEFAULT_WORKSPACE_ID)
+    record_request: Any = None  # the RAG store's knowledge update requests (knowledge_search not found)
+
+
+def _knowledge_tools(settings: "_AgentSettings", retrieval: RetrievalPorts, registry: Any) -> tuple:
+    """Register knowledge_search (over the configured document collections, None without RAG) and model_facts
+    (the CV site's knowledge registry and bindings, read per call); return their refs for the agents."""
+    from khai.harness.agents.knowledge_tools import (
+        KNOWLEDGE_TOOLS,
+        knowledge_search_binding,
+        model_facts_binding,
+    )
+
+    cv, rag = settings.cv, settings.rag
+
+    def site_facts():
+        catalog = model_catalog(cv.config_path, cv.work_dir, cv.llm_endpoint, cv.vlm_endpoint)
+        bindings: dict[str, list[str]] = {}
+        for row in catalog.summaries():
+            bindings.setdefault(row["model"], []).append(row["id"])
+        return catalog.context.registry(), bindings
+
+    registry.register(
+        knowledge_search_binding(
+            retrieval.knowledge if rag is not None else None,
+            settings.scope,
+            rag.collections if rag is not None else (),
+            floors=tool_floors(rag) if rag is not None else {},
+            record_request=settings.record_request,
+        )
+    )
+    registry.register(model_facts_binding(site_facts))
+    return KNOWLEDGE_TOOLS
+
+
+async def _install_knowledge_pack(store: Any, settings: KnowledgeSettings) -> list[str]:
+    """Install the shipped knowledge pack's snapshots of the configured collections (a no-op once they are
+    current). A pack that cannot be installed (another embedding model, a damaged file) is logged and the
+    gateway starts without it."""
+    from khai.integrations.knowledge.pack import KnowledgePack, install_pack
+
+    if settings.pack_directory is None:
+        return []
+    try:
+        pack = KnowledgePack.load(settings.pack_directory)
+        if pack is None:
+            _LOGGER.warning("KHAI_RAG_PACK_DIRECTORY %s holds no knowledge pack (pack.json)", settings.pack_directory)
+            return []
+        return list((await install_pack(store, pack, settings.collections)).installed)
+    except KhaiError as error:
+        _LOGGER.warning(
+            "The knowledge pack in %s was not installed: %s: %s",
+            settings.pack_directory, error.info.code, error.info.message,
+        )
+        return []
+
+
+async def _warn_unpublished(collections: Any, scope: AccessScope, names: tuple[str, ...]) -> list[str]:
+    """Log each configured collection with no published snapshot (a misspelt name in KHAI_RAG_COLLECTIONS
+    or one not built yet): knowledge_search finds nothing there. Returns those names."""
+    from khai.core.contracts.knowledge_collections import CollectionKey
+
+    empty = [
+        name
+        for name in names
+        if (await collections.get_head(CollectionKey(scope=scope, collection=name))).current_snapshot is None
+    ]
+    if empty:
+        _LOGGER.warning(
+            "Knowledge collections with no published snapshot (knowledge_search finds nothing there; check "
+            "KHAI_RAG_COLLECTIONS or build them with khai knowledge refresh): %s",
+            ", ".join(empty),
+        )
+    return empty
 
 
 async def _catalog_knowledge(
@@ -597,28 +682,31 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             agent_model,
             limits,
             llm.history_messages,
-            retrieval=agent_knowledge_policy(settings.rag, None, "text"),
+            retrieval=agent_knowledge_policy(settings.rag, None, "text", _intake_collections(settings.rag)),
             effort=llm.effort,
         )
         if policy is not None:
             definition = replace(definition, compaction=policy)
         return _Agents(intake=intake_agent(definition))
     internal = cv.limits(*context)
+    knowledge_tools = _knowledge_tools(settings, retrieval, registry)
     definitions = AgentCatalog(
         definitions=(
             cv_agent_definition(
                 agent_model,
                 internal,
                 agent_knowledge_policy(settings.rag, settings.knowledge, "intent"),
+                knowledge_tools,
             ),
-            feedback_agent_definition(agent_model, internal),
+            feedback_agent_definition(agent_model, internal, knowledge_tools=knowledge_tools),
             intake_definition(
                 settings.gateway,
                 agent_model,
                 cv.limits(*context, gateway=True),
                 llm.history_messages,
                 cv,
-                agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
+                # the catalog: its `catalog` tool; the CV knowledge collections: the CV agent's tools
+                agent_knowledge_policy(settings.rag, None, "text", _intake_collections(settings.rag)),
                 effort=llm.effort,
             ),
         )
@@ -646,12 +734,16 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         api_key_env_var=profile.api_key_env_var if profile.api_key_set else None, use_responses=True,
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
-    definition = plan_supervisor_definition(plan_model, internal)
+    definition = plan_supervisor_definition(plan_model, internal, knowledge_tools)
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)
     gear = gear_agent_tasks(plan_provider, plan_model, llm.turn_timeout_seconds, telemetry=settings.telemetry, retries=retries)
     return _Agents(intake=intake, supervisor=supervisor, gear=gear)
+
+
+def _intake_collections(rag: KnowledgeSettings | None) -> tuple[str, ...] | None:
+    return rag.intake if rag is not None else None
 
 
 def _gear_execution(cv: Any) -> Any:

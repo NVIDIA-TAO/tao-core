@@ -236,6 +236,27 @@ SITE_SCHEMA = {
         "bindings": {"type": "array", "items": {"type": "object"}},  # retired: only an empty list
         "stores": STORES_SCHEMA,
         "data_gear": SITE_DATA_GEAR_SCHEMA,
+        # The site's layer of the CV knowledge registry (a directory, relative to the site file) and its
+        # licence policy: planner.knowledge in the CV defaults.
+        "knowledge": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "registry_dir": {"type": "string", "minLength": 1},
+                "licences": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "allowed": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string", "minLength": 1},
+                            "minItems": 1,
+                        },
+                        "require_known": {"type": "boolean"},
+                    },
+                },
+            },
+        },
     },
 }
 
@@ -407,17 +428,24 @@ def load_site(
             {"path": str(path)},
         )
     _check_endpoint(llm_endpoint)
-    defaults = load_cv_defaults(endpoint_defaults(vlm_endpoint if vlm_endpoint is not None else llm_endpoint))
+    overrides = endpoint_defaults(vlm_endpoint if vlm_endpoint is not None else llm_endpoint)
+    if "knowledge" in raw:
+        knowledge = dict(raw["knowledge"])
+        if "registry_dir" in knowledge:
+            knowledge["registry_dir"] = str(path.parent / knowledge["registry_dir"])
+        overrides = {**overrides, "planner": {"knowledge": knowledge}}
+    defaults = load_cv_defaults(overrides)
     models = ModelRegistry(catalog_specs(), defaults=defaults)
     stores = Stores.load(raw["stores"], path.parent) if "stores" in raw else None
     catalog = BindingCatalog(models, catalog_bindings(models), defaults=defaults)
-    return CvContext(
+    context = CvContext(
         catalog,
         defaults=defaults,
         stores=stores,
         llm_endpoint=dict(llm_endpoint) if llm_endpoint is not None else None,
         vlm_endpoint=dict(vlm_endpoint) if vlm_endpoint is not None else None,
     )
+    return context
 
 
 def endpoint_defaults(llm_endpoint: Mapping[str, str] | None) -> dict[str, Any]:

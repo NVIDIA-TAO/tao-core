@@ -15,7 +15,9 @@
   that write the same request differently propose the same TaskSpec and digest. Completed request validation still rejects an unknown workflow, a missing device for
   the DEFT loop, or a missing KPI target for a workflow that judges candidates.
 - Absolute dataset paths remain paths; root expansion appends the names of the roles the workflow reads
-  without inventing a URI scheme. The agent gets a missing fact through Intake when neither the user nor configuration gives it.
+  without inventing a URI scheme. A relative path (`data/pas-v3.1-light`) is made absolute against the site
+  file's folder, as the site file's own store roots are (`Stores.located`), and the completion notes it; a
+  URI is kept. The agent gets a missing fact through Intake when neither the user nor configuration gives it.
 - `summary.execution_constraints` records approval facts: active-Job elapsed-time budget (not
   GPU-count multiplied), the maximum runtime (`runtime`: counted from the plan's start, whose it is,
   `source` `request` or `default`), stop latency, maximum rounds/early stopping and conditional Model

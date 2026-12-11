@@ -155,15 +155,39 @@ start_gateway() {
 }
 
 install_cli() {
+  local -a knowledge=()
+  # A host gateway runs from .venv, so it needs the CPU knowledge base there too.
+  [ "$DEPLOY_MODE" != host ] || knowledge=(--with-rag)
   step "khai CLI"
   if confirm "Install the khai CLI on this machine (into .venv, and the khai command into ~/.local/bin)?" y; then
-    "$SCRIPTS_DIR/install_cli.sh"
+    "$SCRIPTS_DIR/install_cli.sh" "${knowledge[@]}"
   elif [ "$DEPLOY_MODE" = host ]; then
-    "$SCRIPTS_DIR/install_cli.sh" --venv-only
+    "$SCRIPTS_DIR/install_cli.sh" --venv-only "${knowledge[@]}"
     CLI_COMMAND=.venv/bin/khai
   else
     info "Skipped; run scripts/install_cli.sh later to install it."
   fi
+}
+
+# A host gateway's embedding model: the knowledge pack's model at its pinned revision, downloaded once into
+# the working folder (the images bundle the same files). The gateway installs the pack's collections into
+# its knowledge database when it starts, so the knowledge base needs nothing else.
+ensure_knowledge_model() {
+  local directory
+  load_settings
+  directory=${SETTINGS[KHAI_RAG_MODEL_DIRECTORY]:-}
+  [ -f "$KNOWLEDGE_PACK_ENV" ] && [ "${SETTINGS[KHAI_RAG_ENABLED]:-false}" = true ] && [ -n "$directory" ] \
+    || return 0
+  step "Knowledge base"
+  if [ -f "$directory/khai-model-source.json" ]; then
+    info "Embedding model: $directory"
+    return 0
+  fi
+  info "Downloading the knowledge base's embedding model $(pack_value MODEL_ID) (about 300 MB, once) to $directory..."
+  "$ROOT_DIR/.venv/bin/python" "$SCRIPTS_DIR/embedding_model.py" download --model-id "$(pack_value MODEL_ID)" \
+    --revision "$(pack_value MODEL_REVISION)" --output-directory "$directory" \
+    || fail "the embedding model could not be downloaded (HTTPS_PROXY is used when set); run ./onboarding.sh" \
+      "again, or put the model files in $directory"
 }
 
 # Where a worker on this machine is installed: its working directory (KHAI_TARGET_ROOT), holding its
@@ -289,6 +313,7 @@ main() {
   fi
   if [ "$DEPLOY_MODE" = host ]; then
     install_cli
+    ensure_knowledge_model
     if [ "$LOCAL_WORKER" = y ]; then
       # Claim the empty root before the gateway creates data/. Start the worker only after
       # this gateway owns its ports so it cannot register with a neighbour's listener.

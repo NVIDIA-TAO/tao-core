@@ -1,0 +1,226 @@
+{
+  "action_filter": "",
+  "schema_version": 1,
+  "source": [
+    "skills/models/<network>/references/skill_info.yaml",
+    "skills/models/<network>/schemas/manifest.json",
+    "skills/models/<network>/schemas/<action>.schema.json"
+  ],
+  "support_rule": "AutoML is enabled at model level; runnable AutoML for an action also requires skills/models/<network>/schemas/<action>.schema.json to be packaged and valid.",
+  "supported": [
+    {
+      "actions": [
+        "distill",
+        "evaluate",
+        "export",
+        "gen_trt_engine",
+        "inference",
+        "quantize",
+        "train"
+      ],
+      "automl_default_parameters": [
+        "dataset.augmentation.distortion_prob",
+        "dataset.augmentation.iou_crop_prob",
+        "dataset.batch_size",
+        "dataset.workers",
+        "model.dec_layers",
+        "model.enc_layers",
+        "model.num_queries",
+        "model.num_select",
+        "train.ema.decay",
+        "train.optim.lr",
+        "train.optim.lr_backbone",
+        "train.optim.lr_decay",
+        "train.optim.lr_step_size",
+        "train.optim.momentum",
+        "train.optim.weight_decay"
+      ],
+      "automl_enabled": true,
+      "model": "tao-train-rtdetr",
+      "network_arch": "rtdetr",
+      "supported_actions": [
+        {
+          "action": "distill",
+          "automl_default_parameters": [
+            "dataset.augmentation.distortion_prob",
+            "dataset.augmentation.iou_crop_prob",
+            "dataset.batch_size",
+            "dataset.workers",
+            "model.dec_layers",
+            "model.enc_layers",
+            "model.num_queries",
+            "model.num_select",
+            "train.ema.decay",
+            "train.optim.lr",
+            "train.optim.lr_backbone",
+            "train.optim.lr_decay",
+            "train.optim.lr_step_size",
+            "train.optim.momentum",
+            "train.optim.weight_decay"
+          ],
+          "schema": "schemas/distill.schema.json",
+          "schema_status": "schemas/distill.schema.json is packaged and valid",
+          "spec_template": "references/spec_template_distill.yaml"
+        },
+        {
+          "action": "evaluate",
+          "automl_default_parameters": [
+            "dataset.augmentation.distortion_prob",
+            "dataset.augmentation.iou_crop_prob",
+            "dataset.batch_size",
+            "dataset.workers",
+            "model.dec_layers",
+            "model.enc_layers",
+            "model.num_queries",
+            "model.num_select",
+            "train.ema.decay",
+            "train.optim.lr",
+            "train.optim.lr_backbone",
+            "train.optim.lr_decay",
+            "train.optim.lr_step_size",
+            "train.optim.momentum",
+            "train.optim.weight_decay"
+          ],
+          "schema": "schemas/evaluate.schema.json",
+          "schema_status": "schemas/evaluate.schema.json is packaged and valid",
+          "spec_template": "references/spec_template_evaluate.yaml"
+        },
+        {
+          "action": "export",
+          "automl_default_parameters": [
+            "dataset.augmentation.distortion_prob",
+            "dataset.augmentation.iou_crop_prob",
+            "dataset.batch_size",
+            "dataset.workers",
+            "model.dec_layers",
+            "model.enc_layers",
+            "model.num_queries",
+            "model.num_select",
+            "train.ema.decay",
+            "train.optim.lr",
+            "train.optim.lr_backbone",
+            "train.optim.lr_decay",
+            "train.optim.lr_step_size",
+            "train.optim.momentum",
+            "train.optim.weight_decay"
+          ],
+          "schema": "schemas/export.schema.json",
+          "schema_status": "schemas/export.schema.json is packaged and valid",
+          "spec_template": "references/spec_template_export.yaml"
+        },
+        {
+          "action": "inference",
+          "automl_default_parameters": [
+            "dataset.augmentation.distortion_prob",
+            "dataset.augmentation.iou_crop_prob",
+            "dataset.batch_size",
+            "dataset.workers",
+            "model.dec_layers",
+            "model.enc_layers",
+            "model.num_queries",
+            "model.num_select",
+            "train.ema.decay",
+            "train.optim.lr",
+            "train.optim.lr_backbone",
+            "train.optim.lr_decay",
+            "train.optim.lr_step_size",
+            "train.optim.momentum",
+            "train.optim.weight_decay"
+          ],
+          "schema": "schemas/inference.schema.json",
+          "schema_status": "schemas/inference.schema.json is packaged and valid",
+          "spec_template": "references/spec_template_inference.yaml"
+        },
+        {
+          "action": "quantize",
+          "automl_default_parameters": [
+            "dataset.augmentation.distortion_prob",
+            "dataset.augmentation.iou_crop_prob",
+            "dataset.batch_size",
+            "dataset.workers",
+            "model.dec_layers",
+            "model.enc_layers",
+            "model.num_queries",
+            "model.num_select",
+            "train.ema.decay",
+            "train.optim.lr",
+            "train.optim.lr_backbone",
+            "train.optim.lr_decay",
+            "train.optim.lr_step_size",
+            "train.optim.momentum",
+            "train.optim.weight_decay"
+          ],
+          "schema": "schemas/quantize.schema.json",
+          "schema_status": "schemas/quantize.schema.json is packaged and valid",
+          "spec_template": "references/spec_template_quantize.yaml"
+        },
+        {
+          "action": "train",
+          "automl_default_parameters": [
+            "dataset.augmentation.distortion_prob",
+            "dataset.augmentation.iou_crop_prob",
+            "dataset.batch_size",
+            "dataset.workers",
+            "model.dec_layers",
+            "model.enc_layers",
+            "model.num_queries",
+            "model.num_select",
+            "train.ema.decay",
+            "train.optim.lr",
+            "train.optim.lr_backbone",
+            "train.optim.lr_decay",
+            "train.optim.lr_step_size",
+            "train.optim.momentum",
+            "train.optim.weight_decay"
+          ],
+          "schema": "schemas/train.schema.json",
+          "schema_status": "schemas/train.schema.json is packaged and valid",
+          "spec_template": "references/spec_template_train.yaml"
+        }
+      ],
+      "train_schema": "schemas/train.schema.json",
+      "train_schema_status": "schemas/train.schema.json is packaged and valid",
+      "train_spec_template": "references/spec_template_train.yaml",
+      "unsupported_actions": [
+        {
+          "action": "gen_trt_engine",
+          "reason": "schemas/gen_trt_engine.schema.json is not packaged"
+        }
+      ]
+    }
+  ],
+  "unsupported": [
+    {
+      "automl_enabled": false,
+      "model": "tao-finetune-cosmos-embed",
+      "network_arch": "cosmos-embed",
+      "reason": "automl_enabled is false in model metadata",
+      "train_schema_status": "schemas/train.schema.json is not packaged"
+    },
+    {
+      "automl_enabled": true,
+      "model": "tao-train-fast-foundation-stereo",
+      "network_arch": "depth_net_stereo",
+      "reason": "evaluate: schemas/evaluate.schema.json is not packaged; export: schemas/export.schema.json is not packaged; inference: schemas/inference.schema.json is not packaged; train: schemas/train.schema.json is not packaged",
+      "train_schema_status": "schemas/train.schema.json is not packaged",
+      "unsupported_actions": [
+        {
+          "action": "evaluate",
+          "reason": "schemas/evaluate.schema.json is not packaged"
+        },
+        {
+          "action": "export",
+          "reason": "schemas/export.schema.json is not packaged"
+        },
+        {
+          "action": "inference",
+          "reason": "schemas/inference.schema.json is not packaged"
+        },
+        {
+          "action": "train",
+          "reason": "schemas/train.schema.json is not packaged"
+        }
+      ]
+    }
+  ]
+}

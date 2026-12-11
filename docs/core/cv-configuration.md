@@ -126,6 +126,12 @@ This change separates runtime recipes from model metadata and adds the optional
 parameter-count field. Model descriptions follow the current configuration;
 task profiles, model-selection policies and NAS behavior are unchanged.
 
+Measured results, deploy support, alternatives, structured licences and extra dataset
+row fields are not catalog metadata: they live in the CV knowledge registry
+([CV knowledge registry](cv-knowledge.md)), which is no part of a binding's identity.
+The defaults' `planner.knowledge` section names the site's registry layer
+(`registry_dir`) and its licence policy (`licences.allowed`, `licences.require_known`).
+
 ## Workflow definitions
 
 `workflows/steps/<gear>.yaml` defines the supported workflow steps (evaluate, mine,

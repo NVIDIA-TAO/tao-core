@@ -3,6 +3,7 @@
 
 """Optional source acquisition through Storage Controller; no direct object SDK access."""
 
+import subprocess
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -163,3 +164,106 @@ async def read_storage_sources(
         return tuple(sources)
     finally:
         await controller.close()
+
+
+def generated_documents() -> tuple:
+    """KHAI's generated knowledge cards (``khai.harness.cv.knowledge_docs``) from what this release ships: its
+    CV defaults and its knowledge registry. A site's own settings and registry layer are never written into a
+    card: they change without a knowledge build, so the agents read them live (``model_facts``, the plan
+    proposal)."""
+    from khai.core.cv.defaults import load as load_cv_defaults
+    from khai.core.cv.knowledge import load_registry
+    from khai.harness.cv.knowledge_docs import generate
+
+    try:
+        return generate(load_cv_defaults(), load_registry())
+    except ValueError as error:
+        raise ValidationError("invalid_knowledge_registry", str(error)) from None
+
+
+def generated_sources(collection: str) -> tuple["SourceInput", ...]:
+    """The generated cards of one collection as build sources: source id ``khai:<card>``, version the card's
+    digest (an unchanged card keeps its records). ``no_generated_knowledge`` when the collection has none."""
+    import hashlib
+
+    from khai.integrations.knowledge.sources import SourceInput
+
+    documents = [doc for doc in generated_documents() if doc.collection == collection]
+    if not documents:
+        raise CapabilityError(
+            "no_generated_knowledge", f"KHAI generates no knowledge for the collection {collection}"
+        )
+    validate_source_count(len(documents))
+    return tuple(
+        SourceInput(
+            source_id=doc.source_id,
+            source_version=hashlib.sha256(doc.markdown.encode()).hexdigest()[:16],
+            name=Path(doc.name).name,
+            data=doc.markdown.encode(),
+        )
+        for doc in documents
+    )
+
+
+GIT_TIMEOUT_SECONDS = 10
+
+
+def skill_bank_release(root: Path, revision: str) -> str | None:
+    """The commit date (``YYYY-MM-DD``) of ``revision`` in the tao-skill-bank git checkout at ``root``, so its
+    facts are dated by the release, not by the day they are converted; None for a folder that is not a git
+    checkout (an unpacked archive: the conversion date stands). ``ValueError`` when the checkout is at another
+    commit, whose files would be converted under the wrong name, or ``revision`` names no commit in it."""
+    if not (root / ".git").exists():
+        return None
+    if revision.startswith("-"):
+        raise ValueError(f"{revision} is not a tag or commit")
+
+    def git(*arguments: str) -> str | None:
+        done = subprocess.run(
+            ["git", "-C", str(root), *arguments],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    try:
+        wanted = git("rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+        if wanted is None:
+            raise ValueError(f"The skill bank checkout {root} has no tag or commit {revision}")
+        head = git("rev-parse", "HEAD")
+        if head != wanted:
+            raise ValueError(
+                f"The skill bank checkout {root} is at {(head or 'no commit')[:12]}, not {revision}: check out"
+                f" {revision} first"
+            )
+        return git("show", "-s", "--format=%cs", wanted)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def skill_bank_sources(root: Path, revision: str, collection: str) -> tuple["SourceInput", ...]:
+    """The tao-skill-bank cards (``khai.integrations.knowledge.skillbank``) of one collection as build sources,
+    each versioned by the skill bank's ``revision``. ``no_generated_knowledge`` when the collection has none."""
+    from khai.integrations.knowledge.skillbank import convert_skill_bank
+    from khai.integrations.knowledge.sources import SourceInput
+
+    try:
+        root = root.expanduser().resolve()
+        converted = convert_skill_bank(root, revision=revision, verified_at=skill_bank_release(root, revision))
+    except ValueError as error:
+        raise CapabilityError("invalid_skill_bank", str(error)) from None
+    documents = [doc for doc in converted.documents if doc.collection == collection]
+    if not documents:
+        raise CapabilityError("no_generated_knowledge", f"The skill bank has no knowledge for {collection}")
+    validate_source_count(len(documents))
+    return tuple(
+        SourceInput(
+            source_id=doc.source_id,
+            source_version=revision,
+            name=Path(doc.name).name,
+            data=doc.markdown.encode(),
+        )
+        for doc in documents
+    )

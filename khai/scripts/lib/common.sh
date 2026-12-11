@@ -270,6 +270,29 @@ repository_path() {
   esac
 }
 
+# --- knowledge pack ---------------------------------------------------------------------------
+# The knowledge pack shipped in this checkout: the gateway installs its collections into its knowledge
+# database when it starts. pack.env holds what onboarding needs from its pack.json (both written by
+# scripts/build_knowledge_pack.py). The images bundle the pack's embedding model at
+# IMAGE_KNOWLEDGE_MODEL_DIR (Dockerfile); a host gateway reads it from the working folder, where
+# onboarding downloads it.
+KNOWLEDGE_PACK_ENV="$ROOT_DIR/apps/knowledge_pack/pack.env"
+IMAGE_KNOWLEDGE_MODEL_DIR=/opt/khai/models/granite-embedding-english-r2
+
+# pack_value KEY: COLLECTIONS, TOOL_MIN_SIMILARITY, MODEL_ID or MODEL_REVISION of the shipped pack.
+pack_value() {
+  local -A pack=()
+  read_env_file "$KNOWLEDGE_PACK_ENV" pack
+  printf '%s' "${pack[$1]:-}"
+}
+
+# host_knowledge_model_dir WORK_DIR: where a host gateway keeps the pack's embedding model.
+host_knowledge_model_dir() {
+  local model
+  model=$(pack_value MODEL_ID)
+  printf '%s/knowledge/models/%s' "$1" "${model##*/}"
+}
+
 # --- working folder ---------------------------------------------------------------------------
 # KHAI_WORK_DIR: the gateway's working folder on this machine. sandbox.sh and container.sh mount it
 # read-write at the same path, and a worker on this machine shares it (it is that worker's
@@ -316,14 +339,15 @@ check_work_dir() {
   [ -z "$problem" ] || fail "KHAI_WORK_DIR $1 is $problem"
 }
 
-# prepare_work_dir FOLDER: create the working folder, its stores (data/, models/) and the gateway's
-# log folder (logs/gateway/), owned by this account's group, group-writable and setgid, so this
+# prepare_work_dir FOLDER: create the working folder, its stores (data/, models/), the gateway's
+# log folder (logs/gateway/) and its knowledge base folder (knowledge/), owned by this account's group, group-writable and setgid, so this
 # account, a local worker, the gateway and the GPU containers (GATEWAY_UID with that group) share
 # them; write site.json when the folder has none.
 prepare_work_dir() {
   local folder=$1 group child
   group=$(id -g)
-  for child in "$folder" "$folder/data" "$folder/models" "$folder/logs" "$(gateway_log_dir "$folder")"; do
+  for child in "$folder" "$folder/data" "$folder/models" "$folder/logs" "$(gateway_log_dir "$folder")" \
+    "$folder/knowledge"; do
     mkdir -p "$child" || fail "cannot create $child"
     if [ -O "$child" ]; then
       { chgrp "$group" "$child" && chmod u+rwx,g+rwxs "$child"; } \

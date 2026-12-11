@@ -2,8 +2,8 @@
 
 The default gateway image includes a CPU embedding model and the SQLite/FTS5/sqlite-vec
 provider. Embeddings execute alongside the harness; GPU-operation images are separate.
-The checkpoint is bundled during the image build. It does not contain document knowledge:
-ingest and publish collections separately, then enable retrieval in the gateway.
+The checkpoint is bundled during the image build, and the gateway installs the knowledge pack shipped in the
+package (`apps/knowledge_pack`, built with this checkpoint) into its knowledge database when it starts.
 
 ## Build with the bundled model
 
@@ -17,13 +17,14 @@ docker build -t khai-gateway:v1.0 .
 
 Both build the `gateway` target, which includes the `rag` image:
 
-- Download the public [all-MiniLM-L6-v2 model](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
-  from Hugging Face at commit `1110a243fdf4706b3f48f1d95db1a4f5529b4d41` (Apache-2.0).
+- Download the public [granite-embedding-english-r2 model](https://huggingface.co/ibm-granite/granite-embedding-english-r2)
+  from Hugging Face at commit `47ea694b257b703fee9253d75c2b1f2985180498` (Apache-2.0; its model card, with the
+  licence and training data, is bundled as `README.md`).
 - Include safetensors weights, tokenizer files and SentenceTransformer configuration in
-  `/opt/khai/models/all-MiniLM-L6-v2`, read-only to the sandbox user.
+  `/opt/khai/models/granite-embedding-english-r2`, read-only to the sandbox user.
 - Install the existing locked `rag-local` extra. Linux PyTorch comes from the CPU-wheel
   index; this embedding model does not need CUDA.
-- Load the bundled model and encode a sample on CPU with network access disabled.
+- Load the bundled model in float32 and encode a sample on CPU with network access disabled.
   An incomplete or incompatible checkpoint fails the build.
 
 The first uncached build needs access to Hugging Face and its download hosts, in addition
@@ -31,7 +32,9 @@ to package and base-image sources. Docker can reuse the download layer while its
 inputs remain unchanged. The bundled model and CPU dependencies increase image size;
 application startup never downloads model files.
 
-For another compatible public model, supply its identity and full 40-character commit SHA:
+For another compatible public model, supply its identity and full 40-character commit SHA. The shipped
+knowledge pack was built with the default model, so a gateway with another one logs that the pack was not
+installed (`embedding_space_mismatch`) and needs its collections built with `khai knowledge refresh`:
 
 ```sh
 scripts/build_image.sh --rag-model-id publisher/model --rag-model-revision "$MODEL_COMMIT"
@@ -47,7 +50,7 @@ private or gated models requiring credentials are not supported by it.
 An existing local export can replace the download, including for an offline model supply:
 
 ```sh
-scripts/build_image.sh --rag-model-directory /absolute/path/to/all-MiniLM-L6-v2
+scripts/build_image.sh --rag-model-directory /absolute/path/to/granite-embedding-english-r2
 ```
 
 Supply a complete SentenceTransformer export containing `modules.json`, Transformer

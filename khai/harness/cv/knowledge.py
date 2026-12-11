@@ -86,6 +86,8 @@ def _record(summary: dict[str, Any], scope: AccessScope, snapshot: str) -> Knowl
             "metrics": summary.get("metrics"),
             "workflows": summary.get("workflows"),
             "fit evidence": summary.get("fit_evidence"),
+            "performance evidence": summary.get("performance_evidence"),
+            "licence": summary.get("licence"),
         },
         sort_keys=True,
     )

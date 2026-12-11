@@ -5,6 +5,7 @@
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,7 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.telemetry import observe
+from khai.integrations.knowledge.chunking import embedding_text
 from khai.integrations.knowledge.index import vector_blob
 from khai.integrations.knowledge.store import canonical
 
@@ -92,7 +94,7 @@ class KnowledgeProvider:
         request = EmbeddingRequest(
             space=self._store.config.embedding_space,
             purpose=EmbeddingPurpose.DOCUMENT,
-            texts=(record.content,),
+            texts=(embedding_text(record.citation.heading_path if record.citation else (), record.content),),
         )
         result = await self._store.embedding_port.embed(request)
         if not isinstance(result, EmbeddingResult):
@@ -136,7 +138,9 @@ class KnowledgeProvider:
         ).fetchone()
         if row is None:
             return False
-        if row[0] != canonical(record):
+        # Compare after applying additive field defaults: a record stored before an optional field
+        # existed is the same immutable record.
+        if canonical(KnowledgeRecord.from_dict(json.loads(row[0]))) != canonical(record):
             raise ConflictError("immutable_retrieval_changed", "An immutable retrieval record changed")
         return True
 
@@ -164,6 +168,10 @@ class KnowledgeProvider:
                 citation_count=sum(item.record.citation is not None for item in result),
             )
             observation.attributes["status"] = "empty" if not result else "found"
+            if result:  # which published snapshots answered: collection:snapshot, never text
+                observation.attributes["snapshot_id"] = ",".join(
+                    sorted({f"{item.record.ref.collection}:{item.record.ref.snapshot}" for item in result})
+                )
             return result
 
     async def _retrieve_observed(self, query: KnowledgeQuery) -> tuple[EvidenceChunk, ...]:
@@ -192,8 +200,28 @@ class KnowledgeProvider:
         ):
             raise CapabilityError("knowledge_query_limit", "Query exceeds configured search limits")
 
-    async def _retrieve(self, query: KnowledgeQuery) -> tuple[EvidenceChunk, ...]:
-        keys = await self._store._call(lambda connection: self._resolve(connection, query), write=False)
+    async def retrieve_snapshot(self, query: KnowledgeQuery, key: SnapshotKey) -> tuple[EvidenceChunk, ...]:
+        """Retrieve from one exact snapshot, published or still building once every declared record is
+        staged: how a new build is evaluated before it is published. Not part of KnowledgePort; agents never
+        get it."""
+        if not isinstance(query, KnowledgeQuery) or not isinstance(key, SnapshotKey):
+            raise ValidationError("invalid_knowledge_query", "Expected a scoped knowledge query and snapshot")
+        self._store.require_scope(query.session.scope)
+        self._store.require_key(key)
+        self._require_query_limits(query)
+        if query.collections != (key.collection.collection,) or query.snapshots not in ((), (key.snapshot,)):
+            raise ValidationError("knowledge_query_mismatch", "Query the snapshot's own collection only")
+        return await self._retrieve(query, staged=key)
+
+    async def _retrieve(
+        self, query: KnowledgeQuery, staged: SnapshotKey | None = None
+    ) -> tuple[EvidenceChunk, ...]:
+        if staged is not None:
+            keys = await self._store._call(
+                lambda connection: self._require_complete(connection, staged), write=False
+            )
+        else:
+            keys = await self._store._call(lambda connection: self._resolve(connection, query), write=False)
         if not keys:
             return ()
         request = EmbeddingRequest(
@@ -206,11 +234,14 @@ class KnowledgeProvider:
 
         def retrieve(connection: sqlite3.Connection) -> tuple[EvidenceChunk, ...]:
             for key in keys:
-                self._require_published(connection, key)
+                if staged is not None:
+                    self._require_complete(connection, key)
+                else:
+                    self._require_published(connection, key)
             where, parameters = self._selection(connection, keys, query)
             config = self._store.config
             rows = connection.execute(
-                "SELECT r.id,r.ref,r.vector,r.space FROM rag_records r "
+                "SELECT r.id,r.ref,length(r.vector) AS vector_bytes,r.space FROM rag_records r "
                 f"WHERE {where} ORDER BY r.ref LIMIT ?",
                 (*parameters, config.max_records_per_query + 1),
             ).fetchall()
@@ -223,6 +254,7 @@ class KnowledgeProvider:
                     raise CapabilityError(
                         "embedding_space_mismatch", "Stored index uses another embedding space"
                     )
+            candidates = max(query.limit, config.candidate_limit)
             identifiers = self._store.index.rank(
                 connection,
                 rows=rows,
@@ -231,9 +263,14 @@ class KnowledgeProvider:
                 parameters=parameters,
                 text=query.text,
                 vector=result.vectors[0],
-                candidate_limit=max(query.limit, config.candidate_limit),
-                minimum_cosine=config.min_cosine_similarity,
-                limit=query.limit,
+                candidate_limit=candidates,
+                minimum_cosine=config.min_cosine_similarity
+                if query.min_similarity is None
+                else max(config.min_cosine_similarity, query.min_similarity),
+                # With a cap per source, every fused candidate is read and the cap applied in rank order.
+                limit=candidates if config.max_passages_per_source else query.limit,
+                require_dense=query.min_similarity is not None,
+                lexical_weight=config.lexical_weight,
             )
             if not identifiers:
                 return ()
@@ -245,9 +282,13 @@ class KnowledgeProvider:
                     (canonical(query.session.scope), *values),
                 ).fetchall()
             }
-            evidence = tuple(
-                EvidenceChunk(record=KnowledgeRecord.from_dict(json.loads(by_id[identifier]["payload"])))
-                for identifier in identifiers
+            evidence = _per_source(
+                (
+                    EvidenceChunk(record=KnowledgeRecord.from_dict(json.loads(by_id[identifier]["payload"])))
+                    for identifier in identifiers
+                ),
+                config.max_passages_per_source,
+                query.limit,
             )
             for item in evidence:
                 query.require_matches(item)
@@ -278,6 +319,16 @@ class KnowledgeProvider:
         for key in keys:
             self._require_published(connection, key)
         return tuple(keys)
+
+    def _require_complete(self, connection: sqlite3.Connection, key: SnapshotKey) -> tuple[SnapshotKey, ...]:
+        state = self._store.collections._get_snapshot(connection, key)
+        if state is None or state.status not in (SnapshotStatus.BUILDING, SnapshotStatus.PUBLISHED):
+            raise NotFoundError("retrieval_version_unavailable", "The knowledge snapshot is unavailable")
+        if state.status is SnapshotStatus.BUILDING and state.record_count != state.spec.expected_record_count:
+            raise ConflictError("knowledge_snapshot_incomplete", "The snapshot's build is not complete")
+        if state.spec.embedding_space != self._store.config.embedding_space:
+            raise CapabilityError("embedding_space_mismatch", "The snapshot needs another embedding space")
+        return (key,)
 
     def _require_published(self, connection: sqlite3.Connection, key: SnapshotKey) -> None:
         state = self._store.collections._get_snapshot(connection, key)
@@ -314,3 +365,18 @@ class KnowledgeProvider:
                 predicates.append(f"r.{name}=?")
                 parameters += (value,)
         return " AND ".join(predicates), parameters
+
+
+def _per_source(ranked: Iterable[EvidenceChunk], cap: int, limit: int) -> tuple[EvidenceChunk, ...]:
+    """The first ``limit`` passages in rank order, keeping at most ``cap`` per source (0: no cap)."""
+    kept: list[EvidenceChunk] = []
+    per_source: dict[str, int] = {}
+    for item in ranked:
+        source = item.record.provenance.source_id
+        if cap and per_source.get(source, 0) >= cap:
+            continue
+        per_source[source] = per_source.get(source, 0) + 1
+        kept.append(item)
+        if len(kept) == limit:
+            break
+    return tuple(kept)

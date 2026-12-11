@@ -29,6 +29,7 @@ never talk to the user.
 | `catalog` | The site's models and the metrics they report |
 | `plan_search` | Past plans of every conversation: one SQLite `SELECT` over the table `plans`, one row per plan with its configuration, status, results and files (its columns are in the khai-cv tool rules) |
 | `plan_observations` | One observation of each plan you name (`plan_ids`, from `plan_search`): how it ran, what came of it and what it shows for the user's request, written by a model from the plan's `plan.json`, `report.json` and model card |
+| `knowledge_search`, `model_facts` | When the gateway has a knowledge base: reviewed findings from earlier runs (the `khai-findings` collection: which method or setting did best, on which dataset and under which conditions), how a method works, and a model's facts |
 
 ## Execution Contract
 
@@ -92,12 +93,21 @@ the best results"), follow **Past plans** below instead of these steps.
    matched plans mix kinds, say so and keep them apart. A number you work out from the rows (a
    count, a mean, a difference) is said to be computed. Say which plans had not ended, had no result
    or whose artifacts cannot be found, and when too few plans were found to compare.
+4. **[TOOL — `knowledge_search`] Add the reviewed findings.** When the question asks which method,
+   setting or model did best (or worked, or should be used) and you have `knowledge_search`, also
+   search the reviewed findings (`collections` `["khai-findings"]`, the question with the dataset it
+   names). Do this as well when `plan_search` found no plan or too few to compare: the findings are
+   what earlier runs measured, beyond this gateway's plans. Report them apart from the plans, as
+   reviewed findings, with their ids, numbers and conditions (dataset, rounds, settings); never mix
+   their numbers into the plans' comparison. When the search returns `found: false`, say there is no
+   reviewed finding either.
 
 ## Output
 
 For past plans: the answer first (for example which gap analysis method gave the best results, and
 by how much), then each plan it rests on (its id, when it ran, whether it was a full DEFT loop or a single
-workflow, the configuration that matters and its result), then the caveats (plans still running, without a result or without artifacts, few plans).
+workflow, the configuration that matters and its result), then the reviewed findings that apply (step 4: each one's id,
+numbers and conditions), then the caveats (plans still running, without a result or without artifacts, few plans).
 
 For a failure, a short report for Intake, in plain words, in this order:
 

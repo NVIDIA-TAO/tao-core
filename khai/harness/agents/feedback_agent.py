@@ -34,6 +34,7 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_instructions,
     khai_cv_tool_refs,
 )
+from khai.harness.agents.knowledge_tools import KNOWLEDGE_TOOL_RULES
 from khai.harness.agents.plan_observations import PLAN_OBSERVATIONS_TOOL
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
@@ -128,7 +129,10 @@ def feedback_task(arguments: Mapping[str, Any]) -> FeedbackTask:
 
 
 def feedback_agent_definition(
-    model: AgentModelConfig, limits: ExecutionLimits, retrieval: RetrievalPolicy | None = None
+    model: AgentModelConfig,
+    limits: ExecutionLimits,
+    retrieval: RetrievalPolicy | None = None,
+    knowledge_tools: tuple[ToolRef, ...] = (),
 ) -> AgentDefinition:
     """The Feedback agent: its rules, then the khai.cv tool rules and its agent instructions
     (``instructions/feedback.md``); the Feedback-role khai.cv tools and ``plan_observations``, which
@@ -136,11 +140,12 @@ def feedback_agent_definition(
     return AgentDefinition(
         ref=FEEDBACK_AGENT,
         task_name=FEEDBACK_TASK_NAME,
-        instructions=f"{FEEDBACK_AGENT_RULES}\n{khai_cv_instructions(FEEDBACK_ROLE)}",
+        instructions=f"{FEEDBACK_AGENT_RULES}\n{khai_cv_instructions(FEEDBACK_ROLE)}"
+        + (f"\n{KNOWLEDGE_TOOL_RULES}" if knowledge_tools else ""),
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=(*khai_cv_tool_refs(FEEDBACK_ROLE), PLAN_OBSERVATIONS_TOOL),
+        allowed_tools=(*khai_cv_tool_refs(FEEDBACK_ROLE), PLAN_OBSERVATIONS_TOOL, *knowledge_tools),
         input_schema=TASK_SCHEMA,
         retrieval=retrieval,
     )

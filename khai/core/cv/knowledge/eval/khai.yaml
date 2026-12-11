@@ -1,0 +1,767 @@
+# The shipped knowledge evaluation set: questions on KHAI's generated collections and the sources that answer
+# them (khai knowledge evaluate). An empty expected_sources marks a question the knowledge base must not answer.
+schema_version: 1
+questions:
+- id: q001
+  kind: method
+  question: How does the knn_embedding mining method pick pool samples, and what does top_k mean?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/mining/knn_embedding
+- id: q002
+  kind: method
+  question: What similarity threshold does kNN mining apply by default?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/mining/knn_embedding
+- id: q003
+  kind: method
+  question: Is there a cap on the number of samples kNN mining selects per round?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/mining/knn_embedding
+- id: q004
+  kind: method
+  question: What does hybrid_mining add over plain nearest-neighbour mining?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/mining/hybrid_mining
+- id: q005
+  kind: method
+  question: Which mining method uses positive and contrast pool pairs?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/mining/deterministic_v2
+- id: q006
+  kind: method
+  question: What does the deterministic_v2 gap analysis report?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/gap_analysis/deterministic_v2
+- id: q007
+  kind: method
+  question: What share of the lowest-AP queries does deterministic_v2 take as gaps?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/gap_analysis/deterministic_v2
+- id: q008
+  kind: method
+  question: How many ranked images does deterministic_v2 search for a confusion?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/gap_analysis/deterministic_v2
+- id: q009
+  kind: method
+  question: What does the task_metrics gap analysis use to find failures?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/gap_analysis/task_metrics
+- id: q010
+  kind: method
+  question: Which gap analysis method is the default?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/gap_analysis/task_metrics
+- id: q011
+  kind: method
+  question: Which gap analysis method verifies failures with a VLM?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/gap_analysis/astra_attribute
+- id: q012
+  kind: method
+  question: How many VLM calls can one astra_attribute analysis make?
+  collections:
+  - khai-methods
+  - khai-astra
+  expected_sources:
+  - khai:astra/settings/max_calls
+  - khai:methods/gap_analysis/astra_attribute
+  - khai:astra
+- id: q013
+  kind: method
+  question: What does min_confirm do in the Astra attribute gap analysis?
+  collections:
+  - khai-methods
+  - khai-astra
+  expected_sources:
+  - khai:astra/settings/min_confirm
+  - khai:methods/gap_analysis/astra_attribute
+  - khai:astra
+- id: q014
+  kind: method
+  question: What is the difference between the budget and topk selection of astra_attribute?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/gap_analysis/astra_attribute
+- id: q015
+  kind: method
+  question: What does guided_augment do?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/augment/guided_augment
+- id: q016
+  kind: method
+  question: How does auto-labelling with model pseudo labels decide which labels to keep?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/auto_labeling/model_pseudo_label
+- id: q017
+  kind: method
+  question: What does the copy_paste synthetic data method do?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/synthetic/copy_paste
+- id: q018
+  kind: method
+  question: How does the tensorrt compile method build an engine?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/compile/tensorrt
+- id: q019
+  kind: method
+  question: What does logit_kd distillation train the student on?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/distill/logit_kd
+- id: q020
+  kind: method
+  question: What is qkd quantization?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/quantize/qkd
+- id: q021
+  kind: method
+  question: What does post-training INT8 quantization need?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/quantize/ptq_int8
+- id: q022
+  kind: method
+  question: What does mixed precision quantization choose per layer?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/quantize/mixed_precision
+- id: q023
+  kind: method
+  question: What does ptq_fp16 do?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/quantize/ptq_fp16
+- id: q024
+  kind: method
+  question: How does the NAS catalog_variant method pick a student?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/nas/catalog_variant
+- id: q025
+  kind: method
+  question: What is weight_sharing in NAS?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/nas/weight_sharing
+- id: q026
+  kind: method
+  question: How is TensorRT latency measured?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/measure/trt_latency
+- id: q027
+  kind: method
+  question: How is a TensorRT engine's accuracy measured?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/measure/trt_accuracy
+- id: q028
+  kind: method
+  question: What does local_gpu measurement record?
+  collections:
+  - khai-methods
+  expected_sources:
+  - khai:methods/measure/local_gpu
+- id: q029
+  kind: astra
+  question: What is Astra in KHAI?
+  collections:
+  - khai-astra
+  expected_sources:
+  - khai:astra
+- id: q030
+  kind: astra
+  question: Which model does Astra use by default and at which endpoint?
+  collections:
+  - khai-astra
+  expected_sources:
+  - khai:astra
+- id: q031
+  kind: astra
+  question: Where does KHAI call Astra besides gap analysis?
+  collections:
+  - khai-astra
+  expected_sources:
+  - khai:astra
+- id: q032
+  kind: astra
+  question: What do the astra_enhanced and astra_direct NAS strategies do?
+  collections:
+  - khai-astra
+  expected_sources:
+  - khai:astra
+- id: q033
+  kind: astra
+  question: Can the Astra gap analysis run without calling the VLM?
+  collections:
+  - khai-astra
+  - khai-methods
+  expected_sources:
+  - khai:astra/settings/verify
+  - khai:astra
+  - khai:methods/gap_analysis/astra_attribute
+- id: q034
+  kind: astra
+  question: How many VLM calls run in parallel during Astra gap analysis?
+  collections:
+  - khai-astra
+  expected_sources:
+  - khai:astra/settings/workers
+  - khai:astra
+- id: q035
+  kind: astra
+  question: What image size is sent to the VLM?
+  collections:
+  - khai-astra
+  expected_sources:
+  - khai:astra/settings/image_side
+  - khai:astra
+- id: q036
+  kind: astra
+  question: How long is one VLM request allowed to take?
+  collections:
+  - khai-astra
+  expected_sources:
+  - khai:astra/settings/timeout_s
+  - khai:astra
+- id: q037
+  kind: format
+  question: What fields does a retrieval dataset row need?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities
+- id: q038
+  kind: format
+  question: Is a caption required for PAS training?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities/caption
+- id: q039
+  kind: format
+  question: What does a negative value in text_attr_values mean?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities/text_attr_values
+- id: q040
+  kind: format
+  question: How are image attribute values matched against a query?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities/image_attr_values
+- id: q041
+  kind: format
+  question: What are accessory ids and what is 0 used for?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities/text_accessory_ids
+  - khai:formats/retrieval.identities/image_accessory_ids
+- id: q042
+  kind: format
+  question: What does the dataset field change in PAS evaluation?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities/dataset
+- id: q043
+  kind: format
+  question: What does query_type group?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities/query_type
+- id: q044
+  kind: format
+  question: What values can the role field of a retrieval row take?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities/role
+- id: q045
+  kind: format
+  question: What is identity in a retrieval dataset?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities/identity
+- id: q046
+  kind: format
+  question: What does a detection dataset with COCO boxes need?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/detection.coco-boxes
+- id: q047
+  kind: format
+  question: Which fields does a grounding dataset row have?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/grounding.boxes
+- id: q048
+  kind: format
+  question: What is the instance segmentation dataset format?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/instance.coco-masks
+- id: q049
+  kind: format
+  question: What does a semantic segmentation row need?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/semantic.class-mask
+- id: q050
+  kind: format
+  question: What is the panoptic segmentation row format?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/panoptic.segments
+- id: q051
+  kind: format
+  question: What does a referring segmentation (mgd) row contain?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/mgd.referring
+- id: q052
+  kind: format
+  question: What do depth datasets provide per row?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/depth.raster
+- id: q053
+  kind: format
+  question: What is the stereo disparity dataset format?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/stereo.disparity
+- id: q054
+  kind: format
+  question: Where do the image files of a dataset role go?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/retrieval.identities
+- id: q055
+  kind: format
+  question: What is valid_mask in a depth dataset?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/depth.raster/valid_mask
+- id: q056
+  kind: format
+  question: What is the target field of a semantic segmentation row?
+  collections:
+  - khai-formats
+  expected_sources:
+  - khai:formats/semantic.class-mask/target
+- id: q057
+  kind: workflow
+  question: What are the steps of the DEFT mining loop?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/deft_mining
+- id: q058
+  kind: workflow
+  question: When does the DEFT loop stop?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/deft_mining
+- id: q059
+  kind: workflow
+  question: How many DEFT rounds can a plan run at most?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/deft_mining
+- id: q060
+  kind: workflow
+  question: Does each DEFT round train from the kept checkpoint or the starting weights?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/deft_mining
+- id: q061
+  kind: workflow
+  question: What does the full deft workflow add over deft_mining?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/deft
+  - khai:workflows/deft_mining
+- id: q062
+  kind: workflow
+  question: What does the hpo workflow do each round?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/hpo
+- id: q063
+  kind: workflow
+  question: What steps does the quantize workflow run?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/quantize
+- id: q064
+  kind: workflow
+  question: What does the compress workflow do?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/compress
+- id: q065
+  kind: workflow
+  question: What does the evaluate workflow run?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/evaluate
+- id: q066
+  kind: workflow
+  question: What does the train workflow run?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/train
+- id: q067
+  kind: workflow
+  question: Is a benchmark dataset required for the DEFT loop?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/deft_mining
+- id: q068
+  kind: model
+  question: What presets does siglip2-pas have and which is the default?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+  - khai:recipes/siglip2-pas/presets/lora
+- id: q069
+  kind: model
+  question: What does the LoRA preset of siglip2-pas train?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+  - khai:recipes/siglip2-pas/presets/lora
+- id: q070
+  kind: tradeoff
+  question: How does the LoRA preset compare with full fine-tuning on PAS?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+  - khai:recipes/siglip2-pas/presets/lora
+  - khai:recipes/siglip2-pas/presets/full_finetune
+- id: q071
+  kind: model
+  question: Which SigLIP2 variants can siglip2-pas use?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+- id: q072
+  kind: licence
+  question: What licence does siglip2-pas have, and can it be used commercially?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+- id: q073
+  kind: deploy
+  question: Can siglip2-pas run as an INT8 TensorRT engine?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+- id: q074
+  kind: deploy
+  question: Which TensorRT precisions does siglip2-pas support?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+- id: q075
+  kind: alternative
+  question: siglip2-pas misses the KPI with LoRA; what can I try next?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+- id: q076
+  kind: alternative
+  question: When should I try a higher resolution SigLIP2 variant?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+- id: q077
+  kind: tradeoff
+  question: Does image augmentation help PAS training in the DEFT loop?
+  collections:
+  - khai-recipes
+  - khai-findings
+  expected_sources:
+  - khai:recipes/siglip2-pas
+  - khai:findings/deft-pas-light-augmentation-and-gap-methods
+- id: q078
+  kind: model
+  question: Which gap analysis does siglip2-pas use by default?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas
+- id: q079
+  kind: error
+  question: What does the job_killed error mean?
+  collections:
+  - khai-errors
+  expected_sources:
+  - khai:errors/job_killed
+- id: q080
+  kind: error
+  question: What does licence_not_allowed mean?
+  collections:
+  - khai-errors
+  expected_sources:
+  - khai:errors/licence_not_allowed
+- id: q081
+  kind: error
+  question: What does dataset_outside_stores mean?
+  collections:
+  - khai-errors
+  expected_sources:
+  - khai:errors/dataset_outside_stores
+- id: q082
+  kind: error
+  question: What is a checksum_mismatch error?
+  collections:
+  - khai-errors
+  expected_sources:
+  - khai:errors/checksum_mismatch
+- id: q083
+  kind: error
+  question: What does deadline_passed mean for a Job?
+  collections:
+  - khai-errors
+  expected_sources:
+  - khai:errors/deadline_passed
+- id: q084
+  kind: error
+  question: What does model_source_missing mean?
+  collections:
+  - khai-errors
+  expected_sources:
+  - khai:errors/model_source_missing
+- id: q085
+  kind: finding
+  question: Which DEFT plan scored best on pas-v3.1-light?
+  collections:
+  - khai-findings
+  expected_sources:
+  - khai:findings/deft-pas-light-augmentation-and-gap-methods
+- id: q086
+  kind: finding
+  question: How long does an Astra gap analysis take compared with deterministic_v2?
+  collections:
+  - khai-findings
+  expected_sources:
+  - khai:findings/deft-pas-light-augmentation-and-gap-methods
+- id: q087
+  kind: finding
+  question: Is Astra plus kNN better than deterministic_v2?
+  collections:
+  - khai-findings
+  expected_sources:
+  - khai:findings/deft-pas-light-augmentation-and-gap-methods
+- id: q088
+  kind: finding
+  question: Does kNN mining use Astra's weak attribute groups?
+  collections:
+  - khai-findings
+  expected_sources:
+  - khai:findings/astra-knn-mining-queries
+- id: q089
+  kind: finding
+  question: How many VLM calls did Astra make per analysis on the full PAS set?
+  collections:
+  - khai-findings
+  expected_sources:
+  - khai:findings/astra-knn-mining-queries
+- id: q090
+  kind: finding
+  question: Why did the light PAS set still improve with Astra and kNN?
+  collections:
+  - khai-findings
+  expected_sources:
+  - khai:findings/astra-knn-mining-queries
+- id: q091
+  kind: unanswerable
+  question: What is the inference latency of YOLOv9 on a Jetson Nano?
+  collections: &id001
+  - khai-methods
+  - khai-astra
+  - khai-formats
+  - khai-workflows
+  - khai-recipes
+  - khai-errors
+  - khai-findings
+  expected_sources: []
+- id: q092
+  kind: unanswerable
+  question: How do I bake sourdough bread?
+  collections: *id001
+  expected_sources: []
+- id: q093
+  kind: unanswerable
+  question: What is the stock price of NVIDIA today?
+  collections: *id001
+  expected_sources: []
+- id: q094
+  kind: unanswerable
+  question: Which LLM won the latest chess championship?
+  collections: *id001
+  expected_sources: []
+- id: q095
+  kind: unanswerable
+  question: What is the accuracy of siglip2-pas on the COCO captions benchmark?
+  collections: *id001
+  expected_sources: []
+- id: q096
+  kind: unanswerable
+  question: How many GPUs does the Hubble telescope use?
+  collections: *id001
+  expected_sources: []
+- id: q097
+  kind: unanswerable
+  question: Who is the CEO of the company that makes KHAI's coffee machine?
+  collections: *id001
+  expected_sources: []
+- id: q098
+  kind: unanswerable
+  question: What is the weather in Ho Chi Minh City tomorrow?
+  collections: *id001
+  expected_sources: []
+- id: q099
+  kind: unanswerable
+  question: Which football club won the 1998 cup final?
+  collections: *id001
+  expected_sources: []
+- id: q100
+  kind: unanswerable
+  question: What is the boiling point of mercury?
+  collections: *id001
+  expected_sources: []
+- id: q101
+  kind: model
+  question: Which setting sets the training batch size of siglip2-pas, and what is its default?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas/config
+- id: q102
+  kind: model
+  question: How do I turn on image augmentation when training siglip2-pas?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas/config
+- id: q103
+  kind: model
+  question: Which configuration key sets the training precision of siglip2-pas, and which values does it accept?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas/config
+- id: q104
+  kind: model
+  question: Which setting changes the input image size of siglip2-pas?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas/config
+- id: q105
+  kind: workflow
+  question: What GPU budget does a plan get when the request gives none?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/request
+- id: q106
+  kind: workflow
+  question: Which plan request fields have no default and must come from the user?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/request
+- id: q107
+  kind: workflow
+  question: In a composed workflow intent, what does keep better mean?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/intent
+- id: q108
+  kind: model
+  question: What does the retrieval_map metric of siglip2-pas measure, and is higher better?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas

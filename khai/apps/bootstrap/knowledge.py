@@ -68,6 +68,10 @@ async def open_knowledge(
                 document_prefix=settings.document_prefix,
                 query_prefix=settings.query_prefix,
                 max_input_chars=settings.max_input_chars,
+                timeout_seconds=settings.timeout_seconds,
+                document_input_type=settings.document_input_type,
+                query_input_type=settings.query_input_type,
+                truncate=settings.truncate,
             ),
             telemetry=telemetry,
         )
@@ -77,9 +81,12 @@ async def open_knowledge(
             scope=scope,
             embedding_space=embedder.space,
             min_cosine_similarity=settings.min_cosine_similarity,
+            lexical_weight=settings.fusion_lexical_weight,
+            max_passages_per_source=settings.max_passages_per_source,
         ),
         embedder,
-        telemetry=telemetry,    )
+        telemetry=telemetry,
+    )
     return KnowledgeResources(store=store, embedder=embedder)
 
 
@@ -87,13 +94,18 @@ def agent_knowledge_policy(
     settings: KnowledgeSettings | None,
     catalog: RetrievalPolicy | None,
     task_field: str,
+    collections: tuple[str, ...] | None = None,
 ) -> RetrievalPolicy | None:
-    """Keep static catalog selection independent of question/intent document relevance."""
+    """Keep static catalog selection independent of question/intent document relevance. ``collections``:
+    the document collections this agent pre-retrieves from (default: all configured; empty: none)."""
     if settings is None:
+        return catalog
+    selected = settings.collections if collections is None else collections
+    if not selected:
         return catalog
     documents = KnowledgeRetrieval(
         query=RetrievalQuery(task_field=task_field),
-        collections=settings.collections,
+        collections=selected,
         snapshots=settings.snapshots,
         limit=settings.limit,
         failure_mode=RetrievalFailureMode(settings.failure_mode),

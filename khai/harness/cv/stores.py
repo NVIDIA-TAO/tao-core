@@ -59,11 +59,13 @@ STORES_SCHEMA = _closed(
 
 @dataclass(frozen=True)
 class Stores:
-    """The site's stores: the data and models roots (local folders) and the sources' configuration."""
+    """The site's stores: the data and models roots (local folders), the sources' configuration and ``base``,
+    the folder relative paths in the site file and in a request are resolved against (the site file's)."""
 
     data: Path
     models: Path
     sources: Mapping[str, Any] = field(default_factory=dict)
+    base: Path | None = None
 
     @classmethod
     def load(cls, raw: Mapping[str, Any], base: Path) -> "Stores":
@@ -92,7 +94,7 @@ class Stores:
                     f" stores.sources.{source} from the site file.",
                     {"setting": f"stores.sources.{source}.{setting}", "variable": named},
                 )
-        return cls(roots["data"], roots["models"], sources)
+        return cls(roots["data"], roots["models"], sources, base.resolve())
 
     def absolute_links(self, location: str) -> list[str]:
         """The symlinks within ``LINK_DEPTH`` levels of a dataset folder that have an absolute target
@@ -111,6 +113,14 @@ class Stores:
                             children.append(Path(entry.path))
             level = children
         return sorted(found)
+
+    def located(self, location: str) -> str:
+        """``location`` as an absolute path when it is a relative one (no scheme), resolved against ``base``
+        like the store roots, so ``data/pas`` names the same folder in a request as in the site file;
+        anything else as it is."""
+        if self.base is None or "://" in location or Path(location).is_absolute():
+            return location
+        return str((self.base / location).resolve())
 
     def holds_dataset(self, location: str) -> bool:
         """Whether a dataset location (a path or ``file://`` URI) sits under the data store."""

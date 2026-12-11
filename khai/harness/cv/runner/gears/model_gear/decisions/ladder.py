@@ -22,13 +22,13 @@ quantized further only when a limit is missed) or QKD.
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from khai.core.cv import kpi as M
 from khai.core.cv.kpi import SYSTEM_TASK
 from khai.core.cv.schema.decisions import NextFitActionDecision, StudentPrecisionDecision
-from khai.core.cv.vocab import ErrorCode, FitAction
+from khai.core.cv.vocab import ErrorCode, FitAction, Runtime
 from khai.harness.cv.errors import fail
 
 RUNGS = (FitAction.FP16, FitAction.INT8, FitAction.MIXED_PRECISION, FitAction.QKD)  # cheapest first
@@ -42,6 +42,9 @@ class Ladder:
 
     kpi: Mapping[str, Any]
     allowed: Sequence[FitAction] = tuple(FitAction)
+    # rungs the knowledge registry records as unsupported for the model, with the fact id
+    # (``ladder_evidence``)
+    unsupported: Mapping[FitAction, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -67,9 +70,14 @@ def _after(ladder, action):
     ``student`` / ``stop``.
     """
     start = 0 if action is None else RUNGS.index(action) + 1
+    skipped = []
     for rung in RUNGS[start:]:
+        if rung in ladder.unsupported:
+            skipped.append(f"{rung.value} skipped: unsupported (knowledge {ladder.unsupported[rung]})")
+            continue
         if rung in ladder.allowed:
-            return Advice(rung, f"the next allowed rung after {action.value if action else 'none'}")
+            note = f"; {'; '.join(skipped)}" if skipped else ""
+            return Advice(rung, f"the next allowed rung after {action.value if action else 'none'}{note}")
     if FitAction.STUDENT in ladder.allowed:
         return Advice(FitAction.STUDENT, "no allowed rung left")
     return Advice(FitAction.STOP, "no allowed rung left and the plan allows no student")
@@ -104,6 +112,13 @@ def bound(history: Sequence[Mapping[str, Any]], ladder: Ladder, answer: Mapping[
         RUNGS.index(FitAction(rung["action"])) for rung in history if FitAction(rung["action"]) in RUNGS
     ]
     later = action not in RUNGS or not measured or RUNGS.index(action) > max(measured)
+    if action in ladder.unsupported:
+        fail(
+            ErrorCode.INVALID_ARGUMENTS,
+            f"next_fit_action answer {action.value} is unsupported for this model "
+            f"(knowledge {ladder.unsupported[action]})",
+            remediation="Answer stop or a later supported action",
+        )
     if action != FitAction.STOP and (action not in ladder.allowed or not later):
         fail(
             ErrorCode.INVALID_ARGUMENTS,
@@ -115,6 +130,35 @@ def bound(history: Sequence[Mapping[str, Any]], ladder: Ladder, answer: Mapping[
     return Advice(action, answer.get("rationale") or "answered")
 
 
+# fit rungs a deploy_support fact can rule out: the precision it names
+PRECISION_RUNGS = {"int8": FitAction.INT8, "fp16": FitAction.FP16}
+
+
+def ladder_evidence(registry: Any, model: str) -> dict[FitAction, str]:
+    """The rungs the knowledge ``registry`` records as unsupported for ``model`` (TensorRT), by fact id. Only
+    reviewed facts count: entries converted from the skill bank (``source.kind: tao_skill_bank``) never skip
+    a rung."""
+    from khai.core.cv.knowledge import FactKind
+
+    found, supported = {}, set()
+    for fact in registry.facts(FactKind.DEPLOY_SUPPORT, model=model):
+        entry = fact.entry
+        rung = PRECISION_RUNGS.get(entry["precision"])
+        converted = entry["source"]["kind"] == "tao_skill_bank"
+        if rung is None or entry["runtime"] != Runtime.TENSORRT or converted:
+            continue
+        if entry["supported"]:
+            supported.add((rung, fact.layer))
+        else:
+            found[rung] = (fact.id, fact.layer)
+    # a site's word wins over the shipped one: a site fact that the precision works clears a shipped "no"
+    return {
+        rung: fact_id
+        for rung, (fact_id, layer) in found.items()
+        if not (layer == "core" and (rung, "site") in supported)
+    }
+
+
 def first_rung(answer: Mapping[str, Any], ladder: Ladder) -> Advice:
     """Where a distilled student starts the ladder, from its ``student_precision`` answer
     (``StudentPrecisionDecision``; the coded default is the workflow's ``qkd`` setting): QKD, or FP16
@@ -122,6 +166,8 @@ def first_rung(answer: Mapping[str, Any], ladder: Ladder) -> Advice:
     """
     StudentPrecisionDecision.check(answer, "student_precision answer")
     wanted = FitAction.QKD if answer["qkd"] else FitAction.FP16
+    if wanted in ladder.unsupported:  # start at the next rung the model supports
+        return _after(ladder, wanted)
     if wanted not in ladder.allowed:
         fail(
             ErrorCode.INVALID_ARGUMENTS,

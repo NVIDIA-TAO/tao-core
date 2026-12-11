@@ -384,3 +384,100 @@ def test_embedding_telemetry_preserves_failure_and_never_records_content():
     assert events[1].outcome == "error" and events[1].attributes["purpose"] == "query"
     assert "vector_count" not in events[1].measurements
     assert "PRIVATE_" not in json.dumps([event.to_dict() for event in events])
+
+
+@pytest.mark.parametrize(
+    "purpose,expected", [(EmbeddingPurpose.DOCUMENT, "passage"), (EmbeddingPurpose.QUERY, "query")]
+)
+def test_asymmetric_endpoint_sends_the_input_type_of_each_purpose_and_truncate(purpose, expected):
+    seen = []
+
+    async def scenario():
+        def handle(req):
+            seen.append(json.loads(req.content))
+            return httpx.Response(200, json={"model": "mini", "data": [{"index": 0, "embedding": [1, 0]}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            provider = EndpointEmbeddingProvider(
+                endpoint(document_input_type="passage", query_input_type="query", truncate="NONE"), client
+            )
+            await provider.embed(request(provider, texts=("text",), purpose=purpose))
+
+    asyncio.run(scenario())
+    assert seen == [
+        {
+            "model": "mini",
+            "input": ["text"],
+            "encoding_format": "float",
+            "input_type": expected,
+            "truncate": "NONE",
+        }
+    ]
+
+
+def test_symmetric_endpoint_sends_no_input_type():
+    seen = []
+
+    async def scenario():
+        def handle(req):
+            seen.append(json.loads(req.content))
+            return httpx.Response(200, json={"model": "mini", "data": [{"index": 0, "embedding": [1, 0]}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            provider = EndpointEmbeddingProvider(endpoint(), client)
+            await provider.embed(request(provider, texts=("text",)))
+
+    asyncio.run(scenario())
+    assert "input_type" not in seen[0] and "truncate" not in seen[0]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"document_input_type": "passage", "query_input_type": "query"}, {"truncate": "END"}],
+)
+def test_input_type_and_truncate_are_part_of_the_embedding_space(changes):
+    assert EndpointEmbeddingProvider(endpoint()).space != EndpointEmbeddingProvider(endpoint(**changes)).space
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"document_input_type": "passage"},  # both purposes or neither
+        {"query_input_type": "query"},
+        {"document_input_type": " ", "query_input_type": "query"},
+        {"document_input_type": "passage", "query_input_type": 3},
+        {"truncate": "MIDDLE"},
+    ],
+)
+def test_invalid_input_type_or_truncate_is_rejected(changes):
+    with pytest.raises(ValidationError):
+        endpoint(**changes)
+
+
+def test_local_query_over_the_token_limit_is_cut_not_refused():
+    calls = []
+
+    def encode(texts, **kwargs):
+        calls.append(texts)
+        return [[1.0, 0.0] for _ in texts]
+
+    def tokenizer(text, truncation=False, max_length=None, return_offsets_mapping=False, **_):
+        ids = list(text)[: max_length - 2] if truncation else list(text)
+        encoded = {"input_ids": ids + [0, 0]}
+        if return_offsets_mapping:
+            encoded["offset_mapping"] = [(i, i + 1) for i in range(len(ids))] + [(0, 0), (0, 0)]
+        return encoded
+
+    space = EmbeddingSpace(
+        provider="test", model="mini", revision="r", dimensions=2, configuration_sha256="a" * 64
+    )
+    provider = LocalCPUEmbeddingProvider(
+        LocalCPUEmbeddingConfig(model_directory=Path("/unused"), query_prefix="q:", max_input_tokens=6),
+        SimpleNamespace(tokenizer=tokenizer, encode=encode),
+        space,
+    )
+    queries = request(provider, texts=("ab", "a long question"), purpose=EmbeddingPurpose.QUERY)
+    asyncio.run(provider.embed(queries))
+    assert calls == [["q:ab", "q:a "]]  # 4 characters plus the 2 special tokens fill the 6-token limit
+    with pytest.raises(CapabilityError):  # documents are still never cut
+        asyncio.run(provider.embed(request(provider, texts=("a long passage",))))

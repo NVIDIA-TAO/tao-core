@@ -14,22 +14,24 @@ python -m pip install -e '.[apps,rag-local,test]'       # CPU model plus embedde
 # Add .[rag-pdf] for text PDF extraction, .[rag-storage] for S3 source acquisition.
 ```
 
-The default embedder is `sentence-transformers/all-MiniLM-L6-v2` on **CPU**. Provision
-its model/tokenizer files into `/opt/khai/models/all-MiniLM-L6-v2`, or set an explicit
-directory. Provisioning is a separate operation: startup never downloads a model and
-never falls back to an endpoint. A reproducible example model revision is
-`1110a243fdf4706b3f48f1d95db1a4f5529b4d41`; record the revision used in deployment.
-The provider fingerprints the actual local model files, so changing them requires a
-new knowledge snapshot. Custom local Sentence Transformers models are supported
-through the explicit model name/directory, token limit and input prefixes.
+The default embedder is `ibm-granite/granite-embedding-english-r2` (Apache-2.0, trained without MS-MARCO
+or other non-commercial data) on **CPU**, loaded in float32 whatever dtype its config names. The OpenShell and
+Docker images bundle it at `/opt/khai/models/granite-embedding-english-r2`; onboarding downloads it into a host
+gateway's working folder (`knowledge/models/`). Startup never downloads a model and never falls back to an
+endpoint. The pinned revision is `47ea694b257b703fee9253d75c2b1f2985180498`, the one the shipped
+[knowledge pack](cv-knowledge.md#the-shipped-knowledge-pack) was built with. The provider fingerprints the
+actual local model files, so changing them requires a new knowledge snapshot. Custom local Sentence
+Transformers models are supported through the explicit model name/directory, token limit and input prefixes
+(`all-MiniLM-L6-v2` needs `KHAI_RAG_MAX_INPUT_TOKENS=256`).
 
-Minimal `.env` configuration:
+Onboarding writes the knowledge base's settings; by hand, a host gateway needs:
 
 ```dotenv
 KHAI_RAG_ENABLED=true
-KHAI_RAG_COLLECTIONS=cv-docs
-KHAI_RAG_DATABASE_PATH=/var/lib/khai/knowledge.db
-KHAI_RAG_MODEL_DIRECTORY=/opt/khai/models/all-MiniLM-L6-v2
+KHAI_RAG_COLLECTIONS=khai-methods,khai-astra,khai-formats,khai-workflows,khai-recipes,khai-findings,khai-errors,tao-models,tao-deploy,tao-data
+KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY=0.8,tao-*=0.84
+KHAI_RAG_DATABASE_PATH=/srv/khai/knowledge/knowledge.db
+KHAI_RAG_MODEL_DIRECTORY=/srv/khai/knowledge/models/granite-embedding-english-r2
 ```
 
 The database path is absolute and must be separate from the conversation database.
@@ -44,13 +46,19 @@ egress in the deployment before enabling RAG.
 | `KHAI_RAG_SNAPSHOTS` | Optional exact snapshot pins. Unset means each collection's current published snapshot. Missing/retired pins fail explicitly. |
 | `KHAI_RAG_EMBEDDING_BACKEND` | `local` (default) or `endpoint`. |
 | `KHAI_RAG_EMBEDDING_MODEL` | Local model identity; explicit model name is required for endpoint mode. |
-| `KHAI_RAG_MAX_INPUT_TOKENS` | Local model/chunk input bound, default 256. Oversized chunks are split; queries are not silently truncated. |
+| `KHAI_RAG_MAX_INPUT_TOKENS` | Local model/chunk input bound, default 512. Oversized chunks are split. A longer query is cut to this many tokens for the vector search, as the model itself would, and the keyword search uses its first 128 distinct terms. |
 | `KHAI_RAG_DOCUMENT_PREFIX`, `KHAI_RAG_QUERY_PREFIX` | Explicit model-specific prefixes; empty by default. Included in embedding identity. |
 | `KHAI_RAG_LIMIT` | Document evidence limit, default 5. Combined catalog/document retrieval is bounded. |
 | `KHAI_RAG_TIMEOUT_SECONDS` | Retrieval timeout, default 15 seconds. |
 | `KHAI_RAG_MAX_CONTENT_CHARS` | Document evidence character allowance, default 20,000; additive to the catalog allowance. This is not a model tokenizer. |
+| `KHAI_RAG_RETRIEVAL_MODE` | `hybrid` (default): the vector and keyword rankings fused, each record scoring 1/(60 + its vector rank) + w/(60 + its keyword rank); `dense`: the vector ranking alone, no keyword search. |
+| `KHAI_RAG_LEXICAL_WEIGHT` | w above, 0 to 1, default 0.1. With Granite R2 on BEIR SciFact, nDCG@10 was 0.767 at 0.1, 0.758 vector-only and 0.729 at 1 (equal-weight RRF); a weak model such as `all-MiniLM-L6-v2` gains from 1 (0.688 against 0.645 vector-only). |
+| `KHAI_RAG_MAX_PASSAGES_PER_SOURCE` | Passages one source (card) may hold in a result, default 2; 0: no cap. A long card, such as a model's configuration, then cannot fill the result and push out the other cards a question needs. |
+| `KHAI_RAG_PACK_DIRECTORY` | The knowledge pack the gateway installs when it starts; default the one shipped in `apps/knowledge_pack`, empty for none. |
 | `KHAI_RAG_MIN_COSINE_SIMILARITY` | Vector candidate floor, default 0.0. Calibrate per model/corpus; a cosine score is not answer confidence. Keyword matches may independently qualify. |
 | `KHAI_RAG_FAILURE_MODE` | `required` by default; explicit `omit_unavailable` allows configured availability failures to omit document evidence. Invalid evidence still fails. |
+| `KHAI_RAG_INTAKE_COLLECTIONS` | Collections Intake pre-retrieves from. Default: the configured ones except the CV knowledge collections (`khai-*`, `tao-*`), which the CV agent, plan supervisor and Feedback search with their tools. |
+| `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` | `knowledge_search`'s cosine floor: below it the tool answers not found (and records an update request). A floor, then optional `<collection pattern>=<floor>` items, first match wins (`0.8,tao-*=0.85`); a pattern that names no configured collection is refused. Unset: no floor. Calibrate with `khai knowledge evaluate --min-similarity`. |
 
 For an OpenAI-compatible `/embeddings` endpoint, also set
 `KHAI_RAG_EMBEDDING_BASE_URL`, `KHAI_RAG_EMBEDDING_REVISION` and
@@ -59,6 +67,11 @@ variable named by `KHAI_RAG_EMBEDDING_API_KEY_ENV_VAR`; put no key value in comm
 source files. `KHAI_RAG_EMBEDDING_ALLOW_HTTP=true` explicitly opts into unencrypted
 trusted-network HTTP. `KHAI_RAG_MAX_INPUT_CHARS` bounds endpoint input (default 8192).
 The deployment revision must change when the endpoint's embedding model changes.
+Asymmetric embedding models (NVIDIA NeMo Retriever, e.g. on NVIDIA inference) need the purpose of each
+input: set `KHAI_RAG_EMBEDDING_DOCUMENT_INPUT_TYPE=passage` and `KHAI_RAG_EMBEDDING_QUERY_INPUT_TYPE=query`
+(both or neither), and optionally `KHAI_RAG_EMBEDDING_TRUNCATE` (`NONE`, `START` or `END`). They are sent as
+`input_type` and `truncate`, are part of the embedding identity (a change needs a new snapshot), and the
+endpoint call uses `KHAI_RAG_TIMEOUT_SECONDS`.
 
 ## Build, publish and inspect
 
@@ -93,9 +106,16 @@ chunking or embedding models, build a **new snapshot** and publish it explicitly
 
 `retire` uses the same snapshot/operation/generation arguments. It removes that
 snapshot from future retrieval; it does not delete existing conversation evidence
-or choose an older snapshot as a replacement. Exact pins are never silently
+or choose an older snapshot as a replacement. `rollback` (same arguments) makes an
+earlier, still published snapshot current again: the rollback after a bad publish. Exact pins are never silently
 redirected. Query output intentionally contains retrieved evidence, source versions
 and citation locations; ordinary telemetry contains only metadata.
+
+Markdown sources may start with YAML front-matter (`task`, `model`, `stage`, `source_url`,
+`source_revision`, `fetched_at`, `verified_at`, `title`, `licence`): the first three become the
+records' exact filters, the next three their provenance; the block is not indexed. HTML pages
+(`.html`, `.htm`) are read as text with their headings. The CV knowledge base built on these is described in
+[CV knowledge](cv-knowledge.md).
 
 ## Read source objects through Storage Controller
 

@@ -102,6 +102,15 @@ class CollectionManager:
         ):
             return await self._transition(key, operation_id, expected_generation, "retire")
 
+    async def restore(
+        self, key: SnapshotKey, *, operation_id: str, expected_generation: int
+    ) -> CollectionReceipt:
+        """Point the head back at an earlier, still published snapshot (a rollback); its records are kept."""
+        with observe(
+            self._store.telemetry, "knowledge.restore", component="collection_manager", category="rag"
+        ):
+            return await self._transition(key, operation_id, expected_generation, "restore")
+
     async def _transition(
         self, key: SnapshotKey, operation_id: str, expected_generation: int, action: str
     ) -> CollectionReceipt:
@@ -132,6 +141,20 @@ class CollectionManager:
                 )
             if action == "publish":
                 state = self._published(connection, state)
+                current = key.snapshot
+            elif action == "restore":
+                if state.status is not SnapshotStatus.PUBLISHED:
+                    raise ConflictError(
+                        "knowledge_snapshot_not_published", "Only a published snapshot can be restored"
+                    )
+                if head.current_snapshot == key.snapshot:
+                    raise ConflictError(
+                        "knowledge_snapshot_current", "The snapshot is already the current one"
+                    )
+                if state.spec.embedding_space != self._store.config.embedding_space:
+                    raise CapabilityError(
+                        "embedding_space_mismatch", "The snapshot uses another embedding space"
+                    )
                 current = key.snapshot
             else:
                 if state.status is not SnapshotStatus.PUBLISHED:
