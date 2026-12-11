@@ -328,6 +328,41 @@ def test_active_tool_exchanges_compact_without_losing_original_results_or_correl
     assert result.checkpoint.exchange_summary.invocation_id == "private-cv"
 
 
+def test_after_compaction_the_request_carries_only_the_two_newest_skill_reads():
+    def skill_read(call_id, name):
+        return (
+            Message(
+                role=Role.ASSISTANT,
+                content="Load",
+                tool_calls=(ToolCall(call_id=call_id, name="skill_load", arguments={"name": name}),),
+            ),
+            Message.from_tool_result(
+                ToolResult(call_id=call_id, output={"skill": name, "instructions": f"{name} " + "y" * 3000})
+            ),
+        )
+
+    messages = (*skill_read("s-a", "alpha"), *skill_read("s-b", "beta"), *skill_read("s-c", "gamma"))
+    context = ContextInput(
+        definition=definition(gateway=False),
+        task={"intent": "continue"},
+        exchange=(*messages, *exchange(count=3)),
+        session=SESSION,
+        invocation_id="private-a",
+    )
+
+    compacted, _, _, instance = asyncio.run(collect_compaction(context))
+    request = instance.build(compacted)
+
+    assert compacted.exchange_summary is not None
+    assert compacted.exchange == context.exchange
+    summary_at = next(i for i, m in enumerate(request.messages) if '"context_summary"' in m.content)
+    after = request.messages[summary_at + 1 :]
+    assert [m.tool_calls[0].call_id for m in after if m.tool_calls] == ["s-b", "s-c", "old-call-2"]
+    assert [m.tool_result.call_id for m in after if m.tool_result is not None] == ["s-b", "s-c", "old-call-2"]
+    assert after[1] == messages[3] and after[3] == messages[5]  # whole skill reads
+    assert not any("alpha " in m.content or m.tool_result and m.tool_result.call_id == "s-a" for m in after)
+
+
 def test_summary_cannot_be_replayed_into_another_invocation_or_scope():
     context = ContextInput(
         definition=definition(gateway=False),

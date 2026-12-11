@@ -22,17 +22,16 @@ mining rounds, NAS candidates) will be added here as the gears ask for them.
 Each run starts from its instructions, the Skills index and the task only. The procedures it needs
 only sometimes are skills it loads with ``skill_load`` (``khai/skills/``): ``plan-command`` for a
 plan command, ``next-teacher`` to propose the next teacher and ``run-report`` for the final
-report. Each request carries its newest ``KEEP_TOOL_RESULTS`` tool results whole; older ones are
-cleared (``khai.harness.context.tool_results``).
+report. Like every agent's, its requests carry only the newest tool results whole
+(``khai.harness.context.tool_results``).
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
-from khai.core.errors import ValidationError
 from khai.core.interfaces.llm import LLMPort
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
@@ -47,13 +46,13 @@ from khai.harness.agents.task_agent import AgentRun, TaskAgent
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.skills import Skills
 from khai.harness.tools.registry import ToolContext
+from khai.harness.tools.sandbox import SANDBOX_SKILL, SANDBOX_TOOL_REFS
 
 PLAN_SUPERVISOR = AgentRef(name="khai-plan-supervisor", version=__version__)
 SUPERVISE_TASK_NAME = "plan_supervision"
 DECIDE = "decide"
 COMMAND = "command"
 COMMAND_FIELDS = ("command_id", "kind", "text")
-KEEP_TOOL_RESULTS = 5
 SKILLS = ("plan-command", "next-teacher", "run-report")  # the skills its instructions name
 
 PLAN_SUPERVISOR_RULES = """\
@@ -119,28 +118,24 @@ class SuperviseTask:
 
 
 def plan_supervisor_definition(
-    model: AgentModelConfig, limits: ExecutionLimits, skills: Skills
+    model: AgentModelConfig, limits: ExecutionLimits, skills: Skills, *, sandbox: bool = False
 ) -> AgentDefinition:
     """The plan supervisor: its rules, then the khai.cv tool rules, its agent instructions
-    (``instructions/plan-supervisor.md``) and the Skills index; the supervisor-role khai.cv tools
-    and ``skill_load``. Each request keeps its newest ``KEEP_TOOL_RESULTS`` tool results whole.
-    ``skills`` must hold every skill the instructions name (``SKILLS``)."""
-    missing = [name for name in SKILLS if name not in skills.skills]
-    if missing:
-        raise ValidationError(
-            "invalid_skill", "The plan supervisor's skills are missing", {"skills": missing}
-        )
+    (``instructions/plan-supervisor.md``) and the index of its ``SKILLS``; the supervisor-role
+    khai.cv tools and ``skill_load``. ``skills`` must hold every one of ``SKILLS``. With
+    ``sandbox`` (the gateway has a code sandbox), also ``exec_bash``, ``exec_python`` and the
+    ``run-code`` skill."""
     definition = AgentDefinition(
         ref=PLAN_SUPERVISOR,
         task_name=SUPERVISE_TASK_NAME,
         instructions=f"{PLAN_SUPERVISOR_RULES}\n{khai_cv_instructions(PLAN_SUPERVISOR_ROLE)}",
         instruction_role=Role.SYSTEM,
         model=model,
-        limits=replace(limits, keep_tool_results=KEEP_TOOL_RESULTS),
-        allowed_tools=khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE),
+        limits=limits,
+        allowed_tools=(*khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE), *(SANDBOX_TOOL_REFS if sandbox else ())),
         input_schema=TASK_SCHEMA,
     )
-    return skills.add_to(definition)
+    return skills.add_to(definition, (*SKILLS, SANDBOX_SKILL) if sandbox else SKILLS)
 
 
 class PlanSupervisor:

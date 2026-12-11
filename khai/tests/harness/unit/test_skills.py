@@ -15,7 +15,7 @@ from khai.core.contracts.tools import ToolCall, ToolFailureKind
 from khai.core.errors import ValidationError
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.instructions import agent_instructions
-from khai.harness.agents.plan_supervisor import KEEP_TOOL_RESULTS, SKILLS, plan_supervisor_definition
+from khai.harness.agents.plan_supervisor import SKILLS, plan_supervisor_definition
 from khai.harness.skills import (
     MAX_FILE_BYTES,
     SKILL_LOAD,
@@ -81,15 +81,17 @@ def test_loads_each_skill_with_its_index_entry_instructions_and_files(tmp_path):
     assert len(skills.digest) == 64
 
 
-def test_the_index_lists_names_and_descriptions_but_no_instructions(tmp_path):
+def test_the_index_lists_the_named_skills_names_and_descriptions_but_no_instructions(tmp_path):
     write_skill(tmp_path, "mining", "Use it to mine.", "SECRET PROCEDURE")
+    write_skill(tmp_path, "export", "Use it to export.")
     skills = load_skills(tmp_path)
 
-    index = skills.index()
+    index = skills.index(["mining"])
 
     assert "- `mining`: Use it to mine." in index
     assert "skill_load" in index
     assert "SECRET PROCEDURE" not in index
+    assert "export" not in index
 
 
 def test_add_to_appends_the_index_and_the_skill_load_tool(tmp_path):
@@ -103,11 +105,15 @@ def test_add_to_appends_the_index_and_the_skill_load_tool(tmp_path):
         limits=LIMITS,
     )
 
-    added = skills.add_to(definition)
+    added = skills.add_to(definition, ["mining"])
 
-    assert added.instructions == "Supervise.\n\n" + skills.index()
+    assert added.instructions == "Supervise.\n\n" + skills.index(["mining"])
     assert added.allowed_tools == (SKILL_LOAD_REF,)
     assert "SECRET PROCEDURE" not in added.instructions
+    with pytest.raises(ValidationError) as error:
+        skills.add_to(definition, ["mining", "export"])
+    assert error.value.code == "invalid_skill"
+    assert list(error.value.detail["skills"]) == ["export"]
 
 
 def test_skill_load_returns_the_instructions_and_file_names_or_one_file(tmp_path):
@@ -225,14 +231,14 @@ def test_the_shipped_skills_load_and_the_supervisor_names_only_shipped_skills():
         assert f"`{name}` skill" in instructions
 
 
-def test_the_plan_supervisor_sees_the_index_and_keeps_five_tool_results():
+def test_the_plan_supervisor_sees_its_skills_index_and_keeps_five_tool_results():
     skills = load_skills()
 
     definition = plan_supervisor_definition(MODEL, LIMITS, skills)
 
-    assert definition.limits.keep_tool_results == KEEP_TOOL_RESULTS == 5
+    assert definition.limits.keep_tool_results == 5  # every agent's default
     assert definition.allowed_tools[-1] == SKILL_LOAD_REF
-    assert definition.instructions.endswith(skills.index())
+    assert definition.instructions.endswith(skills.index(SKILLS))
     for skill in skills.skills.values():
         assert skill.instructions not in definition.instructions
 

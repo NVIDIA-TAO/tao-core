@@ -64,7 +64,9 @@ agent = replace(agent, compaction=CompactionPolicy(
 3. Above `trigger_ratio`, it summarizes complete older public exchanges first,
    then complete older private tool exchanges. It retains at least
    `keep_recent_exchanges` in each source. With compaction enabled the legacy
-   `history_messages` window does not silently discard unsummarized history.
+   `history_messages` window does not silently discard unsummarized history. After a private
+   exchange summary, the request still carries the run's two newest skill reads whole, even when
+   the summary covers them ([skills](skills.md#the-tool-result-window)).
 4. Each summary request is itself counted and bounded. Large histories are processed
    in complete-exchange batches with the previous summary, at most
    `max_summary_calls` across the whole invocation. The goal is `target_ratio`;

@@ -18,10 +18,14 @@ import pytest
 from apps_support import make_config
 from khai.harness.agents.agent_tasks import AgentTask, AnsweredBy, DefaultAnswers
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.cv_agent import CV_AGENT
+from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
+from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR
 
 from khai.harness.context.retrieval import RetrievalPorts
 from khai.harness.tools.registry import ToolContext
 
+from khai.apps.bootstrap import factory
 from khai.apps.bootstrap.factory import _Agents, _AgentSettings, _build_agents, _log_paths, _plan_runtime
 from khai.apps.config.cv import BUILTIN_CV_CONFIG, PlanRuntimeSettings
 from khai.apps.config.llm import DeftModelSettings, LLMSettings
@@ -114,6 +118,41 @@ def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path,
     chat_only = _build_agents(replace(settings, llm=replace(llm, deft=None)), RetrievalPorts())
     assert chat_only.intake is not None
     assert chat_only.supervisor is None and chat_only.gear is None
+
+
+def test_with_a_sandbox_the_cv_agent_and_the_plan_supervisor_can_run_scripts(tmp_path, monkeypatch):
+    built = {}  # each agent's definition, as the factory builds it
+
+    def record(cls):
+        class Recording(cls):
+            def __init__(self, definition, llm, builder):
+                built[definition.ref] = definition
+                super().__init__(definition, llm, builder)
+
+        return Recording
+
+    monkeypatch.setattr(factory, "SubAgent", record(factory.SubAgent))
+    monkeypatch.setattr(factory, "PlanSupervisor", record(factory.PlanSupervisor))
+    llm = LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        deft=DeftModelSettings(model="vision", base_url="https://deft.example/v1"),
+    )
+    settings = _AgentSettings(
+        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+    )
+
+    def tools(agent):
+        return {ref.name for ref in built[agent].allowed_tools}
+
+    _build_agents(settings, RetrievalPorts())
+    assert not {"exec_bash", "exec_python"} & (tools(CV_AGENT) | tools(PLAN_SUPERVISOR))
+    assert "`run-code`" not in built[CV_AGENT].instructions + built[PLAN_SUPERVISOR].instructions
+
+    _build_agents(replace(settings, sandbox=SimpleNamespace()), RetrievalPorts())
+    for agent in (CV_AGENT, PLAN_SUPERVISOR):
+        assert {"exec_bash", "exec_python", "skill_load"} <= tools(agent)
+        assert "- `run-code`:" in built[agent].instructions
+    assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)
 
 
 class GatewayPathsTests(unittest.TestCase):

@@ -41,6 +41,7 @@ Paths are relative to `khai/core/`. The agent-facing and compute contracts marke
 | `interfaces/embeddings.py` | EmbeddingPort: async configured document/query embedding; no model download, inference or provider client in core. |
 | `interfaces/knowledge_collections.py` | KnowledgeCollectionPort: staged builds, atomic publication and retirement using expected generations and idempotent receipts. |
 | `interfaces/evidence.py` | EvidenceStore: preserve final outcomes and provenance; contract to be finalized. |
+| `interfaces/sandbox.py` | `CodeSandbox`: `run(owner, interpreter, script, timeout_seconds)` runs an agent's script (`INTERPRETERS`: bash, python) in the owner's sandbox and returns its exit code, `stopped`, the start and end of stdout and stderr and `truncated`; `close`. Implemented by khai.integrations `OpenShellSandbox`. |
 | `interfaces/credentials.py` | CredentialResolver: resolve references at the use boundary without logging secrets. |
 | `interfaces/telemetry.py` | TelemetrySink: emit diagnostics; never substitute for durable execution state. ModelUsageReader: a collector that totals the `llm.call` events tagged with one plan (the run record's planning-model cost). |
 | `llm/diagnostics.py` | Allowlisted provider error codes, types and parameter names; sanitized fallback reasons without messages, bodies, credentials or arbitrary provider strings. |

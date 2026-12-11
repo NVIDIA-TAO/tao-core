@@ -20,7 +20,12 @@ from khai.core.contracts.llm import (
 from khai.core.contracts.tools import ToolCall, ToolFailure, ToolFailureKind, ToolResult
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.context import ContextBuilder, ContextInput
-from khai.harness.context.tool_results import CLEARED, LONG_ARGUMENT_CHARS, clear_old_tool_results
+from khai.harness.context.tool_results import (
+    CLEARED,
+    LONG_ARGUMENT_CHARS,
+    clear_old_tool_results,
+    request_exchange,
+)
 from khai.harness.skills import SKILL_LOAD
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.registry import ToolRegistry
@@ -149,6 +154,86 @@ def test_only_the_newest_successful_load_of_a_skill_file_stays():
         "s0": STUB, "s1": {"content": "ref"}, "s2": {"instructions": "Mine v1."}, "s3": None
     }
     assert seen[-1] == exchange[-1]
+
+
+def load(call_id: str, name: str) -> tuple[Message, ...]:
+    """One ``skill_load`` round of the skill ``name``, with its result."""
+    return turn(call(call_id, SKILL_LOAD, name=name)), ok(call_id, instructions=name)
+
+
+def code_run(call_id: str) -> tuple[Message, ...]:
+    return turn(call(call_id, code=CODE)), ok(call_id)
+
+
+def test_with_a_skill_limit_only_the_newest_skill_reads_stay():
+    exchange = (
+        *load("s0", "alpha"), *load("s1", "beta"), *runs(1), *load("s2", "gamma"), *load("s3", "beta")
+    )
+
+    seen = clear_old_tool_results(exchange, 5, keep_skills=2)
+
+    assert outputs(seen) == {
+        "s0": STUB,
+        "s1": STUB,
+        "c0": {"stdout": "out c0"},
+        "s2": {"instructions": "gamma"},
+        "s3": {"instructions": "beta"},
+    }
+
+
+def test_without_a_summary_the_request_keeps_every_skill_read():
+    exchange = (*load("s0", "alpha"), *load("s1", "beta"), *load("s2", "gamma"), *runs(6))
+
+    seen = request_exchange(exchange, 0, 5)
+
+    assert seen == clear_old_tool_results(exchange, 5)
+    assert [outputs(seen)[call_id] for call_id in ("s0", "s1", "s2")] == [
+        {"instructions": "alpha"}, {"instructions": "beta"}, {"instructions": "gamma"}
+    ]
+
+
+def test_after_a_summary_the_two_newest_skill_reads_come_back_and_older_ones_go():
+    summarized = (*load("s0", "alpha"), *load("s1", "beta"), *runs(2), *load("s2", "gamma"))
+    exchange = (*summarized, *code_run("t0"))
+
+    seen = request_exchange(exchange, len(summarized), 5)
+
+    assert seen == (
+        Message(role=Role.ASSISTANT, tool_calls=(call("s1", SKILL_LOAD, name="beta"),)),
+        summarized[3],
+        Message(role=Role.ASSISTANT, tool_calls=(call("s2", SKILL_LOAD, name="gamma"),)),
+        summarized[-1],
+        *exchange[len(summarized):],
+    )
+    assert pending_tool_calls(seen) == ()
+
+
+def test_after_a_summary_a_newer_read_in_the_kept_exchange_replaces_the_summarized_one():
+    summarized = (*load("s0", "alpha"), *load("s1", "beta"), *runs(1))
+    tail = (*load("s2", "beta"), *code_run("t0"))
+
+    seen = request_exchange((*summarized, *tail), len(summarized), 5)
+
+    assert seen == (
+        Message(role=Role.ASSISTANT, tool_calls=(call("s0", SKILL_LOAD, name="alpha"),)),
+        summarized[1],
+        *tail,
+    )
+
+
+def test_every_agent_keeps_five_tool_results_by_default():
+    limits = ExecutionLimits(
+        max_model_turns=1,
+        max_tool_calls=1,
+        max_handoffs=0,
+        max_context_tokens=4096,
+        context_reserve_tokens=64,
+        model_timeout_seconds=5,
+        tool_timeout_seconds=5,
+        invocation_timeout_seconds=30,
+    )
+
+    assert limits.keep_tool_results == 5
 
 
 def test_parallel_calls_in_one_turn_are_cleared_one_by_one():

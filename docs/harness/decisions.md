@@ -332,11 +332,20 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   loads a skill with `skill_load` when the situation calls for it, and the skill stays in its
   context for the rest of the run. The plan supervisor's plan-command, next-teacher and
   final-report procedures moved from its instructions into the skills `plan-command`,
-  `next-teacher` and `run-report`, so every wake-up pays only for what it uses. Each of its
-  requests keeps the newest 5 tool results whole (`keep_tool_results`); older ones become stubs
+  `next-teacher` and `run-report`, so every wake-up pays only for what it uses. Each request of
+  every agent keeps the newest 5 tool results whole (`keep_tool_results`); older ones become stubs
   with their call ids, and the long arguments of their calls (generated code) are cleared, but
-  never in the stored exchange. Skills live only in `khai/skills/` and are read once at start-up;
+  never in the stored exchange. Once compaction summarizes a run's earlier exchange, only its two
+  newest skill reads stay whole, so a long run keeps the procedures it is following. Skills live only in `khai/skills/` and are read once at start-up;
   an invalid skill stops the gateway. See [skills](skills.md).
+- **Agents compute with scripts, in a sandbox.** The plan supervisor and the CV agent can run a
+  bash or Python script they write (`exec_bash`, `exec_python`) when one answers better than the
+  model's arithmetic: counting dataset files, parsing results. The script runs in the owner's
+  sandbox (khai.core `CodeSandbox`; for a gateway on the host, an OpenShell sandbox: no network,
+  the datasets and plans' folders read-only), never in the gateway's process. A script that passes
+  its timeout or prints too much is stopped and killed, and only the start and end of its output
+  reach the model. Scripts check and compute; they change no plan: every plan change still goes
+  through the khai-cv actions and their guarantees. See [code sandbox](../integrations/code-sandbox.md).
 
 ## Limitations
 

@@ -7,9 +7,10 @@ A skill is a folder ``khai/skills/<name>/`` whose ``SKILL.md`` starts with YAML 
 (``name``, the folder's name, and ``description``, which says when to use the skill) followed by
 its instructions. Any other files in the folder (references, scripts) are served on request.
 
-An agent never gets a skill's instructions up front. ``Skills.add_to`` appends the index (each
-skill's name and description) to the agent's instructions and gives it the ``skill_load`` tool,
-which returns a skill's instructions and the names of its other files, or one of those files.
+An agent never gets a skill's instructions up front. ``Skills.add_to`` appends the index of the
+agent's own skills (each one's name and description) to its instructions and gives it the
+``skill_load`` tool, which returns a skill's instructions and the names of its other files, or one
+of those files.
 ``load_skills`` reads the bundle once at start-up and refuses it if any skill is invalid; nothing
 outside ``khai/skills/`` is loaded. The bundle's digest is the ``skill_load`` binding's
 implementation version, so a changed skill changes the fingerprint of every agent that loads it.
@@ -17,7 +18,7 @@ implementation version, so a changed skill changes the fingerprint of every agen
 
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -89,17 +90,23 @@ class Skills:
     skills: Mapping[str, Skill]
     digest: str
 
-    def index(self) -> str:
-        """The Skills section of an agent's instructions: how to load a skill, then each skill's
-        name and description. No skill's instructions."""
-        entries = "\n".join(f"- `{skill.name}`: {skill.description}" for skill in self.skills.values())
+    def index(self, names: Sequence[str]) -> str:
+        """The Skills section of an agent's instructions: how to load a skill, then the name and
+        description of each of ``names``. No skill's instructions."""
+        entries = "\n".join(f"- `{name}`: {self.skills[name].description}" for name in names)
         return SKILLS_RULES + entries
 
-    def add_to(self, definition: AgentDefinition) -> AgentDefinition:
-        """``definition`` with the Skills index at the end of its instructions and ``skill_load``."""
+    def add_to(self, definition: AgentDefinition, names: Sequence[str]) -> AgentDefinition:
+        """``definition`` with the index of its skills ``names`` at the end of its instructions and
+        ``skill_load``. Raises ``invalid_skill`` when the bundle lacks one of them."""
+        missing = [name for name in names if name not in self.skills]
+        if missing:
+            raise ValidationError(
+                "invalid_skill", f"{definition.ref.name} names skills that do not exist", {"skills": missing}
+            )
         return replace(
             definition,
-            instructions=f"{definition.instructions}\n\n{self.index()}",
+            instructions=f"{definition.instructions}\n\n{self.index(names)}",
             allowed_tools=(*definition.allowed_tools, SKILL_LOAD_REF),
         )
 

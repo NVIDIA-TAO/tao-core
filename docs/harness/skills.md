@@ -20,10 +20,10 @@ files and `__pycache__` are skipped.
 - `load_skills(root=SKILLS_ROOT)` reads every skill folder once, at start-up, in name order. A
   folder that is not a valid skill raises `invalid_skill`, so the gateway does not start. Nothing
   outside `khai/skills/` is loaded: an installation cannot add or override skills.
-- `Skills.add_to(definition)` appends the index to the agent's instructions and adds the
-  `skill_load` tool. The index gives each skill's name and description and tells the agent to
-  load a skill before it acts in the situation the skill covers. Every agent with `skill_load`
-  sees every skill. No skill's instructions are put in a prompt up front.
+- `Skills.add_to(definition, names)` appends the index of the agent's own skills (`names`) to its
+  instructions and adds the `skill_load` tool; a name the bundle lacks raises `invalid_skill`. The
+  index gives each skill's name and description and tells the agent to load a skill before it acts
+  in the situation the skill covers. No skill's instructions are put in a prompt up front.
 - `skill_load` (`Skills.binding()`, read-only) takes `name` and an optional `file`. Without
   `file`, it returns the skill's instructions (`SKILL.md` without its front matter) and the names
   of its other files; with `file`, that file's text. An unknown skill or file is refused
@@ -32,9 +32,9 @@ files and `__pycache__` are skipped.
   binding's `implementation_version`, so changing any skill changes the fingerprint of every agent
   that can load skills.
 
-The plan supervisor is the only agent with skills (`plan_supervisor_definition(model, limits,
-skills)`; the factory registers the binding when the DEFT profile is set). Its instructions keep
-what it needs on every wake-up and name three skills:
+The factory registers the `skill_load` binding and gives each agent its skills. The plan supervisor
+(`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
+every wake-up and names three skills (`SKILLS`):
 
 | Skill | Loaded when |
 | --- | --- |
@@ -42,15 +42,19 @@ what it needs on every wake-up and name three skills:
 | `next-teacher` | its decision is the next teacher: `catalog`, `model`, `revision_validate`, `propose` |
 | `run-report` | the plan ends: the final report Intake gives the user |
 
-`plan_supervisor_definition` refuses a bundle that lacks one of them.
+With a code sandbox (`tools/sandbox.py`), the plan supervisor and the CV agent also get
+`exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
+standard library, bash tools, no network, the datasets read-only, `/sandbox` kept between scripts),
+its limits and how to work in it. The tool-result window counts their results like any other, and
+clears the long scripts of the calls whose results it cleared.
 
 ## The tool-result window
 
 `context/tool_results.py`. `ExecutionLimits.keep_tool_results` is how many of a run's newest tool
-results each request carries whole. The default, None, carries them all. The plan supervisor
-keeps 5 (`KEEP_TOOL_RESULTS`); Intake, the CV agent and Feedback keep all.
+results each request carries whole: 5 for every agent by default; None carries them all.
 
-`clear_old_tool_results(exchange, keep)`, applied by `ContextBuilder` to every request:
+`request_exchange(exchange, summarized, keep)`, applied by `ContextBuilder` to every request, gives
+the run's exchange as the request carries it (`clear_old_tool_results`):
 
 - An older result is replaced by a stub with the same call id, so every call keeps its result. A
   success becomes `{"cleared": "Cleared to save context. Call the tool again if you need this
@@ -59,8 +63,12 @@ keeps 5 (`KEEP_TOOL_RESULTS`); Intake, the CV agent and Feedback keep all.
   code, scripts, file contents), each replaced by `[cleared: N characters]`; shorter arguments
   stay, so the agent still sees what it did. An assistant message with a provider continuation
   keeps its arguments.
-- `skill_load` results are neither counted nor cleared, except that only the newest successful
-  load of each skill file stays whole: an older copy is cleared.
+- `skill_load` results are not counted. Only the newest successful load of each skill file stays
+  whole (an older copy is cleared), so every skill the run loaded stays in its context.
+- Once compaction (`context-compaction.md`) has summarized the run's earlier exchange, only the two
+  newest skill reads stay whole (`KEEP_SKILL_READS`). One that was summarized comes back right
+  after the summary, as an assistant message holding just its `skill_load` call, followed by its
+  result; the older ones are left to the summary, or cleared when they are after it.
 
 Only the request changes. The run's stored exchange (checkpoints, the invocation record,
 compaction's source) keeps every result whole. Compaction measures the cleared request, so it

@@ -80,7 +80,7 @@ class ExecutionLimits:
     model_timeout_seconds: float
     tool_timeout_seconds: float
     invocation_timeout_seconds: float
-    keep_tool_results: int | None = None
+    keep_tool_results: int | None = 5
 
     def __post_init__(self) -> None:
         _require_count("max_model_turns", self.max_model_turns, 1)

@@ -4,7 +4,9 @@
 """ApplicationFactory: compose core contracts, harness and integration providers."""
 
 import asyncio
+import importlib.util
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
@@ -59,6 +61,7 @@ from khai.harness.sessions.lifecycle import (
 from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.registry import ToolRegistry
+from khai.harness.tools.sandbox import SANDBOX_SKILL, SANDBOX_TOOL_REFS, sandbox_bindings
 from khai.integrations.storage.s3_endpoints import S3EndpointRegistry
 from khai.integrations.storage.sqlite import SQLiteAgentStore, SQLiteStoreConfig
 
@@ -77,6 +80,7 @@ from khai.apps.config.workspace import RESTART
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
 if TYPE_CHECKING:
+    from khai.core.interfaces.sandbox import CodeSandbox
     from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.integrations.compute.connections import HostWorkerListener
 
@@ -117,12 +121,16 @@ class Application:
     telemetry: TelemetryRecorder | None = None
     # The gateway's system health check (its probe file in the work folder), run by the app's lifespan.
     health: SystemHealth | None = None
+    # The sandboxes agents run their scripts in (exec_bash, exec_python); None: agents have no sandbox.
+    sandbox: "CodeSandbox | None" = None
 
     async def close_resources(self) -> None:
-        """Close application-owned RAG resources after chat/plan work has stopped."""
+        """Close application-owned RAG resources and agents' sandboxes after chat/plan work has stopped."""
         try:
             if self.knowledge is not None:
                 await self.knowledge.close()
+            if self.sandbox is not None:
+                await self.sandbox.close()
         finally:
             try:
                 self.storage_endpoints.close()
@@ -192,6 +200,7 @@ class ApplicationFactory:
         sessions = SessionLifecycle(stores, binding, telemetry=recorder)
         resources = None
         chat = None
+        sandbox = None
         storage_endpoints = S3EndpointRegistry(telemetry=recorder)
         uploads = partial(_move_objects, storage_endpoints, _put_object, telemetry=recorder)
         downloads = partial(_move_objects, storage_endpoints, _get_object, telemetry=recorder)
@@ -235,6 +244,7 @@ class ApplicationFactory:
                 )
                 config = replace(config, cv=replace(config.cv, compute=cv_compute))
             _log_paths(config, execution)
+            sandbox = _code_sandbox(config)
             if worker_listener is not None:
                 gpu_smoke = GpuSmokeRunner(
                     worker_listener,
@@ -274,7 +284,7 @@ class ApplicationFactory:
                     return _build_agents(_AgentSettings(
                         llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
                         knowledge=catalog, rag=config.knowledge, telemetry=recorder,
-                        restart_command=RESTART[live.mode] if live else "",
+                        restart_command=RESTART[live.mode] if live else "", sandbox=sandbox,
                     ), retrieval)
 
                 agents = await asyncio.to_thread(build, llm, cv)
@@ -326,11 +336,14 @@ class ApplicationFactory:
                 telemetry_store=telemetry_store,
                 telemetry=recorder,
                 health=health,
+                sandbox=sandbox,
             )
         except BaseException:
             try:
                 if chat is not None:
                     await chat.close()
+                if sandbox is not None:
+                    await sandbox.close()
             finally:
                 try:
                     if resources is not None:
@@ -372,6 +385,36 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
     """Workers may resolve only the plan credential, scoped to its inference URL."""
     profile = llm.deft
     return {profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {}
+
+
+def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
+    """The OpenShell sandboxes agents run their scripts in, for a gateway on the host with the CV
+    service (``config.exec_image``) and the ``openshell`` package: the site's datasets and the plans'
+    folders are mounted read-only. Sandboxes another gateway left are deleted in the background.
+    None otherwise: agents then have no ``exec_bash`` or ``exec_python``."""
+    if config.exec_image is None or config.cv is None:
+        return None
+    if importlib.util.find_spec("openshell") is None:
+        _LOGGER.warning("Agents run no scripts: the openshell package (the apps extra) is not installed")
+        return None
+    from khai.integrations.sandbox import OpenShellSandbox, OpenShellSandboxSettings
+
+    try:
+        paths = storage_paths(SessionConfig.load(config.cv.config_path, config.cv.work_dir))
+    except KhaiError:  # the CV service reports it where it loads its config
+        paths = {}
+    read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths)
+    sandbox = OpenShellSandbox(OpenShellSandboxSettings(image=config.exec_image, read_only=read_only))
+    threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
+    return sandbox
+
+
+def _reap_sandboxes(sandbox: Any) -> None:
+    try:
+        if reaped := sandbox.reap():
+            _LOGGER.info("Deleted %d sandboxes an earlier gateway left", reaped)
+    except Exception as error:  # OpenShell unreachable: the first script reports it
+        _LOGGER.warning("Could not list agents' sandboxes in OpenShell: %s", error)
 
 
 def _log_paths(config: AppConfig, execution: Any) -> None:
@@ -504,6 +547,7 @@ class _AgentSettings:
     restart_command: str = ""
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
+    sandbox: "CodeSandbox | None" = None
 
 
 async def _catalog_knowledge(
@@ -605,13 +649,21 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             definition = replace(definition, compaction=policy)
         return _Agents(intake=intake_agent(definition))
     internal = cv.limits(*context)
+    skills = load_skills()  # khai/skills/: an invalid skill stops start-up
+    registry.register(skills.binding())
+    cv_definition = cv_agent_definition(
+        agent_model, internal, agent_knowledge_policy(settings.rag, settings.knowledge, "intent")
+    )
+    if settings.sandbox is not None:  # the CV agent and the plan supervisor may run scripts
+        for binding in sandbox_bindings(settings.sandbox):
+            registry.register(binding)
+        cv_definition = skills.add_to(
+            replace(cv_definition, allowed_tools=(*cv_definition.allowed_tools, *SANDBOX_TOOL_REFS)),
+            (SANDBOX_SKILL,),
+        )
     definitions = AgentCatalog(
         definitions=(
-            cv_agent_definition(
-                agent_model,
-                internal,
-                agent_knowledge_policy(settings.rag, settings.knowledge, "intent"),
-            ),
+            cv_definition,
             feedback_agent_definition(agent_model, internal),
             intake_definition(
                 settings.gateway,
@@ -647,9 +699,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         api_key_env_var=profile.api_key_env_var if profile.api_key_set else None, use_responses=True,
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
-    skills = load_skills()  # khai/skills/: an invalid skill stops start-up
-    registry.register(skills.binding())
-    definition = plan_supervisor_definition(plan_model, internal, skills)
+    definition = plan_supervisor_definition(plan_model, internal, skills, sandbox=settings.sandbox is not None)
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)
