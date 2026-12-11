@@ -101,6 +101,9 @@ def test_settings_choose_dense_or_weighted_hybrid_retrieval(tmp_path):
     )
     other = KnowledgeSettings.from_environment({**environment, "KHAI_RAG_PACK_DIRECTORY": str(tmp_path)})
     assert other.pack_directory == tmp_path
+    assert default.max_passages_per_source == 2
+    uncapped = KnowledgeSettings.from_environment({**environment, "KHAI_RAG_MAX_PASSAGES_PER_SOURCE": "0"})
+    assert uncapped.max_passages_per_source == 0
 
 
 @pytest.mark.parametrize(
@@ -110,6 +113,8 @@ def test_settings_choose_dense_or_weighted_hybrid_retrieval(tmp_path):
         {"KHAI_RAG_LEXICAL_WEIGHT": "2"},
         {"KHAI_RAG_LEXICAL_WEIGHT": "-0.5"},
         {"KHAI_RAG_LEXICAL_WEIGHT": "high"},
+        {"KHAI_RAG_MAX_PASSAGES_PER_SOURCE": "-1"},
+        {"KHAI_RAG_MAX_PASSAGES_PER_SOURCE": "two"},
     ),
 )
 def test_a_wrong_retrieval_setting_is_refused(values):

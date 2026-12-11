@@ -1,9 +1,9 @@
 {
   "format": 1,
   "khai_version": "0.1.0.dev5",
-  "build_id": "202612110636",
+  "build_id": "202612110912",
   "database": "knowledge.db",
-  "database_sha256": "fb6486f708ddc0db6a82dbd99482dfe1668ae006881bd616c4228f5cf3a5e712",
+  "database_sha256": "9b69fe208144efd9148be5ee15f7068ead7ceb25860e3fbae5e57c6c48d85005",
   "model": {
     "id": "ibm-granite/granite-embedding-english-r2",
     "revision": "47ea694b257b703fee9253d75c2b1f2985180498",
@@ -25,70 +25,70 @@
   "collections": [
     {
       "name": "khai-methods",
-      "snapshot": "khai-0.1.0.dev5.b202612110636",
+      "snapshot": "khai-0.1.0.dev5.b202612110912",
       "records": 56,
       "source": "khai (generated from this release)",
       "license": "Apache-2.0"
     },
     {
       "name": "khai-astra",
-      "snapshot": "khai-0.1.0.dev5.b202612110636",
+      "snapshot": "khai-0.1.0.dev5.b202612110912",
       "records": 15,
       "source": "khai (generated from this release)",
       "license": "Apache-2.0"
     },
     {
       "name": "khai-formats",
-      "snapshot": "khai-0.1.0.dev5.b202612110636",
+      "snapshot": "khai-0.1.0.dev5.b202612110912",
       "records": 67,
       "source": "khai (generated from this release)",
       "license": "Apache-2.0"
     },
     {
       "name": "khai-workflows",
-      "snapshot": "khai-0.1.0.dev5.b202612110636",
-      "records": 31,
+      "snapshot": "khai-0.1.0.dev5.b202612110912",
+      "records": 61,
       "source": "khai (generated from this release)",
       "license": "Apache-2.0"
     },
     {
       "name": "khai-recipes",
-      "snapshot": "khai-0.1.0.dev5.b202612110636",
-      "records": 10,
+      "snapshot": "khai-0.1.0.dev5.b202612110912",
+      "records": 67,
       "source": "khai (generated from this release)",
       "license": "Apache-2.0"
     },
     {
       "name": "khai-findings",
-      "snapshot": "khai-0.1.0.dev5.b202612110636",
+      "snapshot": "khai-0.1.0.dev5.b202612110912",
       "records": 9,
       "source": "khai (generated from this release)",
       "license": "Apache-2.0"
     },
     {
       "name": "khai-errors",
-      "snapshot": "khai-0.1.0.dev5.b202612110636",
+      "snapshot": "khai-0.1.0.dev5.b202612110912",
       "records": 73,
       "source": "khai (generated from this release)",
       "license": "Apache-2.0"
     },
     {
       "name": "tao-models",
-      "snapshot": "tao-7.3.1.b202612110636",
+      "snapshot": "tao-7.3.1.b202612110912",
       "records": 673,
       "source": "tao-skill-bank@7.3.1",
       "license": "Apache-2.0"
     },
     {
       "name": "tao-deploy",
-      "snapshot": "tao-7.3.1.b202612110636",
+      "snapshot": "tao-7.3.1.b202612110912",
       "records": 209,
       "source": "tao-skill-bank@7.3.1",
       "license": "Apache-2.0"
     },
     {
       "name": "tao-data",
-      "snapshot": "tao-7.3.1.b202612110636",
+      "snapshot": "tao-7.3.1.b202612110912",
       "records": 191,
       "source": "tao-skill-bank@7.3.1",
       "license": "Apache-2.0"
@@ -100,70 +100,70 @@
       "mean_recall_at_k": 0.931,
       "mrr_at_k": 0.9195,
       "no_answer_accuracy": 1.0,
-      "latency_p50_seconds": 0.0914
+      "latency_p50_seconds": 0.0877
     },
     "khai-astra": {
       "case_count": 20,
       "mean_recall_at_k": 0.85,
       "mrr_at_k": 0.95,
       "no_answer_accuracy": 1.0,
-      "latency_p50_seconds": 0.0946
+      "latency_p50_seconds": 0.0987
     },
     "khai-formats": {
       "case_count": 30,
       "mean_recall_at_k": 1.0,
-      "mrr_at_k": 0.8792,
+      "mrr_at_k": 0.8833,
       "no_answer_accuracy": 0.9,
-      "latency_p50_seconds": 0.0842
+      "latency_p50_seconds": 0.0912
     },
     "khai-workflows": {
-      "case_count": 21,
+      "case_count": 24,
       "mean_recall_at_k": 1.0,
-      "mrr_at_k": 0.7606,
+      "mrr_at_k": 0.7857,
       "no_answer_accuracy": 1.0,
-      "latency_p50_seconds": 0.0906
+      "latency_p50_seconds": 0.1054
     },
     "khai-recipes": {
-      "case_count": 21,
-      "mean_recall_at_k": 0.9545,
-      "mrr_at_k": 1.0,
+      "case_count": 26,
+      "mean_recall_at_k": 0.9688,
+      "mrr_at_k": 0.8542,
       "no_answer_accuracy": 0.9,
-      "latency_p50_seconds": 0.084
+      "latency_p50_seconds": 0.1034
     },
     "khai-findings": {
       "case_count": 17,
       "mean_recall_at_k": 0.9286,
       "mrr_at_k": 0.9286,
       "no_answer_accuracy": 1.0,
-      "latency_p50_seconds": 0.0862
+      "latency_p50_seconds": 0.0996
     },
     "khai-errors": {
       "case_count": 16,
       "mean_recall_at_k": 1.0,
       "mrr_at_k": 1.0,
       "no_answer_accuracy": 1.0,
-      "latency_p50_seconds": 0.0979
+      "latency_p50_seconds": 0.0963
     },
     "tao-models": {
       "case_count": 24,
       "mean_recall_at_k": 1.0,
       "mrr_at_k": 0.9683,
       "no_answer_accuracy": 1.0,
-      "latency_p50_seconds": 0.1482
+      "latency_p50_seconds": 0.0994
     },
     "tao-deploy": {
       "case_count": 8,
       "mean_recall_at_k": 1.0,
       "mrr_at_k": 1.0,
       "no_answer_accuracy": 1.0,
-      "latency_p50_seconds": 0.1601
+      "latency_p50_seconds": 0.1085
     },
     "tao-data": {
       "case_count": 8,
       "mean_recall_at_k": 1.0,
       "mrr_at_k": 1.0,
       "no_answer_accuracy": 1.0,
-      "latency_p50_seconds": 0.1167
+      "latency_p50_seconds": 0.119
     }
   }
 }

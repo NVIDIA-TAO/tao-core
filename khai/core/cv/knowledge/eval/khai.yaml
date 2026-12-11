@@ -709,3 +709,59 @@ questions:
   question: What is the boiling point of mercury?
   collections: *id001
   expected_sources: []
+- id: q101
+  kind: model
+  question: Which setting sets the training batch size of siglip2-pas, and what is its default?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas/config
+- id: q102
+  kind: model
+  question: How do I turn on image augmentation when training siglip2-pas?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas/config
+- id: q103
+  kind: model
+  question: Which configuration key sets the training precision of siglip2-pas, and which values does it accept?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas/config
+- id: q104
+  kind: model
+  question: Which setting changes the input image size of siglip2-pas?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas/config
+- id: q105
+  kind: workflow
+  question: What GPU budget does a plan get when the request gives none?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/request
+- id: q106
+  kind: workflow
+  question: Which plan request fields have no default and must come from the user?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/request
+- id: q107
+  kind: workflow
+  question: In a composed workflow intent, what does keep better mean?
+  collections:
+  - khai-workflows
+  expected_sources:
+  - khai:workflows/intent
+- id: q108
+  kind: model
+  question: What does the retrieval_map metric of siglip2-pas measure, and is higher better?
+  collections:
+  - khai-recipes
+  expected_sources:
+  - khai:recipes/siglip2-pas

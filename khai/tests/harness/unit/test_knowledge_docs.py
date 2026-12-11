@@ -131,6 +131,74 @@ def test_each_preset_has_a_short_card_of_its_own_retrieved_whole():
     assert "card khai:recipes/siglip2-pas/presets/full_finetune" in pack
 
 
+def test_the_configuration_card_names_every_setting_by_its_path_with_defaults_and_preset_values():
+    """Without the `model` tool the CV agent searched for the batch size three times and guessed
+    `train.batch_size`, which the task check refused: the cards gave each preset's batch but not its path."""
+    generated = docs()
+    metadata, text = body(generated["khai:recipes/siglip2-pas/config"])
+    assert metadata["model"] == "siglip2-pas"
+    assert (
+        "- `dataset.train.batch_size` (integer; at least 1): Samples per batch. KHAI default 64; "
+        "preset `full_finetune` 16; preset `lora` 64. Shown in a plan proposal." in text
+    )
+    assert "- `train.precision` (one of fp16, fp32, bf16)" in text
+    assert "## `dataset.train`" in text and "## Top-level settings" in text
+    settings = [line for line in text.splitlines() if line.startswith("- `")]
+    assert len(settings) == len({line.split("`")[1] for line in settings}) > 100
+    _, pack = body(generated["khai:recipes/siglip2-pas"])
+    assert "card khai:recipes/siglip2-pas/config" in pack
+
+
+def test_the_request_card_gives_every_field_its_meaning_and_the_defaults_and_unfilled_fields():
+    """Without `catalog` the CV agent had no budget default, no list of the fields nothing fills and no
+    meaning of a composed workflow's intent: the request card carries them from the release's schema."""
+    _, text = body(docs()["khai:workflows/request"])
+    assert '{"gpu_hours": 200, "wall_clock_s": 360000}' in text
+    assert "Nothing in KHAI's defaults fills `deployment.device`, `deployment.runtime`" in text
+    assert "data_gear `deft_mining`" in text
+    fields = [line for line in text.splitlines() if line.startswith("- `")]
+    assert all(not line.endswith("): ") for line in fields), [line for line in fields if line.endswith("): ")]
+    for fragment in (
+        "- `budget.gpu_hours` (optional; number, or none): GPU-hours of active Job time",
+        "- `deployment.runtime` (required; one of trt, ort)",
+        "- `kpi.objectives[].metric` (required; string)",
+        "- `proxy`: the validation set",
+        "- `augment` (data_gear):",
+        "Not built yet:",
+    ):
+        assert fragment in text, fragment
+
+
+def test_the_intent_card_gives_each_field_of_a_composed_workflow_its_meaning():
+    _, text = body(docs()["khai:workflows/intent"])
+    assert "`workflow: {intent: {...}}`" in text
+    assert "- `keep` (one of trained, better): `trained`: keep the trained checkpoint; `better`" in text
+    assert "- `epochs` (integer): Training epochs (only with train)." in text
+    assert len(text) < 2400  # one short card, retrieved whole
+    _, request = body(docs()["khai:workflows/request"])
+    assert "card khai:workflows/intent" in request
+
+
+def test_the_recipe_card_names_the_operations_requirements_and_each_tasks_metrics():
+    _, text = body(docs()["khai:recipes/siglip2-pas"])
+    assert "Operations: `predict`, `evaluate`, `train`" in text
+    assert "Runs on `cuda` with torch" in text
+    assert "protocol `khai-retrieval-cosine-map.v2`" in text
+    assert "- `retrieval_map`: Mean over queries of average precision of the cosine ranking. higher" in text
+
+
+def test_a_configuration_passage_is_embedded_under_its_parent_path():
+    from khai.integrations.knowledge.chunking import ChunkingConfig, chunk_source
+
+    doc = docs()["khai:recipes/siglip2-pas/config"]
+    parsed = parse_source(
+        SourceInput(source_id=doc.source_id, source_version="v", name=doc.name, data=doc.markdown.encode())
+    )
+    chunks = chunk_source(parsed, ChunkingConfig())
+    chunk = next(c for c in chunks if "- `dataset.train.batch_size`" in c.text)
+    assert chunk.citation.heading_path == ("Configuration of the model pack `siglip2-pas`", "`dataset.train`")
+
+
 def test_the_layout_card_opens_with_the_role_folders_and_that_other_layouts_are_not_converted():
     """PM F7: the retrieved first passage must carry the per-role tree and the conversion limit."""
     _, text = body(docs()["khai:formats/layout"])

@@ -277,6 +277,44 @@ def test_a_chunk_is_embedded_under_its_headings_and_stored_as_the_source_text(tm
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("cap", "short_card_found"), [(2, True), (0, False)])
+def test_a_long_card_holds_at_most_its_share_of_a_result(tmp_path, cap, short_card_found):
+    """A model's configuration card (many passages, all about the model) filled the top five and pushed
+    out its preset card; with a cap per source the other card is returned."""
+    long_card = "# Budget settings\n" + "".join(f"Budget setting {n} limits the time.\n" for n in range(40))
+    sources = [
+        SourceInput(source_id="settings", source_version="v1", name="settings.md", data=long_card.encode()),
+        SourceInput(source_id="quota", source_version="v1", name="quota.md", data=b"# Quota\nQuota time."),
+    ]
+
+    async def scenario():
+        config = SQLiteRAGConfig(
+            path=tmp_path / "rag.sqlite", scope=SCOPE, embedding_space=SPACE, max_passages_per_source=cap
+        )
+        store = await SQLiteRAGStore.open(config, Embedder())
+        built = prepare_snapshot(
+            sources,
+            scope=SCOPE,
+            collection="docs",
+            snapshot="s1",
+            approved_by="t",
+            embedding_space=SPACE,
+            chunking=ChunkingConfig(max_chars=60, overlap_chars=10),
+        )
+        assert sum(record.provenance.source_id == "settings" for record in built.records) > 5
+        await build_snapshot(store, built, operation_id="p1", expected_generation=0)
+        found = await store.knowledge.retrieve(replace(query("budget time quota"), limit=5))
+        await store.close()
+        return [item.record.provenance.source_id for item in found]
+
+    sources_found = asyncio.run(scenario())
+    assert ("quota" in sources_found) is short_card_found
+    if cap:
+        assert sources_found.count("settings") == cap and len(sources_found) == 3
+    else:
+        assert len(sources_found) == 5
+
+
 @pytest.mark.parametrize("value", [1.5, -2.0, float("nan")])
 def test_query_similarity_floor_must_be_a_cosine(value):
     with pytest.raises(ValidationError):

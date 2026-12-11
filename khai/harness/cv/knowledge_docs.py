@@ -54,6 +54,8 @@ def generate(defaults: Mapping[str, Any], registry: Registry) -> tuple[Knowledge
         *_format_docs(registry),
         _layout_doc(),
         *_workflow_docs(),
+        _request_doc(defaults),
+        _intent_doc(),
         *_recipe_docs(registry),
         *_error_docs(),
         *_finding_docs(),
@@ -641,6 +643,162 @@ def _workflow_docs() -> list[KnowledgeDoc]:
     return docs
 
 
+def _block_lines(prefix: str, model: type, values: Mapping[str, Any]) -> list[str]:
+    """One line per field of a request block: its path, whether it is required, its type, meaning and
+    KHAI's default (``values``, by path)."""
+    from khai.core.cv.validation import inline_refs
+
+    properties = inline_refs(model.model_json_schema()).get("properties", {})
+    lines = []
+    for name, field in model.model_fields.items():
+        key = field.alias or name
+        path = f"{prefix}.{key}" if prefix else key
+        meaning = _prose(_field_meaning(model, name) or _block_doc(field.annotation))
+        lines.append(
+            f"- `{path}` ({'required' if field.is_required() else 'optional'}; "
+            f"{_field_type(properties.get(key, {}))}): "
+            + (f"{meaning.rstrip('.')}." if meaning else "")
+            + (f" KHAI default {_cell(values[path])}." if path in values else "")
+        )
+    return lines
+
+
+def _block_doc(annotation: Any) -> str:
+    """The docstring of the request block a field holds (``Optional[Kpi]`` → ``Kpi``'s), else empty."""
+    from typing import get_args
+
+    for kind in (annotation, *get_args(annotation)):
+        if isinstance(kind, type) and hasattr(kind, "model_fields") and kind.__doc__:
+            return kind.__doc__
+    return ""
+
+
+def _intent_doc() -> KnowledgeDoc:
+    """A workflow composed from what the user asked (``workflow: {intent: {...}}``) on a short card of its
+    own: each intent field and its rule, from ``INTENT_SCHEMA``."""
+    from khai.harness.cv.planner.compose import INTENT_SCHEMA
+
+    text = [
+        _front_matter(
+            title="Composed workflow intent",
+            source_url="khai/harness/cv/planner/compose.py",
+            source_revision=__version__,
+        ),
+        "# A workflow composed from the user's ask: `workflow: {intent: {...}}`",
+        "",
+        "When the user describes the steps (score the model, analyze its failures, train it, keep the better "
+        "checkpoint, mine the pool) instead of naming a predefined workflow, the request gives "
+        "`workflow: {intent: {...}}` and KHAI composes the workflow (its id is `user_<digest>`). The intent "
+        "must ask for at least one of evaluate, analyze, train or mine. Its fields:",
+        "",
+        *(
+            f"- `{name}` ({_field_type(spec)}): {spec.get('description', '')}"
+            for name, spec in INTENT_SCHEMA["properties"].items()
+        ),
+    ]
+    return KnowledgeDoc(
+        "khai:workflows/intent", "khai-workflows", "workflows/intent.md", "\n".join(text) + "\n"
+    )
+
+
+def _request_doc(defaults: Mapping[str, Any]) -> KnowledgeDoc:
+    """How a plan request is written: each block and field with its meaning and KHAI's default, the fields
+    nothing fills, the dataset roles, a workflow composed from the user's ask and the steps it can use.
+    From this release's request schema and CV defaults; a site's file may fill more (``catalog.planning``
+    shows the site's own)."""
+    from khai.core.cv.schema.common import Budget, Deployment
+    from khai.core.cv.schema.request import Dataset, Kpi, Model, Objective, Requirements
+    from khai.core.cv.vocab import PoolSource
+    from khai.core.cv.workflows.steps import steps
+    from khai.harness.cv.runner.gears import builder as step_builder
+    from khai.harness.cv.runner.gears.common.base import not_built_reason
+
+    planner = defaults.get("planner", {})
+    selection = planner.get("selection", {})
+    values = {
+        **{f"budget.{key}": value for key, value in (planner.get("budget") or {}).items()},
+        **({"model.max_candidates": selection["k"]} if "k" in selection else {}),
+        **({"model.orientation": selection["orientation"]} if "orientation" in selection else {}),
+    }
+    unfilled = [
+        path
+        for path in ("deployment.device", "deployment.runtime", "budget.gpu_hours")
+        if path not in values
+    ]
+    by_gear = sorted((planner.get("workflows") or {}).items())
+    workflows = ", ".join(f"{gear} `{name}`" for gear, name in by_gear)
+    aliases: dict[str, list[str]] = {}
+    for alias, role in ROLE_ALIASES.items():
+        aliases.setdefault(role.value, []).append(alias)
+    roles = [
+        f"- `{role.value}`: {_comments(CORE / 'vocab.py').get(('Role', role.name), '')}"
+        + (f" (also: {', '.join(f'`{a}`' for a in aliases[role.value])})" if role.value in aliases else "")
+        for role in Role
+    ]
+    step_lines = []
+    for name, kind in sorted(steps().items()):
+        reason = not_built_reason(step_builder(name))
+        step_lines.append(
+            f"- `{name}` ({kind.gear or 'any gear'}): {_prose(kind.describe(name).get('summary'))}"
+            + (f" Not built yet: {_prose(reason)}" if reason else "")
+        )
+    blocks = [
+        ("## Top-level fields", _block_lines("", Requirements, values)),
+        ("## `model`", _block_lines("model", Model, values)),
+        ("## `data`", _block_lines("data.<role>", Dataset, values)),
+        ("## `kpi`", _block_lines("kpi", Kpi, values) + _block_lines("kpi.objectives[]", Objective, values)),
+        ("## `deployment`", _block_lines("deployment", Deployment, values)),
+        ("## `budget`", _block_lines("budget", Budget, values)),
+    ]
+    text = [
+        _front_matter(
+            title="Plan request",
+            source_url=f"{REPO_PREFIX}/schema/request.py",
+            source_revision=__version__,
+        ),
+        "# How a plan request is written",
+        "",
+        "A plan starts from a CV request (`request.v1`): the CV agent drafts it with `task_draft`, which "
+        "fills what the user left out from KHAI's and the site's defaults and the model's task profile, "
+        "then proposes it. Dataset paths and URIs are used exactly as the user gave them, never invented; "
+        "`data_root` names a folder whose role folders (`proxy/`, `mining_pool/`, ...) become the `data` "
+        "block. A settings block named after a predefined workflow (`deft_mining: {...}`) sets that "
+        "workflow's settings.",
+        "",
+        "## Defaults and what nothing fills",
+        "",
+        f"KHAI's budget default: {_cell(planner.get('budget', MISSING))}. "
+        f"The workflow by gear when the request names none: {workflows or MISSING}. "
+        f"Nothing in KHAI's defaults fills {', '.join(f'`{path}`' for path in unfilled) or 'no field'}: "
+        "the user gives them, or the site file's request defaults do (`catalog` shows the site's). A plan "
+        "with no deployment gives `deployment: null`.",
+        *[line for title, lines in blocks for line in ("", title, "", *lines)],
+        "",
+        "## Dataset roles",
+        "",
+        "The keys of `data`. Only the mining pool may be split by source: "
+        + ", ".join(f"`{source.value}`" for source in PoolSource)
+        + ".",
+        "",
+        *roles,
+        "",
+        "## A workflow composed from the user's ask",
+        "",
+        "Instead of a predefined workflow, `workflow: {intent: {...}}` composes one from what the user "
+        "asked: card khai:workflows/intent.",
+        "",
+        "## Steps",
+        "",
+        "The step types a plan's Data Gear runs; a plan whose workflow uses a step that is not built fails "
+        "before any Job runs.",
+        "",
+        *step_lines,
+    ]
+    return KnowledgeDoc(
+        "khai:workflows/request", "khai-workflows", "workflows/request.md", "\n".join(text) + "\n"
+    )
+
+
 # --- Recipes
 # ----------------------------------------------------------------------------------------------------
 
@@ -668,12 +826,185 @@ def _preset_doc(pack: str, model: str, name: str, spec: Mapping[str, Any]) -> Kn
     )
 
 
+def _flatten(value: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
+    """``{"a": {"b": 1}}`` → ``{"a.b": 1}``; lists and empty mappings stay values."""
+    flat: dict[str, Any] = {}
+    for key, item in value.items():
+        path = f"{prefix}{key}"
+        if isinstance(item, Mapping) and item:
+            flat.update(_flatten(item, f"{path}."))
+        else:
+            flat[path] = item
+    return flat
+
+
+def _schema_fields(schema: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    """Every settable leaf of a JSON schema as ``(dotted path, its resolved schema)``, in schema order."""
+    definitions = schema.get("$defs", {})
+
+    def resolve(node: Mapping[str, Any]) -> Mapping[str, Any]:
+        while "$ref" in node:
+            rest = {key: value for key, value in node.items() if key != "$ref"}
+            node = {**definitions[node["$ref"].rpartition("/")[2]], **rest}
+        if len(node.get("allOf", ())) == 1:
+            node = {**resolve(node["allOf"][0]), **{k: v for k, v in node.items() if k != "allOf"}}
+        return node
+
+    fields: list[tuple[str, Mapping[str, Any]]] = []
+
+    def walk(node: Mapping[str, Any], path: tuple[str, ...]) -> None:
+        node = resolve(node)
+        objects = [resolve(option) for option in node.get("anyOf", ()) if resolve(option).get("properties")]
+        if node.get("properties"):
+            for key, child in node["properties"].items():
+                walk(child, (*path, key))
+        elif objects:
+            walk({**objects[0], "description": node.get("description")}, path)
+        else:
+            fields.append((".".join(path), {**node, "anyOf": [resolve(o) for o in node.get("anyOf", ())]}))
+
+    walk(schema, ())
+    return fields
+
+
+def _option_type(option: Mapping[str, Any]) -> str:
+    if "enum" in option:
+        return "one of " + ", ".join(map(_cell, option["enum"]))
+    kind = option.get("type", "any")
+    return kind if isinstance(kind, str) else "/".join(kind)
+
+
+def _field_type(node: Mapping[str, Any]) -> str:
+    kinds = [_option_type(option) for option in node.get("anyOf") or [node]]
+    named = [kind for kind in kinds if kind != "null"]
+    return " or ".join(dict.fromkeys(named)) + (", or none" if "null" in kinds else "")
+
+
+def _field_line(
+    path: str, node: Mapping[str, Any], default: Any, presets: dict[str, Any], shown: bool
+) -> str:
+    limits = [
+        f"{label} {_cell(node[key])}"
+        for key, label in (
+            ("minimum", "at least"),
+            ("exclusiveMinimum", "above"),
+            ("maximum", "at most"),
+            ("exclusiveMaximum", "below"),
+        )
+        if key in node
+    ]
+    values = [f"KHAI default {_cell(default)}"]
+    values += [f"preset `{name}` {_cell(value)}" for name, value in presets.items()]
+    kind = _field_type(node) + ("; " + ", ".join(limits) if limits else "")
+    return (
+        f"- `{path}` ({kind}): "
+        + (f"{_prose(node.get('description')).rstrip('.')}. " if node.get("description") else "")
+        + "; ".join(values)
+        + "."
+        + (" Shown in a plan proposal." if shown else "")
+    )
+
+
+def _config_doc(pack: str, model: str, manifest: Mapping[str, Any]) -> KnowledgeDoc | None:
+    """Every setting of a model pack a request can give under ``model.config``: its dotted path, type and
+    limits, meaning, KHAI's default and each preset's value, one section per parent object so a retrieved
+    passage carries its path. Generated from this release's pack; a site's binding may change it (the
+    ``model`` tool reads the site's own schema)."""
+    schema = manifest.get("config_schema")
+    if not schema:
+        return None
+    defaults = _flatten(manifest.get("defaults") or {})
+    preset_values = {
+        name: _flatten(spec.get("config") or {}) for name, spec in sorted(manifest.get("presets", {}).items())
+    }
+    shown = tuple(manifest.get("shown_config") or ())
+    sections: dict[str, list[str]] = {}
+    for path, node in _schema_fields(schema):
+        parent = path.rpartition(".")[0]
+        presets = {name: values[path] for name, values in preset_values.items() if path in values}
+        visible = any(path == item or path.startswith(f"{item}.") for item in shown)
+        sections.setdefault(parent, []).append(
+            _field_line(path, node, defaults.get(path, node.get("default")), presets, visible)
+        )
+    text = [
+        _front_matter(
+            model=model,
+            title=f"{model} configuration",
+            source_url=f"{REPO_PREFIX}/config/models/{pack}/default_config.py",
+            source_revision=__version__,
+        ),
+        f"# Configuration of the model pack `{model}`",
+        "",
+        "Every setting a request can give under `model.config`, by its dotted path: "
+        '`{"model": {"config": {"dataset": {"train": {"batch_size": 32}}}}}` sets '
+        "`dataset.train.batch_size`. "
+        "A preset's values apply first (`model.preset`), the request's own win, and the rest keep KHAI's "
+        "default. A site's binding can change this schema; the `model` tool shows the site's own.",
+    ]
+    for parent, lines in sections.items():
+        text += ["", f"## `{parent}`" if parent else "## Top-level settings", "", *lines]
+    return KnowledgeDoc(
+        f"khai:recipes/{model}/config",
+        "khai-recipes",
+        f"recipes/{model}/config.md",
+        "\n".join(text) + "\n",
+    )
+
+
+def _capability_lines(manifest: Mapping[str, Any]) -> list[str]:
+    """What a model pack can run (its operations) and what its gear environment needs."""
+    requirements = manifest.get("requirements") or {}
+    return [
+        *(
+            [f"Operations: {', '.join(f'`{op}`' for op in manifest['operations'])}."]
+            if manifest.get("operations")
+            else []
+        ),
+        *(
+            [
+                f"Runs on `{requirements.get('device', MISSING)}`"
+                + (f" with {', '.join(requirements['modules'])}" if requirements.get("modules") else "")
+                + "."
+            ]
+            if requirements
+            else []
+        ),
+    ]
+
+
+def _metric_lines(tasks: list[str]) -> list[str]:
+    """Each task's metrics, as its profile defines them: meaning, direction, unit and bounds; a KPI names
+    one of them (``kpi.objectives[].metric``)."""
+    profiles = task_profiles()
+    lines = []
+    for task_id in tasks:
+        profile = profiles.get(task_id)
+        if profile is None:
+            continue
+        profile = profile.model_dump(mode="json") if hasattr(profile, "model_dump") else profile
+        protocol = profile.get("protocol", MISSING)
+        lines.append(f"- Task `{task_id}` ({_prose(profile.get('title'))}), protocol `{protocol}`:")
+        for metric in profile.get("metrics") or ():
+            bounds = metric.get("bounds")
+            better = {"maximize": "higher is better", "minimize": "lower is better"}
+            lines.append(
+                f"  - `{metric['id']}`: {_prose(metric.get('description'))} "
+                + better.get(metric.get("direction"), metric.get("direction") or "")
+                + (f", {metric['unit']}" if metric.get("unit") else "")
+                + (f", from {bounds[0]} to {bounds[1]}" if bounds else "")
+                + "."
+            )
+    return lines or ["None."]
+
+
 def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
     docs = []
     for pack, manifest in sorted(model_manifests().items()):
         model = manifest["id"]
         presets = sorted(manifest.get("presets", {}).items())
         docs += [_preset_doc(pack, model, name, spec) for name, spec in presets]
+        configuration = _config_doc(pack, model, manifest)
+        docs += [configuration] if configuration else []
         preset_lines = [
             f"- `{name}`{' (default)' if spec.get('default') else ''}: "
             f"{_prose(spec.get('description')).partition(':')[0]} (card khai:recipes/{model}/presets/{name})"
@@ -741,6 +1072,11 @@ def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
                 if methods
                 else []
             ),
+            *_capability_lines(manifest),
+            "",
+            "## Tasks and metrics",
+            "",
+            *_metric_lines(manifest.get("tasks", [])),
             "",
             "## Presets",
             "",
@@ -752,6 +1088,15 @@ def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
                     "over it.",
                 ]
                 if preset_lines
+                else []
+            ),
+            *(
+                [
+                    "",
+                    "Every setting, with its path (`dataset.train.batch_size`), KHAI's default and each "
+                    f"preset's value: card khai:recipes/{model}/config.",
+                ]
+                if configuration
                 else []
             ),
             "",

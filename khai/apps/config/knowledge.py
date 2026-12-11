@@ -20,6 +20,7 @@ RETRIEVAL_MODES = ("hybrid", "dense")
 # best on BEIR SciFact (nDCG@10 0.767 against 0.758 vector-only and 0.729 at an equal weight of 1); a weak model
 # such as all-MiniLM-L6-v2 gains from 1.
 DEFAULT_LEXICAL_WEIGHT = 0.1
+DEFAULT_MAX_PASSAGES_PER_SOURCE = 2
 DEFAULT_KNOWLEDGE_DATABASE = Path.home() / ".khai" / "knowledge.db"
 # The knowledge pack shipped with this release (khai/apps/knowledge_pack): its snapshots are installed into
 # the knowledge database when the gateway starts. KHAI_RAG_PACK_DIRECTORY names another pack; empty: none.
@@ -105,6 +106,9 @@ class KnowledgeSettings:
     # hybrid: vector and keyword rankings fused, the keyword one weighted by lexical_weight; dense: vectors only.
     retrieval_mode: str = "hybrid"
     lexical_weight: float = DEFAULT_LEXICAL_WEIGHT
+    # Passages one source may hold in a result (0: no cap): a long card (a model's configuration) cannot
+    # fill the result and push out the other cards a question needs.
+    max_passages_per_source: int = DEFAULT_MAX_PASSAGES_PER_SOURCE
     pack_directory: Path | None = DEFAULT_PACK_DIRECTORY
 
     @property
@@ -182,6 +186,10 @@ class KnowledgeSettings:
             or not 0 <= self.lexical_weight <= 1
         ):
             raise ValidationError("invalid_rag_setting", "KHAI_RAG_LEXICAL_WEIGHT must be between 0 and 1")
+        if type(self.max_passages_per_source) is not int or self.max_passages_per_source < 0:
+            raise ValidationError(
+                "invalid_rag_setting", "KHAI_RAG_MAX_PASSAGES_PER_SOURCE must be 0 or a positive integer"
+            )
         if self.backend not in {"local", "endpoint"}:
             raise ValidationError(
                 "invalid_rag_setting", "Embedding backend must be local or endpoint"
@@ -335,6 +343,9 @@ class KnowledgeSettings:
             retrieval_mode=environment.get("KHAI_RAG_RETRIEVAL_MODE", "hybrid").strip().lower(),
             pack_directory=_pack_directory(environment.get("KHAI_RAG_PACK_DIRECTORY")),
             lexical_weight=lexical_weight,
+            max_passages_per_source=_integer(
+                environment, "KHAI_RAG_MAX_PASSAGES_PER_SOURCE", DEFAULT_MAX_PASSAGES_PER_SOURCE
+            ),
             intake_collections=_names(environment, "KHAI_RAG_INTAKE_COLLECTIONS")
             if "KHAI_RAG_INTAKE_COLLECTIONS" in environment
             else None,

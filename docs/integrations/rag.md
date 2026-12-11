@@ -25,7 +25,8 @@ Application composition owns source selection, approval and provider configurati
 4. **Index:** local SQLite metadata, per-snapshot FTS5 and sqlite-vec cosine search.
    Scope, snapshot and metadata filters apply before candidate limits. Weighted
    reciprocal rank fusion combines the vector rank and the lexical rank (weight `lexical_weight`, 0 for the
-   vector rank alone); it does not add incompatible scores.
+   vector rank alone); it does not add incompatible scores. A result keeps at most `max_passages_per_source`
+   passages of one source (0: no cap), in rank order, so one long card cannot fill it.
 5. **Publish:** stage a complete declared manifest, then atomically publish using a
    collection generation and operation ID. Failed staging leaves the previous head
    unchanged. Explicitly retired snapshots cannot be queried.

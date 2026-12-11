@@ -83,6 +83,9 @@ class SQLiteRAGConfig:
     min_cosine_similarity: float = 0.0
     # The keyword ranking's weight in the fusion: 0 ranks by vector similarity alone, 1 is equal-weight RRF.
     lexical_weight: float = 1.0
+    # Passages one source may hold in a result (0: no cap), so one long card cannot fill it and push out
+    # the other sources a question needs.
+    max_passages_per_source: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Path) or not self.path.is_absolute():
@@ -111,6 +114,9 @@ class SQLiteRAGConfig:
         weight = self.lexical_weight
         if type(weight) not in (int, float) or not math.isfinite(weight) or not 0 <= weight <= 1:
             raise ValidationError("invalid_rag_lexical_weight", "Keyword weight must be between 0 and 1")
+        cap = self.max_passages_per_source
+        if type(cap) is not int or cap < 0:
+            raise ValidationError("invalid_rag_limit", "Passages per source must be a non-negative integer")
 
 
 class SQLiteRAGStore:

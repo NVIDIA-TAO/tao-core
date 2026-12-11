@@ -13,7 +13,7 @@ workflows, licences and past findings with cited, versioned sources. It has two 
 
 | Collection | Source | Built with |
 | --- | --- | --- |
-| `khai-methods`, `khai-astra`, `khai-formats`, `khai-workflows`, `khai-recipes`, `khai-errors` | Generated from this release's code (method params and KHAI's defaults, task contracts, workflows, model packs and one card per preset, error codes) and the shipped registry | `--from khai` |
+| `khai-methods`, `khai-astra`, `khai-formats`, `khai-workflows`, `khai-recipes`, `khai-errors` | Generated from this release's code (method params and KHAI's defaults, task contracts, workflows and how a plan request is written, model packs (operations, metrics) with one card per preset and one of every configuration setting, error codes) and the shipped registry | `--from khai` |
 | `khai-findings` | Reviewed experiment results (`core/cv/knowledge/findings/*.md`) with their conditions | `--from khai` |
 | `tao-models`, `tao-deploy`, `tao-data` | tao-skill-bank at a release tag: fact sections and parameter tables; run instructions and code blocks are left out | `--from skillbank:PATH@TAG` |
 | any | Hugging Face model cards pinned to a commit; TAO documentation pages (HTML/Markdown) | `--from hf:ORG/REPO@REV`, `--from docs:DIR` |
@@ -50,8 +50,8 @@ does the same install from the command line.
 | `khai-methods` | 56 | this release | Apache-2.0 | 0.93 | 1.0 |
 | `khai-astra` | 15 | this release | Apache-2.0 | 0.85 | 1.0 |
 | `khai-formats` | 67 | this release | Apache-2.0 | 1.0 | 0.9 |
-| `khai-workflows` | 31 | this release | Apache-2.0 | 1.0 | 1.0 |
-| `khai-recipes` | 10 | this release | Apache-2.0 | 0.95 | 0.9 |
+| `khai-workflows` | 61 | this release | Apache-2.0 | 1.0 | 1.0 |
+| `khai-recipes` | 67 | this release | Apache-2.0 | 0.97 | 0.9 |
 | `khai-findings` | 9 | this release | Apache-2.0 | 0.93 | 1.0 |
 | `khai-errors` | 73 | this release | Apache-2.0 | 1.0 | 1.0 |
 | `tao-models` | 673 | tao-skill-bank 7.3.1 | Apache-2.0 | 1.0 | 1.0 |
@@ -91,7 +91,7 @@ it writes its questions) needs `refresh --no-evaluation`, which publishes withou
 `refresh` never changes a published snapshot: a snapshot that fails the gate stays staged and the report says
 why. Agents never fetch or write knowledge; a `knowledge_search` that finds nothing close enough records an
 update request instead. The shipped question set covers the `khai-*` collections (`core/cv/knowledge/eval/khai.yaml`,
-100 questions) and the `tao-*` collections converted from tao-skill-bank 7.3.1 (`eval/tao.yaml`, 37 questions, 3 of
+108 questions) and the `tao-*` collections converted from tao-skill-bank 7.3.1 (`eval/tao.yaml`, 37 questions, 3 of
 them unanswerable); `--questions` replaces it with a site file. Measure `evaluate` on the site's embedding model
 and set `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` from it: the TAO cards are longer and score unrelated questions higher,
 so a collection pattern can have its own floor. Granite R2 scores unrelated questions much higher than

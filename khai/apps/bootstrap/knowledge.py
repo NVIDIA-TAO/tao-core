@@ -82,6 +82,7 @@ async def open_knowledge(
             embedding_space=embedder.space,
             min_cosine_similarity=settings.min_cosine_similarity,
             lexical_weight=settings.fusion_lexical_weight,
+            max_passages_per_source=settings.max_passages_per_source,
         ),
         embedder,
         telemetry=telemetry,

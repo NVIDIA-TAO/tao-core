@@ -53,6 +53,7 @@ egress in the deployment before enabling RAG.
 | `KHAI_RAG_MAX_CONTENT_CHARS` | Document evidence character allowance, default 20,000; additive to the catalog allowance. This is not a model tokenizer. |
 | `KHAI_RAG_RETRIEVAL_MODE` | `hybrid` (default): the vector and keyword rankings fused, each record scoring 1/(60 + its vector rank) + w/(60 + its keyword rank); `dense`: the vector ranking alone, no keyword search. |
 | `KHAI_RAG_LEXICAL_WEIGHT` | w above, 0 to 1, default 0.1. With Granite R2 on BEIR SciFact, nDCG@10 was 0.767 at 0.1, 0.758 vector-only and 0.729 at 1 (equal-weight RRF); a weak model such as `all-MiniLM-L6-v2` gains from 1 (0.688 against 0.645 vector-only). |
+| `KHAI_RAG_MAX_PASSAGES_PER_SOURCE` | Passages one source (card) may hold in a result, default 2; 0: no cap. A long card, such as a model's configuration, then cannot fill the result and push out the other cards a question needs. |
 | `KHAI_RAG_PACK_DIRECTORY` | The knowledge pack the gateway installs when it starts; default the one shipped in `apps/knowledge_pack`, empty for none. |
 | `KHAI_RAG_MIN_COSINE_SIMILARITY` | Vector candidate floor, default 0.0. Calibrate per model/corpus; a cosine score is not answer confidence. Keyword matches may independently qualify. |
 | `KHAI_RAG_FAILURE_MODE` | `required` by default; explicit `omit_unavailable` allows configured availability failures to omit document evidence. Invalid evidence still fails. |

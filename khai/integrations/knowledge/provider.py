@@ -5,6 +5,7 @@
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -253,6 +254,7 @@ class KnowledgeProvider:
                     raise CapabilityError(
                         "embedding_space_mismatch", "Stored index uses another embedding space"
                     )
+            candidates = max(query.limit, config.candidate_limit)
             identifiers = self._store.index.rank(
                 connection,
                 rows=rows,
@@ -261,11 +263,12 @@ class KnowledgeProvider:
                 parameters=parameters,
                 text=query.text,
                 vector=result.vectors[0],
-                candidate_limit=max(query.limit, config.candidate_limit),
+                candidate_limit=candidates,
                 minimum_cosine=config.min_cosine_similarity
                 if query.min_similarity is None
                 else max(config.min_cosine_similarity, query.min_similarity),
-                limit=query.limit,
+                # With a cap per source, every fused candidate is read and the cap applied in rank order.
+                limit=candidates if config.max_passages_per_source else query.limit,
                 require_dense=query.min_similarity is not None,
                 lexical_weight=config.lexical_weight,
             )
@@ -279,9 +282,13 @@ class KnowledgeProvider:
                     (canonical(query.session.scope), *values),
                 ).fetchall()
             }
-            evidence = tuple(
-                EvidenceChunk(record=KnowledgeRecord.from_dict(json.loads(by_id[identifier]["payload"])))
-                for identifier in identifiers
+            evidence = _per_source(
+                (
+                    EvidenceChunk(record=KnowledgeRecord.from_dict(json.loads(by_id[identifier]["payload"])))
+                    for identifier in identifiers
+                ),
+                config.max_passages_per_source,
+                query.limit,
             )
             for item in evidence:
                 query.require_matches(item)
@@ -358,3 +365,18 @@ class KnowledgeProvider:
                 predicates.append(f"r.{name}=?")
                 parameters += (value,)
         return " AND ".join(predicates), parameters
+
+
+def _per_source(ranked: Iterable[EvidenceChunk], cap: int, limit: int) -> tuple[EvidenceChunk, ...]:
+    """The first ``limit`` passages in rank order, keeping at most ``cap`` per source (0: no cap)."""
+    kept: list[EvidenceChunk] = []
+    per_source: dict[str, int] = {}
+    for item in ranked:
+        source = item.record.provenance.source_id
+        if cap and per_source.get(source, 0) >= cap:
+            continue
+        per_source[source] = per_source.get(source, 0) + 1
+        kept.append(item)
+        if len(kept) == limit:
+            break
+    return tuple(kept)
