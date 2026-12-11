@@ -93,7 +93,11 @@ def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path,
     run = asyncio.run(agents.supervisor.supervise("owner", "plan-1", None, ()))
     assert run.error is None
     assert len(requests) == 2
-    assert requests[0][2]["tools"]
+    assert requests[0][2]["tools"][-1]["name"] == "skill_load"
+    # The supervisor's prompt lists its skills; their instructions arrive only through skill_load.
+    system = requests[0][2]["input"][0]["content"]
+    assert "- `run-report`:" in system and "- `next-teacher`:" in system and "- `plan-command`:" in system
+    assert "mined_selection.json" not in system and "supports_epochs" not in system
 
     for point in ("iteration_settings", "routing", "next_branch", "students", "next_fit_action"):
         task = AgentTask(f"decide.{point}", {}, {"type": "object", "required": ["ok"]}, {"ok": False})

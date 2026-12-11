@@ -189,8 +189,9 @@ async def _generate(
     """One model call, each attempt within ``timeout_seconds`` (``model_timeout``); a rate-limited
     or overloaded endpoint is retried as ``retries`` says (``khai.core.llm.retry``: exponential
     backoff, the endpoint's ``Retry-After`` first). Each attempt is logged as ``llm.call`` with its
-    duration and token counts or its error, each retry as ``llm.retry`` and the failure that ends
-    the retries as ``llm.retries_exhausted``, which is then raised."""
+    duration and token counts (input, of which cached, and output) or its error, each retry as
+    ``llm.retry`` and the failure that ends the retries as ``llm.retries_exhausted``, which is then
+    raised."""
     model = request.model.model.name
     attempts = 0
 
@@ -227,6 +228,7 @@ async def _generate(
             duration_ms=elapsed_ms(started),
             finish_reason=turn.finish_reason.value,
             input_tokens=turn.usage.input_tokens,
+            cached_input_tokens=turn.usage.cached_input_tokens,
             output_tokens=turn.usage.output_tokens,
             tool_calls=[call.name for call in turn.tool_calls] or None,
         )

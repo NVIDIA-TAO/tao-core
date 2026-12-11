@@ -6,8 +6,9 @@
 A request is, in order: the agent's instructions; retrieved evidence (memory for the gateway agent,
 knowledge for any agent whose definition has a retrieval policy); the public conversation (the
 gateway agent only), as whole exchanges; the task (an internal agent's structured task, or the
-user's new message); and the run's tool exchange so far, kept whole. The model must support the
-request (``require_supported_by``), and the output plus ``context_reserve_tokens`` are kept free.
+user's new message); and the run's tool exchange so far, kept whole unless the agent's
+``keep_tool_results`` limit clears its older tool results (``tool_results``). The model must support
+the request (``require_supported_by``), and the output plus ``context_reserve_tokens`` are kept free.
 
 Size is governed by the tokens the provider reports for each call (Chat Completions ``usage``),
 which count the whole request as the model saw it:
@@ -63,6 +64,7 @@ from khai.harness.context.retrieval import (
     RetrievalQueries,
 )
 from khai.harness.context.summaries import ContextSummary, SummaryKind
+from khai.harness.context.tool_results import clear_old_tool_results
 from khai.harness.tools.dispatcher import ToolDispatcher
 
 SHRINK_ABOVE = 0.8  # share of the input budget the previous turn used: drop old exchanges
@@ -321,7 +323,7 @@ class ContextBuilder:
             messages=(
                 request.messages[0],
                 Message(role=Role.USER, content=self._task_text(context)),
-                *context.exchange,
+                *clear_old_tool_results(context.exchange, definition.limits.keep_tool_results),
             ),
         )
         return packer.pack(
@@ -411,6 +413,7 @@ class ContextBuilder:
         if summaries:
             instructions += "\n\n" + SUMMARY_RULES
         start = 0 if context.exchange_summary is None else context.exchange_summary.source_count
+        exchange = clear_old_tool_results(context.exchange[start:], definition.limits.keep_tool_results)
         request = LLMRequest(
             request_id=uuid.uuid4().hex,
             model=definition.model,
@@ -421,7 +424,7 @@ class ContextBuilder:
                 *(message for group in self._exchanges(context) for message in group),
                 Message(role=Role.USER, content=self._task_text(context)),
                 *((summaries[SummaryKind.EXCHANGE],) if SummaryKind.EXCHANGE in summaries else ()),
-                *context.exchange[start:],
+                *exchange,
             ),
             tools=self.definitions_for(definition) if definition.limits.max_tool_calls > 0 else (),
             response_schema=definition.output_schema,

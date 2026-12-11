@@ -21,6 +21,9 @@ tool implementation, select a CV recipe, or deliver a user response.
   with `model_timeout` past `model_timeout_seconds`, each tool call past its
   timeout, and the whole run with `run_timeout` past
   `invocation_timeout_seconds`; counters remain bounded for the same invocation.
+  `keep_tool_results` (default None: all) is how many of the run's newest tool
+  results each request carries whole; older ones are cleared in the request
+  ([the tool-result window](skills.md#the-tool-result-window)).
 - **AgentCatalog.resolve(AgentRef)**: exact-version lookup. Duplicate references
   fail during construction; an unknown name/version fails without fallback.
 
@@ -72,7 +75,8 @@ instructions, schemas, exact tools and permitted targets. The diagram's
 dependency or repository. The profiles are `intake_definition` (Intake: the
 gateway, handing off to the CV agent), `cv_agent_definition` and
 `plan_supervisor_definition` (internal agents with their task `input_schema`);
-their instructions are in `agents/instructions/`. The application registers them
+their instructions are in `agents/instructions/`. The plan supervisor's also end
+with the Skills index, and it has the `skill_load` tool ([skills](skills.md)). The application registers them
 in one `AgentCatalog` and resolves each by its exact reference.
 
 Intake remains the configured public gateway. Internal agents receive structured

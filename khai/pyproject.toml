@@ -65,7 +65,7 @@ version = { attr = "khai.__version__" }
 
 # setup.py lists the packages (this folder is the `khai` package itself).
 [tool.setuptools.package-data]
-khai = ["py.typed"]
+khai = ["py.typed", "skills/**/*"]
 "khai.core" = ["cv/**/*.yaml"]
 "khai.apps" = ["config/*.json"]
 "khai.harness.agents.instructions" = ["*.md"]

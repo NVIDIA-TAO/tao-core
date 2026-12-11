@@ -42,6 +42,7 @@ from khai.harness.cv.loop.session import endpoint_defaults, load_site
 from khai.harness.cv.loop.store import LoopStore, Proposal
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.logs import CorrelationFilter, TextFormatter
+from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
 from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
 
@@ -258,12 +259,14 @@ def test_each_agent_has_packaged_instructions_without_skill_front_matter(agent):
 
 def test_the_plan_supervisor_reports_the_kpis_change_and_the_outcome_that_finish_returns():
     """Its final report quotes what ``finish`` returns in ``delivery``: the KPI against the baseline
-    (QAA-132), copied rather than computed, and what a plan that runs one workflow found."""
-    text = agent_instructions(PLAN_SUPERVISOR)
+    (QAA-132), copied rather than computed, and what a plan that runs one workflow found. The final
+    report is its ``run-report`` skill, which its instructions tell it to load when the plan ends."""
+    report = load_skills().skills["run-report"].instructions
 
-    assert "from `delivery.kpi_change`, never computed by you" in text
-    assert "`relative_change`, a fraction: 0.1 is\n     +10%" in text
-    assert "Take the numbers from\n     the `finish` result's `delivery.outcome`" in text
+    assert "load the `run-report` skill" in agent_instructions(PLAN_SUPERVISOR)
+    assert "from `delivery.kpi_change`, never computed by you" in report
+    assert "`relative_change`, a fraction: 0.1 is\n  +10%" in report
+    assert "Take the numbers from\n  the `finish` result's `delivery.outcome`" in report
 
 
 def test_a_role_without_instructions_gets_only_the_tool_rules():

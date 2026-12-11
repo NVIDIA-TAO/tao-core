@@ -3,7 +3,8 @@
 
 """The runtime agents' instructions: one Markdown file per agent, part of that agent's system
 prompt. They ship with khai.harness as package data (``<agent>.md``, read with
-``importlib.resources``) and are not developer skills: no front matter, not named ``SKILL.md``.
+``importlib.resources``) and are not skills (``khai/skills/``, which an agent loads only when it
+needs one: ``khai.harness.skills``): no front matter, not named ``SKILL.md``.
 """
 
 from importlib.resources import files

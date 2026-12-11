@@ -15,13 +15,14 @@ ENV UV_PYTHON_DOWNLOADS=never \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1
 WORKDIR /app
-# This folder is both the project and the `khai` package: its metadata, its root module and the
-# four packages.
+# This folder is both the project and the `khai` package: its metadata, its root module, the
+# four packages and the agents' skills.
 COPY pyproject.toml setup.py uv.lock README.md __init__.py py.typed ./
 COPY core ./core
 COPY harness ./harness
 COPY integrations ./integrations
 COPY apps ./apps
+COPY skills ./skills
 # --locked fails the build if uv.lock is out of date with pyproject.toml.
 # --no-editable installs real copies, so the runtime image needs no source.
 RUN uv sync --locked --no-dev --no-editable --extra apps

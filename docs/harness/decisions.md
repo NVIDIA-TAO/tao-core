@@ -326,6 +326,17 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   are the facts (`log_event`); prompts, tool arguments, tool results and keys are never logged.
   khai.harness only emits; the application installs the handler, `CorrelationFilter` and a
   formatter.
+- **Procedures an agent needs only sometimes are skills it loads; old tool results are cleared.**
+  A run's first request is its instructions, ending with the Skills index (each skill's name and
+  description), and its task: no skill's instructions are put in a prompt up front. The agent
+  loads a skill with `skill_load` when the situation calls for it, and the skill stays in its
+  context for the rest of the run. The plan supervisor's plan-command, next-teacher and
+  final-report procedures moved from its instructions into the skills `plan-command`,
+  `next-teacher` and `run-report`, so every wake-up pays only for what it uses. Each of its
+  requests keeps the newest 5 tool results whole (`keep_tool_results`); older ones become stubs
+  with their call ids, and the long arguments of their calls (generated code) are cleared, but
+  never in the stored exchange. Skills live only in `khai/skills/` and are read once at start-up;
+  an invalid skill stops the gateway. See [skills](skills.md).
 
 ## Limitations
 

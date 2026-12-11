@@ -56,6 +56,7 @@ from khai.harness.sessions.lifecycle import (
     SessionLifecycle,
     SessionStores,
 )
+from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.registry import ToolRegistry
 from khai.integrations.storage.s3_endpoints import S3EndpointRegistry
@@ -646,7 +647,9 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         api_key_env_var=profile.api_key_env_var if profile.api_key_set else None, use_responses=True,
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
-    definition = plan_supervisor_definition(plan_model, internal)
+    skills = load_skills()  # khai/skills/: an invalid skill stops start-up
+    registry.register(skills.binding())
+    definition = plan_supervisor_definition(plan_model, internal, skills)
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)
