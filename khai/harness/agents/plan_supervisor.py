@@ -6,18 +6,24 @@ user's commands about it.
 
 The plan executor wakes it for two reasons:
 
-- ``decide``: a gear stage ended (the plan's ``next`` is ``decide``). It reads the plan's status,
-  judges the latest stage against its targets and runs one decision: the next teacher
-  (``propose``), the Model Gear (``model-gear``) or the end of the plan (``finish``); each
-  decision writes the plan's next revision. When the plan ends, its report is the final report
-  that Intake gives the user.
+- ``decide``: the plan waits for it (``next`` is ``decide``): a new attempt needs its baseline, or a
+  workflow segment ended (``cv/segments.py``). It reads the plan's status and runs one thing: the
+  attempt's next segment (``workflow-run``: the baseline, then one DEFT round each), or, judging the
+  attempt's kept checkpoint against its targets, a decision: the next teacher (``propose``) or the end
+  of the plan (``finish``); each decision writes the plan's next revision. When the plan ends, its
+  report is the final report that Intake gives the user.
 - ``command``: the user told Intake to change or stop the plan (a plan command, ``next`` is
   ``command``). It replaces the plan with one that has the change (``replan``) or stops it
   (``stop``); its report is what Intake tells the user.
 
 Its memory of the plan is its earlier reports, stored with the plan (the ``runs`` action); the
-plan state itself always comes from the khai.cv tools. Decisions inside a gear (gap analysis,
-mining rounds, NAS candidates) will be added here as the gears ask for them.
+plan state itself always comes from the khai.cv tools.
+
+Each run starts from its instructions, the Skills index and the task only. The procedures it needs
+only sometimes are skills it loads with ``skill_load`` (``khai/skills/``): ``deft-loop`` and
+``workflow`` to write and run the segments, ``plan-command`` for a plan command, ``next-teacher`` to
+propose the next teacher and ``run-report`` for the final report. Like every agent's, its long tool
+results are summarized once it read them (``khai.harness.context.tool_results``).
 """
 
 from collections.abc import Mapping, Sequence
@@ -38,13 +44,17 @@ from khai.harness.agents.khai_cv_tool import (
 )
 from khai.harness.agents.task_agent import AgentRun, TaskAgent
 from khai.harness.context.builder import ContextBuilder
+from khai.harness.skills import Skills
 from khai.harness.tools.registry import ToolContext
+from khai.harness.tools.sandbox import SANDBOX_SKILL, SANDBOX_TOOL_REFS
 
 PLAN_SUPERVISOR = AgentRef(name="khai-plan-supervisor", version=__version__)
 SUPERVISE_TASK_NAME = "plan_supervision"
 DECIDE = "decide"
 COMMAND = "command"
 COMMAND_FIELDS = ("command_id", "kind", "text")
+# the skills its instructions name
+SKILLS = ("deft-loop", "workflow", "plan-command", "next-teacher", "run-report")
 
 PLAN_SUPERVISOR_RULES = """\
 You are the KHAI plan supervisor. You drive one fine-tune plan through its gears and act on the
@@ -53,25 +63,26 @@ user's commands about it with the khai-cv tools, following your instructions bel
 You are woken with a JSON task: `instruction`, the `plan_id`, the `command` (with `command`) and
 your `earlier_reports` for this plan, oldest first.
 
-- `decide`: a gear stage ended. Read the plan's status; when `next` is `decide`, judge the latest
-  stage and run the matching decision action; when it is `wait`, `queued` or `done`, change
-  nothing. Make at most one decision per wake-up, then end with your report: the plan executor
-  wakes you again when the next stage ends, even if a later `status` already shows it.
+- `decide`: the plan waits for you: a new attempt needs its baseline, or a workflow segment ended.
+  Read the plan's status; when `next` is `decide`, run the attempt's next segment or, judging the
+  attempt's kept checkpoint, the matching decision action; when it is `wait`, `queued` or `done`,
+  change nothing. Run at most one segment or decision per wake-up, then end with your report: the
+  plan executor wakes you again when the segment ends, even if a later `status` already shows it.
 - `command`: the user commanded a change or a stop of the plan (`command.kind`, and
-  `command.text` in Intake's words). Handle only this plan command (step 3, "Handle the user's plan
-  command", below), even when a decision is also due: it is handled after.
+  `command.text` in Intake's words). Load the `plan-command` skill and handle only this plan
+  command, even when a decision is also due: it is handled after.
 
 You never talk to the user and never ask questions. End with a short report:
 
 - after a `command`: what you did (the new plan id and the change, or the plan's status after
   the stop) or why you could not, and, when the command lacks something, start with
   `Needs from the user:` followed by exactly what is missing, in plain words;
-- when the plan ends (step 7, "When the plan ends", below): the final report that Intake gives the
+- when the plan ends (the `run-report` skill): the final report that Intake gives the
   user, complete: the model to deploy and its checkpoint, what it measured against every target
   and the GPU hours used; or, when nothing fits, what each teacher measured and what the user
   could change. Never shorten it to one line;
-- otherwise: what the latest stage measured against its targets, what you did and why, and the
-  plan's status and `next` after your action.
+- otherwise: what the last segment measured (the numbers and evidence ids of its digest), what you
+  ran or decided and why, and the plan's status and `next` after your action.
 """
 
 
@@ -108,19 +119,25 @@ class SuperviseTask:
         return {"instruction": COMMAND, "plan_id": self.plan_id, "command": dict(self.command)}
 
 
-def plan_supervisor_definition(model: AgentModelConfig, limits: ExecutionLimits) -> AgentDefinition:
-    """The plan supervisor: its rules, then the khai.cv tool rules and its agent instructions
-    (``instructions/plan-supervisor.md``); the supervisor-role khai.cv tools."""
-    return AgentDefinition(
+def plan_supervisor_definition(
+    model: AgentModelConfig, limits: ExecutionLimits, skills: Skills, *, sandbox: bool = False
+) -> AgentDefinition:
+    """The plan supervisor: its rules, then the khai.cv tool rules, its agent instructions
+    (``instructions/plan-supervisor.md``) and the index of its ``SKILLS``; the supervisor-role
+    khai.cv tools and ``skill_load``. ``skills`` must hold every one of ``SKILLS``. With
+    ``sandbox`` (the gateway has a code sandbox), also ``exec_bash``, ``exec_python`` and the
+    ``run-code`` skill."""
+    definition = AgentDefinition(
         ref=PLAN_SUPERVISOR,
         task_name=SUPERVISE_TASK_NAME,
         instructions=f"{PLAN_SUPERVISOR_RULES}\n{khai_cv_instructions(PLAN_SUPERVISOR_ROLE)}",
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE),
+        allowed_tools=(*khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE), *(SANDBOX_TOOL_REFS if sandbox else ())),
         input_schema=TASK_SCHEMA,
     )
+    return skills.add_to(definition, (*SKILLS, SANDBOX_SKILL) if sandbox else SKILLS)
 
 
 class PlanSupervisor:

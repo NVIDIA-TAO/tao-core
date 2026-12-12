@@ -1,0 +1,16 @@
+{
+  "segment": "round-2",
+  "round": 2,
+  "steps": [
+    {"id": "gap", "op": "analyze", "in": {"evaluation": "@best.eval"}},
+    {"id": "mine", "op": "mine", "in": {"report": "@gap", "pool": "role:mining_pool"}},
+    {
+      "id": "train",
+      "op": "train",
+      "in": {"checkpoint": "@start", "selection": ["@trained", "@mine"]},
+      "params": {"epochs": 3}
+    },
+    {"id": "eval", "op": "evaluate", "in": {"checkpoint": "@train", "dataset": "role:proxy"}},
+    {"id": "best", "builtin": "keep_best", "in": {"candidate": "@eval"}}
+  ]
+}

@@ -177,8 +177,16 @@ def test_explicit_reserve_is_preserved_and_checked_against_discovered_limits():
     assert resolved.context_reserve_tokens == 0
 
 
-def test_discovered_output_limit_validates_compaction_summary_cap():
+def test_discovered_output_limit_lowers_the_default_summary_cap():
     configured = settings(compaction=CompactionSettings())
+    result = DiscoveredModelLimits(max_context_tokens=16000, max_output_tokens=512)
+    with patch(DISCOVER, new_callable=AsyncMock, return_value=result):
+        resolved = asyncio.run(resolve_llm_settings(configured))
+    assert resolved.max_output_tokens == resolved.compaction.max_output_tokens == 512
+
+
+def test_discovered_output_limit_refuses_a_configured_summary_cap_above_it():
+    configured = settings(compaction=CompactionSettings(max_output_tokens=900))
     result = DiscoveredModelLimits(max_context_tokens=16000, max_output_tokens=512)
     with patch(DISCOVER, new_callable=AsyncMock, return_value=result), pytest.raises(ValidationError) as caught:
         asyncio.run(resolve_llm_settings(configured))

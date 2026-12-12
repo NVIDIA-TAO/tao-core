@@ -1,6 +1,7 @@
 # Context compaction
 
-Compaction is opt-in per `AgentDefinition`. It summarizes older completed public
+Compaction is set per `AgentDefinition` (the application sets it for its agents unless
+`KHAI_CONTEXT_COMPACTION=false`: [apps](../apps/context-compaction.md)). It summarizes older completed public
 conversation exchanges and older completed assistant/tool exchanges within an
 invocation. The current task, agent instructions, tool definitions, and configured
 recent exchanges stay verbatim. Original messages remain in their existing stores;
@@ -64,7 +65,11 @@ agent = replace(agent, compaction=CompactionPolicy(
 3. Above `trigger_ratio`, it summarizes complete older public exchanges first,
    then complete older private tool exchanges. It retains at least
    `keep_recent_exchanges` in each source. With compaction enabled the legacy
-   `history_messages` window does not silently discard unsummarized history.
+   `history_messages` window does not silently discard unsummarized history. A private exchange
+   summary ends by naming, with a reason each, the skills the summarized exchange loaded that the
+   agent still needs (`loaded_skills` in its request, `needed_skills`, the summary's `skills`); the
+   request carries their reads whole right after the summary, and the summarizer reads each long
+   result as the summary the agent read ([skills](skills.md#long-tool-results-and-skills-in-a-runs-context)).
 4. Each summary request is itself counted and bounded. Large histories are processed
    in complete-exchange batches with the previous summary, at most
    `max_summary_calls` across the whole invocation. The goal is `target_ratio`;
@@ -144,4 +149,4 @@ the complete subsequent request is always counted or estimated.
 A model response consisting of an enormous single tool result may leave no safe
 complete block that fits a summary request. Earlier reports embedded inside the
 current structured task are deliberately not rewritten. The separate one-call
-gear decision helper does not use this tool loop and is unchanged.
+agent task helper (`agents/agent_tasks.py`) does not use this tool loop and is unchanged.

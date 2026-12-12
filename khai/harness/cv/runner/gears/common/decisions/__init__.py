@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Gear-independent decisions: the KPI & Config checker (``checker``: the KPI, its stop and the next
-branch), keep-best checkpoint (``checkpoints``), root cause (``rootcause``).
+branch) and keep-best checkpoint (``checkpoints``).
 """
 
 from khai.harness.cv.runner.gears.common.decisions.checker import (

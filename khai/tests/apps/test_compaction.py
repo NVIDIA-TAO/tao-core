@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in compaction configuration and estimated counting without tokenizer dependencies."""
+"""Compaction configuration (on by default) and estimated counting without tokenizer dependencies."""
 
 import asyncio
 import builtins
@@ -40,8 +40,8 @@ def settings(**overrides):
     return LLMSettings.from_environment({**LLM_ENV, **COMPACTION_ENV, **overrides})
 
 
-def test_compaction_is_disabled_by_default_and_does_not_create_estimator():
-    configured = LLMSettings.from_environment(LLM_ENV)
+def test_compaction_turned_off_does_not_create_estimator():
+    configured = LLMSettings.from_environment({**LLM_ENV, "KHAI_CONTEXT_COMPACTION": "false"})
     assert configured.compaction is None
     with patch(
         "khai.apps.bootstrap.factory.EstimatedTokenCounter", side_effect=AssertionError("must not create")
@@ -54,9 +54,9 @@ def test_compaction_is_disabled_by_default_and_does_not_create_estimator():
     assert agents.intake._builder._packer is None
 
 
-def test_compaction_needs_only_opt_in_and_uses_default_policy():
-    configured = settings().compaction
-    assert configured == CompactionSettings()
+def test_compaction_is_on_by_default_with_the_default_policy():
+    configured = LLMSettings.from_environment(LLM_ENV).compaction
+    assert configured == settings().compaction == CompactionSettings()
     policy = configured.policy()
     assert (policy.trigger_ratio, policy.target_ratio, policy.keep_recent_exchanges) == (0.8, 0.6, 2)
     assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (1024, 30, 4)
@@ -93,6 +93,14 @@ def test_compaction_environment_configures_all_policy_limits():
 def test_invalid_compaction_configuration_fails_before_provider_setup(overrides):
     with pytest.raises(ValidationError):
         settings(**overrides)
+
+
+def test_without_a_model_default_compaction_is_off_and_only_an_explicit_one_fails():
+    assert LLMSettings.from_environment({}) is None
+    assert LLMSettings.from_environment({"KHAI_CONTEXT_COMPACTION": "false"}) is None
+    with pytest.raises(ValidationError) as caught:
+        LLMSettings.from_environment({"KHAI_CONTEXT_COMPACTION": "true"})
+    assert caught.value.code == "missing_llm_setting"
 
 
 @pytest.mark.parametrize("with_cv", [False, True])

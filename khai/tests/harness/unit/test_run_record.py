@@ -148,6 +148,29 @@ def test_a_final_record_answers_the_first_screen_from_rules_and_measurements():
     assert row in report
 
 
+def test_a_v0_3_record_with_the_gear_agents_decision_provenance_renders_without_it():
+    """v0.4 dropped ``provenance.decision_provenance``: a saved v0.3 record that carries it is read as
+    before, the field ignored."""
+    rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
+    record = run_record.build(_plan(rounds), run_record.FINAL)
+    assert set(record["provenance"]) == {"teachers", "checkpoint_source"}
+    decision = {"attempt": 1, "stage": "data", "step": "i1_route", "answered_by": "default"}
+    saved = {
+        **record,
+        "header": {**record["header"], "schema_version": "khai.run-record.v0.3"},
+        "provenance": {
+            **record["provenance"],
+            "decision_provenance": {
+                "schema_version": 1,
+                "llm_decisions": 0,
+                "default_decisions": 1,
+                "decisions": [decision],
+            },
+        },
+    }
+    assert run_record.render(saved) == run_record.render(record)
+
+
 def test_a_cause_keeps_its_id_across_rounds_and_pauses_after_two_unclear_attempts():
     rounds = [
         _round(1, [_group(*GREY, 10, 0.2, 0.32)], 0.60, 0.61),
@@ -639,7 +662,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.3"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.4"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report

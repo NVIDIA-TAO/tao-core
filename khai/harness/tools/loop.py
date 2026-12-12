@@ -17,6 +17,7 @@ from khai.core.llm.retry import RetryPolicy, with_retries
 from khai.core.telemetry import observe
 from khai.harness.context.checkpoints import CheckpointPersistenceError, LoopCheckpoint
 from khai.harness.context.compaction import ContextCompactor
+from khai.harness.context.tool_results import long_result, summarize_result
 from khai.harness.logs import elapsed_ms, log_event, notice_logger
 from khai.harness.tools.dispatcher import DispatchContext
 from khai.harness.tools.registry import ToolContext
@@ -49,7 +50,10 @@ async def run_tool_loop(
 
     Each request is built by ``builder`` (instructions, evidence retrieved once for the run,
     history, task, the exchange so far). Tool calls run one after another through the dispatcher,
-    which turns every outcome into a tool result. The run fails with ``tool_rounds_exhausted``
+    which turns every outcome into a tool result. A result over the definition's
+    ``long_tool_result_tokens`` is summarized by the same model while the next call reads it whole;
+    the request after that carries the summary instead (``context.tool_results``). The run fails
+    with ``tool_rounds_exhausted``
     after ``max_model_turns`` calls that still ask for tools, ``tool_calls_exhausted`` past
     ``max_tool_calls``, ``context_budget_exceeded`` when a request used more than the input
     budget (the provider's count), ``model_timeout`` when one model call takes longer than
@@ -121,6 +125,7 @@ async def _run(
             summary_calls=compactor.calls,
             history_summary=current.history_summary,
             exchange_summary=current.exchange_summary,
+            result_summaries=current.result_summaries,
         )
         tool_context.last_checkpoint = snapshot
         if tool_context.checkpoint is not None:
@@ -146,41 +151,60 @@ async def _run(
             knowledge=report["knowledge"]["status"],
             retrieval_seconds=round(prepared.retrieval_seconds, 3),
         )
-    for index in range(limits.max_model_turns):
-        if index:
-            context = await compactor.compact(replace(context, exchange=exchange), save)
-            request = await asyncio.to_thread(builder.build, context, evidence)
-        else:
-            request = prepared.request
-        model_turns += 1
-        await save(context)
-        turn = await _generate(llm, request, limits.model_timeout_seconds, builder.retries)
-        if not turn.tool_calls or not definition.allowed_tools:
-            return ToolLoopResult(
-                turn=turn,
-                exchange=exchange,
-                context_report=report,
-                checkpoint=tool_context.last_checkpoint,
-            )
-        calls += len(turn.tool_calls)
-        exchange = (*exchange, turn.as_message())
-        context = replace(context, exchange=exchange)
-        await save(context)
-        builder.check_usage(definition, turn)
-        if calls > limits.max_tool_calls:
-            raise ProviderError(
-                "tool_calls_exhausted",
-                f"The model asked for more than {limits.max_tool_calls} tool calls",
-            )
-        for call in turn.tool_calls:
-            result = await builder.dispatcher.invoke(call, dispatch)
-            exchange = (*exchange, Message.from_tool_result(result))
+    summarizing: dict[str, asyncio.Task[str | None]] = {}  # long results' summaries, by call id
+    newest: set[str] = set()  # the calls of the latest model turn, whose results no call has read
+    try:
+        for index in range(limits.max_model_turns):
+            if index:
+                read = [call_id for call_id in summarizing if call_id not in newest]
+                if read:  # results the last call read whole: from now on, their summaries
+                    summaries = dict(context.result_summaries)
+                    for call_id in read:
+                        summary = await summarizing.pop(call_id)
+                        if summary is not None:
+                            summaries[call_id] = summary
+                    context = replace(context, result_summaries=summaries)
+                context = await compactor.compact(context, save)
+                request = await asyncio.to_thread(builder.build, context, evidence)
+            else:
+                request = prepared.request
+            model_turns += 1
+            await save(context)
+            turn = await _generate(llm, request, limits.model_timeout_seconds, builder.retries)
+            if not turn.tool_calls or not definition.allowed_tools:
+                return ToolLoopResult(
+                    turn=turn,
+                    exchange=exchange,
+                    context_report=report,
+                    checkpoint=tool_context.last_checkpoint,
+                )
+            calls += len(turn.tool_calls)
+            exchange = (*exchange, turn.as_message())
             context = replace(context, exchange=exchange)
             await save(context)
-    raise ProviderError(
-        "tool_rounds_exhausted",
-        f"The model still asked for tools after {limits.max_model_turns} calls",
-    )
+            builder.check_usage(definition, turn)
+            if calls > limits.max_tool_calls:
+                raise ProviderError(
+                    "tool_calls_exhausted",
+                    f"The model asked for more than {limits.max_tool_calls} tool calls",
+                )
+            newest = {call.call_id for call in turn.tool_calls}
+            for call in turn.tool_calls:
+                result = await builder.dispatcher.invoke(call, dispatch)
+                exchange = (*exchange, Message.from_tool_result(result))
+                context = replace(context, exchange=exchange)
+                await save(context)
+                if long_result(call, result, limits.long_tool_result_tokens):
+                    summarizing[call.call_id] = asyncio.create_task(
+                        summarize_result(llm, definition, call, result, builder.retries)
+                    )
+        raise ProviderError(
+            "tool_rounds_exhausted",
+            f"The model still asked for tools after {limits.max_model_turns} calls",
+        )
+    finally:  # a summary no request will carry: the run ended
+        for task in summarizing.values():
+            task.cancel()
 
 
 async def _generate(
@@ -189,8 +213,9 @@ async def _generate(
     """One model call, each attempt within ``timeout_seconds`` (``model_timeout``); a rate-limited
     or overloaded endpoint is retried as ``retries`` says (``khai.core.llm.retry``: exponential
     backoff, the endpoint's ``Retry-After`` first). Each attempt is logged as ``llm.call`` with its
-    duration and token counts or its error, each retry as ``llm.retry`` and the failure that ends
-    the retries as ``llm.retries_exhausted``, which is then raised."""
+    duration and token counts (input, of which cached, and output) or its error, each retry as
+    ``llm.retry`` and the failure that ends the retries as ``llm.retries_exhausted``, which is then
+    raised."""
     model = request.model.model.name
     attempts = 0
 
@@ -227,6 +252,7 @@ async def _generate(
             duration_ms=elapsed_ms(started),
             finish_reason=turn.finish_reason.value,
             input_tokens=turn.usage.input_tokens,
+            cached_input_tokens=turn.usage.cached_input_tokens,
             output_tokens=turn.usage.output_tokens,
             tool_calls=[call.name for call in turn.tool_calls] or None,
         )

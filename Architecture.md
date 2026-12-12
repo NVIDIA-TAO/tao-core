@@ -47,7 +47,7 @@ Three KHAI programs:
    gateway over REST and server-sent events on loopback (`127.0.0.1:8650`).
 2. **The gateway** (`khai gateway serve`, one per deployment) runs directly as a Linux user service or in
    the `khai-gateway:v1.0` image using OpenShell or Docker. It keeps sessions in SQLite, runs Intake, CV and Feedback
-   on the harness endpoint, and runs the supervisor and agent-backed gear decisions on the DEFT endpoint.
+   on the harness endpoint, and runs the supervisor on the DEFT endpoint.
    It hosts the plan scheduler and executor threads, which drive each plan's gear sessions on the host. It downloads
    the teacher's files into the models store and sends every Job to a worker through its compute
    controller and its worker listener (WebSocket, `0.0.0.0:2333`, open enrollment).

@@ -30,11 +30,14 @@ rag-local = ["khai[rag-index]", "sentence-transformers>=3.3,<7", "torch>=2.2"]
 rag-endpoint = ["khai[rag-index]", "httpx>=0.27,<1"]
 rag-pdf = ["pypdf>=5,<7"]
 rag-storage = ["khai[s3]"]
+# khai.integrations.sandbox: agents' scripts in OpenShell sandboxes, for a gateway on the host. The
+# OpenShell SDK needs Python 3.11 or later; on 3.10 agents get no sandbox.
+sandbox = ["openshell>=0.1.6,<0.2; python_version >= '3.11'"]
 # khai.op: the CV operation package (``khai-op`` and the operation image's worker runtime).
 op = ["numpy>=1.26,<3"]
 # khai.apps: the gateway service, its HTTP client and the model provider. Worker enrollment and
 # per-call S3 storage stay available with RAG. GPU operations are installed in the worker image.
-apps = ["khai[compute,s3]", "fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
+apps = ["khai[compute,s3,sandbox]", "fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
 # What the suites import beyond the runtime: every package's former test/dev extras.
 test = [
     "pytest>=8,<10",
@@ -65,7 +68,7 @@ version = { attr = "khai.__version__" }
 
 # setup.py lists the packages (this folder is the `khai` package itself).
 [tool.setuptools.package-data]
-khai = ["py.typed"]
+khai = ["py.typed", "skills/**/*"]
 "khai.core" = ["cv/**/*.yaml"]
 "khai.apps" = ["config/*.json"]
 "khai.harness.agents.instructions" = ["*.md"]

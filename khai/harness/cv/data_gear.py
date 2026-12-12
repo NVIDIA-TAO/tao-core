@@ -32,20 +32,23 @@ and resumes when it is answered (``answer_decision``, by the plan executor throu
 """
 
 from collections.abc import Mapping
-from pathlib import PurePosixPath
 from typing import Any
 
 from khai.core.cv.container import JobState
-from khai.core.cv.defaults import method_params, with_methods
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import Disposition, ErrorCode, Gear, Method, Module, Role
-from khai.harness.cv.context import ENDPOINT_PARAMS
+from khai.core.cv.vocab import Disposition, ErrorCode, Gear, Module
 from khai.harness.cv.errors import fail
-from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
-from khai.harness.cv.recipes import StageInputs, Step, StepOutput, location, sealed
+from khai.harness.cv.gear_session import (
+    GearSessions,
+    SessionCancel,
+    SessionState,
+    astra_endpoint,
+    pin_vlm,
+)
+from khai.harness.cv.recipes import StageInputs, Step, StepOutput, sealed
 from khai.harness.cv.registries.workflows import MINED_SELECTION, Workflow, resolve_workflow
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
@@ -63,12 +66,14 @@ from khai.harness.cv.runner.results import (
 from khai.harness.cv.runner.staging import (
     CheckInputs,
     check_experiment,
+    check_vocab,
     objective,
     stage_methods,
 )
 from khai.harness.cv.runner.workflows import WorkflowSources
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
+from khai.harness.cv.segment_session import plan_methods
 
 PART = "Data Gear"
 
@@ -113,27 +118,9 @@ class DataGearSession(Step):
     def _job(self, inputs: StageInputs, done: Mapping[str, StepOutput]) -> dict[str, Any]:
         gears = inputs.gears
         settings = dict(gears["data_gear"])
-        config = settings.pop("config", {})
-        own = inputs.binding.binding.spec.manifest.get("methods") or {}  # the teacher's catalog methods
-        chosen = {
-            Module.MINING.value: {"name": inputs.mining_method},
-            **{module: {"name": name} for module, name in own.items()},
-            **(gears.get("methods") or {}),
-        }
-        if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") in VOCABULARY_METHODS:
-            vocab = {"vocab_dir": vocab_dir(gears["datasets"])}
-            config = {**config, "gap_options": {**vocab, **config.get("gap_options", {})}}
-        for module, spec in chosen.items():  # each valid over khai.core's params contract
-            method_params(module, spec["name"], spec.get("params"))
-        data_gear: dict[str, Any] = {
-            # the request's methods over the teacher's, with only the params they give: the run
-            # completes them over the site's CV defaults (``with_methods``), e.g. the gateway's VLM for Astra
-            "methods": {
-                module: {"name": spec["name"], "params": dict(spec.get("params") or {})}
-                for module, spec in chosen.items()
-            },
-            "config": config,
-        }
+        settings.pop("config", None)
+        methods, config = plan_methods(gears, inputs.binding, inputs.mining_method)
+        data_gear: dict[str, Any] = {"methods": methods, "config": config}
         if "epochs" in settings:
             data_gear["epochs"] = settings.pop("epochs")
         workflow = gears.get("workflow") or DEFAULT_WORKFLOW
@@ -184,29 +171,14 @@ class DataGearSessions(GearSessions):
 
     def job(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
         job = run_job(envelope)
-        methods = job["methods"]
-        gap = with_methods(self._site.context.defaults, methods)["methods"]["gap_analysis"]
-        astra = self._site.context.vlm_endpoint or gap[Method.ASTRA_ATTRIBUTE]
+        astra = pin_vlm(self._site.context, job["methods"])
         job["decision_endpoint"] = {key: astra[key] for key in ("model", "base_url")}
-        if gap["default"] == Method.ASTRA_ATTRIBUTE:
-            # Pin the worker's route too, including its credential reference, across gateway restarts.
-            params = methods.get("gap_analysis", {}).get("params", {})
-            methods["gap_analysis"] = {
-                "name": Method.ASTRA_ATTRIBUTE.value,
-                "params": {**params, **{key: astra[key] for key in ENDPOINT_PARAMS}},
-            }
         return job
 
     def vlm_endpoint(self, job: Mapping[str, Any]) -> Mapping[str, str] | None:
-        """The gap analysis' VLM endpoint when it runs Astra with its VLM checks (``verify``), else None:
-        the session checks it from inside its containers before staging (``GearSite.check_vlm``)."""
-        gap = with_methods(self._site.context.defaults, job.get("methods") or {})["methods"]["gap_analysis"]
-        if gap["default"] != Method.ASTRA_ATTRIBUTE:
-            return None
-        params = gap[Method.ASTRA_ATTRIBUTE.value]
-        if params.get("verify") is False or not all(params.get(key) for key in ("model", "base_url")):
-            return None
-        return {key: str(params.get(key) or "") for key in ENDPOINT_PARAMS}
+        """The gap analysis' VLM endpoint when it runs Astra with its VLM checks, else None: the session
+        checks it from inside its containers before staging (``GearSite.check_vlm``)."""
+        return astra_endpoint(self._site.context.defaults, job.get("methods") or {})
 
     def workflow_sources(self, job: Mapping[str, Any]) -> WorkflowSources:
         """A custom workflow (a config in the job) by its sha256, for the run to resolve it."""
@@ -290,13 +262,7 @@ class DataGearSessions(GearSessions):
             if workflow.mines()
             else {module: dict(spec) for module, spec in job.get("methods", {}).items()}
         )
-        vocab = (job.get("config") or {}).get("gap_options", {}).get("vocab_dir")
-        if vocab and not staging.datasets.probe(vocab)["reachable"]:
-            fail(
-                ErrorCode.DATASET,
-                f"The Astra gap analysis reads the dataset's PAS vocabulary at {vocab} (attribute_vocab.json, "
-                "accessory_vocab.json), which is not there: prepare it with the dataset",
-            )
+        check_vocab(staging, job.get("config") or {})
         if job.get("deployment") and "deployment" in workflow.settings:
             settings = {**settings, "deployment": job["deployment"]}
         return {
@@ -376,14 +342,6 @@ def mined_by_kind(
         for kind, entry in sorted(counts.items())
     ]
 
-
-# gap analyses that read the dataset's PAS vocabulary (``options.gap_options.vocab_dir``)
-VOCABULARY_METHODS = (Method.ASTRA_ATTRIBUTE, Method.DETERMINISTIC_V2)
-
-
-def vocab_dir(datasets: Mapping[str, Any]) -> str:
-    """The PAS vocabulary a dataset carries: ``vocab/`` beside its proxy role's folder."""
-    return str(PurePosixPath(location(datasets[Role.PROXY.value]).removeprefix("file://")).parent / "vocab")
 
 
 def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:

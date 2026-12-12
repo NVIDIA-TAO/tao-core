@@ -16,7 +16,9 @@ from khai.harness.context.summaries import ContextSummary
 
 @dataclass(frozen=True, kw_only=True)
 class LoopCheckpoint:
-    """Original messages, never compacted replacements; summaries are separate derived state.
+    """Original messages, never compacted replacements; summaries are separate derived state:
+    the history and exchange summaries, and ``result_summaries``, the summaries of long tool
+    results by call id.
 
     A waiting model/tool phase is evidence of uncertain work, not permission to
     replay a model request or tool effect after a crash. The host owns persistence.
@@ -35,6 +37,7 @@ class LoopCheckpoint:
     parent_invocation_id: str | None = None
     history_summary: ContextSummary | None = field(default=None, repr=False)
     exchange_summary: ContextSummary | None = field(default=None, repr=False)
+    result_summaries: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def to_state(self) -> dict[str, Any]:
         """Protected checkpoint metadata; this includes summary content, not telemetry."""
@@ -50,6 +53,7 @@ class LoopCheckpoint:
             "exchange_summary": (
                 None if self.exchange_summary is None else self.exchange_summary.to_dict()
             ),
+            "result_summaries": dict(self.result_summaries),
         }
 
 

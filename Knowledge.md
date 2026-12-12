@@ -113,7 +113,7 @@ Once the gateway is running, open its interactive API docs in your browser. The 
 [Swagger UI](http://127.0.0.1:8650/docs). You can also use [ReDoc](http://127.0.0.1:8650/redoc)
 or download the [OpenAPI schema](http://127.0.0.1:8650/openapi.json).
 
-The plan supervisor and all gear agents use the DEFT model. See [Harness and DEFT inference](#harness-and-deft-inference).
+The plan supervisor uses the DEFT model. See [Harness and DEFT inference](#harness-and-deft-inference).
 
 Plans are made and followed in the chat: the REST plan routes and `khai plan list/show` answer
 `plans_not_implemented`. `khai plan queue SESSION` shows the session's running and queued plans, with each
@@ -131,7 +131,7 @@ working directory, and mounts. Run the launcher scripts from the checkout's `kha
 | CLI command | What it changes | When it applies |
 | --- | --- | --- |
 | `/model` → `khai llm` | Intake and CV endpoint, model and optional key | After a successful Chat Completions check |
-| `/model` → `deft vlm` | Plan supervisor, gear decisions, and Astra endpoint, model and optional key | After successful Responses image and function-call checks |
+| `/model` → `deft vlm` | Plan supervisor and Astra endpoint, model and optional key | After successful Responses image and function-call checks |
 | `/effort high`, `/effort low` | Intake's reasoning effort: `high` (the default) lets a thinking model reason before each answer; `low` turns its reasoning off for faster turns | At the next turn, without a restart. `/effort` alone shows the current effort. |
 | `/hugging_face`, `/ngc_api` | Model-source credentials | After validation. An empty value clears the credential immediately. |
 | `/system` | Token ceilings, inference timeout, gateway port, worker address and port, telemetry enablement and queue capacity | After the gateway restarts. The CLI shows the command for the deployment mode. |
@@ -148,7 +148,7 @@ System settings live under `systemconfig`. The loopback gateway serves configura
 | Role | Model and endpoint | Runtime credential | API |
 | --- | --- | --- | --- |
 | Intake, CV agent and chat feedback | `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL` | `KHAI_LLM_API_KEY`, or the variable named by `KHAI_LLM_API_KEY_ENV` | Chat Completions |
-| Plan supervisor and the shared executor for all gear decisions | `KHAI_DEFT_MODEL`, `KHAI_DEFT_BASE_URL` | `KHAI_DEFT_API_KEY` (optional on a keyless endpoint) | Responses, including function tools for the supervisor |
+| Plan supervisor | `KHAI_DEFT_MODEL`, `KHAI_DEFT_BASE_URL` | `KHAI_DEFT_API_KEY` (optional on a keyless endpoint) | Responses, including function tools for the supervisor |
 | Astra attribute gap analysis | Same DEFT model and endpoint | Same DEFT credential | Responses with images |
 
 The two profiles can use different servers or different models and credentials on one server. Set both
@@ -156,10 +156,8 @@ DEFT settings to enable autonomous plan execution. A harness-only configuration 
 Both profiles accept HTTP or HTTPS. Under OpenShell, allow the endpoint in
 the gateway's network policy. Workers running Astra must also be able to reach that endpoint.
 
-Gear decisions such as `iteration_settings`, `routing` and `next_branch` use the supervisor's profile
-even when the plan uses deterministic gap analysis. Decisions configured for `policy` use their coded
-recommendations. Before approval, the proposal shows the configured model for the plan supervisor
-and all LLM-backed gear steps. When Astra verification is enabled, it also shows Astra's endpoint. Changing either profile
+The gears' decisions such as `iteration_settings`, `routing` and `next_branch` use their coded rules.
+Before approval, the proposal shows the configured model for the plan supervisor. When Astra verification is enabled, it also shows Astra's endpoint. Changing either profile
 is an operator setting. A proposal with a conflicting Astra model, URL or credential reference is refused.
 An approved plan continues to dispatch Astra jobs against its saved DEFT endpoint.
 
@@ -182,7 +180,7 @@ Astra is a gap analysis for person attribute search (PAS) data: its queries ask 
 
 ## Model token limits
 
-The harness, plan supervisor, and gear agents share the gateway settings
+The harness and the plan supervisor share the gateway settings
 `KHAI_LLM_MAX_CONTEXT_TOKENS` (1,000,000), `KHAI_LLM_MAX_OUTPUT_TOKENS` (16,384), and
 `KHAI_LLM_TIMEOUT_SECONDS` (240 seconds per call). Onboarding writes these defaults into
 `.env` and preserves values already set there. The first gateway start imports them into

@@ -13,7 +13,6 @@ import asyncio
 from typing import Any
 
 from khai.core.telemetry import TelemetryRecorder
-from khai.harness.agents.agent_tasks import AgentTasks
 from khai.harness.planning.manager import PlanScheduler
 from khai.harness.planning.ports import PlanAgent, PlanBackend
 from khai.harness.projects.supervisor import PlanExecutor
@@ -31,12 +30,9 @@ class PlanRuntime:
         agent: PlanAgent,
         poll_seconds: float,
         max_executing_plans: int,
-        tasks: AgentTasks | None = None,
         telemetry: TelemetryRecorder | None = None,
     ) -> None:
-        self.executor = PlanExecutor(
-            backend, agent, poll_seconds, max_executing_plans, tasks, telemetry=telemetry
-        )
+        self.executor = PlanExecutor(backend, agent, poll_seconds, max_executing_plans, telemetry=telemetry)
         self.scheduler = PlanScheduler(backend, self.executor, poll_seconds, telemetry=telemetry)
         self.executor.on_done = self.scheduler.wake
 

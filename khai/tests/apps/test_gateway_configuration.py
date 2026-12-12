@@ -154,9 +154,9 @@ def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
             assert store.read()["userconfig"]["KHAI_DEFT_MODEL"] == "old"
             assert put("deft", model="new", base_url="http://new/v1", api_key="second").status_code == 200
             old, _, old_agents = live.profiles.for_plan("plan-test")
-            assert old.deft.model == old_agents.gear.model.model.name == "old"
+            assert old.deft.model == old_agents.supervisor._agent.definition.model.model.name == "old"
             assert os.environ[old.deft.api_key_env_var] == "first"
-            assert live.profiles.current[2].gear.model.model.name == "new"
+            assert live.profiles.current[2].supervisor._agent.definition.model.model.name == "new"
             assert put("hugging_face", api_key="hf-test").status_code == 200
             assert os.environ["HF_TOKEN"] == "hf-test"
             count = len(requests)
@@ -180,7 +180,7 @@ def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
         try:
             pinned, _, agents = restarted.profiles.for_plan("plan-test")
             assert pinned.deft.base_url == "http://old/v1"
-            assert agents.gear.model.model.name == "old"
+            assert agents.supervisor._agent.definition.model.model.name == "old"
             assert os.environ[pinned.deft.api_key_env_var] == "first"
             assert not restarted.public()["restart_required"]
         finally:

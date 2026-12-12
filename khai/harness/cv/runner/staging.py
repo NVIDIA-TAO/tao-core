@@ -4,10 +4,11 @@
 
 * ``stage_datasets``: each role's location becomes a content-addressed snapshot reference (a ``probe``
   then a ``snapshot`` Job);
-* ``check_datasets``, ``check_experiment``: the checks on staged data before the first Job. The role
-  snapshots index and share no sample (one ``check_disjoint`` Job); one binding fits the ``objective``
-  (the request's KPI with the task's metric identity), the data format, the checkpoint, the workflow's
-  operations, settings and dataset roles.
+* ``check_datasets``, ``check_experiment``, ``check_plan``: the checks on staged data before the first
+  Job. The role snapshots index and share no sample (one ``check_disjoint`` Job); one binding fits the
+  ``objective`` (the request's KPI with the task's metric identity), the data format, the GPUs and the
+  checkpoint (``check_host``), and the workflow's operations, settings and dataset roles, or a plan run
+  in segments' operations, mining and gap analysis vocabulary.
 
 Every read of data is a Job through the dataset services (``DatasetReader``, implemented by
 ``runner.operations.DatasetOperations``); staging never opens data itself. Failures raise ``KhaiError``
@@ -20,7 +21,15 @@ from typing import Any, Protocol
 
 from khai.core.cv.schema.packs import DATASET_MANIFEST_FILE
 from khai.core.cv.schema.plan import MetricIdentity
-from khai.core.cv.vocab import ArtifactSchema, ErrorCode, Module, Operation, PoolSource, Role
+from khai.core.cv.vocab import (
+    BINDING_OPERATIONS,
+    ArtifactSchema,
+    ErrorCode,
+    Module,
+    Operation,
+    PoolSource,
+    Role,
+)
 from khai.core.errors import ErrorCategory, KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import fail
@@ -297,6 +306,49 @@ def _check_settings(workflow: Workflow, settings: Mapping[str, Any]) -> None:
         fail(ErrorCode.INVALID_SETTINGS, "; ".join(issue["message"] for issue in issues))
 
 
+def check_host(
+    context: StagingContext, host: HostBinding, checkpoint: Mapping[str, Any], inputs: CheckInputs
+) -> None:
+    """The teacher fits a run on staged data: its binding is current, serves the objective's task and
+    metric protocol and the data format, its training fits the GPUs, and ``checkpoint`` is a nonempty
+    model checkpoint."""
+    context.cv.check_fresh(host)
+    _check_binding(host, inputs.objective, inputs.snapshots)
+    _check_gpus(host, context.gpus, context.pinned)
+    _check_checkpoint(context, checkpoint)
+
+
+def check_plan(
+    context: StagingContext, host: HostBinding, plan: Mapping[str, Any], inputs: CheckInputs
+) -> None:
+    """A plan run in segments, checked once its data is staged and before any of its Jobs: its teacher
+    (``check_host``), the binding permits the model operations among the plan's ``ops``, the model mines
+    when the plan may mine (``stage_methods``) and Astra's vocabulary is there when the plan's gap
+    analysis reads it (``check_vocab``). ``plan``: ``{checkpoint, ops, methods, config}``."""
+    check_host(context, host, plan["checkpoint"], inputs)
+    missing = [op for op in plan["ops"] if op in BINDING_OPERATIONS and op not in host.operations]
+    if missing:
+        fail(
+            ErrorCode.UNSUPPORTED_OPERATION,
+            f"Binding {host.id} does not permit the plan's model operations {missing}",
+        )
+    if Operation.MINE in plan["ops"]:
+        stage_methods(context, host, plan.get("methods") or {}, inputs)
+    check_vocab(context, plan.get("config") or {})
+
+
+def check_vocab(context: StagingContext, config: Mapping[str, Any]) -> None:
+    """The dataset's PAS vocabulary folder is there when the gap analysis reads it
+    (``gap_options.vocab_dir`` of the teacher's ``config``): a probe Job."""
+    vocab = (config.get("gap_options") or {}).get("vocab_dir")
+    if vocab and not context.datasets.probe(vocab)["reachable"]:
+        fail(
+            ErrorCode.DATASET,
+            f"The Astra gap analysis reads the dataset's PAS vocabulary at {vocab} (attribute_vocab.json, "
+            "accessory_vocab.json), which is not there: prepare it with the dataset",
+        )
+
+
 def check_experiment(
     context: StagingContext, experiment: Mapping[str, Any], inputs: CheckInputs
 ) -> tuple[HostBinding, Workflow, dict[str, Any]]:
@@ -305,10 +357,7 @@ def check_experiment(
     methods are staged by ``stage_methods``.
     """
     host = context.cv.host(experiment["binding"])
-    context.cv.check_fresh(host)
-    _check_binding(host, inputs.objective, inputs.snapshots)
-    _check_gpus(host, context.gpus, context.pinned)
-    _check_checkpoint(context, experiment["checkpoint"])
+    check_host(context, host, experiment["checkpoint"], inputs)
     workflow = resolve_workflow(experiment["workflow"], context.cv.workflows)
     if not set(workflow.operations) <= set(host.operations):
         fail(

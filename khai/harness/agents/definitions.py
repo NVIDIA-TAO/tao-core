@@ -67,6 +67,10 @@ class ExecutionLimits:
     ``max_handoffs`` sub-agent runs per invocation. A model request may use ``max_context_tokens``
     in all, of which the model's output and ``context_reserve_tokens`` (room for the next round's
     tool results) are kept free. Zero tool/handoff limits explicitly disable those operations.
+    A tool result over ``long_tool_result_tokens`` (a rough count: a quarter of its characters) is
+    summarized once the agent has read it whole, and later requests carry the summary instead
+    (``khai.harness.context.tool_results``; failures and ``skill_load`` results stay whole). None
+    keeps every result whole.
     """
 
     max_model_turns: int
@@ -77,6 +81,7 @@ class ExecutionLimits:
     model_timeout_seconds: float
     tool_timeout_seconds: float
     invocation_timeout_seconds: float
+    long_tool_result_tokens: int | None = 2_000
 
     def __post_init__(self) -> None:
         _require_count("max_model_turns", self.max_model_turns, 1)
@@ -86,6 +91,8 @@ class ExecutionLimits:
         _require_count("context_reserve_tokens", self.context_reserve_tokens, 0)
         if self.context_reserve_tokens >= self.max_context_tokens:
             raise ValidationError("invalid_limits", "Context reserve must leave input capacity")
+        if self.long_tool_result_tokens is not None:
+            _require_count("long_tool_result_tokens", self.long_tool_result_tokens, 1)
         for name in ("model_timeout_seconds", "tool_timeout_seconds", "invocation_timeout_seconds"):
             _require_timeout(name, getattr(self, name))
             object.__setattr__(self, name, float(getattr(self, name)))

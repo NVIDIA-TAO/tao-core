@@ -13,10 +13,7 @@ It runs its own event loop on its own thread. ``submit`` (called by the plan sch
    command (the user commanded a change or a stop of the plan) first, then for ``next``
    ``decide`` (a gear stage ended). Its report is stored with the plan (``record_run``, which
    marks the plan command handled) and its private history in the chat database
-   (``ChatHost.store_agent_run`` on the chat thread). For ``next`` ``gear_decision`` (a running
-   gear stage parked on a decision) the executor answers it with an agent task (``tasks``; the
-   decision's recommendation when no agent is configured) and posts the answer
-   (``PlanBackend.answer_decision``);
+   (``ChatHost.store_agent_run`` on the chat thread);
 3. when the plan has ended, or another executor holds its lease, the execution ends and
    ``on_done`` tells the scheduler.
 
@@ -42,7 +39,6 @@ from typing import Any, TypeVar
 
 from khai.core.errors import KhaiError
 from khai.core.telemetry import TelemetryRecorder, observe
-from khai.harness.agents.agent_tasks import AgentTask, AgentTasks, DefaultAnswers
 from khai.harness.logs import bind, log_event
 from khai.harness.planning.ports import PlanAgent, PlanBackend
 from khai.harness.runtime.host import ChatHost
@@ -62,15 +58,13 @@ class PlanExecutor:
         agent: PlanAgent,
         poll_seconds: float,
         max_plans: int,
-        tasks: AgentTasks | None = None,
         telemetry: TelemetryRecorder | None = None,
     ) -> None:
         self._telemetry = telemetry
         self.executor_id = f"executor-{uuid.uuid4().hex[:12]}"
         self._backend = backend
-        self.select_agents = None
+        self.select_agent = None
         self._agent = agent
-        self._tasks = tasks or DefaultAnswers()
         self._poll_seconds = poll_seconds
         self._max_plans = max_plans
         self._lock = threading.Lock()  # guards _executing: thread 2 submits, thread 3 finishes
@@ -179,37 +173,7 @@ class PlanExecutor:
             return True
         if status["next"] == "decide":
             await self._supervise(owner, plan_id)
-        if status["next"] == "gear_decision":
-            await self._answer(owner, plan_id, status)
         return False
-
-    async def _answer(self, owner: str, plan_id: str, status: Mapping[str, Any]) -> None:
-        """Answer the running stage's parked decision with an agent task and post the answer."""
-        decision = status["decision"]
-        task = AgentTask(
-            name=f"decide.{decision['point']}",
-            request={key: decision.get(key) for key in ("question", "context", "recommendation")},
-            result_schema=decision["answer_schema"],
-            default=decision["recommendation"],
-        )
-        tasks = self.select_agents(plan_id)[1] if self.select_agents else self._tasks
-        outcome = await asyncio.to_thread(tasks.run, task)
-        answer = {
-            "attempt": status["active"]["attempt"],
-            "step": decision["step"],
-            "answer": outcome.result,
-            "answered_by": outcome.answered_by.value,
-        }
-        if outcome.provenance is not None:
-            answer["provenance"] = dict(outcome.provenance)
-        await self._call(self._backend.answer_decision, owner, plan_id, answer)
-        log_event(
-            _LOGGER,
-            "plan.gear_decision",
-            point=decision["point"],
-            step=decision["step"],
-            answered_by=outcome.answered_by.value,
-        )
 
     async def _execute(self, plan: dict[str, Any]) -> None:
         """Execute ``plan`` until it ends, logged as ``plan.execution_started`` and
@@ -274,7 +238,7 @@ class PlanExecutor:
                 kind=None if command is None else command["kind"],
             )
             earlier = await self._call(self._backend.runs, owner, plan_id, EARLIER_REPORTS)
-            agent = self.select_agents(plan_id)[0] if self.select_agents else self._agent
+            agent = self.select_agent(plan_id) if self.select_agent else self._agent
             hosted = self._host is not None and hasattr(self._host, "supervise_agent")
             if hosted:
                 assert self._chat_loop is not None

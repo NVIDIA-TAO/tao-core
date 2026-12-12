@@ -441,7 +441,7 @@ def _queue_parts(plan: Mapping[str, Any], since: float = 0.0) -> list[str]:
 
 def _disclosure_lines(plan: Mapping[str, Any]) -> list[str]:
     """The service's mandatory facts, kept separate from the live activity line."""
-    return [f"  {plan[key]}" for key in ("execution_disclosure", "decision_disclosure") if plan.get(key)]
+    return [f"  {plan['execution_disclosure']}"] if plan.get("execution_disclosure") else []
 
 
 def _duration(seconds: float) -> str:

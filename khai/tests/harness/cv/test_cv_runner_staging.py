@@ -18,7 +18,7 @@ from harness_cv_support import (
 )
 
 from khai.core.cv.request import normalize
-from khai.core.cv.vocab import ErrorCode
+from khai.core.cv.vocab import ArtifactSchema, ErrorCode
 from khai.core.errors import ErrorCategory, KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import fail
@@ -31,6 +31,7 @@ from khai.harness.cv.runner.staging import (
     _check_gpus,
     check_datasets,
     check_experiment,
+    check_plan,
     objective,
     stage_datasets,
     stage_methods,
@@ -40,15 +41,19 @@ TASK = "segmentation.referring.v1"
 PROVIDER = ErrorCategory.PROVIDER
 
 
+FROZEN = "pas-fixture-frozen"
+
+
 class FakeDatasets:
     """Stages any location as a snapshot reference (and records it); refuses locations named
     ``broken``; a location named ``missing`` is not reachable. The disjointness check fails when
     ``overlap`` is set."""
 
     def __init__(self):
-        self.staged, self.overlap = [], False
+        self.staged, self.probed, self.overlap = [], [], False
 
     def probe(self, location):
+        self.probed.append(location)
         return {"reachable": "missing" not in location, "listing": f"listing of {location}"}
 
     def snapshot(self, location, kind):
@@ -99,7 +104,9 @@ class StagingCase(unittest.TestCase):
             simulation=True,
             checkpoint=self.inputs["checkpoint"],
         )
-        self.context = CvContext(BindingCatalog(default_models(), [config]))
+        # the same teacher with a binding that permits no training (a frozen encoder)
+        frozen = {**config, "id": FROZEN, "name": "PAS frozen", "operations": ["predict", "evaluate"]}
+        self.context = CvContext(BindingCatalog(default_models(), [config, frozen]))
         self.datasets = FakeDatasets()
         self.staging = StagingContext(self.context, self.datasets, self.fixture.artifacts)
         self.partial = pas_request(root)["payload"]
@@ -252,6 +259,39 @@ class CheckTests(StagingCase):
         _check_gpus(host({"num_gpus": 1, "gpu_ids": [0]}), 1)
         _check_gpus(host(eight), None)  # the GPUs are not configured: not checked
         _check_gpus(SimpleNamespace(binding=SimpleNamespace(id="b", config={})), 1)  # no training
+
+    def plan(self, **changes):
+        """A plan run in segments on the fixture's staged roles, checked (``check_plan``)."""
+        datasets = self.inputs["datasets"]
+        snapshots = {role: {"format": self.binding.format} for role in datasets}
+        found = objective(self.context, self.request, [self.context.host(BINDING)])
+        host = changes.pop("host", None) or self.context.host(BINDING)
+        plan = {
+            "checkpoint": self.inputs["checkpoint"],
+            "ops": ["evaluate", "analyze", "mine", "train", "keep_best"],
+            "methods": {"mining": {"name": "knn_embedding", "params": {}}},
+            "config": {},
+            **changes,
+        }
+        check_plan(self.staging, host, plan, CheckInputs(found, datasets, snapshots))
+
+    def test_a_plan_run_in_segments_is_checked_before_its_first_job(self):
+        self.plan()  # the fixture's teacher fits the plan
+        self.plan(config={"gap_options": {"vocab_dir": "/data/pas/vocab"}})
+        self.assertEqual(self.datasets.probed, ["/data/pas/vocab"])
+        with self.assertRaises(KhaiError) as raised:  # Astra's vocabulary is not there
+            self.plan(config={"gap_options": {"vocab_dir": "/data/pas/missing"}})
+        self.assertEqual(raised.exception.code, ErrorCode.DATASET)
+        frozen = self.context.host(FROZEN)
+        with self.assertRaises(KhaiError) as raised:  # a frozen encoder cannot train
+            self.plan(host=frozen)
+        self.assertEqual(raised.exception.code, ErrorCode.UNSUPPORTED_OPERATION)
+        self.assertIn("['train']", raised.exception.message)
+        self.plan(host=frozen, ops=["evaluate", "analyze"])  # a plan that only measures needs no train
+        self.inputs["checkpoint"] = self.fixture.artifacts.put_json({}, ArtifactSchema.JSON)
+        with self.assertRaises(KhaiError) as raised:  # the start must be a model checkpoint
+            self.plan()
+        self.assertEqual(raised.exception.code, ErrorCode.INVALID_CHECKPOINT)
 
     def test_roles_that_share_a_sample_name_the_leak(self):
         self.assertEqual(check_datasets(self.staging, {}), ({}, []))

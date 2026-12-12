@@ -47,8 +47,8 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   Model Gear is a stage of the same attempt). The plan supervisor's reports are stored with the plan
   (`agent_runs`, `runs`) and are its memory; its private histories go to the chat
   database through thread 1. Decisions inside a running gear (routing,
-  the next branch after a check) are not the plan supervisor's: the gear agent or the coded rule
-  answers them (see "Two gear flows").
+  the next branch after a check) are not the plan supervisor's: the coded rule answers them (see
+  "Gear decision points").
 - **The plan supervisor is woken; the user's changes and stops are plan commands.** It is woken
   only when a gear stage ended (`next: decide`) or a plan command is pending (`next: command`),
   which comes first. A plan command is a command, not an event: an imperative the user gave, for
@@ -116,8 +116,8 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   round's tool results). No tokenizer is assumed: after each call that asks for tools, a request
   whose reported input tokens passed the budget stops the run with `context_budget_exceeded`
   before the next, larger request is sent. With a `TokenCounter` for the served model, the
-  builder also packs each request by that count before the call. Opt-in compaction uses
-  rough model-facing lexical estimates with framing when no counter is supplied; no tokenizer files
+  builder also packs each request by that count before the call. Compaction (on in the
+  application unless turned off) uses rough model-facing lexical estimates with framing when no counter is supplied; no tokenizer files
   are required. Estimates are labeled separately from provider usage, are not guaranteed
   upper bounds, and cannot discover a model's context capacity.
 - **Without compaction, Intake's history window follows the previous turn's usage.** Intake gets the last
@@ -210,12 +210,10 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   - everything met → done, deploy the teacher.
 
   After the Model Gear, the student is judged on the same targets.
-- **Two gear flows, one workflow.** A plan's `decisions.answerer` chooses who answers the decision
-  points inside a gear: `policy`, the scripted flow (the coded rules, deterministic), or `agent`
-  (the run parks; the plan executor answers with the gear agent, an agent task whose result schema
-  is the decision's answer schema, or the rule's recommendation when no gear agent is configured
-  or it fails). The same workflow and steps run in both, so the flows can be compared decision by
-  decision (`answered_by` on each answer).
+- **Gear decision points.** The coded rules answer the decision points inside a gear
+  (`decisions.answerer: policy`, deterministic). Nothing answers a run that parks on one
+  (`decisions.answerer: agent`): the gear agent that did is gone, as the plan supervisor now writes
+  workflow segments, so such a gear session fails.
 - **Agent tasks.** When a component needs an agent, it asks for one typed result (an agent task)
   and keeps control: the request, the JSON Schema of the result and a default. The result is
   checked in code, never trusted from the prompt, and a default always answers.
@@ -255,9 +253,7 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   cut from the site's mining method's contract (`knn_embedding`: khai.core's `enhancer` request
   configuration, embedding space pinned; `hybrid_mining`: `HybridMiningParams`, `chunk_size` pinned;
   `deterministic_v2`: its params, none pinned) and khai.core's `trainer` request.
-  The coded rule keeps the previous iteration's settings (the workflow's in the first iteration);
-  with `decisions.answerer: agent` the gear agent answers from the latest and accepted metrics, the
-  kept flags, the last mined count and the failure shares.
+  The coded rule keeps the previous iteration's settings (the workflow's in the first iteration).
 - **Accumulated training data.** Each DEFT iteration's train step trains on every pool sample
   mined so far, not only on that iteration's: its `<train step>_accumulate` step
   (`runner/selections.py`, `select.accumulated`, in-process) joins the previous iteration's joined
@@ -296,8 +292,7 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
 - **No-gain patience.** The KPI & Config checker ends the loop (`no_improvement`) once
   `decisions.no_gain_patience` iterations in a row kept no candidate (a positive integer, 1 when
   left out). With 2, an iteration that does not beat the kept checkpoint lets one more iteration run
-  from that checkpoint, whose `iteration_settings` the gear agent can change; a kept iteration
-  starts the count again.
+  from that checkpoint; a kept iteration starts the count again.
 - **Datasets** are the request's roles (`proxy`, `mining_pool`, `benchmark`). Only `benchmark` is
   sealed, and it is never passed to a loop job. Operation Jobs read `<uri>/annotations.jsonl` and
   `<uri>/images`.
@@ -326,6 +321,39 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   are the facts (`log_event`); prompts, tool arguments, tool results and keys are never logged.
   khai.harness only emits; the application installs the handler, `CorrelationFilter` and a
   formatter.
+- **Procedures an agent needs only sometimes are skills it loads; a long tool result becomes its
+  summary once read.** A run's first request is its instructions, ending with the Skills index
+  (each skill's name and description), and its task: no skill's instructions are put in a prompt
+  up front. The agent loads a skill with `skill_load` when the situation calls for it. The plan
+  supervisor's plan-command, next-teacher and final-report procedures moved from its instructions
+  into the skills `plan-command`, `next-teacher` and `run-report`, so every wake-up pays only for
+  what it uses. What stays in a run's context depends on what it is, not on how many results came
+  after it:
+  - A tool result over 2,000 rough tokens (`long_tool_result_tokens`) is read whole once, then
+    replaced in later requests by a summary the agent's own model made while that read happened;
+    a shorter one stays whole. The agent decides from the full output first (an error trace, a
+    table of numbers), and the summary is made once and replaces a result near the end of the
+    request, so consecutive requests keep sharing a prefix the provider's prompt cache serves. It
+    replaced clearing all but the newest five results once the exchange passed 50,000 tokens,
+    which dropped results however small and whatever they held.
+  - A loaded skill stays whole until compaction. Compaction's summary then names, with a reason
+    each, the skills the agent still needs, judged from the history it summarizes, and their reads
+    follow the summary as the agent read them; code keeps only skills that exchange loaded (or that
+    the previous summary kept), and keeps all of them when the summary names none. It replaced
+    keeping the two newest skill reads, which could drop the procedure the agent was following.
+  - Neither ever changes the stored exchange. Skills live only in `khai/skills/` and are read once
+    at start-up; an invalid skill stops the gateway. See [skills](skills.md).
+- **Agents compute with scripts, in a sandbox.** Intake, the CV agent and the plan supervisor can
+  run a bash or Python script they write (`exec_bash`, `exec_python`) when one answers better than
+  the model's arithmetic: counting dataset files, parsing results. Intake has them too, because the
+  CV agent is handed only plan proposals: a user's question about their data reaches no other agent.
+  The script runs in the owner's sandbox (khai.core `CodeSandbox`: no network, the datasets and
+  plans' folders read-only, nothing else of the host): for a gateway on the host, an OpenShell
+  sandbox; for a gateway in an OpenShell sandbox, which may not create one, a child process narrowed
+  by Landlock and a seccomp filter before it starts. Never in the gateway's own process. A script that passes its timeout or prints too much is stopped and killed, and only the
+  start and end of its output reach the model. Scripts check and compute; they change no plan: every
+  plan change still goes through the khai-cv actions and their guarantees. See
+  [code sandbox](../integrations/code-sandbox.md).
 
 ## Limitations
 

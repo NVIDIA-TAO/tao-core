@@ -501,6 +501,7 @@ class ComponentId(Name):
     """The fixed components (model operations and analyzers are per binding: ``operation_component``)."""
 
     CHECKPOINT_SELECTOR = "select.checkpoint.best"
+    ACCUMULATOR = "select.accumulated"  # every pool sample mined so far, joined for training
     KPI_CHECKER = "decide.branch.kpi-config"
     FAILURE_ROUTER = "route.failures"
     POOL_CHECKER = "inspect.pool.remaining"

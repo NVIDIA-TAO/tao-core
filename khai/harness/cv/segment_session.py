@@ -1,0 +1,440 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Segment sessions: a plan's workflow segments (``cv/segments.py``), each run on the worker as one session.
+
+The plan supervisor writes one segment at a time; the CV service submits each as a session of
+``SegmentSessions`` (job id ``segment_job_id``). The session is a gear session (``gear_session.py``): its
+driver checks the worker, opens the plan's containers, checks Astra's VLM endpoint when the plan's gap
+analysis uses it, and prepares the model files, each time it starts or resumes. Its own parts:
+
+- ``spec``: the plan's data staged and checked once (the first segment stages every role and checks them
+  disjoint; the later ones read what it saved), the earlier segments' results read from their runs
+  (``after``, in order), and the segment compiled against them and the plan's ``Envelope``. A segment
+  the engine refuses fails its session with every reason (``segment_refused``).
+- ``run_id``: one runner run per segment, keyed ``<plan>.r<revision>.<segment>``, so a resumed session
+  continues it.
+- ``finished``: the supervisor's wake message (``segments.summary``), the session's ``result`` when every
+  step ran, else its ``error``. ``digest`` writes that message for any ended segment, also one a failed
+  step's error, the worker or a refusal ended before ``finished`` ran.
+
+A segment that ends keeps the plan's containers open for the next one: only a failed or cancelled one stops
+them. ``close`` closes them when the plan ends.
+"""
+
+import glob
+import json
+import logging
+import os
+import re
+import shutil
+from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from typing import Any
+from urllib.parse import urlparse
+
+from khai.core.cv.container import LOG_FILE, OUTPUTS_DIR, PROGRESS_FILE, RESULT_FILE, JobState
+from khai.core.cv.defaults import method_params
+from khai.core.cv.runs import RUN_FILE, RUNS_DIR
+from khai.core.cv.schema.common import Ref
+from khai.core.cv.schema.packs import CheckpointSource
+from khai.core.cv.schema.request import GpuDevices, GpuType
+from khai.core.cv.validation import atomic_json, json_schema
+from khai.core.cv.vocab import ErrorCode, Method, Module, Role, RunState
+from khai.core.errors import NotFoundError
+from khai.harness.cv.errors import fail
+from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState, astra_endpoint, pin_vlm
+from khai.harness.cv.recipes import location
+from khai.harness.cv.runner.cache import CONTAINERS, is_reference
+from khai.harness.cv.runner.engine import RunLimits
+from khai.harness.cv.runner.gears import BoundRunner
+from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
+from khai.harness.cv.runner.mining import mining_configuration
+from khai.harness.cv.runner.staging import CheckInputs, StagingContext, check_plan, objective
+from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.cv.schema import TEXT_SCHEMA
+from khai.harness.cv.segments import Done, Envelope, SegmentError, best, check, compile_segment, summary
+from khai.harness.logs import log_event
+
+PART = "Segments"
+SEGMENT_REFUSED = "segment_refused"
+STAGED_DIR = "staged"  # <sessions>/staged/<plan>.<revision>.json: the plan's staged data
+# The files of a Job's folder that outlive its plan: what a diagnosis reads (``GearSessions._job_evidence``).
+KEPT_JOB_FILES = frozenset((f"{OUTPUTS_DIR}/{RESULT_FILE}", f"{OUTPUTS_DIR}/{LOG_FILE}", PROGRESS_FILE))
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_LOGGER = logging.getLogger(__name__)
+_OBJECT = {"type": "object"}
+_NAMES = {"type": "array", "items": TEXT_SCHEMA}
+SEGMENT_JOB_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "plan_id",
+        "revision",
+        "segment",
+        "after",
+        "binding",
+        "checkpoint",
+        "config",
+        "data",
+        "kpi",
+        "methods",
+        "budget",
+        "ops",
+        "rounds",
+    ],
+    "properties": {
+        "plan_id": TEXT_SCHEMA,
+        "revision": {"type": "integer", "minimum": 1},
+        "segment": _OBJECT,  # checked when it compiles
+        "after": _NAMES,  # the plan's earlier segments, in the order they ran
+        "binding": TEXT_SCHEMA,
+        "checkpoint": {"oneOf": [json_schema(Ref), json_schema(CheckpointSource)]},
+        "config": _OBJECT,  # over the binding's configuration
+        "data": _OBJECT,  # every data role of the plan, the sealed benchmark included
+        "kpi": _OBJECT,
+        "methods": _OBJECT,  # the plan's methods ({module: {name, params}}); a step's method is over them
+        "budget": _OBJECT,
+        "ops": _NAMES,  # the op and builtin kinds the plan allows
+        "rounds": {"type": "integer", "minimum": 0},
+        "gpu_type": json_schema(GpuType),
+        "gpu_devices": json_schema(GpuDevices),
+    },
+}
+
+
+# The gap analysis methods that read the dataset's PAS vocabulary (``vocab_dir``).
+VOCABULARY_METHODS = (Method.ASTRA_ATTRIBUTE, Method.DETERMINISTIC_V2)
+
+
+def plan_methods(
+    gears: Mapping[str, Any], binding: Any, mining_method: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The methods a plan's runs use and the teacher's configuration, from the plan's ``gears``:
+
+    - methods (``{module: {name, params}}``): ``mining_method``, then the teacher's catalog methods
+      (``binding``'s manifest), then the plan's own, each valid over khai.core's params contract and with
+      only the params it gives (the run completes them over the site's CV defaults, ``with_methods``: e.g.
+      the gateway's VLM for Astra);
+    - the configuration (the Data Gear's ``config``), which points a gap analysis that reads the dataset's
+      PAS vocabulary at it (``gap_options.vocab_dir``).
+    """
+    config = dict(gears["data_gear"].get("config") or {})
+    own = binding.binding.spec.manifest.get("methods") or {}
+    chosen = {
+        Module.MINING.value: {"name": mining_method},
+        **{module: {"name": name} for module, name in own.items()},
+        **(gears.get("methods") or {}),
+    }
+    if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") in VOCABULARY_METHODS:
+        vocab = {"vocab_dir": vocab_dir(gears["datasets"])}
+        config = {**config, "gap_options": {**vocab, **config.get("gap_options", {})}}
+    for module, spec in chosen.items():
+        method_params(module, spec["name"], spec.get("params"))
+    methods = {
+        module: {"name": spec["name"], "params": dict(spec.get("params") or {})}
+        for module, spec in chosen.items()
+    }
+    return methods, config
+
+
+def vocab_dir(datasets: Mapping[str, Any]) -> str:
+    """The PAS vocabulary a dataset carries: ``vocab/`` beside its proxy role's folder."""
+    return str(PurePosixPath(location(datasets[Role.PROXY.value]).removeprefix("file://")).parent / "vocab")
+
+
+def segment_job_id(plan_id: str, revision: int, segment: str) -> str:
+    """The session id of a plan revision's segment."""
+    return f"{plan_id}.{revision}.{segment}"
+
+
+class SegmentSessions(GearSessions):
+    """The plan's segments on the workflow runner (see the module docstring)."""
+
+    part = PART
+    request_schema = SEGMENT_JOB_SCHEMA
+
+    def job(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        job = {**request, "methods": {module: dict(spec) for module, spec in request["methods"].items()}}
+        pin_vlm(self._site.context, job["methods"])
+        return job
+
+    def vlm_endpoint(self, job: Mapping[str, Any]) -> Mapping[str, str] | None:
+        return astra_endpoint(self._site.context.defaults, job["methods"])
+
+    def spec(
+        self,
+        job: Mapping[str, Any],
+        bound: BoundRunner,
+        providers: WorkspaceProviders,
+        control: SessionCancel,
+    ) -> dict[str, Any]:
+        """The segment compiled: the plan's staged data, the earlier segments' results, the plan's bounds."""
+        envelope = self._envelope(job, bound, self._staged_data(job, bound, providers, control))
+        history = [self._done(job, name, bound) for name in job["after"]]
+        try:
+            compiled = compile_segment(job["segment"], envelope, history)
+        except SegmentError as error:
+            fail(SEGMENT_REFUSED, f"Segment refused: {error}", details={"problems": error.problems})
+        methods = {module: dict(spec) for module, spec in job["methods"].items()}
+        for module, choice in compiled.methods.items():
+            same = methods.get(module, {}).get("name") == choice["name"]
+            earlier = (methods[module].get("params") or {}) if same else {}
+            methods[module] = {"name": choice["name"], "params": {**earlier, **choice["params"]}}
+        pin_vlm(self._site.context, methods)
+        name = job["segment"]["segment"]
+        return {
+            "plan_id": job["plan_id"],
+            "revision": job["revision"],
+            "segment": name,
+            "key": f"{job['plan_id']}.r{job['revision']}.{name}",
+            "graph": compiled.graph,
+            "methods": methods,
+        }
+
+    def problems(self, request: Mapping[str, Any]) -> list[str]:
+        """Every problem with the request's segment as it would compile now (``segments.check``), without
+        running anything: before the plan's first segment staged its data, its roles stand for their
+        staged references."""
+        job = self.job(request)
+        bound, _ = self._runner(job)
+        path = self._sessions / STAGED_DIR / f"{job['plan_id']}.{job['revision']}.json"
+        staged = json.loads(path.read_text())["datasets"] if path.is_file() else None
+        roles = staged if staged is not None else {role: {} for role in job["data"]}
+        history = [self._done(job, name, bound) for name in job["after"]]
+        return check(job["segment"], self._envelope(job, bound, roles), history)
+
+    def step_result(self, job_id: str, step: str) -> Any:
+        """The result of a completed step of the segment ``job_id``; ``not_found`` otherwise."""
+        record, run = self._load(job_id), None
+        if record is not None:
+            run = self._run_of(record)
+        runner = None if run is None else self._runner(record["job"], record["spec"])[0].runner
+        results = {} if runner is None else runner.result(run["id"])
+        if step not in results:
+            raise NotFoundError("no_result", f"Step {step} of {job_id} has no result", {"step": step})
+        return results[step]
+
+    def step_logs(self, job_id: str, step: str) -> list[dict[str, Any]]:
+        """The step's latest Jobs as this host keeps them (``GearSessions._step_jobs``: each one's folder,
+        result error, the end of its operation log, its last progress line and the compute journal's
+        record); empty for a host step or one that submitted no Job."""
+        record = self._load(job_id)
+        run = None if record is None else self._run_of(record)
+        return [] if run is None else self._step_jobs(run["id"], step, {})
+
+    def run_key(self, spec: Mapping[str, Any]) -> str:
+        return spec["key"]
+
+    def run_id(self, job: Mapping[str, Any], bound: BoundRunner, spec: Mapping[str, Any]) -> str:
+        return bound.runner.create(spec["graph"], RunLimits(), idempotency_key=spec["key"])
+
+    def finished(self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]) -> dict[str, Any]:
+        text = summary(record["job"]["segment"], run, bound.runner.result(run["id"]))
+        if run["status"] in (RunState.SUCCEEDED, RunState.STOPPED):
+            result = {"status": JobState.SUCCEEDED.value, "summary": text}
+            return {**record, "state": SessionState.SUCCEEDED, "result": result}
+        return {**record, "state": SessionState.FAILED, "error": text}
+
+    def digest(self, job_id: str) -> str | None:
+        """The supervisor's wake message for an ended segment: ``segments.summary`` of its run, or why it
+        ended before its run started; None for an unknown segment or one still running."""
+        record = self._load(job_id)
+        if record is None or record["state"] not in (
+            SessionState.SUCCEEDED,
+            SessionState.FAILED,
+            SessionState.CANCELLED,
+        ):
+            return None
+        segment = record["job"]["segment"]
+        run = self._run_of(record)
+        if run is None:
+            ended = "segment_cancelled" if record["state"] == SessionState.CANCELLED else "segment_failed"
+            reason = ": ".join(str(part) for part in (record.get("error_code"), record.get("error")) if part)
+            return f"{ended} {segment.get('segment')} · no step ran · {reason or 'it ended before its run'}"
+        runner = self._runner(record["job"], record["spec"])[0].runner
+        return summary(segment, run, runner.result(run["id"]))
+
+    def kept(self, job_id: str) -> dict[str, Any] | None:
+        """The plan's kept checkpoint once the segment ``job_id`` ended (``segments.best`` over it and the
+        segments before it): ``{checkpoint, evaluation, step}``; None before a baseline evaluation."""
+        record = self._load(job_id)
+        if record is None:
+            return None
+        job = record["job"]
+        bound, _ = self._runner(job)
+        history = [self._done(job, name, bound) for name in (*job["after"], job["segment"]["segment"])]
+        return best(self._envelope(job, bound, {}), history)
+
+    def close(self, job_id: str) -> None:
+        """Close the plan's containers once it ends: the worker of its last segment, ``job_id``."""
+        record = self._load(job_id)
+        if record is not None:
+            self._on_worker(record).release(record["job"]["plan_id"], SessionState.SUCCEEDED)
+
+    def clean(self, job_ids: Sequence[str], keep: Collection[str] = ()) -> dict[str, int]:
+        """Remove what an ended plan's segments (``job_ids``: every one of them) made, once its containers
+        are closed: its Jobs' data (each Job folder keeps only ``KEPT_JOB_FILES``), its runs' step
+        workspaces and every object of the runner's cache that only its runs and staged data name. An
+        object that another run, staged data or session record names stays, and so do ``keep`` (artifact
+        URIs: each attempt's kept checkpoint) and the plan's start checkpoints. Its runs' and sessions'
+        records stay. Returns how many objects, Job files and step workspaces it removed, and their bytes.
+        """
+        providers = self._site.providers
+        records = {job_id: record for job_id in job_ids if (record := self._load(job_id)) is not None}
+        runs = [run for run in (self._run_of(record) for record in records.values()) if run is not None]
+        staged = {
+            self._sessions / STAGED_DIR / f"{record['job']['plan_id']}.{record['job']['revision']}.json"
+            for record in records.values()
+        }
+        objects = providers.artifacts.root
+        own = _digests(objects, [*runs, *(_read(path) for path in staged), *records.values()])
+        own_runs = {run["id"] for run in runs}
+        run_files = (providers.runs.root / RUNS_DIR).glob(f"*/{RUN_FILE}")
+        other_runs = [p for p in run_files if p.parent.name not in own_runs]
+        other_sessions = [p for p in self._sessions.parent.glob("*/*.json") if p.stem not in records]
+        other_staged = [p for p in (self._sessions / STAGED_DIR).glob("*.json") if p not in staged]
+        others = _digests(objects, [_read(path) for path in (*other_runs, *other_sessions, *other_staged)])
+        # the teacher's model files (prepared once, reused by later plans) and the kept checkpoints
+        teacher = [(record.get("prepared"), record["job"].get("checkpoint")) for record in records.values()]
+        kept = _digests(objects, teacher) | {PurePosixPath(urlparse(str(uri)).path).name for uri in keep}
+        removed = {"objects": 0, "job_files": 0, "workspaces": 0, "bytes": 0}
+        for sha in sorted(own - others - kept):
+            if (objects / sha).is_file():
+                removed["bytes"] += _remove(objects / sha)
+                removed["objects"] += 1
+        for run in runs:
+            if (providers.work / run["id"]).is_dir():
+                removed["bytes"] += _remove(providers.work / run["id"])
+                removed["workspaces"] += 1
+        jobs = self._site.jobs if self._site.execution is not None else None
+        for plan_id in {record["job"]["plan_id"] for record in records.values()}:
+            for folder in jobs.glob(f"{glob.escape(plan_id)}.*") if jobs is not None else ():
+                files, size = _empty_job_folder(folder)
+                removed["job_files"] += files
+                removed["bytes"] += size
+        log_event(_LOGGER, "gear.cleaned", gear=self.part, job_ids=list(job_ids), **removed)
+        return removed
+
+    def _release(self, record: Mapping[str, Any]) -> None:
+        """A segment that ran keeps the plan's containers open for the next one."""
+        if record["state"] != SessionState.SUCCEEDED:
+            super()._release(record)
+
+    def _settled(self, record: Mapping[str, Any]) -> bool:
+        """A segment that ran ends with its containers open: its plan's usage is final only once it ends."""
+        return record["state"] == SessionState.SUCCEEDED or super()._settled(record)
+
+    def _staged_data(
+        self,
+        job: Mapping[str, Any],
+        bound: BoundRunner,
+        providers: WorkspaceProviders,
+        control: SessionCancel,
+    ) -> dict[str, Any]:
+        """The plan's dataset references by role: staged and checked disjoint by its first segment, which
+        saves them; read back by the others."""
+        path = self._sessions / STAGED_DIR / f"{job['plan_id']}.{job['revision']}.json"
+        if path.is_file():
+            return dict(json.loads(path.read_text())["datasets"])
+        staging, datasets, snapshots, skipped = self.staged(job, bound, providers, control)
+        self._check(job, staging, datasets, snapshots)
+        atomic_json(path, {"datasets": datasets, "skipped": skipped})
+        return dict(datasets)
+
+    def _check(
+        self,
+        job: Mapping[str, Any],
+        staging: StagingContext,
+        datasets: Mapping[str, Any],
+        snapshots: Mapping[str, Any],
+    ) -> None:
+        """The plan checked on its staged data before its first Job runs (``staging.check_plan``); a
+        failed check fails its first segment with no step run, and is made again when it resumes."""
+        context = self._site.context
+        host = context.host(job["binding"])
+        goal = objective(context, {"task": [host.binding.profile], "kpi": job["kpi"]}, [host])
+        check_plan(staging, host, job, CheckInputs(goal, datasets, snapshots))
+
+    def _envelope(self, job: Mapping[str, Any], bound: BoundRunner, roles: Mapping[str, Any]) -> Envelope:
+        """What the plan lets the segment do (``segments.Envelope``), over its staged ``roles``: staging
+        checked them disjoint, so mine and train may run."""
+        return Envelope(
+            model=bound.binding.model,
+            analyzer=bound.binding.spec.analyzer,
+            roles=roles,
+            start=job["checkpoint"],
+            kpi=resolve_kpi(bound.binding, job["kpi"]),
+            mining=mining_configuration(bound.runner.defaults),
+            ops=frozenset(job["ops"]),
+            rounds=job["rounds"],
+            disjoint=True,
+            epochs=bound.binding.spec.supports_epochs,
+        )
+
+    def _done(self, job: Mapping[str, Any], name: str, bound: BoundRunner) -> Done:
+        """An earlier segment of the plan and its completed steps' results."""
+        record = self._load(segment_job_id(job["plan_id"], job["revision"], name))
+        if record is None:
+            fail(ErrorCode.INVALID_ARGUMENTS, f"The plan has no earlier segment {name}")
+        run = self._run_of(record)
+        return Done(record["job"]["segment"], bound.runner.result(run["id"]) if run is not None else {})
+
+
+def _read(path: Path) -> Any:
+    """A JSON file's value; None for one that is gone or unreadable (another process may be writing it)."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _digests(objects: Path, values: Sequence[Any]) -> set[str]:
+    """The digest of every artifact reference in ``values`` and, through the container artifacts the
+    cache ``objects`` still holds, of the references nested in them."""
+    found: set[str] = set()
+    pending = list(values)
+    while pending:
+        value = pending.pop()
+        if is_reference(value):
+            sha = str(value["sha256"])
+            if sha not in found and SHA256.match(sha):
+                found.add(sha)
+                if value["schema"] in CONTAINERS:
+                    pending.append(_read(objects / sha))
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return found
+
+
+def _remove(path: Path) -> int:
+    """Remove a file, a link or a folder tree (never what a link points to); the bytes it held."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            size = sum(
+                (Path(top) / name).lstat().st_size for top, _, names in os.walk(path) for name in names
+            )
+            shutil.rmtree(path)
+            return size
+        size = path.lstat().st_size
+        path.unlink()
+        return size
+    except FileNotFoundError:
+        return 0
+
+
+def _empty_job_folder(folder: Path) -> tuple[int, int]:
+    """Remove everything in a Job's folder but ``KEPT_JOB_FILES``, without following a link (its inputs
+    may link the user's datasets: only the link goes); how many files and bytes it removed."""
+    files = size = 0
+    for top, folders, names in os.walk(folder, topdown=False):
+        here = Path(top)
+        for name in [*names, *(name for name in folders if (here / name).is_symlink())]:
+            path = here / name
+            if path.relative_to(folder).as_posix() not in KEPT_JOB_FILES:
+                size += _remove(path)
+                files += 1
+        if here != folder and not here.is_symlink() and not any(here.iterdir()):
+            here.rmdir()
+    return files, size

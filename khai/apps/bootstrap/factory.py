@@ -4,7 +4,9 @@
 """ApplicationFactory: compose core contracts, harness and integration providers."""
 
 import asyncio
+import importlib.util
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
@@ -20,13 +22,12 @@ from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.telemetry.resource_monitoring import SystemHealth
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
 from khai.core.interfaces.knowledge import KnowledgePort
-from khai.harness.agents.agent_tasks import AgentTasks, gear_agent_tasks
 from khai.harness.agents.cv_agent import (
     CV_AGENT,
     cv_agent_binding,
     cv_agent_definition,
 )
-from khai.harness.agents.definitions import AgentCatalog, ExecutionLimits
+from khai.harness.agents.definitions import AgentCatalog, AgentDefinition, ExecutionLimits
 from khai.harness.agents.feedback_agent import (
     FEEDBACK_AGENT,
     feedback_agent_binding,
@@ -56,8 +57,10 @@ from khai.harness.sessions.lifecycle import (
     SessionLifecycle,
     SessionStores,
 )
+from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.registry import ToolRegistry
+from khai.harness.tools.sandbox import SANDBOX_SKILL, SANDBOX_TOOL_REFS, sandbox_bindings
 from khai.integrations.storage.s3_endpoints import S3EndpointRegistry
 from khai.integrations.storage.sqlite import SQLiteAgentStore, SQLiteStoreConfig
 
@@ -76,6 +79,7 @@ from khai.apps.config.workspace import RESTART
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
 if TYPE_CHECKING:
+    from khai.core.interfaces.sandbox import CodeSandbox
     from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.integrations.compute.connections import HostWorkerListener
 
@@ -116,12 +120,16 @@ class Application:
     telemetry: TelemetryRecorder | None = None
     # The gateway's system health check (its probe file in the work folder), run by the app's lifespan.
     health: SystemHealth | None = None
+    # The sandboxes agents run their scripts in (exec_bash, exec_python); None: agents have no sandbox.
+    sandbox: "CodeSandbox | None" = None
 
     async def close_resources(self) -> None:
-        """Close application-owned RAG resources after chat/plan work has stopped."""
+        """Close application-owned RAG resources and agents' sandboxes after chat/plan work has stopped."""
         try:
             if self.knowledge is not None:
                 await self.knowledge.close()
+            if self.sandbox is not None:
+                await self.sandbox.close()
         finally:
             try:
                 self.storage_endpoints.close()
@@ -191,6 +199,7 @@ class ApplicationFactory:
         sessions = SessionLifecycle(stores, binding, telemetry=recorder)
         resources = None
         chat = None
+        sandbox = None
         storage_endpoints = S3EndpointRegistry(telemetry=recorder)
         uploads = partial(_move_objects, storage_endpoints, _put_object, telemetry=recorder)
         downloads = partial(_move_objects, storage_endpoints, _get_object, telemetry=recorder)
@@ -234,6 +243,7 @@ class ApplicationFactory:
                 )
                 config = replace(config, cv=replace(config.cv, compute=cv_compute))
             _log_paths(config, execution)
+            sandbox = _code_sandbox(config)
             if worker_listener is not None:
                 gpu_smoke = GpuSmokeRunner(
                     worker_listener,
@@ -273,7 +283,7 @@ class ApplicationFactory:
                     return _build_agents(_AgentSettings(
                         llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
                         knowledge=catalog, rag=config.knowledge, telemetry=recorder,
-                        restart_command=RESTART[live.mode] if live else "",
+                        restart_command=RESTART[live.mode] if live else "", sandbox=sandbox,
                     ), retrieval)
 
                 agents = await asyncio.to_thread(build, llm, cv)
@@ -325,11 +335,14 @@ class ApplicationFactory:
                 telemetry_store=telemetry_store,
                 telemetry=recorder,
                 health=health,
+                sandbox=sandbox,
             )
         except BaseException:
             try:
                 if chat is not None:
                     await chat.close()
+                if sandbox is not None:
+                    await sandbox.close()
             finally:
                 try:
                     if resources is not None:
@@ -371,6 +384,52 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
     """Workers may resolve only the plan credential, scoped to its inference URL."""
     profile = llm.deft
     return {profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {}
+
+
+def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
+    """Where agents run their scripts, with the CV service: the site's datasets and the plans'
+    folders readable, nothing else of the host. For a gateway on the host (``config.exec_image``)
+    with the ``openshell`` package, OpenShell sandboxes; for a gateway in an OpenShell sandbox
+    (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. What
+    another gateway left is deleted in the background. None otherwise: agents then have no
+    ``exec_bash`` or ``exec_python``."""
+    if config.cv is None or (config.exec_image is None and not config.exec_in_place):
+        return None
+    if config.exec_in_place:
+        from khai.integrations.sandbox import confine
+
+        if not confine.supported():
+            _LOGGER.warning("Agents run no scripts: this kernel has no Landlock to narrow them with")
+            return None
+    elif importlib.util.find_spec("openshell") is None:
+        _LOGGER.warning("Agents run no scripts: the openshell package (the apps extra) is not installed")
+        return None
+    from khai.integrations.sandbox import (
+        LocalSandbox,
+        LocalSandboxSettings,
+        OpenShellSandbox,
+        OpenShellSandboxSettings,
+    )
+
+    try:
+        paths = storage_paths(SessionConfig.load(config.cv.config_path, config.cv.work_dir))
+    except KhaiError:  # the CV service reports it where it loads its config
+        paths = {}
+    read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths)
+    if config.exec_in_place:
+        sandbox: Any = LocalSandbox(LocalSandboxSettings(read_only=read_only))
+    else:
+        sandbox = OpenShellSandbox(OpenShellSandboxSettings(image=config.exec_image, read_only=read_only))
+    threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
+    return sandbox
+
+
+def _reap_sandboxes(sandbox: Any) -> None:
+    try:
+        if reaped := sandbox.reap():
+            _LOGGER.info("Deleted %d agents' sandboxes or working folders that earlier gateways left", reaped)
+    except Exception as error:  # OpenShell unreachable: the first script reports it
+        _LOGGER.warning("Could not delete the agents' sandboxes earlier gateways left: %s", error)
 
 
 def _log_paths(config: AppConfig, execution: Any) -> None:
@@ -456,7 +515,6 @@ async def _get_object(storage: Any, key: str, path: Path) -> None:
 class _Agents:
     intake: IntakeAgent
     supervisor: PlanSupervisor | None = None
-    gear: AgentTasks | None = None
 
 
 def _plan_runtime(
@@ -466,8 +524,7 @@ def _plan_runtime(
     telemetry: TelemetryRecorder | None = None,
     profiles=None,
 ) -> PlanRuntime | None:
-    """The plan scheduler and executor threads, with the CV settings and an enabled runtime; the
-    executor answers the gears' decisions with the gear agent."""
+    """The plan scheduler and executor threads, with the CV settings and an enabled runtime."""
     if cv is None or agents.supervisor is None or not settings.enabled:
         return None
     def run(path, owner, action, arguments):
@@ -483,14 +540,10 @@ def _plan_runtime(
         agents.supervisor,
         settings.poll_seconds,
         settings.max_executing_plans,
-        agents.gear,
         telemetry=telemetry,
     )
     if profiles:
-        def select(plan_id):
-            selected = profiles.for_plan(plan_id)[2]
-            return selected.supervisor, selected.gear
-        runtime.executor.select_agents = select
+        runtime.executor.select_agent = lambda plan_id: profiles.for_plan(plan_id)[2].supervisor
     return runtime
 
 
@@ -503,6 +556,7 @@ class _AgentSettings:
     restart_command: str = ""
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
+    sandbox: "CodeSandbox | None" = None
 
 
 async def _catalog_knowledge(
@@ -575,7 +629,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             if cv is None:
                 instructions += (
                     "\nUse /model in the CLI to change khai llm (Intake and CV) or deft vlm "
-                    "(supervisor, gear decisions and Astra). Use /hugging_face and /ngc_api for registry keys."
+                    "(supervisor and Astra). Use /hugging_face and /ngc_api for registry keys."
                 )
             instructions += "\nAfter changing /system settings, restart the gateway with " + settings.restart_command
             definition = replace(definition, instructions=instructions)
@@ -604,24 +658,31 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             definition = replace(definition, compaction=policy)
         return _Agents(intake=intake_agent(definition))
     internal = cv.limits(*context)
+    skills = load_skills()  # khai/skills/: an invalid skill stops start-up
+    registry.register(skills.binding())
+    cv_definition = cv_agent_definition(
+        agent_model, internal, agent_knowledge_policy(settings.rag, settings.knowledge, "intent")
+    )
+    gateway_definition = intake_definition(
+        settings.gateway,
+        agent_model,
+        cv.limits(*context, gateway=True),
+        llm.history_messages,
+        cv,
+        agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
+        effort=llm.effort,
+    )
+    if settings.sandbox is not None:  # Intake, the CV agent and the plan supervisor may run scripts
+        for binding in sandbox_bindings(settings.sandbox):
+            registry.register(binding)
+
+        def with_scripts(definition: AgentDefinition) -> AgentDefinition:
+            tools = (*definition.allowed_tools, *SANDBOX_TOOL_REFS)
+            return skills.add_to(replace(definition, allowed_tools=tools), (SANDBOX_SKILL,))
+
+        cv_definition, gateway_definition = with_scripts(cv_definition), with_scripts(gateway_definition)
     definitions = AgentCatalog(
-        definitions=(
-            cv_agent_definition(
-                agent_model,
-                internal,
-                agent_knowledge_policy(settings.rag, settings.knowledge, "intent"),
-            ),
-            feedback_agent_definition(agent_model, internal),
-            intake_definition(
-                settings.gateway,
-                agent_model,
-                cv.limits(*context, gateway=True),
-                llm.history_messages,
-                cv,
-                agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
-                effort=llm.effort,
-            ),
-        )
+        definitions=(cv_definition, feedback_agent_definition(agent_model, internal), gateway_definition)
     )
     if policy is not None:
         definitions = AgentCatalog(
@@ -646,12 +707,11 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         api_key_env_var=profile.api_key_env_var if profile.api_key_set else None, use_responses=True,
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
-    definition = plan_supervisor_definition(plan_model, internal)
+    definition = plan_supervisor_definition(plan_model, internal, skills, sandbox=settings.sandbox is not None)
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)
-    gear = gear_agent_tasks(plan_provider, plan_model, llm.turn_timeout_seconds, telemetry=settings.telemetry, retries=retries)
-    return _Agents(intake=intake, supervisor=supervisor, gear=gear)
+    return _Agents(intake=intake, supervisor=supervisor)
 
 
 def _gear_execution(cv: Any) -> Any:

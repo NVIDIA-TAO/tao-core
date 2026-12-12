@@ -1,17 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The host resolves every decision value into the Job (``khai.core.cv.resolved``), from its injected
-defaults: the Job a component or a dataset service sends carries them, an override of the defaults
-reaches the Job, and an image whose contracts differ from the host's is refused before any Job
-(``runner.check``)."""
+defaults: the Job a component or a dataset service sends carries them, and an override of the defaults
+reaches the Job."""
 
 import unittest
 from types import SimpleNamespace
 
-from khai.core.cv.container import Label
 from khai.core.cv.defaults import load
 from khai.core.cv.resolved import POOL, SCORING, Uses, job_values, method_choice, resolve
-from khai.core.cv.schema import CONTRACT_VERSION as CV_CONTRACT
 from khai.core.cv.vocab import (
     COMPONENT_VERSION,
     ComponentId,
@@ -23,7 +20,6 @@ from khai.core.cv.vocab import (
 from khai.core.errors import ValidationError
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.runner import default_registry, register_model
-from khai.harness.cv.runner.check import HOST, IMAGE_REMEDIATION, check_image
 from khai.harness.cv.runner.operations import DatasetOperations, OperationScope
 
 OVERRIDES = {
@@ -140,40 +136,6 @@ class ComponentJobTests(unittest.TestCase):
         options = dict(jobs[0].payload["options"])
         self.assertTrue(options.pop("call_id").startswith("cmd_"))  # each probe is its own Job
         self.assertEqual(options, {"uri": "/data", "datasets": {"image_extensions": [".png"]}})
-
-
-class ImageCompatibilityTests(unittest.TestCase):
-    """The preflight refuses an image whose container contract or CV contract major differs from the
-    host's."""
-
-    def described(self, container=HOST.container_contract, cv=CV_CONTRACT):
-        return {
-            "container_contract": container,
-            "capabilities": {"versions": {"cv_contract": cv, "khai.core": "9.9"}},
-        }
-
-    def test_a_matching_image_passes_and_reports_the_versions(self):
-        result = check_image(self.described())
-        self.assertTrue(result.ok)
-        self.assertIn("khai.core 9.9", result.detail)  # reported, not compared: the contracts are
-        labels = {
-            Label.CONTAINER_CONTRACT.value: str(HOST.container_contract),
-            Label.CV_CONTRACT.value: f"{CV_CONTRACT}.3",
-            Label.CORE_VERSION.value: "0.1",
-        }
-        self.assertTrue(check_image(labels).ok)  # the image labels say the same
-
-    def test_a_different_or_unknown_contract_major_is_refused_with_remediation(self):
-        for image in (
-            self.described(cv=CV_CONTRACT + 1),
-            self.described(container=HOST.container_contract + 1),
-            {"container_contract": HOST.container_contract},
-            {},
-        ):
-            with self.subTest(image=image):
-                result = check_image(image)
-                self.assertFalse(result.ok)
-                self.assertEqual(result.remediation, IMAGE_REMEDIATION)
 
 
 if __name__ == "__main__":

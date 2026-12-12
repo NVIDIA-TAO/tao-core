@@ -92,9 +92,17 @@ READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
 DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-logs"})
 # What finds and compares past plans, of every conversation on the gateway: the plan index's search.
 HISTORY_ACTIONS = frozenset({"plan-search"})
+# What checks a plan's next workflow segment and reads its segments, their steps' results and Jobs.
+WORKFLOW_READ_ACTIONS = frozenset({"workflow-validate", "workflow-status", "step-result", "step-logs"})
 # The actions that change nothing, bound as read-only tools: a failed call is never an unknown
 # outcome to reconcile.
-READ_ONLY_ACTIONS = READ_ACTIONS | DIAGNOSIS_ACTIONS | HISTORY_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
+READ_ONLY_ACTIONS = (
+    READ_ACTIONS
+    | DIAGNOSIS_ACTIONS
+    | HISTORY_ACTIONS
+    | WORKFLOW_READ_ACTIONS
+    | {PROPOSAL_ACTION, CATALOG_ACTION}
+)
 APPROVAL_PENDING = "approval_pending"
 # The CV agent's name (``cv_agent.CV_AGENT``): only its run in a turn proposed the plan of that turn.
 CV_AGENT_NAME = "khai-cv-agent"
@@ -149,7 +157,9 @@ CV_AGENT_ROLE = KhaiCvRole(
 PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     actions=READ_ACTIONS
     | DIAGNOSIS_ACTIONS
-    | {"catalog", "model", "task-draft", "revision-validate", "propose", "model-gear", "finish"}
+    | WORKFLOW_READ_ACTIONS
+    | {"workflow-run", "workflow-cancel"}
+    | {"catalog", "model", "task-draft", "revision-validate", "propose", "finish"}
     | {"replan", "stop"},
     instructions=PLAN_SUPERVISOR,
     rules=DIAGNOSIS_RULES,
