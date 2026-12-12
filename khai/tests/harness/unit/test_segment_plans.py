@@ -56,6 +56,7 @@ class ScriptedSegments:
         self.cancelled: list[str] = []
         self.closed: list[str] = []
         self.cleaned: list[tuple[list[str], list[str]]] = []
+        self.kept_trained: list[bool] = []  # what each kept call was asked: the trained checkpoint or not
 
     def problems(self, request: dict[str, Any]) -> list[str]:
         self.checked.append(request)
@@ -91,13 +92,26 @@ class ScriptedSegments:
     def digest(self, job_id: str) -> str:
         return f"{self.name(job_id)} ended · eval: miou 0.85 [{self.name(job_id)}.eval]"
 
-    def kept(self, job_id: str) -> dict[str, Any]:
+    def kept(self, job_id: str, trained: bool = False) -> dict[str, Any]:
+        self.kept_trained.append(trained)
         name = self.name(job_id)
         path = self.checkpoints / f"{name}.pt"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(name.encode())
         evaluation = {"metrics": {"miou": self.scores.get(name, 0.85)}}
         return {"checkpoint": {"uri": str(path)}, "evaluation": evaluation, "step": f"{name}.eval"}
+
+    def made(self, job_id: str, kept: dict[str, Any]) -> dict[str, str]:
+        """A gap report and, when the segment named a round, its training's resume file."""
+        name = self.name(job_id)
+        folder = self.checkpoints / f"{name}-made"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "gap_report.json").write_text(json.dumps({"failures": [], "segment": name}))
+        made = {"gap_report": (folder / "gap_report.json").as_uri()}
+        if "round" in self.jobs[job_id]["segment"]:
+            (folder / "resume.ckpt").write_bytes(b"resume " + name.encode())
+            made["training/resume.ckpt"] = (folder / "resume.ckpt").as_uri()
+        return made
 
     def rounds(self, job_id: str) -> list[dict[str, Any]]:
         """A round record for each segment up to ``job_id`` that names its ``round``, as
@@ -388,6 +402,13 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert record["cost"]["gpu_hours_by_round"] == {"r1": 0.1}
     report = Path(finished["delivery"]["report"]).read_text()
     assert "0.850 → 0.880" in report and "\n| r1 |" in report
+    # as the Data Gear delivered: the kept training's files and the last gap report
+    delivery = Path(finished["delivery"]["directory"])
+    assert (delivery / "training" / "resume.ckpt").read_bytes() == b"resume round-1"
+    assert json.loads((delivery / "gap_report.json").read_text())["segment"] == "round-1"
+    card = json.loads(Path(finished["delivery"]["model_card"]).read_text())
+    assert card["files"] == {"gap_report": "gap_report.json", "training/resume.ckpt": "training/resume.ckpt"}
+    assert segments.kept_trained == [False, False]  # a judged plan keeps its best, not its last training
     with pytest.raises(ConflictError) as ended:  # its step results were removed with the rest
         harness.service.step_result(plan_id, "round-1.train")
     assert ended.value.code == "loop_finished"
@@ -395,6 +416,30 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert segments.closed == [f"{plan_id}.1.round-1"]
     kept = str(tmp_path / "checkpoints" / "round-1.pt")
     assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [kept])]
+
+
+def test_a_gap_analysis_plan_finishes_completed_with_what_it_measured_and_its_gap_report(tmp_path):
+    analysis = task(workflow={"intent": {"analyze": True}}, kpi={"objectives": [{"metric": "miou"}]})
+    analysis["data"] = {"proxy": "s3://data/proxy"}
+    del analysis["deployment"]
+    harness, segments, plan_id = _segment_plan(tmp_path, analysis)
+    status = harness.service.status(plan_id)
+    assert status["workflow"]["baseline"] == ["evaluate"] and status["workflow"]["final"] == ["analyze"]
+    assert status["workflow"]["ends_as"] == ["completed"]
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    _until_waiting(harness, plan_id)
+    assert segments.kept_trained == [True]  # a plan that judges nothing keeps what it trained, if anything
+
+    judgment = {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": 0.85, "met": False}}}
+    decision = {"kind": "completed", "judgment": judgment, "reason": "evaluated and analysed"}
+    finished = harness.service.finish("finish-1", plan_id, decision)
+    assert finished["status"] == "completed" and finished["delivery"]["model"] is None
+    record = json.loads(Path(finished["delivery"]["record"]).read_text())
+    # what the baseline measured and the gap report it delivered, which the record summarizes
+    assert record["outcome"]["evaluation"]["metrics"] == {"miou": 0.85}
+    assert record["outcome"]["gap_analysis"]["file"] == "gap_report.json"
+    delivered = Path(finished["delivery"]["directory"]) / "gap_report.json"
+    assert json.loads(delivered.read_text())["segment"] == "baseline"
 
 
 def test_a_segment_plan_shows_the_methods_its_segments_run_with(run):

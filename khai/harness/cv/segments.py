@@ -78,6 +78,7 @@ INPUTS = {
     "train": {
         "checkpoint": {"train": ["checkpoint"], "keep_best": ["checkpoint"], "start": [], "best": []},
         "selection": {"mine": [], "trained": []},
+        "training": {"role": []},  # a training set the user gave, instead of a selection
         "validation": {"role": []},
     },
     "keep_best": {"candidate": {"evaluate": []}},
@@ -86,12 +87,13 @@ REQUIRED = {
     "evaluate": ("checkpoint", "dataset"),
     "analyze": ("evaluation",),
     "mine": ("report", "pool"),
-    "train": ("checkpoint", "selection"),
+    "train": ("checkpoint",),  # and one of selection or training
     "keep_best": ("candidate",),
 }
 ROLES = {
     ("evaluate", "dataset"): Role.PROXY,
     ("mine", "pool"): Role.MINING_POOL,
+    ("train", "training"): Role.TRAINING,
     ("train", "validation"): Role.PROXY,
 }
 TRAIN_PARAMS = ("epochs", "hyperparameters")
@@ -209,6 +211,26 @@ def round_results(envelope: Envelope, history: Sequence[Done]) -> tuple[dict[str
                 results[f"i{number}_train_accumulate"] = done.results.get(f"{step['id']}-selection") or {}
         results.setdefault(f"i{number}_best", {"evaluation": before})
     return results, names
+
+
+def last_trained(history: Sequence[Done]) -> dict[str, Any] | None:
+    """The last completed train step's checkpoint, its last evaluation (an evaluate step of that checkpoint;
+    empty without one) and the step that gives it (``{checkpoint, evaluation, step}``, as ``best``), what a
+    plan that judges nothing keeps; None before any training."""
+    kept = None
+    for done in history:
+        for step in done.segment["steps"]:
+            result = done.results.get(step["id"])
+            if not isinstance(result, Mapping):
+                continue
+            evidence = f"{done.segment['segment']}.{step['id']}"
+            if step.get("op") == "train":
+                kept = {"checkpoint": result["checkpoint"], "evaluation": {}, "step": evidence}
+            elif step.get("op") == "evaluate" and kept is not None:
+                evaluated = ((result.get("provenance") or {}).get("checkpoint") or {}).get("sha256")
+                if evaluated == kept["checkpoint"].get("sha256"):
+                    kept = {**kept, "evaluation": result, "step": evidence}
+    return kept
 
 
 def trained(history: Sequence[Done]) -> dict[str, Any] | None:
@@ -562,8 +584,9 @@ class _Compiler:
         return None if kept is None else kept["evaluation"].get("embeddings")
 
     def _train(self, key, step, given, params):
-        """Training from a checkpoint on the accumulated selection (``train.<model>``), validated on the
-        proxy. The selection list compiles to accumulate steps, the last one ``<key>-selection``.
+        """Training from a checkpoint (``train.<model>``), validated on the proxy: on the accumulated
+        selection (its list compiles to accumulate steps, the last one ``<key>-selection``) or on a training
+        set the user gave (``training``: ``role:training``, as the ``train`` workflow trains).
         """
         values = self._inputs(key, "train", given)
         for name in set(params) - set(TRAIN_PARAMS):
@@ -573,6 +596,8 @@ class _Compiler:
             self.problems.append(f"{key}: epochs must be a whole number from 1")
         if epochs is not None and not self.envelope.epochs:
             self.problems.append(f"{key}: this model's trainer takes no epoch count")
+        if ("selection" in given) == ("training" in given):
+            self.problems.append(f"{key}: train needs exactly one of selection or training")
         items = values.get("selection") or []
         previous = None
         for number, item in enumerate(items, 1):
@@ -581,12 +606,16 @@ class _Compiler:
             self.steps.append(_graph_step(accumulate, ComponentId.ACCUMULATOR.value, request))
             previous = output_of(accumulate)
         validation = values.get("validation") if "validation" in given else self._staged(key, Role.PROXY)
+        data = (
+            {"training": values.get("training")}
+            if "training" in given
+            else {"pool": self._staged(key, Role.MINING_POOL), "selection": previous}
+        )
         request = {
             "schema_version": SCHEMA_VERSION,
             "checkpoint": values.get("checkpoint"),
             "validation": validation,
-            "pool": self._staged(key, Role.MINING_POOL),
-            "selection": previous,
+            **data,
             **({"epochs": epochs} if epochs is not None else {}),
             **({"hyperparameters": dict(params["hyperparameters"])} if "hyperparameters" in params else {}),
         }

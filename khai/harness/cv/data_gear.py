@@ -73,14 +73,11 @@ from khai.harness.cv.runner.staging import (
 from khai.harness.cv.runner.workflows import WorkflowSources
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
-from khai.harness.cv.segment_session import plan_methods
+from khai.harness.cv.segment_session import GAP_REPORT, TRAINING_ARTIFACTS, plan_methods
 
 PART = "Data Gear"
 
 DEFAULT_WORKFLOW = "deft_mining"  # a session request that names no workflow (one written before it could)
-# ``DataGearResult.artifacts``: ``training/<file>`` for the files of the training that made the checkpoint
-TRAINING_ARTIFACTS = "training"
-GAP_REPORT = "gap_report"
 # a mining-only run's: what it mined (``MINED_SELECTION``) and the mined pool rows (``MINED_SAMPLES``)
 MINED_SAMPLES = "mined_samples"
 

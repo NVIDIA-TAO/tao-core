@@ -2,7 +2,9 @@
 
 A plan fine-tunes one **teacher** at a time. Each plan revision holds the current teacher's settings
 in its `gears`, and each attempt runs one teacher. You run an attempt as **workflow segments** that
-you write one at a time: the baseline evaluation, then one DEFT round per segment. The khai-cv
+you write one at a time: the baseline evaluation, then one DEFT round per segment. A plan whose
+workflow (`status.workflow`) is not the DEFT loop runs that workflow's own steps (the `workflow`
+skill). The khai-cv
 service checks each segment against the approved plan, runs it on the plan's GPU worker and wakes
 you when it ended, with its digest as the plan's `reason`.
 
@@ -73,6 +75,7 @@ through Intake.
    | Situation | Action |
    | --- | --- |
    | The attempt waits for its baseline | `workflow_run` the baseline segment |
+   | The plan's workflow is not the DEFT loop and all its steps ran | `finish` with a kind from `status.workflow.ends_as` (`completed`, or judged) |
    | Every target met | `finish` with `candidate_found`, `candidate: {attempt, stage: "data"}` |
    | Rounds left, the GPU allowance fits one more, the rounds still help | `workflow_run` the next round |
    | This teacher is done, an untried teacher could fit | Load the `next-teacher` skill and `propose` |

@@ -9,8 +9,10 @@ a plan runs as one session on the worker (``segment_session.py``)."""
 import json
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 from harness_cv_support import deft_runner
@@ -46,6 +48,7 @@ from khai.harness.cv.segments import (
     best,
     check,
     compile_segment,
+    last_trained,
     summary,
     trained,
 )
@@ -56,6 +59,7 @@ KPI = {
     "objectives": [{"task": "retrieval", "metric": "retrieval_map", "direction": "maximize", "target": 0.95}]
 }
 POOL = [f"p{number}" for number in range(1, 21)]
+TRAINING = ["t1", "t2", "t3", "t4"]  # the samples of a training set the user gave
 FAILURES = [
     {
         "id": "f1",
@@ -104,8 +108,8 @@ class FakeOp:
     """One model operation as a host component that keeps the real request and result contracts:
     evaluate scores 0.5 plus 0.01 per sample the checkpoint trained on, mine takes the next three
     unused pool rows and records the routed failure groups' queries as its seeds, train records the
-    samples it trained on and names its checkpoint where a worker's Job writes it (the host holds the
-    bytes by digest, as it does for a real Job's outputs).
+    samples it trained on (a training set's ``TRAINING``) and names its checkpoint and its resume file where
+    a worker's Job writes them (the host holds the bytes by digest, as it does for a real Job's outputs).
     """
 
     def __init__(self, component, kind, operation, calls):
@@ -182,11 +186,13 @@ class FakeOp:
         }
 
     def train(self, request, artifacts):
-        ids = request["selection"]["sample_ids"]
+        ids = request["selection"]["sample_ids"] if "selection" in request else TRAINING
         checkpoint = artifacts.put_json({"samples": len(ids)}, ArtifactSchema.CHECKPOINT)
+        resume = artifacts.put_json({"resume": len(ids)})
         return {
             "schema_version": 1,
             "checkpoint": {**checkpoint, "uri": f"{WORKER_OBJECTS}/{checkpoint['sha256']}"},
+            "artifacts": {"resume.ckpt": {**resume, "uri": f"{WORKER_OBJECTS}/{resume['sha256']}"}},
             "trained_sample_ids": ids,
             "provenance": {"epochs": request.get("epochs")},
         }
@@ -331,6 +337,43 @@ def test_mining_embeds_the_proxy_itself_when_it_mines_from_another_checkpoint(pl
     steps = {step["id"]: step for step in compile_segment(segment, envelope, history).graph["steps"]}
 
     assert "embeddings" not in steps["mine"]["input"] and "routing" in steps["mine"]["input"]
+
+
+def test_a_train_step_trains_on_a_training_set_the_user_gave(plan):
+    runner, envelope, calls = plan
+    training = runner.artifacts.put_json({"role": "training"}, ArtifactSchema.DATASET)
+    envelope = replace(envelope, roles={**envelope.roles, "training": training})
+    history = [run(runner, BASELINE, envelope, [])[0]]
+    train = {
+        "id": "train",
+        "op": "train",
+        "in": {"checkpoint": "@start", "training": "role:training"},
+        "params": {"epochs": 3},
+    }
+    segment = {
+        "segment": "train-1",
+        "round": 1,
+        "steps": [
+            train,
+            {"id": "eval", "op": "evaluate", "in": {"checkpoint": "@train", "dataset": "role:proxy"}},
+        ],
+    }
+    done, state, _ = run(runner, segment, envelope, history)
+    history.append(done)
+    assert state["status"] == RunState.SUCCEEDED, state.get("reason")
+    request = [request for operation, request in calls if operation == "train"][-1]
+    assert request["training"] == training and "pool" not in request and "selection" not in request
+    # a plan that judges nothing keeps what it trained, with its evaluation; no keep_best ran
+    kept = last_trained(history)
+    assert kept["step"] == "train-1.eval"
+    assert kept["evaluation"]["metrics"]["retrieval_map"] == pytest.approx(0.54)
+    assert best(envelope, history)["step"] == "baseline.eval"
+    # a train step takes exactly one training source
+    both = {**train, "in": {**train["in"], "selection": "@train-1.train"}}
+    neither = {**train, "in": {"checkpoint": "@start"}}
+    for step in (both, neither):
+        problems = check({"segment": "again", "round": 1, "steps": [step]}, envelope, history)
+        assert "train: train needs exactly one of selection or training" in problems
 
 
 def test_the_sealed_benchmark_is_refused(plan):
@@ -608,6 +651,27 @@ def test_the_plans_rounds_are_recorded_as_the_run_record_reads_them(sessions):
     assert first["root_causes"]["analyzed_queries"] == 10
     assert first["root_causes"]["failures"][0]["failing"] == 2
     assert first["cost"] == {"gpu_seconds": 180.0, "execution_seconds": 120.0}
+
+
+def test_the_plan_delivers_the_kept_trainings_files_and_its_last_gap_report(sessions):
+    segments, _, envelope, _ = sessions
+    ended(segments, "baseline", request(envelope, BASELINE))
+    ended(segments, "round-1", request(envelope, round_segment(1), after=["baseline"]))
+    second = request(envelope, round_segment(2, previous=True), after=["baseline", "round-1"])
+    ended(segments, "round-2", second)
+    job_id = segment_job_id(PLAN, REVISION, "round-2")
+    made = segments.made(job_id, segments.kept(job_id))
+    # the kept training's resume file, this host's copy of it
+    resume = segments.step_result(job_id, "train")["artifacts"]["resume.ckpt"]
+    assert resume["uri"].startswith(WORKER_OBJECTS)
+    assert made["training/resume.ckpt"] == (segments.runner.artifacts.root / resume["sha256"]).as_uri()
+    # the last gap analysis, written into round 2's run workspace, which cleaning the ended plan removes
+    report = Path(urlparse(made["gap_report"]).path)
+    assert json.loads(report.read_text()) == segments.step_result(job_id, "gap")
+    assert report.parent.name == segments._run_of(segments._load(job_id))["id"]
+    # the baseline trained and analysed nothing
+    baseline = segment_job_id(PLAN, REVISION, "baseline")
+    assert segments.made(baseline, segments.kept(baseline)) == {}
 
 
 def test_a_refused_segment_fails_with_every_reason_and_runs_nothing(sessions):

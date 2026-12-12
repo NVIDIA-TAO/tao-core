@@ -1862,6 +1862,20 @@ class CvService:
         """The plan's workflow: its request's predefined id or composed config."""
         return resolve_workflow(plan.spec["source_task"]["workflow"], self._context.workflows)
 
+    def _workflow_view(self, plan: Plan) -> dict[str, Any]:
+        """What the plan's workflow runs, for its supervisor to write as segments: its id, the kinds of its
+        baseline, round and final steps in order, its round limit and the kinds a ``finish`` may give."""
+        workflow = self._workflow(plan)
+        task = plan.spec["source_task"]
+        return {
+            "id": workflow.id,
+            "baseline": [step["step"] for step in workflow.baseline],
+            "round": [step["step"] for step in workflow.round],
+            "final": [step["step"] for step in workflow.final],
+            "rounds": workflow.rounds(task.get(workflow_id(task), {})),
+            "ends_as": list(workflow.profile().ends_as),
+        }
+
     def _judges_nothing(self, plan: Plan) -> bool:
         """Whether the plan's workflow judges no candidate: it ends ``completed`` once its steps ran."""
         return LoopStatus.COMPLETED.value in self._profile(plan).ends_as
@@ -2525,8 +2539,10 @@ class CvService:
             error_code=status.error_code,
             ended_at=now,
         )
+        job_id = segment.job_id
+        kept = sessions.kept(job_id, trained=self._judges_nothing(plan))
         result = self._attempt_result(
-            plan, segment, sessions.kept(segment.job_id), sessions.rounds(segment.job_id)
+            plan, segment, kept, sessions.rounds(job_id), sessions.made(job_id, kept)
         )
         code = status.error_code
         killed = code in RESUMABLE_CODES or killed_job(code, status.error)
@@ -2592,13 +2608,15 @@ class CvService:
         segment: Segment,
         kept: Mapping[str, Any] | None,
         rounds: Sequence[Mapping[str, Any]],
+        made: Mapping[str, str],
     ) -> Stage | None:
         """The attempt's result once ``segment`` ended, as its Data Gear stage record (``_end_segment``
         adds it the first time), which the decisions judge and ``finish`` delivers: the kept checkpoint
         (``kept``, None before a baseline; this host's copy), every target's value copied from its
-        evaluation, with the step it came from, and its ``rounds`` so far, which the run record reports
-        (``SegmentSessions.rounds``). Its stage has no steps and no end time, so it is never reported as a
-        stage."""
+        evaluation, with the step it came from, the evaluation's metrics (what the run record reports as
+        measured), its ``rounds`` so far (``SegmentSessions.rounds``) and what else it ``made`` to deliver
+        (``SegmentSessions.made``: the kept training's files, the last gap report). Its stage has no steps
+        and no end time, so it is never reported as a stage."""
         if kept is None:
             return None
         attempt = self._attempt(plan.plan_id, segment.attempt)
@@ -2609,9 +2627,9 @@ class CvService:
                 name: {**target, "value": metrics.get(target["metric"]), "step": kept["step"]}
                 for name, target in targets(attempt.gears).items()
             },
-            "steps": [],
+            "steps": [{"step": kept["step"], "metrics": dict(metrics)}],
             "signals": {"rounds": [dict(record) for record in rounds]},
-            "artifacts": {"checkpoint": checkpoint.get("uri") or checkpoint.get("source")},
+            "artifacts": {"checkpoint": checkpoint.get("uri") or checkpoint.get("source"), **made},
         }
         return Stage(
             plan_id=plan.plan_id,
@@ -3006,6 +3024,7 @@ class CvService:
             # the user requests the plan came from (plans created before it was kept have none)
             "request_trace": plan.spec.get("trace"),
             "targets": targets(gears),
+            "workflow": self._workflow_view(plan),
             "budget": self._budget_view(plan, len(attempts)),
             "attempts": [
                 {

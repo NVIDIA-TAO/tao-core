@@ -33,7 +33,7 @@ and its digest is the plan's `reason`.
 | `op: evaluate` | **`checkpoint`**: `@start`, `@best`, a train or keep_best step; **`dataset`**: `role:proxy` | none | `metrics` on the proxy set |
 | `op: analyze` | **`evaluation`**: an evaluate step, `@best.eval`, a keep_best step | with a `method` only | failure groups (`failures`, `sample_count`) |
 | `op: mine` | **`report`**: an analyze step; **`pool`**: `role:mining_pool`; `checkpoint` (default `@best`); `exclude`: `@trained` (the default) | the mining method's, or with a `method` | `count` rows mined |
-| `op: train` | **`checkpoint`**; **`selection`**: a mine step, `@trained`, or a list of them; `validation`: `role:proxy` (the default) | `epochs`, `hyperparameters` | a trained `checkpoint` |
+| `op: train` | **`checkpoint`**; **one of** `selection`: a mine step, `@trained`, or a list of them, **or** `training`: `role:training` (a training set the user gave); `validation`: `role:proxy` (the default) | `epochs`, `hyperparameters` | a trained `checkpoint` |
 | `builtin: keep_best` | **`candidate`**: an evaluate step | none | the kept checkpoint: the candidate only if it beats the kept one on the KPI |
 
 - A train step trains on one selection made of every item of its `selection` list.
@@ -56,10 +56,28 @@ Inputs name values only through references, never paths:
 | `@start` | the plan's start checkpoint (the teacher's weights) |
 | `@best`, `@best.eval` | the kept checkpoint and its proxy evaluation: the last keep_best result, else the baseline (the first evaluation of `@start`) |
 | `@trained` | the selection the last train step trained on (every sample so far when each round trains on `["@trained", "@mine"]`) |
-| `role:<name>` | a data role of the plan: `role:proxy`, `role:mining_pool` |
+| `role:<name>` | a data role of the plan: `role:proxy`, `role:mining_pool`, `role:training` |
 
 `role:benchmark` is always refused: the sealed benchmark is never used for tuning. `@best`,
 `@best.eval` and keep_best need a baseline first.
+
+## The plan's workflow
+
+`status` gives the plan's `workflow`: its `id`, the kinds of its `baseline`, `round` and `final`
+steps in order, its `rounds` limit and `ends_as`, the kinds `finish` may give. A workflow whose
+round mines and trains is the DEFT loop: run it as the `deft-loop` skill says. Any other workflow
+runs its own steps, once each, then you `finish`:
+
+- **Gap analysis** (`baseline: [evaluate]`, `final: [analyze]`): one segment, `evaluate` of `@start`
+  on `role:proxy`, then `{"id": "gap", "op": "analyze", "in": {"evaluation": "@eval"}}`.
+  **Evaluation** alone (`baseline: [evaluate]`): the same segment without analyze.
+- **Training** (`round` starts with `train`): the baseline segment when the workflow has one, then
+  one segment with `"round": 1`: `train` from `@start` on `"training": "role:training"` with the
+  epochs the plan's request gives (`plan`), then `evaluate` of `@train` on `role:proxy` when
+  `round` lists evaluate, then `keep_best` of that evaluation when it lists keep_best.
+- Once every step ran, `finish`. With `ends_as: ["completed"]` finish `completed`, judging the
+  attempt's values as usual: the plan reports what it measured and delivers what it made (a
+  training plan, the checkpoint it trained). Otherwise finish `candidate_found` or `exhausted`.
 
 ## Tools
 

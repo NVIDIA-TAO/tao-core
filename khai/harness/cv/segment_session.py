@@ -60,6 +60,7 @@ from khai.harness.cv.segments import (
     best,
     check,
     compile_segment,
+    last_trained,
     round_results,
     summary,
 )
@@ -67,6 +68,10 @@ from khai.harness.logs import log_event
 
 PART = "Segments"
 SEGMENT_REFUSED = "segment_refused"
+# What a plan made besides its checkpoint, by name (``DataGearResult.artifacts``, ``SegmentSessions.made``):
+# ``training/<file>`` for the files of the training that made the checkpoint, and the last gap report.
+TRAINING_ARTIFACTS = "training"
+GAP_REPORT = "gap_report"
 STAGED_DIR = "staged"  # <sessions>/staged/<plan>.<revision>.json: the plan's staged data
 # The files of a Job's folder that outlive its plan: what a diagnosis reads (``GearSessions._job_evidence``).
 KEPT_JOB_FILES = frozenset((f"{OUTPUTS_DIR}/{RESULT_FILE}", f"{OUTPUTS_DIR}/{LOG_FILE}", PROGRESS_FILE))
@@ -264,18 +269,20 @@ class SegmentSessions(GearSessions):
         runner = self._runner(record["job"], record["spec"])[0].runner
         return summary(segment, run, runner.result(run["id"]))
 
-    def kept(self, job_id: str) -> dict[str, Any] | None:
+    def kept(self, job_id: str, trained: bool = False) -> dict[str, Any] | None:
         """The plan's kept checkpoint once the segment ``job_id`` ended (``segments.best`` over it and the
-        segments before it): ``{checkpoint, evaluation, step}``; None before a baseline evaluation. The
-        checkpoint is this host's copy (its URI the runner cache's file, not the worker's): the start
-        checkpoint as the plan's first segment prepared it, a trained one by its digest."""
+        segments before it): ``{checkpoint, evaluation, step}``; None before a baseline evaluation. With
+        ``trained`` (a plan that judges nothing keeps what it trained), the last trained checkpoint once a
+        train step ran (``segments.last_trained``). The checkpoint is this host's copy (its URI the runner
+        cache's file, not the worker's): the start checkpoint as the plan's first segment prepared it, a
+        trained one by its digest."""
         record = self._load(job_id)
         if record is None:
             return None
         job = record["job"]
         bound, _ = self._runner(job)
         history = [self._done(job, name, bound) for name in (*job["after"], job["segment"]["segment"])]
-        kept = best(self._envelope(job, bound, {}), history)
+        kept = (trained and last_trained(history)) or best(self._envelope(job, bound, {}), history)
         if kept is None:
             return None
         checkpoint = kept["checkpoint"]
@@ -284,6 +291,39 @@ class SegmentSessions(GearSessions):
         if is_reference(checkpoint):
             checkpoint = bound.runner.artifacts.held(checkpoint["sha256"], checkpoint["schema"]) or checkpoint
         return {**kept, "checkpoint": checkpoint}
+
+    def made(self, job_id: str, kept: Mapping[str, Any] | None) -> dict[str, str]:
+        """What the plan made besides its ``kept`` checkpoint (``kept``) once the segment ``job_id`` ended,
+        by URI on this host, as the Data Gear delivered it: the files of the training that made it
+        (``training/<name>``) and the last gap analysis (``gap_report``: its result written into this
+        segment's run workspace, which ``clean`` removes); empty for a segment that ran no step."""
+        record = self._load(job_id)
+        run = None if record is None else self._run_of(record)
+        if run is None:
+            return {}
+        job = record["job"]
+        bound, providers = self._runner(job)
+        history = [self._done(job, name, bound) for name in (*job["after"], job["segment"]["segment"])]
+        kept_sha = ((kept or {}).get("checkpoint") or {}).get("sha256")
+        made: dict[str, str] = {}
+        report = None
+        for done in history:
+            for step in done.segment["steps"]:
+                result = done.results.get(step["id"])
+                if not isinstance(result, Mapping):
+                    continue
+                if step.get("op") == "analyze":
+                    report = result
+                elif step.get("op") == "train" and (result.get("checkpoint") or {}).get("sha256") == kept_sha:
+                    for name, ref in (result.get("artifacts") or {}).items():
+                        local = bound.runner.artifacts.held(ref["sha256"], ref["schema"])
+                        if local is not None:
+                            made[f"{TRAINING_ARTIFACTS}/{name}"] = local["uri"]
+        if report is not None:
+            path = providers.work / run["id"] / f"{GAP_REPORT}.json"
+            atomic_json(path, report)
+            made[GAP_REPORT] = path.as_uri()
+        return made
 
     def rounds(self, job_id: str) -> list[dict[str, Any]]:
         """The plan's rounds once the segment ``job_id`` ended, as the run record reads them
