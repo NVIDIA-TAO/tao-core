@@ -1282,7 +1282,16 @@ class CvService:
         return {key: view.get(key) for key in fields}
 
     def step_result(self, plan_id: str, ref: str) -> dict[str, Any]:
-        """The result of a completed step of the plan's latest attempt, ``<segment>.<step>``."""
+        """The result of a completed step of the plan's latest attempt, ``<segment>.<step>``; refused
+        (``loop_finished``) once the plan ended and what its segments made was removed (``_end_segments``)."""
+        plan = self._owned_plan(plan_id)
+        if plan.status.terminal and plan.status is not LoopStatus.FAILED:
+            raise ConflictError(
+                "loop_finished",
+                f"Plan {plan_id} ended ({plan.status.value}): its step results were removed; its segments'"
+                " digests remain (workflow-status)",
+                {"status": plan.status.value},
+            )
         job_id, step = self._step_ref(plan_id, ref)
         return {"plan_id": plan_id, "ref": ref, "result": self._segment_sessions().step_result(job_id, step)}
 
@@ -1846,6 +1855,8 @@ class CvService:
         if not old.status.terminal or _waits_to_resume(old):
             stopped = self._stop(old, f"replanned as {created['plan_id']}: {reason}")
             parent_status = LoopStatus(stopped["status"])
+        elif old.status is LoopStatus.FAILED and self._ports.segments is not None:
+            self._end_segments(old.plan_id)  # a replaced plan never resumes: what it made goes
         return {**created, "parent_plan_id": old.plan_id, "parent_status": parent_status.value}
 
     def _answer_decision(self, plan_id: str, decision: Any) -> dict[str, Any]:
@@ -2004,14 +2015,13 @@ class CvService:
             outcome["candidate"] = self._candidate(plan_id, decision["candidate"])
         plan = self._revise(plan, outcome)
         self._store.update_plan(replace(plan, status=status, reason=decision["reason"]))
-        segments = self._store.segments(plan_id) if self._ports.segments is not None else []
-        if segments:  # the plan ended: its open containers close
-            self._ports.segments.close(segments[-1].job_id)
         response = {"plan_id": plan_id, "status": status.value, "revision": plan.revision}
         if "candidate" in outcome:
             response["candidate"] = outcome["candidate"]
         delivered = outcome.get("candidate") or self._best_data_gear(plan_id)
         response["delivery"] = self._deliver(plan, delivered, decision)
+        if self._ports.segments is not None:  # once delivered, what the plan made is cleaned
+            self._end_segments(plan_id)
         return response
 
     def _best_data_gear(self, plan_id: str) -> dict[str, Any] | None:
@@ -2379,8 +2389,11 @@ class CvService:
         }
 
     def _stop(self, plan: Plan, reason: str) -> dict[str, Any]:
+        ran_segments = self._ports.segments is not None and bool(self._store.segments(plan.plan_id))
         if _waits_to_resume(plan):  # its automatic resume is cancelled; nothing runs meanwhile
-            plan = replace(plan, status=LoopStatus.STOPPED, reason=reason, auto_resume_at=None)
+            # a plan run in segments stops once reconcile closed its containers and cleaned what it made
+            stopped = LoopStatus.STOPPING if ran_segments else LoopStatus.STOPPED
+            plan = replace(plan, status=stopped, reason=reason, auto_resume_at=None)
             self._store.update_plan(plan)
             log_event(_LOGGER, "plan.auto_resume_cancelled", plan_id=plan.plan_id, revision=plan.revision)
             return {"plan_id": plan.plan_id, "status": plan.status.value}
@@ -2390,7 +2403,6 @@ class CvService:
                 f"The loop already ended: {plan.status.value}",
                 {"status": plan.status.value},
             )
-        ran_segments = self._ports.segments is not None and bool(self._store.segments(plan.plan_id))
         waiting = plan.status is LoopStatus.AWAITING_DECISION
         if plan.status is LoopStatus.RUNNING or (waiting and ran_segments):
             # a plan run in segments stops once reconcile closed its open containers
@@ -2521,8 +2533,7 @@ class CvService:
         last = segments[-1] if segments else None
         if last is None or last.status.terminal:
             if plan.status is LoopStatus.STOPPING:
-                if last is not None:
-                    sessions.close(last.job_id)
+                self._end_segments(plan.plan_id)
                 with self._store.transaction():
                     self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
             return
@@ -2548,9 +2559,10 @@ class CvService:
 
     def _end_segment(self, plan: Plan, segment: Segment, status: Any) -> None:
         """Record the ended segment and its digest; the plan then waits for its supervisor, the digest and
-        the attempt's GPU use as its reason, unless it was stopping (``stopped`` once its containers are
-        closed) or the segment failed with one of ``RESUMABLE_CODES`` (``failed``, resumed by the user, or
-        by itself later after a rate limit or a worker stop, as a gear stage)."""
+        the attempt's GPU use as its reason, unless it was stopping (it stays ``stopping`` until the next
+        reconcile closed its containers and cleaned what it made) or the segment failed with one of
+        ``RESUMABLE_CODES`` (``failed``, resumed by the user, or by itself later after a rate limit or a
+        worker stop, as a gear stage)."""
         sessions = self._segment_sessions()
         now = self._ports.clock()
         allowance = self._attempt_allowance(plan, self._attempt(plan.plan_id, segment.attempt))
@@ -2568,9 +2580,7 @@ class CvService:
         code = status.error_code
         killed = code in RESUMABLE_CODES or killed_job(code, status.error)
         resumable = status.state is JobState.FAILED and killed
-        stopping = plan.status is LoopStatus.STOPPING
-        if stopping:
-            sessions.close(segment.job_id)
+        stopping = plan.status is LoopStatus.STOPPING  # it stops on the next reconcile (``_end_segments``)
         with self._store.transaction():
             self._store.update_segment(ended)
             if result is not None:
@@ -2580,9 +2590,7 @@ class CvService:
                 else:  # it keeps any judgment recorded on it
                     result = replace(earlier, status=result.status, outcome=result.outcome)
                 self._store.update_stage(result)
-            if stopping:
-                plan = replace(plan, status=LoopStatus.STOPPED)
-            elif resumable:
+            if resumable and not stopping:
                 left = plan.auto_resumes < self._ports.max_auto_resumes
                 later = code in (RATE_LIMITED, WORKER_STOPPED) and left
                 delay = (
@@ -2596,7 +2604,7 @@ class CvService:
                     reason=reason,
                     auto_resume_at=now + delay if later else None,
                 )
-            else:
+            elif not stopping:
                 plan = replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason)
             self._store.update_plan(plan)
         log_event(
@@ -2610,9 +2618,24 @@ class CvService:
             plan_status=plan.status.value,
         )
 
-    def _attempt_result(
-        self, plan: Plan, segment: Segment, kept: Mapping[str, Any] | None
-    ) -> Stage | None:
+    def _end_segments(self, plan_id: str) -> None:
+        """Once a plan run in segments ended (``finish``, or a stop once no segment runs): close its open
+        containers and remove what its segments made (``SegmentSessions.clean``), keeping each attempt's
+        kept checkpoint, which a stopped plan has not delivered."""
+        segments = self._store.segments(plan_id)
+        if not segments:
+            return
+        sessions = self._segment_sessions()
+        sessions.close(segments[-1].job_id)
+        kept = [
+            stage.outcome["artifacts"]["checkpoint"]
+            for stage in self._store.stages(plan_id)
+            if stage.outcome and stage.outcome["artifacts"].get("checkpoint")
+        ]
+        removed = sessions.clean([segment.job_id for segment in segments], kept)
+        log_event(_LOGGER, "plan.cleaned", plan_id=plan_id, **removed)
+
+    def _attempt_result(self, plan: Plan, segment: Segment, kept: Mapping[str, Any] | None) -> Stage | None:
         """The attempt's result once ``segment`` ended, as its Data Gear stage record (``_end_segment``
         adds it the first time), which the decisions judge and ``finish`` delivers: the kept checkpoint
         (``kept``, None before a baseline) and every target's value copied from its evaluation, with the

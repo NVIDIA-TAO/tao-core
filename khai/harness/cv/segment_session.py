@@ -21,13 +21,20 @@ A segment that ends keeps the plan's containers open for the next one: only a fa
 them. ``close`` closes them when the plan ends.
 """
 
+import glob
 import json
-from collections.abc import Mapping
-from pathlib import PurePosixPath
+import logging
+import os
+import re
+import shutil
+from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
-from khai.core.cv.container import JobState
+from khai.core.cv.container import LOG_FILE, OUTPUTS_DIR, PROGRESS_FILE, RESULT_FILE, JobState
 from khai.core.cv.defaults import method_params
+from khai.core.cv.runs import RUN_FILE, RUNS_DIR
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.schema.request import GpuDevices, GpuType
@@ -37,6 +44,7 @@ from khai.core.errors import NotFoundError
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState, astra_endpoint, pin_vlm
 from khai.harness.cv.recipes import location
+from khai.harness.cv.runner.cache import CONTAINERS, is_reference
 from khai.harness.cv.runner.engine import RunLimits
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
@@ -44,10 +52,15 @@ from khai.harness.cv.runner.mining import mining_configuration
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
 from khai.harness.cv.segments import Done, Envelope, SegmentError, best, check, compile_segment, summary
+from khai.harness.logs import log_event
 
 PART = "Segments"
 SEGMENT_REFUSED = "segment_refused"
 STAGED_DIR = "staged"  # <sessions>/staged/<plan>.<revision>.json: the plan's staged data
+# The files of a Job's folder that outlive its plan: what a diagnosis reads (``GearSessions._job_evidence``).
+KEPT_JOB_FILES = frozenset((f"{OUTPUTS_DIR}/{RESULT_FILE}", f"{OUTPUTS_DIR}/{LOG_FILE}", PROGRESS_FILE))
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_LOGGER = logging.getLogger(__name__)
 _OBJECT = {"type": "object"}
 _NAMES = {"type": "array", "items": TEXT_SCHEMA}
 SEGMENT_JOB_SCHEMA = {
@@ -257,6 +270,50 @@ class SegmentSessions(GearSessions):
         if record is not None:
             self._on_worker(record).release(record["job"]["plan_id"], SessionState.SUCCEEDED)
 
+    def clean(self, job_ids: Sequence[str], keep: Collection[str] = ()) -> dict[str, int]:
+        """Remove what an ended plan's segments (``job_ids``: every one of them) made, once its containers
+        are closed: its Jobs' data (each Job folder keeps only ``KEPT_JOB_FILES``), its runs' step
+        workspaces and every object of the runner's cache that only its runs and staged data name. An
+        object that another run, staged data or session record names stays, and so do ``keep`` (artifact
+        URIs: each attempt's kept checkpoint) and the plan's start checkpoints. Its runs' and sessions'
+        records stay. Returns how many objects, Job files and step workspaces it removed, and their bytes.
+        """
+        providers = self._site.providers
+        records = {job_id: record for job_id in job_ids if (record := self._load(job_id)) is not None}
+        runs = [run for run in (self._run_of(record) for record in records.values()) if run is not None]
+        staged = {
+            self._sessions / STAGED_DIR / f"{record['job']['plan_id']}.{record['job']['revision']}.json"
+            for record in records.values()
+        }
+        objects = providers.artifacts.root
+        own = _digests(objects, [*runs, *(_read(path) for path in staged), *records.values()])
+        own_runs = {run["id"] for run in runs}
+        run_files = (providers.runs.root / RUNS_DIR).glob(f"*/{RUN_FILE}")
+        other_runs = [p for p in run_files if p.parent.name not in own_runs]
+        other_sessions = [p for p in self._sessions.parent.glob("*/*.json") if p.stem not in records]
+        other_staged = [p for p in (self._sessions / STAGED_DIR).glob("*.json") if p not in staged]
+        others = _digests(objects, [_read(path) for path in (*other_runs, *other_sessions, *other_staged)])
+        # the teacher's model files (prepared once, reused by later plans) and the kept checkpoints
+        teacher = [(record.get("prepared"), record["job"].get("checkpoint")) for record in records.values()]
+        kept = _digests(objects, teacher) | {PurePosixPath(urlparse(str(uri)).path).name for uri in keep}
+        removed = {"objects": 0, "job_files": 0, "workspaces": 0, "bytes": 0}
+        for sha in sorted(own - others - kept):
+            if (objects / sha).is_file():
+                removed["bytes"] += _remove(objects / sha)
+                removed["objects"] += 1
+        for run in runs:
+            if (providers.work / run["id"]).is_dir():
+                removed["bytes"] += _remove(providers.work / run["id"])
+                removed["workspaces"] += 1
+        jobs = self._site.jobs if self._site.execution is not None else None
+        for plan_id in {record["job"]["plan_id"] for record in records.values()}:
+            for folder in jobs.glob(f"{glob.escape(plan_id)}.*") if jobs is not None else ():
+                files, size = _empty_job_folder(folder)
+                removed["job_files"] += files
+                removed["bytes"] += size
+        log_event(_LOGGER, "gear.cleaned", gear=self.part, job_ids=list(job_ids), **removed)
+        return removed
+
     def _release(self, record: Mapping[str, Any]) -> None:
         """A segment that ran keeps the plan's containers open for the next one."""
         if record["state"] != SessionState.SUCCEEDED:
@@ -305,3 +362,63 @@ class SegmentSessions(GearSessions):
             fail(ErrorCode.INVALID_ARGUMENTS, f"The plan has no earlier segment {name}")
         run = self._run_of(record)
         return Done(record["job"]["segment"], bound.runner.result(run["id"]) if run is not None else {})
+
+
+def _read(path: Path) -> Any:
+    """A JSON file's value; None for one that is gone or unreadable (another process may be writing it)."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _digests(objects: Path, values: Sequence[Any]) -> set[str]:
+    """The digest of every artifact reference in ``values`` and, through the container artifacts the
+    cache ``objects`` still holds, of the references nested in them."""
+    found: set[str] = set()
+    pending = list(values)
+    while pending:
+        value = pending.pop()
+        if is_reference(value):
+            sha = str(value["sha256"])
+            if sha not in found and SHA256.match(sha):
+                found.add(sha)
+                if value["schema"] in CONTAINERS:
+                    pending.append(_read(objects / sha))
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return found
+
+
+def _remove(path: Path) -> int:
+    """Remove a file, a link or a folder tree (never what a link points to); the bytes it held."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            size = sum(
+                (Path(top) / name).lstat().st_size for top, _, names in os.walk(path) for name in names
+            )
+            shutil.rmtree(path)
+            return size
+        size = path.lstat().st_size
+        path.unlink()
+        return size
+    except FileNotFoundError:
+        return 0
+
+
+def _empty_job_folder(folder: Path) -> tuple[int, int]:
+    """Remove everything in a Job's folder but ``KEPT_JOB_FILES``, without following a link (its inputs
+    may link the user's datasets: only the link goes); how many files and bytes it removed."""
+    files = size = 0
+    for top, folders, names in os.walk(folder, topdown=False):
+        here = Path(top)
+        for name in [*names, *(name for name in folders if (here / name).is_symlink())]:
+            path = here / name
+            if path.relative_to(folder).as_posix() not in KEPT_JOB_FILES:
+                size += _remove(path)
+                files += 1
+        if here != folder and not here.is_symlink() and not any(here.iterdir()):
+            here.rmdir()
+    return files, size

@@ -7,7 +7,9 @@ results; the sealed benchmark, the plan's bounds and its op allowlist are refuse
 a plan runs as one session on the worker (``segment_session.py``)."""
 
 import json
+import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +17,7 @@ from harness_cv_support import deft_runner
 
 from khai.core.cv.container import JobState
 from khai.core.cv.defaults import load as load_defaults
+from khai.core.cv.runs import RUN_FILE, RUNS_DIR
 from khai.core.cv.schema import ComponentDescriptor, ComponentSchemas, kind_schemas
 from khai.core.cv.vocab import (
     COMPONENT_VERSION,
@@ -24,7 +27,7 @@ from khai.core.cv.vocab import (
     StepState,
 )
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.gear_session import SessionState
+from khai.harness.cv.gear_session import SESSIONS_DIR, SessionState
 from khai.harness.cv.runner import default_models
 from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA
 from khai.harness.cv.runner.engine.components import ComponentRegistry
@@ -398,6 +401,8 @@ class Site:
     def __init__(self, root, runner):
         self.root, self.context, self.model_store, self.compute = root, CvContext(None), None, None
         self.providers = SimpleNamespace(runs=runner.runs, artifacts=runner.artifacts, work=runner.workspace)
+        self.execution = SimpleNamespace(root=root / "compute")
+        self.jobs = root / "compute" / "jobs"  # its Job folders (the fake model's operations write none)
         self.checked, self.released = [], []
 
     def preflight(self, plan_id, project_id):
@@ -549,3 +554,82 @@ def test_a_steps_method_is_over_the_plans_and_an_unknown_earlier_segment_is_refu
     status = ended(segments, "orphan", request(envelope, {**segment, "segment": "orphan"}, after=["round-9"]))
     assert (status.state, status.error_code) == (JobState.FAILED, "invalid_arguments")
     assert "no earlier segment round-9" in status.error
+
+
+def job_folder(folder, dataset):
+    """A Job folder as the worker leaves it: its result, log and progress, a model file, scratch files
+    and links into the user's dataset."""
+    for name in (
+        "outputs/result.json",
+        "outputs/operation.log",
+        "progress.jsonl",
+        "outputs/model.pt",
+        "scratch/deep/x.bin",
+    ):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(name)
+    (folder / "inputs").mkdir()
+    (folder / "inputs" / "pool").symlink_to(dataset, target_is_directory=True)
+    (folder / "inputs" / "image.jpg").symlink_to(dataset / "image.jpg")
+
+
+def files(folder):
+    return sorted(
+        (Path(top) / name).relative_to(folder).as_posix()
+        for top, folders, names in os.walk(folder)
+        for name in [*names, *(name for name in folders if (Path(top) / name).is_symlink())]
+    )
+
+
+def test_cleaning_an_ended_plan_removes_only_what_it_alone_made(sessions, tmp_path):
+    segments, site, envelope, _ = sessions
+    ended(segments, "baseline", request(envelope, BASELINE))
+    ended(segments, "round-1", request(envelope, round_segment(1), after=["baseline"]))
+    job_ids = [segment_job_id(PLAN, REVISION, name) for name in ("baseline", "round-1")]
+    runner, objects = segments.runner, segments.runner.artifacts.root
+    kept = segments.kept(job_ids[-1])["checkpoint"]
+    mined = segments.step_result(job_ids[-1], "mine")["training_manifest"]
+    predictions = segments.step_result(job_ids[-1], "eval")["predictions"]
+    run_ids = [path.parent.name for path in (runner.runs.root / RUNS_DIR).glob(f"*/{RUN_FILE}")]
+    assert len(run_ids) == 2 and any((runner.workspace / run_id).is_dir() for run_id in run_ids)
+    # another plan's session names round 1's predictions and its staged data names the proxy set
+    other = site.root / SESSIONS_DIR / "data_gear" / "plan-b.r1.json"
+    other.parent.mkdir(parents=True)
+    other.write_text(json.dumps({"job": {"plan_id": "plan-b"}, "evaluation": {"predictions": predictions}}))
+    staged = site.root / SESSIONS_DIR / "segments" / "staged" / "plan-b.1.json"
+    staged.write_text(json.dumps({"datasets": {"proxy": envelope.roles["proxy"]}}))
+    # the plan's Job folder links the user's dataset; another plan's Job folder is not the plan's
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / "image.jpg").write_text("pixels")
+    job_folder(site.jobs / f"{PLAN}.r{REVISION}.abc", dataset)
+    (site.jobs / "plan-b.r1.def" / "outputs").mkdir(parents=True)
+    (site.jobs / "plan-b.r1.def" / "outputs" / "model.pt").write_text("plan b's model")
+
+    removed = segments.clean(job_ids, [kept["uri"]])
+
+    held = {path.name for path in objects.iterdir()}
+    # the kept checkpoint, the start checkpoint and what another plan names stay; the rest goes
+    assert {kept["sha256"], envelope.start["sha256"], predictions["sha256"]} <= held
+    assert envelope.roles["proxy"]["sha256"] in held
+    assert mined["sha256"] not in held
+    assert envelope.roles["mining_pool"]["sha256"] not in held
+    assert removed["objects"] > 0 and removed["bytes"] > 0
+    # the Job folder keeps its result, log and progress; links go, never what they point to
+    assert files(site.jobs / f"{PLAN}.r{REVISION}.abc") == [
+        "outputs/operation.log",
+        "outputs/result.json",
+        "progress.jsonl",
+    ]
+    assert (dataset / "image.jpg").read_text() == "pixels"
+    assert (site.jobs / "plan-b.r1.def" / "outputs" / "model.pt").is_file()
+    assert removed["job_files"] == 4
+    # the runs' step workspaces go; their records and the sessions' stay (the CV service saved each
+    # segment's digest when it ended)
+    assert not any((runner.workspace / run_id).exists() for run_id in run_ids)
+    assert removed["workspaces"] == len(run_ids)
+    assert all((runner.runs.root / RUNS_DIR / run_id / RUN_FILE).is_file() for run_id in run_ids)
+    assert all(segments.status(job_id).state is JobState.SUCCEEDED for job_id in job_ids)
+    # a second clean finds nothing left
+    nothing = {"objects": 0, "job_files": 0, "workspaces": 0, "bytes": 0}
+    assert segments.clean(job_ids, [kept["uri"]]) == nothing

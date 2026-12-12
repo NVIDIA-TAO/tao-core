@@ -46,6 +46,7 @@ class ScriptedSegments:
         self.submitted: list[str] = []
         self.cancelled: list[str] = []
         self.closed: list[str] = []
+        self.cleaned: list[tuple[list[str], list[str]]] = []
 
     def problems(self, request: dict[str, Any]) -> list[str]:
         self.checked.append(request)
@@ -73,6 +74,10 @@ class ScriptedSegments:
 
     def close(self, job_id: str) -> None:
         self.closed.append(job_id)
+
+    def clean(self, job_ids: list[str], keep: list[str]) -> dict[str, int]:
+        self.cleaned.append((list(job_ids), list(keep)))
+        return {"objects": 1, "job_files": 2, "workspaces": 1, "bytes": 10}
 
     def digest(self, job_id: str) -> str:
         return f"{self.name(job_id)} ended · eval: miou 0.85 [{self.name(job_id)}.eval]"
@@ -210,6 +215,31 @@ def test_a_rate_limited_segment_fails_the_plan_and_resuming_runs_it_again(run):
     assert segments.submitted == [f"{plan_id}.1.baseline"] * 2
 
 
+def test_a_failed_plan_keeps_what_it_made_until_it_is_stopped_or_replaced(run):
+    harness, segments, plan_id = run
+    segments.ends["baseline"] = (JobState.FAILED, RATE_LIMITED, 60.0)
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    assert _until_waiting(harness, plan_id)["status"] == "failed"
+    assert segments.cleaned == []  # its resume reuses what its segments made
+    harness.service.stop("stop-1", plan_id, "the user stopped it")
+    harness.service.reconcile()
+    assert harness.service.status(plan_id)["status"] == "stopped"
+    assert [job_ids for job_ids, _ in segments.cleaned] == [[f"{plan_id}.1.baseline"]]
+
+
+def test_a_replaced_failed_plan_is_cleaned(run):
+    harness, segments, plan_id = run
+    segments.ends["baseline"] = (JobState.FAILED, RATE_LIMITED, 60.0)
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    assert _until_waiting(harness, plan_id)["status"] == "failed"
+    store = harness.service._store
+    with store.transaction():  # its automatic resumes ran out: it no longer waits for one
+        store.update_plan(replace(store.plan(plan_id), auto_resume_at=None))
+    replaced = harness.service.replan("replan-1", plan_id, {"budget": {"gpu_hours": 2}}, "more GPU")
+    assert replaced["parent_status"] == "failed"
+    assert [job_ids for job_ids, _ in segments.cleaned] == [[f"{plan_id}.1.baseline"]]
+
+
 def test_cancelling_a_segment_and_stopping_the_plan_close_its_containers(run):
     harness, segments, plan_id = run
     with pytest.raises(ConflictError):
@@ -226,7 +256,7 @@ def test_cancelling_a_segment_and_stopping_the_plan_close_its_containers(run):
     assert segments.closed == [f"{plan_id}.1.baseline"]
 
 
-def test_stopping_a_running_segment_cancels_it_then_stops_the_plan(run):
+def test_stopping_a_running_segment_cancels_it_then_stops_the_plan_and_cleans_it(run, tmp_path):
     harness, segments, plan_id = run
     segments.running_polls = 3
     harness.service.run_segment("seg-1", plan_id, BASELINE)
@@ -234,8 +264,12 @@ def test_stopping_a_running_segment_cancels_it_then_stops_the_plan(run):
     harness.service.stop("stop-1", plan_id, "the user stopped it")
     harness.service.reconcile()
     assert segments.cancelled == [f"{plan_id}.1.baseline"]
-    assert _until_waiting(harness, plan_id)["status"] == "stopped"
+    assert _until_waiting(harness, plan_id)["status"] == "stopping"  # the segment ended cancelled
+    assert segments.closed == []
+    harness.service.reconcile()  # then its containers close and what it made is cleaned
+    assert harness.service.status(plan_id)["status"] == "stopped"
     assert segments.closed == [f"{plan_id}.1.baseline"]
+    assert segments.cleaned == [([f"{plan_id}.1.baseline"], [str(tmp_path / "checkpoints" / "baseline.pt")])]
 
 
 def test_a_site_whose_plans_run_gear_stages_has_no_segments(tmp_path):
@@ -288,7 +322,13 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert finished["status"] == "candidate_found"
     assert finished["candidate"]["checkpoint"] == str(tmp_path / "checkpoints" / "round-1.pt")
     assert Path(finished["delivery"]["model"]).read_bytes() == b"round-1"
-    assert segments.closed == [f"{plan_id}.1.round-1"]  # the ended plan's containers close
+    with pytest.raises(ConflictError) as ended:  # its step results were removed with the rest
+        harness.service.step_result(plan_id, "round-1.train")
+    assert ended.value.code == "loop_finished"
+    # the ended plan's containers close and what its segments made is cleaned, but the kept checkpoint
+    assert segments.closed == [f"{plan_id}.1.round-1"]
+    kept = str(tmp_path / "checkpoints" / "round-1.pt")
+    assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [kept])]
 
 
 def test_the_next_teacher_starts_an_attempt_that_waits_for_its_own_baseline(run):

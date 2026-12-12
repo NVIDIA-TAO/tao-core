@@ -68,7 +68,8 @@ Inputs name values only through references, never paths:
   status, digest and `attempt_gpu_hours`: the GPU hours its attempt had used by its end, so a
   segment's own is the difference from the one before) and the running one's progress (`active`).
 - `step_result` (`plan_id`, `ref` = `<segment>.<step>`): a completed step's whole result. Read it
-  only when the digest does not say what you need.
+  only when the digest does not say what you need, and before `finish`: once the plan ends, what
+  its segments made is removed (`loop_finished`), and only the digests stay.
 - `step_logs` (`plan_id`, `ref`): a step's latest Jobs: their folder, error and the end of their
   operation log. Read it for a failed step.
 - `workflow_cancel` (`plan_id`, a new `idempotency_key`): stops the running segment; the plan then
