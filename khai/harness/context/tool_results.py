@@ -4,13 +4,16 @@
 """Older tool results are cleared from a run's requests, so a long tool chain stays small.
 
 A run that writes code, runs scripts and reads logs would otherwise resend every result on every
-model call. ``request_exchange`` gives the exchange as the next request carries it: the newest
-tool results whole, older ones replaced by a short stub, every skill the run loaded whole; once
-compaction has summarized the run's earlier exchange, only its ``KEEP_SKILL_READS`` newest skill
-reads. It changes only the request: the run's stored exchange (checkpoints, the invocation record,
-compaction's source) stays complete.
+model call. ``request_exchange`` gives the exchange as the next request carries it: once it passes
+a size, every tool result but the newest few is replaced by a short stub, all at once, and every
+skill the run loaded stays whole; once compaction has summarized the run's earlier exchange, only
+its ``KEEP_SKILL_READS`` newest skill reads. Clearing in one go, only at that size, keeps the
+requests between two clears on one prefix, which the provider's prompt cache serves. It changes
+only the request: the run's stored exchange (checkpoints, the invocation record, compaction's
+source) stays complete.
 """
 
+import json
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -24,61 +27,96 @@ LONG_ARGUMENT_CHARS = 1000
 KEEP_SKILL_READS = 2  # skill reads kept whole once compaction has summarized the earlier exchange
 
 
-def request_exchange(exchange: tuple[Message, ...], summarized: int, keep: int | None) -> tuple[Message, ...]:
+def request_exchange(
+    exchange: tuple[Message, ...], summarized: int, keep: int | None, clear_at: int = 0
+) -> tuple[Message, ...]:
     """The run's ``exchange`` as its next request carries it, after its first ``summarized``
-    messages were replaced by a summary (0: none).
+    messages were replaced by a summary (0: none), clearing at ``clear_at`` tokens
+    (``clear_old_tool_results``).
 
-    With no summary, every skill read stays whole (``clear_old_tool_results``). After one, only the
-    ``KEEP_SKILL_READS`` newest skill reads do: one that was summarized comes back right after the
-    summary, as an assistant message holding just its ``skill_load`` call, followed by its result.
+    With no summary, every skill read stays whole. After one, only the ``KEEP_SKILL_READS`` newest
+    skill reads do: one that was summarized comes back right after the summary, as an assistant
+    message holding just its ``skill_load`` call, followed by its result.
     """
     if not summarized:
-        return clear_old_tool_results(exchange, keep)
+        return clear_old_tool_results(exchange, keep, clear_at=clear_at)
     tail = exchange[summarized:]
     carried = _skill_reads(exchange[:summarized], tail)
-    return clear_old_tool_results((*carried, *tail), keep, KEEP_SKILL_READS)
+    return clear_old_tool_results((*carried, *tail), keep, KEEP_SKILL_READS, clear_at)
 
 
 def clear_old_tool_results(
-    exchange: tuple[Message, ...], keep: int | None, keep_skills: int | None = None
+    exchange: tuple[Message, ...], keep: int | None, keep_skills: int | None = None, clear_at: int = 0
 ) -> tuple[Message, ...]:
-    """``exchange`` as the model sees it: the newest ``keep`` tool results whole, older ones cleared.
+    """``exchange`` as the model sees it, its older tool results cleared in batches.
 
+    - Each request the run made (before each assistant message) and the next one (at the end)
+      carries the exchange so far. When that passes ``clear_at`` tokens (``_tokens``, a rough
+      count) and at least ``keep`` results came since the last clear, every tool result in it but
+      the newest ``keep`` is cleared at once, and stays cleared in every later request. So each
+      clear removes at least ``keep`` results, and the requests between two clears share their
+      prefix. With ``clear_at=0`` every request clears: only the newest ``keep`` stay whole.
     - A cleared result keeps its call id, so every call still has its result. A success becomes
       ``{"cleared": ...}``; a failure keeps its kind and message and loses its details.
     - The call of a cleared result loses its long string arguments (over ``LONG_ARGUMENT_CHARS``:
       generated code, scripts, file contents); its other arguments stay. Calls whose assistant
       message carries a provider continuation are left whole.
-    - ``skill_load`` results are not counted against ``keep``. Only the newest successful load of
-      each skill file stays whole (an older copy of it is cleared), and with ``keep_skills`` only
-      the newest ``keep_skills`` of those; a failed load stays.
+    - ``skill_load`` results are not counted against ``keep`` and never cleared by size. Only the
+      newest successful load of each skill file stays whole (an older copy of it is cleared), and
+      with ``keep_skills`` only the newest ``keep_skills`` of those; a failed load stays.
 
     ``keep=None`` keeps every other result; with ``keep_skills=None`` too, the exchange is unchanged.
     """
     if keep is None and keep_skills is None:
         return exchange
     calls = {call.call_id: call for message in exchange for call in message.tool_calls}
+    skills: set[str] = set()
     kept: set[str] = set()
     loaded: set[tuple[Any, Any]] = set()
     for message in reversed(exchange):
         result = message.tool_result
-        if result is None:
+        call = None if result is None else calls.get(result.call_id)
+        if call is None or call.name != SKILL_LOAD:
             continue
-        call = calls.get(result.call_id)
-        if call is not None and call.name == SKILL_LOAD:
-            key = _skill_key(call)
-            fresh = key not in loaded and (keep_skills is None or len(loaded) < keep_skills)
-            if not result.ok or fresh:
-                kept.add(result.call_id)
-            if result.ok:
-                loaded.add(key)
-        elif keep is None or keep > 0:
+        skills.add(result.call_id)
+        key = _skill_key(call)
+        if not result.ok or (key not in loaded and (keep_skills is None or len(loaded) < keep_skills)):
             kept.add(result.call_id)
-            keep = None if keep is None else keep - 1
-    cleared = {message.tool_result.call_id for message in exchange if message.tool_result is not None} - kept
+        if result.ok:
+            loaded.add(key)
+    cleared = skills - kept
+    if keep is not None:
+        cleared = _cleared_by_size(exchange, skills, cleared, keep, clear_at)
     if not cleared:
         return exchange
     return tuple(_clear(message, cleared) for message in exchange)
+
+
+def _cleared_by_size(
+    exchange: tuple[Message, ...], skills: set[str], cleared: set[str], keep: int, clear_at: int
+) -> set[str]:
+    """``cleared`` and the results the run's requests cleared by size, replayed from the start:
+    the same exchange always gives the same clears."""
+    cleared = set(cleared)
+    results: list[str] = []  # the non-skill results so far, oldest first
+    fresh = size = 0  # results since the last clear; tokens of the exchange so far, as carried
+    for index in range(len(exchange) + 1):
+        at_request = index == len(exchange) or exchange[index].role is Role.ASSISTANT
+        if at_request and size > clear_at and len(results) > keep and (fresh >= keep or clear_at == 0):
+            cleared.update(results[: len(results) - keep])
+            fresh, size = 0, sum(_tokens(_clear(message, cleared)) for message in exchange[:index])
+        if index < len(exchange):
+            message = exchange[index]
+            size += _tokens(_clear(message, cleared))
+            if message.tool_result is not None and message.tool_result.call_id not in skills:
+                results.append(message.tool_result.call_id)
+                fresh += 1
+    return cleared
+
+
+def _tokens(message: Message) -> int:
+    """A rough count of the tokens ``message`` adds to a request: a quarter of its characters."""
+    return len(json.dumps(message.to_dict(), default=str)) // 4
 
 
 def _skill_reads(summarized: tuple[Message, ...], tail: tuple[Message, ...]) -> tuple[Message, ...]:

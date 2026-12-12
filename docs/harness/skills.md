@@ -2,7 +2,8 @@
 
 An agent's context starts small and stays small: each run's first request is its instructions
 (ending with the Skills index), then its task. Procedures it needs only sometimes are skills it
-loads with a tool, and each request carries only its newest tool results whole.
+loads with a tool, and once its exchange grows past a size its older tool results are cleared, in
+one go.
 
 ## Skills
 
@@ -50,11 +51,25 @@ clears the long scripts of the calls whose results it cleared.
 
 ## The tool-result window
 
-`context/tool_results.py`. `ExecutionLimits.keep_tool_results` is how many of a run's newest tool
-results each request carries whole: 5 for every agent by default; None carries them all.
+`context/tool_results.py`. Two `ExecutionLimits` set it, the same for every agent by default:
+`clear_tool_results_at` (50,000 tokens; the builder uses at most half the agent's input budget) and
+`keep_tool_results` (5; None keeps every result).
 
-`request_exchange(exchange, summarized, keep)`, applied by `ContextBuilder` to every request, gives
-the run's exchange as the request carries it (`clear_old_tool_results`):
+A run's tool results stay whole until its exchange passes `clear_tool_results_at`. Then every
+result but the newest `keep_tool_results` is cleared, all at once, and the next clear also waits
+for at least `keep_tool_results` new results. So each clear removes at least five results, and the
+requests between two clears share their prefix, which the provider's prompt cache serves. Clearing
+one result per call instead, as the window first did, broke that prefix on every call: in the
+end-to-end run of 2026-12-12 a plan supervisor turn's cached input fell from 18,930 to 9,418
+tokens on the two calls after its oldest results were cleared, while the turn's whole exchange
+was under 31,000 tokens.
+
+`request_exchange(exchange, summarized, keep, clear_at)`, applied by `ContextBuilder` to every
+request, gives the run's exchange as the request carries it (`clear_old_tool_results`). The size is
+a rough count of the exchange alone (a quarter of each message's JSON characters), without the
+instructions and the task. The clears are replayed from the start of the stored exchange on every
+request, so the same exchange always gives the same clears and nothing is kept between requests.
+`clear_at=0` clears at every request: only the newest `keep` results stay whole.
 
 - An older result is replaced by a stub with the same call id, so every call keeps its result. A
   success becomes `{"cleared": "Cleared to save context. Call the tool again if you need this
@@ -76,9 +91,13 @@ runs less often.
 
 Limitations:
 
-- Clearing changes an earlier part of the request, so a provider's prompt cache misses from the
-  newly cleared result onwards: up to `keep` results are sent uncached on each call. `llm.call`
-  logs `cached_input_tokens` so the cost can be measured.
+- A clear changes an earlier part of the request, so the provider's prompt cache misses from the
+  oldest newly cleared result onwards, once per clear. `llm.call` logs `cached_input_tokens` so
+  the cost can be measured.
+- The size is an estimate, not the provider's count, and it leaves out the instructions and the
+  task (about 9,000 tokens for the plan supervisor). Until the exchange passes the threshold every
+  result is resent whole; a run whose newest results alone pass it clears every
+  `keep_tool_results` results.
 - A cleared result is gone from the model's view. The agent calls the tool again, or relies on its
   task (the plan supervisor's task carries its earlier reports).
 - A tool should still bound its own output: `max_output_bytes` (64 KiB by default) applies to each

@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A run's requests carry only its newest tool results whole; ``skill_load`` results stay, and the
-stored exchange is never changed."""
+"""Once a run's exchange passes a size, its requests carry only its newest tool results whole,
+cleared in one go; ``skill_load`` results stay, and the stored exchange is never changed."""
 
 from dataclasses import replace
+
+import pytest
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import (
@@ -18,6 +20,7 @@ from khai.core.contracts.llm import (
     pending_tool_calls,
 )
 from khai.core.contracts.tools import ToolCall, ToolFailure, ToolFailureKind, ToolResult
+from khai.core.errors import ValidationError
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.context import ContextBuilder, ContextInput
 from khai.harness.context.tool_results import (
@@ -234,6 +237,9 @@ def test_every_agent_keeps_five_tool_results_by_default():
     )
 
     assert limits.keep_tool_results == 5
+    assert limits.clear_tool_results_at == 50_000
+    with pytest.raises(ValidationError):
+        replace(limits, clear_tool_results_at=-1)
 
 
 def test_parallel_calls_in_one_turn_are_cleared_one_by_one():
@@ -291,6 +297,7 @@ def test_the_builder_sends_the_cleared_view_and_leaves_the_stored_exchange_whole
         tool_timeout_seconds=5,
         invocation_timeout_seconds=30,
         keep_tool_results=1,
+        clear_tool_results_at=0,
     )
     definition = AgentDefinition(
         ref=AgentRef(name="supervisor", version="1"),
@@ -313,3 +320,59 @@ def test_the_builder_sends_the_cleared_view_and_leaves_the_stored_exchange_whole
     unlimited = replace(definition, limits=replace(limits, keep_tool_results=None))
     whole = builder.build(replace(context, definition=unlimited))
     assert outputs(whole.messages) == outputs(exchange)
+
+
+def whole(exchange: tuple[Message, ...]) -> list[str]:
+    """The call ids whose results are whole, oldest first."""
+    return [call_id for call_id, output in outputs(exchange).items() if output != STUB]
+
+
+def test_results_stay_whole_until_the_exchange_passes_the_threshold():
+    exchange = runs(8)
+
+    assert clear_old_tool_results(exchange, 5, clear_at=10**9) is exchange
+
+
+def test_past_the_threshold_every_result_but_the_newest_is_cleared_in_one_go():
+    # a step is about 860 tokens, so the two kept whole and a new one soon pass 3,000 again
+    requests = [clear_old_tool_results(runs(count), 2, clear_at=3000) for count in range(1, 15)]
+
+    clears = []  # the steps whose request cleared: it does not extend the request before it
+    for step, (previous, request) in enumerate(zip(requests, requests[1:]), start=2):
+        if request[: len(previous)] != previous:  # past this prefix the provider's cache is lost
+            clears.append(step)
+            assert len(whole(request)) == 2  # one batch: only the newest two stay whole
+    assert clears, "the threshold was passed"
+    assert all(later - earlier >= 2 for earlier, later in zip(clears, clears[1:]))  # each clears two or more
+    assert len(clears) <= len(requests) // 2
+
+
+def test_the_builder_clears_at_the_agents_threshold_at_most_half_the_input_budget():
+    limits = ExecutionLimits(
+        max_model_turns=10,
+        max_tool_calls=10,
+        max_handoffs=0,
+        max_context_tokens=4096,  # less 256 output and 64 reserved: half the input budget is 1888
+        context_reserve_tokens=64,
+        model_timeout_seconds=5,
+        tool_timeout_seconds=5,
+        invocation_timeout_seconds=30,
+        keep_tool_results=1,
+    )
+    definition = AgentDefinition(
+        ref=AgentRef(name="supervisor", version="1"),
+        instructions="Supervise.",
+        instruction_role=Role.SYSTEM,
+        model=AgentModelConfig(model=ModelRef(provider="test", name="model"), max_output_tokens=256),
+        limits=limits,
+    )
+    builder = ContextBuilder(
+        ToolDispatcher(ToolRegistry()), ModelCapabilities(max_context_tokens=4096, max_output_tokens=256)
+    )
+
+    def sent(count: int) -> dict[str, object]:
+        context = ContextInput(definition=definition, task={}, exchange=runs(count))
+        return outputs(builder.build(context).messages)
+
+    assert STUB not in sent(2).values()  # about 1,600 tokens: under the 50,000 default, capped at 1,888
+    assert sent(3) == {"c0": STUB, "c1": STUB, "c2": {"stdout": "out c2"}}

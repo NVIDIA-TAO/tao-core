@@ -6,11 +6,12 @@
 A request is, in order: the agent's instructions; retrieved evidence (memory for the gateway agent,
 knowledge for any agent whose definition has a retrieval policy); the public conversation (the
 gateway agent only), as whole exchanges; the task (an internal agent's structured task, or the
-user's new message); and the run's tool exchange so far, whose older tool results the agent's
-``keep_tool_results`` limit clears; every skill the run loaded stays whole, and once compaction has
-summarized the earlier exchange, its two newest skill reads (``tool_results.request_exchange``). The
-model must support the request (``require_supported_by``), and the output plus
-``context_reserve_tokens`` are kept free.
+user's new message); and the run's tool exchange so far: once it passes the agent's
+``clear_tool_results_at`` tokens (at most half the input budget), every tool result but its
+``keep_tool_results`` newest is cleared at once; every skill the run loaded stays whole, and once
+compaction has summarized the earlier exchange, its two newest skill reads
+(``tool_results.request_exchange``). The model must support the request
+(``require_supported_by``), and the output plus ``context_reserve_tokens`` are kept free.
 
 Size is governed by the tokens the provider reports for each call (Chat Completions ``usage``),
 which count the whole request as the model saw it:
@@ -325,7 +326,9 @@ class ContextBuilder:
             messages=(
                 request.messages[0],
                 Message(role=Role.USER, content=self._task_text(context)),
-                *request_exchange(context.exchange, 0, definition.limits.keep_tool_results),
+                *request_exchange(
+                    context.exchange, 0, definition.limits.keep_tool_results, self._clear_at(definition)
+                ),
             ),
         )
         return packer.pack(
@@ -336,6 +339,11 @@ class ContextBuilder:
                 history=self._exchanges(context),
             )
         )
+
+    def _clear_at(self, definition: AgentDefinition) -> int:
+        """The tokens of the run's exchange past which its older tool results are cleared: the
+        agent's ``clear_tool_results_at``, at most half the input budget."""
+        return min(definition.limits.clear_tool_results_at, self.input_budget(definition) // 2)
 
     def input_budget(self, definition: AgentDefinition) -> int:
         """Effective capacity, including the provider's limit and both reserves."""
@@ -415,7 +423,9 @@ class ContextBuilder:
         if summaries:
             instructions += "\n\n" + SUMMARY_RULES
         start = 0 if context.exchange_summary is None else context.exchange_summary.source_count
-        exchange = request_exchange(context.exchange, start, definition.limits.keep_tool_results)
+        exchange = request_exchange(
+            context.exchange, start, definition.limits.keep_tool_results, self._clear_at(definition)
+        )
         request = LLMRequest(
             request_id=uuid.uuid4().hex,
             model=definition.model,

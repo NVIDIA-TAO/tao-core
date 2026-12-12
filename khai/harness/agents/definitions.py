@@ -67,9 +67,10 @@ class ExecutionLimits:
     ``max_handoffs`` sub-agent runs per invocation. A model request may use ``max_context_tokens``
     in all, of which the model's output and ``context_reserve_tokens`` (room for the next round's
     tool results) are kept free. Zero tool/handoff limits explicitly disable those operations.
-    ``keep_tool_results`` is how many of the run's newest tool results each request carries whole
-    (``khai.harness.context.tool_results``: older ones are cleared, ``skill_load`` results are
-    kept); None carries them all.
+    ``keep_tool_results`` is how many of the run's newest tool results stay whole once the run's
+    exchange passes ``clear_tool_results_at`` tokens (at most half the input budget): then every
+    older one is cleared at once (``khai.harness.context.tool_results``; ``skill_load`` results are
+    kept). None carries them all.
     """
 
     max_model_turns: int
@@ -81,6 +82,7 @@ class ExecutionLimits:
     tool_timeout_seconds: float
     invocation_timeout_seconds: float
     keep_tool_results: int | None = 5
+    clear_tool_results_at: int = 50_000
 
     def __post_init__(self) -> None:
         _require_count("max_model_turns", self.max_model_turns, 1)
@@ -92,6 +94,7 @@ class ExecutionLimits:
             raise ValidationError("invalid_limits", "Context reserve must leave input capacity")
         if self.keep_tool_results is not None:
             _require_count("keep_tool_results", self.keep_tool_results, 1)
+        _require_count("clear_tool_results_at", self.clear_tool_results_at, 0)
         for name in ("model_timeout_seconds", "tool_timeout_seconds", "invocation_timeout_seconds"):
             _require_timeout(name, getattr(self, name))
             object.__setattr__(self, name, float(getattr(self, name)))

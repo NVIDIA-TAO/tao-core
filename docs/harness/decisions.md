@@ -332,10 +332,12 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   loads a skill with `skill_load` when the situation calls for it, and the skill stays in its
   context for the rest of the run. The plan supervisor's plan-command, next-teacher and
   final-report procedures moved from its instructions into the skills `plan-command`,
-  `next-teacher` and `run-report`, so every wake-up pays only for what it uses. Each request of
-  every agent keeps the newest 5 tool results whole (`keep_tool_results`); older ones become stubs
-  with their call ids, and the long arguments of their calls (generated code) are cleared, but
-  never in the stored exchange. Once compaction summarizes a run's earlier exchange, only its two
+  `next-teacher` and `run-report`, so every wake-up pays only for what it uses. Once a run's
+  exchange passes 50,000 tokens (`clear_tool_results_at`), every agent's requests keep only the
+  newest 5 tool results whole (`keep_tool_results`): older ones become stubs with their call ids,
+  and the long arguments of their calls (generated code) are cleared, but never in the stored
+  exchange. They are cleared in one go, at least five at a time, so the requests between two
+  clears share a prefix the provider's prompt cache serves. Once compaction summarizes a run's earlier exchange, only its two
   newest skill reads stay whole, so a long run keeps the procedures it is following. Skills live only in `khai/skills/` and are read once at start-up;
   an invalid skill stops the gateway. See [skills](skills.md).
 - **Agents compute with scripts, in a sandbox.** Intake, the CV agent and the plan supervisor can
