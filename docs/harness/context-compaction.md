@@ -1,6 +1,7 @@
 # Context compaction
 
-Compaction is opt-in per `AgentDefinition`. It summarizes older completed public
+Compaction is set per `AgentDefinition` (the application sets it for its agents unless
+`KHAI_CONTEXT_COMPACTION=false`: [apps](../apps/context-compaction.md)). It summarizes older completed public
 conversation exchanges and older completed assistant/tool exchanges within an
 invocation. The current task, agent instructions, tool definitions, and configured
 recent exchanges stay verbatim. Original messages remain in their existing stores;

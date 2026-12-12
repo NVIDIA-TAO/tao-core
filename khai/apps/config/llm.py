@@ -7,12 +7,12 @@ AppConfig)."""
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from khai.core.errors import ValidationError
 
-from khai.apps.config.compaction import CompactionSettings
+from khai.apps.config.compaction import DEFAULT_SUMMARY_OUTPUT_TOKENS, CompactionSettings
 
 DEFAULT_LLM_API_KEY_ENV_VAR = "KHAI_LLM_API_KEY"
 # Intake's reasoning effort (KHAI_LLM_EFFORT, the CLI's /effort; harness.agents.intake.EFFORTS).
@@ -170,10 +170,14 @@ class LLMSettings:
                 self.max_output_tokens is not None
                 and self.compaction.max_output_tokens > self.max_output_tokens
             ):
-                raise ValidationError(
-                    "invalid_compaction_setting",
-                    "Summary output limit exceeds KHAI_LLM_MAX_OUTPUT_TOKENS",
-                )
+                if self.compaction.max_output_tokens != DEFAULT_SUMMARY_OUTPUT_TOKENS:
+                    raise ValidationError(
+                        "invalid_compaction_setting",
+                        "Summary output limit exceeds KHAI_LLM_MAX_OUTPUT_TOKENS",
+                    )
+                # the default summary cap fits a model with a smaller output limit
+                fitted = replace(self.compaction, max_output_tokens=self.max_output_tokens)
+                object.__setattr__(self, "compaction", fitted)
         if self.deft is not None and not isinstance(self.deft, DeftModelSettings):
             raise ValidationError("invalid_llm_setting", "Expected a DEFT profile")
         if self.api_key_env_var in (DEFT_API_KEY_ENV_VAR, "KHAI_VLM_API_KEY"):
@@ -185,8 +189,8 @@ class LLMSettings:
         compaction = CompactionSettings.from_environment(environment)
         model = environment.get("KHAI_LLM_MODEL", "").strip()
         deft = DeftModelSettings.from_environment(environment)
-        if not model:
-            if compaction is not None:
+        if not model:  # no model: no compaction either, unless KHAI_CONTEXT_COMPACTION asks for it
+            if compaction is not None and "KHAI_CONTEXT_COMPACTION" in environment:
                 raise ValidationError("missing_llm_setting", "Compaction requires KHAI_LLM_MODEL")
             return None
         return cls(

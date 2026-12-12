@@ -104,7 +104,9 @@ Limitations:
 - A summary drops detail. The agent calls a read-only tool again, or keeps long script output in a
   file it can read with another script.
 - The size is an estimate, not the provider's count. Short results are never summarized, so a long
-  run still grows until compaction, which is off unless `KHAI_CONTEXT_COMPACTION` is set.
+  run still grows until compaction (on unless `KHAI_CONTEXT_COMPACTION=false`). Its trigger is a
+  share of the input budget, so a large context needs low ratios to compact at all
+  ([apps](../apps/context-compaction.md)).
 - Which skills are still needed is the summarizer's judgment, from the summary's source; a skill it
   drops is one `skill_load` call away.
 - A tool should still bound its own output: `max_output_bytes` (64 KiB by default) applies to

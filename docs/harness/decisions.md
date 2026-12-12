@@ -116,8 +116,8 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   round's tool results). No tokenizer is assumed: after each call that asks for tools, a request
   whose reported input tokens passed the budget stops the run with `context_budget_exceeded`
   before the next, larger request is sent. With a `TokenCounter` for the served model, the
-  builder also packs each request by that count before the call. Opt-in compaction uses
-  rough model-facing lexical estimates with framing when no counter is supplied; no tokenizer files
+  builder also packs each request by that count before the call. Compaction (on in the
+  application unless turned off) uses rough model-facing lexical estimates with framing when no counter is supplied; no tokenizer files
   are required. Estimates are labeled separately from provider usage, are not guaranteed
   upper bounds, and cannot discover a model's context capacity.
 - **Without compaction, Intake's history window follows the previous turn's usage.** Intake gets the last
