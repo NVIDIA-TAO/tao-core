@@ -21,6 +21,9 @@ A step's inputs name values only through references, never host paths:
 Each reference resolves to the part of its source a consumer needs (``INPUTS``): ``@train`` as a
 checkpoint is the train result's ``checkpoint``. A train step's ``selection`` list compiles to the runner's
 accumulate steps (``<train>-selection``), so the train Job gets one selection of every row it trains on.
+A mine step compiles to the failure router (``<mine>-route``), which sends every failure group of the gap
+report to mining as the old route step did, then the mine Job, which searches the pool from the routed
+groups' queries only.
 """
 
 import math
@@ -35,11 +38,13 @@ from khai.core.cv.vocab import (
     Module,
     Operation,
     Role,
+    RoutingStatus,
     RunState,
     StepState,
+    StopCause,
     operation_component,
 )
-from khai.harness.cv.runner.engine.graph import output_of, value_at
+from khai.harness.cv.runner.engine.graph import is_link, output_of, stop_when, value_at
 from khai.harness.cv.runner.operations import mask_secrets
 
 SCHEMA_VERSION = 1
@@ -65,7 +70,7 @@ INPUTS = {
         }
     },
     "mine": {
-        "report": {"analyze": ["provenance", "report"]},
+        "report": {"analyze": []},  # the whole analysis: the router reads it, the Job its report
         "pool": {"role": []},
         "checkpoint": {"train": ["checkpoint"], "keep_best": ["checkpoint"], "start": [], "best": []},
         "exclude": {"trained": ["sample_ids"]},
@@ -119,6 +124,7 @@ class Envelope:
     start: Mapping[str, Any]
     kpi: Mapping[str, Any]
     mining: Mapping[str, Any]
+    failure_kinds: tuple[str, ...] = ()
     ops: frozenset[str] = frozenset((*OPS, *BUILTINS))
     rounds: int = 1
     disjoint: bool = False
@@ -197,6 +203,7 @@ class _Compiler:
         self.segment, self.envelope, self.history = segment, envelope, history
         self.problems: list[str] = []
         self.kinds: dict[str, str] = {}  # the segment's steps so far: id -> kind
+        self.analyzed: dict[str, Any] = {}  # each analyze step's evaluation reference, by step id
         self.steps: list[dict[str, Any]] = []
         self.methods: dict[str, Any] = {}
 
@@ -444,6 +451,7 @@ class _Compiler:
         request = values.get("evaluation")
         if request is not None and not isinstance(request, Mapping):
             self.problems.append(f"{key}.evaluation: the evaluation has no analysis request")
+        self.analyzed[key] = given.get("evaluation")
         return _graph_step(key, self.envelope.analyzer, request)
 
     def _mine(self, key, step, given, params):
@@ -460,6 +468,11 @@ class _Compiler:
         else:
             selection = trained(self.history)
             exclude = [list(selection["sample_ids"])] if selection else []
+        miner = operation_component(Operation.MINE, self.envelope.model)
+        configuration = {**self.envelope.mining, **(params if step.get("method") is None else {})}
+        analysis = values.get("report")
+        route = f"{key}-route"
+        self.steps.append(self._route(route, miner, configuration, analysis))
         request = {
             "schema_version": SCHEMA_VERSION,
             "checkpoint": checkpoint,
@@ -468,11 +481,46 @@ class _Compiler:
             "heldout": [dict(self.envelope.roles[Role.BENCHMARK])]
             if Role.BENCHMARK in self.envelope.roles
             else [],
-            "configuration": {**self.envelope.mining, **(params if step.get("method") is None else {})},
+            "configuration": configuration,
             "exclude": exclude,
-            "report": values.get("report"),
+            "report": _within(analysis, "provenance", "report"),
+            "routing": output_of(route),
         }
-        return _graph_step(key, operation_component(Operation.MINE, self.envelope.model), request)
+        embeddings = self._embeddings(given)
+        if embeddings is not None:
+            request["embeddings"] = embeddings
+        return _graph_step(key, miner, request)
+
+    def _route(self, key: str, miner: str, configuration: Mapping[str, Any], analysis: Any) -> dict[str, Any]:
+        """The failure router before a mine step, as the old route step: every failure kind the model's
+        gap analyzer reports goes to mining, so mining searches from the routed failure groups' queries.
+        It stops the segment when the report has no failure (nothing to fix) or one no rule routes."""
+        mining = {"component_id": miner, "version": COMPONENT_VERSION, "configuration": dict(configuration)}
+        request = {
+            "report": analysis,
+            "rules": {kind: dict(mining) for kind in self.envelope.failure_kinds},
+            "paths": {Operation.MINE.value: dict(mining)},
+            "ask": False,
+        }
+        return {
+            **_graph_step(key, ComponentId.FAILURE_ROUTER.value, request),
+            "stop_if": [
+                stop_when(["status"], RoutingStatus.NO_ACTION, StopCause.NO_PROXY_FAILURES),
+                stop_when(["status"], RoutingStatus.NEEDS_REVIEW, StopCause.ROUTING_REQUIRES_REVIEW),
+            ],
+        }
+
+    def _embeddings(self, given: Mapping[str, Any]) -> Any:
+        """The proxy embeddings of the evaluation the mine step's report analyzed, when mining searches
+        from that same checkpoint: the analysis of ``@best.eval`` and the mine's default ``@best``, as in
+        the old DEFT round. None otherwise: mining then embeds the proxy itself."""
+        report = given.get("report")
+        if "checkpoint" in given or not isinstance(report, str) or not report.startswith("@"):
+            return None
+        if self.analyzed.get(report[1:]) != "@best.eval":
+            return None
+        kept = best(self.envelope, self.history)
+        return None if kept is None else kept["evaluation"].get("embeddings")
 
     def _train(self, key, step, given, params):
         """Training from a checkpoint on the accumulated selection (``train.<model>``), validated on the
@@ -539,6 +587,15 @@ class _Compiler:
         return None
 
 
+def _within(value: Any, *path: str) -> Any:
+    """``path`` inside ``value``: a runner link extended by it, or a saved result read at it."""
+    if value is None:
+        return None
+    if is_link(value):
+        return output_of(value["$from"], *value["path"], *path)
+    return value_at(value, path)
+
+
 def _graph_step(key: str, component: str, request: Any) -> dict[str, Any]:
     """One runner graph step."""
     return {"id": key, "component": component, "version": COMPONENT_VERSION, "input": request}
@@ -582,6 +639,8 @@ def summary(segment: Mapping[str, Any], run: Mapping[str, Any], results: Mapping
         lines.append(f"{key:<8} {kind:<10} {_fact(kind, state, results.get(key))}  {name}.{key}")
     if status not in (RunState.SUCCEEDED, RunState.STOPPED, RunState.CANCELLED) and run.get("reason"):
         lines.append(f"reason: {mask_secrets(str(run['reason']))[:500]}")
+    if status == RunState.STOPPED and run.get("reason"):
+        lines.append(f"stopped early: {run['reason']}")
     return "\n".join(lines)
 
 
@@ -606,7 +665,8 @@ def _fact(kind: str, state: Mapping[str, Any], result: Any) -> str:
         groups = f"{len(failures)} failure groups in {result.get('sample_count')} samples"
         return f"{groups} ({top}), {minutes:.1f} min"
     if kind == "mine":
-        return f"{result.get('count')} rows mined, {minutes:.1f} min"
+        seeds = len((result.get("provenance") or {}).get("query_sample_ids") or [])
+        return f"{result.get('count')} rows mined from {seeds} failed queries, {minutes:.1f} min"
     if kind == "train":
         return f"trained on {len(result.get('trained_sample_ids', []))} samples, {minutes:.1f} min"
     if kind == "keep_best":

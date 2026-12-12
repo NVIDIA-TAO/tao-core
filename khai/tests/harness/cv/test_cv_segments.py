@@ -35,6 +35,7 @@ from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA
 from khai.harness.cv.runner.engine.components import ComponentRegistry
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checkpoints import register_checkpoint_selector
+from khai.harness.cv.runner.gears.data_gear.decisions.routing import FailureRouter
 from khai.harness.cv.runner.gears.data_gear.selections import AccumulatedSelection
 from khai.harness.cv.runner.mining import mining_configuration
 from khai.harness.cv.segment_session import SegmentSessions, segment_job_id
@@ -60,7 +61,7 @@ FAILURES = [
         "id": "f1",
         "kind": "miss_at_1",
         "slice": None,
-        "support": 2,
+        "support": 10,
         "affected_count": 2,
         "affected_fraction": 0.2,
         "priority_score": 1.0,
@@ -101,7 +102,8 @@ def round_segment(number, *, previous=None):
 class FakeOp:
     """One model operation as a host component that keeps the real request and result contracts:
     evaluate scores 0.5 plus 0.01 per sample the checkpoint trained on, mine takes the next three
-    unused pool rows, train records the samples it trained on.
+    unused pool rows and records the routed failure groups' queries as its seeds, train records the
+    samples it trained on.
     """
 
     def __init__(self, component, kind, operation, calls):
@@ -140,7 +142,7 @@ class FakeOp:
                     "protocol": "retrieval.v1",
                 },
             },
-            "embeddings": None,
+            "embeddings": artifacts.put_json({"rows": samples}, ArtifactSchema.EMBEDDINGS),
         }
 
     def analyze(self, request, artifacts):
@@ -148,6 +150,7 @@ class FakeOp:
             "schema_version": 1,
             "task_profile": "retrieval",
             "sample_count": 10,
+            "context": request["context"],
             "failures": FAILURES,
             "hypotheses": [],
             "ranking_policy": {},
@@ -167,7 +170,13 @@ class FakeOp:
             "sample_ids": ids,
             "pool": request["pool"],
             "training_manifest": artifacts.put_file(manifest, ArtifactSchema.TRAINING_SAMPLES),
-            "provenance": {},
+            "provenance": {
+                "query_sample_ids": [
+                    sample
+                    for decision in request["routing"]["decisions"]
+                    for sample in decision["query_sample_ids"]
+                ]
+            },
         }
 
     def train(self, request, artifacts):
@@ -201,6 +210,7 @@ def plan(tmp_path):
     registry.register(FakeOp(ANALYZER, ComponentKind.ANALYZER, "analyze", calls))
     register_checkpoint_selector(registry)
     registry.register(AccumulatedSelection(), AccumulatedSelection.schemas)
+    registry.register(FailureRouter(registry), FailureRouter.schemas)
     runner = deft_runner(registry, tmp_path)
     put = runner.artifacts.put_json
     envelope = Envelope(
@@ -214,6 +224,7 @@ def plan(tmp_path):
         start=put({"samples": 0}, ArtifactSchema.CHECKPOINT),
         kpi=KPI,
         mining=mining_configuration(load_defaults()),
+        failure_kinds=("miss_at_1",),
         rounds=5,
         disjoint=True,
     )
@@ -245,7 +256,7 @@ def test_a_baseline_and_two_rounds_run_through_the_runner(plan):
     assert state["status"] == RunState.SUCCEEDED, state.get("reason")
     assert trained(history)["sample_ids"] == ["p1", "p2", "p3"]
     assert best(envelope, history)["evaluation"]["metrics"]["retrieval_map"] == pytest.approx(0.53)
-    assert "3 rows mined" in digest and "kept the candidate" in digest
+    assert "3 rows mined from 2 failed queries" in digest and "kept the candidate" in digest
 
     done, state, digest = run(runner, round_segment(2, previous=True), envelope, history)
     history.append(done)
@@ -261,6 +272,13 @@ def test_a_baseline_and_two_rounds_run_through_the_runner(plan):
     # mining reads the round's gap report and holds the benchmark out; nothing evaluates on it
     assert mines[-1]["heldout"] == [envelope.roles["benchmark"]]
     assert mines[-1]["report"] == history[-1].results["gap"]["provenance"]["report"]
+    # as the old route step: the router sends every failure group to mining, which searches from their
+    # queries, with the embeddings of the evaluation the gap analysis read (the kept one)
+    routing = history[-1].results["mine-route"]
+    assert routing["status"] == "proposed" and mines[-1]["routing"] == routing
+    assert [decision["query_sample_ids"] for decision in routing["decisions"]] == [["q1", "q2"]]
+    assert {decision["component"]["component_id"] for decision in routing["decisions"]} == {"mine.fake"}
+    assert mines[-1]["embeddings"] == history[1].results["best"]["evaluation"]["embeddings"]
     evaluations = [request for operation, request in calls if operation == "evaluate"]
     assert all(request["dataset"] == envelope.roles["proxy"] for request in evaluations)
 
@@ -273,15 +291,43 @@ def test_earlier_segments_are_fixed_as_saved_results(plan):
     # @best.eval is the baseline's saved analysis request, not a link into another run
     assert steps["gap"]["input"] == history[0].results["eval"]["analysis_request"]
     assert steps["mine"]["input"]["report"] == {"$from": "gap", "path": ["provenance", "report"]}
+    assert steps["mine"]["input"]["routing"] == {"$from": "mine-route", "path": []}
+    assert steps["mine-route"]["input"]["report"] == {"$from": "gap", "path": []}
+    assert steps["mine"]["input"]["embeddings"] == history[0].results["eval"]["embeddings"]
     assert steps["train"]["input"]["selection"] == {"$from": "train-selection", "path": []}
     assert [step["id"] for step in graph["steps"]] == [
         "gap",
+        "mine-route",
         "mine",
         "train-selection",
         "train",
         "eval",
         "best",
     ]
+
+
+def test_a_report_with_no_failure_stops_the_round_before_mining(plan, monkeypatch):
+    runner, envelope, calls = plan
+    history = [run(runner, BASELINE, envelope, [])[0]]
+    monkeypatch.setitem(globals(), "FAILURES", [])
+
+    done, state, digest = run(runner, round_segment(1), envelope, history)
+
+    assert state["status"] == RunState.STOPPED and state["reason"] == "no_proxy_failures"
+    assert "mine" not in done.results and not [call for call in calls if call[0] in ("mine", "train")]
+    assert digest.splitlines()[-1] == "stopped early: no_proxy_failures"
+    assert "mine     mine       not run" in digest
+
+
+def test_mining_embeds_the_proxy_itself_when_it_mines_from_another_checkpoint(plan):
+    runner, envelope, _ = plan
+    history = [run(runner, BASELINE, envelope, [])[0]]
+    segment = round_segment(1)
+    segment["steps"][1]["in"]["checkpoint"] = "@start"
+
+    steps = {step["id"]: step for step in compile_segment(segment, envelope, history).graph["steps"]}
+
+    assert "embeddings" not in steps["mine"]["input"] and "routing" in steps["mine"]["input"]
 
 
 def test_the_sealed_benchmark_is_refused(plan):
@@ -390,7 +436,11 @@ BINDING = SimpleNamespace(
     model=MODEL,
     profile=PROFILE,
     spec=SimpleNamespace(
-        analyzer=ANALYZER, supports_epochs=True, metrics=SIGLIP.metrics, metric=SIGLIP.metric
+        analyzer=ANALYZER,
+        supports_epochs=True,
+        metrics=SIGLIP.metrics,
+        metric=SIGLIP.metric,
+        failure_kinds=("miss_at_1",),
     ),
 )
 PLAN, REVISION = "plan-a", 1

@@ -365,6 +365,7 @@ class SegmentSessions(GearSessions):
             start=job["checkpoint"],
             kpi=resolve_kpi(bound.binding, job["kpi"]),
             mining=mining_configuration(bound.runner.defaults),
+            failure_kinds=tuple(bound.binding.spec.failure_kinds),
             ops=frozenset(job["ops"]),
             rounds=job["rounds"],
             disjoint=True,

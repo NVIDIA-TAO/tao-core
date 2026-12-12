@@ -38,7 +38,10 @@ and its digest is the plan's `reason`.
 
 - A train step trains on one selection made of every item of its `selection` list.
 - A mine step always holds the sealed benchmark out and, by default, skips every sample already
-  trained on.
+  trained on. It searches the pool from the queries of the report's failure groups only: the engine
+  routes every failure group of the report to mining first, as the DEFT recipe does, not every failed
+  query. A report with no failure group stops the segment before mining (`stopped early:
+  no_proxy_failures`): nothing on the proxy set is left to fix.
 - `method`: only analyze and mine steps take one, and it is that module's method for this segment
   only (one method per module in a segment). Without it, the plan's methods apply.
 
@@ -79,8 +82,10 @@ Inputs name values only through references, never paths:
 
 The first line says how the segment ended (`segment_ended`, `segment_failed`, `segment_cancelled`),
 how many steps succeeded and how long it ran. Each step then has one line: its kind, its key numbers
-or its error, and its evidence id (`round-2.eval`), which `step_result` and `step_logs` take. The last
-line of the plan's reason is the GPU hours the attempt has used of its allowance.
+or its error, and its evidence id (`round-2.eval`), which `step_result` and `step_logs` take. A mine
+line says how many failed queries it searched from. A segment a step stopped before its end has the
+line `stopped early: <reason>`. The last line of the plan's reason is the GPU hours the attempt has
+used of its allowance.
 
 ## Errors
 
