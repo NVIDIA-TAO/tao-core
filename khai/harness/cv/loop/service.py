@@ -1767,17 +1767,21 @@ class CvService:
     def _failed_report(self, plan: Plan) -> dict[str, Any]:
         """The ``ended`` item of a failed plan: its worker failed the preflight check (``failed``),
         a step of its workflow failed (``step_failed``), its host killed a step's Job (``killed``),
-        or its gap analysis was rate-limited and it resumes
-        by itself (``rate_limited``) or no more (``rate_limited_final``)."""
+        its worker stopped its Jobs (``worker_stopped``) or its gap analysis was rate-limited
+        (``rate_limited``), and it resumes by itself or no more (``..._final``). A plan run in
+        segments failed with its last segment's error code."""
         stages = self._store.stages(plan.plan_id)
+        steps = self._store.steps(stages[-1]) if stages else []
+        segments = self._store.segments(plan.plan_id)  # a plan run in segments: its last one failed it
+        code = segments[-1].error_code if segments else None
         most = self._ports.max_auto_resumes
-        if stages and _killed_failure(self._store.steps(stages[-1])) is not None:
+        if _killed_failure(steps) is not None or code == JOB_KILLED:
             return self._report(plan, "ended", text="killed")
         if self._step_failed(plan):
             return self._report(plan, "ended", text="step_failed")
-        if stages and _worker_stopped_failure(self._store.steps(stages[-1])) is not None:
+        if _worker_stopped_failure(steps) is not None or code == WORKER_STOPPED:
             text = "worker_stopped"
-        elif stages and _rate_limited_failure(self._store.steps(stages[-1])) is not None:
+        elif _rate_limited_failure(steps) is not None or code == RATE_LIMITED:
             text = "rate_limited"
         else:
             return self._report(plan, "ended", text="failed")

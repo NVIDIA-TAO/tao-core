@@ -23,10 +23,12 @@ from khai.core.cv.vocab import (
     COMPONENT_VERSION,
     ArtifactSchema,
     ComponentKind,
+    ErrorCode,
     RunState,
     StepState,
 )
 from khai.harness.cv.context import CvContext
+from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import SESSIONS_DIR, SessionState
 from khai.harness.cv.runner import default_models
 from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA
@@ -422,6 +424,7 @@ class Segments(SegmentSessions):
     def __init__(self, site, runner, roles):
         super().__init__(site)
         self.runner, self.roles, self.staging = runner, roles, 0
+        self.checked, self.refuse = 0, None  # the plan checks made; the error code they fail with
 
     def _runner(self, job, spec=None):
         return BoundRunner(self.runner, BINDING), self._site.providers
@@ -429,6 +432,13 @@ class Segments(SegmentSessions):
     def staged(self, job, bound, providers, control):
         self.staging += 1
         return None, self.roles, {}, {}
+
+    def _check(self, job, staging, datasets, snapshots):
+        """The plan's check on its staged data (``staging.check_plan``, tested with a real teacher in
+        ``test_cv_runner_staging``): it passes unless the test sets ``refuse``."""
+        self.checked += 1
+        if self.refuse is not None:
+            fail(self.refuse, "Task and metric/protocol must match the model binding")
 
 
 @pytest.fixture
@@ -494,7 +504,7 @@ def test_segments_run_one_after_another_on_the_plans_open_containers(sessions):
     assert (kept["checkpoint"], kept["step"]) == (trained, "round-1.best")
     # the data was staged once for the plan; the worker was checked before each segment and its
     # containers stay open until the plan closes them
-    assert segments.staging == 1
+    assert (segments.staging, segments.checked) == (1, 1)
     assert (site.checked, site.released) == ([PLAN, PLAN], [])
     segments.close(job_id)
     assert site.released == [SessionState.SUCCEEDED]
@@ -515,6 +525,21 @@ def test_a_refused_segment_fails_with_every_reason_and_runs_nothing(sessions):
     assert calls == [] and site.released == [SessionState.FAILED]
     digest = segments.digest(segment_job_id(PLAN, REVISION, "peek"))
     assert digest.startswith("segment_failed peek · no step ran · segment_refused: Segment refused:")
+
+
+def test_a_plan_that_fails_its_check_runs_no_step_and_is_checked_again_next_time(sessions):
+    segments, site, envelope, calls = sessions
+    segments.refuse = ErrorCode.INCOMPATIBLE_OBJECTIVE
+    status = ended(segments, "baseline", request(envelope, BASELINE))
+    assert (status.state, status.error_code) == (JobState.FAILED, "incompatible_objective")
+    assert calls == [] and site.released == [SessionState.FAILED]
+    digest = segments.digest(segment_job_id(PLAN, REVISION, "baseline"))
+    assert digest.startswith("segment_failed baseline · no step ran · incompatible_objective:")
+    # nothing of the plan's staging was saved: its next first segment stages and checks it again
+    segments.refuse = None
+    status = ended(segments, "baseline-2", request(envelope, {**BASELINE, "segment": "baseline-2"}))
+    assert status.state is JobState.SUCCEEDED
+    assert (segments.staging, segments.checked) == (2, 2)
 
 
 def test_a_failed_step_ends_the_segment_with_its_error_and_stops_the_containers(sessions):

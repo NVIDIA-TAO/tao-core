@@ -66,6 +66,7 @@ from khai.harness.cv.runner.results import (
 from khai.harness.cv.runner.staging import (
     CheckInputs,
     check_experiment,
+    check_vocab,
     objective,
     stage_methods,
 )
@@ -261,13 +262,7 @@ class DataGearSessions(GearSessions):
             if workflow.mines()
             else {module: dict(spec) for module, spec in job.get("methods", {}).items()}
         )
-        vocab = (job.get("config") or {}).get("gap_options", {}).get("vocab_dir")
-        if vocab and not staging.datasets.probe(vocab)["reachable"]:
-            fail(
-                ErrorCode.DATASET,
-                f"The Astra gap analysis reads the dataset's PAS vocabulary at {vocab} (attribute_vocab.json, "
-                "accessory_vocab.json), which is not there: prepare it with the dataset",
-            )
+        check_vocab(staging, job.get("config") or {})
         if job.get("deployment") and "deployment" in workflow.settings:
             settings = {**settings, "deployment": job["deployment"]}
         return {

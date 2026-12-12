@@ -15,7 +15,14 @@ from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, Valid
 from khai.harness.cv.execution.fake import ScriptedExecution
 from khai.harness.cv.loop.actions import ACTIONS
 from khai.harness.cv.loop.records import LoopStatus
-from khai.harness.cv.loop.service import FIRST_SEGMENT, RATE_LIMIT_RESUME_SECONDS, RATE_LIMITED
+from khai.harness.cv.loop.service import (
+    FIRST_SEGMENT,
+    JOB_KILLED,
+    PREFLIGHT_FAILED,
+    RATE_LIMIT_RESUME_SECONDS,
+    RATE_LIMITED,
+    WORKER_STOPPED,
+)
 from khai.harness.cv.targets import ACCURACY
 
 BASELINE = {
@@ -213,6 +220,27 @@ def test_a_rate_limited_segment_fails_the_plan_and_resuming_runs_it_again(run):
     assert resumed["status"] == "running" and resumed["segment"] == "baseline"
     assert _until_waiting(harness, plan_id)["status"] == "awaiting_decision"
     assert segments.submitted == [f"{plan_id}.1.baseline"] * 2
+
+
+@pytest.mark.parametrize(
+    ("code", "starts"),
+    [
+        (RATE_LIMITED, "has failed for now: the VLM endpoint of its gap analysis"),
+        (WORKER_STOPPED, "has failed for now: its worker stopped its Jobs"),
+        (JOB_KILLED, "has failed: the host of its worker killed one of its Jobs"),
+        (PREFLIGHT_FAILED, "has failed: its worker did not pass the preflight check"),
+    ],
+)
+def test_a_failed_segment_is_reported_by_its_error_code(run, code, starts):
+    harness, segments, plan_id = run
+    segments.ends["baseline"] = (JobState.FAILED, code, 60.0)
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    assert _until_waiting(harness, plan_id)["status"] == "failed"
+    (ended,) = [item for item in harness.service.queue()["to_report"] if item["event"] == "ended"]
+    assert ended["text"].startswith(f"Plan {plan_id} {starts}")
+    assert ended["raw_error"].startswith("baseline ended")
+    if code in (RATE_LIMITED, WORKER_STOPPED):  # it resumes by itself, and says when
+        assert "automatic resume 1 of 3" in ended["text"]
 
 
 def test_a_failed_plan_keeps_what_it_made_until_it_is_stopped_or_replaced(run):

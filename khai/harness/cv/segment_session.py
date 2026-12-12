@@ -49,6 +49,7 @@ from khai.harness.cv.runner.engine import RunLimits
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import mining_configuration
+from khai.harness.cv.runner.staging import CheckInputs, StagingContext, check_plan, objective
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
 from khai.harness.cv.segments import Done, Envelope, SegmentError, best, check, compile_segment, summary
@@ -335,9 +336,24 @@ class SegmentSessions(GearSessions):
         path = self._sessions / STAGED_DIR / f"{job['plan_id']}.{job['revision']}.json"
         if path.is_file():
             return dict(json.loads(path.read_text())["datasets"])
-        _, datasets, _, skipped = self.staged(job, bound, providers, control)
+        staging, datasets, snapshots, skipped = self.staged(job, bound, providers, control)
+        self._check(job, staging, datasets, snapshots)
         atomic_json(path, {"datasets": datasets, "skipped": skipped})
         return dict(datasets)
+
+    def _check(
+        self,
+        job: Mapping[str, Any],
+        staging: StagingContext,
+        datasets: Mapping[str, Any],
+        snapshots: Mapping[str, Any],
+    ) -> None:
+        """The plan checked on its staged data before its first Job runs (``staging.check_plan``); a
+        failed check fails its first segment with no step run, and is made again when it resumes."""
+        context = self._site.context
+        host = context.host(job["binding"])
+        goal = objective(context, {"task": [host.binding.profile], "kpi": job["kpi"]}, [host])
+        check_plan(staging, host, job, CheckInputs(goal, datasets, snapshots))
 
     def _envelope(self, job: Mapping[str, Any], bound: BoundRunner, roles: Mapping[str, Any]) -> Envelope:
         """What the plan lets the segment do (``segments.Envelope``), over its staged ``roles``: staging
