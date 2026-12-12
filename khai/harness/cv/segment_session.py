@@ -23,23 +23,27 @@ them. ``close`` closes them when the plan ends.
 
 import json
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 from typing import Any
 
 from khai.core.cv.container import JobState
+from khai.core.cv.defaults import method_params
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.schema.request import GpuDevices, GpuType
 from khai.core.cv.validation import atomic_json, json_schema
-from khai.core.cv.vocab import ErrorCode, RunState
+from khai.core.cv.vocab import ErrorCode, Method, Module, Role, RunState
+from khai.core.errors import NotFoundError
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState, astra_endpoint, pin_vlm
+from khai.harness.cv.recipes import location
 from khai.harness.cv.runner.engine import RunLimits
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import mining_configuration
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
-from khai.harness.cv.segments import Done, Envelope, SegmentError, compile_segment, summary
+from khai.harness.cv.segments import Done, Envelope, SegmentError, check, compile_segment, summary
 
 PART = "Segments"
 SEGMENT_REFUSED = "segment_refused"
@@ -84,6 +88,46 @@ SEGMENT_JOB_SCHEMA = {
 }
 
 
+# The gap analysis methods that read the dataset's PAS vocabulary (``vocab_dir``).
+VOCABULARY_METHODS = (Method.ASTRA_ATTRIBUTE, Method.DETERMINISTIC_V2)
+
+
+def plan_methods(
+    gears: Mapping[str, Any], binding: Any, mining_method: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The methods a plan's runs use and the teacher's configuration, from the plan's ``gears``:
+
+    - methods (``{module: {name, params}}``): ``mining_method``, then the teacher's catalog methods
+      (``binding``'s manifest), then the plan's own, each valid over khai.core's params contract and with
+      only the params it gives (the run completes them over the site's CV defaults, ``with_methods``: e.g.
+      the gateway's VLM for Astra);
+    - the configuration (the Data Gear's ``config``), which points a gap analysis that reads the dataset's
+      PAS vocabulary at it (``gap_options.vocab_dir``).
+    """
+    config = dict(gears["data_gear"].get("config") or {})
+    own = binding.binding.spec.manifest.get("methods") or {}
+    chosen = {
+        Module.MINING.value: {"name": mining_method},
+        **{module: {"name": name} for module, name in own.items()},
+        **(gears.get("methods") or {}),
+    }
+    if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") in VOCABULARY_METHODS:
+        vocab = {"vocab_dir": vocab_dir(gears["datasets"])}
+        config = {**config, "gap_options": {**vocab, **config.get("gap_options", {})}}
+    for module, spec in chosen.items():
+        method_params(module, spec["name"], spec.get("params"))
+    methods = {
+        module: {"name": spec["name"], "params": dict(spec.get("params") or {})}
+        for module, spec in chosen.items()
+    }
+    return methods, config
+
+
+def vocab_dir(datasets: Mapping[str, Any]) -> str:
+    """The PAS vocabulary a dataset carries: ``vocab/`` beside its proxy role's folder."""
+    return str(PurePosixPath(location(datasets[Role.PROXY.value]).removeprefix("file://")).parent / "vocab")
+
+
 def segment_job_id(plan_id: str, revision: int, segment: str) -> str:
     """The session id of a plan revision's segment."""
     return f"{plan_id}.{revision}.{segment}"
@@ -111,20 +155,8 @@ class SegmentSessions(GearSessions):
         control: SessionCancel,
     ) -> dict[str, Any]:
         """The segment compiled: the plan's staged data, the earlier segments' results, the plan's bounds."""
-        datasets = self._staged_data(job, bound, providers, control)
+        envelope = self._envelope(job, bound, self._staged_data(job, bound, providers, control))
         history = [self._done(job, name, bound) for name in job["after"]]
-        envelope = Envelope(
-            model=bound.binding.model,
-            analyzer=bound.binding.spec.analyzer,
-            roles=datasets,
-            start=job["checkpoint"],
-            kpi=resolve_kpi(bound.binding, job["kpi"]),
-            mining=mining_configuration(bound.runner.defaults),
-            ops=frozenset(job["ops"]),
-            rounds=job["rounds"],
-            disjoint=True,  # staging checked the roles
-            epochs=bound.binding.spec.supports_epochs,
-        )
         try:
             compiled = compile_segment(job["segment"], envelope, history)
         except SegmentError as error:
@@ -144,6 +176,37 @@ class SegmentSessions(GearSessions):
             "graph": compiled.graph,
             "methods": methods,
         }
+
+    def problems(self, request: Mapping[str, Any]) -> list[str]:
+        """Every problem with the request's segment as it would compile now (``segments.check``), without
+        running anything: before the plan's first segment staged its data, its roles stand for their
+        staged references."""
+        job = self.job(request)
+        bound, _ = self._runner(job)
+        path = self._sessions / STAGED_DIR / f"{job['plan_id']}.{job['revision']}.json"
+        staged = json.loads(path.read_text())["datasets"] if path.is_file() else None
+        roles = staged if staged is not None else {role: {} for role in job["data"]}
+        history = [self._done(job, name, bound) for name in job["after"]]
+        return check(job["segment"], self._envelope(job, bound, roles), history)
+
+    def step_result(self, job_id: str, step: str) -> Any:
+        """The result of a completed step of the segment ``job_id``; ``not_found`` otherwise."""
+        record, run = self._load(job_id), None
+        if record is not None:
+            run = self._run_of(record)
+        runner = None if run is None else self._runner(record["job"], record["spec"])[0].runner
+        results = {} if runner is None else runner.result(run["id"])
+        if step not in results:
+            raise NotFoundError("no_result", f"Step {step} of {job_id} has no result", {"step": step})
+        return results[step]
+
+    def step_logs(self, job_id: str, step: str) -> list[dict[str, Any]]:
+        """The step's latest Jobs as this host keeps them (``GearSessions._step_jobs``: each one's folder,
+        result error, the end of its operation log, its last progress line and the compute journal's
+        record); empty for a host step or one that submitted no Job."""
+        record = self._load(job_id)
+        run = None if record is None else self._run_of(record)
+        return [] if run is None else self._step_jobs(run["id"], step, {})
 
     def run_key(self, spec: Mapping[str, Any]) -> str:
         return spec["key"]
@@ -207,6 +270,22 @@ class SegmentSessions(GearSessions):
         _, datasets, _, skipped = self.staged(job, bound, providers, control)
         atomic_json(path, {"datasets": datasets, "skipped": skipped})
         return dict(datasets)
+
+    def _envelope(self, job: Mapping[str, Any], bound: BoundRunner, roles: Mapping[str, Any]) -> Envelope:
+        """What the plan lets the segment do (``segments.Envelope``), over its staged ``roles``: staging
+        checked them disjoint, so mine and train may run."""
+        return Envelope(
+            model=bound.binding.model,
+            analyzer=bound.binding.spec.analyzer,
+            roles=roles,
+            start=job["checkpoint"],
+            kpi=resolve_kpi(bound.binding, job["kpi"]),
+            mining=mining_configuration(bound.runner.defaults),
+            ops=frozenset(job["ops"]),
+            rounds=job["rounds"],
+            disjoint=True,
+            epochs=bound.binding.spec.supports_epochs,
+        )
 
     def _done(self, job: Mapping[str, Any], name: str, bound: BoundRunner) -> Done:
         """An earlier segment of the plan and its completed steps' results."""

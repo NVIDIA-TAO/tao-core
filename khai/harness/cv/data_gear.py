@@ -32,16 +32,14 @@ and resumes when it is answered (``answer_decision``, by the plan executor throu
 """
 
 from collections.abc import Mapping
-from pathlib import PurePosixPath
 from typing import Any
 
 from khai.core.cv.container import JobState
-from khai.core.cv.defaults import method_params
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import Disposition, ErrorCode, Gear, Method, Module, Role
+from khai.core.cv.vocab import Disposition, ErrorCode, Gear, Module
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import (
     GearSessions,
@@ -50,7 +48,7 @@ from khai.harness.cv.gear_session import (
     astra_endpoint,
     pin_vlm,
 )
-from khai.harness.cv.recipes import StageInputs, Step, StepOutput, location, sealed
+from khai.harness.cv.recipes import StageInputs, Step, StepOutput, sealed
 from khai.harness.cv.registries.workflows import MINED_SELECTION, Workflow, resolve_workflow
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
@@ -74,6 +72,7 @@ from khai.harness.cv.runner.staging import (
 from khai.harness.cv.runner.workflows import WorkflowSources
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
+from khai.harness.cv.segment_session import plan_methods
 
 PART = "Data Gear"
 
@@ -118,27 +117,9 @@ class DataGearSession(Step):
     def _job(self, inputs: StageInputs, done: Mapping[str, StepOutput]) -> dict[str, Any]:
         gears = inputs.gears
         settings = dict(gears["data_gear"])
-        config = settings.pop("config", {})
-        own = inputs.binding.binding.spec.manifest.get("methods") or {}  # the teacher's catalog methods
-        chosen = {
-            Module.MINING.value: {"name": inputs.mining_method},
-            **{module: {"name": name} for module, name in own.items()},
-            **(gears.get("methods") or {}),
-        }
-        if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") in VOCABULARY_METHODS:
-            vocab = {"vocab_dir": vocab_dir(gears["datasets"])}
-            config = {**config, "gap_options": {**vocab, **config.get("gap_options", {})}}
-        for module, spec in chosen.items():  # each valid over khai.core's params contract
-            method_params(module, spec["name"], spec.get("params"))
-        data_gear: dict[str, Any] = {
-            # the request's methods over the teacher's, with only the params they give: the run
-            # completes them over the site's CV defaults (``with_methods``), e.g. the gateway's VLM for Astra
-            "methods": {
-                module: {"name": spec["name"], "params": dict(spec.get("params") or {})}
-                for module, spec in chosen.items()
-            },
-            "config": config,
-        }
+        settings.pop("config", None)
+        methods, config = plan_methods(gears, inputs.binding, inputs.mining_method)
+        data_gear: dict[str, Any] = {"methods": methods, "config": config}
         if "epochs" in settings:
             data_gear["epochs"] = settings.pop("epochs")
         workflow = gears.get("workflow") or DEFAULT_WORKFLOW
@@ -366,14 +347,6 @@ def mined_by_kind(
         for kind, entry in sorted(counts.items())
     ]
 
-
-# gap analyses that read the dataset's PAS vocabulary (``options.gap_options.vocab_dir``)
-VOCABULARY_METHODS = (Method.ASTRA_ATTRIBUTE, Method.DETERMINISTIC_V2)
-
-
-def vocab_dir(datasets: Mapping[str, Any]) -> str:
-    """The PAS vocabulary a dataset carries: ``vocab/`` beside its proxy role's folder."""
-    return str(PurePosixPath(location(datasets[Role.PROXY.value]).removeprefix("file://")).parent / "vocab")
 
 
 def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:

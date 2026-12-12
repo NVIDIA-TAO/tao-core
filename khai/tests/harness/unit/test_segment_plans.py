@@ -1,0 +1,238 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Plans that run the workflow segments their supervisor writes (``ServicePorts.segments``): the service
+over a scripted segment port, which ends each segment as the test says."""
+
+from typing import Any
+
+import pytest
+from harness_support import GPU_SECONDS_PER_JOB, Harness, task
+
+from khai.core.cv.container import JobState, JobStatus
+from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
+from khai.harness.cv.execution.fake import ScriptedExecution
+from khai.harness.cv.loop.actions import ACTIONS
+from khai.harness.cv.loop.records import LoopStatus
+from khai.harness.cv.loop.service import FIRST_SEGMENT, RATE_LIMIT_RESUME_SECONDS, RATE_LIMITED
+
+BASELINE = {
+    "segment": "baseline",
+    "steps": [{"id": "eval", "op": "evaluate", "in": {"dataset": "role:proxy"}}],
+}
+ROUND_1 = {
+    "segment": "round-1",
+    "round": 1,
+    "steps": [{"id": "eval", "op": "evaluate", "in": {"checkpoint": "@best", "dataset": "role:proxy"}}],
+}
+
+
+class ScriptedSegments:
+    """The segment sessions as the service uses them: a segment runs for ``running_polls`` polls, then
+    ends as ``ends[name]`` says (state, error code, GPU seconds); ``refuse`` are the problems every
+    segment has."""
+
+    def __init__(self) -> None:
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.polls: dict[str, int] = {}
+        self.ends: dict[str, tuple[JobState, str | None, float]] = {}
+        self.refuse: list[str] = []
+        self.running_polls = 1
+        self.checked: list[dict[str, Any]] = []
+        self.submitted: list[str] = []
+        self.cancelled: list[str] = []
+        self.closed: list[str] = []
+
+    def problems(self, request: dict[str, Any]) -> list[str]:
+        self.checked.append(request)
+        return list(self.refuse)
+
+    def submit(self, job_id: str, job: dict[str, Any]) -> None:
+        self.submitted.append(job_id)
+        self.jobs.setdefault(job_id, job)
+        self.polls[job_id] = 0  # a resumed session runs again
+
+    def status(self, job_id: str) -> JobStatus | None:
+        if job_id not in self.jobs:
+            return None
+        self.polls[job_id] += 1
+        state, code, gpu = self.ends.get(self.name(job_id), (JobState.SUCCEEDED, None, GPU_SECONDS_PER_JOB))
+        if job_id in self.cancelled:
+            return JobStatus(JobState.CANCELLED, gpu_seconds=gpu)
+        if self.polls[job_id] <= self.running_polls:
+            return JobStatus(JobState.RUNNING, gpu_seconds=gpu / 2)
+        error = f"{code}: it failed" if code else None
+        return JobStatus(state, error=error, gpu_seconds=gpu, error_code=code)
+
+    def cancel(self, job_id: str) -> None:
+        self.cancelled.append(job_id)
+
+    def close(self, job_id: str) -> None:
+        self.closed.append(job_id)
+
+    def digest(self, job_id: str) -> str:
+        return f"{self.name(job_id)} ended · eval: miou 0.85 [{self.name(job_id)}.eval]"
+
+    def progress(self, job_id: str) -> dict[str, Any]:
+        return {"steps_done": self.polls.get(job_id, 0), "steps": 1}
+
+    def step_result(self, job_id: str, step: str) -> dict[str, Any]:
+        return {"job_id": job_id, "step": step, "metrics": {"miou": 0.85}}
+
+    def step_logs(self, job_id: str, step: str) -> list[dict[str, Any]]:
+        return [{"job_id": job_id, "step": step, "log": "done"}]
+
+    def name(self, job_id: str) -> str:
+        return self.jobs[job_id]["segment"]["segment"]
+
+
+@pytest.fixture
+def run(tmp_path):
+    harness = Harness(tmp_path)
+    segments = ScriptedSegments()
+    harness.reopen(ScriptedExecution(harness.script, {}), segments=segments)
+    plan_id = harness.create(task(budget={"gpu_hours": 1}))
+    return harness, segments, plan_id
+
+
+def _until_waiting(harness, plan_id):
+    for _ in range(5):
+        harness.service.reconcile()
+        status = harness.service.status(plan_id)
+        if status["status"] != LoopStatus.RUNNING.value:
+            return status
+    raise AssertionError("the segment never ended")
+
+
+def test_an_attempt_waits_for_its_supervisor_then_runs_its_segments_one_after_another(run):
+    harness, segments, plan_id = run
+    status = harness.service.status(plan_id)
+    assert status["status"] == "awaiting_decision" and status["next"] == "decide"
+    assert status["reason"] == FIRST_SEGMENT.format(attempt=1)
+    assert status["segments"] == []
+
+    started = harness.service.run_segment("seg-1", plan_id, BASELINE)
+    assert started == {"plan_id": plan_id, "status": "running", "attempt": 1, "segment": "baseline"}
+    assert harness.service.run_segment("seg-1", plan_id, BASELINE) == started  # a repeat is answered again
+    request = segments.checked[-1]
+    assert request["after"] == [] and request["segment"] == BASELINE
+    assert request["budget"] == {"gpu_hours": 1.0} and "evaluate" in request["ops"]
+
+    harness.service.reconcile()
+    running = harness.service.segment_status(plan_id)
+    assert running["active"]["segment"] == "baseline" and running["active"]["progress"]["steps_done"] == 1
+    with pytest.raises(ConflictError) as busy:
+        harness.service.run_segment("seg-2", plan_id, ROUND_1)
+    assert busy.value.code == "plan_not_waiting"
+
+    waiting = _until_waiting(harness, plan_id)
+    assert waiting["status"] == "awaiting_decision"
+    assert waiting["reason"].startswith("baseline ended · eval: miou 0.85 [baseline.eval]")
+    assert "GPU: 0.17 of 1.00 h used by attempt 1" in waiting["reason"]
+    assert waiting["segments"] == [
+        {
+            "segment": "baseline",
+            "attempt": 1,
+            "status": "succeeded",
+            "gpu_hours": 0.167,
+            "digest": "baseline ended · eval: miou 0.85 [baseline.eval]",
+        }
+    ]
+    assert segments.closed == []  # its containers stay open for the next segment
+
+    harness.service.run_segment("seg-2", plan_id, ROUND_1)
+    assert segments.checked[-1]["after"] == ["baseline"]
+    _until_waiting(harness, plan_id)
+    assert harness.service.step_result(plan_id, "round-1.eval")["result"]["metrics"] == {"miou": 0.85}
+    assert harness.service.step_logs(plan_id, "baseline.eval")["jobs"][0]["log"] == "done"
+    with pytest.raises(NotFoundError):
+        harness.service.step_result(plan_id, "round-2.eval")
+    assert segments.submitted == [f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"]
+
+
+def test_a_segment_with_problems_is_refused_with_every_one_and_nothing_runs(run):
+    harness, segments, plan_id = run
+    segments.refuse = ["step eval: no op 'fly'", "round 9 is past the plan's 1 rounds"]
+    assert harness.service.validate_segment(plan_id, BASELINE)["problems"] == segments.refuse
+    with pytest.raises(ValidationError) as refused:
+        harness.service.run_segment("seg-1", plan_id, BASELINE)
+    assert refused.value.code == "segment_refused"
+    assert list(refused.value.detail["problems"]) == segments.refuse
+    assert harness.service.validate_segment(plan_id, ["not", "an", "object"])["problems"] == [
+        "a segment is a JSON object: {segment, round?, steps}"
+    ]
+    assert harness.service.status(plan_id)["status"] == "awaiting_decision" and segments.submitted == []
+
+
+def test_a_segment_past_the_attempts_gpu_allowance_is_cancelled_and_the_next_is_refused(run):
+    harness, segments, plan_id = run
+    segments.ends["baseline"] = (JobState.SUCCEEDED, None, 2 * 3600.0)  # half of it once running: 1 h
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    harness.service.reconcile()
+    assert segments.cancelled == [f"{plan_id}.1.baseline"]
+    waiting = _until_waiting(harness, plan_id)
+    assert waiting["segments"][0]["status"] == "cancelled"
+    with pytest.raises(BudgetExceeded) as spent:
+        harness.service.run_segment("seg-2", plan_id, ROUND_1)
+    assert spent.value.code == "budget_exhausted"
+
+
+def test_a_rate_limited_segment_fails_the_plan_and_resuming_runs_it_again(run):
+    harness, segments, plan_id = run
+    segments.ends["baseline"] = (JobState.FAILED, RATE_LIMITED, 60.0)
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    failed = _until_waiting(harness, plan_id)
+    assert failed["status"] == "failed" and failed["reason"].startswith("baseline ended")
+    plan = harness.service._store.plan(plan_id)
+    assert plan.auto_resume_at == harness.clock.now + RATE_LIMIT_RESUME_SECONDS
+
+    segments.ends.pop("baseline")
+    with pytest.raises(ValidationError):
+        harness.service.resume_plan("resume-0", plan_id, runtime_config={"batch_size": 2})
+    resumed = harness.service.resume_plan("resume-1", plan_id)
+    assert resumed["status"] == "running" and resumed["segment"] == "baseline"
+    assert _until_waiting(harness, plan_id)["status"] == "awaiting_decision"
+    assert segments.submitted == [f"{plan_id}.1.baseline"] * 2
+
+
+def test_cancelling_a_segment_and_stopping_the_plan_close_its_containers(run):
+    harness, segments, plan_id = run
+    with pytest.raises(ConflictError):
+        harness.service.cancel_segment("cancel-0", plan_id)
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    harness.service.reconcile()
+    assert harness.service.cancel_segment("cancel-1", plan_id)["status"] == "cancelling"
+    assert _until_waiting(harness, plan_id)["segments"][0]["status"] == "cancelled"
+
+    harness.service.stop("stop-1", plan_id, "the user stopped it")
+    assert harness.service.status(plan_id)["status"] == "stopping"
+    harness.service.reconcile()
+    assert harness.service.status(plan_id)["status"] == "stopped"
+    assert segments.closed == [f"{plan_id}.1.baseline"]
+
+
+def test_stopping_a_running_segment_cancels_it_then_stops_the_plan(run):
+    harness, segments, plan_id = run
+    segments.running_polls = 3
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    harness.service.reconcile()
+    harness.service.stop("stop-1", plan_id, "the user stopped it")
+    harness.service.reconcile()
+    assert segments.cancelled == [f"{plan_id}.1.baseline"]
+    assert _until_waiting(harness, plan_id)["status"] == "stopped"
+    assert segments.closed == [f"{plan_id}.1.baseline"]
+
+
+def test_a_site_whose_plans_run_gear_stages_has_no_segments(tmp_path):
+    harness = Harness(tmp_path)
+    plan_id = harness.create()
+    with pytest.raises(ValidationError) as refused:
+        harness.service.validate_segment(plan_id, BASELINE)
+    assert refused.value.code == "segments_not_enabled"
+
+
+def test_the_workflow_actions_call_the_service(run):
+    harness, _, plan_id = run
+    values = {"plan_id": plan_id, "segment": BASELINE, "idempotency_key": "seg-1"}
+    assert ACTIONS["workflow-validate"].handler(harness.service, values)["problems"] == []
+    assert ACTIONS["workflow-run"].handler(harness.service, values)["segment"] == "baseline"
+    assert ACTIONS["workflow-status"].handler(harness.service, values)["status"] == "running"

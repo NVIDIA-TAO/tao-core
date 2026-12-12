@@ -23,6 +23,7 @@ from khai.harness.cv.loop.records import (
     LoopStatus,
     Plan,
     PlanCommand,
+    Segment,
     Stage,
     StageStatus,
     StepRecord,
@@ -30,7 +31,7 @@ from khai.harness.cv.loop.records import (
 )
 from khai.harness.cv.targets import Gear
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 _REVISIONS_TABLE = """
 CREATE TABLE plan_revisions (
@@ -62,6 +63,16 @@ CREATE TABLE proposals (
     created_at REAL NOT NULL, origin TEXT);
 """
 
+# The plan supervisor's workflow segments (``Segment``): unique by name within an attempt.
+_SEGMENTS_TABLE = """
+CREATE TABLE segments (
+    plan_id TEXT NOT NULL REFERENCES plans(plan_id), idx INTEGER NOT NULL, attempt INTEGER NOT NULL,
+    name TEXT NOT NULL, status TEXT NOT NULL, job TEXT NOT NULL, job_id TEXT NOT NULL,
+    created_at REAL NOT NULL, digest TEXT, error_code TEXT, gpu_seconds REAL NOT NULL DEFAULT 0,
+    ended_at REAL, PRIMARY KEY (plan_id, idx), UNIQUE (plan_id, attempt, name),
+    FOREIGN KEY (plan_id, attempt) REFERENCES attempts(plan_id, number));
+"""
+
 _TABLES = f"""
 CREATE TABLE plans (
     plan_id TEXT PRIMARY KEY, spec TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
@@ -87,7 +98,7 @@ CREATE TABLE steps (
 CREATE TABLE idempotency_keys (
     owner TEXT NOT NULL, idempotency_key TEXT NOT NULL, action TEXT NOT NULL,
     fingerprint TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY (owner, idempotency_key));
-{_REVISIONS_TABLE}{_AGENT_RUNS_TABLE}{_COMMANDS_TABLE}{_PROPOSALS_TABLE}"""
+{_REVISIONS_TABLE}{_AGENT_RUNS_TABLE}{_COMMANDS_TABLE}{_PROPOSALS_TABLE}{_SEGMENTS_TABLE}"""
 
 # Version 1 had no plan links and stored only each plan's spec, which becomes its first revision.
 _FROM_V1 = f"""
@@ -240,10 +251,13 @@ ALTER TABLE proposals ADD COLUMN origin TEXT;
 ALTER TABLE plan_commands ADD COLUMN origin TEXT;
 """
 
+# Version 14 records the plan supervisor's workflow segments.
+_FROM_V13 = _SEGMENTS_TABLE
+
 # The migration from each version to the next, from version 1.
 _MIGRATIONS = (
     _FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8, _FROM_V9, _FROM_V10,
-    _FROM_V11, _FROM_V12,
+    _FROM_V11, _FROM_V12, _FROM_V13,
 )
 
 
@@ -636,11 +650,75 @@ class LoopStore:
         )
 
     def gpu_seconds(self, plan_id: str, attempt: int | None = None) -> float:
-        """GPU time charged so far to the plan, or to one of its attempts."""
-        query = "SELECT COALESCE(SUM(gpu_seconds), 0) FROM steps WHERE plan_id = ?"
-        if attempt is None:
-            return self._connection.execute(query, (plan_id,)).fetchone()[0]
-        return self._connection.execute(f"{query} AND attempt = ?", (plan_id, attempt)).fetchone()[0]
+        """GPU time charged so far to the plan, or to one of its attempts: its gear steps' and, for each
+        attempt, the GPU time its last read segment measured (``Segment.gpu_seconds``: every segment of
+        the attempt so far)."""
+        steps = "SELECT COALESCE(SUM(gpu_seconds), 0) FROM steps WHERE plan_id = ?"
+        segments = (
+            "SELECT COALESCE(SUM(used), 0) FROM (SELECT MAX(gpu_seconds) AS used FROM segments"
+            " WHERE plan_id = ?{} GROUP BY attempt)"
+        )
+        where, parameters = ("", (plan_id,)) if attempt is None else (" AND attempt = ?", (plan_id, attempt))
+        total = 0.0
+        for query in (steps + where, segments.format(where)):
+            total += self._connection.execute(query, parameters).fetchone()[0]
+        return total
+
+    def add_segment(self, segment: Segment) -> None:
+        self._connection.execute(
+            "INSERT INTO segments (plan_id, idx, attempt, name, status, job, job_id, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                segment.plan_id,
+                segment.index,
+                segment.attempt,
+                segment.name,
+                segment.status.value,
+                _dump(segment.job),
+                segment.job_id,
+                segment.created_at,
+            ),
+        )
+
+    def update_segment(self, segment: Segment) -> None:
+        self._connection.execute(
+            "UPDATE segments SET status = ?, digest = ?, error_code = ?, gpu_seconds = ?, ended_at = ?"
+            " WHERE plan_id = ? AND idx = ?",
+            (
+                segment.status.value,
+                segment.digest,
+                segment.error_code,
+                segment.gpu_seconds,
+                segment.ended_at,
+                segment.plan_id,
+                segment.index,
+            ),
+        )
+
+    def segments(self, plan_id: str) -> list[Segment]:
+        """Every segment of the plan, in the order they were run."""
+        rows = self._connection.execute(
+            "SELECT idx, attempt, name, status, job, job_id, created_at, digest, error_code, gpu_seconds,"
+            " ended_at FROM segments WHERE plan_id = ? ORDER BY idx",
+            (plan_id,),
+        ).fetchall()
+        return [
+            Segment(
+                plan_id=plan_id,
+                index=row[0],
+                attempt=row[1],
+                name=row[2],
+                status=StepStatus(row[3]),
+                job=_load(row[4]),
+                job_id=row[5],
+                created_at=row[6],
+                digest=row[7],
+                error_code=row[8],
+                gpu_seconds=row[9],
+                ended_at=row[10],
+            )
+            for row in rows
+        ]
 
     def stored_response(self, owner: str, idempotency_key: str) -> StoredResponse | None:
         row = self._connection.execute(

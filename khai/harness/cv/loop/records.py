@@ -150,6 +150,28 @@ class Stage:
 
 
 @dataclass(frozen=True)
+class Segment:
+    """One workflow segment the plan supervisor ran in an attempt (``cv/segments.py``): ``index`` orders
+    the plan's segments, ``job`` is its session request (``cv/segment_session.py``) and ``job_id`` its
+    session. ``digest`` is the supervisor's wake message once it ended. ``gpu_seconds`` is the attempt's
+    GPU time when the segment was last read: its segments share the attempt's compute Projects, so it
+    counts every segment of the attempt so far."""
+
+    plan_id: str
+    attempt: int
+    index: int
+    name: str
+    status: StepStatus
+    job: Mapping[str, Any]
+    job_id: str
+    created_at: float
+    digest: str | None = None
+    error_code: str | None = None
+    gpu_seconds: float = 0.0
+    ended_at: float | None = None
+
+
+@dataclass(frozen=True)
 class AgentReport:
     """What an agent reported after acting on a plan (its private history is stored elsewhere)."""
 

@@ -60,6 +60,15 @@ failed, counted against the same ``max_auto_resumes``; the resume checks the wor
 One plan executor drives a started plan at a time: ``start`` and ``status`` with ``lease`` take or renew
 its lease (``LEASE_SECONDS``), and a plan leased to another executor is refused with
 ``plan_leased``.
+
+With ``ServicePorts.segments`` (not wired into the gateway yet), a plan runs the workflow segments its
+supervisor writes instead of its gear stages: each attempt starts waiting for the supervisor
+(``awaiting_decision``); ``run_segment`` saves its next segment (checked against the plan: every problem
+refuses it as ``segment_refused``) and the next ``reconcile`` submits it; once it ended, the plan waits
+for the supervisor again with the segment's digest as its reason. A segment that failed with one of
+``RESUMABLE_CODES`` fails the plan as a gear stage does, and ``resume_plan`` runs it again. The
+attempt's segments share one GPU allowance (``_attempt_allowance``): a segment is refused once it is
+used, and a running one is cancelled when it passes it.
 """
 
 import hashlib
@@ -81,7 +90,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from khai.core.contracts.worker_channels import WorkerRegistration
-from khai.core.cv.container import ExecutionPort
+from khai.core.cv.container import ExecutionPort, JobState
 from khai.core.cv.schema import workflow_id
 from khai.core.cv.validation import atomic_json, inline_refs
 from khai.core.cv.vocab import ErrorCode, Module
@@ -106,6 +115,7 @@ from khai.harness.cv.loop.records import (
     LoopStatus,
     Plan,
     PlanCommand,
+    Segment,
     Stage,
     StageStatus,
     StepRecord,
@@ -118,6 +128,8 @@ from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, Workfl
 from khai.harness.cv.runner.mining import mining_method
 from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets, masked_json
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
+from khai.harness.cv.segment_session import SegmentSessions, plan_methods, segment_job_id
+from khai.harness.cv.segments import BUILTINS, OPS
 from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
     FROM_DEFAULT,
@@ -275,6 +287,13 @@ JOB_KILLED = ErrorCode.JOB_KILLED.value
 WORKER_STOPPED = ErrorCode.WORKER_ACCOUNTING_UNAVAILABLE.value
 # the failed steps resume_plan runs again
 RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED, WORKER_STOPPED)
+SEGMENT_OPS = (*OPS, *BUILTINS)  # the op and builtin kinds a plan's segments may use
+FIRST_SEGMENT = "attempt {attempt} started: run its baseline segment"  # the reason it waits at first
+_SEGMENT_STATUS = {
+    JobState.SUCCEEDED: StepStatus.SUCCEEDED,
+    JobState.FAILED: StepStatus.FAILED,
+    JobState.CANCELLED: StepStatus.CANCELLED,
+}
 RATE_LIMIT_RESUME_SECONDS = 600.0
 WORKER_STOPPED_RESUME_SECONDS = 300.0
 MAX_AUTO_RESUMES = 3
@@ -471,6 +490,9 @@ class ServicePorts:
     )
     # The plan index file (``plan_index.index_path``), which plan searches read; None: no search.
     plan_index: Path | None = None
+    # The plan supervisor's workflow segments (``cv/segment_session.py``): when given, plans run the
+    # segments their supervisor writes instead of their gear stages.
+    segments: SegmentSessions | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -1235,6 +1257,47 @@ class CvService:
         call = WriteCall(idempotency_key, "stop", {"plan_id": plan_id, "reason": reason})
         return self._once(call, lambda: self._stop(self._owned_plan(plan_id), reason))
 
+    def validate_segment(self, plan_id: str, segment: Any) -> dict[str, Any]:
+        """Every problem with ``segment`` as the plan's next segment (``problems``: empty when it would
+        run), checked against the plan and its attempt's earlier segments; nothing runs."""
+        plan = self._owned_plan(plan_id)
+        attempt = self._store.attempts(plan_id)[-1]
+        return {"plan_id": plan_id, "problems": self._segment_problems(plan, attempt, segment)}
+
+    def run_segment(self, idempotency_key: str, plan_id: str, segment: Any) -> dict[str, Any]:
+        """Run ``segment`` as the plan's next segment, in its latest attempt: only while the plan waits for
+        its supervisor, and refused with every problem (``segment_refused``) when it would not compile, or
+        once the attempt's GPU allowance is used (``budget_exhausted``). It is saved before it is submitted
+        (the next reconcile submits it); once it ended, the plan waits for its supervisor again."""
+        call = WriteCall(idempotency_key, "run_segment", {"plan_id": plan_id, "segment": segment})
+        refused = {"plan_id": plan_id, "idempotency_key": idempotency_key}
+        with self._logged_refusal("plan.segment_refused", **refused):
+            return self._once(call, lambda: self._run_segment(self._owned_plan(plan_id), segment))
+
+    def segment_status(self, plan_id: str) -> dict[str, Any]:
+        """The plan's status and reason, its segments (each one's attempt, status, GPU hours and digest)
+        and the running one's progress."""
+        view = self._view(self._owned_plan(plan_id))
+        fields = ("plan_id", "status", "next", "reason", "budget", "segments", "active")
+        return {key: view.get(key) for key in fields}
+
+    def step_result(self, plan_id: str, ref: str) -> dict[str, Any]:
+        """The result of a completed step of the plan's latest attempt, ``<segment>.<step>``."""
+        job_id, step = self._step_ref(plan_id, ref)
+        return {"plan_id": plan_id, "ref": ref, "result": self._segment_sessions().step_result(job_id, step)}
+
+    def step_logs(self, plan_id: str, ref: str) -> dict[str, Any]:
+        """The latest Jobs of a step of the plan's latest attempt, ``<segment>.<step>``: each one's folder,
+        error, the end of its operation log and its last progress line."""
+        job_id, step = self._step_ref(plan_id, ref)
+        return {"plan_id": plan_id, "ref": ref, "jobs": self._segment_sessions().step_logs(job_id, step)}
+
+    def cancel_segment(self, idempotency_key: str, plan_id: str) -> dict[str, Any]:
+        """Cancel the plan's running segment: it stops at its next safe point, and the plan then waits for
+        its supervisor with the segment's digest (``segment_cancelled``)."""
+        call = WriteCall(idempotency_key, "cancel_segment", {"plan_id": plan_id})
+        return self._once(call, lambda: self._cancel_segment(self._owned_plan(plan_id)))
+
     def reconcile(self) -> None:
         """Move every unfinished loop toward its plan: limits, job submission, polling and
         cancellation. A plan created with another DEFT profile is left to actions run with that
@@ -1512,6 +1575,9 @@ class CvService:
         )
         self._store.update_plan(plan)
         self._start_attempt(plan, "initial teacher from the task")
+        if self._ports.segments is not None:
+            plan = replace(plan, status=LoopStatus.AWAITING_DECISION, reason=FIRST_SEGMENT.format(attempt=1))
+            self._store.update_plan(plan)
         return {"plan_id": plan.plan_id, "status": plan.status.value, "attempt": 1}
 
     def _leased(self, plan: Plan, executor: str) -> Plan:
@@ -2217,6 +2283,8 @@ class CvService:
                 {"auto_resumes": plan.auto_resumes},
             )
         now = self._ports.clock()
+        if self._ports.segments is not None:
+            return self._resume_segment(plan, automatic, runtime_config, now)
         stage = self._store.stages(plan.plan_id)[-1]
         if runtime_config:
             self._change_runtime_config(stage, runtime_config)
@@ -2301,12 +2369,264 @@ class CvService:
                 f"The loop already ended: {plan.status.value}",
                 {"status": plan.status.value},
             )
-        if plan.status is LoopStatus.RUNNING:
+        ran_segments = self._ports.segments is not None and bool(self._store.segments(plan.plan_id))
+        waiting = plan.status is LoopStatus.AWAITING_DECISION
+        if plan.status is LoopStatus.RUNNING or (waiting and ran_segments):
+            # a plan run in segments stops once reconcile closed its open containers
             plan = replace(plan, status=LoopStatus.STOPPING, reason=reason)
         elif plan.status in (LoopStatus.AWAITING_DECISION, LoopStatus.QUEUED):
             plan = replace(plan, status=LoopStatus.STOPPED, reason=reason)
         self._store.update_plan(plan)
         return {"plan_id": plan.plan_id, "status": plan.status.value}
+
+    def _segment_sessions(self) -> SegmentSessions:
+        """The segment sessions; ``segments_not_enabled`` on a site whose plans run gear stages."""
+        if self._ports.segments is None:
+            raise ValidationError("segments_not_enabled", "Plans here run their gear stages, not segments")
+        return self._ports.segments
+
+    def _segment_request(self, plan: Plan, attempt: Attempt, segment: Mapping[str, Any]) -> dict[str, Any]:
+        """The session request of ``segment`` in ``attempt`` (``segment_session.SEGMENT_JOB_SCHEMA``): the
+        attempt's teacher, data, KPI, methods and configuration, its earlier segments, its GPU allowance,
+        the plan's round limit and GPUs."""
+        gears = attempt.gears
+        chosen = ((gears.get("methods") or {}).get(Module.MINING.value) or {}).get("name")
+        mining = chosen or mining_method(self._context.defaults)
+        methods, config = plan_methods(gears, self._catalog.get(attempt.model_id), mining)
+        earlier = [item.name for item in self._store.segments(plan.plan_id) if item.attempt == attempt.number]
+        task = plan.spec["source_task"]
+        devices = _gpu_devices(task)
+        return {
+            "plan_id": plan.plan_id,
+            "revision": attempt.revision,
+            "segment": dict(segment),
+            "after": earlier,
+            "binding": attempt.model_id,
+            "checkpoint": gears["model"]["checkpoint"],
+            "config": config,
+            "data": dict(gears["datasets"]),
+            "kpi": gears["kpi"],
+            "methods": methods,
+            "budget": {"gpu_hours": self._attempt_allowance(plan, attempt) / SECONDS_PER_HOUR},
+            "ops": list(SEGMENT_OPS),
+            "rounds": gears["data_gear"].get("iterations", 1),
+            **({"gpu_type": task["gpu_type"]} if task.get("gpu_type") else {}),
+            **({"gpu_devices": list(devices)} if devices else {}),
+        }
+
+    def _attempt_allowance(self, plan: Plan, attempt: Attempt) -> float:
+        """The GPU seconds the attempt's segments may use together: what the plan had left when the attempt
+        started, within the attempt's own budget. The same for each of its segments, as their shared
+        compute Projects need."""
+        before = self._store.gpu_seconds(plan.plan_id) - self._store.gpu_seconds(plan.plan_id, attempt.number)
+        return max(0.0, min(plan.gpu_seconds - before, attempt.gpu_seconds))
+
+    def _segment_problems(self, plan: Plan, attempt: Attempt, segment: Any) -> list[str]:
+        """Every problem with ``segment`` as the attempt's next segment (``SegmentSessions.problems``)."""
+        sessions = self._segment_sessions()
+        if not isinstance(segment, Mapping):
+            return ["a segment is a JSON object: {segment, round?, steps}"]
+        return sessions.problems(self._segment_request(plan, attempt, segment))
+
+    def _run_segment(self, plan: Plan, segment: Any) -> dict[str, Any]:
+        if plan.status is not LoopStatus.AWAITING_DECISION:
+            raise ConflictError(
+                "plan_not_waiting",
+                f"Plan {plan.plan_id} is {plan.status.value}: a segment starts only while it waits for its"
+                " supervisor",
+                {"status": plan.status.value},
+            )
+        attempt = self._store.attempts(plan.plan_id)[-1]
+        allowance = self._attempt_allowance(plan, attempt)
+        used = self._store.gpu_seconds(plan.plan_id, attempt.number)
+        if used >= allowance:
+            raise BudgetExceeded(
+                "budget_exhausted",
+                f"Attempt {attempt.number} used its GPU allowance ({used / SECONDS_PER_HOUR:.2f} of"
+                f" {allowance / SECONDS_PER_HOUR:.2f} h): finish the plan",
+                {"gpu_hours_used": used / SECONDS_PER_HOUR, "gpu_hours": allowance / SECONDS_PER_HOUR},
+            )
+        problems = self._segment_problems(plan, attempt, segment)
+        if problems:
+            raise ValidationError(
+                "segment_refused", "Segment refused: " + "; ".join(problems), {"problems": problems}
+            )
+        request = self._segment_request(plan, attempt, segment)
+        name = segment["segment"]
+        record = Segment(
+            plan_id=plan.plan_id,
+            attempt=attempt.number,
+            index=len(self._store.segments(plan.plan_id)),
+            name=name,
+            status=StepStatus.SUBMITTING,
+            job=request,
+            job_id=segment_job_id(plan.plan_id, attempt.revision, name),
+            created_at=self._ports.clock(),
+        )
+        self._store.add_segment(record)
+        plan = replace(plan, status=LoopStatus.RUNNING, reason=f"segment {name} running")
+        self._store.update_plan(plan)
+        log_event(_LOGGER, "plan.segment_started", plan_id=plan.plan_id, attempt=attempt.number, segment=name)
+        return {
+            "plan_id": plan.plan_id,
+            "status": plan.status.value,
+            "attempt": attempt.number,
+            "segment": name,
+        }
+
+    def _cancel_segment(self, plan: Plan) -> dict[str, Any]:
+        segments = self._store.segments(plan.plan_id)
+        if not segments or segments[-1].status.terminal:
+            raise ConflictError("no_running_segment", f"Plan {plan.plan_id} runs no segment", {})
+        self._segment_sessions().cancel(segments[-1].job_id)
+        return {"plan_id": plan.plan_id, "segment": segments[-1].name, "status": "cancelling"}
+
+    def _step_ref(self, plan_id: str, ref: str) -> tuple[str, str]:
+        """The session and step of ``<segment>.<step>`` in the plan's latest attempt."""
+        self._owned_plan(plan_id)
+        name, _, step = str(ref).partition(".")
+        attempt = self._store.attempts(plan_id)[-1].number if self._store.attempts(plan_id) else None
+        for segment in self._store.segments(plan_id):
+            if segment.attempt == attempt and segment.name == name and step:
+                return segment.job_id, step
+        raise NotFoundError("unknown_step", f"No step {ref} in the plan's latest attempt", {"ref": ref})
+
+    def _reconcile_segment(self, plan: Plan) -> None:
+        """Submit the plan's saved segment and poll it. A stopping plan's running segment is cancelled, and
+        so is one that passed its attempt's GPU allowance; once none runs, a stopping plan closes its
+        containers and stops."""
+        sessions = self._segment_sessions()
+        segments = self._store.segments(plan.plan_id)
+        last = segments[-1] if segments else None
+        if last is None or last.status.terminal:
+            if plan.status is LoopStatus.STOPPING:
+                if last is not None:
+                    sessions.close(last.job_id)
+                with self._store.transaction():
+                    self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
+            return
+        if last.status is StepStatus.SUBMITTING:
+            sessions.submit(last.job_id, last.job)  # a known session is not started again
+            last = replace(last, status=StepStatus.SUBMITTED)
+            with self._store.transaction():
+                self._store.update_segment(last)
+        status = sessions.status(last.job_id)
+        if status is None:  # its session was never recorded: the next reconcile submits it again
+            with self._store.transaction():
+                self._store.update_segment(replace(last, status=StepStatus.SUBMITTING))
+            return
+        last = replace(last, gpu_seconds=max(last.gpu_seconds, status.gpu_seconds))
+        if status.state.terminal:
+            self._end_segment(plan, last, status)
+            return
+        with self._store.transaction():
+            self._store.update_segment(last)
+        allowance = self._attempt_allowance(plan, self._attempt(plan.plan_id, last.attempt))
+        if plan.status is LoopStatus.STOPPING or last.gpu_seconds >= allowance:
+            sessions.cancel(last.job_id)
+
+    def _end_segment(self, plan: Plan, segment: Segment, status: Any) -> None:
+        """Record the ended segment and its digest; the plan then waits for its supervisor, the digest and
+        the attempt's GPU use as its reason, unless it was stopping (``stopped`` once its containers are
+        closed) or the segment failed with one of ``RESUMABLE_CODES`` (``failed``, resumed by the user, or
+        by itself later after a rate limit or a worker stop, as a gear stage)."""
+        sessions = self._segment_sessions()
+        now = self._ports.clock()
+        allowance = self._attempt_allowance(plan, self._attempt(plan.plan_id, segment.attempt))
+        digest_text = sessions.digest(segment.job_id) or f"segment {segment.name} {status.state.value}"
+        used = f"GPU: {segment.gpu_seconds / SECONDS_PER_HOUR:.2f} of {allowance / SECONDS_PER_HOUR:.2f} h"
+        reason = f"{digest_text}\n{used} used by attempt {segment.attempt}"
+        ended = replace(
+            segment,
+            status=_SEGMENT_STATUS[status.state],
+            digest=digest_text,
+            error_code=status.error_code,
+            ended_at=now,
+        )
+        code = status.error_code
+        killed = code in RESUMABLE_CODES or killed_job(code, status.error)
+        resumable = status.state is JobState.FAILED and killed
+        stopping = plan.status is LoopStatus.STOPPING
+        if stopping:
+            sessions.close(segment.job_id)
+        with self._store.transaction():
+            self._store.update_segment(ended)
+            if stopping:
+                plan = replace(plan, status=LoopStatus.STOPPED)
+            elif resumable:
+                left = plan.auto_resumes < self._ports.max_auto_resumes
+                later = code in (RATE_LIMITED, WORKER_STOPPED) and left
+                delay = (
+                    self._ports.worker_stopped_resume_seconds
+                    if code == WORKER_STOPPED
+                    else self._ports.rate_limit_resume_seconds
+                )
+                plan = replace(
+                    plan,
+                    status=LoopStatus.FAILED,
+                    reason=reason,
+                    auto_resume_at=now + delay if later else None,
+                )
+            else:
+                plan = replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason)
+            self._store.update_plan(plan)
+        log_event(
+            _LOGGER,
+            "plan.segment_ended",
+            plan_id=plan.plan_id,
+            attempt=segment.attempt,
+            segment=segment.name,
+            segment_status=ended.status.value,
+            error_code=code,
+            plan_status=plan.status.value,
+        )
+
+    def _resume_segment(
+        self, plan: Plan, automatic: bool, runtime_config: Mapping[str, Any], now: float
+    ) -> dict[str, Any]:
+        """Run the plan's failed segment again: the next reconcile submits it, and its session goes on
+        where it stopped (checking its worker again; a step its host killed or a rate limit failed runs
+        again)."""
+        if runtime_config:
+            raise ValidationError(
+                "not_runtime_config", "A plan run in segments takes no runtime_config: write a new segment"
+            )
+        segment = self._store.segments(plan.plan_id)[-1]
+        self._store.update_segment(
+            replace(segment, status=StepStatus.SUBMITTING, digest=None, error_code=None, ended_at=None)
+        )
+        failed_for = now - (segment.ended_at if segment.ended_at is not None else now)
+        by = f" by itself ({plan.auto_resumes + 1} of {self._ports.max_auto_resumes})" if automatic else ""
+        plan = replace(
+            plan,
+            status=LoopStatus.RUNNING,
+            reason=f"resumed{by}: segment {segment.name} checks its worker again and runs on",
+            started_at=(plan.started_at if plan.started_at is not None else now) + failed_for,
+            executor_id=None,
+            lease_until=None,
+            ended_reported_at=None,
+            auto_resume_at=None,
+            auto_resumes=plan.auto_resumes + 1 if automatic else 0,
+        )
+        self._store.update_plan(plan)
+        log_event(
+            _LOGGER,
+            "plan.resumed",
+            plan_id=plan.plan_id,
+            revision=plan.revision,
+            attempt=segment.attempt,
+            segment=segment.name,
+            failed_for_s=round(failed_for, 1),
+            automatic=automatic,
+            auto_resumes=plan.auto_resumes,
+        )
+        return {
+            "plan_id": plan.plan_id,
+            "status": plan.status.value,
+            "attempt": segment.attempt,
+            "segment": segment.name,
+            "revision": plan.revision,
+        }
 
     def _reconcile(self, plan: Plan) -> None:
         if past_deadline(plan.deadline, self._ports.clock()) and plan.status is not LoopStatus.STOPPING:
@@ -2315,6 +2635,9 @@ class CvService:
             plan = self._store.plan(plan.plan_id)
             if plan.status.terminal:
                 return
+        if self._ports.segments is not None:
+            self._reconcile_segment(plan)
+            return
         stage = self._store.stages(plan.plan_id)[-1]
         if stage.status is not StageStatus.RUNNING:
             if plan.status is LoopStatus.STOPPING:
@@ -2484,9 +2807,10 @@ class CvService:
             reason=reason,
         )
         self._store.add_attempt(attempt)
-        self._add_stage(
-            Stage(plan_id=plan.plan_id, attempt=number, gear=Gear.DATA, status=StageStatus.RUNNING)
-        )
+        if self._ports.segments is None:  # a plan run in segments waits for its supervisor's first one
+            self._add_stage(
+                Stage(plan_id=plan.plan_id, attempt=number, gear=Gear.DATA, status=StageStatus.RUNNING)
+            )
         return number
 
     def _add_stage(self, stage: Stage) -> None:
@@ -2662,6 +2986,15 @@ class CvService:
                 for command in self._store.pending_commands(plan.plan_id)
             ],
         }
+        if self._ports.segments is not None:
+            segments = self._store.segments(plan.plan_id)
+            view["segments"] = [_segment_view(segment) for segment in segments]
+            if segments and not segments[-1].status.terminal:
+                running = segments[-1]
+                view["active"] = {"attempt": running.attempt, "segment": running.name}
+                progress = self._ports.segments.progress(running.job_id)
+                if progress is not None:
+                    view["active"]["progress"] = dict(progress)
         if stages and stages[-1].status is StageStatus.RUNNING:
             decision = self._runner.pending_decision(stages[-1])
             if decision is not None and view["next"] == "wait":
@@ -3049,6 +3382,19 @@ def _sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(1 << 20), b""):
             digest_.update(block)
     return digest_.hexdigest()
+
+
+def _segment_view(segment: Segment) -> dict[str, Any]:
+    """A segment as a plan's status shows it."""
+    view = {
+        "segment": segment.name,
+        "attempt": segment.attempt,
+        "status": segment.status.value,
+        "gpu_hours": round(segment.gpu_seconds / SECONDS_PER_HOUR, 3),
+    }
+    if segment.digest is not None:
+        view["digest"] = segment.digest
+    return view
 
 
 def _next_action(status: LoopStatus) -> str:

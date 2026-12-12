@@ -13,6 +13,7 @@ from khai.harness.cv.loop.records import (
     LoopStatus,
     Plan,
     PlanCommand,
+    Segment,
     Stage,
     StageStatus,
     StepStatus,
@@ -71,12 +72,21 @@ def test_a_newer_store_schema_is_rejected(tmp_path):
         LoopStore(path)
 
 
-# A schema 12 store, made from a current one: proposals and plan commands without their origin.
-_AS_SCHEMA_12 = """
+# A schema 13 store, made from a current one: no workflow segments.
+_AS_SCHEMA_13 = """
+DROP TABLE segments;
+PRAGMA user_version = 13;
+"""
+
+# A schema 12 store, made from a schema 13 one: proposals and plan commands without their origin.
+_AS_SCHEMA_12 = (
+    _AS_SCHEMA_13
+    + """
 ALTER TABLE proposals DROP COLUMN origin;
 ALTER TABLE plan_commands DROP COLUMN origin;
 PRAGMA user_version = 12;
 """
+)
 
 # A schema 11 store, made from a schema 12 one: plans without their automatic resume.
 _AS_SCHEMA_11 = (
@@ -176,7 +186,7 @@ def test_a_schema_6_store_gets_plan_commands_idempotency_keys_and_decision_actio
     assert store.stored_response("o", "key-1").action == "start"
     assert store.revision("p", 2)["decision"] == {"action": "propose", "attempt": 2}
     version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
-    assert version == SCHEMA_VERSION == 13
+    assert version == SCHEMA_VERSION == 14
 
 
 ORIGIN = {"request": {"message_id": "request:abc", "text": "train it to 0.9"}, "intent": "Goal: x"}
@@ -195,6 +205,60 @@ def test_a_proposal_and_a_plan_command_keep_what_they_came_from(tmp_path):
 
     assert store.proposal("owner").origin == ORIGIN
     assert [found.origin for found in store.plan_commands("p")] == [ORIGIN, None]
+
+
+def segment(index, name, gpu_seconds, attempt=1):
+    return Segment(
+        plan_id="p",
+        attempt=attempt,
+        index=index,
+        name=name,
+        status=StepStatus.SUCCEEDED,
+        job={"segment": {"segment": name}},
+        job_id=f"p.{attempt}.{name}",
+        created_at=float(index),
+        gpu_seconds=gpu_seconds,
+    )
+
+
+def test_segments_are_kept_in_order_and_each_attempt_counts_its_last_measured_gpu_time(tmp_path):
+    """An attempt's segments share its compute Projects: each one's GPU time is the attempt's so far."""
+    store = LoopStore(tmp_path / "loop.sqlite")
+    with store.transaction():
+        store.add_plan(PLAN)
+        for number in (1, 2):
+            store.add_attempt(Attempt(plan_id="p", number=number, revision=number, gears={}, reason="r"))
+        store.add_segment(replace(segment(0, "baseline", 0.0), status=StepStatus.SUBMITTING))
+        ended = replace(segment(0, "baseline", 60.0), digest="segment_ended baseline", ended_at=9.0)
+        store.update_segment(ended)
+        store.add_segment(segment(1, "round-1", 0.0))
+        store.update_segment(segment(1, "round-1", 600.0))
+        store.add_segment(segment(2, "baseline", 0.0, attempt=2))
+        store.update_segment(segment(2, "baseline", 90.0, attempt=2))
+    [first, second, third] = store.segments("p")
+    assert (first.status, first.digest, first.ended_at, first.job) == (
+        StepStatus.SUCCEEDED,
+        "segment_ended baseline",
+        9.0,
+        {"segment": {"segment": "baseline"}},
+    )
+    assert [(item.attempt, item.name) for item in (second, third)] == [(1, "round-1"), (2, "baseline")]
+    used = (store.gpu_seconds("p"), store.gpu_seconds("p", 1), store.gpu_seconds("p", 2))
+    assert used == (690.0, 600.0, 90.0)
+    with pytest.raises(sqlite3.IntegrityError), store.transaction():  # a name is used once in an attempt
+        store.add_segment(segment(3, "round-1", 0.0))
+
+
+def test_a_schema_13_store_gains_the_segments_table(tmp_path):
+    path = tmp_path / "loop.sqlite"
+    LoopStore(path).close()
+    connection = sqlite3.connect(path)
+    connection.executescript(_AS_SCHEMA_13)
+    connection.close()
+
+    store = LoopStore(path)
+    assert store.segments("p") == [] and store.gpu_seconds("p") == 0
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_a_schema_12_store_gains_the_origin_of_proposals_and_plan_commands_none_for_its_own(tmp_path):
