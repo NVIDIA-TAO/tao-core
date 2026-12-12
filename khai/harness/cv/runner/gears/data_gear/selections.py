@@ -15,10 +15,10 @@ from typing import Any
 
 from khai.core.cv.schema import ComponentDescriptor, kind_schemas
 from khai.core.cv.schema.components import ComponentSchemas
-from khai.core.cv.vocab import COMPONENT_VERSION, ArtifactSchema, ComponentKind
+from khai.core.cv.vocab import COMPONENT_VERSION, ArtifactSchema, ComponentId, ComponentKind
 from khai.harness.cv.documents import SCHEMA_VERSION
 
-ACCUMULATE_COMPONENT = "select.accumulated"
+ACCUMULATE_COMPONENT = ComponentId.ACCUMULATOR.value
 MANIFEST_NAME = "training-samples.jsonl"
 
 
