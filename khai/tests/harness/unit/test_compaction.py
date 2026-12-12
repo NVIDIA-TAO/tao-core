@@ -39,6 +39,7 @@ from khai.harness.context.compaction import (
     SUMMARIZER_INSTRUCTIONS,
     ContextCompactor,
     exchange_boundaries,
+    needed_skills,
 )
 from khai.harness.context.summaries import (
     CompactionPolicy,
@@ -328,39 +329,113 @@ def test_active_tool_exchanges_compact_without_losing_original_results_or_correl
     assert result.checkpoint.exchange_summary.invocation_id == "private-cv"
 
 
-def test_after_compaction_the_request_carries_only_the_two_newest_skill_reads():
-    def skill_read(call_id, name):
-        return (
-            Message(
-                role=Role.ASSISTANT,
-                content="Load",
-                tool_calls=(ToolCall(call_id=call_id, name="skill_load", arguments={"name": name}),),
-            ),
-            Message.from_tool_result(
-                ToolResult(call_id=call_id, output={"skill": name, "instructions": f"{name} " + "y" * 3000})
-            ),
-        )
-
-    messages = (*skill_read("s-a", "alpha"), *skill_read("s-b", "beta"), *skill_read("s-c", "gamma"))
-    context = ContextInput(
-        definition=definition(gateway=False),
-        task={"intent": "continue"},
-        exchange=(*messages, *exchange(count=3)),
-        session=SESSION,
-        invocation_id="private-a",
+def skill_read(call_id, name):
+    return (
+        Message(
+            role=Role.ASSISTANT,
+            content="Load",
+            tool_calls=(ToolCall(call_id=call_id, name="skill_load", arguments={"name": name}),),
+        ),
+        Message.from_tool_result(
+            ToolResult(call_id=call_id, output={"skill": name, "instructions": f"{name} " + "y" * 3000})
+        ),
     )
 
-    compacted, _, _, instance = asyncio.run(collect_compaction(context))
-    request = instance.build(compacted)
 
-    assert compacted.exchange_summary is not None
-    assert compacted.exchange == context.exchange
+SKILL_READS = (*skill_read("s-a", "alpha"), *skill_read("s-b", "beta"), *skill_read("s-c", "gamma"))
+
+
+def skills_context(**changes):
+    return ContextInput(
+        definition=definition(gateway=False),
+        task={"intent": "continue"},
+        exchange=(*SKILL_READS, *exchange(count=3)),
+        session=SESSION,
+        invocation_id="private-a",
+        **changes,
+    )
+
+
+def carried_after_summary(request):
+    """The call ids of the messages that follow the exchange summary in ``request``."""
     summary_at = next(i for i, m in enumerate(request.messages) if '"context_summary"' in m.content)
     after = request.messages[summary_at + 1 :]
-    assert [m.tool_calls[0].call_id for m in after if m.tool_calls] == ["s-b", "s-c", "old-call-2"]
-    assert [m.tool_result.call_id for m in after if m.tool_result is not None] == ["s-b", "s-c", "old-call-2"]
-    assert after[1] == messages[3] and after[3] == messages[5]  # whole skill reads
-    assert not any("alpha " in m.content or m.tool_result and m.tool_result.call_id == "s-a" for m in after)
+    return after, [m.tool_calls[0].call_id for m in after if m.tool_calls]
+
+
+def test_after_compaction_the_request_carries_the_skills_the_summary_names():
+    model = ScriptedModel(summary=SUMMARY + "\nSkills still needed:\n- beta: the open work follows its steps")
+    context = skills_context()
+
+    compacted, _, _, instance = asyncio.run(collect_compaction(context, model))
+    request = instance.build(compacted)
+
+    assert compacted.exchange_summary.skills == ("beta",)
+    assert compacted.exchange == context.exchange
+    sent = json.loads(model.summary_requests[0].messages[1].content)
+    assert sent["loaded_skills"] == ["alpha", "beta", "gamma"]
+    after, calls = carried_after_summary(request)
+    assert calls == ["s-b", "old-call-2"]
+    assert after[1] == SKILL_READS[3]  # beta's read, whole and as it was
+    assert not any(m.tool_result and m.tool_result.call_id in ("s-a", "s-c") for m in after)
+
+
+def test_a_summary_that_names_no_skills_section_keeps_every_skill_it_summarized():
+    compacted, _, _, instance = asyncio.run(collect_compaction(skills_context()))
+
+    assert compacted.exchange_summary.skills == ("alpha", "beta", "gamma")
+    assert carried_after_summary(instance.build(compacted))[1] == ["s-a", "s-b", "s-c", "old-call-2"]
+
+
+def test_a_later_summary_may_keep_the_skills_the_earlier_one_kept():
+    model = ScriptedModel(summary=SUMMARY + "\nSkills still needed:\n- beta: still in use")
+    first, _, _, instance = asyncio.run(collect_compaction(skills_context(), model))
+    inspected = (
+        message
+        for call_id in ("new-call-0", "new-call-1")
+        for message in (
+            Message(
+                role=Role.ASSISTANT,
+                content="Inspect",
+                tool_calls=(ToolCall(call_id=call_id, name="inspect"),),
+            ),
+            Message.from_tool_result(ToolResult(call_id=call_id, output={"data": "x" * 4000})),
+        )
+    )
+    longer = replace(first, exchange=(*first.exchange, *skill_read("s-d", "delta"), *inspected))
+
+    second, _, _, _ = asyncio.run(collect_compaction(longer, model, instance))
+
+    assert second.exchange_summary.source_count > first.exchange_summary.source_count
+    sent = json.loads(model.summary_requests[-1].messages[1].content)
+    assert sent["loaded_skills"] == ["beta", "delta"]  # alpha and gamma were dropped before
+    assert second.exchange_summary.skills == ("beta",)
+
+
+def test_the_summarizer_reads_a_long_result_as_the_summary_the_agent_read():
+    context = skills_context(result_summaries={"old-call-0": "inspected artifact:a@v1"})
+
+    _, _, model, _ = asyncio.run(collect_compaction(context))
+
+    sent = json.loads(model.summary_requests[0].messages[1].content)["source_messages"]
+    results = {m["tool_result"]["call_id"]: m["tool_result"]["output"] for m in sent if m.get("tool_result")}
+    assert results["old-call-0"]["summary"] == "inspected artifact:a@v1"
+    assert results["old-call-1"]["data"] == "x" * 4000
+
+
+@pytest.mark.parametrize(
+    "text, kept",
+    [
+        ("Results: done.\nSkills still needed:\n- beta: reason\n- gamma: after alpha", ("beta", "gamma")),
+        ("Results: done.\nSkills still needed: none", ()),
+        ("Results: done.\nSkills still needed: alpha, gamma", ("alpha", "gamma")),
+        ("Results: done.\n**Skills still needed:**\n* `beta` - follows it", ("beta",)),
+        ("Results: done.\nSkills still needed:\n- beta-extra: not loaded\n- delta: not loaded", ()),
+        ("Results: done; no skills section.", ("alpha", "beta", "gamma")),
+    ],
+)
+def test_the_summary_names_the_skills_still_needed_from_those_loaded(text, kept):
+    assert needed_skills(text, ("alpha", "beta", "gamma")) == kept
 
 
 def test_summary_cannot_be_replayed_into_another_invocation_or_scope():

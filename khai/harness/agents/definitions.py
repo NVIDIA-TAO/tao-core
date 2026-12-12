@@ -67,10 +67,10 @@ class ExecutionLimits:
     ``max_handoffs`` sub-agent runs per invocation. A model request may use ``max_context_tokens``
     in all, of which the model's output and ``context_reserve_tokens`` (room for the next round's
     tool results) are kept free. Zero tool/handoff limits explicitly disable those operations.
-    ``keep_tool_results`` is how many of the run's newest tool results stay whole once the run's
-    exchange passes ``clear_tool_results_at`` tokens (at most half the input budget): then every
-    older one is cleared at once (``khai.harness.context.tool_results``; ``skill_load`` results are
-    kept). None carries them all.
+    A tool result over ``long_tool_result_tokens`` (a rough count: a quarter of its characters) is
+    summarized once the agent has read it whole, and later requests carry the summary instead
+    (``khai.harness.context.tool_results``; failures and ``skill_load`` results stay whole). None
+    keeps every result whole.
     """
 
     max_model_turns: int
@@ -81,8 +81,7 @@ class ExecutionLimits:
     model_timeout_seconds: float
     tool_timeout_seconds: float
     invocation_timeout_seconds: float
-    keep_tool_results: int | None = 5
-    clear_tool_results_at: int = 50_000
+    long_tool_result_tokens: int | None = 2_000
 
     def __post_init__(self) -> None:
         _require_count("max_model_turns", self.max_model_turns, 1)
@@ -92,9 +91,8 @@ class ExecutionLimits:
         _require_count("context_reserve_tokens", self.context_reserve_tokens, 0)
         if self.context_reserve_tokens >= self.max_context_tokens:
             raise ValidationError("invalid_limits", "Context reserve must leave input capacity")
-        if self.keep_tool_results is not None:
-            _require_count("keep_tool_results", self.keep_tool_results, 1)
-        _require_count("clear_tool_results_at", self.clear_tool_results_at, 0)
+        if self.long_tool_result_tokens is not None:
+            _require_count("long_tool_result_tokens", self.long_tool_result_tokens, 1)
         for name in ("model_timeout_seconds", "tool_timeout_seconds", "invocation_timeout_seconds"):
             _require_timeout(name, getattr(self, name))
             object.__setattr__(self, name, float(getattr(self, name)))

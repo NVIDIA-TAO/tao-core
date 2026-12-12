@@ -45,7 +45,8 @@ SKILLS_RULES = """\
 
 A skill holds the procedure for a situation that comes up only sometimes; its instructions are not
 in this prompt. When a situation below applies, call `skill_load` with the skill's `name` first and
-follow what it returns. A loaded skill stays in your context for the rest of this run.
+follow what it returns. A loaded skill stays in your context; when your earlier work is summarized
+to save context, the skills you still need come back right after the summary.
 
 """
 

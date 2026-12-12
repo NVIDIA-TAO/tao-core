@@ -32,8 +32,9 @@ parsing a result, computing a number.
    (`mkdir -p work && cat > work/stats.py <<'PY'` ... `PY`) and run them with `python3`.
 2. In the working folder, keep a plan's files in `<plan id>/` and other work in `work/`.
 3. Print a short summary: counts, totals, the few rows that matter. Each output stream comes back
-   as its first and last 4 KB only; write long output to a file and print the part you need
-   (`head`, `tail`, `grep`, `wc -l`).
+   as its first and last 4 KB only, and once you have read a long result (over about 8,000
+   characters) you see only a summary of it. Write long output to a file and print the part you
+   need (`head`, `tail`, `grep`, `wc -l`); the file stays for the next script.
 4. The default timeout is 120 s (`timeout_seconds`, at most 600). A script that passes it, or
    prints more than 16 MiB, is stopped (`stopped` says why), and what it printed before is
    returned. Split long work into steps.

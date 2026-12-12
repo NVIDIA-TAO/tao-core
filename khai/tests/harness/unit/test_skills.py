@@ -231,12 +231,12 @@ def test_the_shipped_skills_load_and_the_supervisor_names_only_shipped_skills():
         assert f"`{name}` skill" in instructions
 
 
-def test_the_plan_supervisor_sees_its_skills_index_and_keeps_five_tool_results():
+def test_the_plan_supervisor_sees_its_skills_index_and_summarizes_long_tool_results():
     skills = load_skills()
 
     definition = plan_supervisor_definition(MODEL, LIMITS, skills)
 
-    assert definition.limits.keep_tool_results == 5  # every agent's default
+    assert definition.limits.long_tool_result_tokens == 2_000  # every agent's default
     assert definition.allowed_tools[-1] == SKILL_LOAD_REF
     assert definition.instructions.endswith(skills.index(SKILLS))
     for skill in skills.skills.values():

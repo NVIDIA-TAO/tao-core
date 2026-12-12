@@ -133,7 +133,9 @@ class ContextSummary:
 
     ``text`` is protected conversation data. ``to_dict`` is for checkpoint persistence,
     not telemetry/redaction. Source hashes detect accidental history changes; they
-    neither authorize access nor establish that generated claims are true.
+    neither authorize access nor establish that generated claims are true. ``skills`` (an
+    exchange summary only) names the skills the summarized exchange loaded that the agent still
+    needs: their reads follow the summary in each request.
     """
 
     session: SessionKey | None
@@ -146,6 +148,7 @@ class ContextSummary:
     text: str = field(repr=False)
     source_kind: SummaryKind = SummaryKind.HISTORY
     invocation_id: str | None = None
+    skills: tuple[str, ...] = ()
     schema_version: int = 1
 
     def __post_init__(self) -> None:
@@ -181,6 +184,14 @@ class ContextSummary:
             raise ValidationError("invalid_context_summary", "Summary needs unique source message IDs")
         if type(self.source_kind) is not SummaryKind:
             raise ValidationError("invalid_context_summary", "Summary source kind must be typed")
+        skills = self.skills
+        if (
+            type(skills) is not tuple
+            or any(type(name) is not str or not name.strip() for name in skills)
+            or len(set(skills)) != len(skills)
+            or (skills and self.source_kind is not SummaryKind.EXCHANGE)
+        ):
+            raise ValidationError("invalid_context_summary", "Only exchange summaries name unique skills")
         if self.source_kind is SummaryKind.HISTORY:
             if self.session is None or self.invocation_id is not None or len(ids) != self.source_count:
                 raise ValidationError(
@@ -260,6 +271,7 @@ class ContextSummary:
             "text": self.text,
             "source_kind": self.source_kind.value,
             "invocation_id": self.invocation_id,
+            **({"skills": list(self.skills)} if self.skills else {}),
         }
 
     @classmethod
@@ -284,10 +296,12 @@ class ContextSummary:
             "source_kind",
             "invocation_id",
         }
-        if set(data) != expected:
+        if set(data) - {"skills"} != expected:
             raise ValidationError("invalid_context_summary", "Summary checkpoint fields do not match")
         if not isinstance(data["source_message_ids"], (list, tuple)):
             raise ValidationError("invalid_context_summary", "Summary message IDs must be an array")
+        if not isinstance(data.get("skills", []), (list, tuple)):
+            raise ValidationError("invalid_context_summary", "Summary skills must be an array")
         try:
             kind = SummaryKind(data["source_kind"])
         except (ValueError, TypeError):
@@ -304,4 +318,5 @@ class ContextSummary:
             text=data["text"],
             source_kind=kind,
             invocation_id=data["invocation_id"],
+            skills=tuple(data.get("skills", ())),
         )

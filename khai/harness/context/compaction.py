@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -26,6 +27,7 @@ from khai.harness.context.summaries import (
     completed_history_boundaries,
     digest_messages,
 )
+from khai.harness.context.tool_results import loaded_skills, request_exchange
 from khai.harness.logs import log_event, notice_logger
 
 if TYPE_CHECKING:
@@ -47,8 +49,12 @@ SUMMARIZER_INSTRUCTIONS = (
     "Incorporate the previous summary without silently dropping still-relevant requirements. "
     "Do not invent outcomes or promote a plan/proposal into a completed action. "
     "Return only a concise factual summary organized as Requirements, Decisions, Results, "
-    "Open work, and References. Leave an empty category empty."
+    "Open work, and References. Leave an empty category empty. When the data has loaded_skills "
+    "(skills the agent loaded), end with a last section 'Skills still needed:' listing, one per "
+    "line as '- <name>: <reason>', each of those skills the agent will still need for its open "
+    "work, judging from the history; write 'none' when it needs none of them."
 )
+SKILLS_HEADING = re.compile(r"skills still needed\s*:", re.IGNORECASE)
 
 
 def summary_message(summary: ContextSummary) -> Message:
@@ -68,6 +74,22 @@ def summary_message(summary: ContextSummary) -> Message:
             sort_keys=True,
         ),
     )
+
+
+def needed_skills(text: str, loaded: Sequence[str]) -> tuple[str, ...]:
+    """The skills of ``loaded`` that the last 'Skills still needed:' section of the summary
+    ``text`` names, each at the start of a line (before any ':'); all of ``loaded`` when the
+    summary has no such section, so a summarizer that ignored the request drops no procedure."""
+    headings = list(SKILLS_HEADING.finditer(text))
+    if not headings:
+        return tuple(loaded)
+    named: set[str] = set()
+    for line in text[headings[-1].end() :].splitlines():
+        head = line.split(":", 1)[0]
+        named.update(
+            name for name in loaded if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", head)
+        )
+    return tuple(name for name in loaded if name in named)
 
 
 def history_boundaries(history: Sequence[ConversationMessage]) -> tuple[int, ...]:
@@ -137,7 +159,7 @@ class ContextCompactor:
                     candidate = await self._candidate(context, kind)
                     if candidate is None:
                         break
-                    request, stop = candidate
+                    request, stop, loaded = candidate
                     self.calls += 1
                     await checkpoint(context)  # Record attempted summary work before the provider call.
                     started = time.monotonic()
@@ -161,6 +183,7 @@ class ContextCompactor:
                     if output_tokens is not None and output_tokens > policy.max_output_tokens:
                         raise BudgetExceeded("summary_output_exceeded", "Summary exceeds its output budget")
                     source = context.history if kind is SummaryKind.HISTORY else context.exchange
+                    skills = needed_skills(turn.text, loaded)
                     summary = ContextSummary(
                         session=context.session,
                         agent=context.definition.ref,
@@ -174,6 +197,7 @@ class ContextCompactor:
                         source_message_ids=tuple(m.message_id for m in source[:stop])
                         if kind is SummaryKind.HISTORY
                         else (),
+                        skills=skills,
                     )
                     updated = replace(
                         context,
@@ -195,6 +219,8 @@ class ContextCompactor:
                         duration_ms=round((time.monotonic() - started) * 1000),
                         summary_input_tokens=turn.usage.input_tokens,
                         summary_output_tokens=turn.usage.output_tokens,
+                        skills_kept=list(skills) if loaded else None,
+                        skills_dropped=[name for name in loaded if name not in skills] or None,
                     )
                     if builder.telemetry is not None:
                         builder.telemetry.record(
@@ -237,7 +263,12 @@ class ContextCompactor:
         return await asyncio.to_thread(lambda: self._builder.count(self._builder.unpacked(context)))
 
     async def _candidate(self, context: ContextInput, kind: SummaryKind):
-        """Choose the largest complete source prefix that the summarizer can itself receive."""
+        """Choose the largest complete source prefix that the summarizer can itself receive: its
+        request, its end and the skills it loaded that the summary may keep (an exchange's: those
+        the previous summary kept and those its new messages loaded).
+
+        An exchange's messages are sent as the agent saw them: a long result it read as its
+        summary (``tool_results.request_exchange``)."""
         policy = context.definition.compaction
         assert policy is not None
         if kind is SummaryKind.HISTORY:
@@ -260,6 +291,13 @@ class ContextCompactor:
         budget = capacity - policy.max_output_tokens - context.definition.limits.context_reserve_tokens
         selected = None
         for stop in ends:
+            loaded = ()
+            messages = source[start:stop]
+            if kind is SummaryKind.EXCHANGE:
+                loaded = tuple(
+                    dict.fromkeys((*(previous.skills if previous else ()), *loaded_skills(messages)))
+                )
+                messages = request_exchange(messages, summaries=context.result_summaries)
             request = LLMRequest(
                 request_id=uuid.uuid4().hex,
                 model=model,
@@ -271,7 +309,8 @@ class ContextCompactor:
                             {
                                 "source_kind": kind.value,
                                 "previous_summary": None if previous is None else previous.text,
-                                "source_messages": [message.to_dict() for message in source[start:stop]],
+                                "source_messages": [message.to_dict() for message in messages],
+                                **({"loaded_skills": list(loaded)} if loaded else {}),
                             },
                             ensure_ascii=False,
                             sort_keys=True,
@@ -283,7 +322,7 @@ class ContextCompactor:
             count = await asyncio.to_thread(self._builder.count, request)
             if count > budget:
                 break
-            selected = request, stop
+            selected = request, stop, loaded
         if selected is None:
             raise BudgetExceeded(
                 "summary_source_too_large",

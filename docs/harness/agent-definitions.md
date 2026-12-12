@@ -21,10 +21,10 @@ tool implementation, select a CV recipe, or deliver a user response.
   with `model_timeout` past `model_timeout_seconds`, each tool call past its
   timeout, and the whole run with `run_timeout` past
   `invocation_timeout_seconds`; counters remain bounded for the same invocation.
-  `keep_tool_results` (default 5; None: all) is how many of the run's newest tool
-  results stay whole once its exchange passes `clear_tool_results_at` tokens (default
-  50,000, at most half the input budget): then every older one is cleared in the
-  request, in one go ([the tool-result window](skills.md#the-tool-result-window)).
+  A successful tool result over `long_tool_result_tokens` (default 2,000, a rough
+  count; None: none), other than a skill read, is summarized by the agent's model once
+  the agent has read it whole, and later requests carry the summary instead
+  ([long tool results and skills](skills.md#long-tool-results-and-skills-in-a-runs-context)).
 - **AgentCatalog.resolve(AgentRef)**: exact-version lookup. Duplicate references
   fail during construction; an unknown name/version fails without fallback.
 

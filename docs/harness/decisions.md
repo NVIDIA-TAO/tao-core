@@ -326,20 +326,28 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   are the facts (`log_event`); prompts, tool arguments, tool results and keys are never logged.
   khai.harness only emits; the application installs the handler, `CorrelationFilter` and a
   formatter.
-- **Procedures an agent needs only sometimes are skills it loads; old tool results are cleared.**
-  A run's first request is its instructions, ending with the Skills index (each skill's name and
-  description), and its task: no skill's instructions are put in a prompt up front. The agent
-  loads a skill with `skill_load` when the situation calls for it, and the skill stays in its
-  context for the rest of the run. The plan supervisor's plan-command, next-teacher and
-  final-report procedures moved from its instructions into the skills `plan-command`,
-  `next-teacher` and `run-report`, so every wake-up pays only for what it uses. Once a run's
-  exchange passes 50,000 tokens (`clear_tool_results_at`), every agent's requests keep only the
-  newest 5 tool results whole (`keep_tool_results`): older ones become stubs with their call ids,
-  and the long arguments of their calls (generated code) are cleared, but never in the stored
-  exchange. They are cleared in one go, at least five at a time, so the requests between two
-  clears share a prefix the provider's prompt cache serves. Once compaction summarizes a run's earlier exchange, only its two
-  newest skill reads stay whole, so a long run keeps the procedures it is following. Skills live only in `khai/skills/` and are read once at start-up;
-  an invalid skill stops the gateway. See [skills](skills.md).
+- **Procedures an agent needs only sometimes are skills it loads; a long tool result becomes its
+  summary once read.** A run's first request is its instructions, ending with the Skills index
+  (each skill's name and description), and its task: no skill's instructions are put in a prompt
+  up front. The agent loads a skill with `skill_load` when the situation calls for it. The plan
+  supervisor's plan-command, next-teacher and final-report procedures moved from its instructions
+  into the skills `plan-command`, `next-teacher` and `run-report`, so every wake-up pays only for
+  what it uses. What stays in a run's context depends on what it is, not on how many results came
+  after it:
+  - A tool result over 2,000 rough tokens (`long_tool_result_tokens`) is read whole once, then
+    replaced in later requests by a summary the agent's own model made while that read happened;
+    a shorter one stays whole. The agent decides from the full output first (an error trace, a
+    table of numbers), and the summary is made once and replaces a result near the end of the
+    request, so consecutive requests keep sharing a prefix the provider's prompt cache serves. It
+    replaced clearing all but the newest five results once the exchange passed 50,000 tokens,
+    which dropped results however small and whatever they held.
+  - A loaded skill stays whole until compaction. Compaction's summary then names, with a reason
+    each, the skills the agent still needs, judged from the history it summarizes, and their reads
+    follow the summary as the agent read them; code keeps only skills that exchange loaded (or that
+    the previous summary kept), and keeps all of them when the summary names none. It replaced
+    keeping the two newest skill reads, which could drop the procedure the agent was following.
+  - Neither ever changes the stored exchange. Skills live only in `khai/skills/` and are read once
+    at start-up; an invalid skill stops the gateway. See [skills](skills.md).
 - **Agents compute with scripts, in a sandbox.** Intake, the CV agent and the plan supervisor can
   run a bash or Python script they write (`exec_bash`, `exec_python`) when one answers better than
   the model's arithmetic: counting dataset files, parsing results. Intake has them too, because the

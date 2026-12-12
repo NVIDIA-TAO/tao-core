@@ -6,10 +6,9 @@
 A request is, in order: the agent's instructions; retrieved evidence (memory for the gateway agent,
 knowledge for any agent whose definition has a retrieval policy); the public conversation (the
 gateway agent only), as whole exchanges; the task (an internal agent's structured task, or the
-user's new message); and the run's tool exchange so far: once it passes the agent's
-``clear_tool_results_at`` tokens (at most half the input budget), every tool result but its
-``keep_tool_results`` newest is cleared at once; every skill the run loaded stays whole, and once
-compaction has summarized the earlier exchange, its two newest skill reads
+user's new message); and the run's tool exchange so far, in which a result over the agent's
+``long_tool_result_tokens`` carries its summary once the agent has read it whole, and every skill
+the run loaded stays whole until compaction, after which the skills its summary names follow it
 (``tool_results.request_exchange``). The model must support the request
 (``require_supported_by``), and the output plus ``context_reserve_tokens`` are kept free.
 
@@ -91,7 +90,8 @@ class ContextInput:
     ``task`` is an internal agent's structured task; for the gateway agent it is
     ``{"text": <the user's message>}`` and ``history`` is the conversation before it, of which the
     last ``window`` messages are kept (default: the definition's ``history_messages``).
-    ``session`` scopes retrieval; ``exchange`` is the run's tool exchange so far.
+    ``session`` scopes retrieval; ``exchange`` is the run's tool exchange so far, and
+    ``result_summaries`` the summaries of its long results, by call id.
     """
 
     definition: AgentDefinition
@@ -104,6 +104,7 @@ class ContextInput:
     invocation_id: str | None = None
     history_summary: ContextSummary | None = field(default=None, repr=False)
     exchange_summary: ContextSummary | None = field(default=None, repr=False)
+    result_summaries: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
 class ContextBuilder:
@@ -326,9 +327,7 @@ class ContextBuilder:
             messages=(
                 request.messages[0],
                 Message(role=Role.USER, content=self._task_text(context)),
-                *request_exchange(
-                    context.exchange, 0, definition.limits.keep_tool_results, self._clear_at(definition)
-                ),
+                *request_exchange(context.exchange, summaries=context.result_summaries),
             ),
         )
         return packer.pack(
@@ -339,11 +338,6 @@ class ContextBuilder:
                 history=self._exchanges(context),
             )
         )
-
-    def _clear_at(self, definition: AgentDefinition) -> int:
-        """The tokens of the run's exchange past which its older tool results are cleared: the
-        agent's ``clear_tool_results_at``, at most half the input budget."""
-        return min(definition.limits.clear_tool_results_at, self.input_budget(definition) // 2)
 
     def input_budget(self, definition: AgentDefinition) -> int:
         """Effective capacity, including the provider's limit and both reserves."""
@@ -422,9 +416,12 @@ class ContextBuilder:
             instructions += "\n\n" + EVIDENCE_RULES
         if summaries:
             instructions += "\n\n" + SUMMARY_RULES
-        start = 0 if context.exchange_summary is None else context.exchange_summary.source_count
+        compacted = context.exchange_summary
         exchange = request_exchange(
-            context.exchange, start, definition.limits.keep_tool_results, self._clear_at(definition)
+            context.exchange,
+            0 if compacted is None else compacted.source_count,
+            () if compacted is None else compacted.skills,
+            context.result_summaries,
         )
         request = LLMRequest(
             request_id=uuid.uuid4().hex,

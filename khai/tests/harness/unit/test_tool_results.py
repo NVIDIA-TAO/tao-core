@@ -1,9 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Once a run's exchange passes a size, its requests carry only its newest tool results whole,
-cleared in one go; ``skill_load`` results stay, and the stored exchange is never changed."""
+"""A run's requests carry a long tool result as its summary once the agent has read it whole,
+keep every skill read until compaction and, after it, the skills its summary names; the run's
+stored exchange is never changed."""
 
+import asyncio
+import json
+import logging
 from dataclasses import replace
 
 import pytest
@@ -12,35 +16,60 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import (
     AgentModelConfig,
     FinishReason,
+    LLMTurn,
     Message,
     ModelCapabilities,
     ModelRef,
-    ProviderContinuation,
     Role,
-    pending_tool_calls,
+    TokenUsage,
 )
-from khai.core.contracts.tools import ToolCall, ToolFailure, ToolFailureKind, ToolResult
-from khai.core.errors import ValidationError
-from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
+from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailure, ToolFailureKind, ToolResult
+from khai.core.errors import ProviderError, ValidationError
+from khai.core.llm.retry import RetryPolicy
+from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
 from khai.harness.context import ContextBuilder, ContextInput
 from khai.harness.context.tool_results import (
     CLEARED,
     LONG_ARGUMENT_CHARS,
-    clear_old_tool_results,
+    RESULT_SUMMARY_INSTRUCTIONS,
+    SUMMARIZED,
+    loaded_skills,
+    long_result,
     request_exchange,
+    summarize_result,
+    tokens,
 )
 from khai.harness.skills import SKILL_LOAD
 from khai.harness.tools.dispatcher import ToolDispatcher
-from khai.harness.tools.registry import ToolRegistry
+from khai.harness.tools.loop import run_tool_loop
+from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect, ToolRegistry
 
-CODE = "x = 1\n" * 400  # generated code: longer than LONG_ARGUMENT_CHARS
-STUB = {"cleared": CLEARED}
+MODEL = ModelRef(provider="test", name="model")
+LONG = "x" * 12_000  # about 3,000 tokens: over the 2,000 default
+LIMITS = ExecutionLimits(
+    max_model_turns=10,
+    max_tool_calls=10,
+    max_handoffs=0,
+    max_context_tokens=64_000,
+    context_reserve_tokens=64,
+    model_timeout_seconds=5,
+    tool_timeout_seconds=5,
+    invocation_timeout_seconds=30,
+)
+DEFINITION = AgentDefinition(
+    ref=AgentRef(name="supervisor", version="1"),
+    instructions="Supervise.",
+    instruction_role=Role.SYSTEM,
+    model=AgentModelConfig(model=MODEL, max_output_tokens=256),
+    limits=LIMITS,
+    allowed_tools=(ToolRef(name="run_code", version="1"),),
+)
+CAPABILITIES = ModelCapabilities(max_context_tokens=64_000, max_output_tokens=256, supports_tools=True)
+NO_RETRIES = RetryPolicy(max_retries=0)
 
 
-def turn(*calls: ToolCall, continuation: ProviderContinuation | None = None) -> Message:
-    return Message(
-        role=Role.ASSISTANT, tool_calls=calls, finish_reason=FinishReason.TOOL_USE, continuation=continuation
-    )
+def turn(*calls: ToolCall) -> Message:
+    return Message(role=Role.ASSISTANT, tool_calls=calls, finish_reason=FinishReason.TOOL_USE)
 
 
 def call(call_id: str, tool: str = "run_code", **arguments) -> ToolCall:
@@ -51,328 +80,289 @@ def ok(call_id: str, **output) -> Message:
     return Message.from_tool_result(ToolResult.succeeded(call_id, output or {"stdout": f"out {call_id}"}))
 
 
-def runs(count: int) -> tuple[Message, ...]:
-    """``count`` rounds of one ``run_code`` call each, with their results."""
-    exchange: tuple[Message, ...] = ()
-    for index in range(count):
-        exchange += (turn(call(f"c{index}", code=CODE, label=f"step {index}")), ok(f"c{index}"))
-    return exchange
+def skill(call_id: str, name: str, file: str | None = None) -> tuple[Message, Message]:
+    arguments = {"name": name, **({"file": file} if file else {})}
+    return turn(call(call_id, SKILL_LOAD, **arguments)), ok(call_id, skill=name, instructions=f"{name} steps")
 
 
-def outputs(exchange: tuple[Message, ...]) -> dict[str, object]:
+def outputs(messages) -> dict[str, object]:
     """Each result's output as plain JSON (None for a failure), by call id."""
     return {
         message.tool_result.call_id: message.tool_result.to_dict()["output"]
-        for message in exchange
+        for message in messages
         if message.tool_result is not None
     }
 
 
-def test_no_limit_keeps_the_exchange_as_it_is():
-    exchange = runs(8)
-
-    assert clear_old_tool_results(exchange, None) is exchange
+def summary_of(text: str) -> dict[str, str]:
+    return {"summary": text, "note": SUMMARIZED}
 
 
-def test_only_the_newest_results_stay_whole_and_every_call_keeps_its_result():
-    exchange = runs(7)
-
-    seen = clear_old_tool_results(exchange, 5)
-
-    assert len(seen) == len(exchange)
-    assert pending_tool_calls(seen) == ()
-    assert outputs(seen) == {
-        "c0": STUB,
-        "c1": STUB,
-        **{f"c{index}": {"stdout": f"out c{index}"} for index in range(2, 7)},
-    }
+def logged(caplog, event: str):
+    """The one record of ``event``."""
+    (record,) = [record for record in caplog.records if record.getMessage() == event]
+    return record
 
 
-def test_a_cleared_call_loses_only_its_long_arguments():
-    exchange = runs(3)
+def test_results_without_a_summary_stay_whole_however_long():
+    exchange = (turn(call("c0")), ok("c0", stdout=LONG), turn(call("c1")), ok("c1"))
 
-    seen = clear_old_tool_results(exchange, 1)
-
-    cleared, kept = seen[0].tool_calls[0], seen[4].tool_calls[0]
-    assert cleared.arguments == {"code": f"[cleared: {len(CODE)} characters]", "label": "step 0"}
-    assert kept.arguments == {"code": CODE, "label": "step 2"}
-    assert len(CODE) > LONG_ARGUMENT_CHARS
+    assert request_exchange(exchange) == exchange
+    assert request_exchange(exchange, summaries={"other": "s"}) == exchange
 
 
-def test_long_strings_are_cleared_inside_nested_arguments():
-    nested = call("w0", "write_files", files=[{"path": "a.py", "content": CODE}], options={"dry": True})
-    exchange = (turn(nested), ok("w0"), *runs(1))
+def test_a_summarized_result_is_carried_as_its_summary_once_the_agent_has_read_it():
+    exchange = (turn(call("c0")), ok("c0", stdout=LONG), turn(call("c1")), ok("c1", stdout=LONG))
 
-    seen = clear_old_tool_results(exchange, 1)
+    seen = request_exchange(exchange, summaries={"c0": "c0 printed 12 rows", "c1": "c1 printed 3 rows"})
 
-    assert seen[0].tool_calls[0].to_dict()["arguments"] == {
-        "files": [{"path": "a.py", "content": f"[cleared: {len(CODE)} characters]"}],
-        "options": {"dry": True},
-    }
+    # c1 came after the last assistant message: the agent has not read it yet
+    assert outputs(seen) == {"c0": summary_of("c0 printed 12 rows"), "c1": {"stdout": LONG}}
+    assert seen[0] == exchange[0] and seen[2] == exchange[2]  # calls are unchanged
 
 
-def test_an_old_failure_stays_a_failure_without_its_details():
-    failure = ToolFailure(
-        kind=ToolFailureKind.TOOL_ERROR, message="exit 137", retryable=True, details={"stderr": "x" * 5000}
-    )
-    failed = Message.from_tool_result(ToolResult.failed("f0", failure))
-    exchange = (turn(call("f0", code=CODE)), failed, *runs(1))
+def test_only_a_long_successful_result_that_is_not_a_skill_read_is_summarized():
+    long, short = ToolResult.succeeded("c", {"stdout": LONG}), ToolResult.succeeded("c", {"stdout": "4"})
+    failure = ToolResult.failed("c", ToolFailure(kind=ToolFailureKind.TOOL_ERROR, message=LONG))
+    size = tokens(Message.from_tool_result(long))
 
-    seen = clear_old_tool_results(exchange, 1)
-
-    assert seen[1].tool_result.failure == ToolFailure(
-        kind=ToolFailureKind.TOOL_ERROR, message="exit 137", retryable=True
-    )
-    assert seen[1].is_error
+    assert long_result(call("c"), long, 2_000)
+    assert not long_result(call("c"), long, size)  # at the limit is not over it
+    assert not long_result(call("c"), short, 2_000)
+    assert not long_result(call("c"), failure, 2_000)
+    assert not long_result(call("c", SKILL_LOAD, name="big"), long, 2_000)
+    assert not long_result(call("c"), long, None)
 
 
-def test_skill_results_are_neither_counted_nor_cleared():
-    exchange = (turn(call("s0", SKILL_LOAD, name="mining")), ok("s0", instructions="Mine."), *runs(3))
-
-    seen = clear_old_tool_results(exchange, 2)
-
-    assert outputs(seen) == {
-        "s0": {"instructions": "Mine."},
-        "c0": STUB,
-        "c1": {"stdout": "out c1"},
-        "c2": {"stdout": "out c2"},
-    }
-
-
-def test_only_the_newest_successful_load_of_a_skill_file_stays():
-    refused = ToolFailure(kind=ToolFailureKind.INVALID_ARGUMENTS, message="No skill is named 'minng'")
+def test_an_older_copy_of_a_skill_file_loaded_again_is_a_stub():
     exchange = (
-        turn(call("s0", SKILL_LOAD, name="mining"), call("s1", SKILL_LOAD, name="mining", file="ref.md")),
-        ok("s0", instructions="Mine v1."),
-        ok("s1", content="ref"),
-        turn(call("s2", SKILL_LOAD, name="mining")),
-        ok("s2", instructions="Mine v1."),
-        turn(call("s3", SKILL_LOAD, name="minng")),
-        Message.from_tool_result(ToolResult.failed("s3", refused)),
+        *skill("s1", "alpha"),
+        *skill("s2", "beta"),
+        *skill("s3", "alpha"),
+        *skill("s4", "alpha", file="reference.md"),
     )
 
-    seen = clear_old_tool_results(exchange, 5)
+    seen = outputs(request_exchange(exchange))
 
-    assert outputs(seen) == {
-        "s0": STUB, "s1": {"content": "ref"}, "s2": {"instructions": "Mine v1."}, "s3": None
-    }
-    assert seen[-1] == exchange[-1]
-
-
-def load(call_id: str, name: str) -> tuple[Message, ...]:
-    """One ``skill_load`` round of the skill ``name``, with its result."""
-    return turn(call(call_id, SKILL_LOAD, name=name)), ok(call_id, instructions=name)
+    assert seen["s1"] == {"cleared": CLEARED}
+    whole = [call_id for call_id, output in seen.items() if output != {"cleared": CLEARED}]
+    assert whole == ["s2", "s3", "s4"]
 
 
-def code_run(call_id: str) -> tuple[Message, ...]:
-    return turn(call(call_id, code=CODE)), ok(call_id)
-
-
-def test_with_a_skill_limit_only_the_newest_skill_reads_stay():
-    exchange = (
-        *load("s0", "alpha"), *load("s1", "beta"), *runs(1), *load("s2", "gamma"), *load("s3", "beta")
+def test_after_compaction_the_skills_the_summary_names_come_back_first_as_they_were_read():
+    summarized = (
+        *skill("s1", "alpha"),
+        *skill("s2", "beta"),
+        *skill("s3", "alpha", file="reference.md"),
+        turn(call("c0")),
+        ok("c0"),
+        *skill("s5", "gamma"),
     )
+    tail = (turn(call("c1")), ok("c1"), *skill("s7", "beta"))
 
-    seen = clear_old_tool_results(exchange, 5, keep_skills=2)
+    seen = request_exchange((*summarized, *tail), len(summarized), ("alpha", "beta"))
 
-    assert outputs(seen) == {
-        "s0": STUB,
-        "s1": STUB,
-        "c0": {"stdout": "out c0"},
-        "s2": {"instructions": "gamma"},
-        "s3": {"instructions": "beta"},
-    }
-
-
-def test_without_a_summary_the_request_keeps_every_skill_read():
-    exchange = (*load("s0", "alpha"), *load("s1", "beta"), *load("s2", "gamma"), *runs(6))
-
-    seen = request_exchange(exchange, 0, 5)
-
-    assert seen == clear_old_tool_results(exchange, 5)
-    assert [outputs(seen)[call_id] for call_id in ("s0", "s1", "s2")] == [
-        {"instructions": "alpha"}, {"instructions": "beta"}, {"instructions": "gamma"}
-    ]
+    # alpha's two files, oldest first; beta is read again after the summary; gamma is not named
+    calls = [message.tool_calls[0].call_id for message in seen if message.tool_calls]
+    assert calls == ["s1", "s3", "c1", "s7"]
+    assert seen[0].role is Role.ASSISTANT and not seen[0].content
+    assert seen[1] == summarized[1] and seen[3] == summarized[5]
+    assert seen[4:] == tail
+    assert request_exchange((*summarized, *tail), len(summarized)) == tail  # names nothing: nothing back
 
 
-def test_after_a_summary_the_two_newest_skill_reads_come_back_and_older_ones_go():
-    summarized = (*load("s0", "alpha"), *load("s1", "beta"), *runs(2), *load("s2", "gamma"))
-    exchange = (*summarized, *code_run("t0"))
-
-    seen = request_exchange(exchange, len(summarized), 5)
-
-    assert seen == (
-        Message(role=Role.ASSISTANT, tool_calls=(call("s1", SKILL_LOAD, name="beta"),)),
-        summarized[3],
-        Message(role=Role.ASSISTANT, tool_calls=(call("s2", SKILL_LOAD, name="gamma"),)),
-        summarized[-1],
-        *exchange[len(summarized):],
+def test_loaded_skills_are_named_once_in_the_order_first_read():
+    failed = (
+        turn(call("s4", SKILL_LOAD, name="gamma")),
+        Message.from_tool_result(
+            ToolResult.failed("s4", ToolFailure(kind=ToolFailureKind.INVALID_ARGUMENTS, message="no skill"))
+        ),
     )
-    assert pending_tool_calls(seen) == ()
+    messages = (*skill("s1", "beta"), *skill("s2", "alpha"), *skill("s3", "beta", file="ref.md"), *failed)
+
+    assert loaded_skills(messages) == ("beta", "alpha")
 
 
-def test_after_a_summary_a_newer_read_in_the_kept_exchange_replaces_the_summarized_one():
-    summarized = (*load("s0", "alpha"), *load("s1", "beta"), *runs(1))
-    tail = (*load("s2", "beta"), *code_run("t0"))
+class SummaryModel:
+    """Answers each summary request with ``reply`` (a turn, or an error to raise)."""
 
-    seen = request_exchange((*summarized, *tail), len(summarized), 5)
+    def __init__(self, reply, delay: float = 0):
+        self.reply, self.delay, self.requests = reply, delay, []
 
-    assert seen == (
-        Message(role=Role.ASSISTANT, tool_calls=(call("s0", SKILL_LOAD, name="alpha"),)),
-        summarized[1],
-        *tail,
+    async def generate(self, request):
+        self.requests.append(request)
+        await asyncio.sleep(self.delay)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+def test_a_long_result_is_summarized_by_the_agents_own_model_and_logged_without_content(caplog):
+    model = SummaryModel(
+        LLMTurn(
+            text="Counted 560 images in /data/px.",
+            finish_reason=FinishReason.END_TURN,
+            usage=TokenUsage(input_tokens=3_100, output_tokens=12),
+        )
     )
+    script = "print(1)\n" * 500
+    result = ToolResult.succeeded("c1", {"exit_code": 0, "stdout": LONG})
 
+    with caplog.at_level(logging.INFO, logger="khai.harness.context.tool_results"):
+        summary = asyncio.run(
+            summarize_result(model, DEFINITION, call("c1", script=script), result, NO_RETRIES)
+        )
 
-def test_every_agent_keeps_five_tool_results_by_default():
-    limits = ExecutionLimits(
-        max_model_turns=1,
-        max_tool_calls=1,
-        max_handoffs=0,
-        max_context_tokens=4096,
-        context_reserve_tokens=64,
-        model_timeout_seconds=5,
-        tool_timeout_seconds=5,
-        invocation_timeout_seconds=30,
+    assert summary == "Counted 560 images in /data/px."
+    (request,) = model.requests
+    assert request.model == DEFINITION.model
+    assert request.messages[0].role is Role.SYSTEM
+    assert request.messages[0].content == RESULT_SUMMARY_INSTRUCTIONS
+    sent = json.loads(request.messages[1].content)
+    assert sent["tool"] == "run_code" and sent["result"] == {"exit_code": 0, "stdout": LONG}
+    assert sent["arguments"]["script"] == (
+        script[:LONG_ARGUMENT_CHARS] + f"[... {len(script) - LONG_ARGUMENT_CHARS} more characters]"
     )
+    fields = logged(caplog, "context.result_summarized").khai_event_fields
+    assert fields["tool"] == "run_code" and fields["result_tokens"] > fields["summary_tokens"]
+    assert fields["input_tokens"] == 3_100 and fields["output_tokens"] == 12
+    assert "560" not in json.dumps(fields) and "xxxx" not in json.dumps(fields)
 
-    assert limits.keep_tool_results == 5
-    assert limits.clear_tool_results_at == 50_000
-    with pytest.raises(ValidationError):
-        replace(limits, clear_tool_results_at=-1)
+
+@pytest.mark.parametrize(
+    "reply, code",
+    [
+        (ProviderError("provider_http_error", "500"), "provider_http_error"),
+        (LLMTurn(text="Counted", finish_reason=FinishReason.MAX_TOKENS), "invalid_result_summary"),
+        (LLMTurn(text=" ", finish_reason=FinishReason.END_TURN), "invalid_result_summary"),
+        (LLMTurn(text="y" * 20_000, finish_reason=FinishReason.END_TURN), "invalid_result_summary"),
+    ],
+)
+def test_a_failed_or_no_shorter_summary_leaves_the_result_whole(caplog, reply, code):
+    result = ToolResult.succeeded("c1", {"stdout": LONG})
+
+    with caplog.at_level(logging.WARNING, logger="khai.harness.context.tool_results"):
+        summary = asyncio.run(
+            summarize_result(SummaryModel(reply), DEFINITION, call("c1"), result, NO_RETRIES)
+        )
+
+    assert summary is None
+    assert logged(caplog, "context.result_summary_failed").khai_event_fields["error_code"] == code
 
 
-def test_parallel_calls_in_one_turn_are_cleared_one_by_one():
-    exchange = (
-        turn(call("a", code=CODE), call("b", code="print(2)")),
-        ok("a"),
-        ok("b"),
-        *runs(1),
+def test_a_summary_call_past_the_agents_model_timeout_leaves_the_result_whole(caplog):
+    definition = replace(DEFINITION, limits=replace(LIMITS, model_timeout_seconds=0.01))
+    model = SummaryModel(LLMTurn(text="late", finish_reason=FinishReason.END_TURN), delay=1)
+    result = ToolResult.succeeded("c1", {"stdout": LONG})
+
+    with caplog.at_level(logging.WARNING, logger="khai.harness.context.tool_results"):
+        summary = asyncio.run(summarize_result(model, definition, call("c1"), result, NO_RETRIES))
+
+    assert summary is None
+    failed = logged(caplog, "context.result_summary_failed")
+    assert failed.khai_event_fields["error_code"] == "result_summary_timeout"
+
+
+class AgentModel:
+    """Asks for ``run_code`` ``calls`` times (step 1, 2, ...), then answers; each summary request
+    gets ``summary``, once ``release`` is set when one is given."""
+
+    def __init__(self, calls: int, release: asyncio.Event | None = None):
+        self.calls, self.summary, self.release = calls, "c1 printed 12,000 x", release
+        self.agent_requests, self.summary_requests, self.cancelled = [], [], False
+
+    async def generate(self, request):
+        if request.messages[0].content == RESULT_SUMMARY_INSTRUCTIONS:
+            self.summary_requests.append(request)
+            try:
+                if self.release is not None:
+                    await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+            return LLMTurn(text=self.summary, finish_reason=FinishReason.END_TURN)
+        self.agent_requests.append(request)
+        if len(self.agent_requests) <= self.calls:
+            number = len(self.agent_requests)
+            return LLMTurn(
+                text="",
+                finish_reason=FinishReason.TOOL_USE,
+                tool_calls=(ToolCall(call_id=f"c{number}", name="run_code", arguments={"step": number}),),
+            )
+        return LLMTurn(text="Done", finish_reason=FinishReason.END_TURN)
+
+
+def run_code_builder(stdout_by_step: dict[int, str]) -> ContextBuilder:
+    async def handler(arguments, context):
+        return {"stdout": stdout_by_step.get(arguments["step"], "short")}
+
+    binding = BoundTool(
+        definition=ToolDefinition(
+            name="run_code",
+            version="1",
+            description="Run code",
+            input_schema={
+                "type": "object",
+                "properties": {"step": {"type": "integer"}},
+                "required": ["step"],
+                "additionalProperties": False,
+            },
+        ),
+        handler=handler,
+        effect=ToolEffect.READ_ONLY,
     )
-
-    seen = clear_old_tool_results(exchange, 2)
-
-    assert outputs(seen) == {"a": STUB, "b": {"stdout": "out b"}, "c0": {"stdout": "out c0"}}
-    assert [tool.arguments["code"] for tool in seen[0].tool_calls] == [
-        f"[cleared: {len(CODE)} characters]",
-        "print(2)",
-    ]
+    return ContextBuilder(ToolDispatcher(ToolRegistry((binding,))), CAPABILITIES)
 
 
-def test_a_turn_with_a_provider_continuation_keeps_its_arguments():
-    model = ModelRef(provider="test", name="model")
-    continuation = ProviderContinuation(model=model, payload={"signed": "x"})
-    exchange = (turn(call("k0", code=CODE), continuation=continuation), ok("k0"), *runs(1))
+def test_the_loop_shows_a_long_result_whole_once_then_carries_its_summary():
+    model = AgentModel(calls=2)
 
-    seen = clear_old_tool_results(exchange, 1)
+    async def scenario():
+        context = ContextInput(definition=DEFINITION, task={"plan_id": "p1"})
+        builder = run_code_builder({1: LONG})
+        return await run_tool_loop(model, builder, context, ToolContext(owner="o", invocation_id="i"))
 
-    assert seen[0] == exchange[0]
-    assert outputs(seen)["k0"] == STUB
+    result = asyncio.run(scenario())
+
+    assert len(model.summary_requests) == 1  # c2's result is short
+    first_read, after = (outputs(request.messages) for request in model.agent_requests[1:])
+    assert first_read == {"c1": {"stdout": LONG}}
+    assert after == {"c1": summary_of("c1 printed 12,000 x"), "c2": {"stdout": "short"}}
+    assert outputs(result.exchange) == {"c1": {"stdout": LONG}, "c2": {"stdout": "short"}}
+    assert result.checkpoint.result_summaries == {"c1": "c1 printed 12,000 x"}
+    assert result.checkpoint.to_state()["result_summaries"] == {"c1": "c1 printed 12,000 x"}
 
 
-def test_unparsed_long_arguments_are_cleared_as_text():
-    broken = ToolCall(
-        call_id="b0",
-        name="run_code",
-        arguments=None,
-        raw_arguments="{" + CODE,
-        parse_error="invalid_arguments_json",
+def test_a_summary_still_running_when_the_run_ends_is_cancelled():
+    async def scenario():
+        model = AgentModel(calls=1, release=asyncio.Event())  # its summary never finishes
+        context = ContextInput(definition=DEFINITION, task={"plan_id": "p1"})
+        builder = run_code_builder({1: LONG})
+        result = await run_tool_loop(model, builder, context, ToolContext(owner="o", invocation_id="i"))
+        await asyncio.sleep(0)  # let the cancelled summary task run its cleanup
+        return model, result
+
+    model, result = asyncio.run(scenario())
+
+    assert result.turn.text == "Done"
+    assert len(model.summary_requests) == 1 and model.cancelled
+    assert result.checkpoint.result_summaries == {}
+
+
+def test_the_builder_sends_summaries_and_leaves_the_stored_exchange_whole():
+    exchange = (turn(call("c0")), ok("c0", stdout=LONG), turn(call("c1")), ok("c1", stdout=LONG))
+    context = ContextInput(
+        definition=DEFINITION, task={"plan_id": "p1"}, exchange=exchange, result_summaries={"c0": "short"}
     )
-    failure = ToolFailure(kind=ToolFailureKind.INVALID_ARGUMENTS, message="invalid_arguments_json")
-    exchange = (turn(broken), Message.from_tool_result(ToolResult.failed("b0", failure)), *runs(1))
-
-    seen = clear_old_tool_results(exchange, 1)
-
-    assert seen[0].tool_calls[0].raw_arguments == f"[cleared: {len(CODE) + 1} characters]"
-
-
-def test_the_builder_sends_the_cleared_view_and_leaves_the_stored_exchange_whole():
-    limits = ExecutionLimits(
-        max_model_turns=10,
-        max_tool_calls=10,
-        max_handoffs=0,
-        max_context_tokens=4096,
-        context_reserve_tokens=64,
-        model_timeout_seconds=5,
-        tool_timeout_seconds=5,
-        invocation_timeout_seconds=30,
-        keep_tool_results=1,
-        clear_tool_results_at=0,
-    )
-    definition = AgentDefinition(
-        ref=AgentRef(name="supervisor", version="1"),
-        instructions="Supervise.",
-        instruction_role=Role.SYSTEM,
-        model=AgentModelConfig(model=ModelRef(provider="test", name="model"), max_output_tokens=256),
-        limits=limits,
-    )
-    exchange = runs(2)
-    context = ContextInput(definition=definition, task={"plan_id": "p1"}, exchange=exchange)
-    builder = ContextBuilder(
-        ToolDispatcher(ToolRegistry()), ModelCapabilities(max_context_tokens=4096, max_output_tokens=256)
-    )
-
-    request = builder.build(context)
+    request = run_code_builder({}).build(context)
 
     assert [message.role for message in request.messages[:2]] == [Role.SYSTEM, Role.USER]
-    assert outputs(request.messages) == {"c0": STUB, "c1": {"stdout": "out c1"}}
+    assert outputs(request.messages) == {"c0": summary_of("short"), "c1": {"stdout": LONG}}
     assert context.exchange == exchange
-    unlimited = replace(definition, limits=replace(limits, keep_tool_results=None))
-    whole = builder.build(replace(context, definition=unlimited))
-    assert outputs(whole.messages) == outputs(exchange)
 
 
-def whole(exchange: tuple[Message, ...]) -> list[str]:
-    """The call ids whose results are whole, oldest first."""
-    return [call_id for call_id, output in outputs(exchange).items() if output != STUB]
-
-
-def test_results_stay_whole_until_the_exchange_passes_the_threshold():
-    exchange = runs(8)
-
-    assert clear_old_tool_results(exchange, 5, clear_at=10**9) is exchange
-
-
-def test_past_the_threshold_every_result_but_the_newest_is_cleared_in_one_go():
-    # a step is about 860 tokens, so the two kept whole and a new one soon pass 3,000 again
-    requests = [clear_old_tool_results(runs(count), 2, clear_at=3000) for count in range(1, 15)]
-
-    clears = []  # the steps whose request cleared: it does not extend the request before it
-    for step, (previous, request) in enumerate(zip(requests, requests[1:]), start=2):
-        if request[: len(previous)] != previous:  # past this prefix the provider's cache is lost
-            clears.append(step)
-            assert len(whole(request)) == 2  # one batch: only the newest two stay whole
-    assert clears, "the threshold was passed"
-    assert all(later - earlier >= 2 for earlier, later in zip(clears, clears[1:]))  # each clears two or more
-    assert len(clears) <= len(requests) // 2
-
-
-def test_the_builder_clears_at_the_agents_threshold_at_most_half_the_input_budget():
-    limits = ExecutionLimits(
-        max_model_turns=10,
-        max_tool_calls=10,
-        max_handoffs=0,
-        max_context_tokens=4096,  # less 256 output and 64 reserved: half the input budget is 1888
-        context_reserve_tokens=64,
-        model_timeout_seconds=5,
-        tool_timeout_seconds=5,
-        invocation_timeout_seconds=30,
-        keep_tool_results=1,
-    )
-    definition = AgentDefinition(
-        ref=AgentRef(name="supervisor", version="1"),
-        instructions="Supervise.",
-        instruction_role=Role.SYSTEM,
-        model=AgentModelConfig(model=ModelRef(provider="test", name="model"), max_output_tokens=256),
-        limits=limits,
-    )
-    builder = ContextBuilder(
-        ToolDispatcher(ToolRegistry()), ModelCapabilities(max_context_tokens=4096, max_output_tokens=256)
-    )
-
-    def sent(count: int) -> dict[str, object]:
-        context = ContextInput(definition=definition, task={}, exchange=runs(count))
-        return outputs(builder.build(context).messages)
-
-    assert STUB not in sent(2).values()  # about 1,600 tokens: under the 50,000 default, capped at 1,888
-    assert sent(3) == {"c0": STUB, "c1": STUB, "c2": {"stdout": "out c2"}}
+def test_every_agent_summarizes_results_over_2000_tokens_by_default():
+    assert LIMITS.long_tool_result_tokens == 2_000
+    assert replace(LIMITS, long_tool_result_tokens=None).long_tool_result_tokens is None
+    with pytest.raises(ValidationError):
+        replace(LIMITS, long_tool_result_tokens=0)

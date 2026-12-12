@@ -1,9 +1,9 @@
-# Skills and the tool-result window
+# Skills and long tool results
 
 An agent's context starts small and stays small: each run's first request is its instructions
 (ending with the Skills index), then its task. Procedures it needs only sometimes are skills it
-loads with a tool, and once its exchange grows past a size its older tool results are cleared, in
-one go.
+loads with a tool and keeps until compaction, which brings back those it still needs. A long tool
+result is replaced by its summary once the agent has read it.
 
 ## Skills
 
@@ -46,62 +46,69 @@ every wake-up and names three skills (`SKILLS`):
 With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
 `exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
 standard library, bash tools, no network, the datasets read-only, a working folder kept between scripts),
-its limits and how to work in it. The tool-result window counts their results like any other, and
-clears the long scripts of the calls whose results it cleared.
+its limits and how to work in it. A long script result is summarized like any other long result
+(below), so the skill tells the agent to keep long output in a file and print only what it needs.
 
-## The tool-result window
+## Long tool results and skills in a run's context
 
-`context/tool_results.py`. Two `ExecutionLimits` set it, the same for every agent by default:
-`clear_tool_results_at` (50,000 tokens; the builder uses at most half the agent's input budget) and
-`keep_tool_results` (5; None keeps every result).
+`context/tool_results.py`. Every request carries the run's tool exchange so far, with two rules
+that keep it small without losing what the agent still needs; nothing is cleared by count or by
+the exchange's size any more.
 
-A run's tool results stay whole until its exchange passes `clear_tool_results_at`. Then every
-result but the newest `keep_tool_results` is cleared, all at once, and the next clear also waits
-for at least `keep_tool_results` new results. So each clear removes at least five results, and the
-requests between two clears share their prefix, which the provider's prompt cache serves. Clearing
-one result per call instead, as the window first did, broke that prefix on every call: in the
-end-to-end run of 2026-12-12 a plan supervisor turn's cached input fell from 18,930 to 9,418
-tokens on the two calls after its oldest results were cleared, while the turn's whole exchange
-was under 31,000 tokens.
+**A long tool result is summarized once the agent has read it.** One `ExecutionLimits` sets the
+size, the same for every agent by default: `long_tool_result_tokens` (2,000 tokens, a rough count:
+a quarter of the result's JSON characters; None keeps every result whole).
 
-`request_exchange(exchange, summarized, keep, clear_at)`, applied by `ContextBuilder` to every
-request, gives the run's exchange as the request carries it (`clear_old_tool_results`). The size is
-a rough count of the exchange alone (a quarter of each message's JSON characters), without the
-instructions and the task. The clears are replayed from the start of the stored exchange on every
-request, so the same exchange always gives the same clears and nothing is kept between requests.
-`clear_at=0` clears at every request: only the newest `keep` results stay whole.
+- A successful result over that size, other than a `skill_load` result, is summarized by the
+  agent's own model (`summarize_result`): the tool loop starts the summary as the result arrives,
+  so it runs while the model's next call reads the result whole. Every request after that one
+  carries `{"summary": ..., "note": ...}` in the result's place, with the same call id. The note
+  says the summary was made after the agent read the result, and to call the tool again for more,
+  unless the call changes something.
+- The summarizer is told to keep every identifier, path, number, status, error and warning as
+  written and to drop repetition and boilerplate, in at most 300 words. It sees the tool's name,
+  its arguments (strings over 1,000 characters cut) and the result.
+- A shorter result, a failure and a skill read stay whole. Either way, a result stays as the agent
+  last saw it until compaction summarizes that part of the exchange.
+- Each summary is made once and kept with the run (`ContextInput.result_summaries`, by call id, and
+  the checkpoint's `result_summaries`). It replaces a result near the end of the request, so the
+  requests before and after share their prefix, which the provider's prompt cache serves.
+- A summary call that fails, times out (the agent's `model_timeout_seconds`), stops early or is no
+  shorter than the result leaves the result whole. A summary still running when the run ends is
+  cancelled. `context.result_summarized` logs each summary's sizes and token counts, and
+  `context.result_summary_failed` its error code; never the result or the summary.
 
-- An older result is replaced by a stub with the same call id, so every call keeps its result. A
-  success becomes `{"cleared": "Cleared to save context. Call the tool again if you need this
-  result."}`; a failure keeps its kind, message and retryability and loses its details.
-- The call of a cleared result loses its string arguments longer than 1,000 characters (generated
-  code, scripts, file contents), each replaced by `[cleared: N characters]`; shorter arguments
-  stay, so the agent still sees what it did. An assistant message with a provider continuation
-  keeps its arguments.
-- `skill_load` results are not counted. Only the newest successful load of each skill file stays
-  whole (an older copy is cleared), so every skill the run loaded stays in its context.
-- Once compaction (`context-compaction.md`) has summarized the run's earlier exchange, only the two
-  newest skill reads stay whole (`KEEP_SKILL_READS`). One that was summarized comes back right
-  after the summary, as an assistant message holding just its `skill_load` call, followed by its
-  result; the older ones are left to the summary, or cleared when they are after it.
+**A skill stays whole until compaction; then the skills the summary names come back.**
+
+- A skill the run loaded stays whole in every request. Of two successful reads of the same skill
+  file, the older carries a short stub instead.
+- When compaction (`context-compaction.md`) summarizes the part of the exchange that loaded skills,
+  the summarizer is given the names of those skills (and of those an earlier summary kept) as
+  `loaded_skills`, and ends the summary with a `Skills still needed:` section: one line per skill
+  the agent still needs for its open work, with the reason. Code keeps only the names it was
+  given (`needed_skills`); a summary without the section keeps all of them, so a summarizer that
+  ignored the request drops no procedure. The names are stored with the summary (`skills`).
+- In every later request, the reads of those skills come right after the summary, exactly as the
+  agent read them (the newest read of each skill file, as an assistant message holding just its
+  `skill_load` call, followed by its result), unless the agent read the file again after the
+  summary. The others are left to the summary; the agent loads one again if it needs it.
 
 Only the request changes. The run's stored exchange (checkpoints, the invocation record,
-compaction's source) keeps every result whole. Compaction measures the cleared request, so it
-runs less often.
+compaction's source) keeps every result whole. Compaction measures the request as sent and gives
+the summarizer each long result as the summary the agent read.
 
 Limitations:
 
-- A clear changes an earlier part of the request, so the provider's prompt cache misses from the
-  oldest newly cleared result onwards, once per clear. `llm.call` logs `cached_input_tokens` so
-  the cost can be measured.
-- The size is an estimate, not the provider's count, and it leaves out the instructions and the
-  task (about 9,000 tokens for the plan supervisor). Until the exchange passes the threshold every
-  result is resent whole; a run whose newest results alone pass it clears every
-  `keep_tool_results` results.
-- A cleared result is gone from the model's view. The agent calls the tool again, or relies on its
-  task (the plan supervisor's task carries its earlier reports).
-- A tool should still bound its own output: `max_output_bytes` (64 KiB by default) applies to each
-  of the results kept whole.
+- Each long result costs one more model call, on the same endpoint as the agent's own calls and at
+  the same time as the next one, so a rate-limited endpoint may retry either.
+- A summary drops detail. The agent calls a read-only tool again, or keeps long script output in a
+  file it can read with another script.
+- The size is an estimate, not the provider's count. Short results are never summarized, so a long
+  run still grows until compaction, which is off unless `KHAI_CONTEXT_COMPACTION` is set.
+- Which skills are still needed is the summarizer's judgment, from the summary's source; a skill it
+  drops is one `skill_load` call away.
+- A tool should still bound its own output: `max_output_bytes` (64 KiB by default) applies to
+  every result the agent reads whole.
 
 Validation: `python -m pytest tests/harness/unit/test_skills.py tests/harness/unit/test_tool_results.py`
 and `tests/apps/test_plan_wiring.py`, which checks the supervisor's request through the factory.
