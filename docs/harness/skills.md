@@ -62,7 +62,9 @@ size, the same for every agent by default: `long_tool_result_tokens` (2,000 toke
 a quarter of the result's JSON characters; None keeps every result whole).
 
 - A successful result over that size, other than a `skill_load` result, is summarized by the
-  agent's own model (`summarize_result`): the tool loop starts the summary as the result arrives,
+  agent's own model with its thinking off (`summarize_result`; `AgentModelConfig.thinking` False,
+  sent as `chat_template_kwargs.enable_thinking` on both APIs: with thinking on, Qwen3 on vLLM took
+  minutes per summary): the tool loop starts the summary as the result arrives,
   so it runs while the model's next call reads the result whole. Every request after that one
   carries `{"summary": ..., "note": ...}` in the result's place, with the same call id. The note
   says the summary was made after the agent read the result, and to call the tool again for more,
@@ -78,7 +80,9 @@ a quarter of the result's JSON characters; None keeps every result whole).
 - A summary call that fails, times out (the agent's `model_timeout_seconds`), stops early or is no
   shorter than the result leaves the result whole. A summary still running when the run ends is
   cancelled. `context.result_summarized` logs each summary's sizes and token counts, and
-  `context.result_summary_failed` its error code; never the result or the summary.
+  `context.result_summary_failed` its error code and reason, and for a reply it rejected how the
+  reply ended (finish reason, the provider's own reason, tool calls, text length, output tokens);
+  never the result or the summary.
 
 **A skill stays whole until compaction; then the skills the summary names come back.**
 

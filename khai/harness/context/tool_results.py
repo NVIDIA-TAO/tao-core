@@ -25,6 +25,7 @@ import logging
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from khai.core.contracts.llm import FinishReason, LLMRequest, LLMTurn, Message, Role
@@ -111,15 +112,17 @@ async def summarize_result(
     llm: LLMPort, definition: AgentDefinition, call: ToolCall, result: ToolResult, retries: RetryPolicy
 ) -> str | None:
     """A summary of ``result``, the result of ``call``, for the agent of ``definition``: made by
-    its own model, each attempt within its ``model_timeout_seconds``, a rate-limited one retried as
-    ``retries`` says. None when the call fails or its summary is no shorter than the result, which
-    then stays whole. Logged as ``context.result_summarized``, with the sizes and the call's
-    tokens, or ``context.result_summary_failed``; never the result or the summary."""
+    its own model with its thinking off (a summary needs no reasoning, and a thinking model spends
+    minutes on it), each attempt within its ``model_timeout_seconds``, a rate-limited one retried
+    as ``retries`` says. None when the call fails or its summary is no shorter than the result,
+    which then stays whole. Logged as ``context.result_summarized``, with the sizes and the call's
+    tokens, or ``context.result_summary_failed``, with why and, for a reply that was rejected, how
+    it ended; never the result or the summary."""
     timeout = definition.limits.model_timeout_seconds
     arguments = _shorten(call.raw_arguments if call.arguments is None else call.arguments)
     request = LLMRequest(
         request_id=uuid.uuid4().hex,
-        model=definition.model,
+        model=replace(definition.model, thinking=False),
         messages=(
             Message(role=definition.instruction_role, content=RESULT_SUMMARY_INSTRUCTIONS),
             Message(
@@ -144,6 +147,7 @@ async def summarize_result(
     model = definition.model.model.name
     size = tokens(Message.from_tool_result(result))
     started = time.monotonic()
+    turn: LLMTurn | None = None
     try:
         turn = await with_retries(
             attempt, retries, on_retry=notice_logger(_LOGGER, model=model, purpose="result_summary")
@@ -164,6 +168,18 @@ async def summarize_result(
             result_tokens=size,
             duration_ms=elapsed_ms(started),
             error_code=error.info.code,
+            reason=error.info.message,
+            **(
+                {}
+                if turn is None
+                else {
+                    "finish_reason": turn.finish_reason.value,
+                    "provider_finish_reason": turn.provider_finish_reason,
+                    "tool_calls": len(turn.tool_calls),
+                    "text_chars": len(turn.text),
+                    "output_tokens": turn.usage.output_tokens,
+                }
+            ),
         )
         return None
     log_event(

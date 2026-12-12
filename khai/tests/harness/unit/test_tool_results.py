@@ -215,7 +215,7 @@ def test_a_long_result_is_summarized_by_the_agents_own_model_and_logged_without_
 
     assert summary == "Counted 560 images in /data/px."
     (request,) = model.requests
-    assert request.model == DEFINITION.model
+    assert request.model == replace(DEFINITION.model, thinking=False)  # a summary needs no reasoning
     assert request.messages[0].role is Role.SYSTEM
     assert request.messages[0].content == RESULT_SUMMARY_INSTRUCTIONS
     sent = json.loads(request.messages[1].content)
@@ -230,15 +230,27 @@ def test_a_long_result_is_summarized_by_the_agents_own_model_and_logged_without_
 
 
 @pytest.mark.parametrize(
-    "reply, code",
+    "reply, code, ended",
     [
-        (ProviderError("provider_http_error", "500"), "provider_http_error"),
-        (LLMTurn(text="Counted", finish_reason=FinishReason.MAX_TOKENS), "invalid_result_summary"),
-        (LLMTurn(text=" ", finish_reason=FinishReason.END_TURN), "invalid_result_summary"),
-        (LLMTurn(text="y" * 20_000, finish_reason=FinishReason.END_TURN), "invalid_result_summary"),
+        (ProviderError("provider_http_error", "500"), "provider_http_error", None),
+        (
+            LLMTurn(text="Counted", finish_reason=FinishReason.MAX_TOKENS, provider_finish_reason="length"),
+            "invalid_result_summary",
+            {"finish_reason": "max_tokens", "provider_finish_reason": "length", "text_chars": 7},
+        ),
+        (
+            LLMTurn(text=" ", finish_reason=FinishReason.END_TURN),
+            "invalid_result_summary",
+            {"finish_reason": "end_turn", "tool_calls": 0, "text_chars": 1},
+        ),
+        (
+            LLMTurn(text="y" * 20_000, finish_reason=FinishReason.END_TURN),
+            "invalid_result_summary",
+            {"finish_reason": "end_turn", "text_chars": 20_000},
+        ),
     ],
 )
-def test_a_failed_or_no_shorter_summary_leaves_the_result_whole(caplog, reply, code):
+def test_a_failed_or_no_shorter_summary_leaves_the_result_whole_and_logs_why(caplog, reply, code, ended):
     result = ToolResult.succeeded("c1", {"stdout": LONG})
 
     with caplog.at_level(logging.WARNING, logger="khai.harness.context.tool_results"):
@@ -247,7 +259,13 @@ def test_a_failed_or_no_shorter_summary_leaves_the_result_whole(caplog, reply, c
         )
 
     assert summary is None
-    assert logged(caplog, "context.result_summary_failed").khai_event_fields["error_code"] == code
+    fields = logged(caplog, "context.result_summary_failed").khai_event_fields
+    assert fields["error_code"] == code and fields["reason"]
+    if ended is None:  # no reply came back: nothing to say about how it ended
+        assert "finish_reason" not in fields
+    else:
+        assert ended.items() <= fields.items()
+        assert "yyyy" not in json.dumps(fields)
 
 
 def test_a_summary_call_past_the_agents_model_timeout_leaves_the_result_whole(caplog):
