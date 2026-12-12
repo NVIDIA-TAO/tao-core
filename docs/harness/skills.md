@@ -42,7 +42,7 @@ every wake-up and names three skills (`SKILLS`):
 | `next-teacher` | its decision is the next teacher: `catalog`, `model`, `revision_validate`, `propose` |
 | `run-report` | the plan ends: the final report Intake gives the user |
 
-With a code sandbox (`tools/sandbox.py`), the plan supervisor and the CV agent also get
+With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
 `exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
 standard library, bash tools, no network, the datasets read-only, `/sandbox` kept between scripts),
 its limits and how to work in it. The tool-result window counts their results like any other, and

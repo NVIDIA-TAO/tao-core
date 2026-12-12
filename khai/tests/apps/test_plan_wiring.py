@@ -120,7 +120,7 @@ def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path,
     assert chat_only.supervisor is None and chat_only.gear is None
 
 
-def test_with_a_sandbox_the_cv_agent_and_the_plan_supervisor_can_run_scripts(tmp_path, monkeypatch):
+def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scripts(tmp_path, monkeypatch):
     built = {}  # each agent's definition, as the factory builds it
 
     def record(cls):
@@ -144,12 +144,12 @@ def test_with_a_sandbox_the_cv_agent_and_the_plan_supervisor_can_run_scripts(tmp
     def tools(agent):
         return {ref.name for ref in built[agent].allowed_tools}
 
-    _build_agents(settings, RetrievalPorts())
-    assert not {"exec_bash", "exec_python"} & (tools(CV_AGENT) | tools(PLAN_SUPERVISOR))
+    built[settings.gateway] = _build_agents(settings, RetrievalPorts()).intake.definition
+    assert not {"exec_bash", "exec_python"} & (tools(CV_AGENT) | tools(PLAN_SUPERVISOR) | tools(settings.gateway))
     assert "`run-code`" not in built[CV_AGENT].instructions + built[PLAN_SUPERVISOR].instructions
 
-    _build_agents(replace(settings, sandbox=SimpleNamespace()), RetrievalPorts())
-    for agent in (CV_AGENT, PLAN_SUPERVISOR):
+    built[settings.gateway] = _build_agents(replace(settings, sandbox=SimpleNamespace()), RetrievalPorts()).intake.definition
+    for agent in (settings.gateway, CV_AGENT, PLAN_SUPERVISOR):
         assert {"exec_bash", "exec_python", "skill_load"} <= tools(agent)
         assert "- `run-code`:" in built[agent].instructions
     assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)

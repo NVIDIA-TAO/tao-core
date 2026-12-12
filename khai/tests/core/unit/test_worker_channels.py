@@ -123,6 +123,11 @@ def test_a_malformed_gpu_is_refused(gpu):
         ("Orin (nvgpu)", "Orin", True),
         ("NVIDIA RTX 6000 Ada Generation", "RTX 6000", True),
         ("NVIDIA RTX A6000", "RTX 6000", False),
+        ("NVIDIA RTX PRO 4500 Blackwell Server Edition", "RTX PRO4500", True),  # words written together
+        ("NVIDIA RTX PRO 4500 Blackwell Server Edition", "RTXPRO4500", True),
+        ("NVIDIA RTX PRO 4500 Blackwell Server Edition", "PRO4500 RTX", False),
+        ("NVIDIA L40S", "L40", False),
+        ("NVIDIA L40 S", "L40S", True),
         ("NVIDIA A100 80GB PCIe", " - ", False),  # no word asks for nothing
     ],
 )

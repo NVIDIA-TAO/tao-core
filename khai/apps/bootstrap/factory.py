@@ -28,7 +28,7 @@ from khai.harness.agents.cv_agent import (
     cv_agent_binding,
     cv_agent_definition,
 )
-from khai.harness.agents.definitions import AgentCatalog, ExecutionLimits
+from khai.harness.agents.definitions import AgentCatalog, AgentDefinition, ExecutionLimits
 from khai.harness.agents.feedback_agent import (
     FEEDBACK_AGENT,
     feedback_agent_binding,
@@ -654,27 +654,26 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     cv_definition = cv_agent_definition(
         agent_model, internal, agent_knowledge_policy(settings.rag, settings.knowledge, "intent")
     )
-    if settings.sandbox is not None:  # the CV agent and the plan supervisor may run scripts
+    gateway_definition = intake_definition(
+        settings.gateway,
+        agent_model,
+        cv.limits(*context, gateway=True),
+        llm.history_messages,
+        cv,
+        agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
+        effort=llm.effort,
+    )
+    if settings.sandbox is not None:  # Intake, the CV agent and the plan supervisor may run scripts
         for binding in sandbox_bindings(settings.sandbox):
             registry.register(binding)
-        cv_definition = skills.add_to(
-            replace(cv_definition, allowed_tools=(*cv_definition.allowed_tools, *SANDBOX_TOOL_REFS)),
-            (SANDBOX_SKILL,),
-        )
+
+        def with_scripts(definition: AgentDefinition) -> AgentDefinition:
+            tools = (*definition.allowed_tools, *SANDBOX_TOOL_REFS)
+            return skills.add_to(replace(definition, allowed_tools=tools), (SANDBOX_SKILL,))
+
+        cv_definition, gateway_definition = with_scripts(cv_definition), with_scripts(gateway_definition)
     definitions = AgentCatalog(
-        definitions=(
-            cv_definition,
-            feedback_agent_definition(agent_model, internal),
-            intake_definition(
-                settings.gateway,
-                agent_model,
-                cv.limits(*context, gateway=True),
-                llm.history_messages,
-                cv,
-                agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
-                effort=llm.effort,
-            ),
-        )
+        definitions=(cv_definition, feedback_agent_definition(agent_model, internal), gateway_definition)
     )
     if policy is not None:
         definitions = AgentCatalog(
