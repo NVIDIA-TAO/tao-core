@@ -3,13 +3,17 @@
 
 """Workflow segments: a segment the plan supervisor writes is checked against the plan, compiled to the
 runner's graph and run straight through; references to earlier segments are fixed from their saved
-results; the sealed benchmark, the plan's bounds and its op allowlist are refused in code."""
+results; the sealed benchmark, the plan's bounds and its op allowlist are refused in code. Each segment of
+a plan runs as one session on the worker (``segment_session.py``)."""
 
 import json
+import time
+from types import SimpleNamespace
 
 import pytest
 from harness_cv_support import deft_runner
 
+from khai.core.cv.container import JobState
 from khai.core.cv.defaults import load as load_defaults
 from khai.core.cv.schema import ComponentDescriptor, ComponentSchemas, kind_schemas
 from khai.core.cv.vocab import (
@@ -19,11 +23,16 @@ from khai.core.cv.vocab import (
     RunState,
     StepState,
 )
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.gear_session import SessionState
+from khai.harness.cv.runner import default_models
 from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA
 from khai.harness.cv.runner.engine.components import ComponentRegistry
+from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checkpoints import register_checkpoint_selector
 from khai.harness.cv.runner.gears.data_gear.selections import AccumulatedSelection
 from khai.harness.cv.runner.mining import mining_configuration
+from khai.harness.cv.segment_session import SegmentSessions, segment_job_id
 from khai.harness.cv.segments import (
     Done,
     Envelope,
@@ -364,3 +373,173 @@ def test_a_failed_step_is_reported_with_its_error(plan):
     digest = summary(segment, state, runner.result(run_id))
     assert digest.splitlines()[0].startswith("segment_failed broken · 0 of 1 steps succeeded")
     assert "eval     evaluate   failed: KeyError: 'samples'" in digest
+
+
+# --- segment sessions: each segment of a plan run on the worker as one session
+
+
+SIGLIP = default_models().get("siglip2-pas")
+PROFILE = SIGLIP.task_profile
+# The fake model's operations with the catalog model's metrics, so the plan's KPI resolves as in production.
+BINDING = SimpleNamespace(
+    model=MODEL,
+    profile=PROFILE,
+    spec=SimpleNamespace(
+        analyzer=ANALYZER, supports_epochs=True, metrics=SIGLIP.metrics, metric=SIGLIP.metric
+    ),
+)
+PLAN, REVISION = "plan-a", 1
+WAIT_SECONDS = 10.0
+
+
+class Site:
+    """The plan's worker: its preflight check passes and its containers open; it records what it was asked."""
+
+    def __init__(self, root, runner):
+        self.root, self.context, self.model_store, self.compute = root, CvContext(None), None, None
+        self.providers = SimpleNamespace(runs=runner.runs, artifacts=runner.artifacts, work=runner.workspace)
+        self.checked, self.released = [], []
+
+    def preflight(self, plan_id, project_id):
+        self.checked.append(plan_id)
+        return {"worker_id": "gpu-0", "sharing": "mounts"}
+
+    def open(self, plan_id, project_id):
+        return self
+
+    def release(self, plan_id, session_state):
+        self.released.append(session_state)
+
+
+class Segments(SegmentSessions):
+    """Segment sessions on the test's runner and fake model; the fixture's roles are what staging returns."""
+
+    def __init__(self, site, runner, roles):
+        super().__init__(site)
+        self.runner, self.roles, self.staging = runner, roles, 0
+
+    def _runner(self, job, spec=None):
+        return BoundRunner(self.runner, BINDING), self._site.providers
+
+    def staged(self, job, bound, providers, control):
+        self.staging += 1
+        return None, self.roles, {}, {}
+
+
+@pytest.fixture
+def sessions(plan, tmp_path):
+    runner, envelope, calls = plan
+    site = Site(tmp_path / "gears", runner)
+    return Segments(site, runner, envelope.roles), site, envelope, calls
+
+
+def request(envelope, segment, after=(), **changes):
+    """The CV service's request for one segment of the plan."""
+    data = {role: {"uri": f"/data/{role}"} for role in ("proxy", "mining_pool", "benchmark")}
+    return {
+        "plan_id": PLAN,
+        "revision": REVISION,
+        "segment": segment,
+        "after": list(after),
+        "binding": MODEL,
+        "checkpoint": envelope.start,
+        "config": {},
+        "data": data,
+        "kpi": {"objectives": [{"task": PROFILE, "metric": "retrieval_map", "target": 0.95}]},
+        "methods": {},
+        "budget": {},
+        "ops": ["evaluate", "analyze", "mine", "train", "keep_best"],
+        "rounds": 5,
+        **changes,
+    }
+
+
+def ended(segments, segment, request_):
+    """Submit one segment and wait for its session to end; its status."""
+    job_id = segment_job_id(PLAN, REVISION, segment)
+    segments.submit(job_id, request_)
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not (status := segments.status(job_id)).state.terminal:
+        assert time.monotonic() < deadline, "the segment's session did not end"
+        time.sleep(0.01)
+    return status
+
+
+def test_segments_run_one_after_another_on_the_plans_open_containers(sessions):
+    segments, site, envelope, calls = sessions
+    status = ended(segments, "baseline", request(envelope, BASELINE))
+    assert status.state is JobState.SUCCEEDED
+    digest = segments.result(segment_job_id(PLAN, REVISION, "baseline"))["summary"]
+    assert digest.splitlines()[0].startswith("segment_ended baseline · 1 of 1 steps succeeded")
+
+    status = ended(segments, "round-1", request(envelope, round_segment(1), after=["baseline"]))
+    assert status.state is JobState.SUCCEEDED
+    job_id = segment_job_id(PLAN, REVISION, "round-1")
+    assert segments.digest(job_id) == segments.result(job_id)["summary"]
+    assert "3 rows mined" in segments.digest(job_id) and "kept the candidate" in segments.digest(job_id)
+    # round 1 analysed the baseline's kept evaluation, and trained from the start weights
+    assert [operation for operation, _ in calls] == ["evaluate", "analyze", "mine", "train", "evaluate"]
+    trains = [request for operation, request in calls if operation == "train"]
+    assert trains[0]["checkpoint"] == envelope.start
+    # the data was staged once for the plan; the worker was checked before each segment and its
+    # containers stay open until the plan closes them
+    assert segments.staging == 1
+    assert (site.checked, site.released) == ([PLAN, PLAN], [])
+    segments.close(job_id)
+    assert site.released == [SessionState.SUCCEEDED]
+
+
+def test_a_refused_segment_fails_with_every_reason_and_runs_nothing(sessions):
+    segments, site, envelope, calls = sessions
+    segment = {
+        "segment": "peek",
+        "steps": [
+            {"id": "eval", "op": "evaluate", "in": {"checkpoint": "@start", "dataset": "role:benchmark"}},
+            {"id": "best", "builtin": "keep_best", "in": {"candidate": "@nowhere"}},
+        ],
+    }
+    status = ended(segments, "peek", request(envelope, segment))
+    assert (status.state, status.error_code) == (JobState.FAILED, "segment_refused")
+    assert "benchmark" in status.error and "@nowhere" in status.error
+    assert calls == [] and site.released == [SessionState.FAILED]
+    digest = segments.digest(segment_job_id(PLAN, REVISION, "peek"))
+    assert digest.startswith("segment_failed peek · no step ran · segment_refused: Segment refused:")
+
+
+def test_a_failed_step_ends_the_segment_with_its_error_and_stops_the_containers(sessions):
+    segments, site, envelope, _ = sessions
+    broken = segments.runner.artifacts.put_json({"no": "samples"})
+    status = ended(segments, "baseline", request(envelope, BASELINE, checkpoint=broken))
+    assert status.state is JobState.FAILED
+    digest = segments.digest(segment_job_id(PLAN, REVISION, "baseline"))
+    assert digest.splitlines()[0].startswith("segment_failed baseline · 0 of 1 steps succeeded")
+    assert "eval     evaluate   failed: KeyError: 'samples'" in digest
+    assert site.released == [SessionState.FAILED]
+
+
+def test_a_steps_method_is_over_the_plans_and_an_unknown_earlier_segment_is_refused(sessions):
+    segments, _, envelope, _ = sessions
+    plan_methods = {"gap_analysis": {"name": "astra_attribute", "params": {"verify": False, "max_calls": 50}}}
+    ended(segments, "baseline", request(envelope, BASELINE, methods=plan_methods))
+    segment = {
+        "segment": "gap-only",
+        "steps": [
+            {
+                "id": "gap",
+                "op": "analyze",
+                "method": "astra_attribute",
+                "params": {"max_calls": 20},
+                "in": {"evaluation": "@best.eval"},
+            }
+        ],
+    }
+    status = ended(segments, "gap-only", request(envelope, segment, after=["baseline"], methods=plan_methods))
+    assert status.state is JobState.SUCCEEDED
+    record = segments._load(segment_job_id(PLAN, REVISION, "gap-only"))
+    params = record["spec"]["methods"]["gap_analysis"]["params"]
+    assert (params["verify"], params["max_calls"]) == (False, 20)  # the plan's, the step's over them
+    assert params["base_url"]  # Astra's endpoint pinned for the worker
+
+    status = ended(segments, "orphan", request(envelope, {**segment, "segment": "orphan"}, after=["round-9"]))
+    assert (status.state, status.error_code) == (JobState.FAILED, "invalid_arguments")
+    assert "no earlier segment round-9" in status.error

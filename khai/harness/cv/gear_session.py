@@ -11,7 +11,8 @@ with ``worker_preflight_failed``, which fails the plan), opens the containers of
 Project on the worker (``GearSite.open``), checks from inside them the VLM endpoint the gear names (the
 Data Gear's gap analysis: ``GearSite.check_vlm``, failing the same way), prepares the model files,
 builds the revision's run spec
-(the gear's ``spec``: staging its data first) and runs it (``runner.run_spec.run_revision``), its Jobs
+(the gear's ``spec``: staging its data first) and runs it (``run_id``: by default the revision's run of
+its workflow, ``runner.run_spec.revision_run_id``), its Jobs
 on the session's ``GearSite`` through ComputeController: on the folders the worker shares with the
 gateway, or through S3 when it shares none. A session the failed check ended resumes when its plan
 is resumed (``submit`` again).
@@ -85,7 +86,15 @@ from khai.core.cv.container import (
 )
 from khai.core.cv.defaults import with_methods
 from khai.core.cv.validation import atomic_json, file_sha256
-from khai.core.cv.vocab import ErrorCode, Operation, RunState, StepState, StopCause, operation_component
+from khai.core.cv.vocab import (
+    ErrorCode,
+    Method,
+    Operation,
+    RunState,
+    StepState,
+    StopCause,
+    operation_component,
+)
 from khai.core.errors import (
     CapabilityError,
     ConflictError,
@@ -96,7 +105,7 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.telemetry import TelemetryRecorder
-from khai.harness.cv.context import CvContext
+from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
 from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.gear_models import prepare_models
 from khai.harness.cv.registries.models import BindingRequest
@@ -119,7 +128,7 @@ from khai.harness.cv.runner.operations import (
     loggable,
     masked_tail,
 )
-from khai.harness.cv.runner.run_spec import WorkflowSources, revision_run_id, run_key, run_revision
+from khai.harness.cv.runner.run_spec import WorkflowSources, revision_run_id, run_key
 from khai.harness.cv.runner.staging import StagingContext, check_datasets, pin_gpus, stage_datasets
 from khai.harness.cv.runner.workflows import round_of
 from khai.harness.cv.runner.workspace import WorkspaceProviders
@@ -2137,7 +2146,16 @@ class GearSessions:
         if record.get("run_id"):
             return runs.get(record["run_id"])
         spec = record.get("spec")
-        return runs.find(run_key(spec)) if spec is not None else None
+        return runs.find(self.run_key(spec)) if spec is not None else None
+
+    def run_key(self, spec: Mapping[str, Any]) -> str:
+        """The idempotency key of the session's one run: its revision's (``runner.run_spec.run_key``)."""
+        return run_key(spec)
+
+    def run_id(self, job: Mapping[str, Any], bound: BoundRunner, spec: Mapping[str, Any]) -> str:
+        """The id of the session's one run, created when it does not exist: the revision's run of the
+        spec's workflow (``runner.run_spec.revision_run_id``)."""
+        return revision_run_id(bound, spec, self.workflow_sources(job))
 
     def result(self, job_id: str) -> Mapping[str, Any]:
         record = self._load(job_id)
@@ -2420,23 +2438,23 @@ class GearSessions:
     def _run_recovering(
         self, job_id: str, bound: BoundRunner, spec: Mapping[str, Any], retry_code: str | None = None
     ) -> dict[str, Any]:
-        """``run_revision``, continuing a run that its host or its worker interrupted by itself: a step the
+        """The session's run (``run_id``) advanced, continuing a run that its host or its worker interrupted by itself: a step the
         gateway stopped while it ran (``UNCERTAIN``) re-attaches its Job in the same attempt; a step
         whose Job was lost with its worker (``RETRYABLE_JOB_CODES``) runs as a new attempt, at most
         ``MAX_STEP_RECOVERIES`` attempts; with ``retry_code`` (its plan was resumed after a step failed
         with that code: ``_resume``), that step runs as a new attempt, once. Any other failure stays the
         run's (re-raised)."""
-        sources = self.workflow_sources(self._load(job_id)["job"])
+        job = self._load(job_id)["job"]
         for _ in range(MAX_RUN_RECOVERIES):
             try:
-                return run_revision(bound, spec, sources)
+                return bound.runner.resume(self.run_id(job, bound, spec))
             except (RecoveryRequired, KhaiError):
-                run_id = revision_run_id(bound, spec, sources)
+                run_id = self.run_id(job, bound, spec)
                 recovered = self._recover(job_id, bound.runner, run_id, retry_code)
                 retry_code = None  # a step that fails so again fails the session again
                 if not recovered:
                     raise
-        return run_revision(bound, spec, sources)
+        return bound.runner.resume(self.run_id(job, bound, spec))
 
     def _recover(self, job_id: str, runner: Runner, run_id: str, retry_code: str | None = None) -> bool:
         """Re-arm the interrupted steps of a run that needs recovery (see ``_run_recovering``), and the
@@ -2599,6 +2617,33 @@ class GearSessions:
                 yield False
                 return
             yield True
+
+
+def pin_vlm(context: CvContext, methods: dict[str, Any]) -> Mapping[str, Any]:
+    """Astra's VLM endpoint (the gateway's, else the CV defaults'), pinned into ``methods`` (changed in
+    place) when their gap analysis runs Astra: the worker's route and its credential reference then stay
+    the same across gateway restarts."""
+    gap = with_methods(context.defaults, methods)["methods"]["gap_analysis"]
+    astra = context.vlm_endpoint or gap[Method.ASTRA_ATTRIBUTE]
+    if gap["default"] == Method.ASTRA_ATTRIBUTE:
+        params = methods.get("gap_analysis", {}).get("params", {})
+        methods["gap_analysis"] = {
+            "name": Method.ASTRA_ATTRIBUTE.value,
+            "params": {**params, **{key: astra[key] for key in ENDPOINT_PARAMS}},
+        }
+    return astra
+
+
+def astra_endpoint(defaults: Mapping[str, Any], methods: Mapping[str, Any]) -> Mapping[str, str] | None:
+    """The VLM endpoint a session checks from inside its containers (``GearSite.check_vlm``) when
+    ``methods``' gap analysis runs Astra with its VLM checks (``verify``); None otherwise."""
+    gap = with_methods(defaults, methods)["methods"]["gap_analysis"]
+    if gap["default"] != Method.ASTRA_ATTRIBUTE:
+        return None
+    params = gap[Method.ASTRA_ATTRIBUTE.value]
+    if params.get("verify") is False or not all(params.get(key) for key in ("model", "base_url")):
+        return None
+    return {key: str(params.get(key) or "") for key in ENDPOINT_PARAMS}
 
 
 PREPARE_REPORT_SECONDS = 2.0  # how often a download's progress is saved to the session record

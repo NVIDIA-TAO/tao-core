@@ -1,0 +1,217 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Segment sessions: a plan's workflow segments (``cv/segments.py``), each run on the worker as one session.
+
+The plan supervisor writes one segment at a time; the CV service submits each as a session of
+``SegmentSessions`` (job id ``segment_job_id``). The session is a gear session (``gear_session.py``): its
+driver checks the worker, opens the plan's containers, checks Astra's VLM endpoint when the plan's gap
+analysis uses it, and prepares the model files, each time it starts or resumes. Its own parts:
+
+- ``spec``: the plan's data staged and checked once (the first segment stages every role and checks them
+  disjoint; the later ones read what it saved), the earlier segments' results read from their runs
+  (``after``, in order), and the segment compiled against them and the plan's ``Envelope``. A segment
+  the engine refuses fails its session with every reason (``segment_refused``).
+- ``run_id``: one runner run per segment, keyed ``<plan>.r<revision>.<segment>``, so a resumed session
+  continues it.
+- ``finished``: the supervisor's wake message (``segments.summary``), the session's ``result`` when every
+  step ran, else its ``error``. ``digest`` writes that message for any ended segment, also one a failed
+  step's error, the worker or a refusal ended before ``finished`` ran.
+
+A segment that ends keeps the plan's containers open for the next one: only a failed or cancelled one stops
+them. ``close`` closes them when the plan ends.
+"""
+
+import json
+from collections.abc import Mapping
+from typing import Any
+
+from khai.core.cv.container import JobState
+from khai.core.cv.schema.common import Ref
+from khai.core.cv.schema.packs import CheckpointSource
+from khai.core.cv.schema.request import GpuDevices, GpuType
+from khai.core.cv.validation import atomic_json, json_schema
+from khai.core.cv.vocab import ErrorCode, RunState
+from khai.harness.cv.errors import fail
+from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState, astra_endpoint, pin_vlm
+from khai.harness.cv.runner.engine import RunLimits
+from khai.harness.cv.runner.gears import BoundRunner
+from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
+from khai.harness.cv.runner.mining import mining_configuration
+from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.cv.schema import TEXT_SCHEMA
+from khai.harness.cv.segments import Done, Envelope, SegmentError, compile_segment, summary
+
+PART = "Segments"
+SEGMENT_REFUSED = "segment_refused"
+STAGED_DIR = "staged"  # <sessions>/staged/<plan>.<revision>.json: the plan's staged data
+_OBJECT = {"type": "object"}
+_NAMES = {"type": "array", "items": TEXT_SCHEMA}
+SEGMENT_JOB_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "plan_id",
+        "revision",
+        "segment",
+        "after",
+        "binding",
+        "checkpoint",
+        "config",
+        "data",
+        "kpi",
+        "methods",
+        "budget",
+        "ops",
+        "rounds",
+    ],
+    "properties": {
+        "plan_id": TEXT_SCHEMA,
+        "revision": {"type": "integer", "minimum": 1},
+        "segment": _OBJECT,  # checked when it compiles
+        "after": _NAMES,  # the plan's earlier segments, in the order they ran
+        "binding": TEXT_SCHEMA,
+        "checkpoint": {"oneOf": [json_schema(Ref), json_schema(CheckpointSource)]},
+        "config": _OBJECT,  # over the binding's configuration
+        "data": _OBJECT,  # every data role of the plan, the sealed benchmark included
+        "kpi": _OBJECT,
+        "methods": _OBJECT,  # the plan's methods ({module: {name, params}}); a step's method is over them
+        "budget": _OBJECT,
+        "ops": _NAMES,  # the op and builtin kinds the plan allows
+        "rounds": {"type": "integer", "minimum": 0},
+        "gpu_type": json_schema(GpuType),
+        "gpu_devices": json_schema(GpuDevices),
+    },
+}
+
+
+def segment_job_id(plan_id: str, revision: int, segment: str) -> str:
+    """The session id of a plan revision's segment."""
+    return f"{plan_id}.{revision}.{segment}"
+
+
+class SegmentSessions(GearSessions):
+    """The plan's segments on the workflow runner (see the module docstring)."""
+
+    part = PART
+    request_schema = SEGMENT_JOB_SCHEMA
+
+    def job(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        job = {**request, "methods": {module: dict(spec) for module, spec in request["methods"].items()}}
+        pin_vlm(self._site.context, job["methods"])
+        return job
+
+    def vlm_endpoint(self, job: Mapping[str, Any]) -> Mapping[str, str] | None:
+        return astra_endpoint(self._site.context.defaults, job["methods"])
+
+    def spec(
+        self,
+        job: Mapping[str, Any],
+        bound: BoundRunner,
+        providers: WorkspaceProviders,
+        control: SessionCancel,
+    ) -> dict[str, Any]:
+        """The segment compiled: the plan's staged data, the earlier segments' results, the plan's bounds."""
+        datasets = self._staged_data(job, bound, providers, control)
+        history = [self._done(job, name, bound) for name in job["after"]]
+        envelope = Envelope(
+            model=bound.binding.model,
+            analyzer=bound.binding.spec.analyzer,
+            roles=datasets,
+            start=job["checkpoint"],
+            kpi=resolve_kpi(bound.binding, job["kpi"]),
+            mining=mining_configuration(bound.runner.defaults),
+            ops=frozenset(job["ops"]),
+            rounds=job["rounds"],
+            disjoint=True,  # staging checked the roles
+            epochs=bound.binding.spec.supports_epochs,
+        )
+        try:
+            compiled = compile_segment(job["segment"], envelope, history)
+        except SegmentError as error:
+            fail(SEGMENT_REFUSED, f"Segment refused: {error}", details={"problems": error.problems})
+        methods = {module: dict(spec) for module, spec in job["methods"].items()}
+        for module, choice in compiled.methods.items():
+            same = methods.get(module, {}).get("name") == choice["name"]
+            earlier = (methods[module].get("params") or {}) if same else {}
+            methods[module] = {"name": choice["name"], "params": {**earlier, **choice["params"]}}
+        pin_vlm(self._site.context, methods)
+        name = job["segment"]["segment"]
+        return {
+            "plan_id": job["plan_id"],
+            "revision": job["revision"],
+            "segment": name,
+            "key": f"{job['plan_id']}.r{job['revision']}.{name}",
+            "graph": compiled.graph,
+            "methods": methods,
+        }
+
+    def run_key(self, spec: Mapping[str, Any]) -> str:
+        return spec["key"]
+
+    def run_id(self, job: Mapping[str, Any], bound: BoundRunner, spec: Mapping[str, Any]) -> str:
+        return bound.runner.create(spec["graph"], RunLimits(), idempotency_key=spec["key"])
+
+    def finished(self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]) -> dict[str, Any]:
+        text = summary(record["job"]["segment"], run, bound.runner.result(run["id"]))
+        if run["status"] in (RunState.SUCCEEDED, RunState.STOPPED):
+            result = {"status": JobState.SUCCEEDED.value, "summary": text}
+            return {**record, "state": SessionState.SUCCEEDED, "result": result}
+        return {**record, "state": SessionState.FAILED, "error": text}
+
+    def digest(self, job_id: str) -> str | None:
+        """The supervisor's wake message for an ended segment: ``segments.summary`` of its run, or why it
+        ended before its run started; None for an unknown segment or one still running."""
+        record = self._load(job_id)
+        if record is None or record["state"] not in (
+            SessionState.SUCCEEDED,
+            SessionState.FAILED,
+            SessionState.CANCELLED,
+        ):
+            return None
+        segment = record["job"]["segment"]
+        run = self._run_of(record)
+        if run is None:
+            ended = "segment_cancelled" if record["state"] == SessionState.CANCELLED else "segment_failed"
+            reason = ": ".join(str(part) for part in (record.get("error_code"), record.get("error")) if part)
+            return f"{ended} {segment.get('segment')} · no step ran · {reason or 'it ended before its run'}"
+        runner = self._runner(record["job"], record["spec"])[0].runner
+        return summary(segment, run, runner.result(run["id"]))
+
+    def close(self, job_id: str) -> None:
+        """Close the plan's containers once it ends: the worker of its last segment, ``job_id``."""
+        record = self._load(job_id)
+        if record is not None:
+            self._on_worker(record).release(record["job"]["plan_id"], SessionState.SUCCEEDED)
+
+    def _release(self, record: Mapping[str, Any]) -> None:
+        """A segment that ran keeps the plan's containers open for the next one."""
+        if record["state"] != SessionState.SUCCEEDED:
+            super()._release(record)
+
+    def _settled(self, record: Mapping[str, Any]) -> bool:
+        """A segment that ran ends with its containers open: its plan's usage is final only once it ends."""
+        return record["state"] == SessionState.SUCCEEDED or super()._settled(record)
+
+    def _staged_data(
+        self,
+        job: Mapping[str, Any],
+        bound: BoundRunner,
+        providers: WorkspaceProviders,
+        control: SessionCancel,
+    ) -> dict[str, Any]:
+        """The plan's dataset references by role: staged and checked disjoint by its first segment, which
+        saves them; read back by the others."""
+        path = self._sessions / STAGED_DIR / f"{job['plan_id']}.{job['revision']}.json"
+        if path.is_file():
+            return dict(json.loads(path.read_text())["datasets"])
+        _, datasets, _, skipped = self.staged(job, bound, providers, control)
+        atomic_json(path, {"datasets": datasets, "skipped": skipped})
+        return dict(datasets)
+
+    def _done(self, job: Mapping[str, Any], name: str, bound: BoundRunner) -> Done:
+        """An earlier segment of the plan and its completed steps' results."""
+        record = self._load(segment_job_id(job["plan_id"], job["revision"], name))
+        if record is None:
+            fail(ErrorCode.INVALID_ARGUMENTS, f"The plan has no earlier segment {name}")
+        run = self._run_of(record)
+        return Done(record["job"]["segment"], bound.runner.result(run["id"]) if run is not None else {})

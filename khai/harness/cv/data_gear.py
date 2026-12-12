@@ -36,15 +36,20 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from khai.core.cv.container import JobState
-from khai.core.cv.defaults import method_params, with_methods
+from khai.core.cv.defaults import method_params
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import Disposition, ErrorCode, Gear, Method, Module, Role
-from khai.harness.cv.context import ENDPOINT_PARAMS
 from khai.harness.cv.errors import fail
-from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
+from khai.harness.cv.gear_session import (
+    GearSessions,
+    SessionCancel,
+    SessionState,
+    astra_endpoint,
+    pin_vlm,
+)
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput, location, sealed
 from khai.harness.cv.registries.workflows import MINED_SELECTION, Workflow, resolve_workflow
 from khai.harness.cv.runner.gears import BoundRunner
@@ -184,29 +189,14 @@ class DataGearSessions(GearSessions):
 
     def job(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
         job = run_job(envelope)
-        methods = job["methods"]
-        gap = with_methods(self._site.context.defaults, methods)["methods"]["gap_analysis"]
-        astra = self._site.context.vlm_endpoint or gap[Method.ASTRA_ATTRIBUTE]
+        astra = pin_vlm(self._site.context, job["methods"])
         job["decision_endpoint"] = {key: astra[key] for key in ("model", "base_url")}
-        if gap["default"] == Method.ASTRA_ATTRIBUTE:
-            # Pin the worker's route too, including its credential reference, across gateway restarts.
-            params = methods.get("gap_analysis", {}).get("params", {})
-            methods["gap_analysis"] = {
-                "name": Method.ASTRA_ATTRIBUTE.value,
-                "params": {**params, **{key: astra[key] for key in ENDPOINT_PARAMS}},
-            }
         return job
 
     def vlm_endpoint(self, job: Mapping[str, Any]) -> Mapping[str, str] | None:
-        """The gap analysis' VLM endpoint when it runs Astra with its VLM checks (``verify``), else None:
-        the session checks it from inside its containers before staging (``GearSite.check_vlm``)."""
-        gap = with_methods(self._site.context.defaults, job.get("methods") or {})["methods"]["gap_analysis"]
-        if gap["default"] != Method.ASTRA_ATTRIBUTE:
-            return None
-        params = gap[Method.ASTRA_ATTRIBUTE.value]
-        if params.get("verify") is False or not all(params.get(key) for key in ("model", "base_url")):
-            return None
-        return {key: str(params.get(key) or "") for key in ENDPOINT_PARAMS}
+        """The gap analysis' VLM endpoint when it runs Astra with its VLM checks, else None: the session
+        checks it from inside its containers before staging (``GearSite.check_vlm``)."""
+        return astra_endpoint(self._site.context.defaults, job.get("methods") or {})
 
     def workflow_sources(self, job: Mapping[str, Any]) -> WorkflowSources:
         """A custom workflow (a config in the job) by its sha256, for the run to resolve it."""
