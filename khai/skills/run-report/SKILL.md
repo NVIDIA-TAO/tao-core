@@ -38,6 +38,7 @@ number from the tool results, never from memory or your own arithmetic.
   +10%), rounded only for reading, e.g. "retrieval_map 0.70 -> 0.77, +0.07 (+10%)". A null
   `candidate` means no delivered model was scored (the plan trained nothing, or its score is
   missing): report no change. When only the changes are null, say the baseline was not measured.
-- **Always**: the `finish` result's `delivery` folder (the best weights and `report.md`), per
-  Data Gear iteration the root causes -> actions -> metric, numbers only from `signals.rounds`,
-  and the decision provenance disclosure your instructions describe (Output).
+- **Always**: the `finish` result's `delivery` folder (the best weights and `report.md`) and, for
+  each attempt's rounds, the failures found -> samples mined -> proxy KPI and whether it was kept,
+  with numbers only from the segments' digests (`workflow_status`), each with its evidence id
+  (`round-2.eval`).

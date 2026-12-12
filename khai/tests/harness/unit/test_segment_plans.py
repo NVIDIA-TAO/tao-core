@@ -3,6 +3,7 @@
 """Plans that run the workflow segments their supervisor writes (``ServicePorts.segments``): the service
 over a scripted segment port, which ends each segment as the test says."""
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from khai.harness.cv.execution.fake import ScriptedExecution
 from khai.harness.cv.loop.actions import ACTIONS
 from khai.harness.cv.loop.records import LoopStatus
 from khai.harness.cv.loop.service import FIRST_SEGMENT, RATE_LIMIT_RESUME_SECONDS, RATE_LIMITED
+from khai.harness.cv.targets import ACCURACY
 
 BASELINE = {
     "segment": "baseline",
@@ -31,7 +33,9 @@ class ScriptedSegments:
     ends as ``ends[name]`` says (state, error code, GPU seconds); ``refuse`` are the problems every
     segment has."""
 
-    def __init__(self) -> None:
+    def __init__(self, checkpoints: Path) -> None:
+        self.checkpoints = checkpoints  # where each segment's kept checkpoint file is
+        self.scores: dict[str, float] = {}  # the kept miou after each segment (default 0.85)
         self.jobs: dict[str, dict[str, Any]] = {}
         self.polls: dict[str, int] = {}
         self.ends: dict[str, tuple[JobState, str | None, float]] = {}
@@ -72,6 +76,14 @@ class ScriptedSegments:
     def digest(self, job_id: str) -> str:
         return f"{self.name(job_id)} ended · eval: miou 0.85 [{self.name(job_id)}.eval]"
 
+    def kept(self, job_id: str) -> dict[str, Any]:
+        name = self.name(job_id)
+        path = self.checkpoints / f"{name}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+        evaluation = {"metrics": {"miou": self.scores.get(name, 0.85)}}
+        return {"checkpoint": {"uri": str(path)}, "evaluation": evaluation, "step": f"{name}.eval"}
+
     def progress(self, job_id: str) -> dict[str, Any]:
         return {"steps_done": self.polls.get(job_id, 0), "steps": 1}
 
@@ -85,13 +97,16 @@ class ScriptedSegments:
         return self.jobs[job_id]["segment"]["segment"]
 
 
+def _segment_plan(tmp_path, value):
+    harness = Harness(tmp_path)
+    segments = ScriptedSegments(tmp_path / "checkpoints")
+    harness.reopen(ScriptedExecution(harness.script, {}), segments=segments)
+    return harness, segments, harness.create(value)
+
+
 @pytest.fixture
 def run(tmp_path):
-    harness = Harness(tmp_path)
-    segments = ScriptedSegments()
-    harness.reopen(ScriptedExecution(harness.script, {}), segments=segments)
-    plan_id = harness.create(task(budget={"gpu_hours": 1}))
-    return harness, segments, plan_id
+    return _segment_plan(tmp_path, task(budget={"gpu_hours": 1}))
 
 
 def _until_waiting(harness, plan_id):
@@ -133,7 +148,7 @@ def test_an_attempt_waits_for_its_supervisor_then_runs_its_segments_one_after_an
             "segment": "baseline",
             "attempt": 1,
             "status": "succeeded",
-            "gpu_hours": 0.167,
+            "attempt_gpu_hours": 0.167,
             "digest": "baseline ended · eval: miou 0.85 [baseline.eval]",
         }
     ]
@@ -236,3 +251,57 @@ def test_the_workflow_actions_call_the_service(run):
     assert ACTIONS["workflow-validate"].handler(harness.service, values)["problems"] == []
     assert ACTIONS["workflow-run"].handler(harness.service, values)["segment"] == "baseline"
     assert ACTIONS["workflow-status"].handler(harness.service, values)["status"] == "running"
+
+
+def _judgment(attempt, kpi, latency=None):
+    targets = {ACCURACY: {"value": kpi, "met": kpi >= 0.9}}
+    if latency is not None:
+        targets["latency"] = latency
+    return {"attempt": attempt, "stage": "data", "targets": targets}
+
+
+def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_it(tmp_path):
+    harness, segments, plan_id = _segment_plan(
+        tmp_path, task(kpi={"objectives": [{"metric": "miou", "target": 0.8}]}, budget={"gpu_hours": 1})
+    )
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    waiting = _until_waiting(harness, plan_id)
+    assert waiting["attempts"][0]["stages"][0]["values"] == {ACCURACY: 0.85}
+    segments.scores["round-1"] = 0.88
+    harness.service.run_segment("seg-2", plan_id, ROUND_1)
+    assert _until_waiting(harness, plan_id)["attempts"][0]["stages"][0]["values"] == {ACCURACY: 0.88}
+
+    wrong = {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": 0.85, "met": True}}}
+    with pytest.raises(ValidationError) as mismatch:
+        harness.service.finish("finish-0", plan_id, {"kind": "exhausted", "judgment": wrong, "reason": "r"})
+    assert mismatch.value.code == "judgment_mismatch"
+
+    judgment = {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": 0.88, "met": True}}}
+    decision = {
+        "kind": "candidate_found",
+        "candidate": {"attempt": 1, "stage": "data"},
+        "judgment": judgment,
+        "reason": "accuracy met",
+    }
+    finished = harness.service.finish("finish-1", plan_id, decision)
+    assert finished["status"] == "candidate_found"
+    assert finished["candidate"]["checkpoint"] == str(tmp_path / "checkpoints" / "round-1.pt")
+    assert Path(finished["delivery"]["model"]).read_bytes() == b"round-1"
+    assert segments.closed == [f"{plan_id}.1.round-1"]  # the ended plan's containers close
+
+
+def test_the_next_teacher_starts_an_attempt_that_waits_for_its_own_baseline(run):
+    harness, segments, plan_id = run
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    _until_waiting(harness, plan_id)
+    judgment = _judgment(1, 0.85, {"value": None, "met": False})
+    with pytest.raises(ValidationError) as no_model_gear:
+        harness.service.start_model_gear("gear-1", plan_id, {"judgment": judgment, "reason": "r"})
+    assert no_model_gear.value.code == "not_implemented"
+
+    proposal = {"judgment": judgment, "gears": {"model": {"model_id": "teacher-b"}}, "reason": "next teacher"}
+    proposed = harness.service.propose("propose-1", plan_id, proposal)
+    assert proposed["status"] == "awaiting_decision" and proposed["attempt"] == 2
+    assert harness.service.status(plan_id)["reason"] == FIRST_SEGMENT.format(attempt=2)
+    harness.service.run_segment("seg-2", plan_id, BASELINE)  # the same name, in the new attempt
+    assert segments.checked[-1]["after"] == [] and segments.checked[-1]["binding"] == "teacher-b"

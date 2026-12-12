@@ -476,7 +476,8 @@ ACTIONS: dict[str, Action] = {
         True,
     ),
     "workflow-status": Action(
-        "Show the plan's segments, their digests and GPU hours, and the running one's progress.",
+        "Show the plan's segments, their digests and their attempt's GPU hours, and the running one's"
+        " progress.",
         (PLAN,),
         lambda service, v: service.segment_status(v["plan_id"]),
         True,

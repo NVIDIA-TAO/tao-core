@@ -1916,12 +1916,23 @@ class CvService:
         decision = {"action": "propose", "attempt": number, **_decision_fields(proposal)}
         plan = self._revise(plan, decision, self._teachers.compile(proposal["gears"], context))
         self._start_attempt(plan, proposal["reason"])
+        if self._ports.segments is not None:
+            reason = FIRST_SEGMENT.format(attempt=number)
+            self._store.update_plan(replace(plan, status=LoopStatus.AWAITING_DECISION, reason=reason))
+            status = LoopStatus.AWAITING_DECISION.value
+            return {"plan_id": plan_id, "status": status, "attempt": number, "revision": plan.revision}
         return self._resume(plan, number, Gear.DATA, f"attempt {number} started")
 
     def _start_model_gear(self, plan_id: str, decision: Any) -> dict[str, Any]:
         require_schema(MODEL_GEAR_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
         plan = self._awaiting_decision(plan_id)
         self._allowed(plan, "model-gear")
+        if self._ports.segments is not None:
+            raise ValidationError(
+                ErrorCode.NOT_IMPLEMENTED.value,
+                "A plan run in segments has no Model Gear yet: finish with the teacher, or try another one",
+                {"part": "model_gear"},
+            )
         latest = self._store.stages(plan_id)[-1]
         if latest.gear is not Gear.DATA or latest.status is not StageStatus.SUCCEEDED:
             raise ConflictError(
@@ -1993,6 +2004,9 @@ class CvService:
             outcome["candidate"] = self._candidate(plan_id, decision["candidate"])
         plan = self._revise(plan, outcome)
         self._store.update_plan(replace(plan, status=status, reason=decision["reason"]))
+        segments = self._store.segments(plan_id) if self._ports.segments is not None else []
+        if segments:  # the plan ended: its open containers close
+            self._ports.segments.close(segments[-1].job_id)
         response = {"plan_id": plan_id, "status": status.value, "revision": plan.revision}
         if "candidate" in outcome:
             response["candidate"] = outcome["candidate"]
@@ -2543,6 +2557,7 @@ class CvService:
             error_code=status.error_code,
             ended_at=now,
         )
+        result = self._attempt_result(plan, segment, sessions.kept(segment.job_id))
         code = status.error_code
         killed = code in RESUMABLE_CODES or killed_job(code, status.error)
         resumable = status.state is JobState.FAILED and killed
@@ -2551,6 +2566,13 @@ class CvService:
             sessions.close(segment.job_id)
         with self._store.transaction():
             self._store.update_segment(ended)
+            if result is not None:
+                earlier = next((s for s in self._store.stages(plan.plan_id) if s.ref == result.ref), None)
+                if earlier is None:
+                    self._store.add_stage(result, ())
+                else:  # it keeps any judgment recorded on it
+                    result = replace(earlier, status=result.status, outcome=result.outcome)
+                self._store.update_stage(result)
             if stopping:
                 plan = replace(plan, status=LoopStatus.STOPPED)
             elif resumable:
@@ -2579,6 +2601,35 @@ class CvService:
             segment_status=ended.status.value,
             error_code=code,
             plan_status=plan.status.value,
+        )
+
+    def _attempt_result(
+        self, plan: Plan, segment: Segment, kept: Mapping[str, Any] | None
+    ) -> Stage | None:
+        """The attempt's result once ``segment`` ended, as its Data Gear stage record (``_end_segment``
+        adds it the first time), which the decisions judge and ``finish`` delivers: the kept checkpoint
+        (``kept``, None before a baseline) and every target's value copied from its evaluation, with the
+        step it came from. Its stage has no steps and no end time, so it is never reported as a stage."""
+        if kept is None:
+            return None
+        attempt = self._attempt(plan.plan_id, segment.attempt)
+        metrics = kept["evaluation"].get("metrics") or {}
+        checkpoint = kept["checkpoint"]
+        outcome = {
+            "targets": {
+                name: {**target, "value": metrics.get(target["metric"]), "step": kept["step"]}
+                for name, target in targets(attempt.gears).items()
+            },
+            "steps": [],
+            "signals": {},
+            "artifacts": {"checkpoint": checkpoint.get("uri") or checkpoint.get("source")},
+        }
+        return Stage(
+            plan_id=plan.plan_id,
+            attempt=attempt.number,
+            gear=Gear.DATA,
+            status=StageStatus.SUCCEEDED,
+            outcome=outcome,
         )
 
     def _resume_segment(
@@ -3385,12 +3436,13 @@ def _sha256(path: Path) -> str:
 
 
 def _segment_view(segment: Segment) -> dict[str, Any]:
-    """A segment as a plan's status shows it."""
+    """A segment as a plan's status shows it: ``attempt_gpu_hours`` is the GPU time its attempt had used
+    by its end (or so far), so a segment's own is the difference from the one before it."""
     view = {
         "segment": segment.name,
         "attempt": segment.attempt,
         "status": segment.status.value,
-        "gpu_hours": round(segment.gpu_seconds / SECONDS_PER_HOUR, 3),
+        "attempt_gpu_hours": round(segment.gpu_seconds / SECONDS_PER_HOUR, 3),
     }
     if segment.digest is not None:
         view["digest"] = segment.digest

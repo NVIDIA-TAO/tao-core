@@ -13,9 +13,9 @@ command.
 
 ## Stop
 
-Call `stop` with the `plan_id`, the user's `reason` and a new `idempotency_key`. A queued or
-waiting plan stops at once; a running one goes to `stopping` until its gear jobs are cancelled.
-Report the status after the action.
+Call `stop` with the `plan_id`, the user's `reason` and a new `idempotency_key`. A queued plan, or
+a waiting one that ran no segment, stops at once; otherwise it goes to `stopping` until its running
+segment is cancelled and its open containers are closed. Report the status after the action.
 
 ## Change of the goal
 

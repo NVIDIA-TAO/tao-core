@@ -21,7 +21,9 @@ from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, run_action_asyn
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSessions, GearSite, SessionState, _preparation_phase
 from khai.harness.cv.loop.actions import run_action
-from khai.harness.cv.loop.session import GearExecution, SessionConfig
+from khai.harness.cv.loop.records import DEFAULT_OWNER
+from khai.harness.cv.loop.session import GearExecution, SessionConfig, service_session
+from khai.harness.cv.segment_session import SegmentSessions
 from khai.harness.logs import FIELDS_ATTRIBUTE, CorrelationFilter
 
 PYTORCH = "registry.example/tao-pytorch@sha256:" + "a" * 64
@@ -797,3 +799,9 @@ def test_each_image_project_receives_the_same_persisted_session_allowance(tmp_pa
         profiles = [site.project(key, image) for image in ("pytorch", "data_services")]
     assert [profile.execution_budget_seconds for profile in profiles] == [1800.0, 1800.0]
     assert [profile.execution_budget_group for profile in profiles] == ["r2", "r2"]
+
+
+def test_production_plans_run_the_plan_supervisors_segments(tmp_path):
+    config = SessionConfig.load(write_config(tmp_path, {"execution": COMPUTE}))
+    with service_session(config, DEFAULT_OWNER, compute=FakeCompute()) as service:
+        assert isinstance(service._ports.segments, SegmentSessions)

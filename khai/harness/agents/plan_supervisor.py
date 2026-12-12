@@ -6,24 +6,24 @@ user's commands about it.
 
 The plan executor wakes it for two reasons:
 
-- ``decide``: a gear stage ended (the plan's ``next`` is ``decide``). It reads the plan's status,
-  judges the latest stage against its targets and runs one decision: the next teacher
-  (``propose``), the Model Gear (``model-gear``) or the end of the plan (``finish``); each
-  decision writes the plan's next revision. When the plan ends, its report is the final report
-  that Intake gives the user.
+- ``decide``: the plan waits for it (``next`` is ``decide``): a new attempt needs its baseline, or a
+  workflow segment ended (``cv/segments.py``). It reads the plan's status and runs one thing: the
+  attempt's next segment (``workflow-run``: the baseline, then one DEFT round each), or, judging the
+  attempt's kept checkpoint against its targets, a decision: the next teacher (``propose``) or the end
+  of the plan (``finish``); each decision writes the plan's next revision. When the plan ends, its
+  report is the final report that Intake gives the user.
 - ``command``: the user told Intake to change or stop the plan (a plan command, ``next`` is
   ``command``). It replaces the plan with one that has the change (``replan``) or stops it
   (``stop``); its report is what Intake tells the user.
 
 Its memory of the plan is its earlier reports, stored with the plan (the ``runs`` action); the
-plan state itself always comes from the khai.cv tools. Decisions inside a gear (gap analysis,
-mining rounds, NAS candidates) will be added here as the gears ask for them.
+plan state itself always comes from the khai.cv tools.
 
 Each run starts from its instructions, the Skills index and the task only. The procedures it needs
-only sometimes are skills it loads with ``skill_load`` (``khai/skills/``): ``plan-command`` for a
-plan command, ``next-teacher`` to propose the next teacher and ``run-report`` for the final
-report. Like every agent's, its requests carry only the newest tool results whole
-(``khai.harness.context.tool_results``).
+only sometimes are skills it loads with ``skill_load`` (``khai/skills/``): ``deft-loop`` and
+``workflow`` to write and run the segments, ``plan-command`` for a plan command, ``next-teacher`` to
+propose the next teacher and ``run-report`` for the final report. Like every agent's, its long tool
+results are summarized once it read them (``khai.harness.context.tool_results``).
 """
 
 from collections.abc import Mapping, Sequence
@@ -53,7 +53,8 @@ SUPERVISE_TASK_NAME = "plan_supervision"
 DECIDE = "decide"
 COMMAND = "command"
 COMMAND_FIELDS = ("command_id", "kind", "text")
-SKILLS = ("plan-command", "next-teacher", "run-report")  # the skills its instructions name
+# the skills its instructions name
+SKILLS = ("deft-loop", "workflow", "plan-command", "next-teacher", "run-report")
 
 PLAN_SUPERVISOR_RULES = """\
 You are the KHAI plan supervisor. You drive one fine-tune plan through its gears and act on the
@@ -62,10 +63,11 @@ user's commands about it with the khai-cv tools, following your instructions bel
 You are woken with a JSON task: `instruction`, the `plan_id`, the `command` (with `command`) and
 your `earlier_reports` for this plan, oldest first.
 
-- `decide`: a gear stage ended. Read the plan's status; when `next` is `decide`, judge the latest
-  stage and run the matching decision action; when it is `wait`, `queued` or `done`, change
-  nothing. Make at most one decision per wake-up, then end with your report: the plan executor
-  wakes you again when the next stage ends, even if a later `status` already shows it.
+- `decide`: the plan waits for you: a new attempt needs its baseline, or a workflow segment ended.
+  Read the plan's status; when `next` is `decide`, run the attempt's next segment or, judging the
+  attempt's kept checkpoint, the matching decision action; when it is `wait`, `queued` or `done`,
+  change nothing. Run at most one segment or decision per wake-up, then end with your report: the
+  plan executor wakes you again when the segment ends, even if a later `status` already shows it.
 - `command`: the user commanded a change or a stop of the plan (`command.kind`, and
   `command.text` in Intake's words). Load the `plan-command` skill and handle only this plan
   command, even when a decision is also due: it is handled after.
@@ -79,8 +81,8 @@ You never talk to the user and never ask questions. End with a short report:
   user, complete: the model to deploy and its checkpoint, what it measured against every target
   and the GPU hours used; or, when nothing fits, what each teacher measured and what the user
   could change. Never shorten it to one line;
-- otherwise: what the latest stage measured against its targets, what you did and why, and the
-  plan's status and `next` after your action.
+- otherwise: what the last segment measured (the numbers and evidence ids of its digest), what you
+  ran or decided and why, and the plan's status and `next` after your action.
 """
 
 

@@ -144,8 +144,9 @@ class Compiled:
 
 
 def best(envelope: Envelope, history: Sequence[Done]) -> dict[str, Any] | None:
-    """The kept checkpoint and its evaluation (``{checkpoint, evaluation}``): the last keep_best result,
-    else the first proxy evaluation of the start checkpoint (the baseline); None before the baseline.
+    """The kept checkpoint, its evaluation and the step that kept it (``{checkpoint, evaluation, step}``,
+    the step as ``<segment>.<step>``): the last keep_best result, else the first proxy evaluation of the
+    start checkpoint (the baseline); None before the baseline.
     """
     kept = None
     for done in history:
@@ -153,10 +154,15 @@ def best(envelope: Envelope, history: Sequence[Done]) -> dict[str, Any] | None:
             result = done.results.get(step["id"])
             if result is None:
                 continue
+            evidence = f"{done.segment['segment']}.{step['id']}"
             if step.get("builtin") == "keep_best":
-                kept = {"checkpoint": result["checkpoint"], "evaluation": result["evaluation"]}
+                kept = {
+                    "checkpoint": result["checkpoint"],
+                    "evaluation": result["evaluation"],
+                    "step": evidence,
+                }
             elif kept is None and step.get("op") == "evaluate" and step["in"].get("checkpoint") == "@start":
-                kept = {"checkpoint": dict(envelope.start), "evaluation": result}
+                kept = {"checkpoint": dict(envelope.start), "evaluation": result, "step": evidence}
     return kept
 
 

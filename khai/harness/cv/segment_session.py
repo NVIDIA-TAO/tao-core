@@ -43,7 +43,7 @@ from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import mining_configuration
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
-from khai.harness.cv.segments import Done, Envelope, SegmentError, check, compile_segment, summary
+from khai.harness.cv.segments import Done, Envelope, SegmentError, best, check, compile_segment, summary
 
 PART = "Segments"
 SEGMENT_REFUSED = "segment_refused"
@@ -239,6 +239,17 @@ class SegmentSessions(GearSessions):
             return f"{ended} {segment.get('segment')} · no step ran · {reason or 'it ended before its run'}"
         runner = self._runner(record["job"], record["spec"])[0].runner
         return summary(segment, run, runner.result(run["id"]))
+
+    def kept(self, job_id: str) -> dict[str, Any] | None:
+        """The plan's kept checkpoint once the segment ``job_id`` ended (``segments.best`` over it and the
+        segments before it): ``{checkpoint, evaluation, step}``; None before a baseline evaluation."""
+        record = self._load(job_id)
+        if record is None:
+            return None
+        job = record["job"]
+        bound, _ = self._runner(job)
+        history = [self._done(job, name, bound) for name in (*job["after"], job["segment"]["segment"])]
+        return best(self._envelope(job, bound, {}), history)
 
     def close(self, job_id: str) -> None:
         """Close the plan's containers once it ends: the worker of its last segment, ``job_id``."""

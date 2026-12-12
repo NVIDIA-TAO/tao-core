@@ -481,6 +481,12 @@ def test_segments_run_one_after_another_on_the_plans_open_containers(sessions):
     assert [operation for operation, _ in calls] == ["evaluate", "analyze", "mine", "train", "evaluate"]
     trains = [request for operation, request in calls if operation == "train"]
     assert trains[0]["checkpoint"] == envelope.start
+    # the plan's kept checkpoint: the baseline's after it, round 1's once it kept the candidate
+    baseline = segments.kept(segment_job_id(PLAN, REVISION, "baseline"))
+    assert (baseline["checkpoint"], baseline["step"]) == (dict(envelope.start), "baseline.eval")
+    kept = segments.kept(job_id)
+    trained = segments.step_result(job_id, "train")["checkpoint"]
+    assert (kept["checkpoint"], kept["step"]) == (trained, "round-1.best")
     # the data was staged once for the plan; the worker was checked before each segment and its
     # containers stay open until the plan closes them
     assert segments.staging == 1

@@ -35,10 +35,12 @@ files and `__pycache__` are skipped.
 
 The factory registers the `skill_load` binding and gives each agent its skills. The plan supervisor
 (`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
-every wake-up and names three skills (`SKILLS`):
+every wake-up and names five skills (`SKILLS`):
 
 | Skill | Loaded when |
 | --- | --- |
+| `deft-loop` | the plan waits for it: run an attempt's baseline or its next DEFT round, or stop the rounds; its templates `baseline.json` and `round.json` |
+| `workflow` | before it checks or runs a segment: the segment format, the steps and their inputs, the references, the workflow tools and their errors |
 | `plan-command` | it is woken for a plan command: `stop` or `replan` |
 | `next-teacher` | its decision is the next teacher: `catalog`, `model`, `revision_validate`, `propose` |
 | `run-report` | the plan ends: the final report Intake gives the user |
