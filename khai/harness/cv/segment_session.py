@@ -49,10 +49,20 @@ from khai.harness.cv.runner.engine import RunLimits
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import mining_configuration
+from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.runner.staging import CheckInputs, StagingContext, check_plan, objective
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
-from khai.harness.cv.segments import Done, Envelope, SegmentError, best, check, compile_segment, summary
+from khai.harness.cv.segments import (
+    Done,
+    Envelope,
+    SegmentError,
+    best,
+    check,
+    compile_segment,
+    round_results,
+    summary,
+)
 from khai.harness.logs import log_event
 
 PART = "Segments"
@@ -256,14 +266,45 @@ class SegmentSessions(GearSessions):
 
     def kept(self, job_id: str) -> dict[str, Any] | None:
         """The plan's kept checkpoint once the segment ``job_id`` ended (``segments.best`` over it and the
-        segments before it): ``{checkpoint, evaluation, step}``; None before a baseline evaluation."""
+        segments before it): ``{checkpoint, evaluation, step}``; None before a baseline evaluation. The
+        checkpoint is this host's copy (its URI the runner cache's file, not the worker's): the start
+        checkpoint as the plan's first segment prepared it, a trained one by its digest."""
         record = self._load(job_id)
         if record is None:
             return None
         job = record["job"]
         bound, _ = self._runner(job)
         history = [self._done(job, name, bound) for name in (*job["after"], job["segment"]["segment"])]
-        return best(self._envelope(job, bound, {}), history)
+        kept = best(self._envelope(job, bound, {}), history)
+        if kept is None:
+            return None
+        checkpoint = kept["checkpoint"]
+        if not is_reference(checkpoint):  # the start checkpoint as the request names it
+            checkpoint = (record.get("prepared") or {}).get("checkpoint") or checkpoint
+        if is_reference(checkpoint):
+            checkpoint = bound.runner.artifacts.held(checkpoint["sha256"], checkpoint["schema"]) or checkpoint
+        return {**kept, "checkpoint": checkpoint}
+
+    def rounds(self, job_id: str) -> list[dict[str, Any]]:
+        """The plan's rounds once the segment ``job_id`` ended, as the run record reads them
+        (``runner.report.iteration_records`` over ``segments.round_results``): each segment that trained,
+        its cost its session's GPU and execution seconds by step; empty for an unknown segment."""
+        record = self._load(job_id)
+        if record is None:
+            return []
+        job = record["job"]
+        bound, _ = self._runner(job)
+        history = [self._done(job, name, bound) for name in (*job["after"], job["segment"]["segment"])]
+        results, names = round_results(self._envelope(job, bound, {}), history)
+        usage: dict[str, float] = {}
+        execution: dict[str, float | None] = {}
+        for number, name in enumerate(names, start=1):
+            ran = self._load(segment_job_id(job["plan_id"], job["revision"], name)) or {}
+            usage.update({f"i{number}_{step}": s for step, s in (ran.get("gpu_by_step") or {}).items()})
+            execution.update(
+                {f"i{number}_{step}": s for step, s in (ran.get("execution_by_step") or {}).items()}
+            )
+        return iteration_records(results, bound.runner.artifacts.read_json, (), usage, execution)
 
     def close(self, job_id: str) -> None:
         """Close the plan's containers once it ends: the worker of its last segment, ``job_id``."""

@@ -3,6 +3,7 @@
 """Plans that run the workflow segments their supervisor writes (``ServicePorts.segments``): the service
 over a scripted segment port, which ends each segment as the test says."""
 
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from khai.harness.cv.loop.service import (
     RATE_LIMITED,
     WORKER_STOPPED,
 )
+from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.targets import ACCURACY
 
 BASELINE = {
@@ -96,6 +98,31 @@ class ScriptedSegments:
         path.write_bytes(name.encode())
         evaluation = {"metrics": {"miou": self.scores.get(name, 0.85)}}
         return {"checkpoint": {"uri": str(path)}, "evaluation": evaluation, "step": f"{name}.eval"}
+
+    def rounds(self, job_id: str) -> list[dict[str, Any]]:
+        """A round record for each segment up to ``job_id`` that names its ``round``, as
+        ``runner.report.iteration_records`` makes it: from the kept miou to its own, three samples mined
+        from two failed queries, three epochs and 0.1 GPU-hours."""
+        names = [self.name(job) for job in self.jobs]
+        names = names[: names.index(self.name(job_id)) + 1]
+        rounds = [name for name, job in zip(names, self.jobs.values()) if "round" in job["segment"]]
+        kept = self.scores.get("baseline", 0.85)
+        results: dict[str, Any] = {"baseline": {"metrics": {"miou": kept}}}
+        for number, name in enumerate(rounds, start=1):
+            after = self.scores.get(name, 0.85)
+            results.update(
+                {
+                    f"i{number}_gap": {"sample_count": 10, "failures": []},
+                    f"i{number}_select": {"count": 3, "provenance": {"query_sample_ids": ["q1", "q2"]}},
+                    f"i{number}_train_accumulate": {"count": 3 * number},
+                    f"i{number}_train": {"provenance": {"epochs": 3}},
+                    f"i{number}_evaluate": {"metrics": {"miou": after}},
+                    f"i{number}_best": {"accepted": after > kept, "evaluation": {"metrics": {"miou": after}}},
+                }
+            )
+            kept = max(kept, after)
+        hours = {f"i{number}_train": 360.0 for number in range(1, len(rounds) + 1)}
+        return iteration_records(results, lambda reference: None, (), hours, hours)
 
     def progress(self, job_id: str) -> dict[str, Any]:
         return {"steps_done": self.polls.get(job_id, 0), "steps": 1}
@@ -350,6 +377,17 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert finished["status"] == "candidate_found"
     assert finished["candidate"]["checkpoint"] == str(tmp_path / "checkpoints" / "round-1.pt")
     assert Path(finished["delivery"]["model"]).read_bytes() == b"round-1"
+    # the report starts from the baseline and shows the round that made the delivered model
+    assert finished["delivery"]["kpi_change"]["baseline"] == 0.85
+    assert finished["delivery"]["kpi_change"]["absolute_change"] == pytest.approx(0.03)
+    record = json.loads(Path(finished["delivery"]["record"]).read_text())
+    assert (record["header"]["headline"]["start"], record["header"]["headline"]["end"]) == (0.85, 0.88)
+    assert record["header"]["headline"]["end_is"] == "r1"
+    assert record["iterations"]["r1"]["tuning"] == [0.85, 0.88]
+    assert (record["iterations"]["r1"]["added"], record["iterations"]["r1"]["kept"]) == (3, True)
+    assert record["cost"]["gpu_hours_by_round"] == {"r1": 0.1}
+    report = Path(finished["delivery"]["report"]).read_text()
+    assert "0.850 → 0.880" in report and "\n| r1 |" in report
     with pytest.raises(ConflictError) as ended:  # its step results were removed with the rest
         harness.service.step_result(plan_id, "round-1.train")
     assert ended.value.code == "loop_finished"
@@ -357,6 +395,13 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert segments.closed == [f"{plan_id}.1.round-1"]
     kept = str(tmp_path / "checkpoints" / "round-1.pt")
     assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [kept])]
+
+
+def test_a_segment_plan_shows_the_methods_its_segments_run_with(run):
+    harness, _, plan_id = run
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    methods = _until_waiting(harness, plan_id)["attempts"][0]["methods"]
+    assert methods["mining"]["name"] == "knn_embedding"
 
 
 def test_the_next_teacher_starts_an_attempt_that_waits_for_its_own_baseline(run):

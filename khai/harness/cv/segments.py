@@ -172,6 +172,45 @@ def best(envelope: Envelope, history: Sequence[Done]) -> dict[str, Any] | None:
     return kept
 
 
+# A round's last step of each kind, by the step id ``runner.report.iteration_records`` reads it under.
+ROUND_STEPS = {
+    "analyze": "gap",
+    "mine": "select",
+    "train": "train",
+    "evaluate": "evaluate",
+    "keep_best": "best",
+}
+
+
+def round_results(envelope: Envelope, history: Sequence[Done]) -> tuple[dict[str, Any], list[str]]:
+    """The plan's rounds as ``runner.report.iteration_records`` reads a fixed DEFT workflow's results, and
+    the names of their segments in order: every segment whose train step completed is round ``N`` (1, 2…
+    in order), its last step of each kind under ``i<N>_<kind>`` (``ROUND_STEPS``) and what its train step
+    trained on under ``i<N>_train_accumulate``. ``baseline`` is the evaluation kept before round 1; a
+    round without keep_best keeps that of before it (``i<N>_best``), which the next round starts from.
+    """
+    results: dict[str, Any] = {}
+    names: list[str] = []
+    for index, done in enumerate(history):
+        steps = done.segment["steps"]
+        if not any(step.get("op") == "train" and step["id"] in done.results for step in steps):
+            continue
+        names.append(done.segment["segment"])
+        number = len(names)
+        before = (best(envelope, history[:index]) or {}).get("evaluation") or {}
+        if number == 1:
+            results["baseline"] = before
+        for step in steps:
+            kind = ROUND_STEPS.get(step.get("op") or step.get("builtin"))
+            if kind is None or step["id"] not in done.results:
+                continue
+            results[f"i{number}_{kind}"] = done.results[step["id"]]
+            if kind == "train":
+                results[f"i{number}_train_accumulate"] = done.results.get(f"{step['id']}-selection") or {}
+        results.setdefault(f"i{number}_best", {"evaluation": before})
+    return results, names
+
+
 def trained(history: Sequence[Done]) -> dict[str, Any] | None:
     """The selection the last completed train step trained on (every sample trained so far), or None."""
     selection = None

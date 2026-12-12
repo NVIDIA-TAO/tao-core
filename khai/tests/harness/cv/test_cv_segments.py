@@ -70,6 +70,7 @@ FAILURES = [
     }
 ]
 
+WORKER_OBJECTS = "file:///khai/jobs/plan-a.r1.train/outputs/objects"  # a Job's outputs on its worker
 BASELINE = {
     "segment": "baseline",
     "steps": [{"id": "eval", "op": "evaluate", "in": {"checkpoint": "@start", "dataset": "role:proxy"}}],
@@ -103,7 +104,8 @@ class FakeOp:
     """One model operation as a host component that keeps the real request and result contracts:
     evaluate scores 0.5 plus 0.01 per sample the checkpoint trained on, mine takes the next three
     unused pool rows and records the routed failure groups' queries as its seeds, train records the
-    samples it trained on.
+    samples it trained on and names its checkpoint where a worker's Job writes it (the host holds the
+    bytes by digest, as it does for a real Job's outputs).
     """
 
     def __init__(self, component, kind, operation, calls):
@@ -181,9 +183,10 @@ class FakeOp:
 
     def train(self, request, artifacts):
         ids = request["selection"]["sample_ids"]
+        checkpoint = artifacts.put_json({"samples": len(ids)}, ArtifactSchema.CHECKPOINT)
         return {
             "schema_version": 1,
-            "checkpoint": artifacts.put_json({"samples": len(ids)}, ArtifactSchema.CHECKPOINT),
+            "checkpoint": {**checkpoint, "uri": f"{WORKER_OBJECTS}/{checkpoint['sha256']}"},
             "trained_sample_ids": ids,
             "provenance": {"epochs": request.get("epochs")},
         }
@@ -551,13 +554,60 @@ def test_segments_run_one_after_another_on_the_plans_open_containers(sessions):
     assert (baseline["checkpoint"], baseline["step"]) == (dict(envelope.start), "baseline.eval")
     kept = segments.kept(job_id)
     trained = segments.step_result(job_id, "train")["checkpoint"]
-    assert (kept["checkpoint"], kept["step"]) == (trained, "round-1.best")
+    assert trained["uri"].startswith(WORKER_OBJECTS)  # where the worker wrote it, not on this host
+    # this host's copy, which finish delivers
+    objects = segments.runner.artifacts.root
+    assert kept["checkpoint"] == {**trained, "uri": (objects / trained["sha256"]).as_uri()}
+    assert kept["step"] == "round-1.best"
     # the data was staged once for the plan; the worker was checked before each segment and its
     # containers stay open until the plan closes them
     assert (segments.staging, segments.checked) == (1, 1)
     assert (site.checked, site.released) == ([PLAN, PLAN], [])
     segments.close(job_id)
     assert site.released == [SessionState.SUCCEEDED]
+
+
+def test_before_any_round_the_kept_checkpoint_is_the_start_as_this_host_prepared_it(sessions):
+    segments, _, envelope, _ = sessions
+    ended(segments, "baseline", request(envelope, BASELINE))
+    job_id = segment_job_id(PLAN, REVISION, "baseline")
+    # a real request names the start checkpoint by its source; the plan's session prepared a copy of it
+    record = segments._load(job_id)
+    source = {"source": "hf://google/model@main", "file": "model.safetensors"}
+    job = {**record["job"], "checkpoint": source}
+    segments._save(job_id, {**record, "job": job, "prepared": {"checkpoint": envelope.start}})
+    assert segments.kept(job_id)["checkpoint"] == envelope.start
+
+
+def test_the_plans_rounds_are_recorded_as_the_run_record_reads_them(sessions):
+    segments, _, envelope, _ = sessions
+    names = ("baseline", "round-1", "round-2")
+    job_ids = {name: segment_job_id(PLAN, REVISION, name) for name in names}
+    ended(segments, "baseline", request(envelope, BASELINE))
+    ended(segments, "round-1", request(envelope, round_segment(1), after=["baseline"]))
+    # a segment's session keeps its steps' GPU and execution seconds (the fake operations ran no Job)
+    record = segments._load(job_ids["round-1"])
+    usage = {"gpu_by_step": {"gap": 60.0, "train": 120.0}, "execution_by_step": {"gap": 30.0, "train": 90.0}}
+    segments._save(job_ids["round-1"], {**record, **usage})
+    second = request(envelope, round_segment(2, previous=True), after=["baseline", "round-1"])
+    ended(segments, "round-2", second)
+
+    assert segments.rounds(job_ids["baseline"]) == []  # no segment trained yet
+    first, second = segments.rounds(job_ids["round-2"])
+    assert [first["iteration"], second["iteration"]] == [1, 2]
+    # each round starts from the evaluation kept before it: the baseline's, then round 1's
+    before = [r["effect"]["metric_before"]["retrieval_map"] for r in (first, second)]
+    after = [r["effect"]["metric_after"]["retrieval_map"] for r in (first, second)]
+    assert before == pytest.approx([0.5, 0.53]) and after == pytest.approx([0.53, 0.56])
+    assert [r["effect"]["kept"] for r in (first, second)] == [True, True]
+    # what each round mined, from how many failed queries, and trained on, with its epochs
+    assert [r["action"]["selected"] for r in (first, second)] == [3, 3]
+    assert [r["action"]["seeds"] for r in (first, second)] == [2, 2]
+    assert [r["action"]["training_rows"] for r in (first, second)] == [3, 6]
+    assert [r["action"]["epochs"] for r in (first, second)] == [3, 3]
+    assert first["root_causes"]["analyzed_queries"] == 10
+    assert first["root_causes"]["failures"][0]["failing"] == 2
+    assert first["cost"] == {"gpu_seconds": 180.0, "execution_seconds": 120.0}
 
 
 def test_a_refused_segment_fails_with_every_reason_and_runs_nothing(sessions):

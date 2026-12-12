@@ -2110,7 +2110,7 @@ class CvService:
                 {
                     "number": attempt.number,
                     "teacher": attempt.model_id,
-                    "methods": self._data_gear_methods(stages, attempt.number),
+                    "methods": self._data_gear_methods(plan.plan_id, stages, attempt.number),
                     "rounds": [
                         record
                         for stage in stages
@@ -2147,14 +2147,18 @@ class CvService:
             "gap_report": _delivered_json(directory, files.get(GAP_REPORT)),
         }
 
-    def _data_gear_methods(self, stages: list[Stage], attempt: int) -> Mapping[str, Any]:
-        """The CV methods the attempt's Data Gear job ran with (``{module: {name, params}}``)."""
+    def _data_gear_methods(self, plan_id: str, stages: list[Stage], attempt: int) -> Mapping[str, Any]:
+        """The CV methods the attempt's Data Gear job ran with (``{module: {name, params}}``); for a plan
+        run in segments, those of the attempt's first segment (the plan's: each segment carries them)."""
         for stage in stages:
             if stage.attempt == attempt and stage.gear is Gear.DATA:
                 for step in self._store.steps(stage):
                     methods = (((step.job or {}).get("request") or {}).get("data_gear") or {}).get("methods")
                     if methods:
                         return methods
+        for segment in self._store.segments(plan_id):
+            if segment.attempt == attempt and segment.job.get("methods"):
+                return segment.job["methods"]
         return {}
 
     def _methods_view(self, methods: Mapping[str, Any]) -> dict[str, Any]:
@@ -2521,7 +2525,9 @@ class CvService:
             error_code=status.error_code,
             ended_at=now,
         )
-        result = self._attempt_result(plan, segment, sessions.kept(segment.job_id))
+        result = self._attempt_result(
+            plan, segment, sessions.kept(segment.job_id), sessions.rounds(segment.job_id)
+        )
         code = status.error_code
         killed = code in RESUMABLE_CODES or killed_job(code, status.error)
         resumable = status.state is JobState.FAILED and killed
@@ -2580,11 +2586,19 @@ class CvService:
         removed = sessions.clean([segment.job_id for segment in segments], kept)
         log_event(_LOGGER, "plan.cleaned", plan_id=plan_id, **removed)
 
-    def _attempt_result(self, plan: Plan, segment: Segment, kept: Mapping[str, Any] | None) -> Stage | None:
+    def _attempt_result(
+        self,
+        plan: Plan,
+        segment: Segment,
+        kept: Mapping[str, Any] | None,
+        rounds: Sequence[Mapping[str, Any]],
+    ) -> Stage | None:
         """The attempt's result once ``segment`` ended, as its Data Gear stage record (``_end_segment``
         adds it the first time), which the decisions judge and ``finish`` delivers: the kept checkpoint
-        (``kept``, None before a baseline) and every target's value copied from its evaluation, with the
-        step it came from. Its stage has no steps and no end time, so it is never reported as a stage."""
+        (``kept``, None before a baseline; this host's copy), every target's value copied from its
+        evaluation, with the step it came from, and its ``rounds`` so far, which the run record reports
+        (``SegmentSessions.rounds``). Its stage has no steps and no end time, so it is never reported as a
+        stage."""
         if kept is None:
             return None
         attempt = self._attempt(plan.plan_id, segment.attempt)
@@ -2596,7 +2610,7 @@ class CvService:
                 for name, target in targets(attempt.gears).items()
             },
             "steps": [],
-            "signals": {},
+            "signals": {"rounds": [dict(record) for record in rounds]},
             "artifacts": {"checkpoint": checkpoint.get("uri") or checkpoint.get("source")},
         }
         return Stage(
@@ -2996,7 +3010,9 @@ class CvService:
             "attempts": [
                 {
                     **_attempt_view(attempt, stages),
-                    "methods": self._methods_view(self._data_gear_methods(stages, attempt.number)),
+                    "methods": self._methods_view(
+                        self._data_gear_methods(plan.plan_id, stages, attempt.number)
+                    ),
                 }
                 for attempt in attempts
             ],
