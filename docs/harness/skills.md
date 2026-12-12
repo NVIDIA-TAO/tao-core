@@ -45,7 +45,7 @@ every wake-up and names three skills (`SKILLS`):
 
 With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
 `exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
-standard library, bash tools, no network, the datasets read-only, `/sandbox` kept between scripts),
+standard library, bash tools, no network, the datasets read-only, a working folder kept between scripts),
 its limits and how to work in it. The tool-result window counts their results like any other, and
 clears the long scripts of the calls whose results it cleared.
 

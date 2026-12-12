@@ -29,6 +29,7 @@ from khai.apps.bootstrap import factory
 from khai.apps.bootstrap.factory import _Agents, _AgentSettings, _build_agents, _log_paths, _plan_runtime
 from khai.apps.config.cv import BUILTIN_CV_CONFIG, PlanRuntimeSettings
 from khai.apps.config.llm import DeftModelSettings, LLMSettings
+from khai.integrations.sandbox import LocalSandbox
 
 
 @pytest.mark.parametrize(("keyed", "same_url"), [(False, False), (True, False), (True, True)])
@@ -153,6 +154,42 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
         assert {"exec_bash", "exec_python", "skill_load"} <= tools(agent)
         assert "- `run-code`:" in built[agent].instructions
     assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)
+
+
+class CodeSandboxTests(unittest.TestCase):
+    """``_code_sandbox``: where agents run their scripts, by where the gateway runs."""
+
+    def config(self, root: Path, **changes):
+        work = root / "work"
+        work.mkdir()
+        stores = {name: {"backend": "local", "root": name} for name in ("data", "models")}
+        (work / "site.json").write_text(json.dumps({"stores": stores}))
+        cv = KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=work, log_dir=work / "logs" / "gateway")
+        return replace(make_config(root), cv=cv, **changes), work
+
+    def test_in_an_openshell_sandbox_scripts_run_in_place_reading_the_datasets_and_the_plans(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading") as threads:
+            config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            with mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
+                sandbox = factory._code_sandbox(config)
+        self.assertIsInstance(sandbox, LocalSandbox)
+        self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
+        threads.Thread.assert_called_once()  # what an earlier gateway left is cleared in the background
+
+    def test_without_landlock_a_gateway_in_a_sandbox_runs_no_scripts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config, _ = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            with (
+                mock.patch("khai.integrations.sandbox.confine.supported", return_value=False),
+                self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs,
+            ):
+                self.assertIsNone(factory._code_sandbox(config))
+        self.assertIn("no Landlock", logs.output[0])
+
+    def test_a_gateway_in_a_container_runs_no_scripts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config, _ = self.config(Path(folder), exec_image=None, exec_in_place=False)
+            self.assertIsNone(factory._code_sandbox(config))
 
 
 class GatewayPathsTests(unittest.TestCase):

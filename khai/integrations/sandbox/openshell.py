@@ -221,7 +221,7 @@ class OpenShellSandbox:
         """The script's exit code, or None when it printed more than ``MAX_OUTPUT_BYTES`` and
         reading stopped (the script still runs), then the start and end of stdout and stderr and
         whether bytes were left out between them."""
-        streams = {"stdout": _Capture(), "stderr": _Capture()}
+        streams = {"stdout": OutputCapture(), "stderr": OutputCapture()}
         code, received = None, 0
         items = self._connect().exec_stream(
             name, argv, workspace=WORKSPACE, stdin=source, timeout_seconds=timeout_seconds,
@@ -269,7 +269,7 @@ class OpenShellSandbox:
         return f" ({'; '.join(reasons)})" if reasons else ""
 
 
-class _Capture:
+class OutputCapture:
     """The first ``HEAD_BYTES`` and last ``TAIL_BYTES`` of a stream, and how many bytes between."""
 
     def __init__(self) -> None:

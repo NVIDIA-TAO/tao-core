@@ -68,8 +68,10 @@ class AppConfig:
     logging: LogSettings = field(default_factory=LogSettings)
     knowledge: KnowledgeSettings | None = None
     telemetry: TelemetrySettings = field(default_factory=TelemetrySettings)
-    # The image of the OpenShell sandboxes agents run their scripts in; None: no sandbox.
+    # The image of the OpenShell sandboxes agents run their scripts in; None: no such sandbox.
     exec_image: str | None = None
+    # Agents run their scripts in place, narrowed, in the gateway's own OpenShell sandbox.
+    exec_in_place: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.scope, AccessScope) or not isinstance(
@@ -136,16 +138,24 @@ class AppConfig:
             knowledge=KnowledgeSettings.from_environment(environment),
             telemetry=TelemetrySettings.from_environment(environment),
             exec_image=exec_image(environment),
+            exec_in_place=exec_in_place(environment),
         )
 
 
 def exec_image(environment: Mapping[str, str]) -> str | None:
     """The image of agents' code sandboxes, ``KHAI_EXEC_IMAGE`` (default ``DEFAULT_EXEC_IMAGE``), for a
     gateway on the host (``KHAI_DEPLOY_MODE`` unset or ``host``): it creates them with the OpenShell
-    SDK. None in a container or an OpenShell sandbox, where agents get no sandbox yet."""
+    SDK. None in a container or an OpenShell sandbox (see ``exec_in_place``)."""
     if (environment.get("KHAI_DEPLOY_MODE") or "host") != "host":
         return None
     return environment.get("KHAI_EXEC_IMAGE", "").strip() or DEFAULT_EXEC_IMAGE
+
+
+def exec_in_place(environment: Mapping[str, str]) -> bool:
+    """Whether agents run their scripts in place, each narrowed first: for a gateway in an OpenShell
+    sandbox (``KHAI_DEPLOY_MODE=openshell``), which may not create sandboxes of its own. A gateway in
+    a container runs none."""
+    return environment.get("KHAI_DEPLOY_MODE") == "openshell"
 
 
 def _refuse_retired_settings(environment: Mapping[str, str]) -> None:

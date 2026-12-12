@@ -92,9 +92,16 @@ class AppConfigTests(unittest.TestCase):
         self.assertEqual(AppConfig.from_environment(AGENT).exec_image, DEFAULT_EXEC_IMAGE)
         chosen = {**AGENT, "KHAI_DEPLOY_MODE": "host", "KHAI_EXEC_IMAGE": " tools:1 "}
         self.assertEqual(AppConfig.from_environment(chosen).exec_image, "tools:1")
-        for mode in ("docker", "openshell"):  # no sandbox from inside a container or a sandbox yet
+        for mode in ("docker", "openshell"):  # no OpenShell SDK from inside a container or a sandbox
             with self.subTest(mode=mode):
                 self.assertIsNone(AppConfig.from_environment({**chosen, "KHAI_DEPLOY_MODE": mode}).exec_image)
+
+    def test_agents_run_scripts_in_place_only_when_the_gateway_runs_in_an_openshell_sandbox(self):
+        self.assertFalse(AppConfig.from_environment(AGENT).exec_in_place)
+        for mode, in_place in (("host", False), ("docker", False), ("openshell", True)):
+            with self.subTest(mode=mode):
+                config = AppConfig.from_environment({**AGENT, "KHAI_DEPLOY_MODE": mode})
+                self.assertIs(config.exec_in_place, in_place)
 
     def test_children_must_be_typed(self):
         base = AppConfig.from_environment(AGENT)

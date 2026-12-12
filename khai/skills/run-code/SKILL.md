@@ -17,19 +17,20 @@ parsing a result, computing a number.
 - Debian with Python 3.12 (standard library only: no numpy, pandas or PIL), bash and the common
   shell tools (grep, sed, awk, find, sort, wc, tar). No network: `pip install`, `curl` and any
   download fail.
-- `/sandbox` is your working folder, and it is kept between calls: a file you write there is there
-  for your next script, and for your user's other agents, until the gateway restarts. `/tmp` too.
-  Shell variables and `cd` are not kept: each call starts a new process in `/sandbox`.
-- The site's datasets and the plans' folders are mounted read-only at the same paths as on the
-  host, so the dataset folders a request names can be read as they are written. Writing there
-  fails. Nothing else of the host is there, and there are no credentials.
+- Each script starts in your working folder (the current directory), which is kept between calls:
+  a file you write there is there for your next script, and for your user's other agents, until
+  the gateway restarts. Write temporary files there too. Shell variables and `cd` are not kept:
+  each call starts a new process in the working folder.
+- The site's datasets and the plans' folders can be read at the same paths as on the host, so the
+  dataset folders a request names can be read as they are written. Writing there fails. Nothing
+  else of the host can be read, and there are no credentials.
 
 ## How to work
 
 1. Write the whole script in one call. For Python, pass the program to `exec_python`; for a
    longer task, write files with a here-document in `exec_bash`
-   (`cat > /sandbox/work/stats.py <<'PY'` ... `PY`) and run them with `python3`.
-2. Keep a plan's files in `/sandbox/<plan id>/`, and other work in `/sandbox/work/`.
+   (`mkdir -p work && cat > work/stats.py <<'PY'` ... `PY`) and run them with `python3`.
+2. In the working folder, keep a plan's files in `<plan id>/` and other work in `work/`.
 3. Print a short summary: counts, totals, the few rows that matter. Each output stream comes back
    as its first and last 4 KB only; write long output to a file and print the part you need
    (`head`, `tail`, `grep`, `wc -l`).
@@ -43,4 +44,4 @@ parsing a result, computing a number.
 - Report only numbers a script printed, and say what the script measured.
 - Never put a key, token or password in a script.
 - An older result is cleared from your context after a few calls: note what you need from it in
-  your answer as you go, or keep it in a file in `/sandbox`.
+  your answer as you go, or keep it in a file in your working folder.

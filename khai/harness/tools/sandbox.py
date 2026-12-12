@@ -27,14 +27,14 @@ DEFAULT_TIMEOUT_SECONDS = 120
 MAX_TIMEOUT_SECONDS = 600
 MAX_SCRIPT_CHARS = 200_000
 TRUNCATED = (
-    "Only the start and end of the output are shown. Write long output to a file in /sandbox and "
-    "print just what you need from it (head, tail, grep, counts)."
+    "Only the start and end of the output are shown. Write long output to a file in your working "
+    "folder and print just what you need from it (head, tail, grep, counts)."
 )
 STOPPED = {
     "timeout": "The script passed its timeout and was stopped; what it printed before is shown.",
     "output_limit": (
-        "The script printed too much and was stopped. Write long output to a file in /sandbox and "
-        "print just what you need from it."
+        "The script printed too much and was stopped. Write long output to a file in your working "
+        "folder and print just what you need from it."
     ),
 }
 
@@ -45,8 +45,8 @@ def _definition(name: str, language: str) -> ToolDefinition:
         version="1",
         description=(
             f"Run a {language} script in your sandbox (load the `{SANDBOX_SKILL}` skill first): no "
-            "network, the datasets read-only, files in /sandbox kept between calls. Returns its exit code "
-            "and the start and end of its stdout and stderr."
+            "network, the datasets read-only, the files in your working folder kept between calls. "
+            "Returns its exit code and the start and end of its stdout and stderr."
         ),
         input_schema={
             "type": "object",
@@ -57,7 +57,7 @@ def _definition(name: str, language: str) -> ToolDefinition:
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_SCRIPT_CHARS,
-                    "description": f"The whole {language} script; it runs in /sandbox",
+                    "description": f"The whole {language} script; it starts in your working folder",
                 },
                 "timeout_seconds": {
                     "type": "integer",

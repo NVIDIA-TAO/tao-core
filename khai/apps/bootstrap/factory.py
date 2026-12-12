@@ -388,23 +388,39 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
 
 
 def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
-    """The OpenShell sandboxes agents run their scripts in, for a gateway on the host with the CV
-    service (``config.exec_image``) and the ``openshell`` package: the site's datasets and the plans'
-    folders are mounted read-only. Sandboxes another gateway left are deleted in the background.
-    None otherwise: agents then have no ``exec_bash`` or ``exec_python``."""
-    if config.exec_image is None or config.cv is None:
+    """Where agents run their scripts, with the CV service: the site's datasets and the plans'
+    folders readable, nothing else of the host. For a gateway on the host (``config.exec_image``)
+    with the ``openshell`` package, OpenShell sandboxes; for a gateway in an OpenShell sandbox
+    (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. What
+    another gateway left is deleted in the background. None otherwise: agents then have no
+    ``exec_bash`` or ``exec_python``."""
+    if config.cv is None or (config.exec_image is None and not config.exec_in_place):
         return None
-    if importlib.util.find_spec("openshell") is None:
+    if config.exec_in_place:
+        from khai.integrations.sandbox import confine
+
+        if not confine.supported():
+            _LOGGER.warning("Agents run no scripts: this kernel has no Landlock to narrow them with")
+            return None
+    elif importlib.util.find_spec("openshell") is None:
         _LOGGER.warning("Agents run no scripts: the openshell package (the apps extra) is not installed")
         return None
-    from khai.integrations.sandbox import OpenShellSandbox, OpenShellSandboxSettings
+    from khai.integrations.sandbox import (
+        LocalSandbox,
+        LocalSandboxSettings,
+        OpenShellSandbox,
+        OpenShellSandboxSettings,
+    )
 
     try:
         paths = storage_paths(SessionConfig.load(config.cv.config_path, config.cv.work_dir))
     except KhaiError:  # the CV service reports it where it loads its config
         paths = {}
     read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths)
-    sandbox = OpenShellSandbox(OpenShellSandboxSettings(image=config.exec_image, read_only=read_only))
+    if config.exec_in_place:
+        sandbox: Any = LocalSandbox(LocalSandboxSettings(read_only=read_only))
+    else:
+        sandbox = OpenShellSandbox(OpenShellSandboxSettings(image=config.exec_image, read_only=read_only))
     threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
     return sandbox
 
@@ -412,9 +428,9 @@ def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
 def _reap_sandboxes(sandbox: Any) -> None:
     try:
         if reaped := sandbox.reap():
-            _LOGGER.info("Deleted %d sandboxes an earlier gateway left", reaped)
+            _LOGGER.info("Deleted %d agents' sandboxes or working folders that earlier gateways left", reaped)
     except Exception as error:  # OpenShell unreachable: the first script reports it
-        _LOGGER.warning("Could not list agents' sandboxes in OpenShell: %s", error)
+        _LOGGER.warning("Could not delete the agents' sandboxes earlier gateways left: %s", error)
 
 
 def _log_paths(config: AppConfig, execution: Any) -> None:
