@@ -3,6 +3,7 @@
 """Plans that run the workflow segments their supervisor writes (``ServicePorts.segments``): the service
 over a scripted segment port, which ends each segment as the test says."""
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -305,3 +306,15 @@ def test_the_next_teacher_starts_an_attempt_that_waits_for_its_own_baseline(run)
     assert harness.service.status(plan_id)["reason"] == FIRST_SEGMENT.format(attempt=2)
     harness.service.run_segment("seg-2", plan_id, BASELINE)  # the same name, in the new attempt
     assert segments.checked[-1]["after"] == [] and segments.checked[-1]["binding"] == "teacher-b"
+
+
+def test_a_plan_that_ran_gear_stages_does_not_resume_as_segments(tmp_path):
+    harness = Harness(tmp_path)
+    plan_id = harness.create()
+    store = harness.service._store
+    with store.transaction():
+        store.update_plan(replace(store.plan(plan_id), status=LoopStatus.FAILED, reason="preflight failed"))
+    harness.reopen(harness.execution, segments=ScriptedSegments(tmp_path / "checkpoints"))
+    with pytest.raises(ConflictError) as refused:
+        harness.service.resume_plan("resume-1", plan_id)
+    assert refused.value.code == "plan_not_resumable"

@@ -2298,6 +2298,13 @@ class CvService:
             )
         now = self._ports.clock()
         if self._ports.segments is not None:
+            if not self._store.segments(plan.plan_id):
+                raise ConflictError(
+                    "plan_not_resumable",
+                    f"Plan {plan.plan_id} ran gear stages, which this gateway no longer runs: it does not"
+                    " resume; ask for a new plan",
+                    {"status": plan.status.value},
+                )
             return self._resume_segment(plan, automatic, runtime_config, now)
         stage = self._store.stages(plan.plan_id)[-1]
         if runtime_config:
