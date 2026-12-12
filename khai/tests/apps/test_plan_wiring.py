@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The plan runtime the factory composes: the plan supervisor and the gear agent; and the start line
-that says where the gateway keeps its state."""
+"""The plan runtime the factory composes: the plan supervisor; and the start line that says where the
+gateway keeps its state."""
 
 import asyncio
 import json
@@ -16,7 +16,6 @@ from unittest import mock
 import httpx
 import pytest
 from apps_support import make_config
-from khai.harness.agents.agent_tasks import AgentTask, AnsweredBy, DefaultAnswers
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.cv_agent import CV_AGENT
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
@@ -33,7 +32,7 @@ from khai.integrations.sandbox import LocalSandbox
 
 
 @pytest.mark.parametrize(("keyed", "same_url"), [(False, False), (True, False), (True, True)])
-def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path, monkeypatch, keyed, same_url):
+def test_supervisor_tools_and_inference_use_only_the_deft_profile(tmp_path, monkeypatch, keyed, same_url):
     chat_url = "https://chat.example/v1"
     profile = DeftModelSettings(
         model="vision", base_url=chat_url if same_url else "https://deft.example/v1", api_key_set=keyed,
@@ -103,22 +102,13 @@ def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path,
     system = requests[0][2]["input"][0]["content"]
     assert "- `run-report`:" in system and "- `next-teacher`:" in system and "- `plan-command`:" in system
     assert "mined_selection.json" not in system and "supports_epochs" not in system
-
-    for point in ("iteration_settings", "routing", "next_branch", "students", "next_fit_action"):
-        task = AgentTask(f"decide.{point}", {}, {"type": "object", "required": ["ok"]}, {"ok": False})
-        result = agents.gear.run(task)
-        assert result.answered_by is AnsweredBy.AGENT
-        assert (result.input_tokens, result.output_tokens) == (23, 7)
-        assert result.provenance["requested_model"]["name"] == profile.model
-        assert result.provenance["effective_model"]["name"] == "vision-served"
-    assert len(requests) == 7
     assert all((url, key, body["model"]) == (
         profile.base_url + "/responses", "Bearer vision-key" if keyed else None, profile.model,
     ) for url, key, body in requests)
 
     chat_only = _build_agents(replace(settings, llm=replace(llm, deft=None)), RetrievalPorts())
     assert chat_only.intake is not None
-    assert chat_only.supervisor is None and chat_only.gear is None
+    assert chat_only.supervisor is None
 
 
 def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scripts(tmp_path, monkeypatch):
@@ -238,14 +228,6 @@ class GatewayPathsTests(unittest.TestCase):
 class PlanWiringTests(unittest.TestCase):
     def setUp(self):
         self.cv = KhaiCvToolSettings(config_path=Path("khai-cv.json"))
-
-    def test_the_executor_answers_gear_decisions_with_the_gear_agent(self):
-        gear = DefaultAnswers()
-        agents = _Agents(intake=object(), supervisor=object(), gear=gear)
-
-        runtime = _plan_runtime(self.cv, agents, PlanRuntimeSettings(poll_seconds=5))
-
-        self.assertIs(runtime.executor._tasks, gear)
 
     def test_the_plans_actions_run_on_the_injected_compute_backend_and_model_store(self):
         compute, store, check = object(), object(), object()

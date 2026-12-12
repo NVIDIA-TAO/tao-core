@@ -12,10 +12,8 @@ bound the retries. The GPU time a
 backend charges for a finished job is recorded on its step, and a failed job's error with its code
 (``error_code``) and details (``error_details``) when the backend gives them.
 
-A gear session backend may park its job on a decision (``DecidingPort``): the stage reports it
-(``pending_decision``) and passes the answer on (``answer_decision``); the job then continues. It
-may also report where its run is (``ProgressPort``: ``progress``) for the plan's status, and what it
-saved about a job (``evidence``) for a diagnosis.
+A gear session backend may report where its run is (``ProgressPort``: ``progress``) for the plan's
+status, and what it saved about a job (``evidence``) for a diagnosis.
 """
 
 from collections.abc import Callable, Mapping
@@ -24,7 +22,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from khai.core.cv.container import ExecutionPort, JobState, JobStatus
-from khai.core.errors import ConflictError, KhaiError
+from khai.core.errors import KhaiError
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.cv.extract import StepReport
 from khai.harness.cv.loop.records import Stage, StageStatus, StepRecord, StepStatus
@@ -32,32 +30,6 @@ from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput
 from khai.harness.cv.schema import schema_issues
 from khai.harness.cv.targets import Gear
-
-
-@runtime_checkable
-class DecidingPort(Protocol):
-    """A gear backend whose session can park on a decision (``cv/data_gear.py``)."""
-
-    def pending_decision(self, job_id: str) -> Mapping[str, Any] | None:
-        """The decision the job is parked on (with the session's ``step``), or None."""
-
-    def answer_decision(
-        self,
-        job_id: str,
-        step: str,
-        answer: Mapping[str, Any],
-        answered_by: str,
-        provenance: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Answer the job's parked decision of ``step``; the job continues."""
-
-
-@runtime_checkable
-class DecisionProvenancePort(Protocol):
-    """A backend retaining the source and failure reason of every accepted decision."""
-
-    def decision_history(self, job_id: str) -> list[dict[str, Any]]:
-        """Read accepted decisions without advancing the job or contacting its worker."""
 
 
 @runtime_checkable
@@ -147,16 +119,6 @@ class StageRunner:
                     in_flight = self._cancel(record, step) or in_flight
             return StageStatus.RUNNING if in_flight else StageStatus.CANCELLED
 
-    def pending_decision(self, stage: Stage) -> Mapping[str, Any] | None:
-        """The decision a job of the stage is parked on, or None."""
-        for record, _ in self._pairs(stage):
-            backend = self._backend(record)
-            if record.status is StepStatus.SUBMITTED and isinstance(backend, DecidingPort):
-                decision = backend.pending_decision(record.job_id)
-                if decision is not None:
-                    return decision
-        return None
-
     def progress(self, stage: Stage) -> Mapping[str, Any] | None:
         """Where the stage's running job is, when its backend reports it (``ProgressPort``)."""
         for record, _ in self._pairs(stage):
@@ -179,39 +141,6 @@ class StageRunner:
             if evidence is not None:
                 found.append({"step": record.name, "job_id": record.job_id, **evidence})
         return found
-
-    def decision_history(self, stage: Stage) -> list[dict[str, Any]]:
-        """Read the saved answers from every provenance-capable job of a stage."""
-        decisions = []
-        for record, _ in self._pairs(stage):
-            backend = self._backend(record)
-            if record.job is not None and isinstance(backend, DecisionProvenancePort):
-                decisions.extend(backend.decision_history(record.job_id))
-        return decisions
-
-    def answer_decision(
-        self,
-        stage: Stage,
-        step: str,
-        answer: Mapping[str, Any],
-        answered_by: str,
-        provenance: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Pass the answer to the stage's job parked on a decision of ``step``."""
-        for record, _ in self._pairs(stage):
-            backend = self._backend(record)
-            if record.status is StepStatus.SUBMITTED and isinstance(backend, DecidingPort):
-                if (backend.pending_decision(record.job_id) or {}).get("step") == step:
-                    if provenance is None:
-                        backend.answer_decision(record.job_id, step, answer, answered_by)
-                    else:
-                        backend.answer_decision(record.job_id, step, answer, answered_by, provenance)
-                    return
-        raise ConflictError(
-            "decision_not_pending",
-            f"No job of the stage is parked on a decision of {step}",
-            {"step": step},
-        )
 
     def change_runtime_config(self, stage: Stage, config: Mapping[str, Any]) -> list[str]:
         """Give each job of the stage whose backend takes runtime settings ``config``

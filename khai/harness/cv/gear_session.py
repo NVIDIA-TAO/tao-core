@@ -23,11 +23,6 @@ A driver error fails the session with its message (an unexpected one is also log
 never waits on a dead driver. ``cancel`` during staging cancels the staging Job that runs
 (``SessionCancel``); during the run, the run stops at its next safe point. An ended session releases
 its plan's execution resources (``GearSite.release``).
-
-Who answers a decision the run parks on is the request's ``decisions.answerer``: ``policy`` (the
-scripted flow) never parks; ``agent`` parks, the session reports the decision
-(``pending_decision``) and resumes when it is answered (``answer_decision``, by the plan executor
-through an agent task).
 """
 
 import asyncio
@@ -44,7 +39,6 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -244,7 +238,6 @@ UNSHARED_REASONS = {  # why a folder is not shared, by the worker's or the gatew
 class SessionState:
     SUBMITTED = "submitted"
     RUNNING = "running"
-    AWAITING_DECISION = "awaiting_decision"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -1885,8 +1878,6 @@ class GearSessions:
         record = self._load(job_id)
         if record is None:
             return None
-        if record["state"] == SessionState.AWAITING_DECISION:
-            record = self._recover_answer(job_id, record)
         state = record["state"]
         seconds = self._usage(record)
         if state in _JOB_STATE:
@@ -1901,8 +1892,7 @@ class GearSessions:
                 record.get("error_code"),
                 record.get("error_details"),
             )
-        if state != SessionState.AWAITING_DECISION or _past_deadline(record["decision"]):
-            self._drive(job_id)  # resume a session no driver of this process advances
+        self._drive(job_id)  # resume a session no driver of this process advances
         return JobStatus(JobState.RUNNING, gpu_seconds=seconds)
 
     def _budget_site(self, job: Mapping[str, Any]) -> GearSite:
@@ -1977,8 +1967,6 @@ class GearSessions:
         if record is None:
             return None
         progress: dict[str, Any] = {"state": record["state"]}
-        if record.get("decisions"):
-            progress["decisions"] = list(record["decisions"])
         spec = record.get("spec")
         if spec is None:
             progress["phase"] = _preparation_phase(record)
@@ -2024,7 +2012,7 @@ class GearSessions:
         record = self._load(job_id)
         if record is None:
             return None
-        saved = ("state", "error", "error_code", "error_details", "preparing", "decisions")
+        saved = ("state", "error", "error_code", "error_details", "preparing")
         evidence: dict[str, Any] = {key: record[key] for key in saved if record.get(key) is not None}
         if record.get("spec") is None:
             evidence["phase"] = _preparation_phase(record)
@@ -2141,7 +2129,7 @@ class GearSessions:
 
     def _run_of(self, record: Mapping[str, Any]) -> dict[str, Any] | None:
         """The session's run: the one it recorded when the run ended, else the live run its revision's
-        key created (a session learns its run id only when the run ends or parks), else None."""
+        key created (a session learns its run id only when the run ends), else None."""
         runs = self._site.providers.runs
         if record.get("run_id"):
             return runs.get(record["run_id"])
@@ -2172,90 +2160,8 @@ class GearSessions:
         run = self._run_of(record)
         if run is not None:  # a live run stops at its next safe point, its running Job cancelled
             self._runner(record["job"], record.get("spec"))[0].runner.cancel(run["id"])
-        if record["state"] in (SessionState.SUBMITTED, SessionState.AWAITING_DECISION):
+        if record["state"] == SessionState.SUBMITTED:
             self._drive(job_id)
-
-    def pending_decision(self, job_id: str) -> Mapping[str, Any] | None:
-        """The decision the session's run is parked on (``point``, ``question``, ``answer_schema``,
-        ``recommendation``, ``context``, ``step``, ``decision_deadline``), or None.
-        """
-        record = self._load(job_id)
-        if record is None or record["state"] != SessionState.AWAITING_DECISION:
-            return None
-        record = self._recover_answer(job_id, record)
-        return record["decision"] if record["state"] == SessionState.AWAITING_DECISION else None
-
-    def decision_history(self, job_id: str) -> list[dict[str, Any]]:
-        """Read the durable history, including compatible pre-provenance decision records."""
-        record = self._load(job_id) or {}
-        return self._answer_history(record)
-
-    def _answer_history(self, record: Mapping[str, Any]) -> list[dict[str, Any]]:
-        """Merge legacy session receipts with the engine's atomic answer metadata."""
-        history = [dict(item) for item in record.get("decisions", [])]
-        represented = Counter(json.dumps(item, sort_keys=True) for item in history)
-        run = self._run_of(record) if record.get("run_id") else None
-        for state in (run or {}).get("steps", {}).values():
-            for entry in state.get("decision_metadata", []):
-                item = dict(entry["metadata"])
-                key = json.dumps(item, sort_keys=True)
-                if represented[key]:
-                    represented[key] -= 1
-                else:
-                    history.append(item)
-        return history
-
-    def _recover_answer(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
-        """Restore a receipt only when the engine proves it accepted that parked step's answer."""
-        run = self._run_of(record)
-        step = record["decision"]["step"]
-        state = (run or {}).get("steps", {}).get(step, {})
-        entries = state.get("decision_metadata", [])
-        if (
-            state.get("status") == StepState.AWAITING_REVIEW
-            or not entries
-            or entries[-1]["decision"] != state.get("decision")
-            or entries[-1]["metadata"].get("step") != step
-        ):
-            return record
-        record = {**record, "state": SessionState.RUNNING, "decisions": self._answer_history(record)}
-        self._save(job_id, record)
-        return record
-
-    def answer_decision(
-        self,
-        job_id: str,
-        step: str,
-        answer: Mapping[str, Any],
-        answered_by: str,
-        provenance: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Answer the parked decision of ``step`` and resume the session; ``decision_not_pending``
-        when the session is not parked on it (a repeated answer included).
-        """
-        record = self._load(job_id)
-        if (
-            record is None
-            or record["state"] != SessionState.AWAITING_DECISION
-            or record["decision"]["step"] != step
-        ):
-            raise ConflictError(
-                "decision_not_pending",
-                f"Session {job_id} is not parked on a decision of {step}",
-                {"job_id": job_id, "step": step},
-            )
-        answered = {"step": step, "point": record["decision"]["point"], "answered_by": answered_by}
-        if provenance is not None:
-            answered["provenance"] = dict(provenance)
-        try:
-            self._runner(record["job"], record.get("spec"))[0].runner.answer_decision(
-                record["run_id"], step, answer, metadata=answered
-            )
-        except ValueError as error:
-            fail(ErrorCode.INVALID_ARGUMENTS, str(error))
-        decisions = [*record.get("decisions", []), answered]
-        self._save(job_id, {**record, "state": SessionState.RUNNING, "decisions": decisions})
-        self._drive(job_id)
 
     # --- the driver
 
@@ -2272,13 +2178,14 @@ class GearSessions:
             thread.start()
 
     def _advance(self, job_id: str) -> None:
-        """Advance the session until its run ends or parks; one driver at a time across processes, and
-        only for a session with work to do (``_needs_driver``)."""
+        """Advance the session until its run ends; one driver at a time across processes, and only for
+        a session submitted or running: an ended one stays ended (``_resume`` saves a resumed one
+        running first), whatever started the driver."""
         with self._exclusive(job_id) as owned:
             if not owned:
                 return
             record = self._load(job_id)
-            if not self._needs_driver(job_id, record):
+            if record["state"] in _JOB_STATE:
                 return
             try:
                 # Every line the session's steps and Jobs log names its gear and plan: this thread
@@ -2312,18 +2219,6 @@ class GearSessions:
                 error_code=record.get("error_code"),
             )
 
-    def _needs_driver(self, job_id: str, record: Mapping[str, Any]) -> bool:
-        """Whether the session has work for a driver: submitted or running, or parked on a decision
-        past its deadline (its run then stops unanswered) or asked to stop. A session parked on an open
-        decision waits for its answer (``answer_decision`` saves it running first) and an ended one
-        stays ended (``_resume`` saves a resumed one running first), whatever started the driver: a
-        ``status`` read that saw the session running before its driver parked it would otherwise run it
-        again, saved running meanwhile, so the decision's answer would be refused."""
-        state = record["state"]
-        if state == SessionState.AWAITING_DECISION:
-            return _past_deadline(record["decision"]) or self._cancel_control(job_id).requested()
-        return state not in _JOB_STATE
-
     def _run(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
         control = self._cancel_control(job_id)
         try:  # a cancel before the run re-attaches the staging Job that runs, and cancels it
@@ -2349,12 +2244,6 @@ class GearSessions:
         record["gpu_seconds"] = (
             self._usage(record) if self._site.compute is not None else sum(record["gpu_by_step"].values())
         )
-        if run["status"] == RunState.AWAITING_REVIEW:
-            return {
-                **record,
-                "state": SessionState.AWAITING_DECISION,
-                "decision": dict(bound.runner.pending_decision(run["id"])),
-            }
         if run["status"] == RunState.CANCELLED:
             return {**record, "state": SessionState.CANCELLED, "error": run.get("reason")}
         return self.finished(record, bound, run)
@@ -2365,7 +2254,7 @@ class GearSessions:
         ``OPENING_CONTAINERS``).
 
         Both run each time the session's driver starts: its start and every resume (a gateway
-        restart, an answered decision, a resumed plan). The worker is checked again each time
+        restart, a resumed plan). The worker is checked again each time
         (``GearSite.preflight``: nothing an earlier check found is kept) and the record keeps the last
         check that passed (``preflight``); a failed check raises ``worker_preflight_failed`` and no
         container opens. An open container is kept (``GearSite.open``). Once they are open, a gear that
@@ -2735,9 +2624,3 @@ def _metrics(providers: WorkspaceProviders, result: Any) -> dict[str, float] | N
 
 def _iso(seconds: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
-
-
-def _past_deadline(decision: Mapping[str, Any]) -> bool:
-    """Whether a parked decision is past its deadline (the run then stops unanswered on resume)."""
-    deadline = decision.get("decision_deadline")
-    return deadline is not None and time.time() > deadline

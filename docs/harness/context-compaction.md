@@ -149,4 +149,4 @@ the complete subsequent request is always counted or estimated.
 A model response consisting of an enormous single tool result may leave no safe
 complete block that fits a summary request. Earlier reports embedded inside the
 current structured task are deliberately not rewritten. The separate one-call
-gear decision helper does not use this tool loop and is unchanged.
+agent task helper (`agents/agent_tasks.py`) does not use this tool loop and is unchanged.

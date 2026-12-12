@@ -47,8 +47,8 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   Model Gear is a stage of the same attempt). The plan supervisor's reports are stored with the plan
   (`agent_runs`, `runs`) and are its memory; its private histories go to the chat
   database through thread 1. Decisions inside a running gear (routing,
-  the next branch after a check) are not the plan supervisor's: the gear agent or the coded rule
-  answers them (see "Two gear flows").
+  the next branch after a check) are not the plan supervisor's: the coded rule answers them (see
+  "Gear decision points").
 - **The plan supervisor is woken; the user's changes and stops are plan commands.** It is woken
   only when a gear stage ended (`next: decide`) or a plan command is pending (`next: command`),
   which comes first. A plan command is a command, not an event: an imperative the user gave, for
@@ -210,12 +210,10 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   - everything met → done, deploy the teacher.
 
   After the Model Gear, the student is judged on the same targets.
-- **Two gear flows, one workflow.** A plan's `decisions.answerer` chooses who answers the decision
-  points inside a gear: `policy`, the scripted flow (the coded rules, deterministic), or `agent`
-  (the run parks; the plan executor answers with the gear agent, an agent task whose result schema
-  is the decision's answer schema, or the rule's recommendation when no gear agent is configured
-  or it fails). The same workflow and steps run in both, so the flows can be compared decision by
-  decision (`answered_by` on each answer).
+- **Gear decision points.** The coded rules answer the decision points inside a gear
+  (`decisions.answerer: policy`, deterministic). Nothing answers a run that parks on one
+  (`decisions.answerer: agent`): the gear agent that did is gone, as the plan supervisor now writes
+  workflow segments, so such a gear session fails.
 - **Agent tasks.** When a component needs an agent, it asks for one typed result (an agent task)
   and keeps control: the request, the JSON Schema of the result and a default. The result is
   checked in code, never trusted from the prompt, and a default always answers.
@@ -255,9 +253,7 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   cut from the site's mining method's contract (`knn_embedding`: khai.core's `enhancer` request
   configuration, embedding space pinned; `hybrid_mining`: `HybridMiningParams`, `chunk_size` pinned;
   `deterministic_v2`: its params, none pinned) and khai.core's `trainer` request.
-  The coded rule keeps the previous iteration's settings (the workflow's in the first iteration);
-  with `decisions.answerer: agent` the gear agent answers from the latest and accepted metrics, the
-  kept flags, the last mined count and the failure shares.
+  The coded rule keeps the previous iteration's settings (the workflow's in the first iteration).
 - **Accumulated training data.** Each DEFT iteration's train step trains on every pool sample
   mined so far, not only on that iteration's: its `<train step>_accumulate` step
   (`runner/selections.py`, `select.accumulated`, in-process) joins the previous iteration's joined
@@ -296,8 +292,7 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
 - **No-gain patience.** The KPI & Config checker ends the loop (`no_improvement`) once
   `decisions.no_gain_patience` iterations in a row kept no candidate (a positive integer, 1 when
   left out). With 2, an iteration that does not beat the kept checkpoint lets one more iteration run
-  from that checkpoint, whose `iteration_settings` the gear agent can change; a kept iteration
-  starts the count again.
+  from that checkpoint; a kept iteration starts the count again.
 - **Datasets** are the request's roles (`proxy`, `mining_pool`, `benchmark`). Only `benchmark` is
   sealed, and it is never passed to a loop job. Operation Jobs read `<uri>/annotations.jsonl` and
   `<uri>/images`.

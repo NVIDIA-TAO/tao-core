@@ -41,7 +41,7 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
   (`python -m khai.core.cv schemas --out DIR`).
 - **Placement.** Every CV contract, name and value is here, once: the ones the host and the GPU worker share,
   and the ones only khai.harness parts exchange (the planning envelopes, the runner's workspace layout, the
-  catalog query, the gear sessions between the fine-tune loop and the gear agents). khai.harness keeps
+  catalog query, the gear sessions of the fine-tune loop). khai.harness keeps
   the logic and builds its tools' JSON Schema from these models (`validation.json_schema`); agent tools and
   agent I/O are the harness's (`khai.op` command and its skills); GPU operation code is khai.op's.
 - **Workflows.** A workflow is one loop (gate, baseline, round x rounds, final), no stages. A gate stop ends

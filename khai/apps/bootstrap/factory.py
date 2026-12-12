@@ -22,7 +22,6 @@ from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.telemetry.resource_monitoring import SystemHealth
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
 from khai.core.interfaces.knowledge import KnowledgePort
-from khai.harness.agents.agent_tasks import AgentTasks, gear_agent_tasks
 from khai.harness.agents.cv_agent import (
     CV_AGENT,
     cv_agent_binding,
@@ -516,7 +515,6 @@ async def _get_object(storage: Any, key: str, path: Path) -> None:
 class _Agents:
     intake: IntakeAgent
     supervisor: PlanSupervisor | None = None
-    gear: AgentTasks | None = None
 
 
 def _plan_runtime(
@@ -526,8 +524,7 @@ def _plan_runtime(
     telemetry: TelemetryRecorder | None = None,
     profiles=None,
 ) -> PlanRuntime | None:
-    """The plan scheduler and executor threads, with the CV settings and an enabled runtime; the
-    executor answers the gears' decisions with the gear agent."""
+    """The plan scheduler and executor threads, with the CV settings and an enabled runtime."""
     if cv is None or agents.supervisor is None or not settings.enabled:
         return None
     def run(path, owner, action, arguments):
@@ -543,14 +540,10 @@ def _plan_runtime(
         agents.supervisor,
         settings.poll_seconds,
         settings.max_executing_plans,
-        agents.gear,
         telemetry=telemetry,
     )
     if profiles:
-        def select(plan_id):
-            selected = profiles.for_plan(plan_id)[2]
-            return selected.supervisor, selected.gear
-        runtime.executor.select_agents = select
+        runtime.executor.select_agent = lambda plan_id: profiles.for_plan(plan_id)[2].supervisor
     return runtime
 
 
@@ -636,7 +629,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             if cv is None:
                 instructions += (
                     "\nUse /model in the CLI to change khai llm (Intake and CV) or deft vlm "
-                    "(supervisor, gear decisions and Astra). Use /hugging_face and /ngc_api for registry keys."
+                    "(supervisor and Astra). Use /hugging_face and /ngc_api for registry keys."
                 )
             instructions += "\nAfter changing /system settings, restart the gateway with " + settings.restart_command
             definition = replace(definition, instructions=instructions)
@@ -718,8 +711,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)
-    gear = gear_agent_tasks(plan_provider, plan_model, llm.turn_timeout_seconds, telemetry=settings.telemetry, retries=retries)
-    return _Agents(intake=intake, supervisor=supervisor, gear=gear)
+    return _Agents(intake=intake, supervisor=supervisor)
 
 
 def _gear_execution(cv: Any) -> Any:

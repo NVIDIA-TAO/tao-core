@@ -9,7 +9,6 @@ import threading
 import pytest
 
 from khai.core.errors import ConflictError
-from khai.harness.agents.agent_tasks import AgentTaskResult, AnsweredBy
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR, PlanSupervisor
 from khai.harness.cv.loop.backend import CvPlanBackend
 from khai.harness.planning.manager import (
@@ -96,67 +95,6 @@ def test_the_executor_only_advances_a_plan_that_has_nothing_to_decide(tmp_path, 
         asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "p", "owner": OWNER})) is False
     )
     assert supervisor.tasks == []
-
-
-ROUTING = {
-    "point": "routing",
-    "step": "i1_route",
-    "question": "Route occlusion?",
-    "answer_schema": {"type": "object", "required": ["routes"]},
-    "recommendation": {"routes": {"occlusion": "mine"}},
-    "context": {"gaps": []},
-}
-GEAR_DECISION = {"next": "gear_decision", "commands": [], "decision": ROUTING, "active": {"attempt": 2}}
-
-
-class FakeTasks:
-    def __init__(self, result):
-        self.result, self.tasks = result, []
-
-    def run(self, task):
-        self.tasks.append(task)
-        return AgentTaskResult(self.result, AnsweredBy.AGENT)
-
-
-def test_a_parked_gear_decision_is_answered_by_an_agent_task(tmp_path):
-    endpoint = {"model": "plan-vlm", "base_url": "https://vlm.example/v1"}
-    status = {**GEAR_DECISION, "decision": {**ROUTING, "model_endpoint": endpoint}}
-    actions = Actions({"status": status, "decision-answer": {}})
-    tasks = FakeTasks({"routes": {"occlusion": "augment"}})
-    executor = PlanExecutor(_backend(tmp_path, actions), FakeSupervisor(), 0.0, 1, tasks)
-
-    assert asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER})) is False
-
-    [task] = tasks.tasks
-    assert (task.name, task.result_schema, task.default) == (
-        "decide.routing",
-        ROUTING["answer_schema"],
-        ROUTING["recommendation"],
-    )
-    assert "model_endpoint" not in task.request  # historic records cannot reroute inference
-    assert task.request == {key: ROUTING[key] for key in ("question", "context", "recommendation")}
-    _, answer_call = actions.calls
-    assert answer_call[1:] == (
-        "decision-answer",
-        {
-            "plan_id": "plan-1",
-            "decision": {
-                "step": "i1_route",
-                "answer": {"routes": {"occlusion": "augment"}},
-                "answered_by": "agent",
-            },
-            "idempotency_key": "decide-plan-1-2-i1_route",
-        },
-    )
-
-
-def test_without_an_agent_a_gear_decision_takes_its_recommendation(tmp_path):
-    actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
-
-    asyncio.run(_executor(tmp_path, actions).step({"plan_id": "plan-1", "owner": OWNER}))
-
-    decision = actions.calls[1][2]["decision"]
-    assert (decision["answer"], decision["answered_by"]) == (ROUTING["recommendation"], "default")
 
 
 def test_the_last_status_an_executing_plan_read_is_its_live_progress_until_it_ends(tmp_path):
@@ -488,22 +426,6 @@ def test_the_user_is_told_what_the_plan_supervisor_did_about_a_plan_command(tmp_
         "reported",
         {"plan_id": "p1", "event": "handled", "ref": "command-1"},
     )
-
-
-def test_executor_forwards_safe_fallback_provenance_to_the_plan_backend(tmp_path):
-    from khai.harness.agents.agent_tasks import DefaultAnswers
-
-    actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
-    executor = PlanExecutor(_backend(tmp_path, actions), FakeSupervisor(), 0.0, 1, DefaultAnswers())
-    asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER}))
-    decision = actions.calls[1][2]["decision"]
-    assert decision["answered_by"] == "default"
-    assert decision["provenance"] == {
-        "schema_version": 1,
-        "source": "default",
-        "fallback_policy": "use_default",
-        "reason": {"code": "agent_not_configured"},
-    }
 
 
 def test_each_queued_plan_gets_its_place_and_wait_in_the_order_plans_are_submitted():

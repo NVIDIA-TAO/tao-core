@@ -297,21 +297,6 @@ ACTIONS: dict[str, Action] = {
         ),
         True,
     ),
-    "decision-answer": Action(
-        "Answer the decision a running gear stage is parked on (status next 'gear_decision'; for the"
-        " plan executor).",
-        (
-            PLAN,
-            Param(
-                "decision",
-                "{step, answer, answered_by: agent | default, provenance?: versioned source/model/reason}",
-                Kind.JSON,
-            ),
-            IDEMPOTENCY_KEY,
-        ),
-        lambda service, v: service.answer_decision(v["idempotency_key"], v["plan_id"], v["decision"]),
-        True,
-    ),
     "record-run": Action(
         "Store an agent's report about the plan.",
         (PLAN, Param("run", "{agent, report, command_id?}", Kind.JSON)),

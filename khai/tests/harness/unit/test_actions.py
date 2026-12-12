@@ -22,7 +22,6 @@ from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
 from khai.harness.agents.instructions import (
     CV_AGENT,
     FEEDBACK,
-    GEAR_AGENT,
     INTAKE,
     PLAN_SUPERVISOR,
     agent_instructions,
@@ -248,7 +247,7 @@ def test_the_diagnosis_actions_read_only_their_owners_plans(config, tmp_path):
     assert run_action(config, "s2", "search-logs", {}, log_dir=logs)["lines"] == []
 
 
-@pytest.mark.parametrize("agent", [INTAKE, CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, GEAR_AGENT])
+@pytest.mark.parametrize("agent", [INTAKE, CV_AGENT, FEEDBACK, PLAN_SUPERVISOR])
 def test_each_agent_has_packaged_instructions_without_skill_front_matter(agent):
     text = agent_instructions(agent)
 

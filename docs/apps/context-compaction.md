@@ -41,7 +41,7 @@ KHAI_CONTEXT_MAX_SUMMARY_CALLS=4
 - Summary requests use the same configured provider/model. Their output limit must not exceed
   `KHAI_LLM_MAX_OUTPUT_TOKENS`; their timeout and call limit bound added work.
 - Intake, CV Agent and Plan Supervisor use this policy through their shared context builder
-  and tool loop. The gear decision API does not use that loop and is unchanged.
+  and tool loop. The agent task API (`agents/agent_tasks.py`) does not use that loop and is unchanged.
 - A summary of an agent's tool exchange ends with the skills the agent still needs, and their
   reads follow it. Long tool results are summarized whether or not compaction is on
   (`long_tool_result_tokens`); short results and loaded skills stay whole until compaction, so

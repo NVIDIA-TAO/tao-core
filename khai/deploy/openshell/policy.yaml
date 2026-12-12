@@ -57,7 +57,7 @@ network_policies:
       # Matched by real path: /app/.venv/bin/python -> /usr/local/bin/python3.12
       - path: /usr/local/bin/python3.*
 
-  # The DEFT endpoint (KHAI_DEFT_BASE_URL) serves the supervisor and gear decisions.
+  # The DEFT endpoint (KHAI_DEFT_BASE_URL) serves the plan supervisor.
   # Astra uses the same endpoint from the worker. To allow it, uncomment the rule below and set `host` and `port` to
   # the endpoint's, then apply it to a running sandbox with
   #   openshell policy set --policy <this file> <KHAI_SANDBOX_NAME>

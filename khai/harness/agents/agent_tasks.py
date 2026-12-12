@@ -3,14 +3,12 @@
 
 """Agent tasks: a component asks an agent for one typed result and gets it back, like a function call.
 
-A gear session (``cv/data_gear.py``) uses them for the decisions its run parks on, and a workflow step
-can use them for work that needs language understanding. The caller keeps control: it sends the
-task's request and the JSON Schema of the result, and always gets a result back, from the agent or
-the task's ``default`` when the agent is not configured, fails, times out or keeps answering outside
-the schema. ``answered_by`` says which one answered.
+The ``plan_observations`` tool uses them for each plan's observation. The caller keeps control: it
+sends the task's request and the JSON Schema of the result, and always gets a result back, from the
+agent or the task's ``default`` when the agent fails, times out or keeps answering outside the schema.
+``answered_by`` says which one answered.
 
-``AgentTasks`` is the port; ``DefaultAnswers`` answers every task with its default (the scripted
-flow), and ``LlmAgentTasks`` asks a model for a structured answer: as the request's response schema
+``LlmAgentTasks`` asks a model for a structured answer: as the request's response schema
 (``LLMRequest.response_schema``) when the model declares structured output, else as one JSON object
 the task message asks for; either way the answer is checked against the schema.
 """
@@ -23,7 +21,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Protocol
+from typing import Any
 
 from jsonschema import Draft202012Validator
 
@@ -33,7 +31,6 @@ from khai.core.interfaces.llm import LLMPort
 from khai.core.llm.diagnostics import failure_reason
 from khai.core.llm.retry import RetryPolicy, with_retries
 from khai.core.telemetry import TelemetryRecorder, observe
-from khai.harness.agents.instructions import GEAR_AGENT, agent_instructions
 from khai.harness.logs import elapsed_ms, log_event, notice_logger
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,28 +67,6 @@ class AgentTaskResult:
     output_tokens: int | None = None
     error: str | None = None
     provenance: Mapping[str, Any] | None = None
-
-
-class AgentTasks(Protocol):
-    """Runs agent tasks. Blocking: call it from a worker thread, never from an event loop."""
-
-    def run(self, task: AgentTask) -> AgentTaskResult: ...
-
-
-class DefaultAnswers:
-    """Every task answered with its default: the scripted flow."""
-
-    def run(self, task: AgentTask) -> AgentTaskResult:
-        return AgentTaskResult(
-            dict(task.default),
-            AnsweredBy.DEFAULT,
-            provenance={
-                "schema_version": 1,
-                "source": "default",
-                "fallback_policy": "use_default",
-                "reason": {"code": "agent_not_configured"},
-            },
-        )
 
 
 @dataclass(frozen=True)
@@ -258,22 +233,3 @@ def _problems(text: str, schema: Mapping[str, Any]) -> list[str]:
         return ["the answer is not JSON"]
     errors = sorted(Draft202012Validator(schema).iter_errors(value), key=lambda error: list(error.path))
     return [f"{'/'.join(map(str, error.path)) or '<root>'}: {error.message}" for error in errors]
-
-
-def gear_agent_tasks(
-    llm: LLMPort,
-    model: AgentModelConfig,
-    timeout_seconds: float,
-    telemetry: TelemetryRecorder | None = None,
-    retries: RetryPolicy | None = None,
-) -> LlmAgentTasks:
-    """The gear agent: agent tasks answered by ``llm`` with the gear agent's instructions, its
-    rate-limited model calls retried as ``retries`` says (default ``RetryPolicy()``)."""
-    return LlmAgentTasks(
-        llm,
-        model,
-        agent_instructions(GEAR_AGENT),
-        timeout_seconds,
-        telemetry=telemetry,
-        retries=retries if retries is not None else RetryPolicy(),
-    )

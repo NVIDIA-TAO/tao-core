@@ -97,7 +97,6 @@ from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import BudgetExceeded, ConflictError, KhaiError, NotFoundError, ValidationError
 from khai.core.interfaces.telemetry import ModelUsageReader
 from khai.core.telemetry import TelemetryRecorder
-from khai.harness.agents.decision_provenance import PROVENANCE_SCHEMA, disclosure, summarize
 from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
@@ -430,19 +429,6 @@ RECORDED_DECISION_SCHEMA = {
         "else": {"properties": {"candidate": False}},
     },
     "else": {"required": ["attempt"], "properties": {"kind": False, "candidate": False}},
-}
-
-ANSWERED_BY = ("agent", "default")
-ANSWER_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["step", "answer", "answered_by"],
-    "properties": {
-        "step": TEXT_SCHEMA,
-        "answer": {"type": "object"},
-        "answered_by": {"enum": list(ANSWERED_BY)},
-        "provenance": PROVENANCE_SCHEMA,
-    },
 }
 
 REVISION_SCHEMA = {"allOf": [PLAN_SPEC_SCHEMA, {"properties": {"decision": RECORDED_DECISION_SCHEMA}}]}
@@ -1213,11 +1199,6 @@ class CvService:
         call = WriteCall(idempotency_key, "finish", {"plan_id": plan_id, "decision": decision})
         return self._once(call, lambda: self._finish(plan_id, decision))
 
-    def answer_decision(self, idempotency_key: str, plan_id: str, decision: Any) -> dict[str, Any]:
-        """Answer the decision the running gear stage is parked on (``status`` ``decision``)."""
-        call = WriteCall(idempotency_key, "answer_decision", {"plan_id": plan_id, "decision": decision})
-        return self._once(call, lambda: self._answer_decision(plan_id, decision))
-
     def resume_plan(
         self,
         idempotency_key: str,
@@ -1716,9 +1697,6 @@ class CvService:
         text = REPORT_TEXTS[text or event].format(plan_id=plan.plan_id, status=plan.status.value, **fields)
         if event == "submitted":
             text += "\n\n" + self._execution_facts(plan)["execution_disclosure"]
-        provenance = self._decision_provenance(self._store.stages(plan.plan_id))
-        if event in ("progress", "ended", "decision_overdue") and (notice := disclosure(provenance)):
-            text += "\n\n" + notice
         return {
             **self._entry(plan),
             "event": event,
@@ -1862,32 +1840,6 @@ class CvService:
         elif old.status is LoopStatus.FAILED and self._ports.segments is not None:
             self._end_segments(old.plan_id)  # a replaced plan never resumes: what it made goes
         return {**created, "parent_plan_id": old.plan_id, "parent_status": parent_status.value}
-
-    def _answer_decision(self, plan_id: str, decision: Any) -> dict[str, Any]:
-        require_schema(ANSWER_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
-        plan = self._owned_plan(plan_id)
-        stages = self._store.stages(plan_id)
-        if not stages or stages[-1].status is not StageStatus.RUNNING:
-            raise ConflictError(
-                "decision_not_pending", "No gear stage of the plan is running", {"plan_id": plan_id}
-            )
-        stage = stages[-1]
-        provenance = decision.get("provenance")
-        if provenance is not None and provenance["source"] != (
-            "llm" if decision["answered_by"] == "agent" else "default"
-        ):
-            raise ValidationError("invalid_decision", "Answer source contradicts its provenance")
-        self._runner.answer_decision(
-            stage, decision["step"], decision["answer"], decision["answered_by"], provenance
-        )
-        return {
-            "plan_id": plan_id,
-            "status": plan.status.value,
-            "attempt": stage.attempt,
-            "stage": stage.gear.value,
-            "step": decision["step"],
-            "answered_by": decision["answered_by"],
-        }
 
     def _allowed(self, plan: Plan, action: str, kind: str | None = None) -> None:
         """Refuse (``action_not_allowed``) an action, or a finish kind, that the plan's workflow profile
@@ -2173,7 +2125,6 @@ class CvService:
             "trains": CHECKPOINT in profile.delivers,
             "planning_model": self._model_usage(plan.plan_id),
             "progress": self._live_progress(stages),
-            "decision_provenance": self._decision_provenance(stages),
             "wall_seconds": self._ports.clock() - plan.started_at if plan.started_at is not None else None,
             "outcome": None if "propose" in profile.actions else self._outcome(plan, workflow, stages, card),
         }
@@ -2220,16 +2171,6 @@ class CvService:
         recorder = self._ports.telemetry
         sink = recorder.sink if recorder is not None else None
         return sink.model_usage(recorder.scope, plan_id) if isinstance(sink, ModelUsageReader) else None
-
-    def _decision_provenance(self, stages: list[Stage]) -> dict[str, Any]:
-        """Count every accepted gear decision from durable session records, including ended stages."""
-        return summarize(
-            [
-                {**item, "attempt": stage.attempt, "stage": stage.gear.value}
-                for stage in stages
-                for item in self._runner.decision_history(stage)
-            ]
-        )
 
     def _live_progress(self, stages: list[Stage]) -> Mapping[str, Any] | None:
         """Where the running stage's run is (``progress``), or None when no stage runs."""
@@ -3051,7 +2992,6 @@ class CvService:
             # the user requests the plan came from (plans created before it was kept have none)
             "request_trace": plan.spec.get("trace"),
             "targets": targets(gears),
-            "decision_provenance": self._decision_provenance(stages),
             "budget": self._budget_view(plan, len(attempts)),
             "attempts": [
                 {
@@ -3081,10 +3021,6 @@ class CvService:
                 if progress is not None:
                     view["active"]["progress"] = dict(progress)
         if stages and stages[-1].status is StageStatus.RUNNING:
-            decision = self._runner.pending_decision(stages[-1])
-            if decision is not None and view["next"] == "wait":
-                view["next"] = "gear_decision"
-                view["decision"] = dict(decision)
             view["active"] = {
                 "attempt": stages[-1].attempt,
                 "stage": stages[-1].gear.value,

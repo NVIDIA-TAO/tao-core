@@ -20,9 +20,9 @@ planning-model tokens per plan, and a root cause status outside the model.
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from khai.harness.agents.decision_provenance import disclosure, summarize
-
-SCHEMA_VERSION = "khai.run-record.v0.3"  # v0.3 adds the KPI's absolute and relative change and the outcome
+# v0.3 adds the KPI's absolute and relative change and the outcome; v0.4 drops provenance.decision_provenance
+# (the gear agent's decisions), which readers of an older record ignore
+SCHEMA_VERSION = "khai.run-record.v0.4"
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
 RUNNING, FINAL = "running", "final"
 IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets them
@@ -40,8 +40,8 @@ ROLES = {  # dataset role -> its data role and what KHAI may do with it
     "training": {"role": TRAINING, "may_train": True, "may_choose": False},
 }
 PLANNING_MODEL_COUNTED = (
-    "llm.call events tagged with the plan: the plan supervisor, the gear agent and Intake's turns about the "
-    "plan; Intake's turns before the plan existed are not counted"
+    "llm.call events tagged with the plan: the plan supervisor and Intake's turns about the plan; Intake's "
+    "turns before the plan existed are not counted"
 )
 # What a CV method sends off the worker, by its module and name (methods not listed send nothing).
 SENT_BY_METHOD = {
@@ -250,7 +250,6 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             "how": f"ask KHAI to resume {plan['plan_id']}" if plan["resumable"] else None,
         },
         "provenance": {
-            "decision_provenance": plan.get("decision_provenance", summarize([])),
             "teachers": [attempt["teacher"] for attempt in plan["attempts"]],
             "checkpoint_source": (plan.get("delivered") or {}).get("source"),
         },
@@ -348,8 +347,6 @@ def render(record: Mapping[str, Any]) -> str:
         *_delivered_lines(final),
         f"- **Main caveat:** {header['main_caveat']}",
     ]
-    if notice := disclosure(record.get("provenance", {}).get("decision_provenance", {})):
-        lines.append(f"- **Decision fallbacks:** {notice}")
     actions = record["next_actions"]
     shown = "; ".join(f"{a['what']} ({a['who']})" for a in actions[:FIRST_SCREEN_ACTIONS])
     more = len(actions) - FIRST_SCREEN_ACTIONS

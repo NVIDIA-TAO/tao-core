@@ -349,7 +349,6 @@ def test_required_disclosures_wrap_in_the_actual_terminal_instead_of_being_cut()
             "plan_id": "p",
             "status": "queued",
             "execution_disclosure": "Up to 5 rounds; early stop may occur. Configured budget; worker enforcement unverified. Deployment is conditional.",
-            "decision_disclosure": "Decision provenance: 4 deterministic defaults. routing1 provider_timeout; routing2 provider_timeout; routing3 provider_timeout; routing4 provider_timeout.",
         }
     ]
     with mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((48, 24))):
@@ -358,7 +357,6 @@ def test_required_disclosures_wrap_in_the_actual_terminal_instead_of_being_cut()
     assert all(len(line) <= 47 for line in plain_lines)
     text = " ".join(line.strip() for line in plain_lines)
     assert "worker enforcement unverified" in text and "Deployment is conditional." in text
-    assert all(f"routing{number}" in text for number in range(1, 5))
 
 
 class QueuedLineTests(unittest.TestCase):

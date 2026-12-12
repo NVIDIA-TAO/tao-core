@@ -10,8 +10,6 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.sessions import ConversationMessage, SessionQuery, SessionState, SessionSummary
-from khai.harness.agents.decision_provenance import disclosure
-
 from khai.core.errors import CapabilityError, ValidationError
 from khai.harness.runtime.engine import API_VERSION
 from khai.harness.sessions.lifecycle import SessionLifecycle
@@ -164,14 +162,6 @@ def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> di
         "seconds_left": budget.get("seconds_left"),
         "updated_at": datetime.fromtimestamp(read_at, timezone.utc).isoformat(timespec="seconds"),
         **_execution_fields(status),
-        **(
-            {
-                "decision_provenance": status["decision_provenance"],
-                "decision_disclosure": disclosure(status["decision_provenance"]),
-            }
-            if "decision_provenance" in status
-            else {}
-        ),
     }
 
 

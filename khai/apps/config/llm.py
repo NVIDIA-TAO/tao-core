@@ -31,7 +31,7 @@ DEFAULT_LLM_MAX_RETRIES = 5  # khai.core.llm.retry DEFAULT_MAX_RETRIES
 
 @dataclass(frozen=True, kw_only=True)
 class DeftModelSettings:
-    """Plan supervisor, gear decisions and Astra share this inference identity. Only the key reference is stored."""
+    """Plan supervisor and Astra share this inference identity. Only the key reference is stored."""
 
     model: str
     base_url: str
