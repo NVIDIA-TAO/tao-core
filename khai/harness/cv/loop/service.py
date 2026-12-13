@@ -85,7 +85,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
 
@@ -2594,16 +2594,23 @@ class CvService:
     def _end_segments(self, plan_id: str) -> None:
         """Once a plan run in segments ended (``finish``, or a stop once no segment runs): close its open
         containers and remove what its segments made (``SegmentSessions.clean``), keeping each attempt's
-        kept checkpoint, which a stopped plan has not delivered."""
+        kept checkpoint, which a stopped plan has not delivered. The checkpoint ``finish`` copied into the
+        delivery folder is not kept in the runner's cache: the cache names an object by its sha256, which
+        the model card records for the delivered file."""
         segments = self._store.segments(plan_id)
         if not segments:
             return
         sessions = self._segment_sessions()
         sessions.close(segments[-1].job_id)
+        directory = self._workspace / plan_id / DELIVERY_DIR
+        card = _delivered_json(directory, MODEL_CARD) or {}
+        delivered = card.get("sha256") if card.get("file") and (directory / card["file"]).is_file() else None
         kept = [
-            stage.outcome["artifacts"]["checkpoint"]
+            checkpoint
             for stage in self._store.stages(plan_id)
-            if stage.outcome and stage.outcome["artifacts"].get("checkpoint")
+            if stage.outcome
+            and (checkpoint := stage.outcome["artifacts"].get("checkpoint"))
+            and PurePosixPath(urlparse(str(checkpoint)).path).name != delivered
         ]
         removed = sessions.clean([segment.job_id for segment in segments], kept)
         log_event(_LOGGER, "plan.cleaned", plan_id=plan_id, **removed)

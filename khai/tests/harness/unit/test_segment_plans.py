@@ -3,6 +3,7 @@
 """Plans that run the workflow segments their supervisor writes (``ServicePorts.segments``): the service
 over a scripted segment port, which ends each segment as the test says."""
 
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -38,13 +39,18 @@ ROUND_1 = {
 }
 
 
+def cached(cache: Path, name: str) -> Path:
+    """Where the runner's cache keeps the checkpoint the fake segment ``name`` kept: named by its sha256."""
+    return cache / hashlib.sha256(name.encode()).hexdigest()
+
+
 class ScriptedSegments:
     """The segment sessions as the service uses them: a segment runs for ``running_polls`` polls, then
     ends as ``ends[name]`` says (state, error code, GPU seconds); ``refuse`` are the problems every
     segment has."""
 
     def __init__(self, checkpoints: Path) -> None:
-        self.checkpoints = checkpoints  # where each segment's kept checkpoint file is
+        self.checkpoints = checkpoints  # the runner's cache: each kept checkpoint, named by its sha256
         self.scores: dict[str, float] = {}  # the kept miou after each segment (default 0.85)
         self.jobs: dict[str, dict[str, Any]] = {}
         self.polls: dict[str, int] = {}
@@ -95,7 +101,7 @@ class ScriptedSegments:
     def kept(self, job_id: str, trained: bool = False) -> dict[str, Any]:
         self.kept_trained.append(trained)
         name = self.name(job_id)
-        path = self.checkpoints / f"{name}.pt"
+        path = cached(self.checkpoints, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(name.encode())
         evaluation = {"metrics": {"miou": self.scores.get(name, 0.85)}}
@@ -338,7 +344,9 @@ def test_stopping_a_running_segment_cancels_it_then_stops_the_plan_and_cleans_it
     harness.service.reconcile()  # then its containers close and what it made is cleaned
     assert harness.service.status(plan_id)["status"] == "stopped"
     assert segments.closed == [f"{plan_id}.1.baseline"]
-    assert segments.cleaned == [([f"{plan_id}.1.baseline"], [str(tmp_path / "checkpoints" / "baseline.pt")])]
+    # a stopped plan delivered nothing: its kept checkpoint stays in the cache
+    kept = str(cached(tmp_path / "checkpoints", "baseline"))
+    assert segments.cleaned == [([f"{plan_id}.1.baseline"], [kept])]
 
 
 def test_a_site_whose_plans_run_gear_stages_has_no_segments(tmp_path):
@@ -389,7 +397,7 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     }
     finished = harness.service.finish("finish-1", plan_id, decision)
     assert finished["status"] == "candidate_found"
-    assert finished["candidate"]["checkpoint"] == str(tmp_path / "checkpoints" / "round-1.pt")
+    assert finished["candidate"]["checkpoint"] == str(cached(tmp_path / "checkpoints", "round-1"))
     assert Path(finished["delivery"]["model"]).read_bytes() == b"round-1"
     # the report starts from the baseline and shows the round that made the delivered model
     assert finished["delivery"]["kpi_change"]["baseline"] == 0.85
@@ -412,10 +420,11 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     with pytest.raises(ConflictError) as ended:  # its step results were removed with the rest
         harness.service.step_result(plan_id, "round-1.train")
     assert ended.value.code == "loop_finished"
-    # the ended plan's containers close and what its segments made is cleaned, but the kept checkpoint
+    # the ended plan's containers close and what its segments made is cleaned, the delivered checkpoint
+    # too: the delivery folder holds its copy, with the sha256 the cache names it by
     assert segments.closed == [f"{plan_id}.1.round-1"]
-    kept = str(tmp_path / "checkpoints" / "round-1.pt")
-    assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [kept])]
+    assert card["sha256"] == cached(tmp_path / "checkpoints", "round-1").name
+    assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [])]
 
 
 def test_a_gap_analysis_plan_finishes_completed_with_what_it_measured_and_its_gap_report(tmp_path):
@@ -440,6 +449,8 @@ def test_a_gap_analysis_plan_finishes_completed_with_what_it_measured_and_its_ga
     assert record["outcome"]["gap_analysis"]["file"] == "gap_report.json"
     delivered = Path(finished["delivery"]["directory"]) / "gap_report.json"
     assert json.loads(delivered.read_text())["segment"] == "baseline"
+    # it delivered no model, so the cache keeps its kept checkpoint
+    assert segments.cleaned[-1][1] == [str(cached(tmp_path / "checkpoints", "baseline"))]
 
 
 def test_a_segment_plan_shows_only_the_methods_its_segments_ran(run):
