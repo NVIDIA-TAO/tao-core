@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from khai.core.errors import ConflictError
+from khai.core.errors import ConflictError, NotFoundError
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR, PlanSupervisor
 from khai.harness.cv.loop.backend import CvPlanBackend
 from khai.harness.planning.manager import (
@@ -505,3 +505,28 @@ def test_each_queued_plan_gets_its_place_and_wait_in_the_order_plans_are_submitt
     assert waits(1) == [("q1", 1, 3, 300), ("q2", 2, 3, 600), ("q3", 3, 3, 1500)]
     # No slot at all: nothing can be estimated, the places stay.
     assert waits(0, here=()) == [("q1", 1, 3, None), ("q2", 2, 3, None), ("q3", 3, 3, None)]
+
+
+def test_a_plan_whose_conversation_is_missing_is_logged_as_a_warning_without_a_traceback(
+    tmp_path, chat_loop, caplog
+):
+    """A gateway with a new session store has no conversation for an older plan's owner."""
+
+    class MissingSessionHost:
+        async def supervise_agent(self, owner, agent, plan_id, command, earlier_reports):
+            raise NotFoundError("session_not_found", "Conversation was not found")
+
+    plan = {"plan_id": "plan-1", "owner": OWNER}
+    actions = Actions({"status": {"commands": [COMMAND]}, "runs": {"runs": []}})
+    executor = _executor(tmp_path, actions)
+    executor.start(MissingSessionHost(), chat_loop)
+    try:
+        with caplog.at_level("WARNING", logger=plan_executor._LOGGER.name):
+            _handled_once(executor, plan)
+            assert not executor.handle_commands(plan)  # still waits COMMAND_RETRY_SECONDS
+    finally:
+        executor.stop(5)
+
+    [record] = [r for r in caplog.records if "plan commands failed" in r.getMessage()]
+    assert record.levelname == "WARNING" and record.exc_info is None
+    assert "session_not_found" in record.getMessage()

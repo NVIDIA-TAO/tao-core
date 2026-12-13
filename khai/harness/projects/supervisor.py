@@ -300,14 +300,24 @@ class PlanExecutor:
     def _handled(self, plan_id: str, done: Future[None]) -> None:
         with self._lock:
             self._handling.pop(plan_id, None)
-        if not done.cancelled() and done.exception() is not None:
+        error = None if done.cancelled() else done.exception()
+        if error is not None:
             self._retry_later(plan_id)
-            _LOGGER.error(
-                "plan %s plan commands failed; trying again in %g s",
-                plan_id,
-                COMMAND_RETRY_SECONDS,
-                exc_info=done.exception(),
-            )
+            if isinstance(error, KhaiError):  # e.g. the plan's conversation is not in this gateway's store
+                _LOGGER.warning(
+                    "plan %s plan commands failed: %s (%s); trying again in %g s",
+                    plan_id,
+                    error.info.message,
+                    error.info.code,
+                    COMMAND_RETRY_SECONDS,
+                )
+            else:
+                _LOGGER.error(
+                    "plan %s plan commands failed; trying again in %g s",
+                    plan_id,
+                    COMMAND_RETRY_SECONDS,
+                    exc_info=error,
+                )
         self.on_done()
 
 
