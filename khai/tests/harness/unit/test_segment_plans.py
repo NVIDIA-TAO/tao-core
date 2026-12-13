@@ -442,11 +442,19 @@ def test_a_gap_analysis_plan_finishes_completed_with_what_it_measured_and_its_ga
     assert json.loads(delivered.read_text())["segment"] == "baseline"
 
 
-def test_a_segment_plan_shows_the_methods_its_segments_run_with(run):
+def test_a_segment_plan_shows_only_the_methods_its_segments_ran(run):
     harness, _, plan_id = run
     harness.service.run_segment("seg-1", plan_id, BASELINE)
+    # an evaluation runs no method, so nothing is reported as sent to a VLM
+    assert _until_waiting(harness, plan_id)["attempts"][0]["methods"] == {}
+    steps = [
+        *ROUND_1["steps"],
+        {"id": "gap", "op": "analyze", "in": {"evaluation": "@eval"}},
+        {"id": "mine", "op": "mine", "in": {"report": "@gap", "pool": "role:mining_pool"}},
+    ]
+    harness.service.run_segment("seg-2", plan_id, {**ROUND_1, "steps": steps})
     methods = _until_waiting(harness, plan_id)["attempts"][0]["methods"]
-    assert methods["mining"]["name"] == "knn_embedding"
+    assert methods["mining"]["name"] == "knn_embedding"  # the plan's method of the module it ran
 
 
 def test_the_next_teacher_starts_an_attempt_that_waits_for_its_own_baseline(run):

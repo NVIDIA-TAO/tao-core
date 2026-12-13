@@ -128,7 +128,7 @@ from khai.harness.cv.runner.mining import mining_method
 from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets, masked_json
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.segment_session import SegmentSessions, plan_methods, segment_job_id
-from khai.harness.cv.segments import BUILTINS, OPS
+from khai.harness.cv.segments import BUILTINS, OP_MODULES, OPS
 from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
     FROM_DEFAULT,
@@ -2163,17 +2163,23 @@ class CvService:
 
     def _data_gear_methods(self, plan_id: str, stages: list[Stage], attempt: int) -> Mapping[str, Any]:
         """The CV methods the attempt's Data Gear job ran with (``{module: {name, params}}``); for a plan
-        run in segments, those of the attempt's first segment (the plan's: each segment carries them)."""
+        run in segments, the plan's (each segment carries them) whose module a step of the attempt's
+        segments runs: a plan that analyses nothing sends nothing to a VLM."""
         for stage in stages:
             if stage.attempt == attempt and stage.gear is Gear.DATA:
                 for step in self._store.steps(stage):
                     methods = (((step.job or {}).get("request") or {}).get("data_gear") or {}).get("methods")
                     if methods:
                         return methods
-        for segment in self._store.segments(plan_id):
-            if segment.attempt == attempt and segment.job.get("methods"):
-                return segment.job["methods"]
-        return {}
+        segments = [segment for segment in self._store.segments(plan_id) if segment.attempt == attempt]
+        ran = {
+            OP_MODULES[step["op"]].value
+            for segment in segments
+            for step in segment.job["segment"]["steps"]
+            if step.get("op") in OP_MODULES
+        }
+        methods = next((segment.job["methods"] for segment in segments if segment.job.get("methods")), {})
+        return {module: spec for module, spec in methods.items() if module in ran}
 
     def _methods_view(self, methods: Mapping[str, Any]) -> dict[str, Any]:
         """``methods`` (``_data_gear_methods``), each one that asks a VLM with its ``vlm``: the model

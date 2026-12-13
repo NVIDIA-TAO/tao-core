@@ -54,6 +54,7 @@ MAX_STEPS = 32
 
 OPS = ("evaluate", "analyze", "mine", "train")  # the op steps built so far
 BUILTINS = ("keep_best",)  # the builtin steps built so far
+OP_MODULES = {"analyze": Module.GAP_ANALYSIS, "mine": Module.MINING}  # the method module each op runs
 PLANNED_BUILTINS = ("freeze", "benchmark_score")  # in the design, not built yet
 # The inputs each step kind takes: input -> {source kind -> the path of the value in the source's
 # result}. ``start``, ``best``, ``best.eval`` and ``trained`` are the plan's own references.
