@@ -149,6 +149,10 @@ class PlanSupervisor:
     def __init__(self, definition: AgentDefinition, llm: LLMPort, builder: ContextBuilder) -> None:
         self._agent = TaskAgent(definition, llm, builder)
 
+    def read_only(self, tool: str) -> bool:
+        """Whether the supervisor's tool named ``tool`` changes nothing."""
+        return self._agent.read_only(tool)
+
     async def run(
         self,
         task: SuperviseTask,

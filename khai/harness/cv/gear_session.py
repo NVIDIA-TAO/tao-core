@@ -1837,6 +1837,10 @@ class GearSessions:
         self._save(job_id, {"job": request, "state": SessionState.SUBMITTED})
         self._drive(job_id)
 
+    def known(self, job_id: str) -> bool:
+        """Whether ``job_id`` has a session (``submit`` started it)."""
+        return self._load(job_id) is not None
+
     def change_runtime_config(self, job_id: str, config: Mapping[str, Any]) -> None:
         """Merge ``config`` (settings that change only how the work runs: the model's
         ``runtime_config``, which its binding's identity leaves out) into the session's model

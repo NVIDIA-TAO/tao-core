@@ -75,7 +75,8 @@ a quarter of the result's JSON characters; None keeps every result whole).
 - A shorter result, a failure and a skill read stay whole. Either way, a result stays as the agent
   last saw it until compaction summarizes that part of the exchange.
 - Each summary is made once and kept with the run (`ContextInput.result_summaries`, by call id, and
-  the checkpoint's `result_summaries`). It replaces a result near the end of the request, so the
+  the checkpoint's `result_summaries`). A later call of the run that returns the same result (same
+  tool, arguments and output: `summary_key`) reuses it, logged as `context.result_summary_reused`. It replaces a result near the end of the request, so the
   requests before and after share their prefix, which the provider's prompt cache serves.
 - A summary call that fails, times out (the agent's `model_timeout_seconds`), stops early or is no
   shorter than the result leaves the result whole. A summary still running when the run ends is

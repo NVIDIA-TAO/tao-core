@@ -47,6 +47,10 @@ _LOGGER = logging.getLogger(__name__)
 T = TypeVar("T")
 EARLIER_REPORTS = 5
 LEASED = "plan_leased"
+# How long a plan's commands wait after handling them failed (the plan agent raised, or its run
+# ended without a report) before they are handed again, so a failure that repeats at once does
+# not wake the plan agent every scheduler round.
+COMMAND_RETRY_SECONDS = 60.0
 
 
 class PlanExecutor:
@@ -70,6 +74,7 @@ class PlanExecutor:
         self._lock = threading.Lock()  # guards _executing: thread 2 submits, thread 3 finishes
         self._executing: dict[str, Future[None]] = {}
         self._handling: dict[str, Future[None]] = {}  # plans whose commands handle_commands handles
+        self._retry_at: dict[str, float] = {}  # plans whose command handling failed: when to try again
         # The last status each executing plan read: its owner, the status and when (epoch seconds).
         self._latest: dict[str, tuple[str, Mapping[str, Any], float]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -138,12 +143,15 @@ class PlanExecutor:
 
     def handle_commands(self, plan: Mapping[str, Any]) -> bool:
         """Wake the plan agent for the pending plan commands of ``plan`` (a ``queue``
-        ``commands`` entry) on thread 3; False when they are already being handled. Thread-safe."""
+        ``commands`` entry) on thread 3; False when they are already being handled, or handling them
+        failed less than ``COMMAND_RETRY_SECONDS`` ago. Thread-safe."""
         if self._loop is None:
             raise RuntimeError("the plan executor is not started")
         plan_id = plan["plan_id"]
         with self._lock:
             if plan_id in self._handling or plan_id in self._executing:
+                return False
+            if time.monotonic() < self._retry_at.get(plan_id, 0.0):
                 return False
             future = asyncio.run_coroutine_threadsafe(self._handle_commands(dict(plan)), self._loop)
             self._handling[plan_id] = future
@@ -205,8 +213,8 @@ class PlanExecutor:
 
     async def _handle_commands(self, plan: dict[str, Any]) -> None:
         """Each pending plan command once, oldest first, read again before each one (handling
-        one can move the rest to the plan that replaced this one); one that fails waits for the
-        next round of the scheduler."""
+        one can move the rest to the plan that replaced this one); one that fails (the plan agent
+        raised, or its run ended without a report) is tried again after ``COMMAND_RETRY_SECONDS``."""
         owner, plan_id = plan["owner"], plan["plan_id"]
         with bind(session_id=owner, plan_id=plan_id):
             handled: set[str] = set()
@@ -214,9 +222,12 @@ class PlanExecutor:
                 status = await self._call(self._backend.status, owner, plan_id)
                 pending = [c for c in status["commands"] if c["command_id"] not in handled]
                 if not pending:
+                    with self._lock:
+                        self._retry_at.pop(plan_id, None)
                     return
                 handled.add(pending[0]["command_id"])
                 if not await self._supervise(owner, plan_id, pending[0]):
+                    self._retry_later(plan_id)
                     return
 
     async def _supervise(self, owner: str, plan_id: str, command: Mapping[str, Any] | None = None) -> bool:
@@ -282,11 +293,21 @@ class PlanExecutor:
             _LOGGER.error("plan %s execution failed", plan_id, exc_info=done.exception())
         self.on_done()
 
+    def _retry_later(self, plan_id: str) -> None:
+        with self._lock:
+            self._retry_at[plan_id] = time.monotonic() + COMMAND_RETRY_SECONDS
+
     def _handled(self, plan_id: str, done: Future[None]) -> None:
         with self._lock:
             self._handling.pop(plan_id, None)
         if not done.cancelled() and done.exception() is not None:
-            _LOGGER.error("plan %s plan commands failed", plan_id, exc_info=done.exception())
+            self._retry_later(plan_id)
+            _LOGGER.error(
+                "plan %s plan commands failed; trying again in %g s",
+                plan_id,
+                COMMAND_RETRY_SECONDS,
+                exc_info=done.exception(),
+            )
         self.on_done()
 
 

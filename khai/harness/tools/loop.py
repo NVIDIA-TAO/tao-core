@@ -17,7 +17,7 @@ from khai.core.llm.retry import RetryPolicy, with_retries
 from khai.core.telemetry import observe
 from khai.harness.context.checkpoints import CheckpointPersistenceError, LoopCheckpoint
 from khai.harness.context.compaction import ContextCompactor
-from khai.harness.context.tool_results import long_result, summarize_result
+from khai.harness.context.tool_results import long_result, summarize_result, summary_key
 from khai.harness.logs import elapsed_ms, log_event, notice_logger
 from khai.harness.tools.dispatcher import DispatchContext
 from khai.harness.tools.registry import ToolContext
@@ -52,7 +52,9 @@ async def run_tool_loop(
     history, task, the exchange so far). Tool calls run one after another through the dispatcher,
     which turns every outcome into a tool result. A result over the definition's
     ``long_tool_result_tokens`` is summarized by the same model while the next call reads it whole;
-    the request after that carries the summary instead (``context.tool_results``). The run fails
+    the request after that carries the summary instead (``context.tool_results``). A call that
+    returns the same result as an earlier one of the run (same tool, arguments and output) reuses
+    its summary, logged as ``context.result_summary_reused``. The run fails
     with ``tool_rounds_exhausted``
     after ``max_model_turns`` calls that still ask for tools, ``tool_calls_exhausted`` past
     ``max_tool_calls``, ``context_budget_exceeded`` when a request used more than the input
@@ -127,7 +129,6 @@ async def _run(
             exchange_summary=current.exchange_summary,
             result_summaries=current.result_summaries,
         )
-        tool_context.last_checkpoint = snapshot
         if tool_context.checkpoint is not None:
             try:
                 await tool_context.checkpoint(snapshot)
@@ -135,6 +136,9 @@ async def _run(
                 raise
             except Exception as error:
                 raise CheckpointPersistenceError("Agent checkpoint could not be committed") from error
+        # Only a saved checkpoint: a run that stops while saving one (a timeout while it waits for
+        # the session's lock) reports the last saved one, not a pending call that never ran.
+        tool_context.last_checkpoint = snapshot
 
     # Persist the complete source before a summarizer or tools can do any work.
     await save(context)
@@ -152,6 +156,7 @@ async def _run(
             retrieval_seconds=round(prepared.retrieval_seconds, 3),
         )
     summarizing: dict[str, asyncio.Task[str | None]] = {}  # long results' summaries, by call id
+    made: dict[str, asyncio.Task[str | None]] = {}  # the same, by ``summary_key``: one per result a run
     newest: set[str] = set()  # the calls of the latest model turn, whose results no call has read
     try:
         for index in range(limits.max_model_turns):
@@ -195,15 +200,20 @@ async def _run(
                 context = replace(context, exchange=exchange)
                 await save(context)
                 if long_result(call, result, limits.long_tool_result_tokens):
-                    summarizing[call.call_id] = asyncio.create_task(
-                        summarize_result(llm, definition, call, result, builder.retries)
-                    )
+                    key = summary_key(call, result)
+                    if key in made:  # the same call returned the same result earlier in this run
+                        log_event(_LOGGER, "context.result_summary_reused", tool=call.name)
+                    else:
+                        made[key] = asyncio.create_task(
+                            summarize_result(llm, definition, call, result, builder.retries)
+                        )
+                    summarizing[call.call_id] = made[key]
         raise ProviderError(
             "tool_rounds_exhausted",
             f"The model still asked for tools after {limits.max_model_turns} calls",
         )
     finally:  # a summary no request will carry: the run ended
-        for task in summarizing.values():
+        for task in made.values():
             task.cancel()
 
 

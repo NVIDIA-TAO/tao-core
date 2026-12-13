@@ -681,11 +681,13 @@ class LoopStore:
         )
 
     def update_segment(self, segment: Segment) -> None:
+        """Save the segment's state, and its request (``job``: a resume's ``runtime_config`` changes it)."""
         self._connection.execute(
-            "UPDATE segments SET status = ?, digest = ?, error_code = ?, gpu_seconds = ?, ended_at = ?"
-            " WHERE plan_id = ? AND idx = ?",
+            "UPDATE segments SET status = ?, job = ?, digest = ?, error_code = ?, gpu_seconds = ?,"
+            " ended_at = ? WHERE plan_id = ? AND idx = ?",
             (
                 segment.status.value,
+                _dump(segment.job),
                 segment.digest,
                 segment.error_code,
                 segment.gpu_seconds,

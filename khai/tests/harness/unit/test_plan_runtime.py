@@ -5,6 +5,7 @@
 
 import asyncio
 import threading
+import time
 
 import pytest
 
@@ -18,6 +19,7 @@ from khai.harness.planning.manager import (
     queue_places,
     without_raw_error,
 )
+from khai.harness.projects import supervisor as plan_executor
 from khai.harness.projects.supervisor import PlanExecutor
 
 OWNER = "session-1"
@@ -392,6 +394,55 @@ def test_the_commands_are_read_again_after_each_one_is_handled(tmp_path):
     )
 
     assert [task["command"]["command_id"] for task in supervisor.inputs] == ["command-1"]
+
+
+class StuckHost:
+    """A chat host whose plan-agent runs are refused at once, as a run left waiting for
+    reconciliation makes every later one."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def supervise_agent(self, owner, agent, plan_id, command, earlier_reports):
+        self.calls += 1
+        raise ConflictError("agent_reconciliation_required", "needs reconciliation")
+
+
+def _handled_once(executor, plan):
+    """Hand ``plan``'s commands to the started ``executor`` and wait until it is done with them."""
+    assert executor.handle_commands(plan)
+    deadline = time.monotonic() + 5
+    while executor.busy(plan["plan_id"]):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_plan_commands_whose_handling_failed_are_not_handed_again_at_once(tmp_path, chat_loop, monkeypatch):
+    """The plan agent's run for a command was refused at once (07:52 on Dec 13 it was, twice a
+    second for 20 minutes): the command is handed again only after ``COMMAND_RETRY_SECONDS``."""
+    plan = {"plan_id": "plan-1", "owner": OWNER}
+    actions = Actions({"status": {"commands": [COMMAND]}, "runs": {"runs": []}})
+
+    host = StuckHost()
+    executor = _executor(tmp_path, actions)
+    executor.start(host, chat_loop)
+    try:
+        _handled_once(executor, plan)
+        assert executor.handle_commands(plan) is False  # still within COMMAND_RETRY_SECONDS
+        assert host.calls == 1
+    finally:
+        executor.stop(5)
+
+    monkeypatch.setattr(plan_executor, "COMMAND_RETRY_SECONDS", 0.0)
+    host = StuckHost()
+    executor = _executor(tmp_path, actions)
+    executor.start(host, chat_loop)
+    try:
+        _handled_once(executor, plan)
+        _handled_once(executor, plan)  # the wait is over: handed again
+        assert host.calls == 2
+    finally:
+        executor.stop(5)
 
 
 def test_the_scheduler_has_plan_commands_of_plans_without_an_execution_handled(tmp_path, chat_loop):

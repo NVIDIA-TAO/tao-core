@@ -285,8 +285,8 @@ class AgentModel:
     """Asks for ``run_code`` ``calls`` times (step 1, 2, ...), then answers; each summary request
     gets ``summary``, once ``release`` is set when one is given."""
 
-    def __init__(self, calls: int, release: asyncio.Event | None = None):
-        self.calls, self.summary, self.release = calls, "c1 printed 12,000 x", release
+    def __init__(self, calls: int, release: asyncio.Event | None = None, step: int | None = None):
+        self.calls, self.summary, self.release, self.step = calls, "c1 printed 12,000 x", release, step
         self.agent_requests, self.summary_requests, self.cancelled = [], [], False
 
     async def generate(self, request):
@@ -305,7 +305,9 @@ class AgentModel:
             return LLMTurn(
                 text="",
                 finish_reason=FinishReason.TOOL_USE,
-                tool_calls=(ToolCall(call_id=f"c{number}", name="run_code", arguments={"step": number}),),
+                tool_calls=(
+                    ToolCall(call_id=f"c{number}", name="run_code", arguments={"step": self.step or number}),
+                ),
             )
         return LLMTurn(text="Done", finish_reason=FinishReason.END_TURN)
 
@@ -349,6 +351,27 @@ def test_the_loop_shows_a_long_result_whole_once_then_carries_its_summary():
     assert outputs(result.exchange) == {"c1": {"stdout": LONG}, "c2": {"stdout": "short"}}
     assert result.checkpoint.result_summaries == {"c1": "c1 printed 12,000 x"}
     assert result.checkpoint.to_state()["result_summaries"] == {"c1": "c1 printed 12,000 x"}
+
+
+def test_the_same_long_result_returned_again_in_a_run_reuses_its_summary(caplog):
+    """On Dec 13 the CV agent read the same 13k-token ``model`` result twice in one run and each was
+    summarized again (34 s and 40 s on Qwen): the same call returning the same result in a run is
+    summarized once."""
+    model = AgentModel(calls=3, step=1)  # c1, c2 and c3 all run step 1
+
+    async def scenario():
+        context = ContextInput(definition=DEFINITION, task={"plan_id": "p1"})
+        builder = run_code_builder({1: LONG})
+        return await run_tool_loop(model, builder, context, ToolContext(owner="o", invocation_id="i"))
+
+    with caplog.at_level(logging.INFO, logger="khai.harness.tools.loop"):
+        result = asyncio.run(scenario())
+
+    assert len(model.summary_requests) == 1
+    summary = "c1 printed 12,000 x"
+    assert result.checkpoint.result_summaries == {"c1": summary, "c2": summary}  # c3: read by the answer
+    reused = [record for record in caplog.records if record.getMessage() == "context.result_summary_reused"]
+    assert [record.khai_event_fields["tool"] for record in reused] == ["run_code", "run_code"]
 
 
 def test_a_summary_still_running_when_the_run_ends_is_cancelled():

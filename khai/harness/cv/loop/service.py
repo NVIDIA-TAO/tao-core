@@ -2217,9 +2217,13 @@ class CvService:
         return (stage.judgment or {}).get("targets", {})
 
     def _change_runtime_config(self, stage: Stage, config: Mapping[str, Any]) -> None:
-        """Give the stage's gear session ``config``: only settings its teacher names ``runtime_config``
-        (they change how the work runs, not what it learns or measures), else ``not_runtime_config``."""
-        attempt = self._attempt(stage.plan_id, stage.attempt)
+        """Give the stage's gear session ``config`` (``_check_runtime_config``)."""
+        self._check_runtime_config(self._attempt(stage.plan_id, stage.attempt), config)
+        self._runner.change_runtime_config(stage, config)
+
+    def _check_runtime_config(self, attempt: Attempt, config: Mapping[str, Any]) -> None:
+        """Only settings the attempt's teacher names ``runtime_config`` (they change how the work runs,
+        not what it learns or measures) change on a resume, else ``not_runtime_config``."""
         manifest = self._context.host(attempt.model_id).binding.spec.manifest
         allowed = sorted(manifest.get("runtime_config") or ())
         others = sorted(path for path, _ in _settings(config) if path not in allowed)
@@ -2230,7 +2234,6 @@ class CvService:
                 f" ({', '.join(allowed) or f'{attempt.model_id} names none'}); not {', '.join(others)}",
                 {"settings": others, "allowed": allowed},
             )
-        self._runner.change_runtime_config(stage, config)
 
     def _ended_by_killed_job(self, plan: Plan) -> bool:
         """Whether ``plan`` ended ``exhausted`` because its last stage's Job was killed (``killed_job``):
@@ -2395,14 +2398,16 @@ class CvService:
         chosen = ((gears.get("methods") or {}).get(Module.MINING.value) or {}).get("name")
         mining = chosen or mining_method(self._context.defaults)
         methods, config = plan_methods(gears, self._catalog.get(attempt.model_id), mining)
-        earlier = [item.name for item in self._store.segments(plan.plan_id) if item.attempt == attempt.number]
+        earlier = [item for item in self._store.segments(plan.plan_id) if item.attempt == attempt.number]
+        if earlier:  # the last segment's request holds the runtime_config a resume gave: it carries on
+            config = merged(config, earlier[-1].job["config"])
         task = plan.spec["source_task"]
         devices = _gpu_devices(task)
         return {
             "plan_id": plan.plan_id,
             "revision": attempt.revision,
             "segment": dict(segment),
-            "after": earlier,
+            "after": [item.name for item in earlier],
             "binding": attempt.model_id,
             "checkpoint": gears["model"]["checkpoint"],
             "config": config,
@@ -2657,21 +2662,30 @@ class CvService:
     ) -> dict[str, Any]:
         """Run the plan's failed segment again: the next reconcile submits it, and its session goes on
         where it stopped (checking its worker again; a step its host killed or a rate limit failed runs
-        again)."""
-        if runtime_config:
-            raise ValidationError(
-                "not_runtime_config", "A plan run in segments takes no runtime_config: write a new segment"
-            )
+        again). ``runtime_config`` (``_check_runtime_config``) goes into the segment's request and its
+        session's configuration, so its steps still to run use it, and the attempt's later segments
+        keep it (``_segment_request``)."""
         segment = self._store.segments(plan.plan_id)[-1]
+        job = segment.job
+        if runtime_config:
+            self._check_runtime_config(self._attempt(plan.plan_id, segment.attempt), runtime_config)
+            job = {**job, "config": merged(job["config"], runtime_config)}
+            if self._ports.segments.known(segment.job_id):  # else the reconcile submits ``job``
+                self._ports.segments.change_runtime_config(segment.job_id, runtime_config)
         self._store.update_segment(
-            replace(segment, status=StepStatus.SUBMITTING, digest=None, error_code=None, ended_at=None)
+            replace(
+                segment, job=job, status=StepStatus.SUBMITTING, digest=None, error_code=None, ended_at=None
+            )
         )
         failed_for = now - (segment.ended_at if segment.ended_at is not None else now)
         by = f" by itself ({plan.auto_resumes + 1} of {self._ports.max_auto_resumes})" if automatic else ""
+        reason = f"resumed{by}: segment {segment.name} checks its worker again and runs on"
+        if runtime_config:
+            reason += ", with " + ", ".join(f"{path} {value}" for path, value in _settings(runtime_config))
         plan = replace(
             plan,
             status=LoopStatus.RUNNING,
-            reason=f"resumed{by}: segment {segment.name} checks its worker again and runs on",
+            reason=reason,
             started_at=(plan.started_at if plan.started_at is not None else now) + failed_for,
             executor_id=None,
             lease_until=None,
@@ -2690,6 +2704,7 @@ class CvService:
             failed_for_s=round(failed_for, 1),
             automatic=automatic,
             auto_resumes=plan.auto_resumes,
+            runtime_config=dict(runtime_config) if runtime_config else None,
         )
         return {
             "plan_id": plan.plan_id,

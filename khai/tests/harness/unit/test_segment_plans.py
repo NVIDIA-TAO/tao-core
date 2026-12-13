@@ -63,6 +63,13 @@ class ScriptedSegments:
         self.closed: list[str] = []
         self.cleaned: list[tuple[list[str], list[str]]] = []
         self.kept_trained: list[bool] = []  # what each kept call was asked: the trained checkpoint or not
+        self.runtime_changes: list[tuple[str, dict[str, Any]]] = []
+
+    def known(self, job_id: str) -> bool:
+        return job_id in self.jobs
+
+    def change_runtime_config(self, job_id: str, config: dict[str, Any]) -> None:
+        self.runtime_changes.append((job_id, config))
 
     def problems(self, request: dict[str, Any]) -> list[str]:
         self.checked.append(request)
@@ -267,6 +274,35 @@ def test_a_rate_limited_segment_fails_the_plan_and_resuming_runs_it_again(run):
     assert resumed["status"] == "running" and resumed["segment"] == "baseline"
     assert _until_waiting(harness, plan_id)["status"] == "awaiting_decision"
     assert segments.submitted == [f"{plan_id}.1.baseline"] * 2
+
+
+def test_a_killed_segment_resumes_with_fewer_workers_and_the_attempts_later_segments_keep_them(
+    run, monkeypatch
+):
+    """On Dec 13 a segment plan's mine step was killed for memory and its resume could not lower
+    ``inference.num_workers``: a segment plan resumes with its teacher's ``runtime_config``, which its
+    session gets for the steps still to run, and the attempt's later segments keep."""
+    harness, segments, plan_id = run
+    model = harness.service._attempt(plan_id, 1).model_id
+    manifest = harness.service._context.host(model).binding.spec.manifest
+    monkeypatch.setitem(manifest, "runtime_config", ["inference.num_workers"])
+    segments.ends["baseline"] = (JobState.FAILED, JOB_KILLED, 60.0)
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    assert _until_waiting(harness, plan_id)["status"] == "failed"
+    segments.ends.pop("baseline")
+
+    with pytest.raises(ValidationError) as refused:  # a setting that can change results does not change
+        harness.service.resume_plan("resume-0", plan_id, runtime_config={"train": {"lr": 0.1}})
+    assert (refused.value.code, segments.runtime_changes) == ("not_runtime_config", [])
+
+    workers = {"inference": {"num_workers": 2}}
+    assert harness.service.resume_plan("resume-1", plan_id, runtime_config=workers)["status"] == "running"
+    assert segments.runtime_changes == [(f"{plan_id}.1.baseline", workers)]
+    assert harness.service.status(plan_id)["reason"].endswith(", with inference.num_workers 2")
+    assert _until_waiting(harness, plan_id)["status"] == "awaiting_decision"
+
+    harness.service.run_segment("seg-2", plan_id, ROUND_1)
+    assert segments.checked[-1]["config"]["inference"] == {"num_workers": 2}
 
 
 @pytest.mark.parametrize(

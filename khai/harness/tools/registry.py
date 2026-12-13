@@ -45,7 +45,8 @@ class ToolContext:
     ``created_plan_id`` is the last plan a khai.cv action created; ``posted_command`` is whether a
     ``plan-command`` action posted a plan command. ``invocation_id`` is local runtime identity;
     ``checkpoint`` persists original private progress before external effects, and
-    ``last_checkpoint`` lets failure handling preserve pending calls without inventing results.
+    ``last_checkpoint``, the last checkpoint ``checkpoint`` saved, lets failure handling preserve
+    pending calls without inventing results (a call whose checkpoint was never saved never ran).
     ``user_prompts`` are the conversation's user prompts up to this turn's, oldest first
     (``{"message_id", "text"}``; a sub-agent's run sees its turn's): a plan the turn creates keeps those
     since the conversation's plan before it in its record (``plan.json``), and a proposal or plan

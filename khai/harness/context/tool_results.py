@@ -20,6 +20,7 @@ the request, so consecutive requests share the prefix the provider's prompt cach
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -108,6 +109,24 @@ def tokens(message: Message) -> int:
     return len(json.dumps(message.to_dict(), default=str)) // 4
 
 
+def _summary_input(call: ToolCall, result: ToolResult) -> str:
+    """What a summary of ``result``, of ``call``, is made from: the tool, its arguments (shortened)
+    and the result's output."""
+    arguments = _shorten(call.raw_arguments if call.arguments is None else call.arguments)
+    return json.dumps(
+        {"tool": call.name, "arguments": arguments, "result": result.to_dict()["output"]},
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+
+
+def summary_key(call: ToolCall, result: ToolResult) -> str:
+    """The same for two calls whose summaries would be made from the same thing (the same tool,
+    arguments and output), so a run summarizes such a result once."""
+    return hashlib.sha256(_summary_input(call, result).encode()).hexdigest()
+
+
 async def summarize_result(
     llm: LLMPort, definition: AgentDefinition, call: ToolCall, result: ToolResult, retries: RetryPolicy
 ) -> str | None:
@@ -119,21 +138,12 @@ async def summarize_result(
     tokens, or ``context.result_summary_failed``, with why and, for a reply that was rejected, how
     it ended; never the result or the summary."""
     timeout = definition.limits.model_timeout_seconds
-    arguments = _shorten(call.raw_arguments if call.arguments is None else call.arguments)
     request = LLMRequest(
         request_id=uuid.uuid4().hex,
         model=replace(definition.model, thinking=False),
         messages=(
             Message(role=definition.instruction_role, content=RESULT_SUMMARY_INSTRUCTIONS),
-            Message(
-                role=Role.USER,
-                content=json.dumps(
-                    {"tool": call.name, "arguments": arguments, "result": result.to_dict()["output"]},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    default=str,
-                ),
-            ),
+            Message(role=Role.USER, content=_summary_input(call, result)),
         ),
     )
 
