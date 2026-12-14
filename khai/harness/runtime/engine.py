@@ -71,8 +71,9 @@ _END = object()
 
 @dataclass(frozen=True, kw_only=True)
 class ChatEvent:
-    """One server-sent event: ``accepted``, then ``message`` or ``error``, then ``done``; a stream that
-    asks for them also gets a ``keepalive`` for each silent interval."""
+    """One server-sent event: ``accepted``, a ``tool`` for each tool call the gateway agent makes (its
+    ``tool`` name and a ``summary`` snippet of its arguments), then ``message`` or ``error``, then
+    ``done``; a stream that asks for them also gets a ``keepalive`` for each silent interval."""
 
     name: str
     data: dict[str, Any]
@@ -681,6 +682,18 @@ class ChatService:
             invocation_id=invocation_key.invocation_id,
             checkpoint=checkpoint,
             user_prompts=_user_prompts(prepared.transcript),
+            on_tool=lambda tool, summary: queue.put(
+                ChatEvent(
+                    name="tool",
+                    data={
+                        "api_version": API_VERSION,
+                        "session_id": key.session_id,
+                        "request_id": request_id,
+                        "tool": tool,
+                        "summary": summary,
+                    },
+                )
+            ),
         )
         window = await self._history_window(prepared)
         try:

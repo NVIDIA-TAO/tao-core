@@ -136,9 +136,16 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         ):
             application = await ApplicationFactory(config).open()
             self.addAsyncCleanup(application.close_resources)
-            for request in ("Propose a plan", "Show the pending plan again"):
+            for request, tool_call in (
+                ("Propose a plan", ("cv_agent", "Train a retrieval model")),
+                ("Show the pending plan again", ("plan_proposal", "{}")),
+            ):
                 events = await self.turn(application.chat, request)
-                self.assertEqual([name for name, _ in events], ["accepted", "message", "done"])
+                # the gateway agent's own tool call is announced, with a snippet of its arguments
+                self.assertEqual([name for name, _ in events], ["accepted", "tool", "message", "done"])
+                self.assertEqual((events[1][1]["tool"], events[1][1]["summary"]), tool_call)
+                self.assertEqual((events[1][1]["api_version"], events[1][1]["session_id"]), (1, "s1"))
+                events = [events[0], *events[2:]]
                 self.assertEqual(events[1][1]["content"], (
                     "The plan supervisor and all LLM-backed gear steps are configured to use operator/deft-vision"
                     " at https://deft.example/v1."
@@ -219,7 +226,10 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         [plan_id] = session.plan_ids
         self.assertRegex(plan_id, r"^plan-[0-9a-f]{12}$")
         self.assertEqual(
-            events[1][1]["content"], f"Plan {plan_id} was created: queued for execution.\n\n{invented}"
+            [name for name, _ in events], ["accepted", "tool", "message", "done"]
+        )  # plan_approve is announced before its reply
+        self.assertEqual(
+            events[2][1]["content"], f"Plan {plan_id} was created: queued for execution.\n\n{invented}"
         )
 
     async def test_model_receives_system_prompt_then_history_then_new_message(self):

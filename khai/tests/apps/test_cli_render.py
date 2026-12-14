@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from khai.apps.cli.client import GatewayError
-from khai.apps.cli.main import ChatView
+from khai.apps.cli.main import ChatView, _send
 from khai.apps.cli.render import Renderer, _pending_input, live_lines, use_color
 
 
@@ -374,3 +374,35 @@ class QueuedLineTests(unittest.TestCase):
                 "- Plan p3 is queued - 1 of 3 in the queue - it starts when a plan slot is free",
             ],
         )
+
+
+class ToolLinesTests(unittest.TestCase):
+    def test_a_tool_call_is_one_dim_line_and_the_reply_still_follows(self):
+        renderer, out, _ = plain()
+        client = mock.Mock()
+        client.chat_stream.return_value = iter(
+            [
+                ("accepted", {"message_id": "m1"}),
+                ("tool", {"tool": "exec_bash", "summary": "ls -la /data"}),
+                ("tool", {"tool": "plan_propose", "summary": '{"task":{"workflow":"deft"}}'}),
+                ("message", {"content": "Done.", "message_id": "m2"}),
+                ("done", {"status": "completed"}),
+            ]
+        )
+        view = ChatView(client, "s1", renderer, [])
+        client.list_messages.return_value = {"messages": []}
+
+        self.assertIsNone(_send(view, renderer, "go"))
+
+        self.assertEqual(
+            out.getvalue().splitlines(),
+            ["  > exec_bash  ls -la /data", '  > plan_propose  {"task":{"workflow":"deft"}}', "khai> Done."],
+        )
+
+    def test_on_a_terminal_the_line_is_dimmed_and_the_waiting_line_is_cleared_first(self):
+        out = Terminal()
+        renderer = Renderer.for_streams(out, io.StringIO(), {})
+        renderer.tool("exec_bash", "ls")
+        self.assertIn("\033[2m", out.getvalue())
+        self.assertIn("exec_bash  ls\033[0m\n", out.getvalue())
+        self.assertTrue(out.getvalue().startswith("\r"))

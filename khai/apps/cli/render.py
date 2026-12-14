@@ -260,6 +260,14 @@ class Renderer:
             print(self.style(text, "dim"), file=self.out)
             self.flush()
 
+    def tool(self, name: str, summary: str) -> None:
+        """A dimmed line for a tool call the agent is making, above the waiting timer."""
+        with self.lock:
+            self.clear_line()
+            arrow = "▸" if self.unicode else ">"
+            print(self.style(f"  {arrow} {name}  {summary}", "dim"), file=self.out)
+            self.flush()
+
     def error(self, code: str, message: str) -> None:
         """An error, on the error stream."""
         with self.lock:

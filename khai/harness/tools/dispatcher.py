@@ -28,6 +28,21 @@ _LOGGER = logging.getLogger(__name__)
 # start and a digest of the whole, which still tells calls apart.
 LOGGED_CALL_ID_CHARS = 40
 LOGGED_CALL_ID_DIGEST_CHARS = 12
+SUMMARY_CHARS = 80
+# The argument that says most about a call, first found; else the arguments as compact JSON.
+SUMMARY_ARGUMENTS = ("script", "command", "intent", "instruction", "text", "query", "task", "name", "plan_id")
+
+
+def call_summary(call_arguments: Mapping[str, Any]) -> str:
+    """A one-line snippet of a call's arguments for the user to follow, at most ``SUMMARY_CHARS``."""
+    for name in SUMMARY_ARGUMENTS:
+        if isinstance(call_arguments.get(name), str):
+            text = call_arguments[name]
+            break
+    else:
+        text = json.dumps(call_arguments, separators=(",", ":"), default=str)
+    text = " ".join(text.split())
+    return text if len(text) <= SUMMARY_CHARS else text[: SUMMARY_CHARS - 1] + "…"
 
 
 def logged_call_id(call_id: str) -> str:
@@ -227,6 +242,8 @@ class ToolDispatcher:
         timeout = context.tool_timeout_seconds
         if binding.timeout_seconds is not None:
             timeout = min(timeout, binding.timeout_seconds)
+        if context.tool_context.on_tool is not None:
+            context.tool_context.on_tool(call.name, call_summary(arguments(call)))
         # Handlers get a detached ordinary JSON tree, not frozen wire containers.
         operation = asyncio.create_task(binding.handler(arguments(call), context.tool_context))
         try:

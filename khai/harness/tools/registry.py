@@ -8,7 +8,7 @@ import inspect
 import json
 import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol
@@ -69,6 +69,8 @@ class ToolContext:
     reply_notices: dict[str, str] = field(default_factory=dict)
     user_prompts: tuple[Mapping[str, str], ...] = ()
     handoff: Mapping[str, Any] | None = None
+    # Told each tool call about to run: its name and a short snippet of its arguments (``call_summary``).
+    on_tool: Callable[[str, str], None] | None = field(default=None, repr=False)
 
 
 class ToolHandler(Protocol):
