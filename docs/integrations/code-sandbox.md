@@ -38,13 +38,13 @@ The factory builds it (`_code_sandbox`) when `config.exec_image` is set (a gatew
 
 Verified in the gateway's OpenShell sandbox (OpenShell 0.1.6, Linux 6.8, Landlock ABI 4): a narrowed script could not open the plan database, list `/var/lib/khai`, read `KHAI_WORK_DIR` itself, open the gateway's `/proc/<pid>/environ`, write outside its folder or create an IPv4 or IPv6 socket; it could read the datasets, write its folder and `/dev/null`, create a Unix socket and start child processes. The tests (`tests/integrations/unit/test_local_sandbox.py`) run real scripts under the real limits and are skipped on a kernel without Landlock.
 
-## A folder scripts may change
+## The derived folder
 
-`KHAI_EXEC_WRITABLE` (`AppConfig.exec_writable`) names one absolute folder, besides an owner's working folder, that scripts may read and change, shared by every owner: where an agent makes a changed copy of a dataset, since the datasets themselves stay read-only. Without it scripts write only their own working folder.
+Besides an owner's working folder, scripts may read and change one folder, `<KHAI_WORK_DIR>/derived` (`DERIVED_DIR` in `apps/bootstrap/factory.py`), shared by every owner. It is where an agent makes a changed copy of a dataset, since the datasets themselves stay read-only. There is no setting for it: the gateway makes the folder at start (`_derived_folder`; if it cannot, it logs a warning and scripts write only their own folder).
 
-- **Where it may be.** The datasets folder, or a folder inside it (the datasets are then read-write, so an agent could change a source dataset; a subfolder such as `datasets/derived` keeps the sources safe). The factory refuses a folder that does not exist, or that is, holds or is inside the gateway's working folder (`KHAI_WORK_DIR`), its databases, logs or the CV service's state (`plans`, jobs, runner): a script that could change those could change the gateway's own state. `invalid_config` names the setting.
-- **In place** (`LocalSandboxSettings.writable`): Landlock gets the folder as a read-write path. A gateway in an OpenShell sandbox must already be allowed to write it: the working folder is mounted read-write, so a folder inside it is; a folder elsewhere needs `KHAI_SANDBOX_MOUNTS` and the policy's `read_write`, or the script's write fails.
-- **On the host** (`OpenShellSandboxSettings.writable`): the folder is bind-mounted read-write at its own path and listed in the sandbox policy's `read_write`; it is then not also mounted read-only.
+- **Why there.** The working folder is the one host folder a gateway in an OpenShell sandbox may already write (it is mounted read-write), and nothing in it that the gateway keeps is reachable from it: the databases, credentials and plan state stay unreadable to scripts.
+- **In place** (`LocalSandboxSettings.writable`): Landlock gets the folder as a read-write path.
+- **On the host** (`OpenShellSandboxSettings.writable`): the folder is bind-mounted read-write at its own path and listed in the sandbox policy's `read_write`.
 - **The agent** is told in the `exec_bash` and `exec_python` descriptions (`the datasets read-only except <folder>, which the script may change`) and by the `run-code` skill: make a changed copy there, never over a source, and never overwrite what is there.
 
 ## Limitations

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
 from khai.core.contracts.scope import AccessScope
-from khai.core.errors import KhaiError, ValidationError, ProviderError
+from khai.core.errors import KhaiError, ProviderError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.telemetry.resource_monitoring import SystemHealth
@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     from khai.integrations.compute.connections import HostWorkerListener
 
 _LOGGER = logging.getLogger(__name__)
+DERIVED_DIR = "derived"  # <KHAI_WORK_DIR>/derived: the one folder agents' scripts may change
 JOURNAL_DIR = "journal"  # <execution root>/journal: the compute controller's journal of its Projects and Jobs
 
 PROVIDER_NAME = "openai-compatible"
@@ -415,9 +416,8 @@ def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
         paths = storage_paths(SessionConfig.load(config.cv.config_path, config.cv.work_dir))
     except KhaiError:  # the CV service reports it where it loads its config
         paths = {}
-    writable = _writable_folders(config, paths)
-    # a folder mounted read-write is not also mounted read-only
-    read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths and paths[name] not in writable)
+    writable = _derived_folder(Path(config.cv.work_dir))
+    read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths)
     if config.exec_in_place:
         sandbox: Any = LocalSandbox(LocalSandboxSettings(read_only=read_only, writable=writable))
     else:
@@ -428,33 +428,16 @@ def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
     return sandbox
 
 
-def _writable_folders(config: AppConfig, paths: Mapping[str, str]) -> tuple[str, ...]:
-    """The folder ``KHAI_EXEC_WRITABLE`` names, for scripts to change, as an absolute path. It must be an
-    existing folder that is not the gateway's working folder or the CV service's state (it may hold the
-    datasets, or be inside them): a script that could change those could change the gateway's own state.
-    ``invalid_config`` otherwise."""
-    if config.exec_writable is None:
+def _derived_folder(work_dir: Path) -> tuple[str, ...]:
+    """The folder scripts may change, ``<KHAI_WORK_DIR>/derived`` (``DERIVED_DIR``), made when missing:
+    where an agent makes a changed copy of a dataset. Empty, with a warning, when it cannot be made."""
+    folder = work_dir / DERIVED_DIR
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        _LOGGER.warning("Agents' scripts cannot change %s: %s", folder, error)
         return ()
-    folder = Path(config.exec_writable).resolve()
-    if not folder.is_dir():
-        raise ValidationError("invalid_config", f"KHAI_EXEC_WRITABLE {config.exec_writable} is not a folder")
-    state = {name: path for name, path in paths.items() if name not in ("datasets", "models")}
-    state |= {"database": config.database.path, "logs": config.cv.log_dir, "cv_config": config.cv.config_path}
-    if config.telemetry.enabled:
-        state["telemetry"] = config.telemetry.database_path(config.database.path)
-    if config.knowledge is not None:
-        state["knowledge"] = config.knowledge.path
-    protected = {name: Path(path).resolve() for name, path in state.items()}
-    protected["work_dir"] = Path(config.cv.work_dir).resolve()
-    for name, path in protected.items():
-        inside_state = name != "work_dir" and path in (folder, *folder.parents)
-        if folder in (path, *path.parents) or inside_state:
-            raise ValidationError(
-                "invalid_config",
-                f"KHAI_EXEC_WRITABLE {folder} holds or is inside the gateway's {name} ({path}): "
-                "name a folder of datasets instead",
-            )
-    return (str(folder),)
+    return (str(folder.resolve()),)
 
 
 def _reap_sandboxes(sandbox: Any) -> None:

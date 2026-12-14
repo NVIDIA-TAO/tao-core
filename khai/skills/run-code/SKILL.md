@@ -23,7 +23,7 @@ parsing a result, computing a number.
   each call starts a new process in the working folder.
 - The site's datasets and the plans' folders can be read at the same paths as on the host, so the
   dataset folders a request names can be read as they are written. Writing there fails, except in
-  the folder the tool description names as one the script may change (when it names one): make a
+  the folder the tool description names as one the script may change (`derived` in the working folder): make a
   changed copy of a dataset there, never in place over its source, and never overwrite what is
   already there. Nothing else of the host can be read, and there are no credentials.
 

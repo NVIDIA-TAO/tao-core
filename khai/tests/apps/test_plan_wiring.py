@@ -16,7 +16,6 @@ from unittest import mock
 import httpx
 import pytest
 from apps_support import make_config
-from khai.core.errors import ValidationError
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.cv_agent import CV_AGENT
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
@@ -167,31 +166,28 @@ class CodeSandboxTests(unittest.TestCase):
         self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
         threads.Thread.assert_called_once()  # what an earlier gateway left is cleared in the background
 
-    def test_scripts_may_change_the_named_folder_and_it_is_not_also_read_only(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
-            root = Path(folder)
-            config, work = self.config(root, exec_image=None, exec_in_place=True)
-            (work / "data" / "derived").mkdir(parents=True)
-            for name, mount in (("datasets", work / "data"), ("inside the datasets", work / "data" / "derived")):
-                with self.subTest(writable=name), mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
-                    sandbox = factory._code_sandbox(replace(config, exec_writable=str(mount)))
-                    self.assertEqual(sandbox.writable, (str(mount.resolve()),))
-                    self.assertEqual(sandbox._settings.read_only, (str(work / "state" / "work"),) if name == "datasets"
-                                     else (str((work / "data").resolve()), str(work / "state" / "work")))
-
-    def test_a_writable_folder_that_holds_or_is_inside_the_gateways_state_is_refused(self):
+    def test_scripts_may_change_the_derived_folder_of_the_working_folder_and_it_is_made_when_missing(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
             config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
-            (work / "data").mkdir()
-            (work / "state" / "work").mkdir(parents=True)
-            missing = work / "nowhere"
-            for refused in (work, work / "state", work / "state" / "work", missing, work.parent):
-                with self.subTest(writable=str(refused)), mock.patch(
-                    "khai.integrations.sandbox.confine.supported", return_value=True
-                ), self.assertRaises(ValidationError) as caught:
-                    factory._code_sandbox(replace(config, exec_writable=str(refused)))
-                self.assertEqual(caught.exception.code, "invalid_config")
-                self.assertIn("KHAI_EXEC_WRITABLE", caught.exception.info.message)
+            self.assertFalse((work / "derived").exists())
+            with mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
+                sandbox = factory._code_sandbox(config)
+            self.assertEqual(sandbox.writable, (str((work / "derived").resolve()),))
+            self.assertTrue((work / "derived").is_dir())
+            # the datasets and the plans stay read-only, whatever is in the derived folder
+            self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
+
+    def test_a_derived_folder_that_cannot_be_made_is_a_warning_and_scripts_change_nothing_else(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
+            config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            (work / "derived").write_text("a file, not a folder")
+            with (
+                mock.patch("khai.integrations.sandbox.confine.supported", return_value=True),
+                self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs,
+            ):
+                sandbox = factory._code_sandbox(config)
+        self.assertEqual(sandbox.writable, ())
+        self.assertIn("cannot change", logs.output[0])
 
     def test_without_landlock_a_gateway_in_a_sandbox_runs_no_scripts(self):
         with tempfile.TemporaryDirectory() as folder:

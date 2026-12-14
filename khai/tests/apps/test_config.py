@@ -103,11 +103,6 @@ class AppConfigTests(unittest.TestCase):
                 config = AppConfig.from_environment({**AGENT, "KHAI_DEPLOY_MODE": mode})
                 self.assertIs(config.exec_in_place, in_place)
 
-    def test_a_folder_for_scripts_to_change_is_optional(self):
-        self.assertIsNone(AppConfig.from_environment(AGENT).exec_writable)
-        chosen = {**AGENT, "KHAI_EXEC_WRITABLE": " /data/derived "}
-        self.assertEqual(AppConfig.from_environment(chosen).exec_writable, "/data/derived")
-
     def test_children_must_be_typed(self):
         base = AppConfig.from_environment(AGENT)
         for bad in ({"server": "127.0.0.1:8650"}, {"database": "/tmp/x.db"}, {"gpu_smoke": "/tmp/smoke"}):
