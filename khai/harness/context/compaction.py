@@ -237,7 +237,12 @@ class ContextCompactor:
         return await asyncio.to_thread(lambda: self._builder.count(self._builder.unpacked(context)))
 
     async def _candidate(self, context: ContextInput, kind: SummaryKind):
-        """Choose the largest complete source prefix that the summarizer can itself receive."""
+        """Choose the largest complete source prefix within ``max_source_tokens``.
+
+        A larger prefix makes one slow, uncached request whose summary must squeeze far more
+        text into the same output cap. When even the first complete block exceeds the batch
+        size, that block alone is used if the model can still receive it.
+        """
         policy = context.definition.compaction
         assert policy is not None
         if kind is SummaryKind.HISTORY:
@@ -282,6 +287,9 @@ class ContextCompactor:
             request.require_supported_by(self._builder.capabilities)
             count = await asyncio.to_thread(self._builder.count, request)
             if count > budget:
+                break
+            if count > policy.max_source_tokens:
+                selected = selected or (request, stop)
                 break
             selected = request, stop
         if selected is None:

@@ -59,7 +59,8 @@ def test_compaction_needs_only_opt_in_and_uses_default_policy():
     assert configured == CompactionSettings()
     policy = configured.policy()
     assert (policy.trigger_ratio, policy.target_ratio, policy.keep_recent_exchanges) == (0.8, 0.6, 2)
-    assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (1024, 30, 4)
+    assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (1024, 120, 4)
+    assert policy.max_source_tokens == 65536
 
 
 def test_compaction_environment_configures_all_policy_limits():
@@ -70,10 +71,12 @@ def test_compaction_environment_configures_all_policy_limits():
         KHAI_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS="512",
         KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS="7.5",
         KHAI_CONTEXT_MAX_SUMMARY_CALLS="2",
+        KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS="32000",
     ).compaction
     policy = configured.policy()
     assert (policy.trigger_ratio, policy.target_ratio, policy.keep_recent_exchanges) == (0.9, 0.5, 3)
     assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (512, 7.5, 2)
+    assert policy.max_source_tokens == 32000
 
 
 @pytest.mark.parametrize(
@@ -87,6 +90,8 @@ def test_compaction_environment_configures_all_policy_limits():
         {"KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS": "inf"},
         {"KHAI_CONTEXT_MAX_SUMMARY_CALLS": "0"},
         {"KHAI_CONTEXT_MAX_SUMMARY_CALLS": "abc"},
+        {"KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS": "0"},
+        {"KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS": "1.5"},
         {"KHAI_LLM_MODEL": ""},
     ],
 )

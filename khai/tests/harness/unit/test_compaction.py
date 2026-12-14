@@ -659,6 +659,48 @@ def test_unanswered_public_turn_cannot_be_hidden_by_summarizing_later_answered_t
     assert model.requests == [] and context.history == original
 
 
+def batched_policy(max_source_tokens):
+    return CompactionPolicy(
+        trigger_ratio=0.6,
+        target_ratio=0.4,
+        keep_recent_exchanges=1,
+        max_output_tokens=400,
+        timeout_seconds=1,
+        max_summary_calls=4,
+        max_source_tokens=max_source_tokens,
+    )
+
+
+def test_long_history_is_summarized_in_batches_within_the_source_cap():
+    context = ContextInput(
+        definition=definition(policy=batched_policy(3000)),
+        task={"text": "Continue"},
+        history=history(7),
+        session=SESSION,
+        invocation_id="new",
+    )
+    compacted, _, model, instance = asyncio.run(collect_compaction(context))
+    counts = [instance.count(request) for request in model.summary_requests]
+    assert len(counts) > 1 and all(count <= 3000 for count in counts)
+    sources = [json.loads(request.messages[1].content)["source_messages"] for request in model.summary_requests]
+    assert sources[0][0]["message_id"] == "user-0"
+    assert compacted.history_summary is not None and compacted.history == context.history
+
+
+def test_a_complete_block_larger_than_the_source_cap_is_still_summarized_alone():
+    context = ContextInput(
+        definition=definition(policy=batched_policy(100)),
+        task={"text": "Continue"},
+        history=history(7),
+        session=SESSION,
+        invocation_id="new",
+    )
+    compacted, _, model, _ = asyncio.run(collect_compaction(context))
+    sources = [json.loads(request.messages[1].content)["source_messages"] for request in model.summary_requests]
+    assert sources and all(len(batch) == 2 for batch in sources)
+    assert compacted.history_summary.source_count == 2 * len(sources)
+
+
 def test_single_source_exchange_that_cannot_fit_is_not_split_or_sent_oversized():
     context = ContextInput(
         definition=definition(),

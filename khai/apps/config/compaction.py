@@ -21,8 +21,9 @@ class CompactionSettings:
     target_ratio: float = 0.6
     keep_recent_exchanges: int = 2
     max_output_tokens: int = 1024
-    timeout_seconds: float = 30.0
+    timeout_seconds: float = 120.0
     max_summary_calls: int = 4
+    max_source_tokens: int = 65536
 
     def __post_init__(self) -> None:
         self.policy()  # The harness owns policy validation; do not duplicate it in the application.
@@ -38,6 +39,7 @@ class CompactionSettings:
             max_output_tokens=self.max_output_tokens,
             timeout_seconds=self.timeout_seconds,
             max_summary_calls=self.max_summary_calls,
+            max_source_tokens=self.max_source_tokens,
         )
 
     @classmethod
@@ -56,8 +58,11 @@ class CompactionSettings:
                 target_ratio=float(environment.get("KHAI_CONTEXT_TARGET_RATIO", "0.6")),
                 keep_recent_exchanges=int(environment.get("KHAI_CONTEXT_KEEP_RECENT_EXCHANGES", "2")),
                 max_output_tokens=int(environment.get("KHAI_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS", "1024")),
-                timeout_seconds=float(environment.get("KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS", "30")),
+                timeout_seconds=float(environment.get("KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS", "120")),
                 max_summary_calls=int(environment.get("KHAI_CONTEXT_MAX_SUMMARY_CALLS", "4")),
+                max_source_tokens=int(
+                    environment.get("KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS", "65536")
+                ),
             )
         except ValueError:
             raise ValidationError(

@@ -27,14 +27,20 @@ KHAI_CONTEXT_TRIGGER_RATIO=0.8
 KHAI_CONTEXT_TARGET_RATIO=0.6
 KHAI_CONTEXT_KEEP_RECENT_EXCHANGES=2
 KHAI_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS=1024
-KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS=30
+KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS=120
 KHAI_CONTEXT_MAX_SUMMARY_CALLS=4
+KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS=65536
 ```
 
 - Ratios compare estimated input tokens with the available input budget after reserving output
   and safety tokens. The target must be lower than the trigger; recent exchanges are kept whole.
 - Summary requests use the same configured provider/model. Their output limit must not exceed
   `KHAI_LLM_MAX_OUTPUT_TOKENS`; their timeout and call limit bound added work.
+- `KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS` bounds the estimated input of one summary request.
+  A long history is summarized in several smaller batches (up to the call limit) instead of one
+  request near the model's capacity, which is uncached, slow and has to fit far more text into the
+  same summary output cap. A single complete exchange above this size is still summarized alone
+  when the model can receive it.
 - Intake, CV Agent and Plan Supervisor use this policy through their shared context builder
   and tool loop. The gear decision API does not use that loop and is unchanged.
 - Disabling compaction retains the existing history-window behavior and does not enable the estimator.

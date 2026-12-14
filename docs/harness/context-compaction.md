@@ -17,8 +17,9 @@ agent = replace(agent, compaction=CompactionPolicy(
     target_ratio=0.6,
     keep_recent_exchanges=2,
     max_output_tokens=1024,
-    timeout_seconds=30,
+    timeout_seconds=120,
     max_summary_calls=4,
+    max_source_tokens=65536,
 ))
 ```
 
@@ -65,8 +66,9 @@ agent = replace(agent, compaction=CompactionPolicy(
    then complete older private tool exchanges. It retains at least
    `keep_recent_exchanges` in each source. With compaction enabled the legacy
    `history_messages` window does not silently discard unsummarized history.
-4. Each summary request is itself counted and bounded. Large histories are processed
-   in complete-exchange batches with the previous summary, at most
+4. Each summary request is itself counted and bounded by `max_source_tokens` (and by the
+   model's input capacity). Large histories are processed in complete-exchange batches with the
+   previous summary; a single complete block above `max_source_tokens` is sent alone if it fits, at most
    `max_summary_calls` across the whole invocation. The goal is `target_ratio`;
    falling short of that goal is allowed only if the final count/estimate fits its input budget.
 5. A summary is accepted only after a complete nonempty model response, an output
