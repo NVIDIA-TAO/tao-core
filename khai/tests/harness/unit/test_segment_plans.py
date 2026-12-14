@@ -62,6 +62,7 @@ class ScriptedSegments:
         self.cancelled: list[str] = []
         self.closed: list[str] = []
         self.cleaned: list[tuple[list[str], list[str]]] = []
+        self.nothing_kept: set[str] = set()  # the segments that failed before they kept a checkpoint
         self.kept_trained: list[bool] = []  # what each kept call was asked: the trained checkpoint or not
         self.runtime_changes: list[tuple[str, dict[str, Any]]] = []
 
@@ -105,9 +106,11 @@ class ScriptedSegments:
     def digest(self, job_id: str) -> str:
         return f"{self.name(job_id)} ended · eval: miou 0.85 [{self.name(job_id)}.eval]"
 
-    def kept(self, job_id: str, trained: bool = False) -> dict[str, Any]:
+    def kept(self, job_id: str, trained: bool = False) -> dict[str, Any] | None:
         self.kept_trained.append(trained)
         name = self.name(job_id)
+        if name in self.nothing_kept:
+            return None
         path = cached(self.checkpoints, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(name.encode())
@@ -461,6 +464,29 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert segments.closed == [f"{plan_id}.1.round-1"]
     assert card["sha256"] == cached(tmp_path / "checkpoints", "round-1").name
     assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [])]
+
+
+def test_a_plan_whose_first_segment_failed_before_any_stage_can_still_finish(run):
+    """The Dec 13 plan: its baseline failed on its dataset, no stage was recorded, and ``finish`` crashed
+    on the empty stage list for every wake-up, so the plan never ended and the user was never told."""
+    harness, segments, plan_id = run
+    segments.ends["baseline"] = (JobState.FAILED, "dataset", 60.0)
+    segments.nothing_kept.add("baseline")
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    waiting = _until_waiting(harness, plan_id)
+    assert waiting["status"] == "awaiting_decision" and waiting["next"] == "decide"
+    assert waiting["attempts"][0]["stages"] == []
+
+    claimed = {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": 0.9, "met": True}}}
+    with pytest.raises(ValidationError) as mismatch:  # nothing measured 0.9
+        harness.service.finish("finish-0", plan_id, {"kind": "exhausted", "judgment": claimed, "reason": "r"})
+    assert mismatch.value.code == "judgment_mismatch"
+
+    judgment = {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": None, "met": False}}}
+    reason = "the baseline failed on its dataset"
+    finished = harness.service.finish("finish-1", plan_id, {"kind": "exhausted", "judgment": judgment, "reason": reason})
+    assert finished["status"] == "exhausted"
+    assert harness.service.status(plan_id)["next"] == "done"
 
 
 def test_a_gap_analysis_plan_finishes_completed_with_what_it_measured_and_its_gap_report(tmp_path):

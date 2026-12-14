@@ -81,10 +81,14 @@ through Intake.
    | This teacher is done, an untried teacher could fit | Load the `next-teacher` skill and `propose` |
    | No promising teacher left, `max_teachers_reached`, or the plan's GPU budget is used | `finish` with `exhausted` |
    | A segment failed on a step | Read its `step_logs`, then fix and run it again once, or `finish` with `exhausted` |
+| A segment failed and you cannot fix it (its error is not in a step you can rewrite, e.g. a dataset or setup error), or it failed again | `finish` with `exhausted` **now**, with the error code and message as the `reason`: the plan's end is what tells the user, so do not keep investigating |
 
    Check a segment with `workflow_validate` and fix every problem before `workflow_run`.
    `finish` takes `{"kind": "candidate_found", "candidate": {"attempt": 1, "stage": "data"},
    "judgment": ..., "reason": "..."}` or `{"kind": "exhausted", "judgment": ..., "reason": "..."}`.
+   When no stage was measured yet (the first segment failed before it kept a checkpoint), the
+   judgment has `value` null and `met` false for every target; any other value is a
+   `judgment_mismatch`.
    After `finish`, load the `run-report` skill and write the final report with it.
 
 ## Plan revisions

@@ -2964,7 +2964,16 @@ class CvService:
         return plan
 
     def _record_judgment(self, plan: Plan, judgment: Mapping[str, Any]) -> Mapping[str, Any]:
-        latest = self._store.stages(plan.plan_id)[-1]
+        stages = self._store.stages(plan.plan_id)
+        if not stages:  # the first segment failed before it kept a checkpoint: nothing was measured
+            if any(target["value"] is not None or target["met"] for target in judgment["targets"].values()):
+                raise ValidationError(
+                    "judgment_mismatch",
+                    "No stage measured anything yet: every target's value must be null and met false",
+                    {"issues": ["no stage ran: every target is value null and met false"]},
+                )
+            return judgment
+        latest = stages[-1]
         issues = _judgment_issues(latest, judgment)
         if issues:
             extracted = _values(latest.outcome)
