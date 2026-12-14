@@ -31,12 +31,12 @@ conditions. The `stage` decides how an agent reads the card:
 | `stage` | Read |
 | --- | --- |
 | `plan-base` | In the CV agent's context every time it plans, whatever the request: keep it short (the request defaults) |
-| `plan` | In the CV agent's context when it is among the closest to the request, ranked per collection (`khai-models`, `khai-deft`) so a model's cards never crowd out the workflow's: model packs, presets, a model's planning findings, workflows, the composed intent, the data layout |
+| `plan` | In the CV agent's context when it is among the closest to the request, ranked per collection (`khai-models`, `khai-deft`, the closest 3 of each) so a model's cards never crowd out the workflow's: model packs, presets, a model's planning findings, workflows, the composed intent, the data layout |
 | other or none | Only through `knowledge_search` (a model's configuration reference, the plan request, gear methods, Astra) |
 
 With a knowledge base the CV agent has no `catalog` and `model` actions: its planning facts are these cards,
 `knowledge_search` and `model_facts` (the site's model ids, `on_site`), and `task_draft` applies the site's own
-defaults and registered workers. Without one it reads them with `catalog` and `model`.
+defaults and registered workers and lists the site's GPUs (`site_gpus`, also in its refusals). Without one it reads them with `catalog` and `model`.
 
 Cards hold only what the release ships. A site's own values (its CV defaults overrides in the site file, its
 registry layer) change without a knowledge build, so they are never written into a card: the agents read them

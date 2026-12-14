@@ -53,6 +53,7 @@ from khai.harness.cv.targets import bound, targets
 from khai.harness.cv.vlm_check import loopback_hint
 
 COMPILER_VERSION = f"khai.harness {__version__}"
+INVALID_TASK = "invalid_task"  # the refusal of a task that cannot be planned (its details list the issues)
 
 _TEXT = TEXT_SCHEMA
 _OBJECT = {"type": "object"}
@@ -302,8 +303,18 @@ class PlanCompiler:
         (``_check_vlms``); return the TaskSpec, its defaults, summary and digest. The summary's
         ``warnings`` (``_warnings``, left out when there is none) are what the user is told before
         approving and do not block the plan, such as a maximum runtime that may be too short
-        (``short_runtime``) or no benchmark (``no_benchmark``)."""
-        checked = self._checked(partial)
+        (``short_runtime``) or no benchmark (``no_benchmark``).
+
+        With ``workers``, the draft and an ``invalid_task`` refusal list the site's GPUs (``site_gpus``,
+        ``_available_gpus``: each GPU type, its memory and the workers with it), so a request that names
+        "this device" or a GPU memory it needs is resolved against them."""
+        try:
+            checked = self._checked(partial)
+        except ValidationError as error:
+            if error.code != INVALID_TASK or self._workers is None:
+                raise
+            details = {**error.detail, "site_gpus": self._site_gpus()}
+            raise ValidationError(error.code, error.message, details) from None
         task = checked.task
         self._check_vlms(task, checked.applied)
         gears = self._first_gears(task)
@@ -328,7 +339,11 @@ class PlanCompiler:
                 **({"warnings": warnings} if warnings else {}),
             },
             "first_gears": gears,
+            **({"site_gpus": self._site_gpus()} if self._workers else {}),
         }
+
+    def _site_gpus(self) -> list[dict[str, Any]]:
+        return _available_gpus(tuple(self._workers()))
 
     def compile(self, partial: Any, expected_digest: str | None, header: PlanHeader) -> dict[str, Any]:
         """The PlanSpec for the completed ``partial`` TaskSpec.
@@ -681,7 +696,7 @@ def _devices_unavailable(
 
 def _invalid(issues: list[str], applied: list[str]) -> None:
     raise ValidationError(
-        "invalid_task", "The task cannot be planned", {"issues": issues, "defaults_applied": applied}
+        INVALID_TASK, "The task cannot be planned", {"issues": issues, "defaults_applied": applied}
     )
 
 

@@ -21,6 +21,10 @@ from khai.apps.config.knowledge import KnowledgeSettings
 if TYPE_CHECKING:
     from khai.integrations.knowledge.store import SQLiteRAGStore
 
+# The passages each of the CV agent's plan queries adds to its context: the model's pack and the closest
+# workflow rank in the first three (measured on the replayed intents), and every passage is on every call.
+PLAN_QUERY_LIMIT = 3
+
 
 @dataclass(frozen=True)
 class KnowledgeResources:
@@ -112,7 +116,8 @@ def plan_knowledge_policy(
 ) -> RetrievalPolicy | None:
     """The CV agent's: every ``plan-base`` card and the ``plan`` cards closest to the request, one query per
     configured collection that holds them (``PLAN_COLLECTIONS``), so a model's cards never crowd out the
-    workflow's; every other card the agent finds with knowledge_search."""
+    workflow's, each giving at most ``PLAN_QUERY_LIMIT`` passages; every other card the agent finds with
+    knowledge_search."""
     if settings is None:
         return catalog
     selected = [name for name in PLAN_COLLECTIONS if name in settings.collections]
@@ -123,20 +128,27 @@ def plan_knowledge_policy(
         catalog,
         (
             _documents(settings, task_field, tuple(selected), stage=PLAN_BASE_STAGE),
-            *(_documents(settings, task_field, (name,), stage=PLAN_STAGE) for name in selected),
+            *(
+                _documents(settings, task_field, (name,), stage=PLAN_STAGE, limit=PLAN_QUERY_LIMIT)
+                for name in selected
+            ),
         ),
     )
 
 
 def _documents(
-    settings: KnowledgeSettings, task_field: str, collections: tuple[str, ...], stage: str | None = None
+    settings: KnowledgeSettings,
+    task_field: str,
+    collections: tuple[str, ...],
+    stage: str | None = None,
+    limit: int | None = None,
 ) -> KnowledgeRetrieval:
     return KnowledgeRetrieval(
         query=RetrievalQuery(task_field=task_field),
         collections=collections,
         snapshots=settings.snapshots,
         stage=stage,
-        limit=settings.limit,
+        limit=min(settings.limit, limit) if limit else settings.limit,
         failure_mode=RetrievalFailureMode(settings.failure_mode),
     )
 

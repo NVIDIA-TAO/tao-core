@@ -18,3 +18,9 @@ failure kinds and presets), their preset cards and the model's findings.
   GPUs) are applied by `task_draft`: it fills each value you leave out, lists it in
   `defaults_applied`, and refuses what the site cannot run (a model id it has no binding for, a GPU no
   worker has). Do not search for them.
+- The site's GPUs: `task_draft`'s result and its `invalid_task` refusal list them (`site_gpus`: each
+  GPU type, its `memory_gib` and the workers with it). "This device", "this machine" or "this
+  worker's GPU" is the GPU there when the site has one GPU type: set `deployment.device` to that
+  `gpu_type` and draft again, without asking. Check a GPU memory the user requires against its
+  `memory_gib` the same way. Ask only when the site has several GPU types and the request does not
+  say which.

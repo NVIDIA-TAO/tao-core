@@ -30,7 +30,12 @@ from khai.harness.tools.registry import ToolEffect
 from khai.harness.cv.knowledge import CATALOG_COLLECTION, catalog_policy
 
 from khai.apps.bootstrap.factory import ApplicationFactory, _AgentSettings, _build_agents
-from khai.apps.bootstrap.knowledge import agent_knowledge_policy, open_knowledge, plan_knowledge_policy
+from khai.apps.bootstrap.knowledge import (
+    PLAN_QUERY_LIMIT,
+    agent_knowledge_policy,
+    open_knowledge,
+    plan_knowledge_policy,
+)
 from khai.apps.cli.main import main
 from khai.apps.config.app import AppConfig
 from khai.apps.config.database import DatabaseConfig
@@ -180,7 +185,10 @@ def test_the_cv_agent_reads_every_plan_base_card_and_the_closest_plan_cards_of_e
         ("plan", ("khai-models",)),
         ("plan", ("khai-deft",)),
     ]
-    assert all(query.query.task_field == "intent" and query.limit == 4 for query in (base, models, deft))
+    assert all(query.query.task_field == "intent" for query in (base, models, deft))
+    assert [query.limit for query in (base, models, deft)] == [4, PLAN_QUERY_LIMIT, PLAN_QUERY_LIMIT]
+    small = KnowledgeSettings(collections=("khai-deft",), limit=2)
+    assert [query.limit for query in plan_knowledge_policy(small, None, "intent").knowledge_sources] == [2, 2]
     assert plan_knowledge_policy(None, catalog, "intent") is catalog
     assert plan_knowledge_policy(KnowledgeSettings(collections=("docs",)), catalog, "intent") is catalog
 
