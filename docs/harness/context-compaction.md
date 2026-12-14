@@ -72,8 +72,9 @@ agent = replace(agent, compaction=CompactionPolicy(
    `max_summary_calls` across the whole invocation. The goal is `target_ratio`;
    falling short of that goal is allowed only if the final count/estimate fits its input budget.
    Once a summary committed in this invocation's compaction brings the request within its budget,
-   a later summary call only works toward the goal: if it fails, the committed context is used
-   and `context.compaction_stopped` is logged instead of failing the invocation.
+   a later summary call only works toward the goal: if that call fails or times out, or its
+   response is incomplete, the committed context is used and `context.compaction_stopped` is
+   logged instead of failing the invocation.
 5. A summary is accepted only after a complete nonempty model response, an output
    usage check when reported, and a reduction of the full request count/estimate. Its source-bound
    checkpoint is committed before the next model call.
@@ -125,8 +126,9 @@ cancellation. They have their own call cap, separate from `max_model_turns`.
   Current task constraints are preserved verbatim; scientific decisions and execution
   status must still come from their authoritative contracts/stores.
 - Refusal, truncation, empty output, timeout, reported excess/non-reducing output and an
-  indivisible source block that cannot fit are explicit errors, except for a call that only works
-  toward the target after a committed summary fits the budget (step 4). Original history
+  indivisible source block that cannot fit are explicit errors; a failed, timed-out or incomplete
+  call that only works toward the target after a committed summary fits the budget is not
+  (step 4). Original history
   and earlier committed summaries remain available. No automatic lossy fallback.
 - `context.compacted` diagnostics contain counts, timings and token usage, not source
   text, summary text, raw tool output or provider replay. Checkpoint serialization
