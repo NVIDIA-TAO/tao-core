@@ -88,7 +88,7 @@ def card_snapshot(snapshot="cards", data=CARD):
     return prepare_snapshot(
         [
             SourceInput(
-                source_id="khai:methods/gap_analysis/astra_attribute",
+                source_id="khai:gears/data/gap_analysis/astra_attribute",
                 source_version="v1",
                 name="a.md",
                 data=data,
@@ -349,7 +349,7 @@ def test_update_requests_are_kept_capped_and_listed_newest_first(tmp_path):
         store = await opened(tmp_path)
         await store.record_request(
             question="INT8 on Orin?",
-            collections=("khai-recipes",),
+            collections=("khai-models",),
             model="siglip2-pas",
             task=None,
             stage=None,
@@ -359,7 +359,7 @@ def test_update_requests_are_kept_capped_and_listed_newest_first(tmp_path):
         )
         listed = await store.requests(limit=10)
         assert [len(item["question"]) for item in listed] == [200, 13]
-        assert listed[1]["model"] == "siglip2-pas" and listed[1]["collections"] == ["khai-recipes"]
+        assert listed[1]["model"] == "siglip2-pas" and listed[1]["collections"] == ["khai-models"]
         await store.close()
         reopened = await opened(tmp_path)  # the table survives a reopen (same schema version)
         assert len(await reopened.requests(limit=1)) == 1

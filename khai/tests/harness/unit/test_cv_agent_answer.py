@@ -90,7 +90,7 @@ def test_feedback_adds_the_reviewed_findings_to_past_plans():
     assert "| `knowledge_search`, `model_facts` |" in text
     past_plans = text.split("## Past plans", 1)[1].split("## Output", 1)[0]
     assert "4. **[TOOL — `knowledge_search`] Add the reviewed findings.**" in past_plans
-    assert '`["khai-findings"]`' in past_plans and "found no plan" in past_plans
+    assert '`["khai-models", "khai-gears"]`' in past_plans and "found no plan" in past_plans
 
 
 def test_plan_approve_after_an_answer_run_in_the_same_turn_is_not_blocked():

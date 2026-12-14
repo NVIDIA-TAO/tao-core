@@ -10,12 +10,14 @@ question sets' floors; the database is then copied without its build receipts an
 evaluation). Every snapshot name ends with the build's id (UTC minute, ``.bYYYYMMDDHHMM``): a rebuilt pack,
 even of the same release and tag, is a new snapshot, which a gateway that installed the previous one installs
 too.
-A source whose licence is not one that may be redistributed in this public Apache-2.0 repository is refused.
+The pack holds KHAI's own knowledge only (khai-models, khai-deft, khai-gears): the hand-written Markdown in
+khai/core/cv/knowledge/docs/ and the cards generated from this release's code. A site adds other knowledge
+(a tao-skill-bank checkout, its own documents) with `khai knowledge refresh`.
 
-  .venv/bin/python scripts/build_knowledge_pack.py --model-directory DIR --skillbank PATH@TAG
+  .venv/bin/python scripts/build_knowledge_pack.py --model-directory DIR --tool-min-similarity 0.8
 
 DIR is the embedding model as `scripts/embedding_model.py download` writes it (the image bundles the same
-files, so the model's identity matches); PATH is a tao-skill-bank checkout at TAG.
+files, so the model's identity matches).
 """
 
 from __future__ import annotations
@@ -34,36 +36,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "apps" / "knowledge_pack"
-KHAI_COLLECTIONS = (
-    "khai-methods",
-    "khai-astra",
-    "khai-formats",
-    "khai-workflows",
-    "khai-recipes",
-    "khai-findings",
-    "khai-errors",
-)
-TAO_COLLECTIONS = ("tao-models", "tao-deploy", "tao-data")
 # Licences that let this public Apache-2.0 repository redistribute a source's text.
 REDISTRIBUTABLE = ("Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "CC-BY-4.0")
 MIN_RECALL = 0.8
 MIN_NO_ANSWER = 0.8
-
-
-def _licence(checkout: Path) -> str:
-    """The SPDX id of a checkout's LICENSE file, for the licences REDISTRIBUTABLE names."""
-    text = (checkout / "LICENSE").read_text(errors="replace") if (checkout / "LICENSE").is_file() else ""
-    for pattern, spdx in (
-        (r"Apache License\s+Version 2\.0", "Apache-2.0"),
-        (r"\bMIT License\b|Permission is hereby granted, free of charge", "MIT"),
-        (r"Neither the name of", "BSD-3-Clause"),
-        (r"Redistribution and use in source and binary forms", "BSD-2-Clause"),
-        (r"Creative Commons Attribution 4\.0", "CC-BY-4.0"),
-    ):
-        if re.search(pattern, text):
-            return spdx
-    allowed = ", ".join(REDISTRIBUTABLE)
-    raise SystemExit(f"error: {checkout} has no LICENSE this script can redistribute ({allowed})")
 
 
 def _model_licence(model_directory: Path) -> str:
@@ -131,12 +107,11 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--model-directory", type=Path, required=True)
-    parser.add_argument("--skillbank", required=True, help="PATH@TAG of a tao-skill-bank checkout")
     parser.add_argument("--out", type=Path, default=PACK)
     parser.add_argument(
         "--tool-min-similarity",
         required=True,
-        help="knowledge_search floors, as KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY takes them (0.8,tao-*=0.85):"
+        help="knowledge_search floors as KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY takes them (0.8,khai-gears=0.82):"
         " each collection is evaluated at its own and the pack records them",
     )
     parser.add_argument("--lexical-weight", type=float, default=0.1)
@@ -151,17 +126,16 @@ def main() -> int:
     args = parser.parse_args()
 
     source = json.loads((args.model_directory / "khai-model-source.json").read_text())
-    skillbank_path, _, skillbank_tag = args.skillbank.rpartition("@")
-    skillbank_licence = _licence(Path(skillbank_path))
     model_licence = _model_licence(args.model_directory)
     from khai import __version__
     from khai.apps.config.knowledge import KnowledgeSettings, tool_floors
+    from khai.core.cv.knowledge import COLLECTIONS
 
     floors = tool_floors(
         KnowledgeSettings.from_environment(
             {
                 "KHAI_RAG_ENABLED": "true",
-                "KHAI_RAG_COLLECTIONS": ",".join(KHAI_COLLECTIONS + TAO_COLLECTIONS),
+                "KHAI_RAG_COLLECTIONS": ",".join(COLLECTIONS),
                 "KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY": args.tool_min_similarity,
             }
         )
@@ -171,22 +145,11 @@ def main() -> int:
             name,
             f"khai-{__version__}.b{args.build_id}",
             "khai",
-            "khai (generated from this release)",
+            "khai (this release's Markdown and generated cards)",
             "Apache-2.0",
             floors[name],
         )
-        for name in KHAI_COLLECTIONS
-    ]
-    plan += [
-        (
-            name,
-            f"tao-{skillbank_tag}.b{args.build_id}",
-            f"skillbank:{args.skillbank}",
-            f"tao-skill-bank@{skillbank_tag}",
-            skillbank_licence,
-            floors[name],
-        )
-        for name in TAO_COLLECTIONS
+        for name in COLLECTIONS
     ]
     with tempfile.TemporaryDirectory(prefix="khai-pack-") as work:
         database = Path(work) / "knowledge.db"

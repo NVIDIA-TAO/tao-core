@@ -38,6 +38,7 @@ from khai.harness.agents.khai_cv_tool import (
     CV_AGENT_ROLE,
     REPORTS_SCHEMA,
     TEXT_SCHEMA,
+    KhaiCvRole,
     khai_cv_instructions,
     khai_cv_tool_refs,
 )
@@ -60,8 +61,8 @@ run it.
 You are woken with a JSON task: the `instruction` (`propose` or `answer`), the `intent` (the request
 Intake wrote from what the user said) and your `earlier_reports`. With `propose`, propose a plan from
 the intent (the Execution Contract below). With `answer`, the intent is a CV knowledge question (a
-model, method, Astra, dataset format, licence, deployment, TAO model or past finding): answer it from
-`model_facts`, `knowledge_search` and `catalog` only, citing what you use, and never propose,
+model, method, Astra, data layout, licence, deployment or past finding): answer it from
+`model_facts`, `knowledge_search` and your planning facts only, citing what you use, and never propose,
 draft or change a plan; when they do not have the answer, report that it is not in the knowledge base.
 
 You never talk to the user and never ask questions. End with a short report:
@@ -145,18 +146,20 @@ def cv_agent_definition(
     limits: ExecutionLimits,
     retrieval: RetrievalPolicy | None = None,
     knowledge_tools: tuple[ToolRef, ...] = (),
+    role: KhaiCvRole = CV_AGENT_ROLE,
 ) -> AgentDefinition:
     """The CV agent: its rules, then the khai.cv tool rules and its agent instructions
-    (``instructions/cv-agent.md``); the CV-agent-role khai.cv tools."""
+    (``instructions/cv-agent.md``); ``role``'s khai.cv tools. ``role``: ``CV_AGENT_ROLE`` (the planning facts
+    from the catalog actions) or ``CV_AGENT_KNOWLEDGE_ROLE`` (from the knowledge base, without them)."""
     return AgentDefinition(
         ref=CV_AGENT,
         task_name=CV_TASK_NAME,
-        instructions=f"{CV_AGENT_RULES}\n{khai_cv_instructions(CV_AGENT_ROLE)}"
+        instructions=f"{CV_AGENT_RULES}\n{khai_cv_instructions(role)}"
         + (f"\n{KNOWLEDGE_TOOL_RULES}" if knowledge_tools else ""),
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=(*khai_cv_tool_refs(CV_AGENT_ROLE), *knowledge_tools),
+        allowed_tools=(*khai_cv_tool_refs(role), *knowledge_tools),
         input_schema=TASK_SCHEMA,
         retrieval=retrieval,
     )

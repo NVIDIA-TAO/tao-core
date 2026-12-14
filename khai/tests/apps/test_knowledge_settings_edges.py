@@ -14,7 +14,7 @@ from khai.integrations.knowledge.embeddings import EndpointEmbeddingConfig
 def _env(tmp_path, **values):
     return {
         "KHAI_RAG_ENABLED": "true",
-        "KHAI_RAG_COLLECTIONS": "cv-docs,khai-methods,tao-models,khaimodels",
+        "KHAI_RAG_COLLECTIONS": "cv-docs,khai-gears,tao-models,khaimodels",
         "KHAI_RAG_DATABASE_PATH": str(tmp_path / "k.db"),
         **values,
     }
@@ -69,11 +69,11 @@ def test_a_collection_pattern_sets_its_own_tool_floor(tmp_path):
     from khai.apps.config.knowledge import tool_floors
 
     settings = KnowledgeSettings.from_environment(
-        _env(tmp_path, KHAI_RAG_COLLECTIONS="khai-methods,tao-models,tao-data",
+        _env(tmp_path, KHAI_RAG_COLLECTIONS="khai-gears,tao-models,tao-data",
              KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY="0.35, tao-models=0.55, tao-*=0.5")
     )
     assert settings.tool_min_similarity == 0.35
-    assert tool_floors(settings) == {"khai-methods": 0.35, "tao-models": 0.55, "tao-data": 0.5}
+    assert tool_floors(settings) == {"khai-gears": 0.35, "tao-models": 0.55, "tao-data": 0.5}
 
 
 def test_the_gateway_warns_about_configured_collections_with_nothing_published(caplog):
@@ -86,10 +86,10 @@ def test_the_gateway_warns_about_configured_collections_with_nothing_published(c
 
     class Heads:
         async def get_head(self, key):
-            published = key.collection == "khai-methods"
+            published = key.collection == "khai-gears"
             return CollectionHead(key=key, generation=int(published), current_snapshot="a" if published else None)
 
     scope = AccessScope(user_id="u", workspace_id="w")
     with caplog.at_level("WARNING"):
-        empty = asyncio.run(_warn_unpublished(Heads(), scope, ("khai-methods", "khai-metods")))
-    assert empty == ["khai-metods"] and "khai-metods" in caplog.text and "khai-methods," not in caplog.text
+        empty = asyncio.run(_warn_unpublished(Heads(), scope, ("khai-gears", "khai-metods")))
+    assert empty == ["khai-metods"] and "khai-metods" in caplog.text and "khai-gears," not in caplog.text

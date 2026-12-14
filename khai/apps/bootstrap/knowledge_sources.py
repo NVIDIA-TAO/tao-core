@@ -167,18 +167,24 @@ async def read_storage_sources(
 
 
 def generated_documents() -> tuple:
-    """KHAI's generated knowledge cards (``khai.harness.cv.knowledge_docs``) from what this release ships: its
-    CV defaults and its knowledge registry. A site's own settings and registry layer are never written into a
-    card: they change without a knowledge build, so the agents read them live (``model_facts``, the plan
-    proposal)."""
+    """KHAI's knowledge cards: the hand-written Markdown (``khai.core.cv.knowledge.written_docs``) and the cards
+    generated (``khai.harness.cv.knowledge_docs``) from what this release ships, its CV defaults and its
+    knowledge registry. A site's own settings and registry layer are never written into a card: they change
+    without a knowledge build, so the agents read them live (``model_facts``, the plan proposal)."""
     from khai.core.cv.defaults import load as load_cv_defaults
-    from khai.core.cv.knowledge import load_registry
+    from khai.core.cv.knowledge import load_registry, written_docs
     from khai.harness.cv.knowledge_docs import generate
 
     try:
-        return generate(load_cv_defaults(), load_registry())
+        docs = (*generate(load_cv_defaults(), load_registry()), *written_docs())
     except ValueError as error:
         raise ValidationError("invalid_knowledge_registry", str(error)) from None
+    duplicates = sorted({d.source_id for d in docs if sum(o.source_id == d.source_id for o in docs) > 1})
+    if duplicates:
+        raise ValidationError(
+            "duplicate_knowledge_source", f"A written card has a generated card's id: {', '.join(duplicates)}"
+        )
+    return tuple(sorted(docs, key=lambda doc: doc.source_id))
 
 
 def generated_sources(collection: str) -> tuple["SourceInput", ...]:

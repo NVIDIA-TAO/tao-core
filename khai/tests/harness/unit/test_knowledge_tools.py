@@ -23,7 +23,7 @@ SCOPE = AccessScope(user_id="u", workspace_id="w")
 CONTEXT = ToolContext(owner="u", session=SessionKey(scope=SCOPE, session_id="s"))
 
 
-def chunk(collection="khai-methods", source="khai:methods/mining/knn_embedding"):
+def chunk(collection="khai-gears", source="khai:gears/data/mining/knn_embedding"):
     return EvidenceChunk(
         record=KnowledgeRecord(
             ref=KnowledgeRef(
@@ -60,8 +60,8 @@ def search(knowledge, arguments, **options):
     binding = knowledge_search_binding(
         knowledge,
         SCOPE,
-        ("khai-methods", "khai-astra"),
-        floors=options.get("floors", {"khai-methods": 0.4, "khai-astra": 0.4}),
+        ("khai-gears", "khai-deft"),
+        floors=options.get("floors", {"khai-gears": 0.4, "khai-deft": 0.4}),
         record_request=lambda **values: requests.append(values),
     )
     return binding, asyncio.run(binding.handler(arguments, CONTEXT)), requests
@@ -73,15 +73,15 @@ def test_knowledge_search_returns_cited_passages_with_their_version_and_source()
     assert binding.effect is ToolEffect.READ_ONLY and binding.definition.name == "knowledge_search"
     assert result["found"] is True and not requests
     passage = result["passages"][0]
-    assert passage["citation"] == "khai-methods/g1/" + "k" * 12
+    assert passage["citation"] == "khai-gears/g1/" + "k" * 12
     assert (passage["source_id"], passage["source_revision"], passage["snapshot"]) == (
-        "khai:methods/mining/knn_embedding",
+        "khai:gears/data/mining/knn_embedding",
         "0.1.0",
         "g1",
     )
     assert passage["section"] == "Method > Parameters" and "top_k 25" in passage["text"]
     query = knowledge.queries[0]
-    assert query.collections == ("khai-methods", "khai-astra") and query.stage == "mining"
+    assert query.collections == ("khai-gears", "khai-deft") and query.stage == "mining"
     assert query.min_similarity == 0.4 and query.limit == 5
 
 
@@ -92,7 +92,7 @@ def test_knowledge_search_says_not_found_and_records_a_capped_update_request():
     assert requests == [
         {
             "question": question[:MAX_REQUEST_CHARS],
-            "collections": ("khai-methods", "khai-astra"),
+            "collections": ("khai-gears", "khai-deft"),
             "model": "siglip2-pas",
             "task": None,
             "stage": None,
@@ -207,12 +207,12 @@ def test_each_collection_is_searched_at_its_own_floor_and_the_passages_interleav
 
     knowledge = ByCollection()
     _, result, _ = search(
-        knowledge, {"query": "q", "limit": 4}, floors={"khai-methods": 0.35, "khai-astra": 0.5}
+        knowledge, {"query": "q", "limit": 4}, floors={"khai-gears": 0.35, "khai-deft": 0.5}
     )
     assert sorted((query.collections, query.min_similarity) for query in knowledge.queries) == [
-        (("khai-astra",), 0.5),
-        (("khai-methods",), 0.35),
+        (("khai-deft",), 0.5),
+        (("khai-gears",), 0.35),
     ]
     assert [passage["source_id"] for passage in result["passages"]] == [
-        "khai-methods:0", "khai-astra:0", "khai-methods:1", "khai-astra:1"
+        "khai-gears:0", "khai-deft:0", "khai-gears:1", "khai-deft:1"
     ]

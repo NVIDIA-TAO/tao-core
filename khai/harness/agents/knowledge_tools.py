@@ -3,7 +3,7 @@
 """The knowledge tools: ``knowledge_search`` (cited passages from the published knowledge collections) and
 ``model_facts`` (typed facts from the CV knowledge registry). Both only read.
 
-``knowledge_search`` searches the configured document collections (TAO and KHAI knowledge) with the site's
+``knowledge_search`` searches the configured document collections (KHAI models, DEFT, gears) with the site's
 similarity floor: when no passage is close enough it answers ``found: false`` instead of the nearest text,
 and records an update request (the question, capped, with its filters) for an administrator; it never fetches
 or writes knowledge. Every passage carries its citation and version: collection, snapshot, knowledge id,
@@ -48,9 +48,9 @@ KNOWLEDGE_TOOL_RULES = """Knowledge tools (read only):
 - model_facts: typed, sourced facts about a model (deploy support, measured benchmarks, alternatives,
   hyperparameter findings, licence, dataset format fields). Use it for numbers and yes/no questions; on_site
   says which site bindings serve the model (empty: not available here, say so).
-- knowledge_search: passages from the TAO and KHAI knowledge collections (methods, Astra, dataset formats,
-  workflows, model packs, findings, error codes, TAO models and formats). Use it to explain how something
-  works.
+- knowledge_search: passages from the knowledge collections (models: packs, presets, configuration fields,
+  findings; DEFT: workflows, the plan request and intent, data layout; gears: methods, Astra, findings). Use
+  it to explain how something works.
 - Answer from what they return and cite each fact or passage you use by its id or citation, only for what
   that fact or passage states. When a search returns found: false, the answer is not in the knowledge base:
   say that, and never fill in from memory.
@@ -73,7 +73,7 @@ SEARCH_SCHEMA = {
         },
         "model": {**_TEXT, "description": "Only passages about this model id."},
         "task": {**_TEXT, "description": "Only passages about this task profile id."},
-        "stage": {**_TEXT, "description": "Only passages about this stage (e.g. mining, gap_analysis)."},
+        "stage": {**_TEXT, "description": "Only passages of this stage (e.g. plan, mining)."},
         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT},
     },
 }
@@ -256,9 +256,9 @@ def knowledge_search_binding(
             name=KNOWLEDGE_SEARCH_TOOL.name,
             version=KNOWLEDGE_SEARCH_TOOL.version,
             description=(
-                "Search the published CV knowledge (TAO models and dataset formats, KHAI methods, Astra, "
-                "formats, workflows, model packs, findings, error codes). Returns cited passages, or "
-                "found: false when the "
+                "Search the published CV knowledge (models: packs, presets, configuration, findings; DEFT: "
+                "workflows, plan request, data layout; gears: methods, Astra, findings). Returns cited "
+                "passages, or found: false when the "
                 f"knowledge base does not have the answer. Collections: {', '.join(collections) or 'none'}."
             ),
             input_schema=SEARCH_SCHEMA,

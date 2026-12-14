@@ -30,7 +30,7 @@ from khai.harness.tools.registry import ToolEffect
 from khai.harness.cv.knowledge import CATALOG_COLLECTION, catalog_policy
 
 from khai.apps.bootstrap.factory import ApplicationFactory, _AgentSettings, _build_agents
-from khai.apps.bootstrap.knowledge import agent_knowledge_policy, open_knowledge
+from khai.apps.bootstrap.knowledge import agent_knowledge_policy, open_knowledge, plan_knowledge_policy
 from khai.apps.cli.main import main
 from khai.apps.config.app import AppConfig
 from khai.apps.config.database import DatabaseConfig
@@ -165,6 +165,26 @@ def test_catalog_and_docs_have_independent_queries_and_failure_policy():
     )
 
 
+def test_the_cv_agent_reads_every_plan_base_card_and_the_closest_plan_cards_of_each_plan_collection():
+    """A model's cards and the workflow's are ranked apart, so neither crowds the other out; collections
+    that hold no plan cards (the gears') are not searched before the agent asks."""
+    catalog = RetrievalPolicy(
+        timeout_seconds=2,
+        max_content_chars=1000,
+        knowledge=KnowledgeRetrieval(query=RetrievalQuery(text="task profile"), collections=("cv-catalog",)),
+    )
+    settings = KnowledgeSettings(collections=("khai-gears", "khai-deft", "khai-models"), limit=4)
+    _, base, models, deft = plan_knowledge_policy(settings, catalog, "intent").knowledge_sources
+    assert (base.stage, base.collections) == ("plan-base", ("khai-models", "khai-deft"))
+    assert [(query.stage, query.collections) for query in (models, deft)] == [
+        ("plan", ("khai-models",)),
+        ("plan", ("khai-deft",)),
+    ]
+    assert all(query.query.task_field == "intent" and query.limit == 4 for query in (base, models, deft))
+    assert plan_knowledge_policy(None, catalog, "intent") is catalog
+    assert plan_knowledge_policy(KnowledgeSettings(collections=("docs",)), catalog, "intent") is catalog
+
+
 class CompositionKnowledge:
     """A knowledge port for agents that are composed and never run."""
 
@@ -176,11 +196,18 @@ class CompositionKnowledge:
 
 
 @pytest.mark.parametrize(
-    "documents", [None, KnowledgeSettings(collections=("docs",), snapshots=("docs-v2",))]
+    "documents",
+    [
+        None,
+        KnowledgeSettings(collections=("docs",), snapshots=("docs-v2",)),
+        KnowledgeSettings(collections=("docs", "khai-deft")),
+    ],
 )
 def test_intake_lists_the_catalog_with_its_tool_and_only_the_cv_agent_retrieves_it(documents):
     """Intake's `catalog` tool has every model, where the retrieved catalog records can be a
-    subset; the CV agent keeps them. Both retrieve the configured documents."""
+    subset; the CV agent keeps them. Intake retrieves the configured documents, the CV agent only the
+    plan cards. With a knowledge base the CV agent's planning facts are knowledge: no `catalog` and
+    `model` actions."""
     agents = _build_agents(
         _AgentSettings(
             llm=LLMSettings(
@@ -205,10 +232,17 @@ def test_intake_lists_the_catalog_with_its_tool_and_only_the_cv_agent_retrieves_
     assert "catalog" in [tool.name for tool in intake.allowed_tools]
     binding = agents.intake._builder.dispatcher.registry.resolve(DELEGATE_TOOL)
     cv_agent = binding.handler._agent._agent.definition
+    plan = [] if documents is None or "khai-deft" not in documents.collections else [("khai-deft",)] * 2
     assert [source.collections for source in cv_agent.retrieval.knowledge_sources] == [
         (CATALOG_COLLECTION,),
-        *docs,
+        *plan,
     ]
+    tools = {tool.name for tool in cv_agent.allowed_tools}
+    assert {"task_draft", "plan_propose", "knowledge_search", "model_facts"} <= tools
+    assert bool({"catalog", "model"} & tools) == (documents is None)
+    assert ("## Planning facts\n\nRead them with `catalog` and `model`" in cv_agent.instructions) == (
+        documents is None
+    )
 
 
 def test_intake_hands_failures_to_the_feedback_agent_which_only_reads_the_evidence():
@@ -821,12 +855,12 @@ def _knowledge_command(tmp_path, collections, *args):
 
 def test_generate_writes_the_khai_cards_by_collection(tmp_path):
     code, result, error = _knowledge_command(
-        tmp_path, "khai-methods", "generate", "--out", str(tmp_path / "cards")
+        tmp_path, "khai-gears", "generate", "--out", str(tmp_path / "cards")
     )
     assert code == 0, error
-    card = tmp_path / "cards" / "khai-methods" / "methods" / "gap_analysis" / "astra_attribute.md"
+    card = tmp_path / "cards" / "khai-gears" / "gears" / "data" / "gap_analysis" / "astra_attribute.md"
     assert card.is_file() and "max_calls" in card.read_text()
-    assert result["collections"]["khai-methods"] >= 1 and result["written"] == sum(
+    assert result["collections"]["khai-gears"] >= 1 and result["written"] == sum(
         result["collections"].values()
     )
 
@@ -834,11 +868,11 @@ def test_generate_writes_the_khai_cards_by_collection(tmp_path):
 def test_build_from_the_generated_cards_fills_one_collection_with_filters_and_provenance(tmp_path):
     code, report, error = _knowledge_command(
         tmp_path,
-        "khai-methods",
+        "khai-gears",
         "build",
         "--generated",
         "--collection",
-        "khai-methods",
+        "khai-gears",
         "--snapshot",
         "g1",
         "--approved-by",
@@ -852,11 +886,11 @@ def test_build_from_the_generated_cards_fills_one_collection_with_filters_and_pr
     assert code == 0, error
     assert report["record_count"] >= 22 and report["receipt"]["head"]["current_snapshot"] == "g1"
     code, results, error = _knowledge_command(
-        tmp_path, "khai-methods", "query", "--text", "max_calls", "--session-id", "cli"
+        tmp_path, "khai-gears", "query", "--text", "max_calls", "--session-id", "cli"
     )
     record = results["evidence"][0]["record"]
-    assert record["ref"]["collection"] == "khai-methods" and record["provenance"]["source_id"].startswith(
-        "khai:methods/"
+    assert record["ref"]["collection"] == "khai-gears" and record["provenance"]["source_id"].startswith(
+        "khai:gears/"
     )
     assert record["stage"] and record["provenance"]["source_url"].startswith("khai/core/cv/")
 
@@ -890,33 +924,33 @@ QUESTIONS = [
         "id": "astra",
         "kind": "method",
         "question": "astra_attribute max_calls",
-        "collections": ["khai-methods"],
-        "expected_sources": ["khai:methods/gap_analysis/astra_attribute"],
+        "collections": ["khai-gears"],
+        "expected_sources": ["khai:gears/data/astra"],
     },
     {
         "id": "none",
         "kind": "unanswerable",
         "question": "sourdough bread",
-        "collections": ["khai-methods"],
+        "collections": ["khai-gears"],
         "expected_sources": [],
     },
     {
         "id": "other",
         "kind": "workflow",
         "question": "deft steps",
-        "collections": ["khai-workflows"],
-        "expected_sources": ["khai:workflows/deft"],
+        "collections": ["khai-deft"],
+        "expected_sources": ["khai:deft/workflows/deft"],
     },
 ]
 
 
 def test_evaluate_a_staged_snapshot_before_publishing_it_and_report_the_gate(tmp_path):
-    collections = "khai-methods"
+    collections = "khai-gears"
     build = (
         "build",
         "--generated",
         "--collection",
-        "khai-methods",
+        "khai-gears",
         "--snapshot",
         "g1",
         "--approved-by",
@@ -929,7 +963,7 @@ def test_evaluate_a_staged_snapshot_before_publishing_it_and_report_the_gate(tmp
         "--questions",
         str(questions),
         "--collection",
-        "khai-methods",
+        "khai-gears",
         "--snapshot",
         "g1",
         "--staged",
@@ -941,30 +975,30 @@ def test_evaluate_a_staged_snapshot_before_publishing_it_and_report_the_gate(tmp
     code, result, error = _knowledge_command(tmp_path, collections, *arguments)
     assert code == 0, error
     assert result["case_count"] == 2 and result["skipped"] == ["other"] and result["passed"] is True
-    assert result["snapshots"] == {"khai-methods": "g1"}  # the snapshot the report scores
+    assert result["snapshots"] == {"khai-gears": "g1"}  # the snapshot the report scores
     assert "sourdough" not in json.dumps(result)
     code, result, _ = _knowledge_command(tmp_path, collections, *arguments[:-4], "--min-recall", "1.1")
     assert code != 0
 
 
 def test_evaluate_names_the_published_snapshot_it_read(tmp_path):
-    collections = "khai-methods"
-    build = ("build", "--generated", "--collection", "khai-methods", "--snapshot", "g1", "--approved-by", "gen")
+    collections = "khai-gears"
+    build = ("build", "--generated", "--collection", "khai-gears", "--snapshot", "g1", "--approved-by", "gen")
     assert _knowledge_command(tmp_path, collections, *build)[0] == 0
-    publish = ("publish", "--collection", "khai-methods", "--snapshot", "g1", "--operation-id", "p1",
+    publish = ("publish", "--collection", "khai-gears", "--snapshot", "g1", "--operation-id", "p1",
                "--expected-generation", "0")
     assert _knowledge_command(tmp_path, collections, *publish)[0] == 0
     code, result, error = _knowledge_command(
         tmp_path, collections, "evaluate", "--questions", str(_questions(tmp_path, QUESTIONS))
     )
     assert code == 0, error
-    assert result["snapshots"] == {"khai-methods": "g1"}
+    assert result["snapshots"] == {"khai-gears": "g1"}
 
 
 def test_evaluate_refuses_a_staged_run_without_a_snapshot(tmp_path):
     questions = _questions(tmp_path, QUESTIONS)
     code, _, error = _knowledge_command(
-        tmp_path, "khai-methods", "evaluate", "--questions", str(questions), "--staged"
+        tmp_path, "khai-gears", "evaluate", "--questions", str(questions), "--staged"
     )
     assert code != 0 and "staged" in error
 
@@ -989,7 +1023,7 @@ def _agents_with(rag):
 
 
 def test_the_cv_and_feedback_agents_get_the_knowledge_tools_and_intake_does_not():
-    agents = _agents_with(KnowledgeSettings(collections=("cv-docs", "khai-methods", "tao-models")))
+    agents = _agents_with(KnowledgeSettings(collections=("cv-docs", "khai-gears", "tao-models")))
     registry = agents.intake._builder.dispatcher.registry
     intake = {tool.name for tool in agents.intake.definition.allowed_tools}
     cv_agent = registry.resolve(DELEGATE_TOOL).handler._agent._agent.definition
@@ -1022,11 +1056,11 @@ def test_intake_collections_can_be_set_explicitly(tmp_path):
     settings = KnowledgeSettings.from_environment(
         {
             **environment(tmp_path),
-            "KHAI_RAG_COLLECTIONS": "cv-docs,khai-methods",
-            "KHAI_RAG_INTAKE_COLLECTIONS": "khai-methods",
+            "KHAI_RAG_COLLECTIONS": "cv-docs,khai-gears",
+            "KHAI_RAG_INTAKE_COLLECTIONS": "khai-gears",
         }
     )
-    assert settings.intake_collections == ("khai-methods",)
+    assert settings.intake_collections == ("khai-gears",)
     with pytest.raises(ValidationError):
         KnowledgeSettings.from_environment(
             {**environment(tmp_path), "KHAI_RAG_INTAKE_COLLECTIONS": "not-configured"}
@@ -1114,7 +1148,7 @@ def test_stale_lists_facts_and_findings_not_verified_within_the_window_and_fails
     assert code == 3, error
     ids = {item["id"] for item in result["stale"]}
     assert "siglip2_pas_no_augmentation" in ids  # verified 2026-11-24
-    assert "khai:findings/astra-knn-mining-queries" in ids  # verified 2026-11-23
+    assert "khai:gears/data/findings/astra-knn-mining-queries" in ids  # verified 2026-11-23
     assert "siglip2_pas_lora_pas_v31" not in ids  # verified 2026-12-09
     code, result, error = _local("stale", "--as-of", "2026-12-09", "--days", "365")
     assert code == 0 and result["stale"] == []
@@ -1175,7 +1209,7 @@ def _refresh(tmp_path, snapshot, generation, *sources, extra=()):
     arguments = [
         "refresh",
         "--collection",
-        "khai-methods",
+        "khai-gears",
         "--snapshot",
         snapshot,
         "--approved-by",
@@ -1189,7 +1223,7 @@ def _refresh(tmp_path, snapshot, generation, *sources, extra=()):
     ]
     for source in sources:
         arguments += ["--from", source]
-    return _knowledge_command(tmp_path, "khai-methods", *arguments, *extra)
+    return _knowledge_command(tmp_path, "khai-gears", *arguments, *extra)
 
 
 def test_refresh_publishes_a_new_snapshot_only_when_its_evaluation_holds(tmp_path):
@@ -1204,7 +1238,7 @@ def test_refresh_publishes_a_new_snapshot_only_when_its_evaluation_holds(tmp_pat
     (docs / "other.md").write_text("# Unrelated\n\nNothing about the gap analysis methods.\n")
     code, result, error = _refresh(tmp_path, "r2", 1, f"docs:{docs}")
     assert code == 1 and result["published"] is False and "worse" in result["reason"]
-    code, head, _ = _knowledge_command(tmp_path, "khai-methods", "head", "--collection", "khai-methods")
+    code, head, _ = _knowledge_command(tmp_path, "khai-gears", "head", "--collection", "khai-gears")
     assert head["current_snapshot"] == "r1"
 
 

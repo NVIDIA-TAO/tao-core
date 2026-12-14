@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from khai.core.cv.knowledge import COLLECTIONS, FactKind, Registry
+from khai.core.cv.knowledge import TAO_COLLECTIONS, FactKind, Registry
 from khai.core.cv.knowledge.schema import RegistryDocument
 from khai.integrations.knowledge.skillbank import convert_skill_bank
 from khai.integrations.knowledge.sources import SourceInput, parse_source
@@ -40,7 +40,7 @@ def test_each_model_skill_is_a_tao_models_card_pinned_to_the_release():
     assert metadata["model"] == "rtdetr" and metadata["source_revision"] == "7.3.1"
     assert metadata["source_url"] == "tao-skill-bank/skills/models/tao-train-rtdetr/SKILL.md"
     assert all(
-        doc.collection in COLLECTIONS and doc.collection.startswith("tao-") for doc in generated.values()
+        doc.collection in TAO_COLLECTIONS for doc in generated.values()
     )
 
 
@@ -118,7 +118,7 @@ def test_the_shipped_tao_questions_name_cards_the_conversion_makes():
     made = docs()
     skills = {path.name for path in (ROOT / "skills").glob("*/*") if path.is_dir()}
     for question in questions:
-        assert set(question.collections) <= set(folders.values()) <= set(COLLECTIONS)
+        assert set(question.collections) <= set(folders.values()) <= set(TAO_COLLECTIONS)
         for source in question.expected_sources:
             folder, _, skill = source.removeprefix("skillbank:").partition("/")
             assert folders[folder] in question.collections, question.id

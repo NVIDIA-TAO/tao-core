@@ -1,6 +1,7 @@
 ---
 model: siglip2-pas
 task: embedding.retrieval.v1
+stage: plan
 title: DEFT on pas-v3.1-light - augmentation and gap analysis methods
 source_revision: tao-khai-d53c405
 verified_at: 2026-11-24

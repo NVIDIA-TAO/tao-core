@@ -523,7 +523,7 @@ def _stale(arguments: argparse.Namespace) -> dict:
     """Registry facts and findings last verified more than ``--days`` before ``--as-of`` (today by default)."""
     from datetime import date, timedelta
 
-    from khai.core.cv.knowledge import FINDINGS_DIR, load_registry
+    from khai.core.cv.knowledge import load_registry, written_docs
     from khai.integrations.knowledge.sources import split_front_matter
 
     if arguments.days < 0:
@@ -558,14 +558,16 @@ def _stale(arguments: argparse.Namespace) -> dict:
         }
         for fact in registry.stale(before=before)
     ]
-    for path in sorted(FINDINGS_DIR.glob("*.md")):
-        metadata, _ = split_front_matter(path.read_text(encoding="utf-8"))
+    # the written cards that say when they were verified; a finding must say it
+    for doc in written_docs():
+        metadata, _ = split_front_matter(doc.markdown)
         verified = metadata.get("verified_at")
-        if verified is None or date.fromisoformat(verified[:10]) < before:
+        finding = "/findings/" in doc.source_id
+        if (verified is None and finding) or (verified and date.fromisoformat(verified[:10]) < before):
             stale.append(
                 {
-                    "id": f"khai:findings/{path.stem}",
-                    "kind": "finding",
+                    "id": doc.source_id,
+                    "kind": "finding" if finding else "card",
                     "layer": "core",
                     "verified_at": verified,
                 }

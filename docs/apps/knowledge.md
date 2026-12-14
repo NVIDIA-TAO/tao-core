@@ -28,8 +28,8 @@ Onboarding writes the knowledge base's settings; by hand, a host gateway needs:
 
 ```dotenv
 KHAI_RAG_ENABLED=true
-KHAI_RAG_COLLECTIONS=khai-methods,khai-astra,khai-formats,khai-workflows,khai-recipes,khai-findings,khai-errors,tao-models,tao-deploy,tao-data
-KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY=0.8,tao-*=0.84
+KHAI_RAG_COLLECTIONS=khai-models,khai-deft,khai-gears
+KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY=0.8
 KHAI_RAG_DATABASE_PATH=/srv/khai/knowledge/knowledge.db
 KHAI_RAG_MODEL_DIRECTORY=/srv/khai/knowledge/models/granite-embedding-english-r2
 ```
@@ -57,7 +57,7 @@ egress in the deployment before enabling RAG.
 | `KHAI_RAG_PACK_DIRECTORY` | The knowledge pack the gateway installs when it starts; default the one shipped in `apps/knowledge_pack`, empty for none. |
 | `KHAI_RAG_MIN_COSINE_SIMILARITY` | Vector candidate floor, default 0.0. Calibrate per model/corpus; a cosine score is not answer confidence. Keyword matches may independently qualify. |
 | `KHAI_RAG_FAILURE_MODE` | `required` by default; explicit `omit_unavailable` allows configured availability failures to omit document evidence. Invalid evidence still fails. |
-| `KHAI_RAG_INTAKE_COLLECTIONS` | Collections Intake pre-retrieves from. Default: the configured ones except the CV knowledge collections (`khai-*`, `tao-*`), which the CV agent, plan supervisor and Feedback search with their tools. |
+| `KHAI_RAG_INTAKE_COLLECTIONS` | Collections Intake pre-retrieves from. Default: the configured ones except the CV knowledge collections (`khai-*`, `tao-*`), which the CV agent, plan supervisor and Feedback search with their tools (the CV agent also has the plan cards of `khai-models` and `khai-deft` in its context: [CV knowledge](cv-knowledge.md)). |
 | `KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY` | `knowledge_search`'s cosine floor: below it the tool answers not found (and records an update request). A floor, then optional `<collection pattern>=<floor>` items, first match wins (`0.8,tao-*=0.85`); a pattern that names no configured collection is refused. Unset: no floor. Calibrate with `khai knowledge evaluate --min-similarity`. |
 
 For an OpenAI-compatible `/embeddings` endpoint, also set

@@ -24,7 +24,13 @@ from khai.core.cv.knowledge.schema import RegistryDocument
 __all__ = [
     "plain",
     "COLLECTIONS",
-    "FINDINGS_DIR",
+    "COLLECTION_FOLDERS",
+    "KNOWLEDGE_DIR",
+    "PLAN_BASE_STAGE",
+    "PLAN_COLLECTIONS",
+    "PLAN_STAGE",
+    "TAO_COLLECTIONS",
+    "written_docs",
     "Fact",
     "FactKind",
     "KnowledgeDoc",
@@ -34,40 +40,67 @@ __all__ = [
 ]
 
 REGISTRY_DIR = Path(__file__).parent / "registry"
-FINDINGS_DIR = Path(__file__).parent / "findings"  # reviewed experiment results (Markdown with front-matter)
+# Hand-written knowledge (Markdown with front-matter), one folder per subject: models/<model>/, deft/, gears/.
+# The knowledge build reads every *.md below it; adding a model's knowledge is adding files, no code.
+KNOWLEDGE_DIR = Path(__file__).parent / "docs"
+# The CV agent's context when it plans (pre-retrieval) holds every card whose front-matter stage is
+# `plan-base` (short: what any plan needs, such as the request defaults) and the `plan` cards closest to
+# the request (a model's pack, a workflow); every other card is found with knowledge_search when needed.
+PLAN_STAGE = "plan"
+PLAN_BASE_STAGE = "plan-base"
+# The collections holding plan-stage cards (a model's, the DEFT workflows'); the gears' cards are searched.
+PLAN_COLLECTIONS = ("khai-models", "khai-deft")
 
-# The knowledge base's document collections and what each holds. tao-* come from TAO (tao-skill-bank at a
-# release
-# tag, TAO documentation pages); khai-* are generated from this release's code, registry and findings.
+# The knowledge KHAI ships, one collection per subject: the folder of KNOWLEDGE_DIR it reads and what it
+# holds. Each also holds the cards KHAI generates from this release's code (khai.harness.cv.knowledge_docs).
 COLLECTIONS = {
+    "khai-models": "KHAI models: model packs, presets, configuration fields, licence, measured results",
+    "khai-deft": "The DEFT loop and composed workflows: steps, the plan request and intent, data layout",
+    "khai-gears": "The data gear and model gear: methods (gap analysis, mining, ...), Astra, parameters",
+}
+COLLECTION_FOLDERS = {"khai-models": "models", "khai-deft": "deft", "khai-gears": "gears"}
+# Built at a site from a tao-skill-bank checkout (`khai knowledge refresh --from skillbank:PATH@TAG`); not
+# shipped.
+TAO_COLLECTIONS = {
     "tao-models": (
         "TAO models: tasks, actions, backbones, hyperparameters with defaults and ranges, metrics, hardware"
     ),
     "tao-data": "TAO dataset and annotation formats, conversions and data skills",
     "tao-deploy": "TAO export, TensorRT engines and INT8 calibration",
-    "khai-methods": (
-        "KHAI gear methods (gap analysis, mining, ...) and their parameters with this site's defaults"
-    ),
-    "khai-astra": "Astra, the VLM KHAI calls: where it is used, its settings and limits",
-    "khai-formats": (
-        "KHAI dataset formats: one card per task format and one per field, with valid and invalid rows"
-    ),
-    "khai-workflows": "KHAI workflows (DEFT loop, composed workflows), their steps and settings",
-    "khai-recipes": "KHAI model packs: presets, variants, licence, measured results and alternatives",
-    "khai-findings": "Reviewed experiment results with their conditions",
-    "khai-errors": "KHAI error codes and what they mean",
 }
 
 
 @dataclass(frozen=True)
 class KnowledgeDoc:
-    """One generated Markdown knowledge source: its source id, collection, file name and text (front-matter
-    included). KHAI's own cards and the tao-skill-bank conversion both produce these."""
+    """One Markdown knowledge source: its source id, collection, file name and text (front-matter included).
+    KHAI's hand-written and generated cards and the tao-skill-bank conversion all produce these."""
 
     source_id: str
     collection: str
     name: str
     markdown: str
+
+
+def written_docs(root: Path = KNOWLEDGE_DIR) -> tuple[KnowledgeDoc, ...]:
+    """The hand-written cards: every ``*.md`` under ``root``'s collection folders, source id ``khai:`` and
+    its path without the suffix (``khai:models/siglip2-pas/findings/deft-light``), in path order. A file
+    outside a collection folder is an error (``ValueError``): it would be shipped nowhere."""
+    folders = {folder: name for name, folder in COLLECTION_FOLDERS.items()}
+    docs = []
+    for path in sorted(root.rglob("*.md")):
+        relative = path.relative_to(root)
+        collection = folders.get(relative.parts[0]) if len(relative.parts) > 1 else None
+        if collection is None:
+            raise ValueError(f"{relative}: not in a knowledge folder ({', '.join(sorted(folders))})")
+        docs.append(
+            KnowledgeDoc(
+                f"khai:{relative.with_suffix('').as_posix()}",
+                collection,
+                relative.as_posix(),
+                path.read_text(encoding="utf-8"),
+            )
+        )
+    return tuple(docs)
 
 
 class FactKind(str, Enum):

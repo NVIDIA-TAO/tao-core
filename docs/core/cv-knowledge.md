@@ -9,9 +9,9 @@ number never comes without where it was measured and when a person last checked 
 | --- | --- |
 | `core/cv/knowledge/schema.py` | The registry document (`schema_version: 1`) |
 | `core/cv/knowledge/registry/*.yaml` | The shipped entries (layer `core`) |
-| `core/cv/knowledge/findings/*.md` | Reviewed experiment results, Markdown with front-matter (`verified_at`, conditions) |
-| `core/cv/knowledge/questions.py`, `eval/khai.yaml`, `eval/tao.yaml` | The evaluation question sets (KHAI's generated collections; the TAO collections at tao-skill-bank 7.3.1) and their loader |
-| `core/cv/knowledge/__init__.py` | `load_registry(site_dir)`, `Registry`, `FactKind`, `COLLECTIONS`, `KnowledgeDoc` |
+| `core/cv/knowledge/docs/{models/<model>,deft,gears}/**/*.md` | The hand-written knowledge cards (a model's notes, reviewed findings under `findings/` with `verified_at` and conditions), Markdown with front-matter; the folder is the collection (`khai-models`, `khai-deft`, `khai-gears`) |
+| `core/cv/knowledge/questions.py`, `eval/khai.yaml`, `eval/tao.yaml` | The evaluation question sets (KHAI's collections; the TAO collections a site may build from tao-skill-bank 7.3.1) and their loader |
+| `core/cv/knowledge/__init__.py` | `load_registry(site_dir)`, `Registry`, `FactKind`, `COLLECTIONS`, `KNOWLEDGE_DIR`, `written_docs()`, `PLAN_STAGE`, `PLAN_BASE_STAGE`, `KnowledgeDoc` |
 
 ## Entries
 

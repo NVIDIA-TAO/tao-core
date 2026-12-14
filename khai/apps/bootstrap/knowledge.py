@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.scope import AccessScope
+from khai.core.cv.knowledge import PLAN_BASE_STAGE, PLAN_COLLECTIONS, PLAN_STAGE
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
@@ -103,16 +104,49 @@ def agent_knowledge_policy(
     selected = settings.collections if collections is None else collections
     if not selected:
         return catalog
-    documents = KnowledgeRetrieval(
+    return _with_catalog(settings, catalog, (_documents(settings, task_field, selected),))
+
+
+def plan_knowledge_policy(
+    settings: KnowledgeSettings | None, catalog: RetrievalPolicy | None, task_field: str
+) -> RetrievalPolicy | None:
+    """The CV agent's: every ``plan-base`` card and the ``plan`` cards closest to the request, one query per
+    configured collection that holds them (``PLAN_COLLECTIONS``), so a model's cards never crowd out the
+    workflow's; every other card the agent finds with knowledge_search."""
+    if settings is None:
+        return catalog
+    selected = [name for name in PLAN_COLLECTIONS if name in settings.collections]
+    if not selected:
+        return catalog
+    return _with_catalog(
+        settings,
+        catalog,
+        (
+            _documents(settings, task_field, tuple(selected), stage=PLAN_BASE_STAGE),
+            *(_documents(settings, task_field, (name,), stage=PLAN_STAGE) for name in selected),
+        ),
+    )
+
+
+def _documents(
+    settings: KnowledgeSettings, task_field: str, collections: tuple[str, ...], stage: str | None = None
+) -> KnowledgeRetrieval:
+    return KnowledgeRetrieval(
         query=RetrievalQuery(task_field=task_field),
-        collections=selected,
+        collections=collections,
         snapshots=settings.snapshots,
+        stage=stage,
         limit=settings.limit,
         failure_mode=RetrievalFailureMode(settings.failure_mode),
     )
+
+
+def _with_catalog(
+    settings: KnowledgeSettings, catalog: RetrievalPolicy | None, documents: tuple[KnowledgeRetrieval, ...]
+) -> RetrievalPolicy:
     if catalog is None:
         return RetrievalPolicy(
-            knowledge_queries=(documents,),
+            knowledge_queries=documents,
             timeout_seconds=settings.timeout_seconds,
             max_content_chars=settings.max_content_chars,
         )
@@ -123,7 +157,7 @@ def agent_knowledge_policy(
     return RetrievalPolicy(
         memory=catalog.memory,
         knowledge=sources[0] if sources else None,
-        knowledge_queries=(*sources[1:], documents),
+        knowledge_queries=(*sources[1:], *documents),
         timeout_seconds=max(catalog.timeout_seconds, settings.timeout_seconds),
         max_content_chars=catalog.max_content_chars + settings.max_content_chars,
         failure_mode=RetrievalFailureMode.REQUIRED,

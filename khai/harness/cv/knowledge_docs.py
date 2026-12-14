@@ -1,18 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""KHAI's own CV knowledge, generated from this release's code: one Markdown card per method, Astra, dataset
-format and field, workflow, model recipe, the error codes, and the reviewed findings.
+"""KHAI's generated CV knowledge, from this release's code: one Markdown card per gear method and Astra
+setting (``khai-gears``), per workflow, the plan request, the composed intent and the data layout
+(``khai-deft``), and per model pack, preset and configuration (``khai-models``). The hand-written cards
+(findings, a model's own notes) are Markdown files in ``khai.core.cv.knowledge.KNOWLEDGE_DIR``.
 
 Generated, never hand-written, so the knowledge base says what the running code does: a method card is its
-params model's docstring and per-field comments with KHAI's shipped defaults; a format card is the task's
-annotation contract (``row_schema``) with a valid and an invalid row; a workflow card is its definition with
-each step type's summary. Each card carries YAML front-matter (``task``, ``model``, ``stage`` filters and the
-source file) that the knowledge build turns into record metadata and provenance. Agent instructions are not
-knowledge and are never generated here.
+params model's docstring and per-field comments with KHAI's shipped defaults; a workflow card is its
+definition with each step type's summary; a model's cards come from its pack's catalog and config schema,
+so a new pack gets them without a change here. Each card carries YAML front-matter (``task``, ``model``,
+``stage`` filters and the source file) that the knowledge build turns into record metadata and provenance;
+``stage: plan`` puts a card in the CV agent's context when it plans. Agent instructions are not knowledge
+and are never generated here.
 """
 
 import ast
-import copy
 import io
 import json
 import tokenize
@@ -26,9 +28,9 @@ import yaml
 import khai.core.cv as core_cv
 from khai import __version__
 from khai.core.cv.catalog.reader import model_manifests, task_profiles
-from khai.core.cv.knowledge import COLLECTIONS, FINDINGS_DIR, FactKind, KnowledgeDoc, Registry
+from khai.core.cv.knowledge import COLLECTIONS, PLAN_BASE_STAGE, PLAN_STAGE, FactKind, KnowledgeDoc, Registry
 from khai.core.cv.schema.methods import PARAMS
-from khai.core.cv.vocab import ROLE_ALIASES, Answerer, ErrorCode, Method, Role, Strategy
+from khai.core.cv.vocab import MODULE_GEAR, ROLE_ALIASES, Answerer, Method, Module, Role, Strategy
 from khai.core.cv.workflows.definitions import predefined_workflows
 from khai.harness.cv.data_gear import VOCABULARY_METHODS
 
@@ -51,14 +53,12 @@ def generate(defaults: Mapping[str, Any], registry: Registry) -> tuple[Knowledge
         *_method_docs(defaults),
         _astra_doc(defaults),
         *_astra_setting_docs(defaults),
-        *_format_docs(registry),
         _layout_doc(),
         *_workflow_docs(),
         _request_doc(defaults),
+        _defaults_doc(defaults),
         _intent_doc(),
         *_recipe_docs(registry),
-        *_error_docs(),
-        *_finding_docs(),
     ]
     return tuple(sorted(docs, key=lambda doc: doc.source_id))
 
@@ -156,6 +156,11 @@ def _vocab_comment(cls: type, member: str) -> str:
     return text.strip()
 
 
+def _gear(module: str) -> str:
+    """The gear folder a module's method cards are in (``data`` or ``model``)."""
+    return MODULE_GEAR[Module(module)].value.removesuffix("_gear")
+
+
 def _modules() -> list:
     return list(PARAMS)
 
@@ -221,9 +226,9 @@ def _method_docs(defaults: Mapping[str, Any]) -> list[KnowledgeDoc]:
             ]
             docs.append(
                 KnowledgeDoc(
-                    f"khai:methods/{module}/{method}",
-                    "khai-methods",
-                    f"methods/{module}/{method}.md",
+                    f"khai:gears/{_gear(module)}/{module}/{method}",
+                    "khai-gears",
+                    f"gears/{_gear(module)}/{module}/{method}.md",
                     "\n".join(text) + "\n",
                 )
             )
@@ -275,8 +280,8 @@ def _astra_setting_docs(defaults: Mapping[str, Any]) -> list[KnowledgeDoc]:
         ]
         docs.append(
             KnowledgeDoc(
-                f"khai:astra/settings/{name}",
-                "khai-astra",
+                f"khai:gears/data/astra/settings/{name}",
+                "khai-gears",
                 f"astra/settings/{name}.md",
                 "\n".join(text) + "\n",
             )
@@ -319,214 +324,14 @@ def _astra_doc(defaults: Mapping[str, Any]) -> KnowledgeDoc:
         *rows,
         "",
         "Every VLM call costs time and inference quota; the measured cost of an Astra gap analysis against a "
-        "deterministic one is in the khai-findings collection. With `verify: false` no VLM is called.",
+        "deterministic one is in the khai-gears collection. With `verify: false` no VLM is called.",
         SITE_OVERRIDES,
     ]
-    return KnowledgeDoc("khai:astra", "khai-astra", "astra.md", "\n".join(text) + "\n")
+    return KnowledgeDoc("khai:gears/data/astra", "khai-gears", "gears/data/astra.md", "\n".join(text) + "\n")
 
 
-# --- Dataset formats
-# --------------------------------------------------------------------------------------------
-
-
-SAMPLES = {"string": "example", "integer": 1, "number": 0.5, "boolean": True, "object": {}, "array": [1]}
-
-
-def _types(schema: Mapping[str, Any]) -> list[str]:
-    if "enum" in schema:
-        return ["enum"]
-    kind = schema.get("type", "string")
-    return list(kind) if isinstance(kind, list) else [kind]
-
-
-def _sample(schema: Mapping[str, Any]) -> Any:
-    if "enum" in schema:
-        return schema["enum"][0]
-    kind = _types(schema)[0]
-    if kind == "array":
-        return [_sample(schema.get("items", {"type": "integer"}))]
-    return copy.deepcopy(SAMPLES.get(kind, "example"))
-
-
-def _wrong(schema: Mapping[str, Any]) -> Any:
-    return 3 if "string" in _types(schema) or "enum" in _types(schema) else "text"
-
-
-def _row(text: dict) -> str:
-    return "```json\n" + json.dumps(text, sort_keys=False) + "\n```"
-
-
-def _task_files() -> dict[str, Path]:
-    found = {}
-    for path in sorted((CORE / "catalog" / "tasks").rglob("*.yaml")):
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and "id" in data:
-            found[data["id"]] = path
-    return found
-
-
-def _field_doc(
-    *,
-    data_format: str,
-    task: str | None,
-    tasks: list[str],
-    field: str,
-    schema: Mapping[str, Any],
-    required: bool,
-    suffix: str = "",
-    note: str = "",
-    base: Mapping[str, Any],
-    description: str,
-    source: str,
-    model: str | None = None,
-    layout: str = "",
-) -> KnowledgeDoc:
-    valid = {**base, field: _sample(schema)}
-    invalid = (
-        {key: value for key, value in valid.items() if key != field}
-        if required
-        else {**valid, field: _wrong(schema)}
-    )
-    reason = f"`{field}` is missing" if required else f"`{field}` has the wrong type"
-    type_text = (
-        " or ".join(_types(schema))
-        if "enum" not in schema
-        else "one of " + ", ".join(map(str, schema["enum"]))
-    )
-    text = [
-        _front_matter(
-            task=task,
-            model=model,
-            title=f"{data_format}.{field}",
-            source_url=source or None,
-            source_revision=__version__,
-        ),
-        f"# Field `{field}` of the `{data_format}` format",
-        "",
-        f"Reference: format:{data_format}#{field}. Tasks: {', '.join(tasks) or MISSING}."
-        + (f" Model: {model}." if model else ""),
-        f"Required: {'yes' if required else 'no'}. Type: {type_text}.",
-        "",
-        _prose(description) or f"A {type_text} value.",
-        *([layout] if layout else []),
-        *([note] if note else []),
-        "",
-        "Valid row:",
-        "",
-        _row(valid),
-        "",
-        f"Invalid row ({reason}):",
-        "",
-        _row(invalid),
-    ]
-    return KnowledgeDoc(
-        f"khai:formats/{data_format}/{field}{suffix}",
-        "khai-formats",
-        f"formats/{data_format}/{field}{suffix}.md",
-        "\n".join(text) + "\n",
-    )
-
-
-def _format_docs(registry: Registry) -> list[KnowledgeDoc]:
-    """One card per dataset format (tasks that share a format share its card) and one per field."""
-    docs = []
-    files = _task_files()
-    layout = (
-        "Rows are JSON lines in `annotations.jsonl` of each dataset role, next to an `images/` folder that "
-        "holds every file a row names."
-    )
-    grouped: dict[str, list[tuple[str, dict]]] = {}
-    for task_id, profile in sorted(task_profiles().items()):
-        profile = profile.model_dump(mode="json") if hasattr(profile, "model_dump") else profile
-        grouped.setdefault(profile["annotation"]["data_format"], []).append((task_id, profile))
-    bases: dict[str, tuple[str | None, dict]] = {}
-    for data_format, profiles in sorted(grouped.items()):
-        task_ids = [task_id for task_id, _ in profiles]
-        task = task_ids[0] if len(task_ids) == 1 else None  # a shared format filters by no single task
-        annotation = profiles[0][1]["annotation"]
-        schema = annotation.get("row_schema") or {}
-        properties, required = schema.get("properties", {}), set(schema.get("required", ()))
-        source = _source(files[task_ids[0]]) if task_ids[0] in files else f"{REPO_PREFIX}/catalog/tasks"
-        base = {name: _sample(properties[name]) for name in sorted(required) if name in properties}
-        bases[data_format] = (task, base)
-        rows = [
-            f"| `{name}` | {'yes' if name in required else 'no'} | {_cell(' or '.join(_types(spec)))} | "
-            f"{_cell(spec.get('description', ''))} |"
-            for name, spec in properties.items()
-        ]
-        text = [
-            _front_matter(task=task, title=data_format, source_url=source, source_revision=__version__),
-            f"# Dataset format `{data_format}`",
-            "",
-            f"Tasks: {', '.join(task_ids)}.",
-            _prose(annotation.get("description")),
-            layout,
-            f"A model's prediction for one row: {_prose(annotation.get('prediction'))}.",
-            "",
-            "| Field | Required | Type | Meaning |",
-            "| --- | --- | --- | --- |",
-            *rows,
-            "",
-            f"Each field has its own card (format:{data_format}#<field>).",
-        ]
-        docs.append(
-            KnowledgeDoc(
-                f"khai:formats/{data_format}",
-                "khai-formats",
-                f"formats/{data_format}.md",
-                "\n".join(text) + "\n",
-            )
-        )
-        defaults = {
-            name: value
-            for _, profile in profiles
-            for key, value in (profile.get("protocol_params") or {}).items()
-            for name in [key.removeprefix("default_")]
-            if key.startswith("default_") and name in properties
-        }
-        for name, spec in properties.items():
-            docs.append(
-                _field_doc(
-                    data_format=data_format,
-                    task=task,
-                    tasks=task_ids,
-                    field=name,
-                    schema=spec,
-                    required=name in required,
-                    base={k: v for k, v in base.items() if k != name},
-                    description=spec.get("description", ""),
-                    source=source,
-                    note=(
-                        f"Default when a row has no `{name}`: `{defaults[name]}`." if name in defaults else ""
-                    ),
-                )
-            )
-    json_types = {"string": "string", "list of integers": "array", "integer": "integer", "number": "number"}
-    for fact in registry.facts(FactKind.FORMAT_FIELD):
-        entry = fact.entry
-        task, base = bases.get(entry["data_format"], (None, {}))
-        kind = json_types.get(entry["type"], "string")
-        schema = {"type": kind, **({"items": {"type": "integer"}} if kind == "array" else {})}
-        taken = {doc.source_id for doc in docs}
-        plain_id = f"khai:formats/{entry['data_format']}/{entry['field']}"
-        docs.append(
-            _field_doc(
-                data_format=entry["data_format"],
-                task=task,
-                tasks=[task] if task else [],
-                field=entry["field"],
-                schema=schema,
-                required=entry["required"],
-                base=base,
-                description=entry["description"],
-                source=entry["source"].get("url"),
-                model=entry["model"],
-                suffix=f"-{entry['model']}" if plain_id in taken else "",
-                layout=f"Registry fact: {fact.id} (verified {entry['verified_at']}).",
-                note=f"Source: {_prose(entry['source']['ref'])}.",
-            )
-        )
-    return docs
+# --- DEFT data layout
+# ---------------------------------------------------------------------------------------------
 
 
 def _layout_doc() -> KnowledgeDoc:
@@ -542,7 +347,10 @@ def _layout_doc() -> KnowledgeDoc:
     methods = " and ".join(f"`{method.value}`" for method in VOCABULARY_METHODS)
     text = [
         _front_matter(
-            title="dataset layout", source_url=f"{REPO_PREFIX}/vocab.py", source_revision=__version__
+            stage=PLAN_STAGE,
+            title="dataset layout",
+            source_url=f"{REPO_PREFIX}/vocab.py",
+            source_revision=__version__,
         ),
         "# Dataset folder layout",
         "",
@@ -577,7 +385,7 @@ def _layout_doc() -> KnowledgeDoc:
         "(`attribute_vocab.json`, `accessory_vocab.json`); a plan with one of them fails when it is missing.",
         "Mining refuses a `mining_pool` that shares a sample id or an image with `proxy`.",
     ]
-    return KnowledgeDoc("khai:formats/layout", "khai-formats", "formats/layout.md", "\n".join(text) + "\n")
+    return KnowledgeDoc("khai:deft/data-layout", "khai-deft", "deft/data-layout.md", "\n".join(text) + "\n")
 
 
 # --- Workflows
@@ -614,7 +422,12 @@ def _workflow_docs() -> list[KnowledgeDoc]:
         ]
         source = _source(files[key]) if key in files else f"{REPO_PREFIX}/workflows"
         text = [
-            _front_matter(title=config.get("title", key), source_url=source, source_revision=__version__),
+            _front_matter(
+                stage=PLAN_STAGE,
+                title=config.get("title", key),
+                source_url=source,
+                source_revision=__version__,
+            ),
             f"# Workflow `{key}`: {config.get('title', key)}",
             "",
             _prose(config.get("description")),
@@ -637,7 +450,7 @@ def _workflow_docs() -> list[KnowledgeDoc]:
         ]
         docs.append(
             KnowledgeDoc(
-                f"khai:workflows/{key}", "khai-workflows", f"workflows/{key}.md", "\n".join(text) + "\n"
+                f"khai:deft/workflows/{key}", "khai-deft", f"deft/workflows/{key}.md", "\n".join(text) + "\n"
             )
         )
     return docs
@@ -680,6 +493,7 @@ def _intent_doc() -> KnowledgeDoc:
 
     text = [
         _front_matter(
+            stage=PLAN_STAGE,
             title="Composed workflow intent",
             source_url="khai/harness/cv/planner/compose.py",
             source_revision=__version__,
@@ -697,7 +511,7 @@ def _intent_doc() -> KnowledgeDoc:
         ),
     ]
     return KnowledgeDoc(
-        "khai:workflows/intent", "khai-workflows", "workflows/intent.md", "\n".join(text) + "\n"
+        "khai:deft/intent", "khai-deft", "deft/intent.md", "\n".join(text) + "\n"
     )
 
 
@@ -785,7 +599,7 @@ def _request_doc(defaults: Mapping[str, Any]) -> KnowledgeDoc:
         "## A workflow composed from the user's ask",
         "",
         "Instead of a predefined workflow, `workflow: {intent: {...}}` composes one from what the user "
-        "asked: card khai:workflows/intent.",
+        "asked: card khai:deft/intent.",
         "",
         "## Steps",
         "",
@@ -795,8 +609,49 @@ def _request_doc(defaults: Mapping[str, Any]) -> KnowledgeDoc:
         *step_lines,
     ]
     return KnowledgeDoc(
-        "khai:workflows/request", "khai-workflows", "workflows/request.md", "\n".join(text) + "\n"
+        "khai:deft/request", "khai-deft", "deft/request.md", "\n".join(text) + "\n"
     )
+
+
+def _defaults_doc(defaults: Mapping[str, Any]) -> KnowledgeDoc:
+    """What each request line Intake writes becomes when it says `default`: KHAI's defaults, one line per
+    request line. Every plan needs it (stage ``plan-base``), so it is short."""
+    planner = defaults.get("planner", {})
+    gears = planner.get("workflows") or {}
+    data_gear = gears.get("data_gear")
+    settings = (predefined_workflows().get(data_gear) or {}).get("settings") or {}
+    rounds = (settings.get("iterations") or {}).get("default", MISSING)
+    others = ", ".join(f"{gear} `{name}`" for gear, name in sorted(gears.items()) if gear != "data_gear")
+    methods = ", ".join(  # the modules a DEFT round runs
+        f"{module} `{defaults['methods'][module]['default']}`"
+        for module in ("gap_analysis", "mining")
+        if (defaults.get("methods") or {}).get(module, {}).get("default")
+    )
+    budget = planner.get("budget") or {}
+    text = [
+        _front_matter(
+            stage=PLAN_BASE_STAGE,
+            title="Request defaults",
+            source_url=f"{REPO_PREFIX}/defaults.py",
+            source_revision=__version__,
+        ),
+        "# What `default` means in a plan request",
+        "",
+        "A request line that says `default` was not given by the user: leave it out of the task, and "
+        "`task_draft` fills it from these defaults (a site may change them) in `defaults_applied`.",
+        "",
+        f"- Workflow: `{data_gear}`, its settings block `{data_gear}` (other gears: {others or MISSING}).",
+        f"- DEFT loops: {rounds}, the block's `iterations`; epochs per round: the model's, the block's "
+        "`epochs`.",
+        f"- Methods: {methods or MISSING}, unless the model pack names its own.",
+        "- Model config: the model's default preset.",
+        f"- Budget: {budget.get('gpu_hours', MISSING)} GPU-hours, at most "
+        f"{budget.get('wall_clock_s', MISSING)} s.",
+        "- Deployment: none; one needs the device and runtime from the user.",
+        "- GPU: the first registered worker's.",
+        "- Model and Data: none; the user names them.",
+    ]
+    return KnowledgeDoc("khai:deft/defaults", "khai-deft", "deft/defaults.md", "\n".join(text) + "\n")
 
 
 # --- Recipes
@@ -810,6 +665,7 @@ def _preset_doc(pack: str, model: str, name: str, spec: Mapping[str, Any]) -> Kn
     text = [
         _front_matter(
             model=model,
+            stage=PLAN_STAGE,
             title=f"{model} preset {name}",
             source_url=f"{REPO_PREFIX}/config/models/{pack}/catalog.yaml",
             source_revision=__version__,
@@ -819,9 +675,9 @@ def _preset_doc(pack: str, model: str, name: str, spec: Mapping[str, Any]) -> Kn
         _prose(spec.get("description")),
     ]
     return KnowledgeDoc(
-        f"khai:recipes/{model}/presets/{name}",
-        "khai-recipes",
-        f"recipes/{model}/presets/{name}.md",
+        f"khai:models/{model}/presets/{name}",
+        "khai-models",
+        f"models/{model}/presets/{name}.md",
         "\n".join(text) + "\n",
     )
 
@@ -944,9 +800,9 @@ def _config_doc(pack: str, model: str, manifest: Mapping[str, Any]) -> Knowledge
     for parent, lines in sections.items():
         text += ["", f"## `{parent}`" if parent else "## Top-level settings", "", *lines]
     return KnowledgeDoc(
-        f"khai:recipes/{model}/config",
-        "khai-recipes",
-        f"recipes/{model}/config.md",
+        f"khai:models/{model}/config",
+        "khai-models",
+        f"models/{model}/config.md",
         "\n".join(text) + "\n",
     )
 
@@ -994,6 +850,13 @@ def _metric_lines(tasks: list[str]) -> list[str]:
                 + (f", from {bounds[0]} to {bounds[1]}" if bounds else "")
                 + "."
             )
+        kinds = (profile.get("gap_analysis") or {}).get("failure_kinds") or ()
+        if kinds:
+            lines.append(
+                "  - Failure kinds a gap analysis finds (a composed workflow's `mine_kinds`): "
+                + ", ".join(f"`{kind}`" for kind in kinds)
+                + "."
+            )
     return lines or ["None."]
 
 
@@ -1007,7 +870,7 @@ def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
         docs += [configuration] if configuration else []
         preset_lines = [
             f"- `{name}`{' (default)' if spec.get('default') else ''}: "
-            f"{_prose(spec.get('description')).partition(':')[0]} (card khai:recipes/{model}/presets/{name})"
+            f"{_prose(spec.get('description')).partition(':')[0]} (card khai:models/{model}/presets/{name})"
             for name, spec in presets
         ]
         licence = registry.licence(model)
@@ -1053,6 +916,7 @@ def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
         text = [
             _front_matter(
                 model=model,
+                stage=PLAN_STAGE,
                 title=manifest.get("title", model),
                 source_url=f"{REPO_PREFIX}/config/models/{pack}/catalog.yaml",
                 source_revision=__version__,
@@ -1094,7 +958,7 @@ def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
                 [
                     "",
                     "Every setting, with its path (`dataset.train.batch_size`), KHAI's default and each "
-                    f"preset's value: card khai:recipes/{model}/config.",
+                    f"preset's value: card khai:models/{model}/config.",
                 ]
                 if configuration
                 else []
@@ -1121,65 +985,7 @@ def _recipe_docs(registry: Registry) -> list[KnowledgeDoc]:
         ]
         docs.append(
             KnowledgeDoc(
-                f"khai:recipes/{model}", "khai-recipes", f"recipes/{model}.md", "\n".join(text) + "\n"
+                f"khai:models/{model}", "khai-models", f"models/{model}.md", "\n".join(text) + "\n"
             )
         )
     return docs
-
-
-# --- Error codes and findings
-# -----------------------------------------------------------------------------------
-
-
-def _error_docs() -> list[KnowledgeDoc]:
-    """One card per error code (its meaning and fix, from the comment on ``ErrorCode``), so a search for a
-    code finds its whole meaning, and one card that lists every code."""
-    source = {"source_url": f"{REPO_PREFIX}/vocab.py", "source_revision": __version__}
-    codes = ", ".join(f"`{code.value}`" for code in ErrorCode)
-    docs = [
-        KnowledgeDoc(
-            "khai:errors",
-            "khai-errors",
-            "errors.md",
-            "\n".join(
-                [
-                    _front_matter(title="KHAI error codes", **source),
-                    "# KHAI error codes",
-                    "",
-                    "Every error a CV component raises and every issue it reports has one of these stable "
-                    "codes; each code has its own card (error:<code>) with its meaning and how to fix it.",
-                    "",
-                    codes,
-                ]
-            )
-            + "\n",
-        )
-    ]
-    for code in ErrorCode:
-        meaning = _vocab_comment(ErrorCode, code.name)
-        text = [
-            _front_matter(title=f"error {code.value}", **source),
-            f"# Error code `{code.value}`",
-            "",
-            f"Reference: error:{code.value}.",
-            "",
-            _prose(meaning) or MISSING,
-        ]
-        docs.append(
-            KnowledgeDoc(
-                f"khai:errors/{code.value}", "khai-errors", f"errors/{code.value}.md", "\n".join(text) + "\n"
-            )
-        )
-    return docs
-
-
-def _finding_docs() -> list[KnowledgeDoc]:
-    return [
-        KnowledgeDoc(
-            f"khai:findings/{path.stem}",
-            "khai-findings",
-            f"findings/{path.name}",
-            path.read_text(encoding="utf-8"),
-        )
-        for path in sorted(FINDINGS_DIR.glob("*.md"))
-    ]

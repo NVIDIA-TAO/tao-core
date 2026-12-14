@@ -11,17 +11,17 @@ from test_knowledge import QUESTIONS, _knowledge_command, _questions
 
 from khai.apps.cli.main import main
 
-BUILD = ("build", "--generated", "--collection", "khai-methods", "--snapshot", "g1", "--approved-by", "gen")
+BUILD = ("build", "--generated", "--collection", "khai-gears", "--snapshot", "g1", "--approved-by", "gen")
 
 
-def _evaluate(tmp_path, *extra, collections="khai-methods", rows=QUESTIONS):
+def _evaluate(tmp_path, *extra, collections="khai-gears", rows=QUESTIONS):
     questions = _questions(tmp_path, rows)
     return _knowledge_command(tmp_path, collections, "evaluate", "--questions", str(questions), *extra)
 
 
 @pytest.fixture
 def staged(tmp_path):
-    code, _, error = _knowledge_command(tmp_path, "khai-methods", *BUILD)
+    code, _, error = _knowledge_command(tmp_path, "khai-gears", *BUILD)
     assert code == 0, error
     return tmp_path
 
@@ -40,7 +40,7 @@ def test_evaluate_snapshot_without_collection_is_refused(tmp_path):
 @pytest.mark.parametrize("floor", ["1.0000001", "-0.1", "nan"])
 def test_evaluate_refuses_floors_outside_zero_one(staged, floor):
     code, _, error = _evaluate(
-        staged, "--collection", "khai-methods", "--snapshot", "g1", "--staged", "--min-recall", floor
+        staged, "--collection", "khai-gears", "--snapshot", "g1", "--staged", "--min-recall", floor
     )
     assert code != 0 and "floor" in error.lower()
 
@@ -55,7 +55,7 @@ def test_evaluate_accepts_the_floor_boundaries(staged):
     code, result, error = _evaluate(
         staged,
         "--collection",
-        "khai-methods",
+        "khai-gears",
         "--snapshot",
         "g1",
         "--staged",
@@ -73,7 +73,7 @@ def test_evaluate_accepts_the_floor_boundaries(staged):
 
 def test_evaluate_refuses_a_similarity_floor_that_is_not_a_cosine(staged):
     code, _, error = _evaluate(
-        staged, "--collection", "khai-methods", "--snapshot", "g1", "--staged", "--min-similarity", "2"
+        staged, "--collection", "khai-gears", "--snapshot", "g1", "--staged", "--min-similarity", "2"
     )
     assert code != 0 and error
 
@@ -81,7 +81,7 @@ def test_evaluate_refuses_a_similarity_floor_that_is_not_a_cosine(staged):
 def test_evaluate_with_a_floor_of_one_finds_identical_vectors(staged):
     # the apps fixture embeds every text to (1, 0, 0): cosine 1 everywhere
     code, result, error = _evaluate(
-        staged, "--collection", "khai-methods", "--snapshot", "g1", "--staged", "--min-similarity", "1"
+        staged, "--collection", "khai-gears", "--snapshot", "g1", "--staged", "--min-similarity", "1"
     )
     assert result is not None, error
     assert result["case_count"] == 2

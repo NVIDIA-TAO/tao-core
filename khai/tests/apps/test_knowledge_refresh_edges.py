@@ -21,8 +21,8 @@ def refresh(
     snapshot,
     generation,
     *sources,
-    collections="khai-methods",
-    collection="khai-methods",
+    collections="khai-gears",
+    collection="khai-gears",
     extra=(),
     operation=None,
     questions=True,
@@ -47,7 +47,7 @@ def refresh(
     return _knowledge_command(tmp_path, collections, *arguments, *extra)
 
 
-def head(tmp_path, collection="khai-methods"):
+def head(tmp_path, collection="khai-gears"):
     return _knowledge_command(tmp_path, collection, "head", "--collection", collection)[1]
 
 

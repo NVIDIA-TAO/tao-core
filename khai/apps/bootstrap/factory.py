@@ -33,7 +33,12 @@ from khai.harness.agents.feedback_agent import (
     feedback_agent_definition,
 )
 from khai.harness.agents.intake import IntakeAgent, intake_definition
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, khai_cv_bindings
+from khai.harness.agents.khai_cv_tool import (
+    CV_AGENT_KNOWLEDGE_ROLE,
+    CV_AGENT_ROLE,
+    KhaiCvToolSettings,
+    khai_cv_bindings,
+)
 from khai.harness.agents.plan_observations import plan_observations_binding
 from khai.harness.agents.plan_supervisor import (
     PlanSupervisor,
@@ -65,6 +70,7 @@ from khai.apps.bootstrap.knowledge import (
     KnowledgeResources,
     agent_knowledge_policy,
     open_knowledge,
+    plan_knowledge_policy,
 )
 from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
 from khai.apps.config.app import DEFAULT_WORKSPACE_ID, DUMMY_USER_ID, AppConfig
@@ -695,8 +701,11 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             cv_agent_definition(
                 agent_model,
                 internal,
-                agent_knowledge_policy(settings.rag, settings.knowledge, "intent"),
+                # the cards a plan is written from (stage plan); every other card through knowledge_search
+                plan_knowledge_policy(settings.rag, settings.knowledge, "intent"),
                 knowledge_tools,
+                # with a knowledge base its planning facts are knowledge, without the catalog actions
+                CV_AGENT_ROLE if settings.rag is None else CV_AGENT_KNOWLEDGE_ROLE,
             ),
             feedback_agent_definition(agent_model, internal, knowledge_tools=knowledge_tools),
             intake_definition(

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The knowledge evaluation question set (``schema_version: 1``): questions with the sources that answer them.
 
-``expected_sources`` are knowledge source ids (``khai:methods/mining/knn_embedding``); an empty list marks a
-question the knowledge base must not answer. The shipped set is ``eval/khai.yaml`` (KHAI's generated
-collections) and ``eval/tao.yaml`` (the TAO collections converted from tao-skill-bank 7.3.1); a site that
-builds other collections keeps its own file.
+``expected_sources`` are knowledge source ids (``khai:gears/data/mining/knn_embedding``); an empty list marks
+a question the knowledge base must not answer. The shipped sets are ``eval/khai.yaml`` (KHAI's collections,
+which the knowledge pack ships) and ``eval/tao.yaml`` (the TAO collections a site may build from
+tao-skill-bank 7.3.1); a site that builds other collections keeps its own file.
 """
 
 from pathlib import Path
