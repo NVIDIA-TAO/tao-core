@@ -17,16 +17,16 @@ or underestimate a request.
 The model's context capacity and output limit must still be known: they are the configured
 limits, lowered to the endpoint's reported ones before agents are built, and a limit that is not
 configured must be reported; see [model token limits](../../Knowledge.md#model-token-limits).
-The default context reserve remains 4096 tokens. The configured summary cap must be at most
-the effective output limit; the default summary cap is 1024 tokens, so a reported output limit
-of 1024 is sufficient.
+The default context reserve remains 4096 tokens. A configured summary cap must be at most
+the effective output limit; left unset, the summary cap is 4096 tokens, lowered to the effective
+output limit when that is smaller.
 
 ```dotenv
 KHAI_CONTEXT_COMPACTION=true
 KHAI_CONTEXT_TRIGGER_RATIO=0.8
 KHAI_CONTEXT_TARGET_RATIO=0.6
 KHAI_CONTEXT_KEEP_RECENT_EXCHANGES=2
-KHAI_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS=1024
+KHAI_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS=4096
 KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS=120
 KHAI_CONTEXT_MAX_SUMMARY_CALLS=4
 KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS=65536

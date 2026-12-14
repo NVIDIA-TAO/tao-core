@@ -46,7 +46,7 @@ class CompactionPolicy:
     trigger_ratio: float = 0.8
     target_ratio: float = 0.6
     keep_recent_exchanges: int = 2
-    max_output_tokens: int = 1024
+    max_output_tokens: int = 4096
     timeout_seconds: float = 120.0
     max_summary_calls: int = 4
     max_source_tokens: int = 65536
