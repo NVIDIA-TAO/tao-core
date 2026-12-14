@@ -182,7 +182,8 @@ def test_a_script_changes_only_the_writable_folder_besides_its_own(tmp_path, dat
     )
     try:
         target = f"{derived}/copy"
-        made = run(box, f"mkdir {target} && cp {data}/rows.txt {target}/ && wc -l < {target}/rows.txt", owner="a")
+        copy = f"mkdir {target} && cp {data}/rows.txt {target}/ && wc -l < {target}/rows.txt"
+        made = run(box, copy, owner="a")
         refused = run(box, f"echo x > {data}/new.txt", owner="a")
         read = run(box, f"wc -l < {derived}/copy/rows.txt", owner="b")  # every owner shares the folder
     finally:
