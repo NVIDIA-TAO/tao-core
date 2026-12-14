@@ -71,10 +71,12 @@ exit 0"""
 @dataclass(frozen=True)
 class OpenShellSandboxSettings:
     """``image`` must have bash and python3 and a working directory the sandbox user can use (an
-    unset or ``/`` WORKDIR, not a root-owned folder); ``read_only`` are absolute host folders."""
+    unset or ``/`` WORKDIR, not a root-owned folder); ``read_only`` are absolute host folders, and
+    ``writable`` absolute host folders bind-mounted read-write at their own paths."""
 
     image: str = "python:3.12-slim-bookworm"
     read_only: tuple[str, ...] = ()
+    writable: tuple[str, ...] = ()
     cpu: str = "2"
     memory: str = "4Gi"
     ready_timeout_seconds: float = 300.0
@@ -87,6 +89,7 @@ class OpenShellSandbox:
         self, settings: OpenShellSandboxSettings, client_factory: Callable[[], Any] | None = None
     ) -> None:
         self._settings = settings
+        self.writable = settings.writable
         self._client_factory = client_factory
         self._client: Any = None
         self._client_lock = threading.Lock()
@@ -200,17 +203,18 @@ class OpenShellSandbox:
             filesystem=sandbox_pb2.FilesystemPolicy(
                 include_workdir=True,
                 read_only=[*SYSTEM_READ_ONLY, *settings.read_only],
-                read_write=list(READ_WRITE),
+                read_write=[*READ_WRITE, *settings.writable],
             ),
             landlock=sandbox_pb2.LandlockPolicy(compatibility="best_effort"),
         )  # no network policy: no egress
         template = openshell_pb2.SandboxTemplate(image=settings.image)
         spec = openshell_pb2.SandboxSpec(template=template, policy=policy)
         spec.template.resources.update({"limits": {"cpu": settings.cpu, "memory": settings.memory}})
-        if settings.read_only:
+        if settings.read_only or settings.writable:
             mounts = [
-                {"type": "bind", "source": path, "target": path, "read_only": True}
-                for path in settings.read_only
+                {"type": "bind", "source": path, "target": path, "read_only": read_only}
+                for paths, read_only in ((settings.read_only, True), (settings.writable, False))
+                for path in paths
             ]
             spec.template.driver_config.update({"docker": {"mounts": mounts}})
         return spec

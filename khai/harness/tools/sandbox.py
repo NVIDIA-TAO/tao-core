@@ -39,13 +39,16 @@ STOPPED = {
 }
 
 
-def _definition(name: str, language: str) -> ToolDefinition:
+def _definition(name: str, language: str, writable: tuple[str, ...] = ()) -> ToolDefinition:
+    kept = "the datasets read-only, "
+    if writable:
+        kept = f"the datasets read-only except {', '.join(writable)}, which the script may change, "
     return ToolDefinition(
         name=name,
         version="1",
         description=(
             f"Run a {language} script in your sandbox (load the `{SANDBOX_SKILL}` skill first): no "
-            "network, the datasets read-only, the files in your working folder kept between calls. "
+            f"network, {kept}the files in your working folder kept between calls. "
             "Returns its exit code and the start and end of its stdout and stderr."
         ),
         input_schema={
@@ -92,7 +95,7 @@ def sandbox_bindings(sandbox: CodeSandbox) -> tuple[BoundTool, ...]:
             return result
 
         return BoundTool(
-            definition=_definition(name, language),
+            definition=_definition(name, language, sandbox.writable),
             handler=run,
             effect=ToolEffect.SIDE_EFFECTING,
             timeout_seconds=MAX_TIMEOUT_SECONDS + 60,  # the script's own timeout, then the kill

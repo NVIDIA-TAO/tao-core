@@ -15,6 +15,8 @@ class CodeSandbox(Protocol):
     implementation mounts. Each owner has one sandbox, kept between scripts, so the files a script
     writes in its working folder are there for the next one."""
 
+    writable: tuple[str, ...]  # absolute folders a script may also change, besides its working folder
+
     async def run(self, owner: str, interpreter: str, script: str, timeout_seconds: int) -> Mapping[str, Any]:
         """Run ``script`` with ``interpreter`` (one of ``INTERPRETERS``) in ``owner``'s sandbox.
         Returns ``exit_code`` (None if the script was stopped before its end could be seen),

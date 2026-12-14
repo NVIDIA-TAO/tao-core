@@ -28,6 +28,8 @@ def output(stdout, stopped=None, truncated=False):
 
 
 class FakeSandbox:
+    writable = ()
+
     def __init__(self, result=None, error=None):
         self.result = result or output("")
         self.error = error
@@ -41,6 +43,17 @@ class FakeSandbox:
 
     async def close(self):
         pass
+
+
+def test_the_tool_says_which_folder_a_script_may_change():
+    plain, writable = FakeSandbox(), FakeSandbox()
+    writable.writable = ("/data/derived",)
+
+    [bash, _] = sandbox_bindings(plain)
+    [bash_writable, _] = sandbox_bindings(writable)
+
+    assert "the datasets read-only, the files" in bash.definition.description
+    assert "except /data/derived, which the script may change" in bash_writable.definition.description
 
 
 def call(sandbox, name, **arguments):

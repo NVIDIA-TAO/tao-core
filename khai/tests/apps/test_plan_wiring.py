@@ -16,6 +16,7 @@ from unittest import mock
 import httpx
 import pytest
 from apps_support import make_config
+from khai.core.errors import ValidationError
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.cv_agent import CV_AGENT
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
@@ -139,7 +140,7 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
     assert not {"exec_bash", "exec_python"} & (tools(CV_AGENT) | tools(PLAN_SUPERVISOR) | tools(settings.gateway))
     assert "`run-code`" not in built[CV_AGENT].instructions + built[PLAN_SUPERVISOR].instructions
 
-    built[settings.gateway] = _build_agents(replace(settings, sandbox=SimpleNamespace()), RetrievalPorts()).intake.definition
+    built[settings.gateway] = _build_agents(replace(settings, sandbox=SimpleNamespace(writable=())), RetrievalPorts()).intake.definition
     for agent in (settings.gateway, CV_AGENT, PLAN_SUPERVISOR):
         assert {"exec_bash", "exec_python", "skill_load"} <= tools(agent)
         assert "- `run-code`:" in built[agent].instructions
@@ -165,6 +166,32 @@ class CodeSandboxTests(unittest.TestCase):
         self.assertIsInstance(sandbox, LocalSandbox)
         self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
         threads.Thread.assert_called_once()  # what an earlier gateway left is cleared in the background
+
+    def test_scripts_may_change_the_named_folder_and_it_is_not_also_read_only(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
+            root = Path(folder)
+            config, work = self.config(root, exec_image=None, exec_in_place=True)
+            (work / "data" / "derived").mkdir(parents=True)
+            for name, mount in (("datasets", work / "data"), ("inside the datasets", work / "data" / "derived")):
+                with self.subTest(writable=name), mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
+                    sandbox = factory._code_sandbox(replace(config, exec_writable=str(mount)))
+                    self.assertEqual(sandbox.writable, (str(mount.resolve()),))
+                    self.assertEqual(sandbox._settings.read_only, (str(work / "state" / "work"),) if name == "datasets"
+                                     else (str((work / "data").resolve()), str(work / "state" / "work")))
+
+    def test_a_writable_folder_that_holds_or_is_inside_the_gateways_state_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
+            config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            (work / "data").mkdir()
+            (work / "state" / "work").mkdir(parents=True)
+            missing = work / "nowhere"
+            for refused in (work, work / "state", work / "state" / "work", missing, work.parent):
+                with self.subTest(writable=str(refused)), mock.patch(
+                    "khai.integrations.sandbox.confine.supported", return_value=True
+                ), self.assertRaises(ValidationError) as caught:
+                    factory._code_sandbox(replace(config, exec_writable=str(refused)))
+                self.assertEqual(caught.exception.code, "invalid_config")
+                self.assertIn("KHAI_EXEC_WRITABLE", caught.exception.info.message)
 
     def test_without_landlock_a_gateway_in_a_sandbox_runs_no_scripts(self):
         with tempfile.TemporaryDirectory() as folder:

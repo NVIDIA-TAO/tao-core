@@ -172,3 +172,24 @@ def test_the_launcher_limits_memory_and_keeps_its_limits_across_exec(tmp_path):
     result = launch(rules, "bash", "-c", f"{status} < /proc/self/status", cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == [str((1 << 30) // 1024), "NoNewPrivs:", "1", "Seccomp:", "2"]
+
+
+def test_a_script_changes_only_the_writable_folder_besides_its_own(tmp_path, data):
+    derived = data / "derived"
+    derived.mkdir()
+    box = LocalSandbox(
+        LocalSandboxSettings(read_only=(str(data),), writable=(str(derived),), root=tmp_path / "exec")
+    )
+    try:
+        target = f"{derived}/copy"
+        made = run(box, f"mkdir {target} && cp {data}/rows.txt {target}/ && wc -l < {target}/rows.txt", owner="a")
+        refused = run(box, f"echo x > {data}/new.txt", owner="a")
+        read = run(box, f"wc -l < {derived}/copy/rows.txt", owner="b")  # every owner shares the folder
+    finally:
+        asyncio.run(box.close())
+    assert box.writable == (str(derived),)
+    assert made["exit_code"] == 0 and made["stdout"] == "3\n"
+    assert refused["exit_code"] == 1 and "Permission denied" in refused["stderr"]
+    assert not (data / "new.txt").exists()
+    assert (derived / "copy" / "rows.txt").read_text() == "a\nb\nc\n"
+    assert read["stdout"] == "3\n"

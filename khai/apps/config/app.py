@@ -72,6 +72,9 @@ class AppConfig:
     exec_image: str | None = None
     # Agents run their scripts in place, narrowed, in the gateway's own OpenShell sandbox.
     exec_in_place: bool = False
+    # A folder agents' scripts may also write (and read), ``KHAI_EXEC_WRITABLE``: where they make a
+    # changed copy of a dataset. None: scripts write only their own working folder.
+    exec_writable: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.scope, AccessScope) or not isinstance(
@@ -139,6 +142,7 @@ class AppConfig:
             telemetry=TelemetrySettings.from_environment(environment),
             exec_image=exec_image(environment),
             exec_in_place=exec_in_place(environment),
+            exec_writable=environment.get("KHAI_EXEC_WRITABLE", "").strip() or None,
         )
 
 

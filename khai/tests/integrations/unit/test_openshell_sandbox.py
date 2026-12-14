@@ -268,6 +268,23 @@ def test_close_deletes_its_sandboxes_and_closes_the_client():
     assert client.closed
 
 
+def test_a_writable_folder_is_mounted_read_write_and_the_policy_lets_the_sandbox_change_it():
+    pytest.importorskip("openshell")
+    from google.protobuf.json_format import MessageToDict
+
+    spec = OpenShellSandbox(
+        OpenShellSandboxSettings(read_only=("/data/plans",), writable=("/data/datasets",))
+    )._spec()
+
+    policy = spec.policy
+    assert "/data/datasets" in policy.filesystem.read_write
+    assert "/data/datasets" not in policy.filesystem.read_only
+    assert MessageToDict(spec.template.driver_config)["docker"]["mounts"] == [
+        {"type": "bind", "source": "/data/plans", "target": "/data/plans", "read_only": True},
+        {"type": "bind", "source": "/data/datasets", "target": "/data/datasets", "read_only": False},
+    ]
+
+
 def test_the_spec_has_no_network_and_mounts_the_read_only_folders():
     pytest.importorskip("openshell")
     from google.protobuf.json_format import MessageToDict

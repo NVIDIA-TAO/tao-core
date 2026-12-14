@@ -49,9 +49,11 @@ KILL_WAIT_SECONDS = 5.0  # after a kill, how long its output may take to close
 @dataclass(frozen=True)
 class LocalSandboxSettings:
     """``read_only``: absolute folders scripts may read; ``root``: the folder of the owners' working
-    folders, only the sandbox's; ``memory_bytes``: each script's address-space limit."""
+    folders, only the sandbox's; ``writable``: absolute folders scripts may also change; ``memory_bytes``:
+    each script's address-space limit."""
 
     read_only: tuple[str, ...] = ()
+    writable: tuple[str, ...] = ()
     root: Path = field(default_factory=lambda: Path(tempfile.gettempdir()) / "khai-exec")
     memory_bytes: int = 4 * 1024**3
 
@@ -61,6 +63,7 @@ class LocalSandbox:
 
     def __init__(self, settings: LocalSandboxSettings) -> None:
         self._settings = settings
+        self.writable = settings.writable
         self._running = asyncio.Semaphore(MAX_RUNNING)
         self._groups: set[int] = set()  # the process groups of the scripts running now
         self._run = uuid.uuid4().hex[:12]  # this gateway's folder under root, which reap keeps
@@ -78,7 +81,7 @@ class LocalSandbox:
         folder = await asyncio.to_thread(self._folder, owner)
         rules = {
             "read": [*SYSTEM_READ, *self._settings.read_only],
-            "write": [str(folder), "/dev/null"],
+            "write": [str(folder), "/dev/null", *self._settings.writable],
             "memory_bytes": self._settings.memory_bytes,
         }
         environment = {
