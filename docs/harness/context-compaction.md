@@ -89,8 +89,11 @@ cancellation. They have their own call cap, separate from `max_model_turns`.
 - `LoopCheckpoint` stores both summaries separately in protected
   `AgentCheckpoint.state` (`compaction_state_version: 1`). Full original messages
   stay in `InvocationState.messages`; public history stays in `SessionState.transcript`.
-  The existing `RuntimeStore`/SQLite coordinator commits them. No new database,
-  retrieval collection, or shared-core contract is introduced.
+  The existing `RuntimeStore`/SQLite coordinator commits them. The same commit
+  stores a lookup result per gateway configuration in `SessionState`: the
+  invocation ID that holds the latest public summary, or `null` if none exists.
+  Older sessions without this field scan their existing invocation checkpoints
+  on first use and record the result at the next gateway checkpoint.
 - A later Intake turn can reuse a matching public summary, including one saved
   before a later model failure. Changed configuration causes a rebuild from
   original history. Invalid source provenance fails explicitly.
