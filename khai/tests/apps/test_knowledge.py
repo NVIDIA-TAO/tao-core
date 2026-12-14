@@ -1099,10 +1099,11 @@ def test_a_bad_setting_is_named_in_its_error(tmp_path):
 
 def test_a_telemetry_database_that_cannot_be_opened_is_named(tmp_path):
     """A knowledge database path in a folder that cannot be created put telemetry there too, with no path in
-    the error (a mistyped home folder)."""
-    locked = tmp_path / "locked"
-    locked.mkdir(mode=0o555)
-    missing = locked / "no-such-folder"
+    the error (a mistyped home folder). The folder's parent is a file, so it cannot be created by any user,
+    root included (CI)."""
+    blocker = tmp_path / "a-file"
+    blocker.write_text("")
+    missing = blocker / "no-such-folder"
     out, err = io.StringIO(), io.StringIO()
     with patch(
         "khai.integrations.knowledge.embeddings.LocalCPUEmbeddingProvider.open",
@@ -1118,7 +1119,6 @@ def test_a_telemetry_database_that_cannot_be_opened_is_named(tmp_path):
             stdout=out,
             stderr=err,
         )
-    locked.chmod(0o755)
     assert code == 1 and str(missing / "telemetry.sqlite") in err.getvalue()
 
 
