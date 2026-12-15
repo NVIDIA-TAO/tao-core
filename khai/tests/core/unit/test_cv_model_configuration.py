@@ -112,6 +112,25 @@ def test_siglip2_augmentation_is_on_unless_switched_off():
     assert SigLIP2AugmentationConfig(enabled=False).enabled is False
 
 
+def test_siglip2_recipe_augmentation_and_lr_pulse_are_compatible_additions():
+    """``crop``, ``horizontal_flip`` and ``optim.lr_pulse`` default to the earlier behaviour and are validated."""
+    from khai.core.cv.config.models.siglip2.dataset import SigLIP2AugmentationConfig
+    from khai.core.cv.config.models.siglip2.train import SigLIP2OptimConfig
+
+    plain = SigLIP2AugmentationConfig()
+    assert (plain.crop, plain.horizontal_flip) == (True, 0.0)
+    assert SigLIP2OptimConfig().lr_pulse is None
+    recipe = SigLIP2AugmentationConfig(crop=False, horizontal_flip=0.5, grayscale=0.1)
+    assert (recipe.crop, recipe.horizontal_flip, recipe.grayscale) == (False, 0.5, 0.1)
+    pulse = SigLIP2OptimConfig(lr_pulse={"start_step": 1464, "steps": 244, "factor": 20.0}).lr_pulse
+    assert (pulse.start_step, pulse.steps, pulse.factor) == (1464, 244, 20.0)
+    for build in (lambda: SigLIP2AugmentationConfig(horizontal_flip=1.5),
+                  lambda: SigLIP2OptimConfig(lr_pulse={"start_step": 1, "steps": 0, "factor": 2.0}),
+                  lambda: SigLIP2OptimConfig(lr_pulse={"start_step": 1, "steps": 5, "factor": 0.0})):
+        with pytest.raises(ValueError):
+            build()
+
+
 def _probe_presets(tmp_path, monkeypatch, presets):
     """Point the probe model at a folder with an empty recipe and ``presets`` (name -> file content)."""
     (tmp_path / "experiment.yaml").write_text(yaml.safe_dump({}))
