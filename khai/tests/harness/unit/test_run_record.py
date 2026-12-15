@@ -431,7 +431,7 @@ MINING = {"id": "user_mine", "title": "Gap analysis and mining (composed)",
           "steps": ["evaluate", "analyze", "route", "mine"]}
 
 
-def _single(workflow=GAP_ANALYSIS, rounds=(), metrics=None, gap_report=None, files=None, mined=None, **kpi):
+def _single(workflow=GAP_ANALYSIS, rounds=(), metrics=None, gap_report=None, files=None, mined=None, vlm_checks=None, **kpi):
     """A completed plan that runs one workflow and trains nothing, as the loop service assembles it."""
     plan = {**_plan(list(rounds), status="completed", value=0.6), "unjudged": True, "trains": False}
     plan["kpi"] = {**plan["kpi"], **kpi}
@@ -443,6 +443,8 @@ def _single(workflow=GAP_ANALYSIS, rounds=(), metrics=None, gap_report=None, fil
         **({"mined": mined} if mined else {}),
     }
     plan["outcome"] = {"workflow": workflow, "metrics": metrics or {}, "gap_report": gap_report}
+    if vlm_checks is not None:
+        plan["outcome"]["vlm_checks"] = vlm_checks
     return plan
 
 
@@ -487,6 +489,48 @@ def test_the_outcome_of_a_gap_analysis_summarizes_the_analyzers_report():
     assert first in report_md
     assert "Limitations: Observed errors do not establish a cause" in report_md
     assert "The whole report: gap_report.json." in report_md
+
+
+def _check(group, cause, reason="", issue="clear"):
+    return {"group": group, "caption": "c", "cause": cause, "a": True, "b": cause == "retrieved_label",
+            "reason": reason, "issue": issue, "reference_image": "a.jpg", "retrieved_image": "b.jpg"}
+
+
+def test_the_outcome_summarizes_the_vlm_checks_of_the_failures_into_the_report():
+    report = json.loads(GAP_REPORT.read_text())
+    checks = [
+        _check("accessory=hose", "model_error", "A shows a hose; B has none."),
+        _check("accessory=hose", "model_error", "No hose in B.", "low_quality"),
+        _check("accessory=hose", "retrieved_label", "Both show a hose."),
+        _check("accessory=pen", "retrieved_label", "Both show a pen."),
+        _check("accessory=pen", "unverifiable", "Too small.", "occluded_or_small"),
+        _check("accessory=chair", "reference_label", "A shows no chair.", "ambiguous_value"),
+    ]
+    files = {"gap_report": "gap_report.json", "astra_verdicts_detailed": "astra_verdicts_detailed.jsonl"}
+
+    record = run_record.build(_single(gap_report=report, files=files, vlm_checks=checks), run_record.FINAL)
+
+    summary = record["outcome"]["gap_analysis"]["vlm_checks"]
+    assert (summary["checked"], summary["groups"], summary["file"]) == (6, 3, "astra_verdicts_detailed.jsonl")
+    assert summary["by_cause"] == {"model_error": 2, "retrieved_label": 2, "reference_label": 1, "unverifiable": 1}
+    assert summary["by_issue"] == {"clear": 3, "ambiguous_value": 1, "low_quality": 1, "occluded_or_small": 1}
+    assert [(row["group"], row["checked"], row["model_errors"]) for row in summary["top"]] == [
+        ("accessory=hose", 3, 2), ("accessory=pen", 2, 0), ("accessory=chair", 1, 0)]
+    assert summary["top"][0]["reasons"][:2] == ["A shows a hose; B has none.", "No hose in B."]
+    report_md = run_record.render(record)
+    assert "#### VLM check of the failures" in report_md
+    assert "for 6 claims of 3 groups: 2 model errors" in report_md
+    assert "| accessory=hose | 3 | 2 | A shows a hose; B has none. / No hose in B. / Both show a hose. |" in report_md
+    assert "Every check: astra_verdicts_detailed.jsonl." in report_md
+    run_record.check(record)
+
+
+def test_a_gap_analysis_without_vlm_checks_prints_no_check_section():
+    report = json.loads(GAP_REPORT.read_text())
+    for checks in (None, []):
+        record = run_record.build(_single(gap_report=report, vlm_checks=checks), run_record.FINAL)
+        assert record["outcome"]["gap_analysis"]["vlm_checks"] is None
+        assert "VLM check" not in run_record.render(record)
 
 
 def test_a_gap_analysis_counted_by_a_hardness_threshold_gives_no_failed_count():

@@ -16,7 +16,7 @@ from khai.core.errors import ConflictError, KhaiError, ValidationError
 from khai.harness.cv.data_gear import DataGearSession, DataGearSessions, _staged_role, run_job
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.execution.fake import ScriptedExecution
-from khai.harness.cv.loop.service import _deliver_files
+from khai.harness.cv.loop.service import _deliver_files, _delivered_jsonl
 from khai.harness.cv.planner.compose import compose
 from khai.harness.cv.recipes import StageInputs
 from khai.harness.cv.registries.workflows import PlanProfile, resolve_workflow
@@ -672,6 +672,19 @@ def test_the_delivery_copies_the_training_files_and_the_gap_report(tmp_path):
 
     assert files == {"gap_report": "gap_report.json", "training/training.json": "training/training.json"}
     assert (tmp_path / "delivery" / "training" / "training.json").is_file()
+
+
+def test_the_delivery_copies_the_vlm_checks_of_the_gap_analysis_and_reads_their_lines(tmp_path):
+    made = tmp_path / "made"
+    made.mkdir()
+    (made / "checks.jsonl").write_text('{"group": "g", "cause": "model_error"}\nnot json\n[1]\n{"group": "h"}\n')
+
+    files = _deliver_files(tmp_path / "delivery", {"astra_verdicts_detailed": (made / "checks.jsonl").as_uri()})
+
+    assert files == {"astra_verdicts_detailed": "astra_verdicts_detailed.jsonl"}
+    rows = _delivered_jsonl(tmp_path / "delivery", files["astra_verdicts_detailed"])
+    assert rows == [{"group": "g", "cause": "model_error"}, {"group": "h"}]   # a line that is no object is skipped
+    assert _delivered_jsonl(tmp_path / "delivery", None) == _delivered_jsonl(tmp_path / "delivery", "missing.jsonl") == []
 
 
 def test_the_training_files_are_those_of_the_training_that_made_the_delivered_checkpoint():

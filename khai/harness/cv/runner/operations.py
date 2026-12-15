@@ -65,7 +65,7 @@ from khai.core.cv.container import (
 from khai.core.cv.payloads import OPERATION_TYPE
 from khai.core.cv.resolved import DATASETS, Uses, resolve, with_values
 from khai.core.cv.schema import CONTRACT_VERSION
-from khai.core.cv.schema.packs import IMAGES_DIR, LABEL_MAP_FILE, PackJob, PackResult
+from khai.core.cv.schema.packs import IMAGES_DIR, LABEL_MAP_FILE, OutputFile, PackJob, PackResult
 from khai.core.cv.validation import atomic_json, canonical_json, digest
 from khai.core.cv.vocab import ErrorCode, IdPrefix, Operation, StopCause
 from khai.core.errors import ErrorCategory, ErrorInfo, KhaiError
@@ -736,6 +736,9 @@ def component_payload(target: Target, request: Mapping[str, Any], component: str
     }
 
 
+VERDICTS_DETAILED_KEY = "verdicts_detailed"  # the analyzer result's reference to the Job's ``astra_verdicts_detailed.jsonl``
+
+
 class OperationComponent:
     """A runner component whose work is one Job: the request (and every artifact it references) goes
     to the worker, the worker's result document comes back as the component's result. ``descriptor``
@@ -763,7 +766,11 @@ class OperationComponent:
         values = resolve(context.operations.defaults, self.target.uses, request)
         payload = with_values(component_payload(self.target, request, self.descriptor.id), values)
         outcome = context.operations.run(Job(payload, inputs, timeout))
-        return outcome.document(context.artifacts)
+        document = outcome.document(context.artifacts)
+        detailed = outcome.files.get(OutputFile.ASTRA_VERDICTS_DETAILED.value)
+        if self.target.operation == Operation.ANALYZE and detailed and isinstance(document, dict):
+            document = {**document, VERDICTS_DETAILED_KEY: detailed}  # the analysis' VLM checks, as an artifact reference
+        return document
 
 
 def _documents(bundle: Mapping[str, Any]) -> list[dict[str, str]]:

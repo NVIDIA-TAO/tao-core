@@ -30,6 +30,9 @@ PAUSE_AFTER = 2  # attempts without a clear improvement
 TOP_CAUSES = 5  # causes listed in the report and turned into next steps
 TOP_FAILURES = 5  # failure groups an outcome's gap analysis lists, by the analyzer's rank
 EXAMPLES = 3  # example sample ids of each listed failure group
+TOP_CHECKED_GROUPS = 5  # failure groups the VLM-check summary lists, by the failures the VLM confirmed
+CHECK_REASON_CHARS = 200  # the VLM's reason as the report quotes it
+CAUSES = ("model_error", "retrieved_label", "reference_label", "unverifiable")  # one per VLM-checked claim
 POLICY_KEYS = ("top_k", "max_samples", "min_similarity")  # the mining policy an outcome shows
 FIRST_SCREEN_ACTIONS = 3
 TUNING, POOL, TEST, TRAINING = "tuning", "pool", "test", "training"
@@ -96,6 +99,10 @@ VOCABULARY = {
         "affected": "distinct samples the kind's failure groups list; a lower bound (at_least) when a group "
         "lists fewer samples than it affects",
         "group": "the failure group's slice of the data; None for the failure kind as a whole",
+        "vlm_checks": "what a VLM said of the claims the gap analysis checked, counted from the delivered "
+        "astra_verdicts_detailed.jsonl: claims checked, per cause (model_error: the retrieved image visibly "
+        "lacks the claim; retrieved_label: it shows it too; reference_label: the reference does not show "
+        "it; unverifiable) and per issue; None without the file",
     },
     "verdicts": {
         "improved": f"the cause's gain over failed searches is {IMPROVED_BAR} or more mAP on the tuning set",
@@ -138,8 +145,9 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     with the plan, or None when the telemetry cannot total them), ``progress`` (the running stage's,
     or None), ``wall_seconds`` (since the plan started, or None) and ``outcome``: for a plan that runs
     one workflow rather than the DEFT loop, its ``workflow`` (``id``, ``title`` and ``steps``), the
-    ``metrics`` its delivered stage measured and the ``gap_report`` it delivered (the analyzer's
-    result, or None); None or absent for the DEFT loop.
+    ``metrics`` its delivered stage measured, the ``gap_report`` it delivered (the analyzer's
+    result, or None) and its ``vlm_checks`` (the rows of the delivered ``astra_verdicts_detailed.jsonl``,
+    summarized under the gap analysis; empty without them); None or absent for the DEFT loop.
     """
     rounds = [
         {**record, "attempt": attempt["number"], "key": _round_key(attempt, record, plan["attempts"])}
@@ -632,7 +640,9 @@ def _outcome(
     return {
         "workflow": {"id": workflow["id"], "title": workflow["title"], "steps": list(workflow["steps"])},
         "evaluation": _evaluation(given.get("metrics") or {}, kpi, checkpoint),
-        "gap_analysis": _gap_analysis(given.get("gap_report"), files.get("gap_report")),
+        "gap_analysis": _gap_analysis(
+            given.get("gap_report"), files.get("gap_report"), given.get("vlm_checks"), files.get("astra_verdicts_detailed")
+        ),
         "mining": _mining((card or {}).get("mined"), rounds),
     }
 
@@ -658,10 +668,13 @@ def _evaluation(
     }
 
 
-def _gap_analysis(report: Any, file: str | None) -> dict[str, Any] | None:
+def _gap_analysis(
+    report: Any, file: str | None, checks: Sequence[Any] | None = None, checks_file: str | None = None
+) -> dict[str, Any] | None:
     """A summary of the delivered gap analysis (the analyzer's result, ``gap_report.json``): the samples it
     analysed and how many have a failure, the analyzer, its failure groups per kind and the first
-    ``TOP_FAILURES`` by its rank, and its limitations; None without one."""
+    ``TOP_FAILURES`` by its rank, its limitations and, when it ran the VLM checks, what they found
+    (``vlm_checks``); None without a report."""
     if not isinstance(report, Mapping):
         return None
     nested, provenance = _mapping(report.get("gap_report")), _mapping(report.get("provenance"))
@@ -687,6 +700,49 @@ def _gap_analysis(report: Any, file: str | None) -> dict[str, Any] | None:
         "top": [_failure_row(failure) for failure in failures[:TOP_FAILURES]],
         "ranking": _mapping(report.get("ranking_policy")).get("description") or nested.get("ranking_policy"),
         "limitations": [str(text) for text in report.get("limitations") or ()],
+        "vlm_checks": _vlm_checks(checks, checks_file),
+    }
+
+
+def _vlm_checks(rows: Sequence[Any] | None, file: str | None) -> dict[str, Any] | None:
+    """What the VLM said of the claims it checked (the rows of ``astra_verdicts_detailed.jsonl``), counted
+    by a fixed rule: how many it checked, per cause (``CAUSES``: ``model_error`` is a failure the VLM
+    saw in the images) and per issue (why a claim was hard to judge), and the ``TOP_CHECKED_GROUPS`` groups
+    with the most model errors, each with the reasons of its first ``EXAMPLES`` checks (model errors
+    first). None when there are no rows."""
+    rows = [row for row in rows or () if isinstance(row, Mapping)]
+    if not rows:
+        return None
+    by_cause = {cause: sum(row.get("cause") == cause for row in rows) for cause in CAUSES}
+    issues: dict[str, int] = {}
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        issues[str(row.get("issue") or "other")] = issues.get(str(row.get("issue") or "other"), 0) + 1
+        groups.setdefault(str(row.get("group") or ""), []).append(row)
+
+    def errors(checked: Sequence[Mapping[str, Any]]) -> int:
+        return sum(row.get("cause") == "model_error" for row in checked)
+
+    ranked = sorted(groups.items(), key=lambda item: (-errors(item[1]), -len(item[1]), item[0]))[:TOP_CHECKED_GROUPS]
+    return {
+        "file": file,
+        "checked": len(rows),
+        "by_cause": by_cause,
+        "by_issue": dict(sorted(issues.items(), key=lambda item: (-item[1], item[0]))),
+        "groups": len(groups),
+        "top": [
+            {
+                "group": group,
+                "checked": len(checked),
+                "model_errors": errors(checked),
+                "reasons": [
+                    str(row.get("reason") or "")[:CHECK_REASON_CHARS]
+                    for row in sorted(checked, key=lambda row: row.get("cause") != "model_error")[:EXAMPLES]
+                    if row.get("reason")
+                ],
+            }
+            for group, checked in ranked
+        ],
     }
 
 
@@ -967,10 +1023,40 @@ def _gap_lines(gap: Mapping[str, Any]) -> list[str]:
             f"| {_fmt(row['priority'])} | {_cell(', '.join(row['examples']))} |"
             for row in gap["top"]
         ]
+    if gap.get("vlm_checks"):
+        lines += _vlm_check_lines(gap["vlm_checks"])
     if gap["limitations"]:
         lines += ["", "Limitations: " + " ".join(_sentence(text) for text in gap["limitations"])]
     if gap["file"]:
         lines += ["", f"The whole report: {gap['file']}."]
+    return lines
+
+
+def _vlm_check_lines(checks: Mapping[str, Any]) -> list[str]:
+    """The VLM's check of the failures, from the delivered ``astra_verdicts_detailed.jsonl``: the causes it
+    found, why the claims were hard, and the groups with the most model errors with the VLM's reasons."""
+    by_cause = checks["by_cause"]
+    lines = [
+        "",
+        "#### VLM check of the failures",
+        "",
+        f"A VLM compared the reference and the retrieved image for {_fmt(checks['checked'])} claims "
+        f"of {_fmt(checks['groups'])} groups: {_fmt(by_cause['model_error'])} model errors (the retrieved image "
+        f"visibly lacks what the query asks for), {_fmt(by_cause['retrieved_label'])} where the retrieved image "
+        f"shows it too (check the labels), {_fmt(by_cause['reference_label'])} where the reference image does "
+        f"not show it and {_fmt(by_cause['unverifiable'])} it could not judge.",
+    ]
+    if checks["by_issue"]:
+        lines += ["", "Main difficulty: " + ", ".join(f"{name} {_fmt(n)}" for name, n in checks["by_issue"].items()) + "."]
+    if checks["top"]:
+        lines += ["", "| Group | Checked | Model errors | What the VLM saw |", "|---|---|---|---|"]
+        lines += [
+            f"| {_cell(row['group'])} | {_fmt(row['checked'])} | {_fmt(row['model_errors'])} "
+            f"| {_cell(' / '.join(row['reasons']))} |"
+            for row in checks["top"]
+        ]
+    if checks["file"]:
+        lines += ["", f"Every check: {checks['file']}."]
     return lines
 
 

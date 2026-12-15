@@ -8,5 +8,6 @@ DELIVERY_DIR = "delivery"  # what the plan delivered, its run record and its req
 PLAN_FILE = "plan.json"
 MODEL_CARD = "model_card.json"  # in the delivery folder, when the plan ends with ``finish``
 GAP_REPORT_FILE = "gap_report.json"  # in the delivery folder, when the delivered stage analysed failures
+VERDICTS_DETAILED_FILE = "astra_verdicts_detailed.jsonl"  # in the delivery folder, when the analysis ran Astra's VLM checks
 
-__all__ = ["DELIVERY_DIR", "GAP_REPORT_FILE", "MODEL_CARD", "PLAN_FILE"]
+__all__ = ["DELIVERY_DIR", "GAP_REPORT_FILE", "MODEL_CARD", "PLAN_FILE", "VERDICTS_DETAILED_FILE"]

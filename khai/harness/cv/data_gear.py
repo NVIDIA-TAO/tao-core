@@ -50,6 +50,7 @@ from khai.harness.cv.registries.workflows import MINED_SELECTION, Workflow, reso
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import DETERMINISTIC_V2, KNN, METHODS
+from khai.harness.cv.runner.operations import VERDICTS_DETAILED_KEY
 from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.runner.results import (
     ANALYZER_PREFIX,
@@ -76,6 +77,7 @@ DEFAULT_WORKFLOW = "deft_mining"  # a session request that names no workflow (on
 # ``DataGearResult.artifacts``: ``training/<file>`` for the files of the training that made the checkpoint
 TRAINING_ARTIFACTS = "training"
 GAP_REPORT = "gap_report"
+VERDICTS_DETAILED = "astra_verdicts_detailed"  # the VLM checks of the gap analysis, one JSON line per claim
 # a mining-only run's: what it mined (``MINED_SELECTION``) and the mined pool rows (``MINED_SAMPLES``)
 MINED_SAMPLES = "mined_samples"
 
@@ -331,7 +333,12 @@ def _gap_report(results: Mapping[str, Any], run: Mapping[str, Any], bound: Bound
     report = last_result(results, run, ANALYZER_PREFIX)
     if report is None:
         return {}
-    return {GAP_REPORT: bound.runner.artifacts.path(bound.runner.artifacts.put_json(report)).as_uri()}
+    artifacts = bound.runner.artifacts
+    detailed = report.get(VERDICTS_DETAILED_KEY)
+    made = {GAP_REPORT: artifacts.path(artifacts.put_json({k: v for k, v in report.items() if k != VERDICTS_DETAILED_KEY})).as_uri()}
+    if isinstance(detailed, Mapping):
+        made[VERDICTS_DETAILED] = artifacts.path(detailed).as_uri()
+    return made
 
 
 def _mined(results: Mapping[str, Any], run: Mapping[str, Any], bound: BoundRunner) -> dict[str, str]:

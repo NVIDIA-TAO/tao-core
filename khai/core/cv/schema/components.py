@@ -184,6 +184,7 @@ class GapAnalysis(Versioned):
     gap_report: Optional[Object] = None
     context: Optional[AnalysisContext] = None
     summary: Optional[Object] = None
+    verdicts_detailed: Optional[Object] = None  # the artifact reference of the analysis Job's ``astra_verdicts_detailed.jsonl``
 
 
 class ReportWithContext(GapAnalysis):

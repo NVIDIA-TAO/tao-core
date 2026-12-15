@@ -48,6 +48,7 @@ class OutputFile(Name):
 
     MEASUREMENTS = "measurements.json"  # evaluate / analyze: per-sample measurements
     GAP_REPORT = "gap_report.json"  # analyze
+    ASTRA_VERDICTS_DETAILED = "astra_verdicts_detailed.jsonl"  # analyze (astra_attribute): one line per VLM-checked claim, with its reason
     EMBEDDINGS = "embeddings.npy"  # embed, evaluate: one vector per row
     SAMPLE_IDS = "sample_ids.json"  # embed: the rows' ids, in vector order
     SELECTED = "selected.jsonl"  # mine: the chosen pool rows

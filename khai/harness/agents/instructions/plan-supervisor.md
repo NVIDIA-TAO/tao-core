@@ -161,7 +161,13 @@ the plan ends, go to the user through Intake.
      it analysed and how many have a failure, the failure kinds and the top-ranked failure groups) and
      what was mined (`mining`: how many pool samples, with which method, for which failure kinds). A
      mining-only plan that stopped with nothing to mine (no failure of the routed kinds, no unused pool
-     sample) says so.
+     sample) says so. When the gap analysis ran Astra's VLM checks, the `delivery` folder also holds
+     `astra_verdicts_detailed.jsonl` (`delivery.vlm_checks` is its path): one line per checked claim with
+     the VLM's `cause`, `reason` and `issue`. Read `delivery.outcome.gap_analysis.vlm_checks` (how many claims
+     were checked, how many are model errors, label problems or unverifiable, the main difficulties and
+     the groups with the most model errors with the VLM's reasons) and give the user a short brief of it:
+     what the model gets wrong, and where the labels look doubtful. The same summary is printed in
+     `report.md`; numbers come from it, never from your own counting.
    - **`exhausted`**, or **`stopped`** because a budget ran out: what each teacher measured against
      the targets, the delivered model's KPI against the baseline (after `finish`:
      `delivery.kpi_change`, below) and why none fits. Then name what the user could change in the task, for example
