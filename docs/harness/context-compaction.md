@@ -16,9 +16,10 @@ agent = replace(agent, compaction=CompactionPolicy(
     trigger_ratio=0.8,
     target_ratio=0.6,
     keep_recent_exchanges=2,
-    max_output_tokens=1024,
-    timeout_seconds=30,
+    max_output_tokens=4096,
+    timeout_seconds=120,
     max_summary_calls=4,
+    max_source_tokens=65536,
 ))
 ```
 
@@ -65,10 +66,15 @@ agent = replace(agent, compaction=CompactionPolicy(
    then complete older private tool exchanges. It retains at least
    `keep_recent_exchanges` in each source. With compaction enabled the legacy
    `history_messages` window does not silently discard unsummarized history.
-4. Each summary request is itself counted and bounded. Large histories are processed
-   in complete-exchange batches with the previous summary, at most
+4. Each summary request is itself counted and bounded by `max_source_tokens` (and by the
+   model's input capacity). Large histories are processed in complete-exchange batches with the
+   previous summary; a single complete block above `max_source_tokens` is sent alone if it fits, at most
    `max_summary_calls` across the whole invocation. The goal is `target_ratio`;
    falling short of that goal is allowed only if the final count/estimate fits its input budget.
+   Once a summary committed in this invocation's compaction brings the request within its budget,
+   a later summary call only works toward the goal: if that call fails or times out, or its
+   response is incomplete, the committed context is used and `context.compaction_stopped` is
+   logged instead of failing the invocation.
 5. A summary is accepted only after a complete nonempty model response, an output
    usage check when reported, and a reduction of the full request count/estimate. Its source-bound
    checkpoint is committed before the next model call.
@@ -89,8 +95,11 @@ cancellation. They have their own call cap, separate from `max_model_turns`.
 - `LoopCheckpoint` stores both summaries separately in protected
   `AgentCheckpoint.state` (`compaction_state_version: 1`). Full original messages
   stay in `InvocationState.messages`; public history stays in `SessionState.transcript`.
-  The existing `RuntimeStore`/SQLite coordinator commits them. No new database,
-  retrieval collection, or shared-core contract is introduced.
+  The existing `RuntimeStore`/SQLite coordinator commits them. The same commit
+  stores a lookup result per gateway configuration in `SessionState`: the
+  invocation ID that holds the latest public summary, or `null` if none exists.
+  Older sessions without this field scan their existing invocation checkpoints
+  on first use and record the result at the next gateway checkpoint.
 - A later Intake turn can reuse a matching public summary, including one saved
   before a later model failure. Changed configuration causes a rebuild from
   original history. Invalid source provenance fails explicitly.
@@ -117,7 +126,9 @@ cancellation. They have their own call cap, separate from `max_model_turns`.
   Current task constraints are preserved verbatim; scientific decisions and execution
   status must still come from their authoritative contracts/stores.
 - Refusal, truncation, empty output, timeout, reported excess/non-reducing output and an
-  indivisible source block that cannot fit are explicit errors. Original history
+  indivisible source block that cannot fit are explicit errors; a failed, timed-out or incomplete
+  call that only works toward the target after a committed summary fits the budget is not
+  (step 4). Original history
   and earlier committed summaries remain available. No automatic lossy fallback.
 - `context.compacted` diagnostics contain counts, timings and token usage, not source
   text, summary text, raw tool output or provider replay. Checkpoint serialization

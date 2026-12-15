@@ -150,6 +150,54 @@ def _binding(handler, name="inspect"):
     )
 
 
+def test_missing_history_summary_is_cached_after_scanning_legacy_session(tmp_path, monkeypatch):
+    async def scenario():
+        path = tmp_path / "legacy.db"
+        store, sessions, chat = await _open(path, Model())
+        for index in range(4):
+            await _turn(chat, f"Earlier turn {index}")
+        await chat.close()
+
+        policy = CompactionPolicy(trigger_ratio=0.9, target_ratio=0.5, max_output_tokens=200)
+        lookup_loads = []
+        in_lookup = False
+        load = sqlite._Invocations.load
+        history_summary = ChatService._history_summary
+
+        async def track_load(self, key):
+            if in_lookup:
+                lookup_loads.append(key)
+            return await load(self, key)
+
+        async def track_lookup(self, session, history):
+            nonlocal in_lookup
+            in_lookup = True
+            try:
+                return await history_summary(self, session, history)
+            finally:
+                in_lookup = False
+
+        monkeypatch.setattr(sqlite._Invocations, "load", track_load)
+        monkeypatch.setattr(ChatService, "_history_summary", track_lookup)
+
+        store, sessions, chat = await _open(path, Model(), policy=policy)
+        old_keys = (await sessions.restore("session")).invocations
+        await _turn(chat)
+        assert lookup_loads == list(reversed(old_keys))
+        lookup_loads.clear()
+
+        await _turn(chat)
+        assert lookup_loads == []
+        await chat.close()
+
+        _, _, chat = await _open(path, Model(), policy=policy)
+        await _turn(chat)
+        assert lookup_loads == []
+        await chat.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("estimated", [False, True])
 def test_summary_is_saved_before_model_failure_and_restored_after_reopening(tmp_path, estimated):
     async def scenario():
@@ -175,6 +223,9 @@ def test_summary_is_saved_before_model_failure_and_restored_after_reopening(tmp_
             # Summary has crossed the persistence boundary before this model call.
             active = (await _states(store, sessions))[-1]
             assert active.checkpoint.state["history_summary"]["text"].startswith("Requirements:")
+            session = await sessions.restore("session")
+            fingerprint = active.checkpoint.state["config_fingerprint"]
+            assert session.history_summary_refs[fingerprint] == active.key.invocation_id
             raise ProviderError("offline", "Model unavailable")
 
         store, sessions, chat = await _open(
@@ -191,6 +242,9 @@ def test_summary_is_saved_before_model_failure_and_restored_after_reopening(tmp_
         await chat.close()
         restored_model = Model()
         store, sessions, chat = await _open(path, restored_model, policy=policy, estimated=estimated)
+        session = await sessions.restore("session")
+        fingerprint = saved.checkpoint.state["config_fingerprint"]
+        assert session.history_summary_refs[fingerprint] == saved.key.invocation_id
         await _turn(chat, "what is the budget?")
         assert len(restored_model.requests) == 1
         messages = restored_model.requests[0].messages
