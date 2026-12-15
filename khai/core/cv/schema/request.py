@@ -72,9 +72,11 @@ def canonical_role(role: str) -> str:
 class Dataset(Document):
     """A dataset location, with its optional format, version and seal (a bare URI means ``{uri}``)."""
 
+    # its path or URI, exactly as the user gave it (``<uri>/annotations.jsonl`` and ``<uri>/images``)
     uri: Text
-    format: Optional[str] = None
-    version: Optional[str] = None
+    format: Optional[str] = None  # the data format of its rows (a task profile's, ``retrieval.identities``)
+    version: Optional[str] = None  # the dataset's own version label
+    # read only by the final report's run, never by the loop (the benchmark role is always sealed)
     sealed: Optional[bool] = None
     # use this location only if it exists when the plan stages its data; otherwise the role is left out
     # (allowed only for a role the workflow marks optional)
@@ -104,12 +106,14 @@ class Model(Document):
     presets (its manifest's ``presets``): its settings apply over the model's defaults and under ``config``.
     """
 
-    id: Optional[Text] = None
+    id: Optional[Text] = None  # the catalog model to use (``siglip2-pas``)
+    # catalog model ids the planner picks from, instead of ``id``
     candidates: Optional[Union[list[str], Candidates]] = None
     max_candidates: Optional[int] = Field(None, ge=1)  # bounded by limits.candidates (checked by normalize)
     orientation: Optional[Orientation] = None
+    # the request's own starting checkpoint, a local file (a path or ``file://`` URI), not the catalog's
     checkpoint: Optional[Text] = None
-    variant: Optional[str] = None
+    variant: Optional[str] = None  # one of the model pack's variants (its weights: the site's sources)
     config: Optional[Object] = None  # the user's changes to the ``id`` model's configuration
     preset: Optional[Text] = None  # a named preset of the ``id`` model's configuration
 
@@ -133,15 +137,17 @@ class Model(Document):
 class Objective(Document):
     """One KPI objective as a request writes it (``task`` defaults to the request's first task)."""
 
-    task: Optional[Text] = None
-    metric: Text
-    target: Optional[float] = None
+    task: Optional[Text] = None  # the task profile it scores; left out: the request's first task
+    metric: Text  # a metric of that task profile (``retrieval_map``)
+    target: Optional[float] = None  # the value to reach; without one the objective only ranks
 
 
 class Kpi(Document):
     """The ``kpi`` block: one or more objectives plus optional guards."""
 
+    # met when every objective with a target reaches it; with as many met, the first objective decides
     objectives: list[Objective] = Field(min_length=1)
+    # hard limits (``max`` / ``min``) a candidate must hold, such as latency on the deployment target
     guards: list[M.Guard] = []
 
 
@@ -170,10 +176,13 @@ class Requirements(Document):
     model_config = {"extra": "allow"}
 
     workflow: Optional[Union[Text, Object]] = None  # a predefined workflow id, or a workflow config
+    # the task profile(s) the plan works on (``embedding.retrieval.v1``); left out: the model's task profile
     task: Optional[Union[Text, list[Text]]] = None
     targets: Optional[list[str]] = None  # classes / prompts
     input: Optional[Object] = None  # {modality, format}
     model: Optional[Model] = None
+    # the datasets by role (``proxy``, ``mining_pool``, ``benchmark``, ``training``, ``calibration``): a path
+    # or ``{uri, ...}`` each
     data: Optional[Annotated[dict[str, Union[DatasetEntry, Pool]], Field(min_length=1)]] = None
     kpi: Optional[Union[Kpi, Objective]] = None
     scoring: Optional[dict[str, Object]] = None  # {task_id: options}, validated by each task profile
@@ -191,9 +200,9 @@ class Requirements(Document):
     # type; the containers see them as GPUs 0..n-1 and the binding's ``num_gpus``/``gpu_ids`` follow.
     gpu_devices: Optional[GpuDevices] = None
     target: Optional[Target] = None
-    preferences: Optional[Object] = None
+    preferences: Optional[Object] = None  # accepted and kept; nothing reads it yet
     decisions: Optional[Decisions] = None
-    description: Optional[str] = None
+    description: Optional[str] = None  # the user's words for what the plan is for; kept with it
 
     @model_validator(mode="after")
     def _known_blocks(self):

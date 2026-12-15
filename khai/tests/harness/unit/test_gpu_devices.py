@@ -14,6 +14,7 @@ from harness_support import Harness, site, task
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration, has_gpu_devices, has_gpu_type
 from khai.core.errors import ProviderError, ValidationError
+from khai.core.validation import thaw_json
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions
 from khai.harness.cv.gear_session import GearSite
@@ -58,6 +59,23 @@ def test_a_draft_keeps_the_gpus_a_registered_worker_has_and_shows_them():
 
     assert draft["task"]["gpu_devices"] == [0, 4]
     assert draft["summary"]["gpu"] == {"type": "RTX PRO 6000", "workers": ["w2"], "devices": [0, 4]}
+
+
+def test_a_draft_and_its_refusal_list_the_sites_gpus():
+    """What the CV agent resolves "this device" and a required GPU memory against (``site_gpus``)."""
+    workers = (registered("w1", RTX), registered("w2", RTX, A100))
+    site_gpus = [
+        {"gpu_type": RTX, "memory_gib": 95.6, "shared_memory": False, "workers": ["w1", "w2"],
+         "gpu_count": {"w1": 1, "w2": 1}},
+        {"gpu_type": A100, "memory_gib": 95.6, "shared_memory": False, "workers": ["w2"],
+         "gpu_count": {"w2": 1}},
+    ]
+    assert compiler(*workers).draft(task())["site_gpus"] == site_gpus
+    with pytest.raises(ValidationError) as refused:
+        compiler(*workers).draft(task(kpi={"objectives": [{"metric": "miou"}]}))
+    assert refused.value.code == "invalid_task"
+    assert refused.value.detail["issues"] and thaw_json(refused.value.detail["site_gpus"]) == site_gpus
+    assert "site_gpus" not in PlanCompiler(site()).draft(task())
 
 
 def test_a_draft_that_names_its_gpus_but_no_type_gets_their_type():

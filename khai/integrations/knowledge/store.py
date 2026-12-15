@@ -46,7 +46,14 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS rag_receipts("
     "scope TEXT NOT NULL,operation_id TEXT NOT NULL,command TEXT NOT NULL,payload TEXT NOT NULL,"
     "PRIMARY KEY(scope,operation_id))",
+    # Questions the knowledge tools could not answer, for an administrator (an additive table: schema 1
+    # still).
+    "CREATE TABLE IF NOT EXISTS rag_requests("
+    "id INTEGER PRIMARY KEY,scope TEXT NOT NULL,created_at TEXT NOT NULL,question TEXT NOT NULL,"
+    "collections TEXT NOT NULL,model TEXT,task TEXT,stage TEXT)",
 )
+MAX_REQUEST_CHARS = 200
+MAX_REQUESTS_LISTED = 1000
 
 
 def canonical(record: object) -> str:
@@ -74,6 +81,11 @@ class SQLiteRAGConfig:
     max_query_characters: int = 8192
     candidate_limit: int = 100
     min_cosine_similarity: float = 0.0
+    # The keyword ranking's weight in the fusion: 0 ranks by vector similarity alone, 1 is equal-weight RRF.
+    lexical_weight: float = 1.0
+    # Passages one source may hold in a result (0: no cap), so one long card cannot fill it and push out
+    # the other sources a question needs.
+    max_passages_per_source: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, Path) or not self.path.is_absolute():
@@ -99,6 +111,12 @@ class SQLiteRAGConfig:
         floor = self.min_cosine_similarity
         if type(floor) not in (int, float) or not math.isfinite(floor) or not -1 <= floor <= 1:
             raise ValidationError("invalid_rag_similarity", "Cosine threshold must be between -1 and 1")
+        weight = self.lexical_weight
+        if type(weight) not in (int, float) or not math.isfinite(weight) or not 0 <= weight <= 1:
+            raise ValidationError("invalid_rag_lexical_weight", "Keyword weight must be between 0 and 1")
+        cap = self.max_passages_per_source
+        if type(cap) is not int or cap < 0:
+            raise ValidationError("invalid_rag_limit", "Passages per source must be a non-negative integer")
 
 
 class SQLiteRAGStore:
@@ -183,6 +201,66 @@ class SQLiteRAGStore:
             return self._records(connection, key)
 
         return await self._call(read, write=False)
+
+    async def record_request(
+        self,
+        *,
+        question: str,
+        collections: tuple[str, ...],
+        model: str | None,
+        task: str | None,
+        stage: str | None,
+    ) -> None:
+        """Keep a question the knowledge base could not answer (its first 200 characters) for an
+        administrator.
+        It changes no knowledge; nothing is fetched."""
+        from datetime import datetime, timezone
+
+        if not isinstance(question, str) or not question.strip():
+            raise ValidationError("invalid_knowledge_request", "A request needs its question")
+        row = (
+            canonical(self.config.scope),
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            question[:MAX_REQUEST_CHARS],
+            json.dumps(list(collections)),
+            model,
+            task,
+            stage,
+        )
+        await self._call(
+            lambda connection: connection.execute(
+                "INSERT INTO rag_requests(scope,created_at,question,collections,model,task,stage) "
+                "VALUES(?,?,?,?,?,?,?)",
+                row,
+            )
+        )
+
+    async def requests(self, *, limit: int = 100) -> list[dict]:
+        """The recorded update requests of this scope, newest first."""
+        if type(limit) is not int or not 1 <= limit <= MAX_REQUESTS_LISTED:
+            raise ValidationError(
+                "invalid_request_limit", f"List between 1 and {MAX_REQUESTS_LISTED} requests"
+            )
+
+        def listed(connection: sqlite3.Connection) -> list[dict]:
+            rows = connection.execute(
+                "SELECT created_at,question,collections,model,task,stage FROM rag_requests WHERE scope=? "
+                "ORDER BY id DESC LIMIT ?",
+                (canonical(self.config.scope), limit),
+            ).fetchall()
+            return [
+                {
+                    "created_at": row[0],
+                    "question": row[1],
+                    "collections": json.loads(row[2]),
+                    "model": row[3],
+                    "task": row[4],
+                    "stage": row[5],
+                }
+                for row in rows
+            ]
+
+        return await self._call(listed, write=False)
 
     async def rebuild_fts(self, key: SnapshotKey) -> None:
         """Atomically rebuild derived keyword data from the same immutable records."""

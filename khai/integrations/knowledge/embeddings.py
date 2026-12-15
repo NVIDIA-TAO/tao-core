@@ -13,7 +13,6 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,11 +26,12 @@ from khai.core.contracts.embeddings import (
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
 
-DEFAULT_CPU_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_CPU_MODEL = "ibm-granite/granite-embedding-english-r2"
 MAX_EMBEDDING_TEXTS = 256
 MAX_LOCAL_INPUT_CHARS = 65536
 MAX_PENDING_CPU_REQUESTS = 8
 MAX_MODEL_FILES = 10000
+TRUNCATE_MODES = ("NONE", "START", "END")  # NVIDIA embedding APIs
 
 
 def fingerprint(value: Any) -> str:
@@ -131,6 +131,22 @@ def model_directory_sha256(directory: Path) -> str:
     return digest.hexdigest()
 
 
+def local_configuration_sha256(config: LocalCPUEmbeddingConfig) -> str:
+    """How a local model is run, beside its files (the space's revision). The library version is not part of
+    it: the files, the inputs and float32 inference define the vectors, so a shipped knowledge pack works with
+    any installed sentence-transformers."""
+    return fingerprint(
+        {
+            "document_prefix": config.document_prefix,
+            "query_prefix": config.query_prefix,
+            "max_input_tokens": config.max_input_tokens,
+            "normalize": True,
+            "backend": "torch-cpu",
+            "dtype": "float32",
+        }
+    )
+
+
 class LocalCPUEmbeddingProvider:
     """One CPU SentenceTransformer, serialized across callers including cancelled callers.
 
@@ -174,12 +190,14 @@ class LocalCPUEmbeddingProvider:
         try:
             from sentence_transformers import SentenceTransformer
 
+            # float32 whatever dtype the model's config names: a bfloat16 config (Granite) is slow on most
+            # CPUs and would not reproduce the vectors a shipped knowledge pack was built with.
             model = SentenceTransformer(
                 str(config.model_directory),
                 device="cpu",
                 local_files_only=True,
                 trust_remote_code=False,
-                model_kwargs={"use_safetensors": True},
+                model_kwargs={"use_safetensors": True, "dtype": "float32"},
             )
             dimension_reader = getattr(model, "get_embedding_dimension", None)
             if dimension_reader is None:
@@ -201,16 +219,7 @@ class LocalCPUEmbeddingProvider:
             model=config.model,
             revision=revision,
             dimensions=dimensions,
-            configuration_sha256=fingerprint(
-                {
-                    "document_prefix": config.document_prefix,
-                    "query_prefix": config.query_prefix,
-                    "max_input_tokens": config.max_input_tokens,
-                    "normalize": True,
-                    "sentence_transformers": version("sentence-transformers"),
-                    "backend": "torch-cpu",
-                }
-            ),
+            configuration_sha256=local_configuration_sha256(config),
         )
         return cls(config, model, space)
 
@@ -223,6 +232,18 @@ class LocalCPUEmbeddingProvider:
 
     def _token_count(self, text: str) -> int:
         return len(self._model.tokenizer(text, add_special_tokens=True, truncation=False)["input_ids"])
+
+    def _query_within_limit(self, text: str) -> str:
+        """A query keeps the words that fit max_input_tokens (special tokens included), as the model would
+        truncate it; documents are never cut, the chunker splits them to fit."""
+        if self._token_count(text) <= self.config.max_input_tokens:
+            return text
+        encoded = self._model.tokenizer(
+            text, add_special_tokens=True, truncation=True, max_length=self.config.max_input_tokens,
+            return_offsets_mapping=True,
+        )
+        ends = [end for start, end in encoded["offset_mapping"] if end > start]
+        return text[: ends[-1]] if ends else ""
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
         """Embed one batch with content-free latency, cardinality and space attribution."""
@@ -280,7 +301,9 @@ class LocalCPUEmbeddingProvider:
         )
         texts = [prefix + text for text in request.texts]
         with self._lock:
-            if any(self._token_count(text) > self.config.max_input_tokens for text in texts):
+            if request.purpose is EmbeddingPurpose.QUERY:
+                texts = [self._query_within_limit(text) for text in texts]
+            elif any(self._token_count(text) > self.config.max_input_tokens for text in texts):
                 raise CapabilityError("embedding_input_limit", "Input exceeds embedding token limit")
             failure = None
             try:
@@ -322,6 +345,11 @@ class EndpointEmbeddingConfig:
     timeout_seconds: float = 30.0
     max_response_bytes: int = 8 * 1024 * 1024
     send_dimensions: bool = False
+    # Asymmetric models (NVIDIA NeMo Retriever embeddings) need the purpose of each input: set both
+    # input types or neither. ``truncate`` is sent as given (NONE refuses over-long input).
+    document_input_type: str | None = None
+    query_input_type: str | None = None
+    truncate: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.base_url, str) or any(c.isspace() or ord(c) < 32 for c in self.base_url):
@@ -359,6 +387,17 @@ class EndpointEmbeddingConfig:
         for name in ("allow_http", "send_dimensions"):
             if type(getattr(self, name)) is not bool:
                 raise ValidationError("invalid_embedding_config", "Embedding flags must be boolean")
+        input_types = (self.document_input_type, self.query_input_type)
+        if (input_types[0] is None) != (input_types[1] is None):
+            raise ValidationError(
+                "invalid_embedding_config", "Set both document and query input types, or neither"
+            )
+        if any(
+            value is not None and (not isinstance(value, str) or not value.strip()) for value in input_types
+        ):
+            raise ValidationError("invalid_embedding_config", "Input types must be nonempty strings")
+        if self.truncate is not None and self.truncate not in TRUNCATE_MODES:
+            raise ValidationError("invalid_embedding_config", "Truncate must be NONE, START or END")
 
 
 class EndpointEmbeddingProvider:
@@ -382,6 +421,15 @@ class EndpointEmbeddingProvider:
                     "max_input_chars": config.max_input_chars,
                     "send_dimensions": config.send_dimensions,
                     "encoding_format": "float",
+                    **(
+                        {
+                            "document_input_type": config.document_input_type,
+                            "query_input_type": config.query_input_type,
+                        }
+                        if config.document_input_type is not None
+                        else {}
+                    ),
+                    **({"truncate": config.truncate} if config.truncate is not None else {}),
                 }
             ),
         )
@@ -428,6 +476,14 @@ class EndpointEmbeddingProvider:
         payload = {"model": self.config.model, "input": texts, "encoding_format": "float"}
         if self.config.send_dimensions:
             payload["dimensions"] = self.config.dimensions
+        if self.config.document_input_type is not None:
+            payload["input_type"] = (
+                self.config.document_input_type
+                if request.purpose is EmbeddingPurpose.DOCUMENT
+                else self.config.query_input_type
+            )
+        if self.config.truncate is not None:
+            payload["truncate"] = self.config.truncate
         failure = None
         try:
             import httpx

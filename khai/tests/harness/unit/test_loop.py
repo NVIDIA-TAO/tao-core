@@ -103,6 +103,9 @@ def test_the_diagram_new_teacher_then_model_gear_then_candidate(harness):
         TEACHER_B,
     )
     assert card["targets"]["kpi"] | {"value": 0.91, "met": True} == card["targets"]["kpi"]
+    # the knowledge registry knows no licence for the fixture teacher's model; the card names the registry
+    # read
+    assert card["licence"] is None and len(card["knowledge"]["registry_digest"]) == 64
     assert result["delivery"]["model"] is None  # the scripted student is not a local file
     final = harness.service.status(plan_id)
     assert (final["status"], final["next"]) == ("candidate_found", "done")

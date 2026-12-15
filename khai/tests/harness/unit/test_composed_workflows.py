@@ -3,6 +3,7 @@
 """Workflows composed from the user's ask (``planner.compose``), their plan profile (``Workflow.profile``),
 and plans that run one: a gap analysis only, or training only on the user's own training set."""
 
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from khai.harness.cv.planner.compose import compose
 from khai.harness.cv.recipes import StageInputs
 from khai.harness.cv.registries.workflows import PlanProfile, resolve_workflow
 from khai.harness.cv.runner.results import ResultScope, run_result, training_of
+from khai.harness.cv.stores import Stores
 from khai.harness.cv.task import PlanCompiler
 
 GAP_ANALYSIS = {"evaluate": True, "analyze": True}
@@ -255,6 +257,27 @@ def test_a_data_root_fills_only_the_roles_the_workflow_reads(harness, workflow, 
     ] == ['data.benchmark = "s3://root/benchmark" (from the data root, used if present)'] * len(
         conditional
     )
+
+
+def test_a_relative_data_root_names_the_folder_under_the_site_folder_as_the_store_roots_do(harness, tmp_path):
+    """``data/pas`` in a request is the folder ``data/pas`` beside the site file, as the store root ``data``
+    is, so a dataset inside the data store passes its check; a URI and an absolute path are kept."""
+    stores = Stores(tmp_path / "data", tmp_path / "models", {}, tmp_path)
+    context = dataclasses.replace(harness.context, stores=stores)
+    partial = task(workflow="deft_mining", data_root="data/pas")
+    partial["data"] = {"benchmark": {"uri": "bench", "sealed": True}, "training": "s3://b/t"}
+
+    completed = SiteDefaults().complete(partial, context)
+
+    data = completed.task["data"]
+    assert data["proxy"] == str(tmp_path / "data" / "pas" / "proxy")
+    assert data["mining_pool"] == str(tmp_path / "data" / "pas" / "mining_pool")
+    assert data["benchmark"] == {"uri": str(tmp_path / "bench"), "sealed": True}
+    assert data["training"] == "s3://b/t"
+    assert f'data.proxy = "{tmp_path}/data/pas/proxy" (data/pas/proxy relative to the site folder)' in (
+        completed.applied
+    )
+    assert all(stores.holds_dataset(data[role]) for role in ("proxy", "mining_pool"))
 
 
 @pytest.mark.parametrize("workflow", [None, ["deft_mining"], 3])

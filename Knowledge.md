@@ -544,7 +544,8 @@ The default development group includes test tools and the lightweight `rag-index
 needed by the retrieval tests. It does not load/download an embedding model. The default
 Docker image installs the locked `apps` and `rag-local` extras and downloads a pinned Hugging
 Face embedding checkpoint at build time. The model loads offline; document retrieval remains
-opt-in through `KHAI_RAG_ENABLED` and explicitly published collections. Use
+opt-in through `KHAI_RAG_ENABLED` and explicitly published collections; the CV knowledge
+collections, tools and update commands are described in [CV knowledge](docs/apps/cv-knowledge.md). Use
 `scripts/build_image.sh --without-rag` for the smaller image without local RAG.
 
 GPU-operation packages are not host dependencies. The focused RAG tests inject embeddings;

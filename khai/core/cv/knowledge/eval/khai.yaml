@@ -1,0 +1,604 @@
+# The shipped knowledge evaluation set: questions on KHAI's collections (khai-models, khai-deft, khai-gears)
+# and the sources that answer them (khai knowledge evaluate). An empty expected_sources marks a question the
+# knowledge base must not answer.
+schema_version: 1
+questions:
+- id: q001
+  kind: method
+  question: How does the knn_embedding mining method pick pool samples, and what does top_k mean?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/mining/knn_embedding
+- id: q002
+  kind: method
+  question: What similarity threshold does kNN mining apply by default?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/mining/knn_embedding
+- id: q003
+  kind: method
+  question: Is there a cap on the number of samples kNN mining selects per round?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/mining/knn_embedding
+- id: q004
+  kind: method
+  question: What does hybrid_mining add over plain nearest-neighbour mining?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/mining/hybrid_mining
+- id: q005
+  kind: method
+  question: Which mining method uses positive and contrast pool pairs?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/mining/deterministic_v2
+- id: q006
+  kind: method
+  question: What does the deterministic_v2 gap analysis report?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/gap_analysis/deterministic_v2
+- id: q007
+  kind: method
+  question: What share of the lowest-AP queries does deterministic_v2 take as gaps?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/gap_analysis/deterministic_v2
+- id: q008
+  kind: method
+  question: How many ranked images does deterministic_v2 search for a confusion?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/gap_analysis/deterministic_v2
+- id: q009
+  kind: method
+  question: What does the task_metrics gap analysis use to find failures?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/gap_analysis/task_metrics
+- id: q010
+  kind: method
+  question: Which gap analysis method is the default?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/gap_analysis/task_metrics
+- id: q011
+  kind: method
+  question: Which gap analysis method verifies failures with a VLM?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/gap_analysis/astra_attribute
+- id: q012
+  kind: method
+  question: How many VLM calls can one astra_attribute analysis make?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra/settings/max_calls
+  - khai:gears/data/gap_analysis/astra_attribute
+  - khai:gears/data/astra
+- id: q013
+  kind: method
+  question: What does min_confirm do in the Astra attribute gap analysis?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra/settings/min_confirm
+  - khai:gears/data/gap_analysis/astra_attribute
+  - khai:gears/data/astra
+- id: q014
+  kind: method
+  question: What is the difference between the budget and topk selection of astra_attribute?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/gap_analysis/astra_attribute
+- id: q015
+  kind: method
+  question: What does guided_augment do?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/augment/guided_augment
+- id: q016
+  kind: method
+  question: How does auto-labelling with model pseudo labels decide which labels to keep?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/auto_labeling/model_pseudo_label
+- id: q017
+  kind: method
+  question: What does the copy_paste synthetic data method do?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/synthetic/copy_paste
+- id: q018
+  kind: method
+  question: How does the tensorrt compile method build an engine?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/compile/tensorrt
+- id: q019
+  kind: method
+  question: What does logit_kd distillation train the student on?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/distill/logit_kd
+- id: q020
+  kind: method
+  question: What is qkd quantization?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/quantize/qkd
+- id: q021
+  kind: method
+  question: What does post-training INT8 quantization need?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/quantize/ptq_int8
+- id: q022
+  kind: method
+  question: What does mixed precision quantization choose per layer?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/quantize/mixed_precision
+- id: q023
+  kind: method
+  question: What does ptq_fp16 do?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/quantize/ptq_fp16
+- id: q024
+  kind: method
+  question: How does the NAS catalog_variant method pick a student?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/nas/catalog_variant
+- id: q025
+  kind: method
+  question: What is weight_sharing in NAS?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/nas/weight_sharing
+- id: q026
+  kind: method
+  question: How is TensorRT latency measured?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/measure/trt_latency
+- id: q027
+  kind: method
+  question: How is a TensorRT engine's accuracy measured?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/measure/trt_accuracy
+- id: q028
+  kind: method
+  question: What does local_gpu measurement record?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/model/measure/local_gpu
+- id: q029
+  kind: astra
+  question: What is Astra in KHAI?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra
+- id: q030
+  kind: astra
+  question: Which model does Astra use by default and at which endpoint?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra
+- id: q031
+  kind: astra
+  question: Where does KHAI call Astra besides gap analysis?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra
+- id: q032
+  kind: astra
+  question: What do the astra_enhanced and astra_direct NAS strategies do?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra
+- id: q033
+  kind: astra
+  question: Can the Astra gap analysis run without calling the VLM?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra/settings/verify
+  - khai:gears/data/astra
+  - khai:gears/data/gap_analysis/astra_attribute
+- id: q034
+  kind: astra
+  question: How many VLM calls run in parallel during Astra gap analysis?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra/settings/workers
+  - khai:gears/data/astra
+- id: q035
+  kind: astra
+  question: What image size is sent to the VLM?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra/settings/image_side
+  - khai:gears/data/astra
+- id: q036
+  kind: astra
+  question: How long is one VLM request allowed to take?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/astra/settings/timeout_s
+  - khai:gears/data/astra
+- id: q057
+  kind: workflow
+  question: What are the steps of the DEFT mining loop?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/deft_mining
+- id: q058
+  kind: workflow
+  question: When does the DEFT loop stop?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/deft_mining
+- id: q059
+  kind: workflow
+  question: How many DEFT rounds can a plan run at most?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/deft_mining
+- id: q060
+  kind: workflow
+  question: Does each DEFT round train from the kept checkpoint or the starting weights?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/deft_mining
+- id: q061
+  kind: workflow
+  question: What does the full deft workflow add over deft_mining?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/deft
+  - khai:deft/workflows/deft_mining
+- id: q062
+  kind: workflow
+  question: What does the hpo workflow do each round?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/hpo
+- id: q063
+  kind: workflow
+  question: What steps does the quantize workflow run?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/quantize
+- id: q064
+  kind: workflow
+  question: What does the compress workflow do?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/compress
+- id: q065
+  kind: workflow
+  question: What does the evaluate workflow run?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/evaluate
+- id: q066
+  kind: workflow
+  question: What does the train workflow run?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/train
+- id: q067
+  kind: workflow
+  question: Is a benchmark dataset required for the DEFT loop?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/workflows/deft_mining
+- id: q068
+  kind: model
+  question: What presets does siglip2-pas have and which is the default?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+  - khai:models/siglip2-pas/presets/lora
+- id: q069
+  kind: model
+  question: What does the LoRA preset of siglip2-pas train?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+  - khai:models/siglip2-pas/presets/lora
+- id: q070
+  kind: tradeoff
+  question: How does the LoRA preset compare with full fine-tuning on PAS?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+  - khai:models/siglip2-pas/presets/lora
+  - khai:models/siglip2-pas/presets/full_finetune
+- id: q071
+  kind: model
+  question: Which SigLIP2 variants can siglip2-pas use?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+- id: q072
+  kind: licence
+  question: What licence does siglip2-pas have, and can it be used commercially?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+- id: q073
+  kind: deploy
+  question: Can siglip2-pas run as an INT8 TensorRT engine?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+- id: q074
+  kind: deploy
+  question: Which TensorRT precisions does siglip2-pas support?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+- id: q075
+  kind: alternative
+  question: siglip2-pas misses the KPI with LoRA; what can I try next?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+- id: q076
+  kind: alternative
+  question: When should I try a higher resolution SigLIP2 variant?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+- id: q077
+  kind: tradeoff
+  question: Does image augmentation help PAS training in the DEFT loop?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+  - khai:models/siglip2-pas/findings/deft-pas-light-augmentation-and-gap-methods
+- id: q078
+  kind: model
+  question: Which gap analysis does siglip2-pas use by default?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas
+- id: q085
+  kind: finding
+  question: Which DEFT plan scored best on pas-v3.1-light?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas/findings/deft-pas-light-augmentation-and-gap-methods
+- id: q086
+  kind: finding
+  question: How long does an Astra gap analysis take compared with deterministic_v2?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas/findings/deft-pas-light-augmentation-and-gap-methods
+- id: q087
+  kind: finding
+  question: Is Astra plus kNN better than deterministic_v2?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas/findings/deft-pas-light-augmentation-and-gap-methods
+- id: q088
+  kind: finding
+  question: Does kNN mining use Astra's weak attribute groups?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/findings/astra-knn-mining-queries
+- id: q089
+  kind: finding
+  question: How many VLM calls did Astra make per analysis on the full PAS set?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/findings/astra-knn-mining-queries
+- id: q090
+  kind: finding
+  question: Why did the light PAS set still improve with Astra and kNN?
+  collections:
+  - khai-gears
+  expected_sources:
+  - khai:gears/data/findings/astra-knn-mining-queries
+- id: q091
+  kind: unanswerable
+  question: What is the inference latency of YOLOv9 on a Jetson Nano?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q092
+  kind: unanswerable
+  question: How do I bake sourdough bread?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q093
+  kind: unanswerable
+  question: What is the stock price of NVIDIA today?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q094
+  kind: unanswerable
+  question: Which LLM won the latest chess championship?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q095
+  kind: unanswerable
+  question: What is the accuracy of siglip2-pas on the COCO captions benchmark?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q096
+  kind: unanswerable
+  question: How many GPUs does the Hubble telescope use?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q097
+  kind: unanswerable
+  question: Who is the CEO of the company that makes KHAI's coffee machine?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q098
+  kind: unanswerable
+  question: What is the weather in Ho Chi Minh City tomorrow?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q099
+  kind: unanswerable
+  question: Which football club won the 1998 cup final?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q100
+  kind: unanswerable
+  question: What is the boiling point of mercury?
+  collections:
+  - khai-gears
+  - khai-deft
+  - khai-models
+  expected_sources: []
+- id: q101
+  kind: model
+  question: Which setting sets the training batch size of siglip2-pas, and what is its default?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas/config
+- id: q102
+  kind: model
+  question: How do I turn on image augmentation when training siglip2-pas?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas/config
+- id: q103
+  kind: model
+  question: Which configuration key sets the training precision of siglip2-pas, and which values does it accept?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas/config
+- id: q104
+  kind: model
+  question: Which setting changes the input image size of siglip2-pas?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas/config
+- id: q105
+  kind: workflow
+  question: What GPU budget does a plan get when the request gives none?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/request
+- id: q106
+  kind: workflow
+  question: Which plan request fields have no default and must come from the user?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/request
+- id: q107
+  kind: workflow
+  question: In a composed workflow intent, what does keep better mean?
+  collections:
+  - khai-deft
+  expected_sources:
+  - khai:deft/intent
+- id: q108
+  kind: model
+  question: What does the retrieval_map metric of siglip2-pas measure, and is higher better?
+  collections:
+  - khai-models
+  expected_sources:
+  - khai:models/siglip2-pas

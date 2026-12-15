@@ -163,3 +163,75 @@ class ProposeTrialTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _prior_plan(tmp_path, *findings):
+    import yaml
+
+    (tmp_path / "site.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "hparam_findings": [
+                    {
+                        "id": fact_id,
+                        "model": "hpo-fixture",
+                        "parameter": parameter,
+                        "range": span,
+                        "effect": "measured",
+                        "conditions": "site runs",
+                        "source": {"kind": "experiment", "ref": "notes"},
+                        "verified_at": "2026-12-09",
+                        "verified_by": "site",
+                    }
+                    for fact_id, parameter, span in findings
+                ],
+            }
+        )
+    )
+    return toy_plan(defaults=load_defaults({"planner": {"knowledge": {"registry_dir": str(tmp_path)}}}))
+
+
+def test_registry_findings_narrow_the_default_space_and_are_recorded(tmp_path):
+    plan = toy_plan()
+    prepare_propose_trial(plan, OPTIONS)
+    default = plan.hpo_space.params["train.learning_rate"]
+    low, high = default.low * 2, default.high / 2
+    plan = _prior_plan(
+        tmp_path,
+        ("lr_window", "train.learning_rate", {"low": low, "high": high}),
+        ("optimizer_pick", "train.optimizer", {"choices": ["adamw"]}),
+    )
+    prepare_propose_trial(plan, OPTIONS)
+    narrowed = plan.hpo_space.params
+    assert (narrowed["train.learning_rate"].low, narrowed["train.learning_rate"].high) == (low, high)
+    assert narrowed["train.learning_rate"].scale == default.scale
+    assert narrowed["train.optimizer"].choices == ("adamw",)
+    assert [item["id"] for item in plan.hpo_prior] == ["lr_window", "optimizer_pick"]
+    propose_trial(plan, "propose", OPTIONS)
+    assert [item["id"] for item in plan.steps[-1]["input"]["prior"]] == ["lr_window", "optimizer_pick"]
+
+
+def test_an_explicit_workflow_range_wins_over_a_finding_and_a_disjoint_finding_is_skipped(tmp_path):
+    plan = toy_plan()
+    prepare_propose_trial(plan, OPTIONS)
+    default = plan.hpo_space.params["train.learning_rate"]
+    plan = _prior_plan(
+        tmp_path,
+        ("lr_window", "train.learning_rate", {"low": default.low * 2, "high": default.high / 2}),
+        ("optimizer_none", "train.optimizer", {"choices": ["lion"]}),
+    )
+    space = {
+        "params": {"train.learning_rate": {"low": default.low, "high": default.high, "scale": default.scale}}
+    }
+    prepare_propose_trial(plan, {**OPTIONS, "space": space})
+    assert plan.hpo_space.params["train.learning_rate"].low == default.low
+    assert plan.hpo_space.params["train.optimizer"].choices == ("adamw", "sgd")
+    assert plan.hpo_prior == []
+
+
+def test_a_trial_request_without_findings_is_unchanged(tmp_path):
+    plan = toy_plan()
+    prepare_propose_trial(plan, OPTIONS)
+    propose_trial(plan, "propose", OPTIONS)
+    assert "prior" not in plan.steps[-1]["input"]

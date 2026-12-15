@@ -72,6 +72,7 @@ class StepPlan:
     search_history: list = field(default_factory=list)  # model gear: each round's student scores
     trial_history: list = field(default_factory=list)  # hpo gear: each finished trial's record
     hpo_space: Any = None  # hpo gear: the resolved search space (set by prepare_propose_trial)
+    hpo_prior: Any = None  # hpo gear: the knowledge registry findings that narrowed it (fact refs)
     step_options: list = field(default_factory=list)  # (step type, resolved) pairs for every step
     kept: list = field(default_factory=list)
     round: int = 0

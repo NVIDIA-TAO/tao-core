@@ -62,18 +62,44 @@ INTENT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "evaluate": {"type": "boolean"},
-        "analyze": {"type": "boolean"},
-        "train": {"enum": ["none", TRAINING]},
-        "evaluate_after_train": {"type": "boolean"},
-        "keep": {"enum": [KEEP_TRAINED, KEEP_BETTER]},
-        "epochs": {"type": "integer", "minimum": 1, "maximum": 1000},
-        "mine": {"type": "boolean"},
+        "evaluate": {
+            "type": "boolean",
+            "description": "Score the start checkpoint on the proxy set first (the baseline).",
+        },
+        "analyze": {
+            "type": "boolean",
+            "description": "Run the gap analysis: find where the model fails on the proxy set.",
+        },
+        "train": {
+            "enum": ["none", TRAINING],
+            "description": f"`{TRAINING}`: train on the training set, validating on the proxy set.",
+        },
+        "evaluate_after_train": {
+            "type": "boolean",
+            "description": "Score the trained checkpoint on the proxy set (only with train).",
+        },
+        "keep": {
+            "enum": [KEEP_TRAINED, KEEP_BETTER],
+            "description": f"`{KEEP_TRAINED}`: keep the trained checkpoint; `{KEEP_BETTER}`: keep it only "
+            "if it scores better than the start checkpoint, which is then scored too (only with train).",
+        },
+        "epochs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Training epochs (only with train).",
+        },
+        "mine": {
+            "type": "boolean",
+            "description": "Mine the pool for samples near the proxy failures. Mining to train on is the "
+            "DEFT loop: give the predefined `deft_mining` workflow instead of mine with train.",
+        },
         "mine_kinds": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
             "minItems": 1,
             "uniqueItems": True,
+            "description": "The failure kinds to mine for (only with mine).",
         },
     },
 }

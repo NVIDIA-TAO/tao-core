@@ -310,3 +310,44 @@ def test_export_runs_the_bound_models_export_on_the_slot_it_names_and_gives_the_
         ("export", ("export.siglip2-pas", {"schema_version": 1, "checkpoint": EXPORTED_CHECKPOINT}), [])
     ]
     assert plan.given == [(Slot.EXPORTED, "export", ())]
+
+
+def test_a_reviewed_unsupported_precision_is_skipped_on_the_ladder_with_its_evidence():
+    from khai.core.cv.knowledge import load_registry
+    from khai.harness.cv.runner.gears.model_gear.decisions.ladder import ladder_evidence
+
+    unsupported = ladder_evidence(load_registry(), "siglip2-pas")
+    assert unsupported == {FitAction.INT8: "siglip2_pas_trt_int8"}
+    ladder = Ladder(TASK_KPI, unsupported=unsupported)
+    advice = recommend([rung("fp16", 0.9, 60)], ladder)
+    assert advice.action == FitAction.MIXED_PRECISION and "siglip2_pas_trt_int8" in advice.reason
+    assert recommend([rung("fp16", 0.9, 60)], Ladder(TASK_KPI)).action == FitAction.INT8  # without evidence
+
+
+def test_ladder_evidence_ignores_facts_converted_from_the_skill_bank(tmp_path):
+    import yaml
+
+    from khai.core.cv.knowledge import load_registry
+    from khai.harness.cv.runner.gears.model_gear.decisions.ladder import ladder_evidence
+
+    (tmp_path / "s.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "deploy_support": [
+                    {
+                        "id": "tao_rtdetr_trt_int8",
+                        "model": "rtdetr",
+                        "runtime": "trt",
+                        "precision": "int8",
+                        "platform": "any GPU",
+                        "supported": False,
+                        "source": {"kind": "tao_skill_bank", "ref": "x"},
+                        "verified_at": "2026-12-09",
+                        "verified_by": "conversion",
+                    }
+                ],
+            }
+        )
+    )
+    assert ladder_evidence(load_registry(tmp_path), "rtdetr") == {}

@@ -30,6 +30,7 @@ the plan ends, go to the user through Intake.
 | `catalog`, `model`, `task_draft` | The site's teachers and their settings |
 | `revision_validate`, `propose`, `model_gear`, `finish` | Decide after a stage |
 | `replan`, `stop` | Handle a plan command |
+| `model_facts`, `knowledge_search` | When the gateway has a knowledge base: a teacher's measured results, deploy support for the plan's deployment target, alternatives, hyperparameter findings and licence (`model_facts`); reviewed findings and how a method works (`knowledge_search`) |
 
 ## Execution Contract
 
@@ -123,7 +124,10 @@ the plan ends, go to the user through Intake.
    1. Pick a teacher that has not been tried, from `catalog` (with the `task_profile`): a row's
       `id` is the binding to use: one per built-in model, with its model id. The catalog lists the
       teachers in the order they are tried: take the first untried row unless the evidence says
-      another fits better, and say why in the reason. Check `model` (`model_id`) for its `config` and
+      another fits better, and say why in the reason. When you have `model_facts`, check the
+      candidate's facts first: a reviewed fact that its runtime does not support the plan's deployment
+      precision, or a measured result or alternative that names a better fit, is such evidence; cite the
+      fact id in the reason. Check `model` (`model_id`) for its `config` and
       `config_schema`.
    2. Draft only what may change in the next revision's gears, as `gears`:
 

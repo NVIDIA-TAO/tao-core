@@ -11,9 +11,12 @@ tunable value is read from it.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from khai.core.cv.defaults import load as load_defaults
+from khai.core.cv.knowledge import Registry, load_registry
+from khai.core.errors import ValidationError
 from khai.harness.cv.registries.bindings import BindingCatalog, HostBinding
 from khai.harness.cv.registries.models import ModelRegistry
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks
@@ -47,6 +50,21 @@ class CvContext:
     stores: Stores | None = None
     llm_endpoint: Mapping[str, str] | None = None
     vlm_endpoint: Mapping[str, str] | None = None
+    knowledge: Registry | None = None  # the CV knowledge registry; read from the defaults when not given
+
+    def registry(self) -> Registry:
+        """The CV knowledge facts: the shipped registry plus ``planner.knowledge.registry_dir``, read once.
+        ``invalid_config`` for an invalid registry file, raised where a fact is needed (a licence check, a
+        catalog row, a model card), so a broken site file does not stop the plans that need none."""
+        if self.knowledge is None:
+            site_dir = self.defaults["planner"]["knowledge"]["registry_dir"]
+            try:
+                self.knowledge = load_registry(Path(site_dir) if site_dir else None)
+            except ValueError as error:
+                raise ValidationError(
+                    "invalid_config", f"The site's knowledge registry is invalid: {error}", {"path": site_dir}
+                ) from None
+        return self.knowledge
 
     @property
     def models(self) -> ModelRegistry:

@@ -3,8 +3,8 @@
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG UV_VERSION=0.11.25
 ARG RAG_MODEL_SOURCE=downloaded-model
-ARG RAG_MODEL_ID=sentence-transformers/all-MiniLM-L6-v2
-ARG RAG_MODEL_REVISION=1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+ARG RAG_MODEL_ID=ibm-granite/granite-embedding-english-r2
+ARG RAG_MODEL_REVISION=47ea694b257b703fee9253d75c2b1f2985180498
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv_base_image
 
@@ -118,17 +118,17 @@ COPY --from=builder /app/.venv /app/.venv
 FROM runtime-base AS rag
 ARG RAG_MODEL_ID
 COPY --from=rag-builder /app/.venv /app/.venv
-COPY --from=embedding-model / /opt/khai/models/all-MiniLM-L6-v2/
+COPY --from=embedding-model / /opt/khai/models/granite-embedding-english-r2/
 USER root
-RUN chmod -R a+rX,a-w /opt/khai/models/all-MiniLM-L6-v2
+RUN chmod -R a+rX,a-w /opt/khai/models/granite-embedding-english-r2
 USER sandbox
 ENV KHAI_RAG_EMBEDDING_BACKEND=local \
     KHAI_RAG_EMBEDDING_MODEL=${RAG_MODEL_ID} \
-    KHAI_RAG_MODEL_DIRECTORY=/opt/khai/models/all-MiniLM-L6-v2 \
+    KHAI_RAG_MODEL_DIRECTORY=/opt/khai/models/granite-embedding-english-r2 \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1
 # Prove the bundled checkpoint/tokenizer can perform inference with networking disabled.
-RUN --network=none /app/.venv/bin/python -c 'from sentence_transformers import SentenceTransformer; model = SentenceTransformer("/opt/khai/models/all-MiniLM-L6-v2", device="cpu", local_files_only=True, trust_remote_code=False, model_kwargs={"use_safetensors": True}); model.encode(["KHAI embedding build check"], show_progress_bar=False)'
+RUN --network=none /app/.venv/bin/python -c 'from sentence_transformers import SentenceTransformer; model = SentenceTransformer("/opt/khai/models/granite-embedding-english-r2", device="cpu", local_files_only=True, trust_remote_code=False, model_kwargs={"use_safetensors": True, "dtype": "float32"}); model.encode(["KHAI embedding build check"], show_progress_bar=False)'
 
 # Normal image builds include the CPU model; retrieval remains opt-in at application startup.
 FROM rag AS gateway

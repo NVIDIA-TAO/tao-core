@@ -114,6 +114,7 @@ from khai.harness.cv.loop.records import (
 from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
+from khai.harness.cv.registries.catalog import licence as registry_licence
 from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, Workflow, resolve_workflow
 from khai.harness.cv.runner.mining import mining_method
 from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets, masked_json
@@ -1949,6 +1950,24 @@ class CvService:
                 }
         return None
 
+    def _licence(self, binding_key: str) -> dict[str, Any] | None:
+        """The knowledge registry's licence of the model behind site binding ``binding_key`` (None:
+        unknown)."""
+        if binding_key not in self._context.bindings:
+            return None
+        return registry_licence(self._context, self._context.host(binding_key).binding.model)
+
+    def _card_knowledge(self, teacher: str | None) -> dict[str, Any]:
+        """The model card's ``licence`` and ``knowledge``; a site registry made invalid while the plan ran is
+        recorded as the card's ``knowledge.error`` instead of failing the delivery."""
+        try:
+            return {
+                "licence": self._licence(teacher) if teacher else None,
+                "knowledge": {"registry_digest": self._context.registry().digest},
+            }
+        except ValidationError as error:
+            return {"licence": None, "knowledge": {"registry_digest": None, "error": error.info.message}}
+
     def _deliver(
         self, plan: Plan, candidate: Mapping[str, Any] | None, decision: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -1975,6 +1994,7 @@ class CvService:
         task = plan.spec["source_task"]
         targets = self._view(plan)["targets"]
         judged = self._judged(plan.plan_id, candidate, decision["judgment"])
+        teacher = self._attempt(plan.plan_id, candidate["attempt"]).model_id if candidate else None
         card = {
             "plan_id": plan.plan_id,
             "revision": plan.revision,
@@ -1983,11 +2003,14 @@ class CvService:
             "deployment": task.get("deployment"),
             "model": candidate.get("deploy_model"),
             "from": {"attempt": candidate["attempt"], "stage": candidate["stage"]} if candidate else None,
-            "teacher": (self._attempt(plan.plan_id, candidate["attempt"]).model_id if candidate else None),
+            "teacher": teacher,
             "targets": {name: _card_target(target, judged.get(name, {})) for name, target in targets.items()},
             "file": delivered.name if delivered else None,
             "sha256": _sha256(delivered) if delivered else None,
             "source": candidate.get("checkpoint"),
+            # the teacher's licence (its knowledge registry entry, None when the registry has none) and the
+            # registry content the plan was checked against
+            **self._card_knowledge(teacher),
             **({"files": files} if files else {}),
             **({"mined": mined} if (mined := _mined_summary(directory, files)) else {}),
         }

@@ -1,0 +1,71 @@
+{
+  "format": 1,
+  "khai_version": "0.1.0.dev5",
+  "build_id": "202612140239",
+  "database": "knowledge.db",
+  "database_sha256": "714d511ad2d36545c78f8a93e84e7d917d08a9bb5b0e3b699703685a95ed66c0",
+  "model": {
+    "id": "ibm-granite/granite-embedding-english-r2",
+    "revision": "47ea694b257b703fee9253d75c2b1f2985180498",
+    "license": "Apache-2.0"
+  },
+  "embedding_space": {
+    "configuration_sha256": "99c82db8e4aea1a86e67426f05a3c01e7e0f33ccedf9753b8bd431874b3a380a",
+    "dimensions": 768,
+    "model": "ibm-granite/granite-embedding-english-r2",
+    "provider": "sentence-transformers-cpu",
+    "revision": "6e8433f1a0a3532f6c2f580515dd455e89b28210ee31eff255af6a14a18d68a0",
+    "schema_version": 1
+  },
+  "retrieval": {
+    "mode": "hybrid",
+    "lexical_weight": 0.1,
+    "tool_min_similarity": "0.8"
+  },
+  "collections": [
+    {
+      "name": "khai-models",
+      "snapshot": "khai-0.1.0.dev5.b202612140239",
+      "records": 73,
+      "source": "khai (this release's Markdown and generated cards)",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "khai-deft",
+      "snapshot": "khai-0.1.0.dev5.b202612140239",
+      "records": 67,
+      "source": "khai (this release's Markdown and generated cards)",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "khai-gears",
+      "snapshot": "khai-0.1.0.dev5.b202612140239",
+      "records": 75,
+      "source": "khai (this release's Markdown and generated cards)",
+      "license": "Apache-2.0"
+    }
+  ],
+  "evaluation": {
+    "khai-models": {
+      "case_count": 29,
+      "mean_recall_at_k": 1.0,
+      "mrr_at_k": 0.9035,
+      "no_answer_accuracy": 0.9,
+      "latency_p50_seconds": 0.0643
+    },
+    "khai-deft": {
+      "case_count": 24,
+      "mean_recall_at_k": 1.0,
+      "mrr_at_k": 0.7857,
+      "no_answer_accuracy": 1.0,
+      "latency_p50_seconds": 0.0776
+    },
+    "khai-gears": {
+      "case_count": 49,
+      "mean_recall_at_k": 0.953,
+      "mrr_at_k": 0.8333,
+      "no_answer_accuracy": 1.0,
+      "latency_p50_seconds": 0.0567
+    }
+  }
+}

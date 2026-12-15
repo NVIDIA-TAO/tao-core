@@ -28,7 +28,7 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
 from khai.core.interfaces.llm import LLMPort
 from khai.harness import __version__
-from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
+from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
 from khai.harness.agents.khai_cv_tool import (
     PLAN_SUPERVISOR_ROLE,
     REPORTS_SCHEMA,
@@ -36,6 +36,7 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_instructions,
     khai_cv_tool_refs,
 )
+from khai.harness.agents.knowledge_tools import KNOWLEDGE_TOOL_RULES
 from khai.harness.agents.task_agent import AgentRun, TaskAgent
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.tools.registry import ToolContext
@@ -108,17 +109,20 @@ class SuperviseTask:
         return {"instruction": COMMAND, "plan_id": self.plan_id, "command": dict(self.command)}
 
 
-def plan_supervisor_definition(model: AgentModelConfig, limits: ExecutionLimits) -> AgentDefinition:
+def plan_supervisor_definition(
+    model: AgentModelConfig, limits: ExecutionLimits, knowledge_tools: tuple[ToolRef, ...] = ()
+) -> AgentDefinition:
     """The plan supervisor: its rules, then the khai.cv tool rules and its agent instructions
     (``instructions/plan-supervisor.md``); the supervisor-role khai.cv tools."""
     return AgentDefinition(
         ref=PLAN_SUPERVISOR,
         task_name=SUPERVISE_TASK_NAME,
-        instructions=f"{PLAN_SUPERVISOR_RULES}\n{khai_cv_instructions(PLAN_SUPERVISOR_ROLE)}",
+        instructions=f"{PLAN_SUPERVISOR_RULES}\n{khai_cv_instructions(PLAN_SUPERVISOR_ROLE)}"
+        + (f"\n{KNOWLEDGE_TOOL_RULES}" if knowledge_tools else ""),
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE),
+        allowed_tools=(*khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE), *knowledge_tools),
         input_schema=TASK_SCHEMA,
     )
 

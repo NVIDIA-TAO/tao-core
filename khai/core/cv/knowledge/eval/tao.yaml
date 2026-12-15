@@ -1,0 +1,192 @@
+# The shipped evaluation set for the TAO collections converted from tao-skill-bank (khai knowledge skillbank,
+# refresh --from skillbank:...): questions on tao-models, tao-deploy and tao-data and the cards that answer them
+# at tao-skill-bank 7.3.1. An empty expected_sources marks a question the knowledge base must not answer.
+schema_version: 1
+questions:
+- id: t001
+  kind: model
+  question: What is Mask2Former in TAO used for, and which segmentation types does it cover?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-mask2former]
+- id: t002
+  kind: model
+  question: Which dataset format does TAO Grounding DINO training expect?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-grounding-dino]
+- id: t003
+  kind: model
+  question: How do I fine-tune Cosmos Reason with TAO?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-finetune-cosmos-reason]
+- id: t004
+  kind: model
+  question: What data does TAO person re-identification (ReID) training need?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-reid]
+- id: t005
+  kind: model
+  question: Which TAO model estimates monocular relative depth with Depth Anything?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-depth-anything-v2]
+- id: t006
+  kind: model
+  question: Which TAO model detects 3D objects from LiDAR point clouds with PointPillars?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-pointpillars]
+- id: t007
+  kind: model
+  question: Is there a TAO model for optical inspection of PCB components?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-optical-inspection]
+- id: t008
+  kind: model
+  question: Which actions does the TAO RT-DETR object detector support?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-rtdetr]
+- id: t009
+  kind: model
+  question: What does the TAO OCRNet model recognise and what data does it train on?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-ocrnet]
+- id: t010
+  kind: model
+  question: How do I fine-tune CLIP for image-text retrieval in TAO?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-finetune-clip]
+- id: t011
+  kind: model
+  question: Which TAO model classifies human actions in video clips?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-action-recognition]
+- id: t012
+  kind: model
+  question: What is TAO Visual ChangeNet for?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-visual-changenet]
+- id: t013
+  kind: model
+  question: Which TAO model estimates the 6-DoF pose of objects with CenterPose?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-centerpose]
+- id: t014
+  kind: model
+  question: How is a SegFormer semantic segmentation model trained in TAO?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-segformer]
+- id: t015
+  kind: deploy
+  question: Which TensorRT data types can an exported TAO RT-DETR engine use, and what is its export input size?
+  collections: [tao-deploy]
+  expected_sources: [skillbank:deploy/tao-train-rtdetr]
+- id: t016
+  kind: deploy
+  question: How do I export TAO SegFormer to ONNX and build a TensorRT engine?
+  collections: [tao-deploy]
+  expected_sources: [skillbank:deploy/tao-train-segformer]
+- id: t017
+  kind: deploy
+  question: Can TAO Grounding DINO be exported and run with TensorRT?
+  collections: [tao-deploy]
+  expected_sources: [skillbank:deploy/tao-train-grounding-dino]
+- id: t018
+  kind: deploy
+  question: What does gen_trt_engine need for TAO Mask2Former deployment?
+  collections: [tao-deploy]
+  expected_sources: [skillbank:deploy/tao-train-mask2former]
+- id: t019
+  kind: deploy
+  question: How is TAO Foundation Stereo exported for TensorRT inference?
+  collections: [tao-deploy]
+  expected_sources: [skillbank:deploy/tao-train-foundation-stereo]
+- id: t020
+  kind: deploy
+  question: What TensorRT precisions does TAO OCDNet text detection deploy with?
+  collections: [tao-deploy]
+  expected_sources: [skillbank:deploy/tao-train-ocdnet]
+- id: t021
+  kind: format
+  question: How do I convert a TAO DAFT dataset from one format to another?
+  collections: [tao-data]
+  expected_sources: [skillbank:data/tao-convert-dataset-format]
+- id: t022
+  kind: format
+  question: How do I validate that a dataset is in a valid TAO DAFT format?
+  collections: [tao-data]
+  expected_sources: [skillbank:data/tao-validate-dataset-format]
+- id: t023
+  kind: method
+  question: How does TAO Data Services mine nearest-neighbour samples from embedding parquet files?
+  collections: [tao-data]
+  expected_sources: [skillbank:data/tao-mine-nearest-neighbors]
+- id: t024
+  kind: method
+  question: How do I generate image embeddings with TAO Data Services?
+  collections: [tao-data]
+  expected_sources: [skillbank:data/tao-generate-image-embeddings]
+- id: t025
+  kind: method
+  question: How does TAO analyse object detection gaps by mAP?
+  collections: [tao-data]
+  expected_sources: [skillbank:data/tao-analyze-gaps-od-map]
+- id: t026
+  kind: method
+  question: How do I generate referring expressions for a dataset with TAO?
+  collections: [tao-data]
+  expected_sources: [skillbank:data/tao-generate-referring-expressions]
+- id: t027
+  kind: method
+  question: How can TAO generate synthetic anomalies for anomaly detection data?
+  collections: [tao-data]
+  expected_sources: [skillbank:data/tao-generate-anomalies]
+- id: t028
+  kind: unanswerable
+  question: What is the inference latency of YOLOv9 on a Jetson Nano?
+  collections: [tao-models, tao-deploy]
+  expected_sources: []
+- id: t029
+  kind: unanswerable
+  question: How do I fine-tune Stable Diffusion XL with LoRA?
+  collections: [tao-models]
+  expected_sources: []
+- id: t030
+  kind: unanswerable
+  question: What is the price of an NVIDIA H100 GPU?
+  collections: [tao-models, tao-deploy, tao-data]
+  expected_sources: []
+# Parameter tables ("Tuned parameters"): their chunks score lower than a card's description, so these keep the
+# tao-models floor low enough to reach them.
+- id: t031
+  kind: model
+  question: Which backbones does TAO Deformable DETR support?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-deformable-detr]
+- id: t032
+  kind: model
+  question: What is the default backbone of TAO Grounding DINO, and which other backbones can I choose?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-grounding-dino]
+- id: t033
+  kind: model
+  question: Which RADIO backbone sizes can TAO RT-DETR use as its frozen foundation model?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-rtdetr]
+- id: t034
+  kind: model
+  question: How many decoder layers does TAO Mask2Former use by default?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-mask2former]
+- id: t035
+  kind: model
+  question: What are the default learning rate and number of epochs for TAO CenterPose training?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-centerpose]
+- id: t036
+  kind: model
+  question: What horizontal flip probability does TAO DINO training augmentation use by default?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-dino]
+- id: t037
+  kind: model
+  question: What batch size does TAO Deformable DETR train with by default?
+  collections: [tao-models]
+  expected_sources: [skillbank:models/tao-train-deformable-detr]

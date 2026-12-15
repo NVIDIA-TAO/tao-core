@@ -124,6 +124,7 @@ class SiteDefaults:
             if "workflow" in source:
                 _fill(task, {"workflow": source["workflow"]}, why, applied)
         _expand_data_root(task, root, context, applied)
+        _resolve_locations(task, context, applied)
         _fill(task, profile, f"default for {_primary_task(task)}", applied)
         _fill(task, request, "default", applied)
         _fill(task, {"budget": context.defaults["planner"]["budget"]}, "planner.budget", applied)
@@ -213,6 +214,21 @@ def _expand_data_root(task: dict[str, Any], root: Any, context: CvContext, appli
         if role not in data:
             data[role] = {"uri": f"{root.rstrip('/')}/{role}", "if_present": True}
             _note(applied, f"data.{role}", data[role]["uri"], "from the data root, used if present")
+
+
+def _resolve_locations(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:
+    """Each relative dataset path in ``data`` (a role's location or its ``uri``) made absolute against the
+    site file's folder (``Stores.located``), so the data store check and the Jobs read the folder meant."""
+    data = task.get("data")
+    if context.stores is None or not isinstance(data, dict):
+        return
+    for role, entry in data.items():
+        holder, key = (entry, "uri") if isinstance(entry, dict) else (data, role)
+        location = holder.get(key)
+        if isinstance(location, str) and (absolute := context.stores.located(location)) != location:
+            holder[key] = absolute
+            path = f"data.{role}.uri" if holder is entry else f"data.{role}"
+            _note(applied, path, absolute, f"{location} relative to the site folder")
 
 
 def _infer_task(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:

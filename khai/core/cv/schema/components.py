@@ -688,6 +688,8 @@ class TrialProposalRequest(Versioned):
     grid_points: int = Field(ge=2)
     sample_attempts: int = Field(ge=1)
     history: list[TrialRecord]
+    # the knowledge registry findings that narrowed ``space`` (their fact refs: id, kind, layer, verified_at)
+    prior: list[Object] = Field(default_factory=list)
 
 
 class TrialProposal(Versioned):

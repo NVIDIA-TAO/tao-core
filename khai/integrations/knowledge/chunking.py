@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Deterministic overlapping chunks with exact page/text offsets and heading breadcrumbs."""
+"""Deterministic overlapping chunks with exact page/text offsets and heading breadcrumbs.
+
+A chunk is embedded under its heading breadcrumb (``embedding_text``): a table row cut away from its card
+still carries the card and section it belongs to. The stored text and its offsets stay exactly the source's.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +19,15 @@ from khai.core.errors import CapabilityError, ValidationError
 from khai.integrations.knowledge.sources import ParsedSource
 
 MAX_SOURCE_CHUNKS = 10000
+HEADING_SEPARATOR = " › "
+_HEADING = re.compile(r"^(#{1,6})[ \t]+")
+HeadingPath = tuple[str, ...]
+
+
+def embedding_text(heading_path: tuple[str, ...], content: str) -> str:
+    """The text a chunk's vector is computed from: its heading breadcrumb on a line of its own, then the
+    chunk. A chunk without headings is embedded as it is."""
+    return f"{HEADING_SEPARATOR.join(heading_path)}\n\n{content}" if heading_path else content
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -45,56 +58,86 @@ def chunk_source(
 ) -> tuple[TextChunk, ...]:
     """Fit every chunk to both character and optional model-specific token budgets.
 
-    The fitting hook includes embedding prefixes/special tokens. No text is
-    discarded to fit the model; smaller overlapping chunks cover the source.
+    A Markdown chunk stays inside one section (it never runs across a heading), so its heading breadcrumb
+    names what it holds. The fitting hook includes embedding prefixes/special tokens and is asked about the
+    chunk as it is embedded, under that breadcrumb. No text is discarded to fit the model; smaller
+    overlapping chunks cover each section.
     """
-    chunks = []
+    chunks: list[TextChunk] = []
     for page in source.pages:
-        text, start = page.text, 0
+        text = page.text
         headings = _headings(text) if source.markdown else []
-        heading_index = 0
-        path: tuple[str, ...] = ()
-        while start < len(text):
-            end = min(len(text), start + config.max_chars)
-            if fits_document is not None:
-                while end > start and not fits_document(text[start:end]):
-                    end = start + (end - start) // 2
-                if end == start:
-                    raise CapabilityError(
-                        "embedding_input_limit", "Model cannot embed even one source character"
-                    )
-            # Prefer a whitespace break only when it does not discard most of the chunk.
-            if end < len(text):
-                cut = max(
-                    text.rfind("\n", start + (end - start) // 2, end),
-                    text.rfind(" ", start + (end - start) // 2, end),
-                )
-                # Tokenizers are not monotone over prefixes: a shorter whitespace
-                # cut can tokenize to more tokens than the already fitted window.
-                if cut > start and (fits_document is None or fits_document(text[start : cut + 1])):
-                    end = cut + 1
-            content = text[start:end]
-            if content.strip():
+        for first, last, path in _sections(text, headings):
+            for start, end in _windows(text, first, last, config, _fitting(fits_document, path)):
+                content = text[start:end]
+                if not content.strip():
+                    continue
                 if len(chunks) >= MAX_SOURCE_CHUNKS:
                     raise ValidationError("knowledge_build_limit", "Source exceeds chunk limit")
-                while heading_index < len(headings) and headings[heading_index][0] <= start:
-                    path = headings[heading_index][1]
-                    heading_index += 1
                 chunks.append(
                     TextChunk(
                         text=content,
                         citation=CitationLocation(
-                            page_number=page.page_number,
-                            char_start=start,
-                            char_end=end,
-                            heading_path=path,
+                            page_number=page.page_number, char_start=start, char_end=end, heading_path=path
                         ),
                     )
                 )
-            if end == len(text):
-                break
-            start = max(start + 1, end - min(config.overlap_chars, (end - start) // 2))
     return tuple(chunks)
+
+
+def _fitting(
+    fits_document: Callable[[str], bool] | None, path: tuple[str, ...]
+) -> Callable[[str], bool] | None:
+    if fits_document is None:
+        return None
+    return lambda content: fits_document(embedding_text(path, content))
+
+
+def _windows(
+    text: str, first: int, last: int, config: ChunkingConfig, fits: Callable[[str], bool] | None
+) -> list[tuple[int, int]]:
+    """Overlapping [start, end) windows covering text[first:last]."""
+    windows, start = [], first
+    while start < last:
+        end = min(last, start + config.max_chars)
+        if fits is not None:
+            while end > start and not fits(text[start:end]):
+                end = start + (end - start) // 2
+            if end == start:
+                raise CapabilityError("embedding_input_limit", "Model cannot embed even one source character")
+        # Prefer a whitespace break only when it does not discard most of the chunk.
+        if end < last:
+            cut = max(
+                text.rfind("\n", start + (end - start) // 2, end),
+                text.rfind(" ", start + (end - start) // 2, end),
+            )
+            # Tokenizers are not monotone over prefixes: a shorter whitespace
+            # cut can tokenize to more tokens than the already fitted window.
+            if cut > start and (fits is None or fits(text[start : cut + 1])):
+                end = cut + 1
+        windows.append((start, end))
+        if end == last:
+            break
+        start = max(start + 1, end - min(config.overlap_chars, (end - start) // 2))
+    return windows
+
+
+def _sections(text: str, headings: list[tuple[int, HeadingPath]]) -> list[tuple[int, int, HeadingPath]]:
+    """(start, end, heading path) of each section. A heading starts a new section, except while the current
+    one holds nothing but headings (a title directly over its first subheading): that one takes the deeper
+    path instead, so no chunk is a bare heading."""
+    opened: list[tuple[int, HeadingPath]] = [(0, ())]
+    for offset, path in headings:
+        if _only_headings(text[opened[-1][0] : offset]):
+            opened[-1] = (opened[-1][0], path)
+        else:
+            opened.append((offset, path))
+    ends = [offset for offset, _ in opened[1:]] + [len(text)]
+    return [(offset, end, path) for (offset, path), end in zip(opened, ends)]
+
+
+def _only_headings(segment: str) -> bool:
+    return all(not line.strip() or _HEADING.match(line) for line in segment.splitlines())
 
 
 def _headings(text: str) -> list[tuple[int, tuple[str, ...]]]:
@@ -106,7 +149,7 @@ def _headings(text: str) -> list[tuple[int, tuple[str, ...]]]:
             marker = stripped[:3]
             fence = None if fence == marker else marker if fence is None else fence
         if fence is None:
-            match = re.match(r"^(#{1,6})[ \t]+", line)
+            match = _HEADING.match(line)
             if match:
                 level, title = len(match[1]), line[match.end() :].rstrip().rstrip("#").rstrip()
                 if not title:

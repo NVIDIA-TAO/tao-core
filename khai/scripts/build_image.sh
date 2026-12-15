@@ -23,7 +23,7 @@ usage() {
 }
 
 main() {
-  local model_directory="" model_id="sentence-transformers/all-MiniLM-L6-v2" model_revision=""
+  local model_directory="" model_id="ibm-granite/granite-embedding-english-r2" model_revision=""
   local model_id_set=false without_rag=false
   local -a build_args=(build)
   while [ $# -gt 0 ]; do

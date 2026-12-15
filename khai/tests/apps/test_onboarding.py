@@ -599,7 +599,7 @@ class OnboardingTests(unittest.TestCase):
         result = self.script("install_cli.sh", "--uv")
 
         self.assertEqual(result.returncode, 1)
-        self.assertIn("usage: scripts/install_cli.sh [--pip|--venv-only]", result.stderr)
+        self.assertIn("usage: scripts/install_cli.sh [--pip] [--venv-only] [--with-rag]", result.stderr)
 
     def test_a_khai_command_this_script_did_not_write_is_left_alone(self):
         self.install_stubs(openshell=False)
@@ -1155,6 +1155,110 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("no answer for", result.stderr)
         self.assertFalse((self.root / ".env").exists())
+
+    def ship_pack(self):
+        """The checkout's knowledge pack summary (pack.env), the part of the pack onboarding reads."""
+        pack = self.root / "apps/knowledge_pack"
+        pack.mkdir(parents=True)
+        shutil.copy2(ROOT / "apps/knowledge_pack/pack.env", pack / "pack.env")
+        return parse_dotenv((pack / "pack.env").read_text(encoding="utf-8"))
+
+    def test_host_onboarding_sets_up_the_shipped_knowledge_base_without_questions(self):
+        pack = self.ship_pack()
+        self.host_stubs()
+        runtime = self.root / ".venv/bin"
+        runtime.mkdir(parents=True)
+        (runtime / "python").write_text(STUB, encoding="utf-8")  # records the model download
+        (runtime / "python").chmod(0o755)
+
+        result = self.onboard("host", "n", "", "test-model", API_KEY, "", "n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.settings()
+        model = self.work / "knowledge/models" / pack["MODEL_ID"].rsplit("/", 1)[1]
+        self.assertEqual(settings["KHAI_RAG_ENABLED"], "true")
+        self.assertEqual(settings["KHAI_RAG_COLLECTIONS"], pack["COLLECTIONS"])
+        self.assertEqual(settings["KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY"], pack["TOOL_MIN_SIMILARITY"])
+        self.assertEqual(settings["KHAI_RAG_DATABASE_PATH"], f"{self.work}/knowledge/knowledge.db")
+        self.assertEqual(settings["KHAI_RAG_MODEL_DIRECTORY"], str(model))
+        # The host gateway runs from .venv, so the CLI install adds the CPU knowledge base.
+        self.assertEqual(self.calls("uv"), [["sync", "--locked", "--inexact", "--extra", "apps", "--extra", "rag-local"]])
+        self.assertEqual(self.calls("python"), [[
+            str(self.root / "scripts/embedding_model.py"), "download", "--model-id", pack["MODEL_ID"],
+            "--revision", pack["MODEL_REVISION"], "--output-directory", str(model),
+        ]])
+        self.assertTrue((self.work / "knowledge").is_dir())
+
+    def test_host_onboarding_keeps_a_downloaded_model(self):
+        pack = self.ship_pack()
+        self.host_stubs()
+        model = self.work / "knowledge/models" / pack["MODEL_ID"].rsplit("/", 1)[1]
+        model.mkdir(parents=True)
+        (model / "khai-model-source.json").write_text("{}", encoding="utf-8")
+
+        result = self.onboard("host", "n", "", "test-model", API_KEY, "", "n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("python"), [])
+        self.assertIn(f"Embedding model: {model}", result.stdout)
+
+    def test_image_deployments_use_the_bundled_model(self):
+        pack = self.ship_pack()
+        self.install_stubs(openshell=False)
+
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY, "", "")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_RAG_COLLECTIONS"], pack["COLLECTIONS"])
+        self.assertEqual(settings["KHAI_RAG_MODEL_DIRECTORY"], "/opt/khai/models/granite-embedding-english-r2")
+        self.assertEqual(settings["KHAI_RAG_DATABASE_PATH"], "/var/lib/khai/knowledge.db")  # Docker's state volume
+        self.assertEqual(self.calls("uv"), [["sync", "--locked", "--inexact", "--extra", "apps"]])
+
+    def test_openshell_keeps_the_knowledge_database_in_the_working_folder_and_uses_the_bundled_model(self):
+        pack = self.ship_pack()
+        self.install_stubs()
+
+        result = self.onboard("y", "n", "", "gpt-test", API_KEY, "", "", "", "y", "n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_RAG_COLLECTIONS"], pack["COLLECTIONS"])
+        self.assertEqual(settings["KHAI_RAG_DATABASE_PATH"], f"{self.work}/knowledge/knowledge.db")
+        self.assertEqual(settings["KHAI_RAG_MODEL_DIRECTORY"], "/opt/khai/models/granite-embedding-english-r2")
+        create = next(call for call in self.calls("openshell") if call[:2] == ["sandbox", "create"])
+        passed = dict(create[index + 1].split("=", 1) for index, word in enumerate(create) if word == "--env")
+        self.assertEqual(passed["KHAI_RAG_DATABASE_PATH"], f"{self.work}/knowledge/knowledge.db")
+
+    def test_onboarding_again_replaces_the_settings_of_an_earlier_embedding_model(self):
+        pack = self.ship_pack()
+        self.install_stubs(openshell=False)
+        self.onboard("n", "n", "", "gpt-test", API_KEY, "", "")
+        env = self.root / ".env"
+        text = env.read_text(encoding="utf-8")
+        for key, old in (
+            ("KHAI_RAG_MODEL_DIRECTORY", "/opt/khai/models/all-MiniLM-L6-v2"),
+            ("KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY", "0.35,tao-*=0.5"),
+        ):
+            text = "\n".join(f"{key}={old}" if line.startswith(f"{key}=") else line for line in text.splitlines())
+        env.write_text(text + "\n", encoding="utf-8")
+
+        result = self.onboard("n", "", "", "", "", "")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_RAG_MODEL_DIRECTORY"], "/opt/khai/models/granite-embedding-english-r2")
+        self.assertEqual(settings["KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY"], pack["TOOL_MIN_SIMILARITY"])
+        self.assertIn("Replacing the knowledge base settings for /opt/khai/models/all-MiniLM-L6-v2", result.stdout)
+
+    def test_install_cli_adds_the_cpu_knowledge_base_on_request(self):
+        self.install_stubs(openshell=False)
+
+        result = self.script("install_cli.sh", "--venv-only", "--with-rag")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls("uv"), [["sync", "--locked", "--inexact", "--extra", "apps", "--extra", "rag-local"]])
+        self.assertFalse(self.khai_command().exists())
 
     def test_every_script_is_valid_bash(self):
         for script in [ROOT / "onboarding.sh", *sorted((ROOT / "scripts").rglob("*.sh"))]:

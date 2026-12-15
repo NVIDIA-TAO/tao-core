@@ -51,6 +51,25 @@ class Catalog(Document):
     fit_evidence: Text
 
 
+class LicencePolicy(Document):
+    """The ``planner.knowledge.licences`` section: which model licences the site accepts for a plan's teacher.
+    ``allowed``: SPDX ids (or ``LicenseRef-`` names) accepted; null accepts any. ``require_known``: refuse a
+    model
+    the knowledge registry has no licence for.
+    """
+
+    allowed: Optional[list[Text]] = Field(min_length=1)
+    require_known: bool
+
+
+class Knowledge(Document):
+    """The ``planner.knowledge`` section: the site layer of the CV knowledge registry (a directory of registry
+    YAML files; null: only the shipped facts) and the licence policy."""
+
+    registry_dir: Optional[Text]
+    licences: LicencePolicy
+
+
 class Plan(Document):
     """The ``planner.plan`` section: the selection policy, and what "already used" means for pool samples."""
 
@@ -115,6 +134,7 @@ class Planner(Document):
 
     selection: Selection
     catalog: Catalog
+    knowledge: Knowledge
     plan: Plan
     bindings: Bindings
     datasets: Datasets
@@ -444,6 +464,7 @@ def default_values() -> dict[str, Any]:
                 "fit_evidence": "Registered task and annotation format support; "
                 "customer-data accuracy is unmeasured."
             },
+            "knowledge": {"registry_dir": None, "licences": {"allowed": None, "require_known": False}},
             "plan": {
                 "selection_policy": "best_proxy_then_one_final_benchmark",
                 "reuse_identity": "sample_id",

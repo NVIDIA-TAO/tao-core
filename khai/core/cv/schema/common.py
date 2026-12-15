@@ -60,9 +60,10 @@ Metrics = dict[str, dict[str, float]]  # {task_id: {metric_id: value}}; metadata
 class Budget(Document):
     """One budget vocabulary for requests, plans and run specs: GPU-hours, wall-clock seconds, operations."""
 
+    # GPU-hours of active Job time; idle time between Jobs does not count
     gpu_hours: Optional[float] = Field(None, gt=0)
-    wall_clock_s: Optional[float] = Field(None, gt=0)
-    max_model_operations: Optional[int] = Field(None, ge=1)
+    wall_clock_s: Optional[float] = Field(None, gt=0)  # wall-clock seconds
+    max_model_operations: Optional[int] = Field(None, ge=1)  # model operations an experiment may run
 
 
 class CacheRef(Document):
@@ -93,10 +94,10 @@ class Deployment(Document):
     guards.
     """
 
-    device: Text
-    runtime: Runtime
-    precision: Optional[Precision] = None
-    batch: Optional[int] = Field(None, ge=1)
+    device: Text  # where it runs: the worker's GPU (``cuda``) or a device name (``jetson-agx-orin``)
+    runtime: Runtime  # TensorRT (``trt``) or ONNX Runtime (``ort``)
+    precision: Optional[Precision] = None  # the precision it runs at
+    batch: Optional[int] = Field(None, ge=1)  # the batch size it serves
 
 
 class SearchSpace(Document):

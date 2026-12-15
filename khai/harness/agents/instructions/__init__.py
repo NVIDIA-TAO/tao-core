@@ -10,6 +10,9 @@ from importlib.resources import files
 
 INTAKE = "intake"
 CV_AGENT = "cv-agent"
+# Where the CV agent reads its planning facts: the khai-cv catalog tools, or the knowledge base
+CV_AGENT_CATALOG = "cv-agent-catalog"
+CV_AGENT_KNOWLEDGE = "cv-agent-knowledge"
 FEEDBACK = "feedback"
 PLAN_SUPERVISOR = "plan-supervisor"
 GEAR_AGENT = "gear-agent"

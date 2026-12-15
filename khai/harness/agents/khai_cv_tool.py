@@ -29,7 +29,14 @@ from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKi
 from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
-from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
+from khai.harness.agents.instructions import (
+    CV_AGENT,
+    CV_AGENT_CATALOG,
+    CV_AGENT_KNOWLEDGE,
+    FEEDBACK,
+    PLAN_SUPERVISOR,
+    agent_instructions,
+)
 from khai.harness.cv.approval import CREATED_NOTICE, PROPOSAL_NOTICES, created_notice, proposal_notices
 from khai.harness.cv.loop.actions import ACTIONS, ORIGIN, USER_PROMPTS, Action, Kind, Param, run_action
 from khai.harness.cv.loop.plan_index import MAX_ROWS, columns_help
@@ -70,11 +77,12 @@ are JSON objects.
 @dataclass(frozen=True)
 class KhaiCvRole:
     """What one agent may do with khai.cv: its actions, the agent instructions that teach it (if
-    any, ``agents/instructions``), extra rules."""
+    any, ``agents/instructions``), extra rules and more agent instructions after its own."""
 
     actions: frozenset[str]
     instructions: str | None = None
     rules: str = ""
+    appendix: str | None = None
 
 
 # The actions that create a plan; their output names it.
@@ -145,6 +153,15 @@ CV_AGENT_ROLE = KhaiCvRole(
     actions=READ_ACTIONS | {"catalog", "model", "task-draft", PROPOSE_ACTION},
     instructions=CV_AGENT,
     rules="- Give `plan_propose` the same `task` that `task_draft` accepted, with its `digest`.\n",
+    appendix=CV_AGENT_CATALOG,
+)
+# The CV agent of a gateway with a knowledge base: its planning facts are the knowledge base's planning
+# cards (in its context), knowledge_search and model_facts, in place of the catalog and model actions.
+CV_AGENT_KNOWLEDGE_ROLE = KhaiCvRole(
+    actions=CV_AGENT_ROLE.actions - {"catalog", "model"},
+    instructions=CV_AGENT,
+    rules=CV_AGENT_ROLE.rules,
+    appendix=CV_AGENT_KNOWLEDGE,
 )
 PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     actions=READ_ACTIONS
@@ -304,7 +321,17 @@ def khai_cv_instructions(role: KhaiCvRole) -> str:
     rules = TOOL_RULES + role.rules
     if role.instructions is None:
         return rules
-    return f"{rules}\n{agent_instructions(role.instructions)}"
+    appendix = f"\n\n{agent_instructions(role.appendix)}" if role.appendix else ""
+    return f"{rules}\n{agent_instructions(role.instructions)}{appendix}"
+
+
+ANSWER_INSTRUCTION = "answer"  # cv_agent.CvInstruction.ANSWER: a knowledge question, no plan
+
+
+def _proposed(run: Any) -> bool:
+    """Whether a CV agent run of this turn may have proposed a plan (every run but an ``answer``)."""
+    instruction = getattr(getattr(run, "task", None), "instruction", None)
+    return getattr(instruction, "value", instruction) != ANSWER_INSTRUCTION
 
 
 class KhaiCvActionHandler:
@@ -341,8 +368,17 @@ class KhaiCvActionHandler:
                 message="Use /model (deft vlm) to set KHAI_DEFT_MODEL and KHAI_DEFT_BASE_URL.",
                 details={"error": {"code": "deft_not_configured"}},
             )
+        if (context.handoff or {}).get("instruction") == ANSWER_INSTRUCTION and self._action in (
+            "task-draft",
+            PROPOSE_ACTION,
+        ):
+            return ToolFailure(
+                kind=ToolFailureKind.NOT_ALLOWED,
+                message="This run answers a question: it drafts and proposes no plan",
+                details={"error": {"code": "answer_proposes_nothing"}},
+            )
         if self._action == APPROVE_ACTION and any(
-            run.agent.name == CV_AGENT_NAME for run in context.agent_runs
+            run.agent.name == CV_AGENT_NAME and _proposed(run) for run in context.agent_runs
         ):
             return ToolFailure(
                 kind=ToolFailureKind.TOOL_ERROR,

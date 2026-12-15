@@ -1,0 +1,188 @@
+# Facts about the SigLIP2 and SigLIP2/PAS packs. Every entry names its source; update verified_at when a person
+# checks it again. A site can replace an entry (same id) or add entries in its own registry directory.
+schema_version: 1
+
+licences:
+- id: siglip2_licence
+  model: siglip2
+  licence_id: Apache-2.0
+  commercial_use: "yes"
+  derivatives: Fine-tuned weights are derivatives under Apache-2.0; keep the LICENSE and NOTICE files.
+  attribution: Keep the pack's LICENSE and NOTICE with delivered weights.
+  upstream: [SigLIP2 weights by Google, Apache-2.0]
+  source: {kind: repo, ref: khai/core/cv/config/models/siglip2/catalog.yaml}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: siglip2_pas_licence
+  model: siglip2-pas
+  licence_id: Apache-2.0
+  commercial_use: "yes"
+  derivatives: Fine-tuned weights are derivatives under Apache-2.0; keep the LICENSE and NOTICE files.
+  attribution: Keep the SigLIP2/PAS pack's LICENSE and NOTICE with delivered weights.
+  upstream: [SigLIP2 weights by Google, Apache-2.0]
+  source: {kind: repo, ref: khai/core/cv/config/models/siglip2_pas/catalog.yaml}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+
+deploy_support:
+- id: siglip2_pas_trt_fp32
+  model: siglip2-pas
+  runtime: trt
+  precision: fp32
+  platform: any GPU
+  supported: true
+  notes: ONNX export (opset 17 by default, at least 14) then a TensorRT engine; max batch 16 by default.
+  source: {kind: repo, ref: khai/core/cv/config/models/siglip2/deploy.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: siglip2_pas_trt_fp16
+  model: siglip2-pas
+  runtime: trt
+  precision: fp16
+  platform: any GPU
+  supported: true
+  notes: The engine's data_type is fp16; accuracy at fp16 is not measured here.
+  source: {kind: repo, ref: khai/core/cv/config/common/choices.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: siglip2_pas_trt_int8
+  model: siglip2-pas
+  runtime: trt
+  precision: int8
+  platform: any GPU
+  supported: false
+  notes: The TensorRT engine settings offer fp32 and fp16 only (TrtDataType); no INT8 calibration path exists.
+  source: {kind: repo, ref: khai/core/cv/config/common/choices.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+
+benchmarks:
+- id: siglip2_pas_lora_pas_v31
+  model: siglip2-pas
+  preset: lora
+  dataset: pas-v3.1, 350k round-1 mined rows
+  split: benchmark
+  metric: retrieval_map (scalar_plus_accessories)
+  value: 0.803
+  baseline: {label: full fine-tuning with augmentation (earlier run), value: 0.741}
+  conditions: >-
+    5 epochs, batch 64 with 8 accumulation steps, no image augmentation; TAO's paired_caption medium score was
+    0.770 against 0.707. The full fine-tuning run's positive mask predates tao-pytorch bbc6fbf.
+  source: {kind: repo, ref: khai/core/cv/config/models/siglip2_pas/presets/lora.yaml}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+
+alternatives:
+- id: siglip2_pas_alt_full_finetune
+  model: siglip2-pas
+  kind: preset
+  target: full_finetune
+  when: >-
+    The LoRA preset (default) misses the KPI and the GPU budget allows training both towers in full (10 epochs,
+    batch 16). In the one recorded comparison LoRA scored higher (0.803 against 0.741 benchmark mAP).
+  source: {kind: repo, ref: khai/core/cv/config/models/siglip2_pas/presets/full_finetune.yaml}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: siglip2_pas_alt_higher_resolution
+  model: siglip2-pas
+  kind: variant
+  target: siglip2-so400m-patch16-384
+  when: >-
+    Failures concern small attributes (accessories, shoes) at 256 px input; 384 or 512 px variants see more
+    detail at a higher memory and time cost per step. Not measured on PAS here.
+  source: {kind: repo, ref: khai/core/cv/config/models/siglip2_pas/catalog.yaml}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+
+hparam_findings:
+- id: siglip2_pas_no_augmentation
+  model: siglip2-pas
+  parameter: dataset.augmentation
+  effect: >-
+    Without image augmentation the first DEFT round raised proxy retrieval_map from 0.4984 to 0.6127, against
+    0.5534 with augmentation; the no-augmentation plan reached 0.6454 after 3 rounds.
+  conditions: >-
+    pas-v3.1-light, deterministic_v2 gap analysis and mining, Google base SigLIP2 checkpoint, 3 epochs per
+    round; proxy (tuning) scores, no sealed benchmark.
+  source: {kind: experiment, ref: KHAI-487 DEFT runs on pas-v3.1-light (2026-11-24)}
+  verified_at: "2026-11-24"
+  verified_by: KHAI maintainers
+
+format_fields:
+- id: pas_caption
+  model: siglip2-pas
+  data_format: retrieval.identities
+  field: caption
+  type: string
+  required: true
+  description: >-
+    The text query describing the person. PAS training pairs each image (file_name) with its caption; a caption asked by several query rows of one dataset and query type is scored as one query.
+  source: {kind: repo, ref: khai/core/cv/config/models/siglip2_pas/dataset.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: pas_text_attr_values
+  model: siglip2-pas
+  data_format: retrieval.identities
+  field: text_attr_values
+  type: list of integers
+  required: false
+  description: >-
+    The attribute values the query asks for, one per attribute, ids from the dataset's vocabulary; a negative value is a wildcard. A query row with it is scored by PAS relevance (scalar_plus_accessories). Required by attribute-aware loss modes.
+  source: {kind: repo, ref: khai/op/tasks/embedding/retrieval/evaluation.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: pas_image_attr_values
+  model: siglip2-pas
+  data_format: retrieval.identities
+  field: image_attr_values
+  type: list of integers
+  required: false
+  description: >-
+    The image's attribute values, same width and vocabulary as text_attr_values; a negative value never matches a query's specified value. PAS relevance needs it on every gallery row.
+  source: {kind: repo, ref: khai/op/tasks/embedding/retrieval/evaluation.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: pas_text_accessory_ids
+  model: siglip2-pas
+  data_format: retrieval.identities
+  field: text_accessory_ids
+  type: list of integers
+  required: false
+  description: >-
+    The accessories the query requires: positive vocabulary ids, 0 is padding; an empty list matches every image. Required by accessory-aware loss modes.
+  source: {kind: repo, ref: khai/op/tasks/embedding/retrieval/evaluation.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: pas_image_accessory_ids
+  model: siglip2-pas
+  data_format: retrieval.identities
+  field: image_accessory_ids
+  type: list of integers
+  required: false
+  description: >-
+    The accessories in the image: positive vocabulary ids, 0 is padding. A query matches when its accessories are a subset of the image's.
+  source: {kind: repo, ref: khai/op/tasks/embedding/retrieval/evaluation.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: pas_dataset
+  model: siglip2-pas
+  data_format: retrieval.identities
+  field: dataset
+  type: string
+  required: false
+  description: >-
+    The row's source dataset. When every row names one and the gallery carries PAS metadata, each query is ranked only against its own dataset's gallery, as TAO's PAS evaluation does.
+  source: {kind: repo, ref: khai/op/tasks/embedding/retrieval/evaluation.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers
+- id: pas_query_type
+  model: siglip2-pas
+  data_format: retrieval.identities
+  field: query_type
+  type: string
+  required: false
+  description: >-
+    The kind of query (e.g. a caption style); duplicate captions are grouped per dataset and query type, and training can balance query types.
+  source: {kind: repo, ref: khai/op/tasks/embedding/retrieval/evaluation.py}
+  verified_at: "2026-12-09"
+  verified_by: KHAI maintainers

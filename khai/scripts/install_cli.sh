@@ -8,6 +8,8 @@
 #   scripts/install_cli.sh          # with uv when it is installed, otherwise with Python and pip
 #   scripts/install_cli.sh --pip    # with Python and pip, even when uv is installed
 #   scripts/install_cli.sh --venv-only    # install the runtime, skip the command in ~/.local/bin
+#   scripts/install_cli.sh --with-rag     # also the CPU knowledge base (`rag-local`: sentence-transformers and
+#                                         # CPU-only torch), which a gateway running on the host needs
 #
 # Both install the `apps` extra, the CLI's and gateway's own dependency set.
 # - uv installs the versions locked in uv.lock. --inexact keeps packages that are not in the lock
@@ -28,9 +30,13 @@ VENV_DIR="$ROOT_DIR/.venv"
 # Marks a `khai` command written by this script, which may replace it when run again.
 COMMAND_MARKER="# Written by khai/scripts/install_cli.sh, which replaces it when run again."
 
+WITH_RAG=false
+
 install_with_uv() {
+  local -a extras=(--extra apps)
+  [ "$WITH_RAG" = false ] || extras+=(--extra rag-local)
   info "Installing the khai CLI into $VENV_DIR with uv (the versions locked in uv.lock)..."
-  (cd "$ROOT_DIR" && uv sync --locked --inexact --extra apps)
+  (cd "$ROOT_DIR" && uv sync --locked --inexact "${extras[@]}")
 }
 
 # require_python PYTHON: fail unless PYTHON is Python 3.10 or later (pyproject.toml's requires-python).
@@ -62,7 +68,13 @@ install_with_pip() {
         "or remove $VENV_DIR and run this script again"
   fi
   info "Installing the khai CLI into $VENV_DIR with pip..."
-  (cd "$ROOT_DIR" && "$venv_python" -m pip install --disable-pip-version-check -e '.[apps]')
+  if [ "$WITH_RAG" = true ]; then
+    # pip ignores uv's pytorch-cpu source: take torch from the CPU-only index first, or pip pulls the CUDA build.
+    "$venv_python" -m pip install --disable-pip-version-check torch --index-url https://download.pytorch.org/whl/cpu
+    (cd "$ROOT_DIR" && "$venv_python" -m pip install --disable-pip-version-check -e '.[apps,rag-local]')
+  else
+    (cd "$ROOT_DIR" && "$venv_python" -m pip install --disable-pip-version-check -e '.[apps]')
+  fi
   warn "pip does not follow uv.lock (which CI tests): it resolves pyproject.toml's version ranges," \
     "so the versions can differ from the locked ones"
 }
@@ -100,21 +112,24 @@ EOF
 }
 
 main() {
-  case "$*" in
-    "" | --venv-only)
-      if command -v uv >/dev/null 2>&1; then
-        install_with_uv
-      else
-        info "uv is not installed; installing with Python and pip."
-        install_with_pip
-      fi
-      ;;
-    --pip) install_with_pip ;;
-    *) fail "usage: scripts/install_cli.sh [--pip|--venv-only]" ;;
-  esac
+  local mode=auto venv_only=false argument
+  for argument in "$@"; do
+    case "$argument" in
+      --pip) mode=pip ;;
+      --venv-only) venv_only=true ;;
+      --with-rag) WITH_RAG=true ;;
+      *) fail "usage: scripts/install_cli.sh [--pip] [--venv-only] [--with-rag]" ;;
+    esac
+  done
+  if [ "$mode" = auto ] && command -v uv >/dev/null 2>&1; then
+    install_with_uv
+  else
+    [ "$mode" = pip ] || info "uv is not installed; installing with Python and pip."
+    install_with_pip
+  fi
   [ -x "$VENV_DIR/bin/khai" ] || fail "the install did not create $VENV_DIR/bin/khai"
   info "Installed: $VENV_DIR/bin/khai"
-  if [ "${1:-}" != --venv-only ]; then
+  if [ "$venv_only" = false ]; then
     install_command
   fi
 }
