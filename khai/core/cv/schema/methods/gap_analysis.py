@@ -42,6 +42,7 @@ class AstraAttribute(Document):
     base_url: Text  # OpenAI Responses API endpoint
     api_key_env: Text  # name of the environment variable holding the API key (the key itself never enters a Job)
     max_output_tokens: Positive
+    advice_max_output_tokens: Positive  # the router's answer for every open cause at once: far more than one verdict
     timeout_s: PositiveFloat  # per VLM request
     image_side: Positive  # longest image side sent to the VLM (pixels)
 
