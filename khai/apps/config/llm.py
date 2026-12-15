@@ -168,6 +168,7 @@ class LLMSettings:
                 raise ValidationError("invalid_llm_setting", "compaction must be typed settings")
             if (
                 self.max_output_tokens is not None
+                and self.compaction.max_output_tokens is not None
                 and self.compaction.max_output_tokens > self.max_output_tokens
             ):
                 raise ValidationError(

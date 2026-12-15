@@ -177,20 +177,21 @@ def test_explicit_reserve_is_preserved_and_checked_against_discovered_limits():
     assert resolved.context_reserve_tokens == 0
 
 
-def test_discovered_output_limit_validates_compaction_summary_cap():
-    configured = settings(compaction=CompactionSettings())
+def test_discovered_output_limit_validates_configured_compaction_summary_cap():
+    configured = settings(compaction=CompactionSettings(max_output_tokens=1024))
     result = DiscoveredModelLimits(max_context_tokens=16000, max_output_tokens=512)
     with patch(DISCOVER, new_callable=AsyncMock, return_value=result), pytest.raises(ValidationError) as caught:
         asyncio.run(resolve_llm_settings(configured))
     assert caught.value.code == "invalid_compaction_setting"
 
 
-def test_discovered_output_limit_accepts_equal_default_summary_cap():
+@pytest.mark.parametrize("reported, expected", [(512, 512), (16384, 4096)])
+def test_discovered_output_limit_bounds_the_default_summary_cap(reported, expected):
     configured = settings(compaction=CompactionSettings())
-    result = DiscoveredModelLimits(max_context_tokens=16000, max_output_tokens=1024)
+    result = DiscoveredModelLimits(max_context_tokens=64000, max_output_tokens=reported)
     with patch(DISCOVER, new_callable=AsyncMock, return_value=result):
         resolved = asyncio.run(resolve_llm_settings(configured))
-    assert resolved.max_output_tokens == resolved.compaction.max_output_tokens == 1024
+    assert resolved.compaction.policy(resolved.max_output_tokens).max_output_tokens == expected
 
 
 @pytest.mark.parametrize("failure", FAILURES)

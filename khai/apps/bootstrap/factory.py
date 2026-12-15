@@ -557,7 +557,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     counter = None
     policy = None
     if llm.compaction is not None:
-        policy = llm.compaction.policy()
+        policy = llm.compaction.policy(llm.max_output_tokens)
         counter = EstimatedTokenCounter()
     retries = RetryPolicy(max_retries=llm.max_retries)
     builder = ContextBuilder(
