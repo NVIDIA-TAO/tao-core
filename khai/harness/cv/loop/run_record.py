@@ -113,10 +113,11 @@ VOCABULARY = {
     "the generator can make) when they hold more than half of the open failures and a generator is set "
     "(/model sdg); otherwise it searches the data pool for every failed search. Its share is those groups' "
     "part of the open failures",
-    "added": "the rows a round added to training: the pool rows it mined plus the synthetic images it "
-    "generated",
-    "training_set": "the rows a round's training read, as its train Job counts them: every pool row mined "
-    "and every synthetic image generated so far; training_synthetic is how many of them are synthetic",
+    "added": "the samples (rows) a round added to training: the pool rows it mined plus the synthetic rows "
+    "it generated (pas-sdg writes three captioned rows for each image it accepts)",
+    "training_set": "the samples (rows) a round's training read, as its train Job counts them: every pool "
+    "row mined and every synthetic row generated so far; training_synthetic is how many of them are "
+    "synthetic",
     "scores": "every metric the tuning-set evaluation reported after the round's training (scores_before: "
     "the checkpoint the round started from). For PAS retrieval, retrieval_map is the mean average precision "
     "(mAP), recall_at_1 the rank-1 and recall_at_5 the rank-5 accuracy: the share of searches with a "
@@ -361,9 +362,9 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The DEFT rounds as the final report tabulates them, from the record's ``iterations``: before each
     attempt's first round a ``start`` row (``t<n>.start`` when the plan had several attempts) with the
     tuning-set ``scores`` of the checkpoint it started from; then for each round its router ``choice``
-    (mine or generate; None without a router), the pool rows it ``mined``, the synthetic images it
+    (mine or generate; None without a router), the pool rows it ``mined``, the synthetic rows it
     ``generated``, the rows it ``added`` to training, the ``training_set`` its training read (every pool
-    row mined and synthetic image generated so far) and how many of those are ``synthetic``, its
+    row mined and synthetic row generated so far) and how many of those are ``synthetic``, its
     tuning-set ``scores`` after training and whether it was ``kept``. Empty for a plan that ran no round."""
     table: list[dict[str, Any]] = []
     attempt = None
@@ -490,8 +491,8 @@ def render(record: Mapping[str, Any]) -> str:
             "",
             "## Data and scores by round",
             "",
-            "The rows each round added to training (pool rows mined, synthetic images generated), the "
-            "training set it trained on and its tuning-set scores after training; a start row scores the "
+            "The samples (rows) each round added to training (pool rows mined, synthetic rows generated), "
+            "the training set it trained on and its tuning-set scores after training; a start row scores the "
             "checkpoint the rounds started from.",
             "",
             "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | "

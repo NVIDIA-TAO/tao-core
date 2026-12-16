@@ -25,7 +25,7 @@ A JSON object `{"task": "observe.plan", "request": {...}}`:
     is +10%) and `target_met`.
   - `results`: `record_state` (`final` or still `running`), `stop_case` and `stop_rule`,
     `round_count` and each round (`tuning` score before and after, the change, the pool samples
-    `mined`, the synthetic images `generated`, the `added` total, the `training_set` size, the
+    `mined`, the synthetic samples `generated`, the `added` total, the `training_set` size, the
     tuning-set `scores` after training, `kept`), `root_causes` (the failure groups the gap analyses found, each with its `status`),
     `gpu_hours_used`, `wall_hours`, `mined` (what a mining-only plan mined), `outcome` (for a plan
     that runs one workflow: what its evaluation scored, its gap analysis summary and its mining) and
