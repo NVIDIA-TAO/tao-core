@@ -338,19 +338,21 @@ def service_session(
     vlm_check: Callable[[str, str], None] | None = None,
     vlm_endpoint: Mapping[str, str] | None = None,
     credentials: Mapping[str, str] | None = None,
+    sdg_endpoint: Mapping[str, Any] | None = None,
 ) -> Iterator[CvService]:
     """``owner``'s service over the configured store and backends, under an exclusive file lock
     (``compute`` and ``model_store``: the composition root's injected providers; ``llm_endpoint`` and
     ``vlm_endpoint``: the gateway's LLM endpoint and its gap analysis' VLM endpoint,
     ``ENDPOINT_PARAMS``; ``credentials``: the API keys their gear Jobs get, ``GearSite.credentials``;
     ``log_dir``: the gateway's log folder, which a diagnosis searches; ``vlm_check``: the check of a
-    VLM model a request chooses, which a draft runs)."""
+    VLM model a request chooses, which a draft runs; ``sdg_endpoint``: its synthetic-data services,
+    ``CvContext.sdg_endpoint``)."""
     config.db.parent.mkdir(parents=True, exist_ok=True)
     with open(f"{config.db}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         store = LoopStore(config.db)
         try:
-            context = load_site(config.site, llm_endpoint, vlm_endpoint)
+            context = load_site(config.site, llm_endpoint, vlm_endpoint, sdg_endpoint)
             execution, model_gear, segments = _backends(
                 config, context, compute, model_store, telemetry, credentials
             )
@@ -386,7 +388,10 @@ def service_session(
 
 
 def load_site(
-    path: Path, llm_endpoint: Mapping[str, str] | None = None, vlm_endpoint: Mapping[str, str] | None = None
+    path: Path,
+    llm_endpoint: Mapping[str, str] | None = None,
+    vlm_endpoint: Mapping[str, str] | None = None,
+    sdg_endpoint: Mapping[str, Any] | None = None,
 ) -> CvContext:
     """The site a khai.op config names: the model catalog's bindings (``catalog_bindings``: one per
     built-in model), khai's CV defaults over ``vlm_endpoint``'s, else ``llm_endpoint``'s
@@ -422,6 +427,7 @@ def load_site(
         stores=stores,
         llm_endpoint=dict(llm_endpoint) if llm_endpoint is not None else None,
         vlm_endpoint=dict(vlm_endpoint) if vlm_endpoint is not None else None,
+        sdg_endpoint=dict(sdg_endpoint) if sdg_endpoint is not None else None,
     )
 
 

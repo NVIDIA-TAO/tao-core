@@ -14,7 +14,7 @@ A step's inputs name values only through references, never host paths:
 - ``@<step>``: an earlier step of the segment (a runner link);
 - ``@<segment>.<step>``: a step of an earlier segment (its saved result, fixed when the segment compiles);
 - ``@start``: the plan's start checkpoint; ``@best``: the kept checkpoint and ``@best.eval`` its
-  evaluation; ``@trained``: every sample trained on so far;
+  evaluation; ``@trained``: every sample trained on so far; ``@generated``: every synthetic set made so far;
 - ``role:<name>``: a staged data role. ``role:benchmark`` is refused: the sealed benchmark is scored
   only after the freeze.
 
@@ -23,7 +23,12 @@ checkpoint is the train result's ``checkpoint``. A train step's ``selection`` li
 accumulate steps (``<train>-selection``), so the train Job gets one selection of every row it trains on.
 A mine step compiles to the failure router (``<mine>-route``), which sends every failure group of the gap
 report to mining as the old route step did, then the mine Job, which searches the pool from the routed
-groups' queries only.
+groups' queries only. A generate step on the same report shares that router, which then makes the round's
+one choice from the gap analysis' root-cause ledger (the failure router's ``round_choice``): it generates
+for the causes the ledger advised generating that the generator can make when they hold most of the open
+failures and a generator is configured, else it mines every failure. The
+step not chosen gets no failure and returns an empty result. A train step's ``generated`` list gives it
+the synthetic sets beside its selection.
 """
 
 import math
@@ -35,6 +40,7 @@ from typing import Any
 from khai.core.cv.vocab import (
     COMPONENT_VERSION,
     ComponentId,
+    Method,
     Module,
     Operation,
     Role,
@@ -52,9 +58,10 @@ SEGMENT_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 STEP_ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 MAX_STEPS = 32
 
-OPS = ("evaluate", "analyze", "mine", "train")  # the op steps built so far
+OPS = ("evaluate", "analyze", "mine", "generate", "train")  # the op steps built so far
 BUILTINS = ("keep_best",)  # the builtin steps built so far
-OP_MODULES = {"analyze": Module.GAP_ANALYSIS, "mine": Module.MINING}  # the method module each op runs
+# the method module each op runs
+OP_MODULES = {"analyze": Module.GAP_ANALYSIS, "mine": Module.MINING, "generate": Module.SYNTHETIC}
 PLANNED_BUILTINS = ("freeze", "benchmark_score")  # in the design, not built yet
 # The inputs each step kind takes: input -> {source kind -> the path of the value in the source's
 # result}. ``start``, ``best``, ``best.eval`` and ``trained`` are the plan's own references.
@@ -76,10 +83,12 @@ INPUTS = {
         "checkpoint": {"train": ["checkpoint"], "keep_best": ["checkpoint"], "start": [], "best": []},
         "exclude": {"trained": ["sample_ids"]},
     },
+    "generate": {"report": {"analyze": []}},  # the whole analysis: the router reads it and its ledger
     "train": {
         "checkpoint": {"train": ["checkpoint"], "keep_best": ["checkpoint"], "start": [], "best": []},
         "selection": {"mine": [], "trained": []},
         "training": {"role": []},  # a training set the user gave, instead of a selection
+        "generated": {"generate": [], "generated": []},  # synthetic sets, trained on beside the selection
         "validation": {"role": []},
     },
     "keep_best": {"candidate": {"evaluate": []}},
@@ -88,6 +97,7 @@ REQUIRED = {
     "evaluate": ("checkpoint", "dataset"),
     "analyze": ("evaluation",),
     "mine": ("report", "pool"),
+    "generate": ("report",),
     "train": ("checkpoint",),  # and one of selection or training
     "keep_best": ("candidate",),
 }
@@ -98,7 +108,7 @@ ROLES = {
     ("train", "validation"): Role.PROXY,
 }
 TRAIN_PARAMS = ("epochs", "hyperparameters")
-PLAN_REFERENCES = ("start", "best", "best.eval", "trained")
+PLAN_REFERENCES = ("start", "best", "best.eval", "trained", "generated")
 
 
 class SegmentError(ValueError):
@@ -118,7 +128,10 @@ class Envelope:
     and ``kpi`` the resolved KPI. ``mining`` is the site's mine configuration, which a mine step's params
     override. ``ops`` are the op and builtin kinds the plan allows, ``rounds`` its round limit, and
     ``disjoint`` whether its roles passed ``check_disjoint`` (mine and train need it). ``epochs``: whether
-    the model's trainer takes an epoch count.
+    the model's trainer takes an epoch count. ``methods``: the plan's method name by module.
+    ``pool_rows``: the mining pool's row count (None when staging did not record it), from which an
+    analysis learns the share of the pool trained on. ``generator``: whether the plan's synthetic method
+    has its endpoints (``/model sdg``), and ``sdg_groups`` the failure groups it can make.
     """
 
     model: str
@@ -132,6 +145,10 @@ class Envelope:
     rounds: int = 1
     disjoint: bool = False
     epochs: bool = True
+    methods: Mapping[str, str] = field(default_factory=dict)
+    pool_rows: int | None = None
+    generator: bool = False
+    sdg_groups: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -179,6 +196,7 @@ def best(envelope: Envelope, history: Sequence[Done]) -> dict[str, Any] | None:
 ROUND_STEPS = {
     "analyze": "gap",
     "mine": "select",
+    "generate": "generate",
     "train": "train",
     "evaluate": "evaluate",
     "keep_best": "best",
@@ -188,8 +206,9 @@ ROUND_STEPS = {
 def round_results(envelope: Envelope, history: Sequence[Done]) -> tuple[dict[str, Any], list[str]]:
     """The plan's rounds as ``runner.report.iteration_records`` reads a fixed DEFT workflow's results, and
     the names of their segments in order: every segment whose train step completed is round ``N`` (1, 2…
-    in order), its last step of each kind under ``i<N>_<kind>`` (``ROUND_STEPS``) and what its train step
-    trained on under ``i<N>_train_accumulate``. ``baseline`` is the evaluation kept before round 1; a
+    in order), its last step of each kind under ``i<N>_<kind>`` (``ROUND_STEPS``), what its train step
+    trained on under ``i<N>_train_accumulate`` and its router's choice of mining or generating under
+    ``i<N>_route``. ``baseline`` is the evaluation kept before round 1; a
     round without keep_best keeps that of before it (``i<N>_best``), which the next round starts from.
     """
     results: dict[str, Any] = {}
@@ -210,6 +229,9 @@ def round_results(envelope: Envelope, history: Sequence[Done]) -> tuple[dict[str
             results[f"i{number}_{kind}"] = done.results[step["id"]]
             if kind == "train":
                 results[f"i{number}_train_accumulate"] = done.results.get(f"{step['id']}-selection") or {}
+        for key, result in done.results.items():  # the router's choice between mining and generating
+            if key.endswith("-route") and isinstance(result, Mapping) and result.get("choice"):
+                results[f"i{number}_route"] = result
         results.setdefault(f"i{number}_best", {"evaluation": before})
     return results, names
 
@@ -244,6 +266,32 @@ def trained(history: Sequence[Done]) -> dict[str, Any] | None:
     return selection
 
 
+def generated(history: Sequence[Done]) -> list[dict[str, Any]]:
+    """Every synthetic set the plan made so far: each completed generate step's result that made rows."""
+    sets = []
+    for done in history:
+        for step in done.segment["steps"]:
+            result = done.results.get(step["id"])
+            if step.get("op") == "generate" and isinstance(result, Mapping) and result.get("count"):
+                sets.append(result)
+    return sets
+
+
+def previous_ledger(history: Sequence[Done]) -> dict[str, Any] | None:
+    """The root-cause ledger the plan's last completed round analysis wrote (its result's
+    ``provenance.ledger``), or None. Only a DEFT round's (a segment with a ``round``) counts: another
+    segment's analysis starts its own ledger, which no round continues."""
+    ledger = None
+    for done in history:
+        if type(done.segment.get("round")) is not int:
+            continue
+        for step in done.segment["steps"]:
+            result = done.results.get(step["id"])
+            if step.get("op") == "analyze" and isinstance(result, Mapping):
+                ledger = (result.get("provenance") or {}).get("ledger", ledger)
+    return ledger
+
+
 def check(segment: Any, envelope: Envelope, history: Sequence[Done] = ()) -> list[str]:
     """Every problem with ``segment`` (an empty list when it compiles)."""
     try:
@@ -266,6 +314,7 @@ class _Compiler:
         self.problems: list[str] = []
         self.kinds: dict[str, str] = {}  # the segment's steps so far: id -> kind
         self.analyzed: dict[str, Any] = {}  # each analyze step's evaluation reference, by step id
+        self.routes: dict[str, dict[str, Any]] = {}  # the router of each report reference, shared
         self.steps: list[dict[str, Any]] = []
         self.methods: dict[str, Any] = {}
 
@@ -368,8 +417,8 @@ class _Compiler:
         if kind not in self.envelope.ops:
             self.problems.append(f"{key}: the approved plan does not allow {kind}")
             return None
-        if step.get("method") is not None and kind not in ("analyze", "mine"):
-            self.problems.append(f"{key}: only analyze and mine steps take a method")
+        if step.get("method") is not None and kind not in ("analyze", "mine", "generate"):
+            self.problems.append(f"{key}: only analyze, mine and generate steps take a method")
         return kind
 
     # --- references
@@ -434,6 +483,8 @@ class _Compiler:
                 self.problems.append(f"{key}.{name}: nothing has been trained yet, so @trained is empty")
                 return None
             return value_at(selection, sources[target])
+        if target == "generated":
+            return [value_at(item, sources[target]) for item in generated(self.history)]
         kept = best(self.envelope, self.history)
         if kept is None:
             self.problems.append(
@@ -469,7 +520,7 @@ class _Compiler:
         for name, reference in given.items():
             if name not in INPUTS[kind]:
                 continue
-            if kind == "train" and name == "selection":
+            if kind == "train" and name in ("selection", "generated"):
                 items = reference if isinstance(reference, list) else [reference]
                 values[name] = [self._value(key, kind, name, item) for item in items]
             else:
@@ -513,8 +564,32 @@ class _Compiler:
         request = values.get("evaluation")
         if request is not None and not isinstance(request, Mapping):
             self.problems.append(f"{key}.evaluation: the evaluation has no analysis request")
+        method = step.get("method") or self.envelope.methods.get(Module.GAP_ANALYSIS.value)
+        history = self._router_history() if method == Method.ASTRA_ATTRIBUTE else {}
+        if isinstance(request, Mapping) and not is_link(request) and history:
+            request = {**request, "options": {**(request.get("options") or {}), **history}}
         self.analyzed[key] = given.get("evaluation")
         return _graph_step(key, self.envelope.analyzer, request)
+
+    def _router_history(self) -> dict[str, Any]:
+        """What the gap analysis' router needs of the rounds before (its ``options``) in a DEFT round (a
+        segment with a ``round``): the round, the share of the mining pool trained on so far (``pool_used``,
+        when the pool's size is known) and the ledger the last round's analysis wrote
+        (``previous_ledger``). A segment without a round (a baseline, a check) gets none, so its analysis
+        never continues or replaces the rounds' ledger. An analysis of a ``@<step>`` evaluation of the same
+        segment gets none either: its request is only a link."""
+        number = self.segment.get("round")
+        if type(number) is not int:
+            return {}
+        options: dict[str, Any] = {"round": number}
+        if self.envelope.pool_rows:
+            selection = trained(self.history)
+            used = len(selection["sample_ids"]) if selection else 0
+            options["pool_used"] = min(1.0, used / self.envelope.pool_rows)
+        ledger = previous_ledger(self.history)
+        if ledger is not None:
+            options["previous_ledger"] = dict(ledger)
+        return options
 
     def _mine(self, key, step, given, params):
         """Mining pool rows near the analyzed failures (``mine.<model>``)."""
@@ -533,8 +608,11 @@ class _Compiler:
         miner = operation_component(Operation.MINE, self.envelope.model)
         configuration = {**self.envelope.mining, **(params if step.get("method") is None else {})}
         analysis = values.get("report")
-        route = f"{key}-route"
-        self.steps.append(self._route(route, miner, configuration, analysis))
+        router = self._router(key, given.get("report"), analysis)
+        mining = {"component_id": miner, "version": COMPONENT_VERSION, "configuration": dict(configuration)}
+        router["input"]["rules"] = {kind: dict(mining) for kind in self.envelope.failure_kinds}
+        router["input"]["paths"][Operation.MINE.value] = dict(mining)
+        route = router["id"]
         request = {
             "schema_version": SCHEMA_VERSION,
             "checkpoint": checkpoint,
@@ -553,24 +631,62 @@ class _Compiler:
             request["embeddings"] = embeddings
         return _graph_step(key, miner, request)
 
-    def _route(self, key: str, miner: str, configuration: Mapping[str, Any], analysis: Any) -> dict[str, Any]:
-        """The failure router before a mine step, as the old route step: every failure kind the model's
-        gap analyzer reports goes to mining, so mining searches from the routed failure groups' queries.
-        It stops the segment when the report has no failure (nothing to fix) or one no rule routes."""
-        mining = {"component_id": miner, "version": COMPONENT_VERSION, "configuration": dict(configuration)}
+    def _router(self, key: str, report: Any, analysis: Any) -> dict[str, Any]:
+        """The failure router of a report (``report``: the step's reference to it), added before the first
+        mine or generate step that reads it (``<key>-route``) and shared by the others: as the old route
+        step, every failure kind the model's gap analyzer reports goes to mining, so mining searches from
+        the routed failure groups' queries; a generate step adds its path and the ledger's advice. It
+        stops the segment when the report has no failure (nothing to fix) or one no rule routes."""
+        if isinstance(report, str) and report in self.routes:
+            return self.routes[report]
+        miner = operation_component(Operation.MINE, self.envelope.model)
+        mining = {
+            "component_id": miner,
+            "version": COMPONENT_VERSION,
+            "configuration": dict(self.envelope.mining),
+        }
         request = {
             "report": analysis,
             "rules": {kind: dict(mining) for kind in self.envelope.failure_kinds},
             "paths": {Operation.MINE.value: dict(mining)},
             "ask": False,
         }
-        return {
-            **_graph_step(key, ComponentId.FAILURE_ROUTER.value, request),
+        router = {
+            **_graph_step(f"{key}-route", ComponentId.FAILURE_ROUTER.value, request),
             "stop_if": [
                 stop_when(["status"], RoutingStatus.NO_ACTION, StopCause.NO_PROXY_FAILURES),
                 stop_when(["status"], RoutingStatus.NEEDS_REVIEW, StopCause.ROUTING_REQUIRES_REVIEW),
             ],
         }
+        self.steps.append(router)
+        if isinstance(report, str):
+            self.routes[report] = router
+        return router
+
+    def _generate(self, key, step, given, params):
+        """Synthetic training rows for the failure groups the round routes to generation (the generator
+        Job, running the plan's synthetic method): the report's router (shared with a mine step on the
+        same report) chooses mine or generate from the gap analysis' root-cause ledger; in a round that
+        mines, the generator gets no failure and returns an empty result without a Job."""
+        values = self._inputs(key, "generate", given)
+        self._method(key, Module.SYNTHETIC, step, {} if step.get("method") is None else params)
+        if params and step.get("method") is None:
+            self.problems.append(f"{key}: params need the method they belong to")
+        router = self._router(key, given.get("report"), values.get("report"))
+        if self.envelope.generator:
+            generator = {
+                "component_id": ComponentId.GENERATOR.value,
+                "version": COMPONENT_VERSION,
+                "configuration": {},
+            }
+            router["input"]["paths"][Operation.GENERATE.value] = generator
+        router["input"]["advice"] = {"groups": list(self.envelope.sdg_groups)}
+        request = {
+            "schema_version": SCHEMA_VERSION,
+            "routing": output_of(router["id"]),
+            "namespace": self.segment.get("segment"),
+        }
+        return _graph_step(key, ComponentId.GENERATOR.value, request)
 
     def _embeddings(self, given: Mapping[str, Any]) -> Any:
         """The proxy embeddings of the evaluation the mine step's report analyzed, when mining searches
@@ -612,11 +728,15 @@ class _Compiler:
             if "training" in given
             else {"pool": self._staged(key, Role.MINING_POOL), "selection": previous}
         )
+        sets = []
+        for item in values.get("generated") or []:
+            sets.extend(item if isinstance(item, list) else [item])
         request = {
             "schema_version": SCHEMA_VERSION,
             "checkpoint": values.get("checkpoint"),
             "validation": validation,
             **data,
+            **({"generated": sets} if sets else {}),
             **({"epochs": epochs} if epochs is not None else {}),
             **({"hyperparameters": dict(params["hyperparameters"])} if "hyperparameters" in params else {}),
         }
@@ -676,7 +796,7 @@ def _kinds(sources: Mapping[str, Any]) -> str:
     for source in sources:
         if source == "role":
             names.append("a role")
-        elif source in ("start", "best", "best.eval", "trained"):
+        elif source in PLAN_REFERENCES:
             names.append(f"@{source}")
         else:
             names.append(f"a {source} step")
@@ -706,6 +826,10 @@ def summary(segment: Mapping[str, Any], run: Mapping[str, Any], results: Mapping
         kind = step.get("op") or step.get("builtin")
         state = states.get(key, {})
         lines.append(f"{key:<8} {kind:<10} {_fact(kind, state, results.get(key))}  {name}.{key}")
+    for key, result in results.items():
+        choice = result.get("choice") if isinstance(result, Mapping) else None
+        if key.endswith("-route") and choice:
+            lines.append(f"{key}: the round {_ACTIONS[choice['action']]}: {choice['reason']}  {name}.{key}")
     if status not in (RunState.SUCCEEDED, RunState.STOPPED, RunState.CANCELLED) and run.get("reason"):
         lines.append(f"reason: {mask_secrets(str(run['reason']))[:500]}")
     if status == RunState.STOPPED and run.get("reason"):
@@ -734,14 +858,26 @@ def _fact(kind: str, state: Mapping[str, Any], result: Any) -> str:
         groups = f"{len(failures)} failure groups in {result.get('sample_count')} samples"
         return f"{groups} ({top}), {minutes:.1f} min"
     if kind == "mine":
-        seeds = len((result.get("provenance") or {}).get("query_sample_ids") or [])
+        provenance = result.get("provenance") or {}
+        if not result.get("count") and provenance.get("reason"):
+            return f"nothing mined: {provenance['reason']}, {minutes:.1f} min"
+        seeds = len(provenance.get("query_sample_ids") or [])
         return f"{result.get('count')} rows mined from {seeds} failed queries, {minutes:.1f} min"
+    if kind == "generate":
+        provenance = result.get("provenance") or {}
+        if not result.get("count"):
+            return f"nothing generated: {provenance.get('reason', 'the round mines')}, {minutes:.1f} min"
+        causes = ", ".join(provenance.get("causes") or []) or "the routed causes"
+        return f"{result['count']} synthetic rows for {causes}, {minutes:.1f} min"
     if kind == "train":
         return f"trained on {len(result.get('trained_sample_ids', []))} samples, {minutes:.1f} min"
     if kind == "keep_best":
         kept = "kept the candidate" if result.get("accepted") else "kept the previous checkpoint"
         return f"{kept}: {_metrics(result.get('evaluation', {}).get('metrics', {}))}"
     return "done"
+
+
+_ACTIONS = {"mine": "mines", "generate": "generates"}
 
 
 def _metrics(metrics: Mapping[str, Any]) -> str:

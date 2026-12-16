@@ -4,10 +4,15 @@
   "steps": [
     {"id": "gap", "op": "analyze", "in": {"evaluation": "@best.eval"}},
     {"id": "mine", "op": "mine", "in": {"report": "@gap", "pool": "role:mining_pool"}},
+    {"id": "generate", "op": "generate", "in": {"report": "@gap"}},
     {
       "id": "train",
       "op": "train",
-      "in": {"checkpoint": "@start", "selection": ["@trained", "@mine"]},
+      "in": {
+        "checkpoint": "@start",
+        "selection": ["@trained", "@mine"],
+        "generated": ["@generated", "@generate"]
+      },
       "params": {"epochs": 3}
     },
     {"id": "eval", "op": "evaluate", "in": {"checkpoint": "@train", "dataset": "role:proxy"}},

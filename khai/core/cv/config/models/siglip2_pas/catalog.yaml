@@ -28,9 +28,11 @@ requirements:
   - PIL
   - sentencepiece
 supports_epochs: true
-# The model's own methods (a plan's request can still choose others): Astra reads PAS attributes.
+# The model's own methods (a plan's request can still choose others): Astra reads PAS attributes, and a
+# round that generates makes PAS pedestrians with pas-sdg.
 methods:
   gap_analysis: astra_attribute
+  synthetic: zimage_t2i_v2
 # What a plan proposal shows the user of the configuration (a request's model.config may change them).
 shown_config:
 - model.variant

@@ -33,7 +33,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from khai.core.cv.container import LOG_FILE, OUTPUTS_DIR, PROGRESS_FILE, RESULT_FILE, JobState
-from khai.core.cv.defaults import method_params
+from khai.core.cv.defaults import method_params, with_methods
 from khai.core.cv.runs import RUN_FILE, RUNS_DIR
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.packs import CheckpointSource
@@ -42,7 +42,14 @@ from khai.core.cv.validation import atomic_json, json_schema
 from khai.core.cv.vocab import ErrorCode, Method, Module, Role, RunState
 from khai.core.errors import NotFoundError
 from khai.harness.cv.errors import fail
-from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState, astra_endpoint, pin_vlm
+from khai.harness.cv.gear_session import (
+    GearSessions,
+    SessionCancel,
+    SessionState,
+    astra_endpoint,
+    pin_sdg,
+    pin_vlm,
+)
 from khai.harness.cv.recipes import location
 from khai.harness.cv.runner.cache import CONTAINERS, is_reference
 from khai.harness.cv.runner.engine import RunLimits
@@ -131,7 +138,8 @@ def plan_methods(
       only the params it gives (the run completes them over the site's CV defaults, ``with_methods``: e.g.
       the gateway's VLM for Astra);
     - the configuration (the Data Gear's ``config``), which points a gap analysis that reads the dataset's
-      PAS vocabulary at it (``gap_options.vocab_dir``).
+      PAS vocabulary at it (``gap_options.vocab_dir``); a synthetic method that writes PAS rows gets the
+      same folder (``vocab_dir``).
     """
     config = dict(gears["data_gear"].get("config") or {})
     own = binding.binding.spec.manifest.get("methods") or {}
@@ -143,6 +151,10 @@ def plan_methods(
     if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") in VOCABULARY_METHODS:
         vocab = {"vocab_dir": vocab_dir(gears["datasets"])}
         config = {**config, "gap_options": {**vocab, **config.get("gap_options", {})}}
+    synthetic = chosen.get(Module.SYNTHETIC.value)
+    if synthetic is not None and synthetic["name"] == Method.ZIMAGE_T2I_V2:
+        params = {"vocab_dir": vocab_dir(gears["datasets"]), **(synthetic.get("params") or {})}
+        chosen[Module.SYNTHETIC.value] = {**synthetic, "params": params}
     for module, spec in chosen.items():
         method_params(module, spec["name"], spec.get("params"))
     methods = {
@@ -171,6 +183,7 @@ class SegmentSessions(GearSessions):
     def job(self, request: Mapping[str, Any]) -> dict[str, Any]:
         job = {**request, "methods": {module: dict(spec) for module, spec in request["methods"].items()}}
         pin_vlm(self._site.context, job["methods"])
+        pin_sdg(self._site.context, job["methods"])
         return job
 
     def vlm_endpoint(self, job: Mapping[str, Any]) -> Mapping[str, str] | None:
@@ -196,6 +209,7 @@ class SegmentSessions(GearSessions):
             earlier = (methods[module].get("params") or {}) if same else {}
             methods[module] = {"name": choice["name"], "params": {**earlier, **choice["params"]}}
         pin_vlm(self._site.context, methods)
+        pin_sdg(self._site.context, methods)
         name = job["segment"]["segment"]
         return {
             "plan_id": job["plan_id"],
@@ -419,8 +433,17 @@ class SegmentSessions(GearSessions):
             return dict(json.loads(path.read_text())["datasets"])
         staging, datasets, snapshots, skipped = self.staged(job, bound, providers, control)
         self._check(job, staging, datasets, snapshots)
-        atomic_json(path, {"datasets": datasets, "skipped": skipped})
+        rows = {role: profile.get("sample_count") for role, profile in snapshots.items()}
+        atomic_json(path, {"datasets": datasets, "skipped": skipped, "rows": rows})
         return dict(datasets)
+
+    def _pool_rows(self, job: Mapping[str, Any]) -> int | None:
+        """The mining pool's row count staging recorded (None before staging, or for a plan staged
+        before it recorded counts)."""
+        path = self._sessions / STAGED_DIR / f"{job['plan_id']}.{job['revision']}.json"
+        saved = _read(path) if path.is_file() else None
+        count = ((saved or {}).get("rows") or {}).get(Role.MINING_POOL.value)
+        return count if type(count) is int and count > 0 else None
 
     def _check(
         self,
@@ -438,7 +461,10 @@ class SegmentSessions(GearSessions):
 
     def _envelope(self, job: Mapping[str, Any], bound: BoundRunner, roles: Mapping[str, Any]) -> Envelope:
         """What the plan lets the segment do (``segments.Envelope``), over its staged ``roles``: staging
-        checked them disjoint, so mine and train may run."""
+        checked them disjoint, so mine and train may run. A round can generate when the plan's synthetic
+        method has its generator and verifier (``pin_sdg``); it generates only the groups it can make."""
+        synthetic = with_methods(bound.runner.defaults, job["methods"])["methods"][Module.SYNTHETIC.value]
+        params = synthetic.get(synthetic["default"]) or {}
         return Envelope(
             model=bound.binding.model,
             analyzer=bound.binding.spec.analyzer,
@@ -451,6 +477,10 @@ class SegmentSessions(GearSessions):
             rounds=job["rounds"],
             disjoint=True,
             epochs=bound.binding.spec.supports_epochs,
+            methods={module: spec["name"] for module, spec in job["methods"].items()},
+            pool_rows=self._pool_rows(job),
+            generator=bool(params.get("generator") and params.get("verifier")),
+            sdg_groups=tuple(params.get("groups") or ()),
         )
 
     def _done(self, job: Mapping[str, Any], name: str, bound: BoundRunner) -> Done:

@@ -3,8 +3,9 @@
 """The DEFT loop's history, one record per iteration: root causes, the action taken, its effect.
 
 Built from a finished run's step results (``Runner.result``) by step id: ``baseline``, and per
-iteration ``N`` the steps ``i<N>_evaluate``, ``i<N>_gap``, ``i<N>_select``, ``i<N>_train_accumulate``,
-``i<N>_train``, ``i<N>_best`` and ``i<N>_check``. Numbers are copied, counted or averaged, never
+iteration ``N`` the steps ``i<N>_evaluate``, ``i<N>_gap``, ``i<N>_route`` (the round's choice of
+mining or generating), ``i<N>_select``, ``i<N>_generate``, ``i<N>_train_accumulate``, ``i<N>_train``,
+``i<N>_best`` and ``i<N>_check``. Numbers are copied, counted or averaged, never
 judged; the records are bounded (counts, the top confusions, a few example query ids per failure group).
 
 A failure group (a gap analysis failure with a ``slice``, e.g. Astra's ``top outer type=shirt``) carries
@@ -92,6 +93,11 @@ def _record(
             "similarity": ({"min": min(similarities), "max": max(similarities)} if similarities else None),
             "training_rows": step("train_accumulate").get("count"),
             "epochs": (step("train").get("provenance") or {}).get("epochs"),
+            "choice": (step("route").get("choice") or {}).get("action"),
+            "choice_share": (step("route").get("choice") or {}).get("share"),
+            "choice_reason": (step("route").get("choice") or {}).get("reason"),
+            "generated": step("generate").get("count"),
+            "generated_causes": (step("generate").get("provenance") or {}).get("causes"),
         },
         "effect": {
             "metric_before": dict(before.get("metrics", {})),

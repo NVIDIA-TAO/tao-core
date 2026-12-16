@@ -33,7 +33,8 @@ and its digest is the plan's `reason`.
 | `op: evaluate` | **`checkpoint`**: `@start`, `@best`, a train or keep_best step; **`dataset`**: `role:proxy` | none | `metrics` on the proxy set |
 | `op: analyze` | **`evaluation`**: an evaluate step, `@best.eval`, a keep_best step | with a `method` only | failure groups (`failures`, `sample_count`) |
 | `op: mine` | **`report`**: an analyze step; **`pool`**: `role:mining_pool`; `checkpoint` (default `@best`); `exclude`: `@trained` (the default) | the mining method's, or with a `method` | `count` rows mined |
-| `op: train` | **`checkpoint`**; **one of** `selection`: a mine step, `@trained`, or a list of them, **or** `training`: `role:training` (a training set the user gave); `validation`: `role:proxy` (the default) | `epochs`, `hyperparameters` | a trained `checkpoint` |
+| `op: generate` | **`report`**: an analyze step | with a `method` only | `count` synthetic rows made (0 when the round mines) |
+| `op: train` | **`checkpoint`**; **one of** `selection`: a mine step, `@trained`, or a list of them, **or** `training`: `role:training` (a training set the user gave); `generated`: a generate step, `@generated`, or a list of them; `validation`: `role:proxy` (the default) | `epochs`, `hyperparameters` | a trained `checkpoint` |
 | `builtin: keep_best` | **`candidate`**: an evaluate step | none | the kept checkpoint: the candidate only if it beats the kept one on the KPI |
 
 - A train step trains on one selection made of every item of its `selection` list.
@@ -42,8 +43,15 @@ and its digest is the plan's `reason`.
   routes every failure group of the report to mining first, as the DEFT recipe does, not every failed
   query. A report with no failure group stops the segment before mining (`stopped early:
   no_proxy_failures`): nothing on the proxy set is left to fix.
-- `method`: only analyze and mine steps take one, and it is that module's method for this segment
-  only (one method per module in a segment). Without it, the plan's methods apply.
+- A generate step makes synthetic training rows for the report's failure groups. A mine and a generate
+  step on the same report share one router, which makes the round's one choice: it generates when the
+  gap analysis advised generating for the groups that hold most of the open failures, the generator
+  can make them and the user registered its services (`/model sdg`); otherwise it mines. The step not
+  chosen runs and returns nothing (`count` 0). You never choose: write both steps and the router
+  decides.
+- A train step trains on its selection and on every synthetic set of its `generated` list.
+- `method`: only analyze, mine and generate steps take one, and it is that module's method for this
+  segment only (one method per module in a segment). Without it, the plan's methods apply.
 
 ## References
 
@@ -56,6 +64,7 @@ Inputs name values only through references, never paths:
 | `@start` | the plan's start checkpoint (the teacher's weights) |
 | `@best`, `@best.eval` | the kept checkpoint and its proxy evaluation: the last keep_best result, else the baseline (the first evaluation of `@start`) |
 | `@trained` | the selection the last train step trained on (every sample so far when each round trains on `["@trained", "@mine"]`) |
+| `@generated` | every synthetic set the plan made so far (empty before the first one) |
 | `role:<name>` | a data role of the plan: `role:proxy`, `role:mining_pool`, `role:training` |
 
 `role:benchmark` is always refused: the sealed benchmark is never used for tuning. `@best`,
@@ -101,7 +110,9 @@ runs its own steps, once each, then you `finish`:
 The first line says how the segment ended (`segment_ended`, `segment_failed`, `segment_cancelled`),
 how many steps succeeded and how long it ran. Each step then has one line: its kind, its key numbers
 or its error, and its evidence id (`round-2.eval`), which `step_result` and `step_logs` take. A mine
-line says how many failed queries it searched from. A segment a step stopped before its end has the
+line says how many failed queries it searched from, a generate line how many synthetic rows it made
+and for which causes. A line `<step>-route: the round mines|generates: <reason>` gives the router's
+choice with the share of the open failures it is based on. A segment a step stopped before its end has the
 line `stopped early: <reason>`. The last line of the plan's reason is the GPU hours the attempt has
 used of its allowance.
 

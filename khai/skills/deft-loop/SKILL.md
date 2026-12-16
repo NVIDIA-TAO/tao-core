@@ -2,16 +2,17 @@
 name: deft-loop
 description: >-
   Run a teacher's DEFT loop as workflow segments: the baseline, then one round per segment (gap
-  analysis, mining, training, evaluation, keep best), and when to stop the rounds. Load it when the
-  plan waits for an attempt's baseline or a segment ended.
+  analysis, mining or synthetic data generation, training, evaluation, keep best), and when to stop
+  the rounds. Load it when the plan waits for an attempt's baseline or a segment ended.
 ---
 
 # The DEFT loop
 
 The loop improves the teacher on its own failures. Each round analyses where the kept checkpoint
-fails on the proxy set, mines mining-pool samples like those failures, trains on them, evaluates the
-new checkpoint on the proxy set and keeps it only if it scores better on the KPI. The `workflow` skill
-has the segment format and the tools; load it too.
+fails on the proxy set, gets more data for those failures (it mines mining-pool samples like them, or
+generates synthetic ones), trains on them, evaluates the new checkpoint on the proxy set and keeps it
+only if it scores better on the KPI. The `workflow` skill has the segment format and the tools; load
+it too.
 
 ## The plan's settings
 
@@ -32,10 +33,13 @@ set. It is the first kept checkpoint, which round 1 analyses.
 
 Run the `round.json` template for round `n`: name it `round-<n>`, set `round` to `n` and `epochs` to the
 plan's. Round 1 has trained nothing yet, so its train `selection` is `["@mine"]`; from round 2 it is
-`["@trained", "@mine"]`.
+`["@trained", "@mine"]`. Keep `generated` as the template has it in every round.
 
-- Every round trains from `@start` on every sample mined so far, not from the previous round's
-  checkpoint: each round's model learns from one consistent training set, and a weak round does not
+- Every round has both a mine and a generate step. The engine's router chooses one of them from the
+  gap analysis' advice (round 1 always mines): the other returns nothing. Do not drop either step and
+  do not choose yourself; the digest's `-route` line says what the round did and why.
+- Every round trains from `@start` on every sample mined and generated so far, not from the previous
+  round's checkpoint: each round's model learns from one consistent training set, and a weak round does not
   carry over.
 - The gap analysis reads `@best.eval`, the kept checkpoint's evaluation, so it always analyses the
   best model so far.

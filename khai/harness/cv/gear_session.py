@@ -83,6 +83,7 @@ from khai.core.cv.validation import atomic_json, file_sha256
 from khai.core.cv.vocab import (
     ErrorCode,
     Method,
+    Module,
     Operation,
     RunState,
     StepState,
@@ -1336,38 +1337,51 @@ class GearSite:
         return same_machine(worker, machine_identity())
 
     def _reachable(self, request: Mapping[str, Any], worker: WorkerRegistration) -> Mapping[str, Any]:
-        """``request`` as its Job on ``worker`` gets it: on the gateway's machine, each method param
-        ``base_url`` of its ``options.methods`` that names the machine itself (``localhost``) rewritten
-        as the gear containers reach it (``container_url``), each rewrite logged
+        """``request`` as its Job on ``worker`` gets it: on the gateway's machine, each endpoint
+        ``base_url`` of its ``options.methods`` (``method_endpoints``) that names the machine itself
+        (``localhost``) rewritten as the gear containers reach it (``container_url``), each rewrite logged
         (``gear.endpoint_rewritten``); else ``request`` itself."""
         options = (request.get("payload") or {}).get("options") or {}
         methods = options.get("methods") or {}
-        rewritten = {}
+        rewritten, rewrites = {}, []
         for module, method in methods.items():
             params = method.get("params") if isinstance(method, Mapping) else None
-            if isinstance(params, Mapping) and isinstance(params.get("base_url"), str):
-                reached = container_url(params["base_url"])
-                if reached != params["base_url"]:
-                    rewritten[module] = {**method, "params": {**params, "base_url": reached}}
+            if not isinstance(params, Mapping):
+                continue
+            changed = dict(params)
+            for name, endpoint in method_endpoints(params):
+                if not isinstance(endpoint.get("base_url"), str):
+                    continue
+                reached = container_url(endpoint["base_url"])
+                if reached == endpoint["base_url"]:
+                    continue
+                if name is None:
+                    changed["base_url"] = reached
+                else:
+                    changed[name] = {**endpoint, "base_url": reached}
+                rewrites.append((f"{module}.{method.get('name')}", endpoint["base_url"], reached))
+            if changed != params:
+                rewritten[module] = {**method, "params": changed}
         if not rewritten or not self._on_this_machine(worker):
             return request
-        for module, method in rewritten.items():
+        for method, base_url, reached in rewrites:
             log_event(
                 _LOGGER,
                 "gear.endpoint_rewritten",
                 job_id=job_id(request),
                 worker_id=worker.worker_id,
-                method=f"{module}.{method.get('name')}",
-                base_url=methods[module]["params"]["base_url"],
-                sent_as=method["params"]["base_url"],
+                method=method,
+                base_url=base_url,
+                sent_as=reached,
             )
         payload = {**request["payload"], "options": {**options, "methods": {**methods, **rewritten}}}
         return {**request, "payload": payload}
 
     def _credentials(self, request: Mapping[str, Any]) -> tuple[str, ...]:
-        """The credentials the Job's operation gets: each of ``credentials`` that one of the methods
-        it runs (its ``options.methods``) names as ``api_key_env``. ``credential_endpoint_mismatch``
-        when such a method's ``base_url`` is not the endpoint that credential may be sent to."""
+        """The credentials the Job's operation gets: each of ``credentials`` that an endpoint of one of
+        the methods it runs (its ``options.methods``, ``method_endpoints``) names as ``api_key_env``.
+        ``credential_endpoint_mismatch`` when such an endpoint's ``base_url`` is not the endpoint that
+        credential may be sent to."""
         options = (request.get("payload") or {}).get("options") or {}
         named = set()
         for module, method in sorted((options.get("methods") or {}).items()):
@@ -1383,18 +1397,19 @@ class GearSite:
                         "deft_profile_changed",
                         "The saved Astra job uses a different DEFT profile. Create a new plan.",
                     )
-            name = params.get("api_key_env")
-            if name not in self.credentials:
-                continue
-            endpoint, base_url = self.credentials[name], str(params.get("base_url", ""))
-            if base_url.rstrip("/") != endpoint.rstrip("/"):
-                raise ValidationError(
-                    "credential_endpoint_mismatch",
-                    f"{module}.{method.get('name')} would send {name} to {base_url}; the gateway sends"
-                    f" it only to {endpoint}",
-                    {"credential": name, "base_url": base_url, "endpoint": endpoint},
-                )
-            named.add(name)
+            for _, service in method_endpoints(params):
+                name = service.get("api_key_env")
+                if name not in self.credentials:
+                    continue
+                endpoint, base_url = self.credentials[name], str(service.get("base_url", ""))
+                if base_url.rstrip("/") != endpoint.rstrip("/"):
+                    raise ValidationError(
+                        "credential_endpoint_mismatch",
+                        f"{module}.{method.get('name')} would send {name} to {base_url}; the gateway sends"
+                        f" it only to {endpoint}",
+                        {"credential": name, "base_url": base_url, "endpoint": endpoint},
+                    )
+                named.add(name)
         return tuple(sorted(named))
 
     def _project_of(self, request: Mapping[str, Any]) -> ProjectSpec:
@@ -2525,6 +2540,35 @@ def pin_vlm(context: CvContext, methods: dict[str, Any]) -> Mapping[str, Any]:
             "params": {**params, **{key: astra[key] for key in ENDPOINT_PARAMS}},
         }
     return astra
+
+
+def method_endpoints(params: Mapping[str, Any]) -> list[tuple[str | None, Mapping[str, Any]]]:
+    """Every endpoint a method's params name, as ``(param name, endpoint)``: the params themselves when
+    they name a ``base_url`` or ``api_key_env`` (name None, as Astra's VLM), and each param that is an
+    endpoint object (as the synthetic method's ``generator``, ``verifier`` and ``vlm``)."""
+    found: list[tuple[str | None, Mapping[str, Any]]] = []
+    if "base_url" in params or "api_key_env" in params:
+        found.append((None, params))
+    for name, value in params.items():
+        if isinstance(value, Mapping) and ("base_url" in value or "api_key_env" in value):
+            found.append((name, value))
+    return found
+
+
+def pin_sdg(context: CvContext, methods: dict[str, Any]) -> None:
+    """The synthetic method's services pinned into ``methods`` (changed in place) when it runs
+    ``zimage_t2i_v2``: the generator and verifier of the gateway's SDG profile (``/model sdg``; left
+    out while it has none) and, for the follow-up checks, the DEFT profile's VLM. Endpoints already
+    pinned are kept, as Astra's: a plan's Jobs call the services it started with."""
+    synthetic = methods.get(Module.SYNTHETIC.value)
+    if not isinstance(synthetic, Mapping) or synthetic.get("name") != Method.ZIMAGE_T2I_V2:
+        return
+    params = dict(synthetic.get("params") or {})
+    for name, endpoint in (context.sdg_endpoint or {}).items():
+        params.setdefault(name, dict(endpoint))
+    if context.vlm_endpoint:
+        params.setdefault("vlm", {key: context.vlm_endpoint[key] for key in ENDPOINT_PARAMS})
+    methods[Module.SYNTHETIC.value] = {**synthetic, "params": params}
 
 
 def astra_endpoint(defaults: Mapping[str, Any], methods: Mapping[str, Any]) -> Mapping[str, str] | None:

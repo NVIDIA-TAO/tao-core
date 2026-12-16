@@ -267,17 +267,23 @@ def create_app(
 
         @app.put("/v1/config/{group}")
         async def update_configuration(
-            group: Literal["khai", "deft", "hugging_face", "ngc_api", "system", "effort"],
+            group: Literal["khai", "deft", "sdg", "hugging_face", "ngc_api", "system", "effort"],
             body: dict = Body(
                 ...,
                 description=(
                     "Model profiles require base_url, model and api_key (which may be empty). "
+                    "The sdg profile takes the image generator's base_url, model and api_key and the PAS "
+                    "verifier's verifier_base_url and verifier_api_key (keys may be empty; both URLs empty "
+                    "remove it). "
                     "Registry profiles take api_key. An empty string clears the credential. "
                     "System updates take one or more editable systemconfig fields from GET /v1/config. "
                     "Effort takes effort: high (Intake reasons first, the default) or low (it answers at once)."
                 ),
                 openapi_examples={
                     "model": {"value": {"base_url": "http://localhost:8000/v1", "model": "my-model", "api_key": ""}},
+                    "sdg": {"value": {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo",
+                                      "api_key": "", "verifier_base_url": "https://verifier.example",
+                                      "verifier_api_key": ""}},
                     "registry": {"value": {"api_key": ""}},
                     "system": {"value": {"KHAI_GATEWAY_PORT": 8650}},
                     "effort": {"value": {"effort": "low"}},

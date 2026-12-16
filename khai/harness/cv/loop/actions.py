@@ -503,6 +503,7 @@ def run_action(
     vlm_check: Callable[[str, str], None] | None = None,
     vlm_endpoint: Mapping[str, str] | None = None,
     credentials: Mapping[str, str] | None = None,
+    sdg_endpoint: Mapping[str, Any] | None = None,
 ) -> Any:
     """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
     ``model_store``: the composition root's injected providers; ``base``: the folder the config's
@@ -511,7 +512,8 @@ def run_action(
     ``context.ENDPOINT_PARAMS``, which the methods that call one may ask (the VLM's by default);
     ``credentials``: the API keys the gateway gives their Jobs, ``GearSite.credentials``;
     ``log_dir``: the gateway's log folder, which ``diagnose`` and ``search-logs`` read;
-    ``vlm_check``: the composition root's check of a VLM model a request chooses, which a draft runs).
+    ``vlm_check``: the composition root's check of a VLM model a request chooses, which a draft runs;
+    ``sdg_endpoint``: the gateway's synthetic-data services, ``CvContext.sdg_endpoint``).
 
     Blocks while another action holds the loop lock. Returns the action's result; raises its
     error (``KhaiError``), ``unknown_action`` for a name that is not an action. Each run is logged
@@ -553,6 +555,7 @@ def run_action(
                 credentials=credentials,
                 log_dir=log_dir,
                 vlm_check=vlm_check,
+                sdg_endpoint=sdg_endpoint,
             )
         except KhaiError as error:
             log_event(

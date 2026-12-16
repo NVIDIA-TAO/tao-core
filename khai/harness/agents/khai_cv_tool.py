@@ -219,7 +219,8 @@ class KhaiCvToolSettings:
     ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
     supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
     ``model_store`` are the composition root's injected providers. The gateway supplies its DEFT
-    profile in ``vlm_endpoint`` and only that profile's key reference and base URL in ``credentials``.
+    profile in ``vlm_endpoint``, its synthetic-data services in ``sdg_endpoint`` (``/model sdg``) and only
+    those profiles' key references and base URLs in ``credentials``.
     Standalone callers may use the older ``llm_endpoint``. ``vlm_check`` is an optional probe, and
     ``log_dir`` (absolute) is the gateway's log folder, which
     ``diagnose`` and ``search_logs`` read; None: no log.
@@ -240,6 +241,7 @@ class KhaiCvToolSettings:
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
     llm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
     vlm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
+    sdg_endpoint: Mapping[str, Any] | None = field(default=None, compare=False)
     credentials: Mapping[str, str] = field(default_factory=dict, compare=False)
     current_settings: Callable | None = field(default=None, compare=False, repr=False)
     vlm_check: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
@@ -422,6 +424,7 @@ async def run_action_async(
         "telemetry": settings.telemetry,
         "llm_endpoint": settings.llm_endpoint,
         "vlm_endpoint": settings.vlm_endpoint,
+        "sdg_endpoint": settings.sdg_endpoint,
         "credentials": settings.credentials,
         "vlm_check": settings.vlm_check,
         "log_dir": settings.log_dir,

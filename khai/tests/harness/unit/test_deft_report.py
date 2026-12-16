@@ -100,6 +100,27 @@ def test_an_iteration_record_traces_root_causes_actions_and_their_effect():
     )
 
 
+def test_a_round_records_its_choice_of_mining_or_generating_and_what_it_generated():
+    results = {
+        **RESULTS,
+        "i1_route": {"choice": {"action": "generate", "share": 0.75, "reason": "RC-01 holds 75%"}},
+        "i1_generate": {"count": 40, "provenance": {"causes": ["RC-01"]}},
+    }
+
+    (record,) = iteration_records(results, lambda ref: ARTIFACTS[ref["key"]])
+    (plain,) = iteration_records(RESULTS, lambda ref: ARTIFACTS[ref["key"]])
+
+    action = record["action"]
+    assert (action["choice"], action["choice_share"], action["choice_reason"]) == (
+        "generate",
+        0.75,
+        "RC-01 holds 75%",
+    )
+    assert (action["generated"], action["generated_causes"]) == (40, ["RC-01"])
+    # a round with no router choice (a fixed DEFT workflow) records none
+    assert (plain["action"]["choice"], plain["action"]["generated"]) == (None, None)
+
+
 def test_decisions_outside_an_iteration_are_kept_as_iteration_zero():
     decisions = [
         {"point": "next_branch", "step": "baseline_check"},

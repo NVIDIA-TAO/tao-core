@@ -257,6 +257,10 @@ class PlanWiringTests(unittest.TestCase):
         endpoint = {"model": "vlm", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
         vlm = {"model": "qwen3-vl", "base_url": "http://10.0.0.5:8000/v1", "api_key_env": "KHAI_VLM_API_KEY"}
         credentials = {"KHAI_LLM_API_KEY": "https://llm.example/v1", "KHAI_VLM_API_KEY": "http://10.0.0.5:8000/v1"}
+        sdg = {
+            "generator": {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo"},
+            "verifier": {"base_url": "https://verifier.example"},
+        }
         cv = KhaiCvToolSettings(
             config_path=Path("khai-cv.json"),
             work_dir=Path("/work"),
@@ -264,6 +268,7 @@ class PlanWiringTests(unittest.TestCase):
             model_store=store,
             llm_endpoint=endpoint,
             vlm_endpoint=vlm,
+            sdg_endpoint=sdg,
             credentials=credentials,
             vlm_check=check,
         )
@@ -286,6 +291,7 @@ class PlanWiringTests(unittest.TestCase):
                     "vlm_endpoint": vlm,
                     "credentials": credentials,
                     "vlm_check": check,
+                    "sdg_endpoint": sdg,
                 }
             ],
         )

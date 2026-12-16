@@ -27,7 +27,7 @@ from khai.core.cv.schema.gears import DataGearRequest, ModelGearRequest
 from khai.core.errors import CapabilityError, KhaiError, ValidationError
 from khai.harness.cv.data_gear import DataGearSession, DataGearSessions, run_job
 from khai.harness.cv.defaults import SiteDefaults
-from khai.harness.cv.gear_session import GearSite
+from khai.harness.cv.gear_session import GearSite, pin_sdg
 from khai.harness.cv.gears import GearsContext, Teachers
 from khai.harness.cv.loop.session import endpoint_defaults
 from khai.harness.cv.model_gear import ModelGearSession
@@ -515,6 +515,43 @@ def test_deft_pins_the_same_endpoint_for_decisions_and_astra(
     assert job["decision_endpoint"] == public
     if job["methods"]["gap_analysis"]["name"] == "astra_attribute":
         assert {key: job["methods"]["gap_analysis"]["params"][key] for key in expected} == expected
+
+
+def test_the_synthetic_method_writes_rows_in_the_datasets_pas_vocabulary(harness, tmp_path):
+    """A catalog's ``zimage_t2i_v2`` (siglip2-pas) gets the dataset's PAS vocabulary folder, as Astra does."""
+    own = host_binding({"gap_analysis": "astra_attribute", "synthetic": "zimage_t2i_v2"})
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    envelope = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})
+    data_gear = envelope["request"]["data_gear"]
+    proxy = location(gears["datasets"]["proxy"]).removeprefix("file://")
+    vocab = str(Path(proxy).parent / "vocab")
+    assert data_gear["methods"]["synthetic"] == {"name": "zimage_t2i_v2", "params": {"vocab_dir": vocab}}
+
+
+def test_a_plans_synthetic_method_is_pinned_to_the_gateways_sdg_services_and_vlm():
+    sdg = {
+        "generator": {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo"},
+        "verifier": {"base_url": "https://pas.example/v1", "api_key_env": "KHAI_SDG_KEY_V"},
+    }
+    vlm = {"model": "qwen3-vl", "base_url": "http://vlm.local:8000/v1", "api_key_env": "KHAI_DEFT_API_KEY"}
+    astra_method = {"name": "astra_attribute", "params": {"verify": False}}
+    methods = {"synthetic": {"name": "zimage_t2i_v2", "params": {"count": 5}}, "gap_analysis": astra_method}
+
+    pin_sdg(SimpleNamespace(sdg_endpoint=sdg, vlm_endpoint=vlm), methods)
+
+    assert methods["synthetic"] == {"name": "zimage_t2i_v2", "params": {"count": 5, **sdg, "vlm": vlm}}
+    assert methods["gap_analysis"] == astra_method
+    # services already pinned stay: a plan's Jobs call the services it started with
+    moved = {name: {**endpoint, "base_url": "http://elsewhere/v1"} for name, endpoint in sdg.items()}
+    pin_sdg(SimpleNamespace(sdg_endpoint=moved, vlm_endpoint=None), methods)
+    assert methods["synthetic"]["params"] == {"count": 5, **sdg, "vlm": vlm}
+    # without an SDG profile nothing is pinned, and another synthetic method is left alone
+    bare = {"synthetic": {"name": "zimage_t2i_v2", "params": {}}}
+    pin_sdg(SimpleNamespace(sdg_endpoint=None, vlm_endpoint=None), bare)
+    assert bare == {"synthetic": {"name": "zimage_t2i_v2", "params": {}}}
+    other = {"synthetic": {"name": "another", "params": {}}}
+    pin_sdg(SimpleNamespace(sdg_endpoint=sdg, vlm_endpoint=vlm), other)
+    assert other == {"synthetic": {"name": "another", "params": {}}}
 
 
 def test_deterministic_v2_mines_only_with_its_own_gap_analysis(harness, tmp_path):

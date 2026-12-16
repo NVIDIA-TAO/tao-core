@@ -17,6 +17,7 @@
         "evaluate": "pytorch",
         "predict": "pytorch",
         "mine": "pytorch",
+        "generate": "pytorch",
         "distill": "pytorch",
         "quantize": "pytorch",
         "export": "pytorch",

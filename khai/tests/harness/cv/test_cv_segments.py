@@ -24,6 +24,7 @@ from khai.core.cv.schema import ComponentDescriptor, ComponentSchemas, kind_sche
 from khai.core.cv.vocab import (
     COMPONENT_VERSION,
     ArtifactSchema,
+    ComponentId,
     ComponentKind,
     ErrorCode,
     RunState,
@@ -35,11 +36,13 @@ from khai.harness.cv.gear_session import SESSIONS_DIR, SessionState
 from khai.harness.cv.runner import default_models
 from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA
 from khai.harness.cv.runner.engine.components import ComponentRegistry
+from khai.harness.cv.runner.engine.graph import output_of
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checkpoints import register_checkpoint_selector
 from khai.harness.cv.runner.gears.data_gear.decisions.routing import FailureRouter
 from khai.harness.cv.runner.gears.data_gear.selections import AccumulatedSelection
 from khai.harness.cv.runner.mining import mining_configuration
+from khai.harness.cv.runner.operations import unrouted
 from khai.harness.cv.segment_session import SegmentSessions, segment_job_id
 from khai.harness.cv.segments import (
     Done,
@@ -49,6 +52,7 @@ from khai.harness.cv.segments import (
     check,
     compile_segment,
     last_trained,
+    round_results,
     summary,
     trained,
 )
@@ -73,6 +77,7 @@ FAILURES = [
         "rank": 1,
     }
 ]
+LEDGER = None  # the root-cause ledger the gap analysis writes, when a test gives one
 
 WORKER_OBJECTS = "file:///khai/jobs/plan-a.r1.train/outputs/objects"  # a Job's outputs on its worker
 BASELINE = {
@@ -119,6 +124,12 @@ class FakeOp:
         self.operation, self.calls = operation, calls
 
     def invoke_with_context(self, request, context):
+        routing = request.get("routing")
+        if routing is not None and not any(
+            (decision["component"] or {}).get("component_id") == self.descriptor.id
+            for decision in routing["decisions"]
+        ):
+            return unrouted(self.operation, request, context.artifacts)  # as a Job's component does
         self.calls.append((self.operation, request))
         return getattr(self, self.operation)(request, context.artifacts)
 
@@ -161,7 +172,10 @@ class FakeOp:
             "hypotheses": [],
             "ranking_policy": {},
             "limitations": [],
-            "provenance": {"report": artifacts.put_json({"failures": FAILURES})},
+            "provenance": {
+                "report": artifacts.put_json({"failures": FAILURES}),
+                **({"ledger": artifacts.put_json(LEDGER)} if LEDGER is not None else {}),
+            },
         }
 
     def mine(self, request, artifacts):
@@ -183,6 +197,18 @@ class FakeOp:
                     for sample in decision["query_sample_ids"]
                 ]
             },
+        }
+
+    def generate(self, request, artifacts):
+        """Two synthetic rows per cause the round generates for, named in the segment's namespace."""
+        causes = request["routing"]["choice"]["causes"]
+        ids = [f"{request['namespace']}-{cause['cause']}-{number}" for cause in causes for number in (1, 2)]
+        return {
+            "schema_version": 1,
+            "count": len(ids),
+            "sample_ids": ids,
+            "dataset": artifacts.put_json({"role": "training", "rows": ids}, ArtifactSchema.DATASET),
+            "provenance": {"causes": [cause["cause"] for cause in causes]},
         }
 
     def train(self, request, artifacts):
@@ -217,6 +243,10 @@ def plan(tmp_path):
             FakeOp(f"{operation}.{MODEL}", kind, operation, calls), ComponentSchemas(inputs, outputs)
         )
     registry.register(FakeOp(ANALYZER, ComponentKind.ANALYZER, "analyze", calls))
+    registry.register(
+        FakeOp(ComponentId.GENERATOR, ComponentKind.GENERATOR, "generate", calls),
+        ComponentSchemas(*kind_schemas(ComponentKind.GENERATOR)),
+    )
     register_checkpoint_selector(registry)
     registry.register(AccumulatedSelection(), AccumulatedSelection.schemas)
     registry.register(FailureRouter(registry), FailureRouter.schemas)
@@ -404,7 +434,7 @@ def test_every_problem_is_listed_at_once(plan):
     problems = check(segment, envelope)
     assert "round 9 is past the plan's limit of 5 rounds" in problems
     assert "gap.evaluation: @best.eval needs a baseline: evaluate @start on role:proxy first" in problems
-    assert "push: unknown op deploy (known: evaluate, analyze, mine, train)" in problems
+    assert "push: unknown op deploy (known: evaluate, analyze, mine, generate, train)" in problems
     assert "best: builtin freeze is not built yet" in problems
     assert (
         "train.checkpoint: @gap is a analyze step; checkpoint takes a train step or a keep_best step"
@@ -452,6 +482,180 @@ def test_a_method_choice_goes_to_the_run(plan):
     }
     compiled = compile_segment(segment, envelope, history)
     assert compiled.methods == {"gap_analysis": {"name": "astra_attribute", "params": {}}}
+
+
+SHOES = "shoe color=black"
+GENERATE_SHOES = {
+    "schema_version": "khai.root-cause-ledger.v1",
+    "causes": {
+        "RC-01": {
+            "name": SHOES,
+            "status": "open",
+            "suggestion": {"action": "generate", "reason": "rare in the pool", "source": "llm"},
+        }
+    },
+}
+
+
+def generating_round(number, *, previous=True):
+    """A round as the deft-loop template writes it: mine and generate both read the gap report (its
+    router chooses one), and training is on everything mined and generated so far."""
+    segment = round_segment(number, previous=previous)
+    segment["steps"].insert(2, {"id": "generate", "op": "generate", "in": {"report": "@gap"}})
+    segment["steps"][3]["in"]["generated"] = ["@generated", "@generate"]
+    return segment
+
+
+def trains(calls):
+    return [request for operation, request in calls if operation == "train"]
+
+
+def test_a_round_the_ledger_advises_generating_trains_on_its_synthetic_rows_and_mines_nothing(
+    plan, monkeypatch
+):
+    runner, envelope, calls = plan
+    envelope = replace(envelope, generator=True, sdg_groups=(SHOES,))
+    monkeypatch.setitem(globals(), "FAILURES", [{**FAILURES[0], "slice": SHOES}])
+    history = [run(runner, BASELINE, envelope, [])[0]]
+    done, _, digest = run(runner, generating_round(1, previous=False), envelope, history)
+    history.append(done)
+    # no ledger yet: the round mines and the generator makes nothing, without its Job
+    assert done.results["mine-route"]["choice"]["action"] == "mine"
+    assert (done.results["mine"]["count"], done.results["generate"]["count"]) == (3, 0)
+    assert "generate" not in [operation for operation, _ in calls]
+    assert trains(calls)[-1]["generated"] == [done.results["generate"]]
+    assert "nothing generated: the gap analysis wrote no root-cause ledger" in digest
+    monkeypatch.setitem(globals(), "LEDGER", GENERATE_SHOES)
+
+    done, state, digest = run(runner, generating_round(2), envelope, history)
+    history.append(done)
+
+    assert state["status"] == RunState.SUCCEEDED, state.get("reason")
+    choice = done.results["mine-route"]["choice"]
+    assert (choice["action"], choice["share"]) == ("generate", 1.0)
+    assert choice["ledger"] == done.results["gap"]["provenance"]["ledger"]
+    # mining got no failure: an empty selection, without its Job
+    assert done.results["mine"]["count"] == 0
+    assert [operation for operation, _ in calls].count("mine") == 1
+    assert done.results["generate"]["sample_ids"] == ["round-2-RC-01-1", "round-2-RC-01-2"]
+    assert trains(calls)[-1]["selection"]["sample_ids"] == ["p1", "p2", "p3"]
+    assert trains(calls)[-1]["generated"] == [done.results["generate"]]
+    assert "mine-route: the round generates" in digest
+    assert "2 synthetic rows for RC-01" in digest and "nothing mined: " in digest
+    # the report reads each round's choice and what it generated
+    rounds, names = round_results(envelope, history)
+    assert names == ["round-1", "round-2"]
+    choices = [rounds[f"i{number}_route"]["choice"]["action"] for number in (1, 2)]
+    assert choices == ["mine", "generate"]
+    assert rounds["i2_generate"] == done.results["generate"]
+
+    # the next round trains on every synthetic set made so far, not only its own
+    done, state, _ = run(runner, generating_round(3), envelope, history)
+    assert state["status"] == RunState.SUCCEEDED, state.get("reason")
+    assert [result["sample_ids"][0] for result in trains(calls)[-1]["generated"]] == [
+        "round-2-RC-01-1",
+        "round-3-RC-01-1",
+    ]
+
+
+def test_a_round_without_a_generator_mines_and_says_why(plan, monkeypatch):
+    runner, envelope, calls = plan
+    envelope = replace(envelope, sdg_groups=(SHOES,))
+    monkeypatch.setitem(globals(), "FAILURES", [{**FAILURES[0], "slice": SHOES}])
+    monkeypatch.setitem(globals(), "LEDGER", GENERATE_SHOES)
+    history = [run(runner, BASELINE, envelope, [])[0]]
+
+    done, state, digest = run(runner, generating_round(1, previous=False), envelope, history)
+
+    assert state["status"] == RunState.SUCCEEDED, state.get("reason")
+    assert done.results["mine"]["count"] == 3 and done.results["generate"]["count"] == 0
+    assert "no generator is configured (/model sdg)" in digest
+
+
+def test_a_generate_step_shares_its_reports_router_with_the_mine_step(plan):
+    _, envelope, _ = plan
+    history = [Done(BASELINE, {"eval": {"metrics": {}, "analysis_request": {"task_profile": "retrieval"}}})]
+
+    steps = {
+        step["id"]: step
+        for step in compile_segment(generating_round(1, previous=False), envelope, history).graph["steps"]
+    }
+
+    assert [key for key in steps if key.endswith("-route")] == ["mine-route"]
+    assert steps["mine"]["input"]["routing"] == output_of("mine-route")
+    assert steps["generate"]["input"]["routing"] == output_of("mine-route")
+    route = steps["mine-route"]["input"]
+    assert route["advice"] == {"groups": []} and set(route["paths"]) == {"mine"}
+    assert steps["generate"]["input"]["namespace"] == "round-1"
+
+    envelope = replace(envelope, generator=True, sdg_groups=(SHOES,))
+    steps = {
+        step["id"]: step
+        for step in compile_segment(generating_round(1, previous=False), envelope, history).graph["steps"]
+    }
+    route = steps["mine-route"]["input"]
+    assert route["advice"] == {"groups": [SHOES]}
+    assert route["paths"]["generate"] == {
+        "component_id": ComponentId.GENERATOR,
+        "version": COMPONENT_VERSION,
+        "configuration": {},
+    }
+
+
+def test_a_generate_steps_method_goes_to_the_run_and_its_params_need_it(plan):
+    _, envelope, _ = plan
+    history = [Done(BASELINE, {"eval": {"metrics": {}, "analysis_request": {"task_profile": "retrieval"}}})]
+    segment = generating_round(1, previous=False)
+    segment["steps"][2].update(method="zimage_t2i_v2", params={"count": 40})
+
+    compiled = compile_segment(segment, envelope, history)
+
+    assert compiled.methods == {"synthetic": {"name": "zimage_t2i_v2", "params": {"count": 40}}}
+    del segment["steps"][2]["method"]
+    assert check(segment, envelope, history) == ["generate: params need the method they belong to"]
+
+
+def test_the_astra_gap_analysis_gets_the_router_history_of_the_rounds_before(plan):
+    _, envelope, _ = plan
+    ledger = {"uri": "file:///run/ledger.json", "sha256": "b" * 64, "schema": "json.v1"}
+    first = round_segment(1)
+    history = [
+        Done(BASELINE, {"eval": {"metrics": {}, "analysis_request": {"task_profile": "retrieval"}}}),
+        Done(first, {"gap": {"provenance": {"ledger": ledger}}, "train": {}, "train-selection": {
+            "sample_ids": ["p1", "p2", "p3", "p4"]
+        }}),
+    ]
+    gap = {"segment": "round-2", "round": 2, "steps": [round_segment(2)["steps"][0]]}
+
+    astra = replace(envelope, methods={"gap_analysis": "astra_attribute"}, pool_rows=20)
+    request = compile_segment(gap, astra, history).graph["steps"][0]["input"]
+    assert request["options"] == {"round": 2, "pool_used": 0.2, "previous_ledger": ledger}
+    # another gap analysis method gets no options; neither does one without the pool's size
+    assert "options" not in compile_segment(gap, envelope, history).graph["steps"][0]["input"]
+    request = compile_segment(gap, replace(astra, pool_rows=None), history).graph["steps"][0]["input"]
+    assert request["options"] == {"round": 2, "previous_ledger": ledger}
+
+
+def test_only_a_round_gets_the_router_history_and_only_a_rounds_ledger_is_continued(plan):
+    _, envelope, _ = plan
+    ledger = {"uri": "file:///run/ledger.json", "sha256": "b" * 64, "schema": "json.v1"}
+    other = {"uri": "file:///run/check-ledger.json", "sha256": "c" * 64, "schema": "json.v1"}
+    analysis = round_segment(2)["steps"][0]
+    check = {"segment": "check", "steps": [analysis]}
+    history = [
+        Done(BASELINE, {"eval": {"metrics": {}, "analysis_request": {"task_profile": "retrieval"}}}),
+        Done(round_segment(1), {"gap": {"provenance": {"ledger": ledger}}}),
+        Done(check, {analysis["id"]: {"provenance": {"ledger": other}}}),
+    ]
+    astra = replace(envelope, methods={"gap_analysis": "astra_attribute"}, pool_rows=20)
+
+    # a segment without a round: its analysis starts its own ledger
+    request = compile_segment({**check, "segment": "check-2"}, astra, history).graph["steps"][0]["input"]
+    assert "options" not in request
+    # the next round continues round 1's ledger, not the check's
+    gap = {"segment": "round-2", "round": 2, "steps": [analysis]}
+    request = compile_segment(gap, astra, history).graph["steps"][0]["input"]
+    assert request["options"]["previous_ledger"] == ledger
 
 
 def test_a_failed_step_is_reported_with_its_error(plan):

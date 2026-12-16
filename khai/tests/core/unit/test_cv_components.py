@@ -42,6 +42,62 @@ def test_a_train_request_needs_exactly_one_source(request_):
         validate_json(request_, kind_schemas("trainer")[0])
 
 
+GENERATED = {"schema_version": 1, "count": 2, "sample_ids": ["g1", "g2"], "dataset": REF, "provenance": {}}
+NOTHING = {**GENERATED, "count": 0, "sample_ids": [], "dataset": None, "provenance": {"reason": "it mines"}}
+
+
+@pytest.mark.parametrize("source", [{"training": REF}, {"pool": REF, "selection": SELECTION}])
+def test_a_train_request_trains_on_the_synthetic_sets_with_its_source(source):
+    request_ = {**BASE, **source, "generated": [GENERATED, NOTHING]}
+    TrainRequest.check(request_)
+    validate_json(request_, kind_schemas("trainer")[0])
+    with pytest.raises(ValueError, match="training"):
+        TrainRequest.check({**BASE, "generated": [GENERATED]})  # synthetic rows are not a source alone
+    with pytest.raises(ValueError):
+        unreferenced = {**GENERATED, "dataset": "file:///rows"}
+        validate_json({**request_, "generated": [unreferenced]}, kind_schemas("trainer")[0])
+
+
+ROUTING = {
+    "schema_version": 1,
+    "task_profile": "attributes.pas.v1",
+    "report_digest": "b" * 64,
+    "rules_digest": "c" * 64,
+    "status": "proposed",
+    "decisions": [],
+    "choice": {
+        "action": "generate",
+        "share": 0.75,
+        "reason": "the causes advised generate hold 75% of the open failures",
+        "causes": [{"cause": "RC-01", "name": "shoe color=black", "failures": 30}],
+        "ledger": REF,
+    },
+}
+
+
+@pytest.mark.parametrize("namespace", ["round-2", "r", "a" * 32])
+def test_a_generate_request_names_the_rounds_routing_and_a_namespace(namespace):
+    inputs, outputs = kind_schemas("generator")
+    validate_json({"schema_version": 1, "routing": ROUTING, "namespace": namespace}, inputs)
+    validate_json(GENERATED, outputs)
+    validate_json(NOTHING, outputs)
+
+
+@pytest.mark.parametrize("namespace", ["", "Round-2", "2nd", "round_2", "a" * 33])
+def test_a_namespace_keeps_to_the_ids_it_prefixes(namespace):
+    with pytest.raises(ValueError):
+        request_ = {"schema_version": 1, "routing": ROUTING, "namespace": namespace}
+        validate_json(request_, kind_schemas("generator")[0])
+
+
+def test_a_round_choice_is_mine_or_generate_with_its_share():
+    inputs = kind_schemas("generator")[0]
+    for choice in ({"action": "augment"}, {"share": 1.5}, {"reason": ""}):
+        routing = {**ROUTING, "choice": {**ROUTING["choice"], **choice}}
+        with pytest.raises(ValueError):
+            validate_json({"schema_version": 1, "routing": routing, "namespace": "r2"}, inputs)
+
+
 def test_a_pack_manifest_names_its_tasks_and_has_no_legacy_task_profile(catalog_manifests):
     manifest = catalog_manifests["probe_model"]
     PackManifest.check(manifest)

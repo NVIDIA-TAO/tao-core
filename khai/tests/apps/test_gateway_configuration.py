@@ -13,9 +13,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from khai.apps.bootstrap.factory import ApplicationFactory
+from khai.apps.bootstrap.profiles import credential_name
 from khai.apps.cli.configuration import configure, configure_effort, show_registry_status
 from khai.apps.cli.main import _with_gateway_address_from_env_file
 from khai.apps.config.app import AppConfig
+from khai.apps.config.llm import SDG_KEYS
 from khai.apps.config.workspace import WorkspaceConfig
 from khai.apps.gateway.app import create_app
 from khai.apps.gateway.configuration import GatewayConfiguration
@@ -157,6 +159,27 @@ def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
             assert old.deft.model == old_agents.supervisor._agent.definition.model.model.name == "old"
             assert os.environ[old.deft.api_key_env_var] == "first"
             assert live.profiles.current[2].supervisor._agent.definition.model.model.name == "new"
+            # /model sdg: saved and applied without calling the services; each key scoped to its URL
+            sdg = {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo", "api_key": "",
+                   "verifier_base_url": "https://pas.example/v1", "verifier_api_key": "verifier-key"}
+            assert live.profiles.current[0].sdg is None and live.profiles.current[1].sdg_endpoint is None
+            assert put("sdg", **{**sdg, "verifier_base_url": ""}).status_code == 422
+            assert put("sdg", **{**sdg, "base_url": "ftp://images"}).status_code == 422
+            assert put("sdg", **{k: v for k, v in sdg.items() if k != "api_key"}).status_code == 422
+            count = len(requests)
+            assert put("sdg", **sdg).status_code == 200 and len(requests) == count
+            profile = live.profiles.current[0].sdg
+            verifier_ref = credential_name("SDG", "https://pas.example/v1")
+            assert live.profiles.current[1].sdg_endpoint == profile.method_params() == {
+                "generator": {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo"},
+                "verifier": {"base_url": "https://pas.example/v1", "api_key_env": verifier_ref},
+            }
+            assert os.environ[verifier_ref] == "verifier-key"
+            assert live.profiles.current[1].credentials[verifier_ref] == "https://pas.example/v1"
+            assert store.read()["userconfig"]["KHAI_SDG_BASE_URL"] == "http://127.0.0.1:8091/v1"
+            assert "verifier-key" not in api.get("/v1/config").text
+            assert put("sdg", **{k: "" for k in sdg}).status_code == 200
+            assert live.profiles.current[0].sdg is None and live.profiles.current[1].sdg_endpoint is None
             assert put("hugging_face", api_key="hf-test").status_code == 200
             assert os.environ["HF_TOKEN"] == "hf-test"
             count = len(requests)
@@ -209,10 +232,11 @@ def test_cli_falls_back_to_the_launcher_address_when_the_workspace_is_unreadable
 
 def test_cli_uses_config_api_and_keeps_keys_out_of_output(monkeypatch):
     client, renderer = Mock(), Mock()
-    client.configuration.return_value = {
+    state = {
         "userconfig": {"KHAI_DEFT_BASE_URL": "http://deft/v1", "KHAI_DEFT_MODEL": "previous"},
         "systemconfig": {"KHAI_WORKER_LISTENER_PORT": "2333"}, "restart_required": False,
     }
+    client.configuration.return_value = state
     client.update_configuration.return_value = {"restart_required": False}
     answers = iter(("deft vlm", "", "next"))
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
@@ -221,6 +245,14 @@ def test_cli_uses_config_api_and_keeps_keys_out_of_output(monkeypatch):
     client.update_configuration.assert_called_with(
         "deft", {"base_url": "http://deft/v1", "model": "next", "api_key": "fixture-secret"}
     )
+    client.configuration.return_value = {"userconfig": {**dict.fromkeys(SDG_KEYS.values(), ""),
+                                                        "KHAI_SDG_MODEL": "Tongyi-MAI/Z-Image-Turbo"}}
+    answers = iter(("3", "http://127.0.0.1:8091/v1", "", "https://pas.example/v1"))
+    configure("/model", client, renderer)
+    client.update_configuration.assert_called_with("sdg", {
+        "base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo", "api_key": "fixture-secret",
+        "verifier_base_url": "https://pas.example/v1", "verifier_api_key": "fixture-secret"})
+    client.configuration.return_value = state
     for group in ("hugging_face", "ngc_api"):
         configure("/" + group, client, renderer)
         client.update_configuration.assert_called_with(group, {"api_key": "fixture-secret"})

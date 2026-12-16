@@ -496,6 +496,7 @@ class ComponentKind(Name):
     FITTER = "fitter"
     TRIAL_PROPOSER = "trial-proposer"
     EXPORTER = "exporter"
+    GENERATOR = "generator"
 
 
 class ComponentId(Name):
@@ -515,6 +516,7 @@ class ComponentId(Name):
     QUANTIZER = "student.quantize"
     COMPILER = "student.compile"
     TRIAL_PROPOSER = "hpo.propose"
+    GENERATOR = "generate.synthetic"  # synthetic training rows for the failure groups routed to generation
 
 
 COMPONENT_VERSION = "1.0.0"  # the version every built-in component registers under
@@ -546,10 +548,13 @@ class Disposition(Name):
 
 
 class RoutingReason(Name):
-    """Why routing gave a failure its disposition: a rule matched its kind, or no rule did."""
+    """Why routing gave a failure its disposition: a rule matched its kind, no rule did, or the round
+    generates for it (the root-cause ledger advised generating it and its causes hold most of the open
+    failures)."""
 
     MATCHED_EXPLICIT_RULE = "MATCHED_EXPLICIT_RULE"
     NO_ROUTING_RULE = "NO_ROUTING_RULE"
+    ADVISED_GENERATE = "ADVISED_GENERATE"
 
 
 class ErrorCode(Name):

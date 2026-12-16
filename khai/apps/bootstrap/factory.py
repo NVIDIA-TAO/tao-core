@@ -226,6 +226,7 @@ class ApplicationFactory:
                     config.cv,
                     plans_enabled=config.llm.deft is not None,
                     vlm_endpoint=config.llm.deft.method_params() if config.llm.deft else None,
+                    sdg_endpoint=config.llm.sdg.method_params() if config.llm.sdg else None,
                     credentials=_job_credentials(config.llm),
                     vlm_check=vlm_check(config.llm),
                 )
@@ -263,6 +264,7 @@ class ApplicationFactory:
                     cv = replace(cv, plans_enabled=llm.deft is not None,
                                  current_settings=(lambda: live.profiles.current[1]) if live else None,
                                  vlm_endpoint=llm.deft.method_params() if llm.deft else None,
+                                 sdg_endpoint=llm.sdg.method_params() if llm.sdg else None,
                                  credentials=_job_credentials(llm), vlm_check=vlm_check(llm))
                 catalog = None
                 if config.cv is not None and config.cv_knowledge:
@@ -382,9 +384,11 @@ def _build_worker_listener(
 
 
 def _job_credentials(llm: LLMSettings) -> dict[str, str]:
-    """Workers may resolve only the plan credential, scoped to its inference URL."""
+    """Workers may resolve only the plan credential, scoped to its inference URL, and the SDG services'
+    keys (``/model sdg``), each scoped to its service's URL."""
     profile = llm.deft
-    return {profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {}
+    sdg = llm.sdg.credentials() if llm.sdg else {}
+    return {**sdg, **({profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {})}
 
 
 def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
@@ -549,7 +553,7 @@ def _plan_runtime(
                           model_store=selected.model_store, base=selected.work_dir,
                           telemetry=selected.telemetry, llm_endpoint=selected.llm_endpoint,
                           vlm_endpoint=selected.vlm_endpoint, credentials=selected.credentials,
-                          vlm_check=selected.vlm_check)
+                          vlm_check=selected.vlm_check, sdg_endpoint=selected.sdg_endpoint)
 
     runtime = PlanRuntime(
         CvPlanBackend(cv.config_path, run),
