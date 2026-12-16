@@ -229,6 +229,7 @@ class Method(Name):
     DETERMINISTIC_V2 = "deterministic_v2"
     MODEL_PSEUDO_LABEL = "model_pseudo_label"  # auto_labeling
     COPY_PASTE = "copy_paste"  # synthetic
+    ZIMAGE_T2I_V2 = "zimage_t2i_v2"  # synthetic: PAS pedestrians from a text-to-image endpoint, verifier-labelled
     GUIDED_AUGMENT = "guided_augment"  # augment
     VLM_VERIFY = "vlm_verify"  # verify
     CATALOG_VARIANT = "catalog_variant"  # nas: a pretrained catalog variant (smaller member of the family)

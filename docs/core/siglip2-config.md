@@ -48,6 +48,15 @@ require aligned attribute/accessory metadata. Ignore-mask and ordinary paired
 modes are also represented by the schema. PA-loss fields are unresolved
 placeholders set to `null`; active PA loss is not supported.
 
+Training-image augmentation (`dataset.augmentation`) is a random resized crop (`crop`, default on; `scale`), an optional
+random horizontal flip (`horizontal_flip`, probability, default 0 = off), colour jitter (`color_jitter`) and a random
+grayscale (`grayscale`); `crop: false` keeps the full frame and leaves the other steps in place. The optimizer schedule
+(`train.optim.scheduler`, `warmup_steps`) can carry one temporary learning-rate multiplier, `train.optim.lr_pulse`
+(`start_step`, `steps`, `factor`): from optimizer step `start_step`, for `steps` steps, every parameter group's scheduled
+learning rate is multiplied by `factor`; `null` (default) disables it. The three additions default to the earlier
+behaviour, so existing configurations are unchanged. A pulse is a measured recipe element only for the step counts it
+was tried with (its start and length scale with steps per epoch); the schema does not validate its effect.
+
 The schema includes distributed training, precision, augmentation, optimizer,
 checkpoint, trainable LoRA, regularization, evaluation, inference and export
 sections. These are configuration contracts, not benchmark-qualified recipes or

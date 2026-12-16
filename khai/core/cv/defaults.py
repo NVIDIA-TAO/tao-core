@@ -537,6 +537,7 @@ def default_values() -> dict[str, Any]:
                     "base_url": "https://inference-api.nvidia.com/v1",
                     "api_key_env": "NVIDIA_API_KEY",
                     "max_output_tokens": 1024,
+                    "advice_max_output_tokens": 6000,  # 1024 truncated the answer for 31 causes: none was usable
                     "timeout_s": 180.0,
                     "image_side": 512,
                 },
@@ -565,7 +566,17 @@ def default_values() -> dict[str, Any]:
                 "deterministic_v2": {"neighbors_per_query": 25, "max_samples": None},
             },
             "auto_labeling": {"default": "model_pseudo_label", "model_pseudo_label": {"min_confidence": 0.5}},
-            "synthetic": {"default": "copy_paste", "copy_paste": {"objects_per_image": 3}},
+            "synthetic": {
+                "default": "copy_paste",
+                "copy_paste": {"objects_per_image": 3},
+                "zimage_t2i_v2": {
+                    "domain_config": "skills/pas-sdg/configs/domains/nv_pas_cctv.json",
+                    "milestone": 10,
+                    "count": 3,
+                    "smoke": True,  # a live smoke run; a full run sets smoke false and its own milestone
+                    "exclude": ["dress", "cropped jacket"],  # their follow-up checks need a vLLM
+                },
+            },
             "augment": {
                 "default": "guided_augment",
                 "guided_augment": {
