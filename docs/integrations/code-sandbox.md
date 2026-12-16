@@ -2,7 +2,7 @@
 
 Agents run the scripts they write (the harness `exec_bash` and `exec_python` tools) through the khai.core `CodeSandbox` (`core/interfaces/sandbox.py`). It has two implementations in `khai/integrations/sandbox/`, one for each place the gateway runs:
 
-- **A gateway on the host:** `OpenShellSandbox` (`openshell.py`) creates NVIDIA OpenShell sandboxes with the OpenShell Python SDK (`openshell`, the `sandbox` extra, part of `apps`; Python 3.11 or later). The next two sections describe it.
+- **A gateway on the host:** `OpenShellSandbox` (`openshell.py`) creates NVIDIA OpenShell sandboxes with the OpenShell Python SDK (`openshell`; Python 3.11 or later). **Disabled for now:** the SDK is not a dependency until it is approved, so the gateway does not build this sandbox and a gateway on the host gives agents no `exec_bash` or `exec_python` (see [Disabled on the host](#disabled-on-the-host)). The next two sections describe it as it was built.
 - **A gateway in an OpenShell sandbox:** `LocalSandbox` (`local.py`) runs each script in place, as a child of the gateway, narrowed first by `confine.py`. A gateway in a sandbox may not create sandboxes: the only OpenShell credential that could is an admin bundle able to bind-mount any host path, which would let code in the sandbox escape it. See [In place](#in-place).
 
 Both return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `truncated`), keep each owner's files between scripts and keep only the start and end of each output stream.
@@ -14,7 +14,19 @@ Both return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `trunc
 - **The image** must have bash and python3, and a WORKDIR the sandbox user can use: an image whose WORKDIR is a root-owned folder fails with `WorkspaceValidationFailed`. The gear images (`tao-pytorch`, `tao-deploy`, `tao-data-services`) do not qualify as they are.
 - **Labels.** Each sandbox is labelled `app=khai-exec`, the gateway's run id (`gateway`) and a hash of its owner (`owner`, never the owner's id itself). At start the gateway deletes, in a background thread, the `app=khai-exec` sandboxes an earlier gateway left (`reap`); `close` deletes its own.
 
-The factory builds it (`_code_sandbox`) when `config.exec_image` is set (a gateway on the host: `KHAI_DEPLOY_MODE` unset or `host`), the CV service is configured and `openshell` is installed. The read-only folders are the CV service's `datasets` and `plans` folders (`storage_paths`). The SDK finds the active OpenShell gateway, its endpoint and mTLS bundle, in `~/.config/openshell`.
+When it was enabled, the factory built it (`_code_sandbox`) when `config.exec_image` was set (a gateway on the host: `KHAI_DEPLOY_MODE` unset or `host`), the CV service was configured and `openshell` was installed. The read-only folders are the CV service's `datasets` and `plans` folders (`storage_paths`). The SDK finds the active OpenShell gateway, its endpoint and mTLS bundle, in `~/.config/openshell`.
+
+### Disabled on the host
+
+The OpenShell SDK and the packages it brings (`grpcio`, `protobuf`, `googleapis-common-protos`) are not in `pyproject.toml` or `uv.lock` until they pass the dependency review those files need. Until then:
+
+- `_code_sandbox` builds no sandbox for a gateway on the host. It logs `Agents run no scripts: OpenShell sandboxes for a gateway on the host are disabled ...` once at start, and Intake, the CV agent and the plan supervisor get no `exec_bash`, `exec_python` or `run-code` skill there. They plan and run plans as before.
+- No background thread deletes the `app=khai-exec` sandboxes an earlier gateway left: delete them with `openshell sandbox delete` if any remain.
+- `KHAI_EXEC_IMAGE` is still read (`AppConfig.exec_image`) but unused.
+- `openshell.py` and its tests stay. The tests (`tests/integrations/unit/test_openshell_sandbox.py`) are skipped where the SDK is not installed, since the module builds each sandbox's spec from the SDK's types.
+- A gateway in an OpenShell sandbox (`KHAI_DEPLOY_MODE=openshell`, `scripts/sandbox.sh`, which uses the `openshell` command, not the SDK) is unchanged: its agents still run scripts in place.
+
+To enable it again: add the `sandbox` extra (`openshell>=0.1.6,<0.2; python_version >= '3.11'`) to `pyproject.toml` and to the `apps` extra, lock it, and restore the factory branch that builds an `OpenShellSandbox` from `config.exec_image`.
 
 ## Scripts
 
@@ -49,10 +61,10 @@ Besides an owner's working folder, scripts may read and change one folder, `<KHA
 
 ## Limitations
 
-- A gateway in a container (`KHAI_DEPLOY_MODE=docker`) has no `exec_bash` or `exec_python`.
+- A gateway in a container (`KHAI_DEPLOY_MODE=docker`) has no `exec_bash` or `exec_python`, and for now neither has a gateway on the host ([above](#disabled-on-the-host)).
 - In place, a script runs as the gateway's user. Landlock on this kernel (ABI 4) cannot stop it signalling the gateway's processes; that needs Landlock's signal scoping (ABI 6, Linux 6.12). Its CPU and disk use are those of the gateway's sandbox, limited only by its timeout.
 - In place, a script cannot list `/` or read anything outside the folders above, so tools that walk the whole file system fail.
 - Python's standard library only; scripts cannot install packages (no network).
 - Everything printed before a kill is returned, but a script killed for its output has no exit code.
-- The OpenShell gateway on this host runs 0.1.6; `uv.lock` resolves the SDK to 0.1.12. The calls used (create, wait for ready, exec with stdin and timeout, delete, list by label) work against both. Moving the gateway to 0.1.12 is still to be done.
+- The OpenShell gateway on this host runs 0.1.6; the SDK, when it was locked, resolved to 0.1.12. The calls used (create, wait for ready, exec with stdin and timeout, delete, list by label) work against both. Moving the gateway to 0.1.12 is still to be done.
 - The kill depends on `/proc` inside the sandbox; a script that starts a new process group escapes it, and is only deleted with its sandbox.

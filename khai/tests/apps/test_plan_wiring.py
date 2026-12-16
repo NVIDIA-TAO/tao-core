@@ -204,6 +204,14 @@ class CodeSandboxTests(unittest.TestCase):
             config, _ = self.config(Path(folder), exec_image=None, exec_in_place=False)
             self.assertIsNone(factory._code_sandbox(config))
 
+    def test_a_gateway_on_the_host_runs_no_scripts_while_its_openshell_sandboxes_are_disabled(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading") as threads:
+            config, _ = self.config(Path(folder), exec_image="python:3.12-slim-bookworm", exec_in_place=False)
+            with self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs:
+                self.assertIsNone(factory._code_sandbox(config))
+        self.assertIn("disabled until the openshell SDK is an approved dependency", logs.output[0])
+        threads.Thread.assert_not_called()  # and no OpenShell gateway is asked for sandboxes to delete
+
 
 class GatewayPathsTests(unittest.TestCase):
     """``gateway.paths``: each database, folder and store the gateway keeps its state in, once at start."""

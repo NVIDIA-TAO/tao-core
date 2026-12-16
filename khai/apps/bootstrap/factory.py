@@ -4,7 +4,6 @@
 """ApplicationFactory: compose core contracts, harness and integration providers."""
 
 import asyncio
-import importlib.util
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Mapping
@@ -393,28 +392,27 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
 
 def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
     """Where agents run their scripts, with the CV service: the site's datasets and the plans'
-    folders readable, nothing else of the host. For a gateway on the host (``config.exec_image``)
-    with the ``openshell`` package, OpenShell sandboxes; for a gateway in an OpenShell sandbox
+    folders readable, nothing else of the host. For a gateway in an OpenShell sandbox
     (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. What
     another gateway left is deleted in the background. None otherwise: agents then have no
-    ``exec_bash`` or ``exec_python``."""
-    if config.cv is None or (config.exec_image is None and not config.exec_in_place):
+    ``exec_bash`` or ``exec_python``. A gateway on the host (``config.exec_image``) runs none for now:
+    its OpenShell sandboxes (``OpenShellSandbox``, made with the openshell SDK) are disabled until that
+    SDK is an approved dependency."""
+    if config.cv is None:
         return None
-    if config.exec_in_place:
-        from khai.integrations.sandbox import confine
+    if not config.exec_in_place:
+        if config.exec_image is not None:
+            _LOGGER.warning(
+                "Agents run no scripts: OpenShell sandboxes for a gateway on the host are disabled until "
+                "the openshell SDK is an approved dependency"
+            )
+        return None
+    from khai.integrations.sandbox import confine
 
-        if not confine.supported():
-            _LOGGER.warning("Agents run no scripts: this kernel has no Landlock to narrow them with")
-            return None
-    elif importlib.util.find_spec("openshell") is None:
-        _LOGGER.warning("Agents run no scripts: the openshell package (the apps extra) is not installed")
+    if not confine.supported():
+        _LOGGER.warning("Agents run no scripts: this kernel has no Landlock to narrow them with")
         return None
-    from khai.integrations.sandbox import (
-        LocalSandbox,
-        LocalSandboxSettings,
-        OpenShellSandbox,
-        OpenShellSandboxSettings,
-    )
+    from khai.integrations.sandbox import LocalSandbox, LocalSandboxSettings
 
     try:
         paths = storage_paths(SessionConfig.load(config.cv.config_path, config.cv.work_dir))
@@ -422,12 +420,7 @@ def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
         paths = {}
     writable = _derived_folder(Path(config.cv.work_dir))
     read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths)
-    if config.exec_in_place:
-        sandbox: Any = LocalSandbox(LocalSandboxSettings(read_only=read_only, writable=writable))
-    else:
-        sandbox = OpenShellSandbox(
-            OpenShellSandboxSettings(image=config.exec_image, read_only=read_only, writable=writable)
-        )
+    sandbox = LocalSandbox(LocalSandboxSettings(read_only=read_only, writable=writable))
     threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
     return sandbox
 

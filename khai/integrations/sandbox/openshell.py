@@ -3,6 +3,11 @@
 
 """Agents' scripts in NVIDIA OpenShell sandboxes, through the OpenShell Python SDK (``openshell``).
 
+Disabled for now: the openshell SDK is not a dependency until it is approved, and the gateway does not
+use this module (``khai.apps.bootstrap.factory._code_sandbox`` gives a gateway on the host no sandbox).
+To turn it back on, restore the ``sandbox`` extra in pyproject.toml and uv.lock and the factory's
+branch that builds an ``OpenShellSandbox`` from ``AppConfig.exec_image``.
+
 For a gateway on the host, not itself in a sandbox. Each owner gets one sandbox, created from the
 settings' image on its first script and kept for the next ones, so files in ``/sandbox`` (its
 working folder) and ``/tmp`` persist. A sandbox has no network; it reads the system folders and the

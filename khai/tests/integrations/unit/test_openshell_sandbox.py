@@ -18,6 +18,10 @@ from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.sandbox import openshell
 from khai.integrations.sandbox.openshell import OpenShellSandbox, OpenShellSandboxSettings
 
+# The module is disabled until the openshell SDK is an approved dependency; it builds each sandbox's
+# spec from the SDK's types, so without the SDK there is nothing to test it against.
+pytest.importorskip("openshell")
+
 
 def chunk(stream, data):
     return SimpleNamespace(stream=stream, data=data)
