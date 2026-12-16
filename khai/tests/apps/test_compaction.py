@@ -59,7 +59,19 @@ def test_compaction_is_on_by_default_with_the_default_policy():
     assert configured == settings().compaction == CompactionSettings()
     policy = configured.policy()
     assert (policy.trigger_ratio, policy.target_ratio, policy.keep_recent_exchanges) == (0.8, 0.6, 2)
-    assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (1024, 30, 4)
+    assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (4096, 120, 4)
+    assert policy.max_source_tokens == 65536
+
+
+@pytest.mark.parametrize("output_limit, expected", [(None, 4096), (16384, 4096), (2048, 2048), (512, 512)])
+def test_default_summary_output_is_lowered_to_the_model_output_limit(output_limit, expected):
+    assert CompactionSettings().policy(output_limit).max_output_tokens == expected
+
+
+def test_a_model_output_limit_below_the_default_summary_output_still_starts():
+    configured = settings(KHAI_LLM_MAX_OUTPUT_TOKENS="1024")
+    assert configured.compaction.max_output_tokens is None
+    assert configured.compaction.policy(configured.max_output_tokens).max_output_tokens == 1024
 
 
 def test_compaction_environment_configures_all_policy_limits():
@@ -70,10 +82,12 @@ def test_compaction_environment_configures_all_policy_limits():
         KHAI_CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS="512",
         KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS="7.5",
         KHAI_CONTEXT_MAX_SUMMARY_CALLS="2",
+        KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS="32000",
     ).compaction
     policy = configured.policy()
     assert (policy.trigger_ratio, policy.target_ratio, policy.keep_recent_exchanges) == (0.9, 0.5, 3)
     assert (policy.max_output_tokens, policy.timeout_seconds, policy.max_summary_calls) == (512, 7.5, 2)
+    assert policy.max_source_tokens == 32000
 
 
 @pytest.mark.parametrize(
@@ -87,6 +101,8 @@ def test_compaction_environment_configures_all_policy_limits():
         {"KHAI_CONTEXT_SUMMARY_TIMEOUT_SECONDS": "inf"},
         {"KHAI_CONTEXT_MAX_SUMMARY_CALLS": "0"},
         {"KHAI_CONTEXT_MAX_SUMMARY_CALLS": "abc"},
+        {"KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS": "0"},
+        {"KHAI_CONTEXT_SUMMARY_MAX_SOURCE_TOKENS": "1.5"},
         {"KHAI_LLM_MODEL": ""},
     ],
 )
@@ -114,14 +130,15 @@ def test_composition_uses_estimator_for_configured_model_and_all_shared_loop_age
     assert agents.intake.definition.model.model == ModelRef(
         provider="openai-compatible", name="configured-model"
     )
-    assert agents.intake.definition.compaction == configured.compaction.policy()
+    policy = configured.compaction.policy(configured.max_output_tokens)
+    assert agents.intake.definition.compaction == policy
     counter = agents.intake._builder._packer._counter
     assert isinstance(counter, EstimatedTokenCounter)
     if with_cv:
-        assert agents.supervisor._agent.definition.compaction == configured.compaction.policy()
+        assert agents.supervisor._agent.definition.compaction == policy
         assert agents.supervisor._agent._builder._packer._counter is counter
         binding = agents.intake._builder.dispatcher.registry.resolve(DELEGATE_TOOL)
-        assert binding.handler._agent._agent.definition.compaction == configured.compaction.policy()
+        assert binding.handler._agent._agent.definition.compaction == policy
         assert binding.handler._agent._agent._builder._packer._counter is counter
 
 

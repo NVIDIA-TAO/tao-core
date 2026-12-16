@@ -769,6 +769,100 @@ def test_unanswered_public_turn_cannot_be_hidden_by_summarizing_later_answered_t
     assert model.requests == [] and context.history == original
 
 
+def batched_policy(max_source_tokens):
+    return CompactionPolicy(
+        trigger_ratio=0.6,
+        target_ratio=0.4,
+        keep_recent_exchanges=1,
+        max_output_tokens=400,
+        timeout_seconds=1,
+        max_summary_calls=4,
+        max_source_tokens=max_source_tokens,
+    )
+
+
+def test_long_history_is_summarized_in_batches_within_the_source_cap():
+    context = ContextInput(
+        definition=definition(policy=batched_policy(3000)),
+        task={"text": "Continue"},
+        history=history(7),
+        session=SESSION,
+        invocation_id="new",
+    )
+    compacted, _, model, instance = asyncio.run(collect_compaction(context))
+    counts = [instance.count(request) for request in model.summary_requests]
+    assert len(counts) > 1 and all(count <= 3000 for count in counts)
+    sources = [json.loads(request.messages[1].content)["source_messages"] for request in model.summary_requests]
+    assert sources[0][0]["message_id"] == "user-0"
+    assert compacted.history_summary is not None and compacted.history == context.history
+
+
+def test_a_complete_block_larger_than_the_source_cap_is_still_summarized_alone():
+    context = ContextInput(
+        definition=definition(policy=batched_policy(100)),
+        task={"text": "Continue"},
+        history=history(7),
+        session=SESSION,
+        invocation_id="new",
+    )
+    compacted, _, model, _ = asyncio.run(collect_compaction(context))
+    sources = [json.loads(request.messages[1].content)["source_messages"] for request in model.summary_requests]
+    assert sources and all(len(batch) == 2 for batch in sources)
+    assert compacted.history_summary.source_count == 2 * len(sources)
+
+
+class TruncatesSummaryCall(ScriptedModel):
+    """Answers summary call ``failing`` with a truncated summary, as a too-small output cap does."""
+
+    def __init__(self, failing, **options):
+        super().__init__(**options)
+        self.failing = failing
+
+    async def generate(self, request):
+        turn = await super().generate(request)
+        if self.summary_requests and request is self.summary_requests[-1]:
+            if len(self.summary_requests) == self.failing:
+                return LLMTurn(text="Requirements: cut", finish_reason=FinishReason.MAX_TOKENS)
+        return turn
+
+
+def test_a_failed_call_toward_the_target_keeps_the_committed_summary_that_fits_the_budget(caplog):
+    # Calls 1 and 2 leave 6030 then 3784 estimated tokens against a 4600 budget and a 1840 target:
+    # call 3 only works toward the target, so its failure must not fail the invocation.
+    context = ContextInput(
+        definition=definition(policy=batched_policy(3000)),
+        task={"text": "Continue"},
+        history=history(7),
+        session=SESSION,
+        invocation_id="new",
+    )
+    model, instance = TruncatesSummaryCall(3), builder()
+    budget = instance.input_budget(context.definition)
+    with caplog.at_level(logging.WARNING, logger="khai.harness.context.compaction"):
+        compacted, snapshots, _, _ = asyncio.run(collect_compaction(context, model, instance))
+    assert len(model.summary_requests) == 3
+    assert compacted.history_summary == snapshots[-1].history_summary is not None
+    assert compacted.history == context.history
+    assert instance.count(instance.unpacked(compacted)) <= budget
+    stopped = [record for record in caplog.records if record.getMessage() == "context.compaction_stopped"]
+    assert len(stopped) == 1
+
+
+def test_a_failed_call_still_fails_while_the_request_exceeds_the_budget():
+    context = ContextInput(
+        definition=definition(policy=batched_policy(3000)),
+        task={"text": "Continue"},
+        history=history(7),
+        session=SESSION,
+        invocation_id="new",
+    )
+    model = TruncatesSummaryCall(2)  # After call 1 the request is still above the budget.
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(collect_compaction(context, model))
+    assert caught.value.code == "invalid_context_summary"
+    assert len(model.summary_requests) == 2
+
+
 def test_single_source_exchange_that_cannot_fit_is_not_split_or_sent_oversized():
     context = ContextInput(
         definition=definition(),

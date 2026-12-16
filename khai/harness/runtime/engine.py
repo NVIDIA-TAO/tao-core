@@ -13,7 +13,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -494,6 +494,12 @@ class ChatService:
                     "checkpoint_history_changed", "Original invocation history is append-only"
                 )
             stored = replace(stored, messages=messages, checkpoint=checkpoint)
+        if key == root_key and snapshot.definition.compaction is not None:
+            fingerprint = snapshot.definition_fingerprint
+            invocation_id = key.invocation_id if snapshot.history_summary is not None else None
+            refs = session.history_summary_refs
+            if fingerprint not in refs or refs[fingerprint] != invocation_id:
+                session = replace(session, history_summary_refs={**refs, fingerprint: invocation_id})
         await self._commit(
             RuntimeCommit(
                 commit_id=f"{snapshot.invocation_id}:checkpoint:{uuid.uuid4().hex}",
@@ -1032,12 +1038,22 @@ class ChatService:
         definition = self._agent.definition
         if definition.compaction is None:
             return None
-        for key in reversed(session.invocations):
+        fingerprint = self._agent.fingerprint
+        keys: Iterable[InvocationKey]
+        if fingerprint in session.history_summary_refs:
+            invocation_id = session.history_summary_refs[fingerprint]
+            if invocation_id is None:
+                return None
+            keys = (InvocationKey(session=session.key, invocation_id=invocation_id),)
+        else:
+            # Older sessions have no lookup result until the next gateway checkpoint.
+            keys = reversed(session.invocations)
+        for key in keys:
             state = await self._sessions.stores.invocations.load(key)
             if state is None or state.task.name != CHAT_TASK_NAME or state.agent != definition.ref:
                 continue
             saved = state.checkpoint.state
-            if saved.get("config_fingerprint") != self._agent.fingerprint:
+            if saved.get("config_fingerprint") != fingerprint:
                 continue
             value = saved.get("history_summary")
             if value is None:
@@ -1051,7 +1067,7 @@ class ChatService:
                 history,
                 session.key,
                 definition.ref,
-                self._agent.fingerprint,
+                fingerprint,
                 model=definition.model.model,
             )
             return summary

@@ -39,14 +39,17 @@ class CompactionPolicy:
     Ratios refer to the model request's available input-token budget, after reserving
     output and safety tokens. Recent exchanges remain verbatim. Summarization calls
     have their own bounded count, output and timeout within the invocation deadline.
+    ``max_source_tokens`` bounds one summary request's counted input, so a long history
+    is summarized in batches rather than in one request near the model's capacity.
     """
 
     trigger_ratio: float = 0.8
     target_ratio: float = 0.6
     keep_recent_exchanges: int = 2
-    max_output_tokens: int = 1024
-    timeout_seconds: float = 30.0
+    max_output_tokens: int = 4096
+    timeout_seconds: float = 120.0
     max_summary_calls: int = 4
+    max_source_tokens: int = 65536
 
     def __post_init__(self) -> None:
         for name in ("trigger_ratio", "target_ratio", "timeout_seconds"):
@@ -62,7 +65,12 @@ class CompactionPolicy:
             raise ValidationError(
                 "invalid_compaction_policy", "Require 0 < target_ratio < trigger_ratio <= 1"
             )
-        for name in ("keep_recent_exchanges", "max_output_tokens", "max_summary_calls"):
+        for name in (
+            "keep_recent_exchanges",
+            "max_output_tokens",
+            "max_summary_calls",
+            "max_source_tokens",
+        ):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValidationError(

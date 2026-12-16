@@ -7,12 +7,12 @@ AppConfig)."""
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from khai.core.errors import ValidationError
 
-from khai.apps.config.compaction import DEFAULT_SUMMARY_OUTPUT_TOKENS, CompactionSettings
+from khai.apps.config.compaction import CompactionSettings
 
 DEFAULT_LLM_API_KEY_ENV_VAR = "KHAI_LLM_API_KEY"
 # Intake's reasoning effort (KHAI_LLM_EFFORT, the CLI's /effort; harness.agents.intake.EFFORTS).
@@ -264,16 +264,13 @@ class LLMSettings:
                 raise ValidationError("invalid_llm_setting", "compaction must be typed settings")
             if (
                 self.max_output_tokens is not None
+                and self.compaction.max_output_tokens is not None
                 and self.compaction.max_output_tokens > self.max_output_tokens
             ):
-                if self.compaction.max_output_tokens != DEFAULT_SUMMARY_OUTPUT_TOKENS:
-                    raise ValidationError(
-                        "invalid_compaction_setting",
-                        "Summary output limit exceeds KHAI_LLM_MAX_OUTPUT_TOKENS",
-                    )
-                # the default summary cap fits a model with a smaller output limit
-                fitted = replace(self.compaction, max_output_tokens=self.max_output_tokens)
-                object.__setattr__(self, "compaction", fitted)
+                raise ValidationError(
+                    "invalid_compaction_setting",
+                    "Summary output limit exceeds KHAI_LLM_MAX_OUTPUT_TOKENS",
+                )
         if self.deft is not None and not isinstance(self.deft, DeftModelSettings):
             raise ValidationError("invalid_llm_setting", "Expected a DEFT profile")
         if self.sdg is not None and not isinstance(self.sdg, SdgSettings):

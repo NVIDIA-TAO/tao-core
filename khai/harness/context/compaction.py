@@ -131,7 +131,9 @@ class ContextCompactor:
     ) -> ContextInput:
         """Count before sending; checkpoint each accepted summary before using it.
 
-        Failure is explicit, never a fallback to silently dropping required history.
+        Failure is explicit, never a fallback to silently dropping required history. Once a
+        summary committed here brings the request within budget, a later summary call only
+        works toward the target: if it fails, the committed context is returned as it is.
         The callback persists full original history and summary together. Counters,
         content-free diagnostics and all summary calls stay within the run deadline.
         """
@@ -154,6 +156,7 @@ class ContextCompactor:
             if used <= int(policy.trigger_ratio * budget):
                 observation.outcome = "skipped"
                 return context
+            committed = False
             for kind in (SummaryKind.HISTORY, SummaryKind.EXCHANGE):
                 while self.calls < policy.max_summary_calls:
                     candidate = await self._candidate(context, kind)
@@ -163,19 +166,35 @@ class ContextCompactor:
                     self.calls += 1
                     await checkpoint(context)  # Record attempted summary work before the provider call.
                     started = time.monotonic()
-                    turn = await with_retries(
-                        lambda request=request: self._summarize(request, policy.timeout_seconds),
-                        builder.retries,
-                        on_retry=notice_logger(_LOGGER, model=request.model.model.name, purpose="compaction"),
-                    )
-                    if (
-                        turn.finish_reason is not FinishReason.END_TURN
-                        or turn.tool_calls
-                        or not turn.text.strip()
-                    ):
-                        raise ProviderError(
-                            "invalid_context_summary", "Summarizer returned no complete summary"
+                    notice = notice_logger(_LOGGER, model=request.model.model.name, purpose="compaction")
+                    try:
+                        turn = await with_retries(
+                            lambda request=request: self._summarize(request, policy.timeout_seconds),
+                            builder.retries,
+                            on_retry=notice,
                         )
+                        if (
+                            turn.finish_reason is not FinishReason.END_TURN
+                            or turn.tool_calls
+                            or not turn.text.strip()
+                        ):
+                            raise ProviderError(
+                                "invalid_context_summary", "Summarizer returned no complete summary"
+                            )
+                    except ProviderError as error:
+                        # The request already fits its budget: this call only works toward the target.
+                        if not committed or used > budget:
+                            raise
+                        log_event(
+                            _LOGGER,
+                            "context.compaction_stopped",
+                            level=logging.WARNING,
+                            error_code=error.code,
+                            input_tokens=used,
+                            input_budget_tokens=budget,
+                            summary_calls=self.calls,
+                        )
+                        return context
                     # Input framing is not completion tokenization. Enforce the explicit
                     # provider output cap and validate reported usage when available;
                     # independently count the complete subsequent model request below.
@@ -240,7 +259,7 @@ class ContextCompactor:
                             },
                             invocation_id=context.invocation_id,
                         )
-                    context, used = updated, after
+                    context, used, committed = updated, after, True
                     if used <= int(policy.target_ratio * budget):
                         return context
             if used > budget:
@@ -263,9 +282,13 @@ class ContextCompactor:
         return await asyncio.to_thread(lambda: self._builder.count(self._builder.unpacked(context)))
 
     async def _candidate(self, context: ContextInput, kind: SummaryKind):
-        """Choose the largest complete source prefix that the summarizer can itself receive: its
-        request, its end and the skills it loaded that the summary may keep (an exchange's: those
-        the previous summary kept and those its new messages loaded).
+        """Choose the largest complete source prefix within ``max_source_tokens``: its request, its
+        end and the skills it loaded that the summary may keep (an exchange's: those the previous
+        summary kept and those its new messages loaded).
+
+        A larger prefix makes one slow, uncached request whose summary must squeeze far more
+        text into the same output cap. When even the first complete block exceeds the batch
+        size, that block alone is used if the model can still receive it.
 
         An exchange's messages are sent as the agent saw them: a long result it read as its
         summary (``tool_results.request_exchange``)."""
@@ -321,6 +344,9 @@ class ContextCompactor:
             request.require_supported_by(self._builder.capabilities)
             count = await asyncio.to_thread(self._builder.count, request)
             if count > budget:
+                break
+            if count > policy.max_source_tokens:
+                selected = selected or (request, stop, loaded)
                 break
             selected = request, stop, loaded
         if selected is None:

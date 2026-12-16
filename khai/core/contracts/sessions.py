@@ -3,8 +3,9 @@
 
 """User-facing transcript and references, separate from private agent invocations."""
 
-from dataclasses import dataclass
-from typing import ClassVar
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, ClassVar
 
 from khai.core.contracts._wire import WireRecord
 from khai.core.contracts.agents import AgentRef
@@ -72,6 +73,15 @@ class SessionState(WireRecord):
     next_event_sequence: int = 1
     created_at: str | None = None
     updated_at: str | None = None
+    # Config fingerprint -> invocation ID. A recorded None means no public summary exists.
+    history_summary_refs: Mapping[str, str | None] = field(default_factory=dict, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        record = super().to_dict()
+        if not self.history_summary_refs:
+            # Preserve the serialized form of pre-index sessions and commit digests.
+            del record["history_summary_refs"]
+        return record
 
     def _validate(self) -> None:
         if self.version < 0 or self.next_event_sequence <= 0:
@@ -83,10 +93,20 @@ class SessionState(WireRecord):
             raise ValidationError(
                 "invalid_gateway_history", "Historical gateway references must be unique and past"
             )
-        if len(self.invocations) != len(set(self.invocations)):
+        invocation_keys = set(self.invocations)
+        if len(self.invocations) != len(invocation_keys):
             raise ValidationError("duplicate_invocation", "Invocation references must be unique")
         if any(key.session != self.key for key in self.invocations):
             raise ValidationError("invalid_invocation", "Invocation reference belongs to another session")
+        for fingerprint, invocation_id in self.history_summary_refs.items():
+            require_non_empty("config_fingerprint", fingerprint)
+            if (
+                invocation_id is not None
+                and InvocationKey(session=self.key, invocation_id=invocation_id) not in invocation_keys
+            ):
+                raise ValidationError(
+                    "invalid_summary_reference", "History summary invocation is not registered"
+                )
         ids = [message.message_id for message in self.transcript]
         if len(ids) != len(set(ids)):
             raise ValidationError("duplicate_message", "Transcript message IDs must be unique")
