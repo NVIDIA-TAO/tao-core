@@ -7,7 +7,7 @@
     "root": "gears",
     "execution": {
       "images": {
-        "pytorch": "ghcr.io/nvidia-tao/khai-pytorch@sha256:5e1cfb752d4b458e927289e50452447f409ddfee047da1d9eeb1381df9bbe2cb",
+        "pytorch": "ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553",
         "deploy": "ghcr.io/nvidia-tao/khai-deploy@sha256:a5afc822b8662b64a299d3a12ae50bdf5fd6573c49727d273c9afa74dceb07a8",
         "data_services": "ghcr.io/nvidia-tao/khai-data-services@sha256:f2ab2e1d70e833bb9493705f9a74383b654496917a9886a8f5b586d42a60ac94"
       },
