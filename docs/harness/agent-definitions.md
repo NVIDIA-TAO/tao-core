@@ -12,6 +12,18 @@ tool implementation, select a CV recipe, or deliver a user response.
   receives; an internal agent receives none). `input_budget` is the context less
   the output and the reserve; `fingerprint(dispatcher)` identifies the definition
   and its tool bindings for each invocation.
+- **ToolChoicePolicy** (optional `AgentDefinition.tool_choice`): when the tool
+  loop makes the model call a tool, for endpoints that rarely call tools on their
+  own and describe (or claim) the call in text instead. `require_until`: every
+  model call sends `tool_choice: required` until one of these tools succeeded in
+  the run or a tool call failed; from then on the model chooses (it may fix the
+  refused call or report the refusal; forcing past a refusal made models loop on
+  read-only calls). `retry_tool` with `retry_markers`: when a reply
+  calls no tool, holds every marker at the start of a line (outside `<think>`
+  blocks) and the tool was not called in the run, the same request is sent once
+  more forcing that tool (logged as `llm.tool_choice_retry`); the text reply is
+  dropped. Its tools must be allowed tools. A definition without one sends no
+  `tool_choice`, and keeps its fingerprint.
 - **ToolRef**: exact name/version pair. One definition exposes at most one version
   of a tool name because model tool calls contain a name, not a version.
 - **ExecutionLimits**: explicit model-turn, tool-call and handoff limits; context

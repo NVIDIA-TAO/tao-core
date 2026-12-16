@@ -836,3 +836,54 @@ def test_rejection_metadata_only_keeps_known_parameter_and_type(config, model_re
         asyncio.run(run())
     assert "provider_parameter" not in caught.value.detail and "provider_type" not in caught.value.detail
     assert "PRIVATE_" not in repr(caught.value.info.to_dict())
+
+
+TOOL = ToolDefinition(name="cv_agent", version="1", description="Hand over", input_schema={"type": "object"})
+
+
+@pytest.mark.parametrize(
+    "choice,chat,responses",
+    [
+        (None, None, None),
+        ("required", "required", "required"),
+        (
+            "cv_agent",
+            {"type": "function", "function": {"name": "cv_agent"}},
+            {"type": "function", "name": "cv_agent"},
+        ),
+    ],
+)
+def test_a_tool_choice_is_sent_in_both_apis(model_request, choice, chat, responses) -> None:
+    from khai.integrations.llm import openai as adapter
+
+    request = replace(model_request, tools=(TOOL,), tool_choice=choice)
+    payloads = (
+        adapter._request_payload(request, OutputTokenParameter.MAX_COMPLETION_TOKENS),
+        adapter._responses_payload(request),
+    )
+    assert [payload.get("tool_choice") for payload in payloads] == [chat, responses]
+
+
+@pytest.mark.parametrize("tools,choice", [((), "required"), ((TOOL,), "other_tool")])
+def test_a_tool_choice_must_name_a_request_tool(model_request, tools, choice) -> None:
+    with pytest.raises(ValidationError):
+        replace(model_request, tools=tools, tool_choice=choice)
+
+
+def test_a_tool_call_only_assistant_turn_is_sent_with_null_content(model_request) -> None:
+    from khai.integrations.llm import openai as adapter
+
+    call = ToolCall(call_id="c1", name="cv_agent", arguments={"instruction": "propose"})
+    result = ToolResult.succeeded("c1", {"report": "Proposed."})
+    request = replace(
+        model_request,
+        tools=(TOOL,),
+        messages=(
+            *model_request.messages,
+            Message(role=Role.ASSISTANT, tool_calls=(call,)),
+            Message.from_tool_result(result),
+        ),
+    )
+    sent = adapter._request_payload(request, OutputTokenParameter.MAX_COMPLETION_TOKENS)["messages"]
+    # Cosmos (vLLM behind LiteLLM) refuses "": "Empty content is not allowed for assistant messages".
+    assert sent[2]["content"] is None and sent[2]["tool_calls"][0]["id"] == "c1"

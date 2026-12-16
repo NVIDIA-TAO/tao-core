@@ -24,7 +24,7 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
 from khai.core.contracts.sessions import ConversationMessage
 from khai.core.interfaces.llm import LLMPort
-from khai.harness.agents.cv_agent import CV_AGENT, DELEGATE_RULES, DELEGATE_TOOL
+from khai.harness.agents.cv_agent import CV_AGENT, DELEGATE_RULES, DELEGATE_TOOL, INTAKE_TOOL_CHOICE
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_DELEGATE_RULES, FEEDBACK_TOOL
 from khai.harness.agents.instructions import INTAKE, agent_instructions
@@ -107,6 +107,7 @@ def intake_definition(
         gateway=True,
         history_messages=history_messages,
         retrieval=retrieval,
+        tool_choice=None if settings is None else INTAKE_TOOL_CHOICE,
     )
 
 

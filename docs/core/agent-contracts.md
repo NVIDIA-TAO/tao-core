@@ -32,7 +32,7 @@ These records support Agent Definition, Tool Registry/Dispatcher, Session Lifecy
 | InvocationStore / InvocationState | One agent invocation's private model/tool history, checkpoint and outcome reference. |
 | RunStore (reserved interface) | DEFT execution state/events under Plan → Project → Run → Job; separate from the conversation session. |
 
-LLMRequest is the assembled input for one LLMPort call. One user-submitted UserRequest may cause several LLMRequests; UserRequestStore does not store those model API requests.
+LLMRequest is the assembled input for one LLMPort call. Its optional `tool_choice` is `REQUIRE_TOOL` (`required`: the model must call one of the request's tools) or the name of one of its tools (the model must call that tool); None leaves the choice to the provider's default and sends nothing. One user-submitted UserRequest may cause several LLMRequests; UserRequestStore does not store those model API requests.
 
 ## Serialization and validation
 

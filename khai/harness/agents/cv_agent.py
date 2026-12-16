@@ -27,9 +27,9 @@ from typing import Any
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
-from khai.core.contracts.tools import ToolDefinition
+from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKind
 from khai.harness import __version__
-from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
+from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolChoicePolicy, ToolRef
 from khai.harness.agents.khai_cv_tool import (
     CV_AGENT_NAME,
     CV_AGENT_ROLE,
@@ -39,7 +39,7 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_tool_refs,
 )
 from khai.harness.agents.retrieval import RetrievalPolicy
-from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
+from khai.harness.agents.task_agent import AgentRun, SubAgent, SubAgentHandler
 from khai.harness.tools.registry import BoundTool, ToolEffect
 
 CV_AGENT = AgentRef(name=CV_AGENT_NAME, version=__version__)
@@ -81,6 +81,17 @@ requests through `plan_command`. Handle inference profile questions directly in 
 
 The CV agent reports the proposal, missing user inputs, or the operator setup required.
 """
+
+
+NEEDS_FROM_USER = "Needs from the user:"
+NO_PROPOSAL = "proposal_not_stored"  # the CV agent's report claims a proposal that it never stored
+PROPOSE_TOOL = "plan_propose"
+# The CV agent calls its tools until its proposal is stored or a tool refuses a call (it then fixes
+# the call or reports the refusal): a model that would only describe the proposal is made to call them.
+CV_TOOL_CHOICE = ToolChoicePolicy(require_until=(PROPOSE_TOOL,))
+# Intake wrote the CV agent's request (``Goal:``, ``Workflow:``…) as its reply instead of handing it
+# over with ``cv_agent``: the same model call is made again, forcing ``cv_agent``.
+INTAKE_TOOL_CHOICE = ToolChoicePolicy(retry_tool=DELEGATE_TOOL_NAME, retry_markers=("Goal:", "Workflow:"))
 
 
 class CvInstruction(str, Enum):
@@ -143,12 +154,40 @@ def cv_agent_definition(
         allowed_tools=khai_cv_tool_refs(CV_AGENT_ROLE),
         input_schema=TASK_SCHEMA,
         retrieval=retrieval,
+        tool_choice=CV_TOOL_CHOICE,
     )
 
 
 def cv_task(arguments: Mapping[str, Any]) -> CvTask:
     """The CV agent's task from a ``cv_agent`` call's arguments (``DELEGATE_SCHEMA``)."""
     return CvTask(instruction=CvInstruction(arguments["instruction"]), intent=arguments["intent"])
+
+
+def require_proposal(run: AgentRun) -> ToolFailure | None:
+    """A CV agent run that ends without a stored proposal, unless its report asks the user for
+    missing inputs (``Needs from the user:``), fails with ``proposal_not_stored``: its report (also
+    one that says a plan is proposed, or explains a refusal) comes with the failure, so Intake
+    never tells the user a plan waits for approval when none does.
+    """
+    names = {call.call_id: call.name for message in run.messages for call in message.tool_calls}
+    results = [
+        (names.get(message.tool_call_id), message.tool_result.ok)
+        for message in run.messages
+        if message.tool_call_id is not None and message.tool_result is not None
+    ]
+    if any(name == PROPOSE_TOOL and ok for name, ok in results):
+        return None
+    if (run.report or "").lstrip().startswith(NEEDS_FROM_USER):
+        return None
+    refused = [name for name, ok in results if name and not ok]
+    return ToolFailure(
+        kind=ToolFailureKind.TOOL_ERROR,
+        message=(
+            "No plan proposal was stored (plan_propose never succeeded), whatever the CV agent's report"
+            " says: nothing waits for the user's approval. The CV agent's report: " + (run.report or "")
+        ),
+        details={"code": NO_PROPOSAL, "calls": [name for name, _ in results if name], "refused": refused},
+    )
 
 
 def cv_agent_binding(agent: SubAgent) -> BoundTool:
@@ -164,5 +203,5 @@ def cv_agent_binding(agent: SubAgent) -> BoundTool:
         ),
         input_schema=DELEGATE_SCHEMA,
     )
-    handler = SubAgentHandler(agent, "CV agent", cv_task)
+    handler = SubAgentHandler(agent, "CV agent", cv_task, require_proposal)
     return BoundTool(definition=definition, handler=handler, effect=ToolEffect.SIDE_EFFECTING)

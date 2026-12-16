@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from khai.core.contracts.llm import (
+    REQUIRE_TOOL,
     FinishReason,
     LLMRequest,
     LLMTurn,
@@ -384,6 +385,12 @@ def _request_payload(request: LLMRequest, token_parameter: OutputTokenParameter)
             }
             for tool in request.tools
         ]
+    if request.tool_choice is not None:
+        payload["tool_choice"] = (
+            REQUIRE_TOOL
+            if request.tool_choice == REQUIRE_TOOL
+            else {"type": "function", "function": {"name": request.tool_choice}}
+        )
     if request.response_schema is not None:
         payload["response_format"] = {
             "type": "json_schema",
@@ -427,6 +434,12 @@ def _responses_payload(request: LLMRequest) -> dict[str, Any]:
             }
             for tool in request.tools
         ]
+    if request.tool_choice is not None:
+        payload["tool_choice"] = (
+            REQUIRE_TOOL
+            if request.tool_choice == REQUIRE_TOOL
+            else {"type": "function", "name": request.tool_choice}
+        )
     if request.response_schema is not None:
         payload["text"] = {
             "format": {
@@ -451,6 +464,10 @@ def _encode_message(message: Message) -> dict[str, Any]:
                 separators=(",", ":"),
             )
     if message.tool_calls:
+        if not message.content:
+            # A tool-call-only assistant turn has null content: some endpoints refuse an empty string
+            # ("Empty content is not allowed for assistant messages").
+            encoded["content"] = None
         encoded["tool_calls"] = [
             {
                 "id": call.call_id,

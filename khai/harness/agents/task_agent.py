@@ -248,13 +248,21 @@ class SubAgentHandler:
 
     Each run is appended to ``context.agent_runs`` so the caller can persist it as the agent's own
     invocation; a turn starts at most ``context.max_handoffs`` of them, of every sub-agent together.
-    ``label`` names the agent in a failure's message ("CV agent").
+    ``label`` names the agent in a failure's message ("CV agent"). ``check``, when given, may turn
+    a successful run into a failure (the CV agent's report claims a proposal it never stored).
     """
 
-    def __init__(self, agent: SubAgent, label: str, task: Callable[[Mapping[str, Any]], PlanTask]) -> None:
+    def __init__(
+        self,
+        agent: SubAgent,
+        label: str,
+        task: Callable[[Mapping[str, Any]], PlanTask],
+        check: Callable[[AgentRun], ToolFailure | None] | None = None,
+    ) -> None:
         self._agent = agent
         self._label = label
         self._task = task
+        self._check = check
 
     async def __call__(
         self, arguments: Mapping[str, Any], context: ToolContext
@@ -274,4 +282,8 @@ class SubAgentHandler:
                 message=f"The {self._label} failed: {info.message}",
                 details={"code": info.code},
             )
+        if self._check is not None:
+            failure = self._check(run)
+            if failure is not None:
+                return failure
         return {"report": run.report}

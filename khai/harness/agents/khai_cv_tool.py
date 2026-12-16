@@ -44,7 +44,9 @@ DEFAULT_MAX_HANDOFFS = 2
 MAX_OUTPUT_BYTES = 200_000
 
 TOOL_VERSION = "1"
-TEXT_SCHEMA = {"type": "string", "pattern": r"\S"}
+# Not ``"pattern": r"\S"``: endpoints that constrain a forced tool call's arguments to the schema
+# (guided decoding) read a pattern as the whole string, which then holds exactly one character.
+TEXT_SCHEMA = {"type": "string", "minLength": 1}
 # An agent task's ``earlier_reports``: the agent's earlier reports, oldest first.
 REPORTS_SCHEMA = {"type": "array", "items": {"type": "string"}}
 

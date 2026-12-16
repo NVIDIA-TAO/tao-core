@@ -240,6 +240,9 @@ def require_continuation_binding(messages: tuple[Message, ...], model: ModelRef)
             )
 
 
+REQUIRE_TOOL = "required"  # ``LLMRequest.tool_choice``: the model must call one of the tools
+
+
 @dataclass(frozen=True, kw_only=True)
 class LLMRequest(WireRecord):
     """Assembled input for one model call, distinct from a user-submitted UserRequest."""
@@ -249,6 +252,9 @@ class LLMRequest(WireRecord):
     messages: tuple[Message, ...]
     tools: tuple[ToolDefinition, ...] = ()
     response_schema: Mapping[str, Any] | None = None
+    # None: the provider's default (the model may answer without a tool). ``REQUIRE_TOOL``: the
+    # model must call one of ``tools``. A tool's name: the model must call that tool.
+    tool_choice: str | None = None
 
     def _validate(self) -> None:
         require_non_empty("request_id", self.request_id)
@@ -257,6 +263,10 @@ class LLMRequest(WireRecord):
         names = [tool.name for tool in self.tools]
         if len(names) != len(set(names)):
             raise ValidationError("duplicate_tool", "Model-visible tool names must be unique")
+        if self.tool_choice is not None and (
+            not self.tools or (self.tool_choice != REQUIRE_TOOL and self.tool_choice not in names)
+        ):
+            raise ValidationError("invalid_tool_choice", "A tool choice must name one of the request's tools")
         if pending_tool_calls(self.messages):
             raise ValidationError("missing_tool_result", "Model input contains unresolved tool calls")
         require_continuation_binding(self.messages, self.model.model)

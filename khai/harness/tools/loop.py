@@ -5,12 +5,13 @@
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.invocations import AgentPhase
-from khai.core.contracts.llm import LLMRequest, LLMTurn, Message, pending_tool_calls
+from khai.core.contracts.llm import REQUIRE_TOOL, LLMRequest, LLMTurn, Message, pending_tool_calls
 from khai.core.errors import BudgetExceeded, CapabilityError, KhaiError, ProviderError
 from khai.core.interfaces.llm import LLMPort
 from khai.core.llm.retry import RetryPolicy, with_retries
@@ -22,6 +23,7 @@ from khai.harness.tools.dispatcher import DispatchContext
 from khai.harness.tools.registry import ToolContext
 
 if TYPE_CHECKING:
+    from khai.harness.agents.definitions import ToolChoicePolicy
     from khai.harness.context.builder import ContextBuilder, ContextInput
 
 _LOGGER = logging.getLogger(__name__)
@@ -154,7 +156,18 @@ async def _run(
             request = prepared.request
         model_turns += 1
         await save(context)
+        policy = definition.tool_choice
+        if policy is not None and request.tools and _tools_required(policy, exchange):
+            request = replace(request, tool_choice=REQUIRE_TOOL)
         turn = await _generate(llm, request, limits.model_timeout_seconds, builder.retries)
+        retry = _retry_tool(policy, turn, exchange, request)
+        if retry is not None:
+            # The reply wrote what the tool call should carry instead of calling it: ask once more,
+            # forcing the call. The text-only reply is dropped.
+            log_event(_LOGGER, "llm.tool_choice_retry", tool=retry)
+            turn = await _generate(
+                llm, replace(request, tool_choice=retry), limits.model_timeout_seconds, builder.retries
+            )
         if not turn.tool_calls or not definition.allowed_tools:
             return ToolLoopResult(
                 turn=turn,
@@ -181,6 +194,48 @@ async def _run(
         "tool_rounds_exhausted",
         f"The model still asked for tools after {limits.max_model_turns} calls",
     )
+
+
+def _tool_rounds(exchange: tuple[Message, ...]) -> tuple[dict[str, str], dict[str, bool]]:
+    """Each call's tool name by call id, and each result's success by call id."""
+    names = {call.call_id: call.name for message in exchange for call in message.tool_calls}
+    results = {
+        message.tool_call_id: message.tool_result.ok
+        for message in exchange
+        if message.tool_call_id is not None and message.tool_result is not None
+    }
+    return names, results
+
+
+def _tools_required(policy: "ToolChoicePolicy", exchange: tuple[Message, ...]) -> bool:
+    """``policy.require_until``: no release tool succeeded yet and no tool call failed in the run."""
+    if not policy.require_until:
+        return False
+    names, results = _tool_rounds(exchange)
+    if not all(results.values()):
+        return False
+    return not any(names.get(call_id) in policy.require_until for call_id in results)
+
+
+_THINK = re.compile(r"<think>.*?(</think>|$)", re.DOTALL)
+
+
+def _retry_tool(
+    policy: "ToolChoicePolicy | None", turn: LLMTurn, exchange: tuple[Message, ...], request: LLMRequest
+) -> str | None:
+    """``policy.retry_tool`` when ``turn`` wrote its request (every marker) without calling it."""
+    if policy is None or policy.retry_tool is None or turn.tool_calls:
+        return None
+    if policy.retry_tool not in {tool.name for tool in request.tools}:
+        return None
+    names, _ = _tool_rounds(exchange)
+    if policy.retry_tool in names.values():
+        return None
+    lines = [line.lstrip(" \t>*#`-_").lower() for line in _THINK.sub("", turn.text).splitlines()]
+    markers = [marker.lower() for marker in policy.retry_markers]
+    if all(any(line.startswith(marker) for line in lines) for marker in markers):
+        return policy.retry_tool
+    return None
 
 
 async def _generate(

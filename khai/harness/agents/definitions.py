@@ -91,6 +91,33 @@ class ExecutionLimits:
             object.__setattr__(self, name, float(getattr(self, name)))
 
 
+@dataclass(frozen=True, kw_only=True)
+class ToolChoicePolicy:
+    """When the tool loop makes the model call a tool (``LLMRequest.tool_choice``).
+
+    Some endpoints rarely call tools on their own: they write what they would do (or claim it was
+    done) as text. ``require_until``: every model call must call a tool until one of these tools
+    succeeded in the run or a tool call failed; from then on the model chooses (it may fix the
+    refused call, or report the refusal). Forcing past a refusal made models loop on read-only
+    calls until ``tool_rounds_exhausted``. ``retry_tool`` with ``retry_markers``: when a reply calls no tool,
+    holds every marker at the start of a line (outside ``<think>`` blocks) and ``retry_tool`` was not
+    called in the run, the same request is sent once more, forcing ``retry_tool``.
+    """
+
+    require_until: tuple[str, ...] = ()
+    retry_tool: str | None = None
+    retry_markers: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in (*self.require_until, *((self.retry_tool,) if self.retry_tool else ())):
+            if _TOOL_NAME_PATTERN.fullmatch(name) is None:
+                raise ValidationError("invalid_tool_choice", "Tool choice names an invalid tool")
+        if bool(self.retry_tool) != bool(self.retry_markers):
+            raise ValidationError("invalid_tool_choice", "A retry tool needs its markers")
+        for marker in self.retry_markers:
+            require_non_empty("retry_markers", marker)
+
+
 def _freeze_schema_value(value: Any) -> Any:
     """Copy finite JSON into immutable containers without a core-private import."""
     if value is None or type(value) in (str, bool, int):
@@ -132,6 +159,7 @@ class AgentDefinition:
     gateway: bool = False
     history_messages: int = 0
     compaction: CompactionPolicy | None = None
+    tool_choice: ToolChoicePolicy | None = None
 
     def __post_init__(self) -> None:
         _require_instance("ref", self.ref, AgentRef)
@@ -166,6 +194,11 @@ class AgentDefinition:
 
         if self.compaction is not None:
             _require_instance("compaction", self.compaction, CompactionPolicy)
+        if self.tool_choice is not None:
+            _require_instance("tool_choice", self.tool_choice, ToolChoicePolicy)
+            chosen = {*self.tool_choice.require_until, self.tool_choice.retry_tool} - {None}
+            if not chosen <= set(names):
+                raise ValidationError("invalid_tool_choice", "A tool choice must name an allowed tool")
         if self.retrieval is not None:
             _require_instance("retrieval", self.retrieval, RetrievalPolicy)
         for name in ("input_schema", "output_schema"):
@@ -212,8 +245,11 @@ class AgentDefinition:
 
     def fingerprint(self, dispatcher: ToolDispatcher) -> str:
         """Identify everything behind the agent's replies: the definition and its tool bindings."""
+        # ``tool_choice`` only when set, so definitions without one keep their fingerprints.
+        choice = {} if self.tool_choice is None else {"tool_choice": asdict(self.tool_choice)}
         return digest(
             {
+                **choice,
                 "agent": self.ref.to_dict(),
                 "task_name": self.task_name,
                 "instructions": self.instructions,
