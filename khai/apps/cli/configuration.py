@@ -21,7 +21,7 @@ def show_registry_status(client, renderer):
     if not user["HF_TOKEN"]:
         renderer.info("Hugging Face is anonymous. Use /hugging_face for gated or private downloads.")
     if not user["NGC_API_KEY"]:
-        renderer.info("NGC downloads need a key. Set one with /ngc_api.")
+        renderer.info("NGC is anonymous: public models only. Use /ngc_api for private downloads.")
 
 
 EFFORTS = {
