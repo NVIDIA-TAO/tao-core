@@ -13,7 +13,7 @@ from khai.integrations.llm.config_probe import check_setting
 from khai.apps.bootstrap.llm import resolve_llm_settings
 from khai.apps.bootstrap.profiles import PlanProfiles
 from khai.apps.config.app import AppConfig
-from khai.apps.config.llm import LLM_EFFORTS, LLMSettings
+from khai.apps.config.llm import LLM_EFFORTS, SDG_KEYS, LLMSettings, SdgSettings
 from khai.apps.config.workspace import PROFILES, RESTART, SYSTEM_DEFAULTS, TOKENS, atomic_text
 
 # The launchers read these from config.yaml too, so they are saved as plain decimal numbers.
@@ -61,6 +61,8 @@ class GatewayConfiguration:
                 self._stage_system(body)
             elif kind == "effort":
                 await self._update_effort(body)
+            elif kind == "sdg":
+                await self._update_sdg(body)
             else:
                 await self._update_user(kind, body)
             return self.public()
@@ -96,6 +98,33 @@ class GatewayConfiguration:
         self.store.update("userconfig", patch)
         self.active.update(patch)
         if activate:
+            activate()
+
+    async def _update_sdg(self, body):
+        """Save the synthetic-data services (``/model sdg``: the image generator's URL, model and key, the
+        PAS verifier's URL, model (empty: a PAS verify service; else a chat VLM asked for the attributes) and
+        key; a key may be empty, and both URLs empty remove the profile) and apply
+        them at once: the agents are rebuilt with them from the current model settings, so the next
+        segment's generate step uses them. The services are not called here: a generate Job checks them
+        before it spends anything."""
+        if set(body) != set(SDG_KEYS) or any(type(v) is not str for v in body.values()):
+            raise ValidationError("invalid_config", "Supply all fields for this configuration group")
+        body = {k: v.strip() for k, v in body.items()}
+        for name in ("api_key", "verifier_api_key"):
+            key = body[name]
+            if key and (not key.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in key)):
+                raise ValidationError("invalid_credential", "The credential contains unsupported characters")
+        patch = {SDG_KEYS[name]: value for name, value in body.items()}
+        candidate = {**self.active, **patch}
+        sdg = SdgSettings.from_environment(candidate)
+        activate = llm = None
+        if self.profiles.current is not None and self.prepare is not None:
+            llm = self.profiles.bind(replace(self.profiles.current[0], sdg=sdg))
+            activate = await self.prepare(llm)
+        self.store.update("userconfig", patch)
+        self.active.update(patch)
+        if activate:
+            self.profiles.publish_credentials(llm, candidate, self.profiles.history)
             activate()
 
     async def _update_user(self, kind, body):

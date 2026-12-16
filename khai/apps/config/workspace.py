@@ -14,6 +14,8 @@ import yaml
 
 from khai.core.errors import ValidationError
 
+from khai.apps.config.llm import SDG_KEYS
+
 PROFILES = {"khai": "KHAI_LLM_", "deft": "KHAI_DEFT_"}
 TOKENS = {"hugging_face": "HF_TOKEN", "ngc_api": "NGC_API_KEY"}
 # KHAI_LLM_EFFORT: Intake's reasoning effort (high or low; empty means high), set with /effort.
@@ -21,8 +23,9 @@ USER_KEYS = (
     {prefix + field for prefix in PROFILES.values() for field in ("BASE_URL", "MODEL", "API_KEY")}
     | set(TOKENS.values())
     | {"KHAI_LLM_EFFORT"}
+    | set(SDG_KEYS.values())
 )
-SECRETS = {"KHAI_LLM_API_KEY", "KHAI_DEFT_API_KEY", *TOKENS.values()}
+SECRETS = {"KHAI_LLM_API_KEY", "KHAI_DEFT_API_KEY", SDG_KEYS["api_key"], SDG_KEYS["verifier_api_key"], *TOKENS.values()}
 SYSTEM_DEFAULTS = {
     "KHAI_LLM_MAX_CONTEXT_TOKENS": "1000000", "KHAI_LLM_MAX_OUTPUT_TOKENS": "16384",
     "KHAI_LLM_TIMEOUT_SECONDS": "240", "KHAI_GATEWAY_PORT": "8650",
@@ -116,7 +119,7 @@ class WorkspaceConfig:
             candidates = set(file_keys) | {name for name in source if name.startswith("KHAI_")}
             for k in candidates - USER_KEYS - BOOTSTRAP - RETIRED:
                 if not k.startswith((
-                    "KHAI_VLM_", "KHAI_HARNESS_KEY_", "KHAI_DEFT_KEY_", *LAUNCHER_PREFIXES,
+                    "KHAI_VLM_", "KHAI_HARNESS_KEY_", "KHAI_DEFT_KEY_", "KHAI_SDG_KEY_", *LAUNCHER_PREFIXES,
                 )) and k not in (custom, "KHAI_LLM_API_KEY_ENV"):
                     system.setdefault(k, source[k])
             # An earlier import also copied the launcher's own settings; the launcher never reads them here.

@@ -678,7 +678,7 @@ def test_a_plan_the_model_does_not_observe_gets_an_observation_from_its_facts(cv
     assert observation["source"] == "facts"
     text = observation["observation"]
     assert text.startswith("A full DEFT loop: rounds of gap analysis, mining and training")  # its kind first
-    assert f"Plan {plan_id} ran DEFT loop, mining path (data gear)" in text
+    assert f"Plan {plan_id} ran DEFT loop, mining or synthetic data (data gear)" in text
     assert (
         "Mining: knn_embedding (top_k 5, max_samples 200, similarity_threshold 0.5)."
         in observation["observation"]

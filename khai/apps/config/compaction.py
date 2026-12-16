@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit opt-in settings for context summaries using rough token estimates."""
+"""Context summary settings (on unless turned off) using rough token estimates."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -55,8 +55,9 @@ class CompactionSettings:
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "CompactionSettings | None":
-        """Read KHAI_CONTEXT_*; disabled means no estimation or summary calls."""
-        raw = environment.get("KHAI_CONTEXT_COMPACTION", "false").strip().lower()
+        """Read KHAI_CONTEXT_*: compaction is on unless KHAI_CONTEXT_COMPACTION is false, which
+        means no estimation or summary calls."""
+        raw = environment.get("KHAI_CONTEXT_COMPACTION", "true").strip().lower()
         if raw not in ("true", "false", "1", "0", "yes", "no"):
             raise ValidationError(
                 "invalid_compaction_setting", "KHAI_CONTEXT_COMPACTION must be true or false"

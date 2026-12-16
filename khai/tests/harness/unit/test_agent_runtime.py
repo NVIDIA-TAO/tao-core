@@ -18,6 +18,7 @@ from khai.core.contracts.llm import (
     ModelRef,
     Role,
     TokenUsage,
+    pending_tool_calls,
 )
 from khai.core.contracts.scope import AccessScope, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage
@@ -33,7 +34,7 @@ from khai.harness.agents.task_agent import HANDOFFS_EXHAUSTED, SubAgent, SubAgen
 from khai.harness.context.builder import ContextBuilder, ContextInput, next_window
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.loop import run_tool_loop
-from khai.harness.tools.registry import BoundTool, ToolContext, ToolRef, ToolRegistry
+from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect, ToolRef, ToolRegistry
 
 MODEL = AgentModelConfig(model=ModelRef(provider="test", name="model"), max_output_tokens=100)
 CAPABILITIES = ModelCapabilities(max_context_tokens=10_000, max_output_tokens=1_000, supports_tools=True)
@@ -46,14 +47,15 @@ async def _echo(arguments, context):
     return {"answer": arguments["x"]}
 
 
-def _builder():
+def _builder(effect=ToolEffect.UNKNOWN):
     definition = ToolDefinition(
         name="echo",
         version="1",
         description="Echo",
         input_schema={"type": "object", "properties": {"x": {"type": "integer"}}},
     )
-    dispatcher = ToolDispatcher(ToolRegistry((BoundTool(definition=definition, handler=_echo),)))
+    binding = BoundTool(definition=definition, handler=_echo, effect=effect)
+    dispatcher = ToolDispatcher(ToolRegistry((binding,)))
     return ContextBuilder(dispatcher, CAPABILITIES)
 
 
@@ -135,6 +137,38 @@ def test_a_run_past_its_deadline_fails_with_run_timeout():
     with pytest.raises(BudgetExceeded) as error:
         _loop(_Model(sleep=1), _definition(invocation_timeout_seconds=0.05))
     assert error.value.code == "run_timeout"
+
+
+def test_a_run_that_times_out_while_saving_a_checkpoint_reports_the_last_one_it_saved():
+    """As the plan supervisor's run did on Dec 13: its checkpoint before a ``status`` call waited
+    for the chat session's lock (Intake's turn held it) past the run's deadline. The call never ran,
+    so the run reports the checkpoint it last saved, with no call pending, not the one it could not
+    save (which left the plan waiting for a reconciliation nothing could do)."""
+    saved = []
+
+    async def checkpoint(snapshot):
+        if pending_tool_calls(snapshot.exchange):
+            await asyncio.sleep(1)  # the session's lock is held past the deadline
+        saved.append(snapshot)
+
+    context = ToolContext(owner="s", checkpoint=checkpoint)
+    definition = _definition(invocation_timeout_seconds=0.2)
+    loop_input = ContextInput(definition=definition, task={"instruction": "go"})
+    with pytest.raises(BudgetExceeded) as error:
+        asyncio.run(run_tool_loop(_Model(), _builder(), loop_input, context))
+
+    assert error.value.code == "run_timeout"
+    assert saved and context.last_checkpoint is saved[-1]
+    assert pending_tool_calls(context.last_checkpoint.exchange) == ()
+
+
+def test_only_a_tool_bound_read_only_is_read_only_to_its_agent():
+    """A plan agent's run interrupted with only read-only calls pending is closed, not left waiting
+    for reconciliation (``ChatService.supervise_agent``): only a binding marked ``READ_ONLY`` counts,
+    never one whose effect is unknown, nor a tool the agent does not have."""
+    assert TaskAgent(_definition(), _Model(), _builder()).read_only("echo") is False
+    agent = TaskAgent(_definition(), _Model(), _builder(ToolEffect.READ_ONLY))
+    assert agent.read_only("echo") is True and agent.read_only("finish") is False
 
 
 FAST_RETRIES = RetryPolicy(max_retries=5, base_seconds=0.001, max_backoff_seconds=0.002)

@@ -31,7 +31,7 @@ DEFAULT_LLM_MAX_RETRIES = 5  # khai.core.llm.retry DEFAULT_MAX_RETRIES
 
 @dataclass(frozen=True, kw_only=True)
 class DeftModelSettings:
-    """Plan supervisor, gear decisions and Astra share this inference identity. Only the key reference is stored."""
+    """Plan supervisor and Astra share this inference identity. Only the key reference is stored."""
 
     model: str
     base_url: str
@@ -83,6 +83,100 @@ class DeftModelSettings:
         return {"model": self.model, "base_url": self.base_url, "api_key_env": self.api_key_env_var}
 
 
+# /model sdg: the synthetic-data services, each field's user-config key.
+SDG_KEYS = {
+    "base_url": "KHAI_SDG_BASE_URL",
+    "model": "KHAI_SDG_MODEL",
+    "api_key": "KHAI_SDG_API_KEY",
+    "verifier_base_url": "KHAI_SDG_VERIFIER_BASE_URL",
+    "verifier_model": "KHAI_SDG_VERIFIER_MODEL",
+    "verifier_api_key": "KHAI_SDG_VERIFIER_API_KEY",
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class SdgEndpointSettings:
+    """One synthetic-data service: its URL, the model it serves (for the verifier: None for a PAS verify
+    service, a chat VLM's model otherwise) and the reference of its key (``api_key_set``: whether there is
+    one; none: it is called without a key)."""
+
+    base_url: str
+    model: str | None = None
+    api_key_env_var: str
+    api_key_set: bool = False
+
+    def __post_init__(self) -> None:
+        if not _is_endpoint(self.base_url):
+            raise ValidationError(
+                "invalid_llm_setting", "An SDG endpoint must be an http(s) URL without credentials, query or fragment"
+            )
+        if self.model is not None and (type(self.model) is not str or not self.model.strip()):
+            raise ValidationError("invalid_llm_setting", "KHAI_SDG_MODEL must be non-empty")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.api_key_env_var) or type(self.api_key_set) is not bool:
+            raise ValidationError("invalid_llm_setting", "Invalid SDG credential reference")
+
+    def method_params(self) -> dict[str, str]:
+        """The endpoint as the synthetic method's params name it (``schema.methods.synthetic.Endpoint``)."""
+        return {
+            "base_url": self.base_url,
+            **({"model": self.model} if self.model else {}),
+            **({"api_key_env": self.api_key_env_var} if self.api_key_set else {}),
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class SdgSettings:
+    """The services a DEFT round generates synthetic data with (``/model sdg``): the text-to-image
+    ``generator`` (an OpenAI images API, such as ``vllm serve Tongyi-MAI/Z-Image-Turbo --omni``) and the
+    PAS attribute ``verifier`` that labels each generated person: a PAS verify service (``/v1/verify_pas``),
+    or, with its model set, a chat VLM asked for the attributes. Only the key references are stored."""
+
+    generator: SdgEndpointSettings
+    verifier: SdgEndpointSettings
+
+    @classmethod
+    def from_environment(cls, environment: Mapping[str, str]) -> "SdgSettings | None":
+        """The services of ``KHAI_SDG_*`` (``SDG_KEYS``); None when neither endpoint is set."""
+        url, model, verifier = (
+            environment.get(SDG_KEYS[name], "").strip() for name in ("base_url", "model", "verifier_base_url")
+        )
+        if not url and not verifier:
+            return None
+        if not url or not model or not verifier:
+            raise ValidationError(
+                "missing_llm_setting",
+                "Set KHAI_SDG_BASE_URL, KHAI_SDG_MODEL and KHAI_SDG_VERIFIER_BASE_URL (/model sdg)",
+            )
+        generator_key, verifier_key = SDG_KEYS["api_key"], SDG_KEYS["verifier_api_key"]
+        verifier_model = environment.get(SDG_KEYS["verifier_model"], "").strip()
+        return cls(
+            generator=SdgEndpointSettings(
+                base_url=url,
+                model=model,
+                api_key_env_var=generator_key,
+                api_key_set=bool(environment.get(generator_key, "").strip()),
+            ),
+            verifier=SdgEndpointSettings(
+                base_url=verifier,
+                model=verifier_model or None,
+                api_key_env_var=verifier_key,
+                api_key_set=bool(environment.get(verifier_key, "").strip()),
+            ),
+        )
+
+    def method_params(self) -> dict[str, dict[str, str]]:
+        """The services as the synthetic method's params name them (``generator``, ``verifier``)."""
+        return {"generator": self.generator.method_params(), "verifier": self.verifier.method_params()}
+
+    def credentials(self) -> dict[str, str]:
+        """The key references a generate Job may get, each with the only URL it may be sent to."""
+        return {
+            endpoint.api_key_env_var: endpoint.base_url
+            for endpoint in (self.generator, self.verifier)
+            if endpoint.api_key_set
+        }
+
+
 @dataclass(frozen=True, kw_only=True)
 class LLMSettings:
     """Explicit model-provider settings for the chat agent; the API key itself is never stored.
@@ -98,7 +192,8 @@ class LLMSettings:
     ``effort`` (``KHAI_LLM_EFFORT``, ``high`` by default) is Intake's reasoning effort: ``low`` turns
     a thinking model's reasoning off for Intake's turns.
 
-    The optional DEFT profile owns inference for plan execution.
+    The optional DEFT profile owns inference for plan execution; the optional SDG profile (``sdg``)
+    names the services a DEFT round generates synthetic data with.
     """
 
     model_name: str
@@ -118,6 +213,7 @@ class LLMSettings:
     compaction: CompactionSettings | None = None
     deft: DeftModelSettings | None = None
     effort: str = DEFAULT_LLM_EFFORT
+    sdg: SdgSettings | None = None
 
     def __post_init__(self) -> None:
         for name in ("model_name", "base_url", "api_key_env_var"):
@@ -177,6 +273,8 @@ class LLMSettings:
                 )
         if self.deft is not None and not isinstance(self.deft, DeftModelSettings):
             raise ValidationError("invalid_llm_setting", "Expected a DEFT profile")
+        if self.sdg is not None and not isinstance(self.sdg, SdgSettings):
+            raise ValidationError("invalid_llm_setting", "Expected an SDG profile")
         if self.api_key_env_var in (DEFT_API_KEY_ENV_VAR, "KHAI_VLM_API_KEY"):
             raise ValidationError("invalid_llm_setting", "The harness and DEFT credentials require separate references")
 
@@ -186,8 +284,8 @@ class LLMSettings:
         compaction = CompactionSettings.from_environment(environment)
         model = environment.get("KHAI_LLM_MODEL", "").strip()
         deft = DeftModelSettings.from_environment(environment)
-        if not model:
-            if compaction is not None:
+        if not model:  # no model: no compaction either, unless KHAI_CONTEXT_COMPACTION asks for it
+            if compaction is not None and "KHAI_CONTEXT_COMPACTION" in environment:
                 raise ValidationError("missing_llm_setting", "Compaction requires KHAI_LLM_MODEL")
             return None
         return cls(
@@ -212,6 +310,7 @@ class LLMSettings:
             compaction=compaction,
             deft=deft,
             effort=(environment.get("KHAI_LLM_EFFORT") or DEFAULT_LLM_EFFORT).strip().lower(),
+            sdg=SdgSettings.from_environment(environment),
         )
 
 

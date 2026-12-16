@@ -27,7 +27,7 @@ from khai.core.cv.schema.gears import DataGearRequest, ModelGearRequest
 from khai.core.errors import CapabilityError, KhaiError, ValidationError
 from khai.harness.cv.data_gear import DataGearSession, DataGearSessions, run_job
 from khai.harness.cv.defaults import SiteDefaults
-from khai.harness.cv.gear_session import GearSite
+from khai.harness.cv.gear_session import GearSite, pin_sdg
 from khai.harness.cv.gears import GearsContext, Teachers
 from khai.harness.cv.loop.session import endpoint_defaults
 from khai.harness.cv.model_gear import ModelGearSession
@@ -35,7 +35,7 @@ from khai.harness.cv.model_gear import run_job as run_model_gear_job
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import StageInputs, location
 from khai.harness.cv.registries.workflows import resolve_workflow
-from khai.harness.cv.task import COMPILER_VERSION, PlanCompiler, PlanHeader
+from khai.harness.cv.task import COMPILER_VERSION, GENERATION_RULE, PAS_SDG_STEPS, PlanCompiler, PlanHeader
 
 HEADER = PlanHeader(plan_id="plan-1", compiled_at="2026-10-22T00:00:00Z")
 
@@ -177,6 +177,89 @@ def test_the_proposal_names_the_vlm_its_gap_analysis_asks_and_whose_choice_it_is
     # A gap analysis that asks no VLM names none: the task's metrics, or Astra with its verification off.
     assert "vlm" not in gap_analysis(compiler, task()["methods"])
     assert "vlm" not in gap_analysis(compiler, astra(verify=False))
+
+
+SDG = {  # the gateway's /model sdg services, as the synthetic method's params name them
+    "generator": {"base_url": "http://generator.example/v1", "model": "z-image"},
+    "verifier": {
+        "base_url": "https://vlm.example/v1", "model": "pas-vlm", "api_key_env": "KHAI_SDG_VERIFIER_KEY",
+    },
+}
+DEFT_VLM = {"model": "deft-vlm", "base_url": "https://deft.example/v1", "api_key_env": "KHAI_DEFT_API_KEY"}
+ZIMAGE = {**task()["methods"], "synthetic": {"name": "zimage_t2i_v2"}}
+
+
+def synthetic_data(context, request):
+    return PlanCompiler(context).draft(request)["summary"]["synthetic_data"]
+
+
+def test_the_proposal_says_the_rounds_may_generate_synthetic_data_with_what_and_how(harness):
+    """With a synthetic method that can generate and /model sdg set, the proposal says the plan's rounds may
+    generate synthetic data: the method, its algorithm, the text-to-image model and verifier a round that
+    generates calls (never a key), how much a round makes and when a round generates."""
+    context = replace(harness.context, sdg_endpoint=SDG, vlm_endpoint=DEFT_VLM)
+    shown = synthetic_data(context, task(methods=ZIMAGE))
+
+    assert (shown["used"], shown["method"], shown["source"]) == (True, "zimage_t2i_v2", "request")
+    assert shown["text_to_image_model"] == {"model": "z-image", "base_url": "http://generator.example/v1"}
+    assert shown["verifier"] == {"model": "pas-vlm", "base_url": "https://vlm.example/v1", "kind": "chat VLM"}
+    assert shown["follow_up_vlm"] == {"model": "deft-vlm", "base_url": "https://deft.example/v1"}
+    assert (shown["algorithm"], shown["when"]) == (list(PAS_SDG_STEPS), GENERATION_RULE)
+    own = load()["methods"]["synthetic"]["zimage_t2i_v2"]  # the CV defaults' pilot size and count per group
+    assert shown["per_round"] == (
+        f"at most {own['candidates']} candidate images (a pilot run), aiming at {own['count']} images for "
+        "each failure group it generates for"
+    )
+    assert "KHAI_SDG_VERIFIER_KEY" not in str(shown) and "KHAI_DEFT_API_KEY" not in str(shown)
+    # A verifier without a model is a PAS verify service; without a DEFT VLM there is no follow-up check.
+    service = {**SDG, "verifier": {"base_url": "https://verify.example"}}
+    pilot = {**ZIMAGE, "synthetic": {"name": "zimage_t2i_v2", "params": {"candidates": 40}}}
+    other = synthetic_data(replace(harness.context, sdg_endpoint=service), task(methods=pilot))
+    assert other["verifier"] == {"base_url": "https://verify.example", "kind": "PAS verify service"}
+    assert other["follow_up_vlm"] is None
+    assert other["per_round"].startswith("at most 40 candidate images")  # the request's own pilot size
+
+
+def test_the_proposal_says_plainly_when_the_plan_generates_no_synthetic_data_and_why(harness):
+    with_sdg = replace(harness.context, sdg_endpoint=SDG)
+    # /model sdg sets no text-to-image model and verifier
+    assert synthetic_data(harness.context, task(methods=ZIMAGE)) == {
+        "used": False,
+        "method": "zimage_t2i_v2",
+        "reason": "no text-to-image model and verifier are set (/model → sdg sets them), so every round "
+        "mines the data pool",
+    }
+    # a synthetic method that cannot generate for a round
+    copy = synthetic_data(with_sdg, task(methods={**ZIMAGE, "synthetic": {"name": "copy_paste"}}))
+    assert copy["reason"].startswith("its synthetic method copy_paste cannot generate for a DEFT round")
+    # neither the request nor the teacher names one
+    plain = synthetic_data(with_sdg, task())
+    assert (plain["used"], plain["method"]) == (False, None)
+    assert plain["reason"] == (
+        f"neither the request nor the model {TEACHER_A} names a synthetic method, so every round mines the "
+        "data pool"
+    )
+    # a workflow without DEFT rounds
+    evaluate = _without_benchmark(task(workflow="evaluate", kpi={"objectives": [{"metric": "miou"}]}))
+    del evaluate["deployment"]
+    del evaluate["data"]["mining_pool"]
+    once = synthetic_data(with_sdg, evaluate)
+    assert (once["used"], once["reason"]) == (False, "the workflow Evaluation has no DEFT rounds")
+
+
+def test_the_proposal_shows_the_pas_teachers_own_synthetic_method(harness):
+    """siglip2-pas names zimage_t2i_v2 itself (its catalog's ``methods``): the proposal shows it as the
+    model's."""
+    pas = {"id": "siglip2-pas", "model": "siglip2-pas", "checkpoint": checkpoint("pas")}
+    context = replace(site([*BINDINGS, pas]), sdg_endpoint=SDG)
+    request = task(task=["embedding.retrieval.v1"], model={"id": "siglip2-pas"}, methods={},
+                   kpi={"objectives": [{"metric": "retrieval_map", "target": 0.9}]},
+                   deployment={"device": "gpu", "runtime": "ort"})
+    summary = PlanCompiler(context).draft(request)["summary"]
+    shown = summary["synthetic_data"]
+    assert (shown["used"], shown["method"], shown["source"]) == (True, "zimage_t2i_v2", "model")
+    assert summary["methods"]["gap_analysis"]["name"] == "astra_attribute"  # the model's own, as before
+    assert "synthetic" not in summary["methods"]
 
 
 @pytest.mark.parametrize(
@@ -515,6 +598,43 @@ def test_deft_pins_the_same_endpoint_for_decisions_and_astra(
     assert job["decision_endpoint"] == public
     if job["methods"]["gap_analysis"]["name"] == "astra_attribute":
         assert {key: job["methods"]["gap_analysis"]["params"][key] for key in expected} == expected
+
+
+def test_the_synthetic_method_writes_rows_in_the_datasets_pas_vocabulary(harness, tmp_path):
+    """A catalog's ``zimage_t2i_v2`` (siglip2-pas) gets the dataset's PAS vocabulary folder, as Astra does."""
+    own = host_binding({"gap_analysis": "astra_attribute", "synthetic": "zimage_t2i_v2"})
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    envelope = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})
+    data_gear = envelope["request"]["data_gear"]
+    proxy = location(gears["datasets"]["proxy"]).removeprefix("file://")
+    vocab = str(Path(proxy).parent / "vocab")
+    assert data_gear["methods"]["synthetic"] == {"name": "zimage_t2i_v2", "params": {"vocab_dir": vocab}}
+
+
+def test_a_plans_synthetic_method_is_pinned_to_the_gateways_sdg_services_and_vlm():
+    sdg = {
+        "generator": {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo"},
+        "verifier": {"base_url": "https://pas.example/v1", "api_key_env": "KHAI_SDG_KEY_V"},
+    }
+    vlm = {"model": "qwen3-vl", "base_url": "http://vlm.local:8000/v1", "api_key_env": "KHAI_DEFT_API_KEY"}
+    astra_method = {"name": "astra_attribute", "params": {"verify": False}}
+    methods = {"synthetic": {"name": "zimage_t2i_v2", "params": {"count": 5}}, "gap_analysis": astra_method}
+
+    pin_sdg(SimpleNamespace(sdg_endpoint=sdg, vlm_endpoint=vlm), methods)
+
+    assert methods["synthetic"] == {"name": "zimage_t2i_v2", "params": {"count": 5, **sdg, "vlm": vlm}}
+    assert methods["gap_analysis"] == astra_method
+    # services already pinned stay: a plan's Jobs call the services it started with
+    moved = {name: {**endpoint, "base_url": "http://elsewhere/v1"} for name, endpoint in sdg.items()}
+    pin_sdg(SimpleNamespace(sdg_endpoint=moved, vlm_endpoint=None), methods)
+    assert methods["synthetic"]["params"] == {"count": 5, **sdg, "vlm": vlm}
+    # without an SDG profile nothing is pinned, and another synthetic method is left alone
+    bare = {"synthetic": {"name": "zimage_t2i_v2", "params": {}}}
+    pin_sdg(SimpleNamespace(sdg_endpoint=None, vlm_endpoint=None), bare)
+    assert bare == {"synthetic": {"name": "zimage_t2i_v2", "params": {}}}
+    other = {"synthetic": {"name": "another", "params": {}}}
+    pin_sdg(SimpleNamespace(sdg_endpoint=sdg, vlm_endpoint=vlm), other)
+    assert other == {"synthetic": {"name": "another", "params": {}}}
 
 
 def test_deterministic_v2_mines_only_with_its_own_gap_analysis(harness, tmp_path):

@@ -31,7 +31,7 @@ from khai.harness.context.builder import ContextBuilder, ContextInput
 from khai.harness.context.checkpoints import LoopCheckpoint
 from khai.harness.logs import bind, elapsed_ms, log_event
 from khai.harness.tools.loop import run_tool_loop
-from khai.harness.tools.registry import ToolContext
+from khai.harness.tools.registry import ToolContext, ToolEffect
 
 _LOGGER = logging.getLogger(__name__)
 HANDOFFS_EXHAUSTED = "handoffs_exhausted"  # a turn's sub-agent runs are used up (``SubAgentHandler``)
@@ -98,6 +98,13 @@ class TaskAgent:
     @property
     def definition(self) -> AgentDefinition:
         return self._definition
+
+    def read_only(self, tool: str) -> bool:
+        """Whether the agent's tool named ``tool`` changes nothing (its binding is ``READ_ONLY``)."""
+        bindings = self._builder.dispatcher.registry.select(self._definition.allowed_tools)
+        return any(
+            binding.ref.name == tool and binding.effect is ToolEffect.READ_ONLY for binding in bindings
+        )
 
     async def run(
         self,

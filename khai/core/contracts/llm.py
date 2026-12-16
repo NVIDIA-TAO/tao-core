@@ -68,8 +68,9 @@ class ModelCapabilities(WireRecord):
 class AgentModelConfig(WireRecord):
     """None effort means provider default; effort names have no universal scale.
 
-    ``thinking`` False asks a thinking model to answer without reasoning first (Chat Completions
-    ``chat_template_kwargs.enable_thinking``, e.g. Qwen3 on vLLM); None leaves the server's default.
+    ``thinking`` False asks a thinking model to answer without reasoning first (sent as
+    ``chat_template_kwargs.enable_thinking`` on Chat Completions and Responses, e.g. Qwen3 on vLLM;
+    an endpoint without the field may ignore or refuse it); None leaves the server's default.
     """
 
     model: ModelRef

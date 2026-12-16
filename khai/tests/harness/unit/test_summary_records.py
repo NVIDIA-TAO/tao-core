@@ -84,7 +84,10 @@ def test_invalid_policy_is_rejected(changes):
     assert caught.value.code == "invalid_compaction_policy"
 
 
-@pytest.mark.parametrize("record", [summary(), private_summary(), private_summary(session=None)])
+@pytest.mark.parametrize(
+    "record",
+    [summary(), private_summary(), private_summary(session=None), private_summary(skills=("run-code",))],
+)
 def test_summary_checkpoint_round_trip_is_exact_and_detached(record):
     encoded = record.to_dict()
     assert ContextSummary.from_dict(encoded) == record
@@ -104,6 +107,7 @@ def test_summary_checkpoint_round_trip_is_exact_and_detached(record):
         {"source_digest": "bad"}, {"source_digest": "A" * 64}, {"text": ""},
         {"source_message_ids": ["m1", "m2"]}, {"source_message_ids": ("m1", "m1")},
         {"source_message_ids": ("m1",)}, {"source_kind": "history"}, {"invocation_id": "i"},
+        {"skills": ("run-code",)},  # a conversation summary names no skills
     ],
 )
 def test_malformed_summary_is_rejected(changes):
@@ -122,6 +126,21 @@ def test_summary_rejects_unknown_or_malformed_schema(version):
         ContextSummary.from_dict(encoded)
 
 
+@pytest.mark.parametrize("skills", [["run-code"], ("run-code", "run-code"), ("",), (" ",), (1,)])
+def test_an_exchange_summary_names_unique_skills_in_a_tuple(skills):
+    with pytest.raises(ValidationError) as caught:
+        private_summary(skills=skills)
+    assert caught.value.code == "invalid_context_summary"
+
+
+def test_a_summary_saved_without_skills_restores_with_none_and_saves_none():
+    encoded = private_summary().to_dict()
+
+    assert "skills" not in encoded  # what an older gateway saved and still reads
+    assert ContextSummary.from_dict(encoded).skills == ()
+    assert private_summary(skills=("run-code",)).to_dict()["skills"] == ["run-code"]
+
+
 def test_restore_rejects_unknown_missing_and_malformed_fields():
     encoded = summary().to_dict()
     for candidate in (
@@ -129,6 +148,7 @@ def test_restore_rejects_unknown_missing_and_malformed_fields():
         {key: value for key, value in encoded.items() if key != "text"},
         {**encoded, "source_message_ids": "m1"},
         {**encoded, "source_kind": "other"},
+        {**encoded, "skills": "run-code"},
         [],
     ):
         with pytest.raises(ValidationError):

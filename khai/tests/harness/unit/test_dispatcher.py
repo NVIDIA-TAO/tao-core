@@ -14,7 +14,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import NotFoundError, ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
-from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
+from khai.harness.tools.dispatcher import SUMMARY_CHARS, DispatchContext, ToolDispatcher, call_summary
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect, ToolRef, ToolRegistry
 
 
@@ -386,3 +386,33 @@ def test_telemetry_covers_denials_and_cancellation_without_arguments_or_signed_i
     assert all(
         value not in serialized for value in ("PRIVATE_SIGNATURE", "PRIVATE_ARGUMENT", "PRIVATE_MODEL_TEXT")
     )
+
+
+def test_a_call_about_to_run_is_announced_with_a_snippet_of_its_arguments():
+    told = []
+
+    async def echo(args, ctx):
+        return {"answer": args["x"]}
+
+    announced = DispatchContext(
+        allowed_tools=(ToolRef(name="echo", version="1"),),
+        tool_timeout_seconds=1,
+        tool_context=ToolContext(owner="s", on_tool=lambda name, summary: told.append((name, summary))),
+    )
+    tool = dispatcher(echo)
+
+    assert asyncio.run(tool.invoke(ToolCall(call_id="c", name="echo", arguments={"x": 2}), announced)).ok
+    assert told == [("echo", '{"x":2}')]
+    # a call that is refused before it runs is not announced
+    asyncio.run(tool.invoke(ToolCall(call_id="c", name="echo", arguments={"x": "no"}), announced))
+    asyncio.run(tool.invoke(ToolCall(call_id="c", name="other", arguments={}), announced))
+    assert len(told) == 1
+
+
+def test_the_snippet_is_the_most_telling_argument_on_one_short_line():
+    assert call_summary({"script": "ls -la\n  /data", "timeout_seconds": 5}) == "ls -la /data"
+    assert call_summary({"instruction": "propose", "intent": "Train a model"}) == "Train a model"
+    assert call_summary({"plan_id": "plan-1", "idempotency_key": "k"}) == "plan-1"
+    assert call_summary({"limit": 3, "kind": {"a": 1}}) == '{"limit":3,"kind":{"a":1}}'
+    long = call_summary({"script": "x" * 500})
+    assert len(long) == SUMMARY_CHARS and long.endswith("…")

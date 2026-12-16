@@ -229,6 +229,7 @@ class Method(Name):
     DETERMINISTIC_V2 = "deterministic_v2"
     MODEL_PSEUDO_LABEL = "model_pseudo_label"  # auto_labeling
     COPY_PASTE = "copy_paste"  # synthetic
+    ZIMAGE_T2I_V2 = "zimage_t2i_v2"  # synthetic: PAS pedestrians from a text-to-image endpoint, verifier-labelled
     GUIDED_AUGMENT = "guided_augment"  # augment
     VLM_VERIFY = "vlm_verify"  # verify
     CATALOG_VARIANT = "catalog_variant"  # nas: a pretrained catalog variant (smaller member of the family)
@@ -495,12 +496,14 @@ class ComponentKind(Name):
     FITTER = "fitter"
     TRIAL_PROPOSER = "trial-proposer"
     EXPORTER = "exporter"
+    GENERATOR = "generator"
 
 
 class ComponentId(Name):
     """The fixed components (model operations and analyzers are per binding: ``operation_component``)."""
 
     CHECKPOINT_SELECTOR = "select.checkpoint.best"
+    ACCUMULATOR = "select.accumulated"  # every pool sample mined so far, joined for training
     KPI_CHECKER = "decide.branch.kpi-config"
     FAILURE_ROUTER = "route.failures"
     POOL_CHECKER = "inspect.pool.remaining"
@@ -513,6 +516,7 @@ class ComponentId(Name):
     QUANTIZER = "student.quantize"
     COMPILER = "student.compile"
     TRIAL_PROPOSER = "hpo.propose"
+    GENERATOR = "generate.synthetic"  # synthetic training rows for the failure groups routed to generation
 
 
 COMPONENT_VERSION = "1.0.0"  # the version every built-in component registers under
@@ -544,10 +548,13 @@ class Disposition(Name):
 
 
 class RoutingReason(Name):
-    """Why routing gave a failure its disposition: a rule matched its kind, or no rule did."""
+    """Why routing gave a failure its disposition: a rule matched its kind, no rule did, or the round
+    generates for it (the root-cause ledger advised generating it and its causes hold most of the open
+    failures)."""
 
     MATCHED_EXPLICIT_RULE = "MATCHED_EXPLICIT_RULE"
     NO_ROUTING_RULE = "NO_ROUTING_RULE"
+    ADVISED_GENERATE = "ADVISED_GENERATE"
 
 
 class ErrorCode(Name):

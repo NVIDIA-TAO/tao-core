@@ -27,7 +27,7 @@ from khai.core.contracts.llm import (
     TokenUsage,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.tools import ToolCall, ToolDefinition
+from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailureKind
 from khai.core.errors import ProviderError
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
@@ -647,6 +647,9 @@ class Supervisor:
     def __init__(self):
         self.runs = 0
 
+    def read_only(self, tool):
+        return tool == "status"
+
     async def supervise(self, session_id, plan_id, command, earlier_reports, context=None):
         from khai.harness.agents.plan_supervisor import SUPERVISE_TASK_NAME
         from khai.harness.agents.task_agent import AgentRun
@@ -700,6 +703,31 @@ def test_a_plan_supervisor_run_stopped_with_no_call_pending_is_closed_and_a_new_
         closed = await store.invocations.load(stopped.key)
         assert (supervisor.runs, run.report) == (1, "done")
         assert closed.is_terminal and closed.messages == stopped.messages
+        assert closed.checkpoint.state["failure"]["code"] == "agent_interrupted"
+
+    asyncio.run(scenario())
+
+
+def test_a_plan_supervisor_run_stopped_with_only_a_read_only_call_pending_is_closed(tmp_path):
+    """A pending ``status`` call changed nothing whether it ran or not, so nothing is uncertain: the
+    run is closed as interrupted, the call gets a ``cancelled`` result, and a new run starts. On Dec 13
+    such a run kept a plan's command from being handled for good."""
+
+    async def scenario():
+        call = ToolCall(call_id="call-1", name="status", arguments={})
+        messages = (
+            Message(role=Role.USER, content='{"plan_id": "plan-1"}'),
+            Message(role=Role.ASSISTANT, content="", tool_calls=(call,)),
+        )
+        store, service, stopped = await _with_stopped_run(tmp_path, messages)
+        supervisor = Supervisor()
+        run = await service.supervise_agent("session", supervisor, "plan-1", None, [])
+        closed = await store.invocations.load(stopped.key)
+        assert (supervisor.runs, run.report) == (1, "done")
+        assert closed.is_terminal and closed.messages[:2] == messages
+        assert closed.checkpoint.pending_calls == ()
+        result = closed.messages[-1].tool_result
+        assert (result.call_id, result.failure.kind) == ("call-1", ToolFailureKind.CANCELLED)
         assert closed.checkpoint.state["failure"]["code"] == "agent_interrupted"
 
     asyncio.run(scenario())

@@ -7,8 +7,9 @@ from typing import Any
 
 
 # The notices the gateway shows with a proposal (``proposal_notices``), by name.
-MODEL_NOTICE, WARNINGS_NOTICE = "proposal", "proposal_warnings"
-PROPOSAL_NOTICES = (MODEL_NOTICE, WARNINGS_NOTICE)
+MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE = "proposal", "proposal_synthetic_data", "proposal_warnings"
+PROPOSAL_NOTICES = (MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE)
+SOURCES = {"request": "the method you chose", "model": "the model's own method"}  # a method's ``source``
 # The notice the gateway shows when a plan was created (``created_notice``).
 CREATED_NOTICE = "plan_created"
 
@@ -30,12 +31,48 @@ def proposal_model_notice(proposal: Mapping[str, Any]) -> str:
     return "This proposal has no recorded DEFT model for the plan supervisor and LLM-backed gear steps."
 
 
+def synthetic_data_notice(proposal: Mapping[str, Any]) -> str | None:
+    """Whether the plan uses synthetic data generation, from the proposal's ``summary.synthetic_data``
+    (``PlanCompiler._synthetic_data``): why not, or the method, the models a round that generates calls,
+    how much it makes, when a round generates and the algorithm. None for a proposal made without it."""
+    block = proposal.get("summary", {}).get("synthetic_data")
+    if not block:
+        return None
+    if not block["used"]:
+        return f"No synthetic data generation is used in this plan: {block['reason']}."
+    verifier, follow_up = block["verifier"], block.get("follow_up_vlm")
+    lines = [
+        f"Synthetic data generation is used in this plan: a round may generate synthetic images instead of "
+        f"mining, with {block['method']} ({SOURCES.get(block['source'], block['source'])}).",
+        f"- Text-to-image model: {_service(block['text_to_image_model'])}",
+        f"- Verifier ({verifier['kind']}): {_service(verifier)}",
+        f"- Follow-up checks for dress and cropped jacket: {_service(follow_up)}"
+        if follow_up
+        else "- Follow-up checks for dress and cropped jacket: none (no DEFT VLM), so neither is generated",
+        f"- Each round that generates: {block['per_round']}",
+        f"- When a round generates: {block['when']}",
+        "- How it generates:",
+        *(f"  {number}. {step}" for number, step in enumerate(block["algorithm"], start=1)),
+    ]
+    return "\n".join(lines)
+
+
+def _service(service: Mapping[str, Any]) -> str:
+    """A service as a notice names it: its model at its URL (only the URL when it names no model)."""
+    model = service.get("model")
+    return f"{model} at {service['base_url']}" if model else service["base_url"]
+
+
 def proposal_notices(proposal: Mapping[str, Any]) -> dict[str, str]:
     """What the gateway shows with a proposal, including a stored one, by notice name: the model recorded
-    when it was made (``MODEL_NOTICE``) and, when it has any, its ``summary.warnings``
+    when it was made (``MODEL_NOTICE``), whether the plan uses synthetic data generation
+    (``SYNTHETIC_NOTICE``, ``synthetic_data_notice``) and, when it has any, its ``summary.warnings``
     (``WARNINGS_NOTICE``: what the user is told before approving that does not block the plan, such as a
     maximum runtime that may be too short)."""
     notices = {MODEL_NOTICE: proposal_model_notice(proposal)}
+    synthetic = synthetic_data_notice(proposal)
+    if synthetic is not None:
+        notices[SYNTHETIC_NOTICE] = synthetic
     warnings = proposal.get("summary", {}).get("warnings") or ()
     if warnings:
         notices[WARNINGS_NOTICE] = "\n\n".join(f"Warning: {warning['message']}" for warning in warnings)

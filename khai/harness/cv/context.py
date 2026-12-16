@@ -37,7 +37,9 @@ class CvContext:
     (``khai.core.cv.defaults.load(overrides)``); the shipped one if omitted. ``stores``: where the site
     keeps its datasets and model files (``stores.Stores``); None when the site declares none.
     The gateway supplies the DEFT endpoint for plan inference. Standalone callers can supply
-    an endpoint through the older ``llm_endpoint`` argument or use their CV defaults.
+    an endpoint through the older ``llm_endpoint`` argument or use their CV defaults. ``sdg_endpoint``:
+    the gateway's synthetic-data services (``/model sdg``: ``{generator, verifier}``, each the synthetic
+    method's endpoint params), None when it has none.
     """
 
     bindings: BindingCatalog
@@ -47,6 +49,7 @@ class CvContext:
     stores: Stores | None = None
     llm_endpoint: Mapping[str, str] | None = None
     vlm_endpoint: Mapping[str, str] | None = None
+    sdg_endpoint: Mapping[str, Any] | None = None
 
     @property
     def models(self) -> ModelRegistry:

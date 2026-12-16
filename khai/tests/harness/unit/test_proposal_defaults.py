@@ -84,7 +84,40 @@ def test_a_maximum_runtime_over_30_minutes_has_no_warning(seconds):
     draft = compiler().draft(with_runtime(seconds))
 
     assert "warnings" not in draft["summary"]
-    assert set(proposal_notices(draft)) == {"proposal"}
+    assert set(proposal_notices(draft)) == {"proposal", "proposal_synthetic_data"}
+
+
+def test_the_gateway_says_with_every_proposal_whether_the_plan_generates_synthetic_data():
+    draft = compiler().draft(task())
+    reason = draft["summary"]["synthetic_data"]["reason"]
+    notice = f"No synthetic data generation is used in this plan: {reason}."
+    assert proposal_notices(draft)["proposal_synthetic_data"] == notice
+    used = {
+        "used": True,
+        "method": "zimage_t2i_v2",
+        "source": "model",
+        "algorithm": ["plan: a quota of images", "generate: the text-to-image model draws them"],
+        "text_to_image_model": {"model": "z-image", "base_url": "http://generator.example/v1"},
+        "verifier": {"base_url": "https://verify.example", "kind": "PAS verify service"},
+        "follow_up_vlm": None,
+        "per_round": "at most 5 candidate images (a pilot run)",
+        "when": "When the advice says so.",
+    }
+    shown = proposal_notices({"summary": {"synthetic_data": used}})["proposal_synthetic_data"]
+    assert shown.splitlines() == [
+        "Synthetic data generation is used in this plan: a round may generate synthetic images instead of "
+        "mining, with zimage_t2i_v2 (the model's own method).",
+        "- Text-to-image model: z-image at http://generator.example/v1",
+        "- Verifier (PAS verify service): https://verify.example",
+        "- Follow-up checks for dress and cropped jacket: none (no DEFT VLM), so neither is generated",
+        "- Each round that generates: at most 5 candidate images (a pilot run)",
+        "- When a round generates: When the advice says so.",
+        "- How it generates:",
+        "  1. plan: a quota of images",
+        "  2. generate: the text-to-image model draws them",
+    ]
+    # a proposal stored before the block existed shows no such notice
+    assert "proposal_synthetic_data" not in proposal_notices({"summary": {}})
 
 
 @pytest.mark.parametrize(

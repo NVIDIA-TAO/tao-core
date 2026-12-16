@@ -100,6 +100,79 @@ def test_an_iteration_record_traces_root_causes_actions_and_their_effect():
     )
 
 
+def test_a_round_counts_the_training_set_its_train_job_read_and_the_synthetic_images_in_it():
+    generated = [{"dataset": {"key": "g1"}, "count": 2}, {"dataset": {"key": "g2"}, "count": 1}]
+    trained = {
+        "trained_sample_ids": ["p1", "p2", "s1", "s2", "s3"],
+        "provenance": {"epochs": 1, "generated": generated},
+    }
+    untrained = {key: value for key, value in RESULTS.items() if key != "i1_train"}
+
+    (record,) = iteration_records({**RESULTS, "i1_train": trained}, lambda ref: ARTIFACTS[ref["key"]])
+    (plain,) = iteration_records(RESULTS, lambda ref: ARTIFACTS[ref["key"]])
+    (none,) = iteration_records(untrained, lambda ref: ARTIFACTS[ref["key"]])
+
+    # the pool rows mined so far and the synthetic images generated so far
+    assert (record["action"]["trained_rows"], record["action"]["trained_synthetic"]) == (5, 3)
+    # a train result that lists no ids and trained on no synthetic set
+    assert (plain["action"]["trained_rows"], plain["action"]["trained_synthetic"]) == (None, 0)
+    # a round that trained nothing
+    assert (none["action"]["trained_rows"], none["action"]["trained_synthetic"]) == (None, None)
+
+
+def test_a_round_records_how_it_split_its_failures_and_what_it_generated():
+    chosen = [{"cause": "RC-01", "name": "top outer type=shirt", "failures": 30}]
+    split = {"actions": ["mine", "generate"], "share": 0.75, "reason": "RC-01 holds 75%", "causes": chosen}
+    results = {
+        **RESULTS,
+        "i1_route": {"choice": split},
+        "i1_generate": {"count": 40, "provenance": {"causes": ["RC-01"]}},
+    }
+
+    (record,) = iteration_records(results, lambda ref: ARTIFACTS[ref["key"]])
+    (plain,) = iteration_records(RESULTS, lambda ref: ARTIFACTS[ref["key"]])
+
+    action = record["action"]
+    assert (action["choice"], action["choice_share"], action["choice_reason"]) == (
+        ["mine", "generate"],
+        0.75,
+        "RC-01 holds 75%",
+    )
+    # the failure groups it generated for, by name: the run record matches them to its own causes
+    assert (action["generated"], action["choice_causes"]) == (40, ["top outer type=shirt"])
+    # a round with no router choice (a fixed DEFT workflow) records none
+    assert (plain["action"]["choice"], plain["action"]["generated"]) == (None, None)
+    assert plain["action"]["choice_causes"] == []
+
+
+def test_a_route_result_from_before_a_round_could_mine_and_generate_reads_as_its_one_step():
+    earlier = {"action": "generate", "share": 0.75, "reason": "RC-01 holds 75%", "causes": []}
+    results = {**RESULTS, "i1_route": {"choice": earlier}}
+
+    (record,) = iteration_records(results, lambda ref: ARTIFACTS[ref["key"]])
+
+    assert record["action"]["choice"] == ["generate"]
+
+
+def test_a_round_records_what_its_verifier_judged_and_how_long_its_generate_step_took():
+    run = {"images": 2, "attempts": 10, "pass_rate": 0.2, "verified": 5, "verifier_pass_rate": 0.4}
+    made = {"count": 6, "provenance": {"causes": ["RC-01"], "run": run}}
+    nothing = {"count": 0, "provenance": {"reason": "the round's routing chose no generation"}}
+
+    def records(generate, seconds):
+        results = {**RESULTS, "i1_generate": generate} if generate else RESULTS
+        (record,) = iteration_records(results, lambda ref: ARTIFACTS[ref["key"]], generation=seconds)
+        action = record["action"]
+        return action["verifier_judged"], action["verifier_pass_rate"], action["generation_seconds"]
+
+    assert records(made, {"i1_generate": 312.5}) == (5, 0.4, 312.5)
+    # a generate step that made nothing (its round mined) ran no verifier; its time is its own
+    assert records(nothing, {"i1_generate": 4.0}) == (None, None, 4.0)
+    # a round without a generate step has no generation time, whatever the caller passes
+    assert records(None, {"i1_generate": 9.0}) == (None, None, None)
+    assert records(made, None) == (5, 0.4, None)
+
+
 def test_decisions_outside_an_iteration_are_kept_as_iteration_zero():
     decisions = [
         {"point": "next_branch", "step": "baseline_check"},

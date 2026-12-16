@@ -20,9 +20,18 @@ planning-model tokens per plan, and a root cause status outside the model.
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from khai.harness.agents.decision_provenance import disclosure, summarize
+from khai.core.cv.vocab import Operation
 
-SCHEMA_VERSION = "khai.run-record.v0.3"  # v0.3 adds the KPI's absolute and relative change and the outcome
+# v0.3 adds the KPI's absolute and relative change and the outcome; v0.4 drops provenance.decision_provenance
+# (the gear agent's decisions), which readers of an older record ignore; v0.5 adds each DEFT round's choice
+# between mining and generating (an iteration's ``choice``; a generate round's aim and causes' routes); v0.6
+# each round's samples mined, generated and added, its training set and every tuning-set score; v0.7 a round
+# that generated's verifier pass rate (``verifier_pass_rate`` of ``verifier_judged``) and generation time;
+# v0.8 a round may mine and generate: its ``choice`` names the steps that got failures (``actions``, was one
+# ``action``)
+SCHEMA_VERSION = "khai.run-record.v0.8"
+# the steps a round's router sends failures to
+MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
 RUNNING, FINAL = "running", "final"
 IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets them
@@ -40,15 +49,22 @@ ROLES = {  # dataset role -> its data role and what KHAI may do with it
     "training": {"role": TRAINING, "may_train": True, "may_choose": False},
 }
 PLANNING_MODEL_COUNTED = (
-    "llm.call events tagged with the plan: the plan supervisor, the gear agent and Intake's turns about the "
-    "plan; Intake's turns before the plan existed are not counted"
+    "llm.call events tagged with the plan: the plan supervisor and Intake's turns about the plan; Intake's "
+    "turns before the plan existed are not counted"
 )
 # What a CV method sends off the worker, by its module and name (methods not listed send nothing).
 SENT_BY_METHOD = {
     (
         "gap_analysis",
         "astra_attribute",
-    ): "tuning-set images and attribute claims, to its VLM endpoint (verification)",
+    ): "tuning-set images and attribute claims, to its VLM endpoint (verification); the failure groups' "
+    "names and error rates by round, to the same endpoint (advice on mining or generating)",
+    (
+        "synthetic",
+        "zimage_t2i_v2",
+    ): "prompts built from the failure groups' attributes, to the image generator; the generated images, "
+    "to the PAS verifier and, for dress and cropped-jacket checks, to the DEFT VLM (no tuning-set or pool "
+    "image)",
 }
 TEST_NOT_SCORED = "not scored (a plan does not score the sealed benchmark yet)"
 TEST_NOT_GIVEN = "not scored (no benchmark was given)"
@@ -58,7 +74,15 @@ KEEP_TRAINED_RULE = "keep the trained checkpoint as it is (the workflow judges n
 NOTHING_TRAINED_RULE = "the workflow trains nothing: the end score is the start checkpoint's"
 MINED = {"aimed_at": "all failed searches", "how": "searched the data pool"}
 TRAINED = {"aimed_at": "the whole training set", "how": "trained on the user's training set"}
+GENERATED = "generated synthetic images"
+# Where a round sent a failure group (a root cause's attempt): mining searches from the failed searches of
+# every group the round did not generate for.
+MINE_ROUTE = "search the data pool (its failed searches)"
+GENERATE_ROUTE = "generate synthetic images"
+OTHER_GROUPS = "nothing: the round generated images for other groups"
 ONE_RUN = "one training run per round"
+SCORE_COLUMNS = 4  # tuning-set metrics the report's table of rounds shows, the KPI first
+METRIC_LABELS = {"retrieval_map": "mAP", "recall_at_1": "rank-1", "recall_at_5": "rank-5"}  # its column names
 
 # How each stop case is decided (``stop_case``) and what it says.
 STOP_RULES = {
@@ -90,6 +114,26 @@ VOCABULARY = {
     "score is 0",
     "outcome": "what a plan that runs one workflow (not the DEFT loop) found: what its evaluation scored, "
     "its gap analysis summarized and what it mined, copied or counted from their results",
+    "choice": "how a DEFT round split its failures between mining and generating, made by the loop code "
+    "from the gap analysis's advice per failure group: the round generates synthetic images for the groups "
+    "advised to generate that the generator can make, when a generator is set (/model sdg), and searches the "
+    "data pool for the failed searches of every other group, so it may do both (``actions``). Its share is "
+    "the generated groups' part of the open failures",
+    "added": "the samples (rows) a round added to training: the pool rows it mined plus the synthetic rows "
+    "it generated (pas-sdg writes three captioned rows for each image it accepts)",
+    "training_set": "the samples (rows) a round's training read, as its train Job counts them: every pool "
+    "row mined and every synthetic row generated so far; training_synthetic is how many of them are "
+    "synthetic",
+    "verifier_pass_rate": "for a round that generated: the share of its generated images the synthetic-data "
+    "verifier (a VLM) confirmed, of the images it judged (verifier_judged); an image dropped before the "
+    "verifier (by the generator, the person detector's framing check or a verifier error) is not judged. "
+    "None for a round that did not generate, a method without a verifier, or when it judged no image",
+    "generation_seconds": "for a round that generated: how long its synthetic data generation step took, "
+    "from its start to its result (wall time); None for a round that did not generate",
+    "scores": "every metric the tuning-set evaluation reported after the round's training (scores_before: "
+    "the checkpoint the round started from). For PAS retrieval, retrieval_map is the mean average precision "
+    "(mAP), recall_at_1 the rank-1 and recall_at_5 the rank-5 accuracy: the share of searches with a "
+    "relevant image among their first 1 or 5 results",
     "gap_analysis": {
         "failed": "tuning-set samples with at least one failure (the analyzer's count); None when the "
         "analyzer counted them by a hardness threshold, which is not the population of its failure groups",
@@ -219,10 +263,14 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         "failure_base": base,
         "root_causes": causes,
         "unexplained_share": unexplained,
-        "iterations": {r["key"]: {**_iteration(r, kpi["metric"]), **route} for r in rounds},
+        "iterations": {r["key"]: {**_iteration(r, kpi["metric"]), **_aim(r, route)} for r in rounds},
         "next_actions": _next_actions(case, causes, rounds),
         "do_not_retry": [
-            {"cause": key, "route": "search the data pool (every failed search)", "reason": "paused"}
+            {
+                "cause": key,
+                "route": "; ".join(dict.fromkeys(attempt["route"] for attempt in cause["attempts"])),
+                "reason": "paused",
+            }
             for key, cause in causes.items()
             if cause["status"] == "paused"
         ],
@@ -238,7 +286,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             "gpu_hours": budget["gpu_hours_used"],
             "wall_hours": plan["wall_seconds"] / 3600 if plan.get("wall_seconds") is not None else None,
             "gpu_hours_by_round": {r["key"]: _hours(r) for r in rounds},
-            "images_added": sum(r["action"].get("selected") or 0 for r in rounds),
+            "images_added": sum(_added(r["action"]) or 0 for r in rounds),
             "planning_model": (
                 {**plan["planning_model"], "counted": PLANNING_MODEL_COUNTED}
                 if plan.get("planning_model") is not None
@@ -250,7 +298,6 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             "how": f"ask KHAI to resume {plan['plan_id']}" if plan["resumable"] else None,
         },
         "provenance": {
-            "decision_provenance": plan.get("decision_provenance", summarize([])),
             "teachers": [attempt["teacher"] for attempt in plan["attempts"]],
             "checkpoint_source": (plan.get("delivered") or {}).get("source"),
         },
@@ -323,6 +370,44 @@ def kpi_change(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The DEFT rounds as the final report tabulates them, from the record's ``iterations``: before each
+    attempt's first round a ``start`` row (``t<n>.start`` when the plan had several attempts) with the
+    tuning-set ``scores`` of the checkpoint it started from; then for each round its router ``choice``
+    (the steps that got failures: mine, generate or both; None without a router), the pool rows it
+    ``mined``, the synthetic rows it ``generated``, the rows it ``added`` to training, the
+    ``training_set`` its training read (every pool row mined and synthetic row generated so far) and how
+    many of those are ``synthetic``, for a round
+    that generated its ``verifier_pass_rate`` (of the ``verifier_judged`` images) and how long its
+    generation took (``generation_minutes``), its tuning-set ``scores`` after training and whether it was
+    ``kept``. Empty for a plan that ran no round."""
+    table: list[dict[str, Any]] = []
+    attempt = None
+    for key, it in record["iterations"].items():
+        prefix = key.rpartition(".")[0]
+        if not table or prefix != attempt:
+            attempt = prefix
+            start = f"{prefix}.{START}" if prefix else START
+            table.append({"round": start, "scores": it.get("scores_before") or {}})
+        table.append(
+            {
+                "round": key,
+                "choice": (it.get("choice") or {}).get("actions"),
+                "mined": it.get("mined"),
+                "generated": it.get("generated"),
+                "added": it.get("added"),
+                "training_set": it.get("training_set"),
+                "synthetic": it.get("training_synthetic"),
+                "verifier_pass_rate": it.get("verifier_pass_rate"),
+                "verifier_judged": it.get("verifier_judged"),
+                "generation_minutes": _minutes(it.get("generation_seconds")),
+                "scores": it.get("scores") or {},
+                "kept": it.get("kept"),
+            }
+        )
+    return table
+
+
 def render(record: Mapping[str, Any]) -> str:
     """``report.md`` from the record alone: the first screen, then the detail."""
     header, final = record["header"], record["final"]
@@ -348,8 +433,6 @@ def render(record: Mapping[str, Any]) -> str:
         *_delivered_lines(final),
         f"- **Main caveat:** {header['main_caveat']}",
     ]
-    if notice := disclosure(record.get("provenance", {}).get("decision_provenance", {})):
-        lines.append(f"- **Decision fallbacks:** {notice}")
     actions = record["next_actions"]
     shown = "; ".join(f"{a['what']} ({a['who']})" for a in actions[:FIRST_SCREEN_ACTIONS])
     more = len(actions) - FIRST_SCREEN_ACTIONS
@@ -410,6 +493,46 @@ def render(record: Mapping[str, Any]) -> str:
             f"| {_change_pair(it) if it.get('absolute_change') is not None else 'n/a'} "
             f"| {_fmt(it['gpu_hours'])} | {_yes(it['kept'])} |"
         )
+    chosen = {key: it["choice"] for key, it in record["iterations"].items() if it.get("choice")}
+    if chosen:
+        lines += [
+            "",
+            "How each round split its failures between mining and generating, made by the loop code from the "
+            "gap analysis's advice per failure group:",
+            "",
+            *(f"- {key}: {_steps(choice['actions'])}; {choice['reason']}" for key, choice in chosen.items()),
+        ]
+    table = rounds(record)
+    if table:
+        names = _score_names(table, headline["metric"])
+        lines += [
+            "",
+            "## Data and scores by round",
+            "",
+            "The samples (rows) each round added to training (pool rows mined, synthetic rows generated), "
+            "the training set it trained on and its tuning-set scores after training; a start row scores the "
+            "checkpoint the rounds started from. For a round that generated: the share of its generated "
+            "images the verifier confirmed, of those it judged, and how long its generation step took.",
+            "",
+            "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | Verifier pass "
+            "| SDG time | "
+            + "".join(f"{METRIC_LABELS.get(name, name)} | " for name in names)
+            + "Kept |",
+            "|---" * (10 + len(names)) + "|",
+        ]
+        for row in table:
+            scores = [_fmt(row["scores"].get(name)) for name in names]
+            if "choice" not in row:  # a start row
+                cells = [row["round"], *[""] * 8, *scores, ""]
+            else:
+                fields = ("mined", "generated", "added", "training_set", "synthetic")
+                counts = [_fmt(row[field]) for field in fields]
+                verifier = _verifier(row["verifier_pass_rate"], row["verifier_judged"])
+                minutes = "n/a" if row["generation_minutes"] is None else f"{row['generation_minutes']} min"
+                sdg = [verifier, minutes]
+                choice = "n/a" if row["choice"] is None else _steps(row["choice"])
+                cells = [row["round"], choice, *counts, *sdg, *scores, _yes(row["kept"])]
+            lines.append("| " + " | ".join(cells) + " |")
     budget = record["constraints"]["budget"]
     lines += [
         "",
@@ -472,6 +595,15 @@ def _metric(metrics: Mapping[str, Any], name: str) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
 
 
+def _scores(metrics: Mapping[str, Any]) -> dict[str, float]:
+    """The evaluation's metrics that are numbers, by name."""
+    return {
+        name: value
+        for name, value in metrics.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+
+
 def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     """The failure groups of every round as root causes, ``RC-01``… in order of first appearance (a
     group keeps its id across rounds), each with its attempts, verdicts and status."""
@@ -501,7 +633,7 @@ def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
             causes[keys[identity]]["attempts"].append(
                 {
                     "round": record["key"],
-                    "route": "search the data pool (every failed search)",
+                    "route": _route(record["action"], failure["group"]),
                     "group_map": [group_map["before"], group_map["after"]],
                     "of": group_map["of"],
                     "gain_over_failed": gain,
@@ -564,17 +696,88 @@ def _failure_base(rounds: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] |
 def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
     effect, action = record["effect"], record["action"]
     before, after = _metric(effect["metric_before"], metric), _metric(effect["metric_after"], metric)
+    # a round that generated: its router sent failures to generation, or (without a router) its generate
+    # step made rows
+    generating = GENERATE in (action.get("choice") or ()) or bool(action.get("generated"))
     return {
         "asked": action.get("max_samples"),
-        "added": action.get("selected"),
+        "mined": action.get("selected"),
+        "generated": action.get("generated"),
+        "added": _added(action),
         "training_rows": action.get("training_rows"),
+        "training_set": action.get("trained_rows"),
+        "training_synthetic": action.get("trained_synthetic"),
+        "verifier_pass_rate": action.get("verifier_pass_rate") if generating else None,
+        "verifier_judged": action.get("verifier_judged") if generating else None,
+        "generation_seconds": action.get("generation_seconds") if generating else None,
         "epochs": action.get("epochs"),
+        "scores_before": _scores(effect["metric_before"]),
+        "scores": _scores(effect["metric_after"]),
         "tuning": [before, after],
         **changes(before, after),
         "change": effect.get("map_change"),
         "gpu_hours": _hours(record),
         "kept": effect.get("kept"),
     }
+
+
+def _score_names(table: Sequence[Mapping[str, Any]], kpi: str) -> list[str]:
+    """The metrics the report's table of rounds shows: the KPI first, then the others in the order the rounds
+    reported them, at most ``SCORE_COLUMNS``."""
+    names = [kpi]
+    for row in table:
+        names += [name for name in row["scores"] if name not in names]
+    return names[:SCORE_COLUMNS]
+
+
+def _added(action: Mapping[str, Any]) -> int | None:
+    """The images a round added: what it mined and what it generated; None when it recorded neither."""
+    counts = [count for count in (action.get("selected"), action.get("generated")) if count is not None]
+    return sum(counts) if counts else None
+
+
+def _aim(record: Mapping[str, Any], route: Mapping[str, str]) -> dict[str, Any]:
+    """What a round aimed at and how: the failure groups it generated images for when its router sent it
+    some, and the failed searches of the others when it also mined; else ``route`` (mining every failed
+    search, or training on the user's training set); with the router's ``choice`` (actions, share,
+    reason) when it made one."""
+    action = record["action"]
+    actions = action.get("choice")
+    made = ", ".join(action.get("choice_causes") or [])
+    if actions and GENERATE in actions and MINE in actions:
+        aim: dict[str, Any] = {
+            "aimed_at": f"{made}; the other failed searches",
+            "how": f"{GENERATED}; {MINED['how']}",
+        }
+    elif actions and GENERATE in actions:
+        aim = {"aimed_at": made, "how": GENERATED}
+    else:
+        aim = dict(route)
+    if actions is not None:
+        aim["choice"] = {
+            "actions": actions,
+            "share": action.get("choice_share"),
+            "reason": action.get("choice_reason"),
+        }
+    return aim
+
+
+def _route(action: Mapping[str, Any], group: str) -> str:
+    """Where a round sent a failure group: to synthetic images when its router generated for it, else to
+    the data pool when the round mined (or had no router), else to nothing (it generated only, for other
+    groups)."""
+    actions = action.get("choice")
+    if actions is None:
+        return MINE_ROUTE
+    if GENERATE in actions and group in (action.get("choice_causes") or []):
+        return GENERATE_ROUTE
+    return MINE_ROUTE if MINE in actions else OTHER_GROUPS
+
+
+def _steps(actions: Sequence[str]) -> str:
+    """A round's router choice as the report shows it: ``mine``, ``generate``, ``mine + generate`` or
+    ``neither`` (no failure to route)."""
+    return " + ".join(actions) or "neither"
 
 
 def _hours(record: Mapping[str, Any]) -> float | None:
@@ -643,11 +846,7 @@ def _evaluation(
     """What the plan's evaluation scored on the tuning set: which checkpoint (``START``, the round whose
     checkpoint it scored, or None while the plan runs), the KPI against its target and every metric the
     evaluation reported; None when it measured nothing."""
-    measured = {
-        name: value
-        for name, value in metrics.items()
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-    }
+    measured = _scores(metrics)
     if kpi.get("value") is None and not measured:
         return None
     return {
@@ -848,6 +1047,16 @@ def _signed(value: float | None) -> str:
 
 def _pct(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.0%}"
+
+
+def _verifier(rate: float | None, judged: int | None) -> str:
+    """A round's verifier pass rate with how many images it judged, e.g. ``40% of 5 judged``."""
+    return "n/a" if rate is None else f"{rate:.0%} of {_fmt(judged)} judged"
+
+
+def _minutes(seconds: float | None) -> float | None:
+    """Seconds as minutes, to a tenth; None stays None."""
+    return None if seconds is None else round(seconds / 60, 1)
 
 
 def _goal(headline: Mapping[str, Any]) -> str:

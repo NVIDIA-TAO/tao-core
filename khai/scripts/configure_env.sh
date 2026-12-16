@@ -104,7 +104,7 @@ ask_model_settings() {
   ANSWERS[$harness_key]=$key
   ANSWERS[KHAI_LLM_API_KEY_ENV]=$harness_key
   use_harness_for_deft
-  info "The plan supervisor, gear agents and Astra use this model too."
+  info "The plan supervisor and Astra use this model too."
   info "You can change either inference profile any time using /model in the KHAI CLI."
 }
 
@@ -117,7 +117,7 @@ is_nonempty() {
   [[ $1 == *[![:space:]]* ]]
 }
 
-# The plan supervisor, gears and Astra (the DEFT profile) start on the harness endpoint, model and
+# The plan supervisor and Astra (the DEFT profile) start on the harness endpoint, model and
 # key; /model (deft vlm) gives them their own later.
 use_harness_for_deft() {
   ANSWERS[KHAI_DEFT_BASE_URL]=${ANSWERS[KHAI_LLM_BASE_URL]}

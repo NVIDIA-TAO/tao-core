@@ -140,7 +140,10 @@ workflow; the `loop`: its steps, rounds, teachers and each teacher's loop time; 
 when the request names its own checkpoint, the file it starts from (`start_checkpoint`: `uri` and
 `sha256`); targets, deployment, datasets, budget; the GPU the plan runs on (`gpu`: its `type` and the workers
 that have it); the `methods`, each one's `name` and `source` and, for one
-using Astra, its configured `vlm` (`model`, `base_url` and `source`); the `model_preset` with
+using Astra, its configured `vlm` (`model`, `base_url` and `source`); the whole `synthetic_data`
+block: whether the plan uses synthetic data generation (`used`) and, when it does, its `method` and
+`source`, `algorithm`, `text_to_image_model`, `verifier`, `follow_up_vlm`, `per_round` and `when`, or,
+when it does not, the `reason`; the `model_preset` with
 its `description` from `model`; every `model_config` value by its path), **every value from `defaults_applied`**, so the user can correct them, and **every `summary.warnings` entry** (a warning does not stop the proposal: the user decides). Or,
 with nothing proposed, report the missing user facts or the operator setup required.
 
