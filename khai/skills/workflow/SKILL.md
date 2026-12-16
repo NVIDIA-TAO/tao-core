@@ -44,11 +44,11 @@ and its digest is the plan's `reason`.
   query. A report with no failure group stops the segment before mining (`stopped early:
   no_proxy_failures`): nothing on the proxy set is left to fix.
 - A generate step makes synthetic training rows for the report's failure groups. A mine and a generate
-  step on the same report share one router, which makes the round's one choice: it generates when the
-  gap analysis advised generating for the groups that hold most of the open failures, the generator
-  can make them and the user registered its services (`/model sdg`); otherwise it mines. The step not
-  chosen runs and returns nothing (`count` 0). You never choose: write both steps and the router
-  decides.
+  step on the same report share one router, which splits the round's failures: the groups the gap
+  analysis advised generating that the generator can make go to generation, when the user registered
+  its services (`/model sdg`), and every other group to mining, so a round may do both. A step that
+  gets no failure runs and returns nothing (`count` 0). You never choose: write both steps and the
+  router decides.
 - A train step trains on its selection and on every synthetic set of its `generated` list.
 - `method`: only analyze, mine and generate steps take one, and it is that module's method for this
   segment only (one method per module in a segment). Without it, the plan's methods apply.

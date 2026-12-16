@@ -26,9 +26,12 @@ from khai.core.cv.vocab import Operation
 # (the gear agent's decisions), which readers of an older record ignore; v0.5 adds each DEFT round's choice
 # between mining and generating (an iteration's ``choice``; a generate round's aim and causes' routes); v0.6
 # each round's samples mined, generated and added, its training set and every tuning-set score; v0.7 a round
-# that generated's verifier pass rate (``verifier_pass_rate`` of ``verifier_judged``) and generation time
-SCHEMA_VERSION = "khai.run-record.v0.7"
-GENERATE = Operation.GENERATE.value  # a round's router choice to generate
+# that generated's verifier pass rate (``verifier_pass_rate`` of ``verifier_judged``) and generation time;
+# v0.8 a round may mine and generate: its ``choice`` names the steps that got failures (``actions``, was one
+# ``action``)
+SCHEMA_VERSION = "khai.run-record.v0.8"
+# the steps a round's router sends failures to
+MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
 RUNNING, FINAL = "running", "final"
 IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets them
@@ -72,8 +75,9 @@ NOTHING_TRAINED_RULE = "the workflow trains nothing: the end score is the start 
 MINED = {"aimed_at": "all failed searches", "how": "searched the data pool"}
 TRAINED = {"aimed_at": "the whole training set", "how": "trained on the user's training set"}
 GENERATED = "generated synthetic images"
-# Where a round sent a failure group (a root cause's attempt): mining searches for every failed search.
-MINE_ROUTE = "search the data pool (every failed search)"
+# Where a round sent a failure group (a root cause's attempt): mining searches from the failed searches of
+# every group the round did not generate for.
+MINE_ROUTE = "search the data pool (its failed searches)"
 GENERATE_ROUTE = "generate synthetic images"
 OTHER_GROUPS = "nothing: the round generated images for other groups"
 ONE_RUN = "one training run per round"
@@ -110,11 +114,11 @@ VOCABULARY = {
     "score is 0",
     "outcome": "what a plan that runs one workflow (not the DEFT loop) found: what its evaluation scored, "
     "its gap analysis summarized and what it mined, copied or counted from their results",
-    "choice": "a DEFT round's one choice between mining and generating, made by the loop code from the gap "
-    "analysis's advice per failure group: the round generates for the groups advised to generate (those "
-    "the generator can make) when they hold more than half of the open failures and a generator is set "
-    "(/model sdg); otherwise it searches the data pool for every failed search. Its share is those groups' "
-    "part of the open failures",
+    "choice": "how a DEFT round split its failures between mining and generating, made by the loop code "
+    "from the gap analysis's advice per failure group: the round generates synthetic images for the groups "
+    "advised to generate that the generator can make, when a generator is set (/model sdg), and searches the "
+    "data pool for the failed searches of every other group, so it may do both (``actions``). Its share is "
+    "the generated groups' part of the open failures",
     "added": "the samples (rows) a round added to training: the pool rows it mined plus the synthetic rows "
     "it generated (pas-sdg writes three captioned rows for each image it accepts)",
     "training_set": "the samples (rows) a round's training read, as its train Job counts them: every pool "
@@ -370,9 +374,10 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The DEFT rounds as the final report tabulates them, from the record's ``iterations``: before each
     attempt's first round a ``start`` row (``t<n>.start`` when the plan had several attempts) with the
     tuning-set ``scores`` of the checkpoint it started from; then for each round its router ``choice``
-    (mine or generate; None without a router), the pool rows it ``mined``, the synthetic rows it
-    ``generated``, the rows it ``added`` to training, the ``training_set`` its training read (every pool
-    row mined and synthetic row generated so far) and how many of those are ``synthetic``, for a round
+    (the steps that got failures: mine, generate or both; None without a router), the pool rows it
+    ``mined``, the synthetic rows it ``generated``, the rows it ``added`` to training, the
+    ``training_set`` its training read (every pool row mined and synthetic row generated so far) and how
+    many of those are ``synthetic``, for a round
     that generated its ``verifier_pass_rate`` (of the ``verifier_judged`` images) and how long its
     generation took (``generation_minutes``), its tuning-set ``scores`` after training and whether it was
     ``kept``. Empty for a plan that ran no round."""
@@ -387,7 +392,7 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
         table.append(
             {
                 "round": key,
-                "choice": (it.get("choice") or {}).get("action"),
+                "choice": (it.get("choice") or {}).get("actions"),
                 "mined": it.get("mined"),
                 "generated": it.get("generated"),
                 "added": it.get("added"),
@@ -492,10 +497,10 @@ def render(record: Mapping[str, Any]) -> str:
     if chosen:
         lines += [
             "",
-            "Each round's choice between mining and generating, made by the loop code from the gap "
-            "analysis's advice per failure group:",
+            "How each round split its failures between mining and generating, made by the loop code from the "
+            "gap analysis's advice per failure group:",
             "",
-            *(f"- {key}: {choice['action']}; {choice['reason']}" for key, choice in chosen.items()),
+            *(f"- {key}: {_steps(choice['actions'])}; {choice['reason']}" for key, choice in chosen.items()),
         ]
     table = rounds(record)
     if table:
@@ -525,7 +530,8 @@ def render(record: Mapping[str, Any]) -> str:
                 verifier = _verifier(row["verifier_pass_rate"], row["verifier_judged"])
                 minutes = "n/a" if row["generation_minutes"] is None else f"{row['generation_minutes']} min"
                 sdg = [verifier, minutes]
-                cells = [row["round"], row["choice"] or "n/a", *counts, *sdg, *scores, _yes(row["kept"])]
+                choice = "n/a" if row["choice"] is None else _steps(row["choice"])
+                cells = [row["round"], choice, *counts, *sdg, *scores, _yes(row["kept"])]
             lines.append("| " + " | ".join(cells) + " |")
     budget = record["constraints"]["budget"]
     lines += [
@@ -690,8 +696,9 @@ def _failure_base(rounds: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] |
 def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
     effect, action = record["effect"], record["action"]
     before, after = _metric(effect["metric_before"], metric), _metric(effect["metric_after"], metric)
-    # a round that generated: its router chose to, or (without a router) its generate step made rows
-    generating = action.get("choice") == GENERATE or bool(action.get("generated"))
+    # a round that generated: its router sent failures to generation, or (without a router) its generate
+    # step made rows
+    generating = GENERATE in (action.get("choice") or ()) or bool(action.get("generated"))
     return {
         "asked": action.get("max_samples"),
         "mined": action.get("selected"),
@@ -730,17 +737,25 @@ def _added(action: Mapping[str, Any]) -> int | None:
 
 
 def _aim(record: Mapping[str, Any], route: Mapping[str, str]) -> dict[str, Any]:
-    """What a round aimed at and how: the failure groups it generated images for when its router chose
-    to generate, else ``route`` (mining every failed search, or training on the user's training set);
-    with the router's ``choice`` (action, share, reason) when it made one."""
+    """What a round aimed at and how: the failure groups it generated images for when its router sent it
+    some, and the failed searches of the others when it also mined; else ``route`` (mining every failed
+    search, or training on the user's training set); with the router's ``choice`` (actions, share,
+    reason) when it made one."""
     action = record["action"]
-    if action.get("choice") == GENERATE:
-        aim: dict[str, Any] = {"aimed_at": ", ".join(action.get("choice_causes") or []), "how": GENERATED}
+    actions = action.get("choice")
+    made = ", ".join(action.get("choice_causes") or [])
+    if actions and GENERATE in actions and MINE in actions:
+        aim: dict[str, Any] = {
+            "aimed_at": f"{made}; the other failed searches",
+            "how": f"{GENERATED}; {MINED['how']}",
+        }
+    elif actions and GENERATE in actions:
+        aim = {"aimed_at": made, "how": GENERATED}
     else:
         aim = dict(route)
-    if action.get("choice"):
+    if actions is not None:
         aim["choice"] = {
-            "action": action["choice"],
+            "actions": actions,
             "share": action.get("choice_share"),
             "reason": action.get("choice_reason"),
         }
@@ -748,12 +763,21 @@ def _aim(record: Mapping[str, Any], route: Mapping[str, str]) -> dict[str, Any]:
 
 
 def _route(action: Mapping[str, Any], group: str) -> str:
-    """Where a round sent a failure group: to synthetic images when its router chose to generate for it,
-    to nothing when it generated for other groups, else to the data pool (mining searches for every
-    failed search)."""
-    if action.get("choice") != GENERATE:
+    """Where a round sent a failure group: to synthetic images when its router generated for it, else to
+    the data pool when the round mined (or had no router), else to nothing (it generated only, for other
+    groups)."""
+    actions = action.get("choice")
+    if actions is None:
         return MINE_ROUTE
-    return GENERATE_ROUTE if group in (action.get("choice_causes") or []) else OTHER_GROUPS
+    if GENERATE in actions and group in (action.get("choice_causes") or []):
+        return GENERATE_ROUTE
+    return MINE_ROUTE if MINE in actions else OTHER_GROUPS
+
+
+def _steps(actions: Sequence[str]) -> str:
+    """A round's router choice as the report shows it: ``mine``, ``generate``, ``mine + generate`` or
+    ``neither`` (no failure to route)."""
+    return " + ".join(actions) or "neither"
 
 
 def _hours(record: Mapping[str, Any]) -> float | None:

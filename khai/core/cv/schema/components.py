@@ -235,12 +235,13 @@ class ChosenCause(Document):
 
 
 class RoundChoice(Document):
-    """A round's one choice between mining and generating, totalled from the root-cause ledger's per-cause
-    advice: ``share`` is the part of the open causes' failures held by the causes advised ``generate`` that
-    the generator can make; the round generates for them (``causes``) when that is more than half and a
-    generator is configured, else it mines every failure. ``ledger`` is the ledger the advice came from."""
+    """How a round splits its failures between mining and generating, from the root-cause ledger's per-cause
+    advice: the failures of the open causes advised ``generate`` that the generator can make go to the
+    generator (``causes``) when one is configured, every other failure to mining, so a round may do both.
+    ``actions``: the steps that got failures (mine, generate, both or neither); ``share``: the generated
+    causes' part of the open causes' failures. ``ledger`` is the ledger the advice came from."""
 
-    action: Literal[Operation.MINE.value, Operation.GENERATE.value]
+    actions: list[Literal[Operation.MINE.value, Operation.GENERATE.value]]
     share: Fraction
     reason: Text
     causes: list[ChosenCause] = []
@@ -249,8 +250,8 @@ class RoundChoice(Document):
 
 class RoutingResult(Versioned):
     """The ``routing`` result: one decision per failure and the overall status, tied to the report and the
-    rules by digest. ``choice``: the round's choice between mining and generating, when the request asked
-    the ledger's advice (a round with a generate step).
+    rules by digest. ``choice``: how the round split its failures between mining and generating, when the
+    request asked the ledger's advice (a round with a generate step).
     """
 
     task_profile: Text

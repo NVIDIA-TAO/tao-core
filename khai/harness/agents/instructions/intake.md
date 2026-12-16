@@ -185,7 +185,7 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
      text-to-image model, the verifier, the follow-up VLM, how much a round makes, when a round
      generates and the algorithm). Say it in your list too, in a line of its own: "No synthetic data
      generation is used in this plan", or that its rounds may generate synthetic images with
-     `method` instead of mining. Never contradict the gateway's notice or repeat its details; when
+     `method` besides mining. Never contradict the gateway's notice or repeat its details; when
      asked, the text-to-image model gets the image prompts and the verifiers the generated images;
    - the checkpoint file the plan starts from and its sha256 (`summary.start_checkpoint`), when the
      user named one: the plan evaluates, analyses or trains that file, not the model's catalog

@@ -81,9 +81,11 @@ Additional implemented modules:
   every other round's. `GenerateResult` gives the synthetic rows (`count`, `sample_ids`) as a training
   dataset snapshot (`dataset`; null when nothing was made) and their `provenance` (`causes`: the ledger
   ids generated for; `reason` when nothing was made). A routing result's optional `choice`
-  (`RoundChoice`: `mine` or `generate`, the `share` of the open causes' failures the generatable causes
-  hold, the `reason`, the chosen `causes`, each a `ChosenCause`, and the `ledger` reference) is the
-  round's one choice; the routing reason `ADVISED_GENERATE` marks a failure the round generates for.
+  (`RoundChoice`: the `actions` that got failures, `mine`, `generate` or both, the `share` of the open
+  causes' failures the generated causes hold, the `reason`, the generated `causes`, each a
+  `ChosenCause`, and the `ledger` reference) is how the round split its failures; the routing reason
+  `ADVISED_GENERATE` marks a failure the round generates for, every other failure keeps its route to
+  mining.
   `TrainRequest.generated` lists the synthetic sets a training also trains on (default empty); they are
   never pool rows, so they are not a training source on their own. `cv/schema/methods/synthetic.py`
   holds `zimage_t2i_v2`'s params: the domain config, the milestone, count and candidates of a run, the

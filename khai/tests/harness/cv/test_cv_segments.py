@@ -499,7 +499,7 @@ GENERATE_SHOES = {
 
 def generating_round(number, *, previous=True):
     """A round as the deft-loop template writes it: mine and generate both read the gap report (its
-    router chooses one), and training is on everything mined and generated so far."""
+    router splits the failures between them), and training is on everything mined and generated so far."""
     segment = round_segment(number, previous=previous)
     segment["steps"].insert(2, {"id": "generate", "op": "generate", "in": {"report": "@gap"}})
     segment["steps"][3]["in"]["generated"] = ["@generated", "@generate"]
@@ -510,7 +510,7 @@ def trains(calls):
     return [request for operation, request in calls if operation == "train"]
 
 
-def test_a_round_the_ledger_advises_generating_trains_on_its_synthetic_rows_and_mines_nothing(
+def test_a_round_that_generates_for_every_failure_trains_on_its_synthetic_rows_and_mines_nothing(
     plan, monkeypatch
 ):
     runner, envelope, calls = plan
@@ -520,7 +520,7 @@ def test_a_round_the_ledger_advises_generating_trains_on_its_synthetic_rows_and_
     done, _, digest = run(runner, generating_round(1, previous=False), envelope, history)
     history.append(done)
     # no ledger yet: the round mines and the generator makes nothing, without its Job
-    assert done.results["mine-route"]["choice"]["action"] == "mine"
+    assert done.results["mine-route"]["choice"]["actions"] == ["mine"]
     assert (done.results["mine"]["count"], done.results["generate"]["count"]) == (3, 0)
     assert "generate" not in [operation for operation, _ in calls]
     assert trains(calls)[-1]["generated"] == [done.results["generate"]]
@@ -532,7 +532,7 @@ def test_a_round_the_ledger_advises_generating_trains_on_its_synthetic_rows_and_
 
     assert state["status"] == RunState.SUCCEEDED, state.get("reason")
     choice = done.results["mine-route"]["choice"]
-    assert (choice["action"], choice["share"]) == ("generate", 1.0)
+    assert (choice["actions"], choice["share"]) == (["generate"], 1.0)
     assert choice["ledger"] == done.results["gap"]["provenance"]["ledger"]
     # mining got no failure: an empty selection, without its Job
     assert done.results["mine"]["count"] == 0
@@ -545,8 +545,8 @@ def test_a_round_the_ledger_advises_generating_trains_on_its_synthetic_rows_and_
     # the report reads each round's choice and what it generated
     rounds, names = round_results(envelope, history)
     assert names == ["round-1", "round-2"]
-    choices = [rounds[f"i{number}_route"]["choice"]["action"] for number in (1, 2)]
-    assert choices == ["mine", "generate"]
+    choices = [rounds[f"i{number}_route"]["choice"]["actions"] for number in (1, 2)]
+    assert choices == [["mine"], ["generate"]]
     assert rounds["i2_generate"] == done.results["generate"]
 
     # the next round trains on every synthetic set made so far, not only its own
@@ -556,6 +556,33 @@ def test_a_round_the_ledger_advises_generating_trains_on_its_synthetic_rows_and_
         "round-2-RC-01-1",
         "round-3-RC-01-1",
     ]
+
+
+def test_a_round_mines_the_groups_it_does_not_generate_for_and_trains_on_both(plan, monkeypatch):
+    runner, envelope, calls = plan
+    envelope = replace(envelope, generator=True, sdg_groups=(SHOES,))
+    hats = {**FAILURES[0], "id": "f2", "slice": "hat=yes", "sample_ids": ["q3", "q4"], "rank": 2}
+    monkeypatch.setitem(globals(), "FAILURES", [{**FAILURES[0], "slice": SHOES}, hats])
+    monkeypatch.setitem(globals(), "LEDGER", GENERATE_SHOES)
+    history = [run(runner, BASELINE, envelope, [])[0]]
+
+    done, state, digest = run(runner, generating_round(1, previous=False), envelope, history)
+
+    assert state["status"] == RunState.SUCCEEDED, state.get("reason")
+    choice = done.results["mine-route"]["choice"]
+    assert (choice["actions"], choice["share"]) == (["mine", "generate"], 0.5)
+    # the shoes failure goes to the generator, the hat failure keeps its route to mining: both Jobs run
+    decisions = done.results["mine-route"]["decisions"]
+    generator = ComponentId.GENERATOR
+    generated = {d["failure_id"] for d in decisions if d["component"]["component_id"] == generator}
+    assert (generated, {d["failure_id"] for d in decisions}) == ({"f1"}, {"f1", "f2"})
+    operations = [operation for operation, _ in calls]
+    assert (operations.count("mine"), operations.count("generate")) == (1, 1)
+    assert done.results["mine"]["count"] == 3
+    assert done.results["generate"]["sample_ids"] == ["round-1-RC-01-1", "round-1-RC-01-2"]
+    assert trains(calls)[-1]["selection"]["sample_ids"] == ["p1", "p2", "p3"]
+    assert trains(calls)[-1]["generated"] == [done.results["generate"]]
+    assert "mine-route: the round mines and generates" in digest
 
 
 def test_a_round_without_a_generator_mines_and_says_why(plan, monkeypatch):

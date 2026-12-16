@@ -23,12 +23,11 @@ checkpoint is the train result's ``checkpoint``. A train step's ``selection`` li
 accumulate steps (``<train>-selection``), so the train Job gets one selection of every row it trains on.
 A mine step compiles to the failure router (``<mine>-route``), which sends every failure group of the gap
 report to mining as the old route step did, then the mine Job, which searches the pool from the routed
-groups' queries only. A generate step on the same report shares that router, which then makes the round's
-one choice from the gap analysis' root-cause ledger (the failure router's ``round_choice``): it generates
-for the causes the ledger advised generating that the generator can make when they hold most of the open
-failures and a generator is configured, else it mines every failure. The
-step not chosen gets no failure and returns an empty result. A train step's ``generated`` list gives it
-the synthetic sets beside its selection.
+groups' queries only. A generate step on the same report shares that router, which then splits the round's
+failures with the gap analysis' root-cause ledger (the failure router's ``round_choice``): the failures of
+the causes the ledger advised generating that the generator can make go to the generator when one is
+configured, every other failure to mining, so a round may do both. A step that gets no failure returns an
+empty result. A train step's ``generated`` list gives it the synthetic sets beside its selection.
 """
 
 import math
@@ -207,8 +206,8 @@ def round_results(envelope: Envelope, history: Sequence[Done]) -> tuple[dict[str
     """The plan's rounds as ``runner.report.iteration_records`` reads a fixed DEFT workflow's results, and
     the names of their segments in order: every segment whose train step completed is round ``N`` (1, 2…
     in order), its last step of each kind under ``i<N>_<kind>`` (``ROUND_STEPS``), what its train step
-    trained on under ``i<N>_train_accumulate`` and its router's choice of mining or generating under
-    ``i<N>_route``. ``baseline`` is the evaluation kept before round 1; a
+    trained on under ``i<N>_train_accumulate`` and how its router split the failures between mining and
+    generating under ``i<N>_route``. ``baseline`` is the evaluation kept before round 1; a
     round without keep_best keeps that of before it (``i<N>_best``), which the next round starts from.
     """
     results: dict[str, Any] = {}
@@ -229,7 +228,7 @@ def round_results(envelope: Envelope, history: Sequence[Done]) -> tuple[dict[str
             results[f"i{number}_{kind}"] = done.results[step["id"]]
             if kind == "train":
                 results[f"i{number}_train_accumulate"] = done.results.get(f"{step['id']}-selection") or {}
-        for key, result in done.results.items():  # the router's choice between mining and generating
+        for key, result in done.results.items():  # how the router split the failures
             if key.endswith("-route") and isinstance(result, Mapping) and result.get("choice"):
                 results[f"i{number}_route"] = result
         results.setdefault(f"i{number}_best", {"evaluation": before})
@@ -666,8 +665,9 @@ class _Compiler:
     def _generate(self, key, step, given, params):
         """Synthetic training rows for the failure groups the round routes to generation (the generator
         Job, running the plan's synthetic method): the report's router (shared with a mine step on the
-        same report) chooses mine or generate from the gap analysis' root-cause ledger; in a round that
-        mines, the generator gets no failure and returns an empty result without a Job."""
+        same report) sends it the failures of the causes the gap analysis' root-cause ledger advised
+        generating that it can make, the others to mining; when it gets none, it returns an empty result
+        without a Job."""
         values = self._inputs(key, "generate", given)
         self._method(key, Module.SYNTHETIC, step, {} if step.get("method") is None else params)
         if params and step.get("method") is None:
@@ -829,7 +829,8 @@ def summary(segment: Mapping[str, Any], run: Mapping[str, Any], results: Mapping
     for key, result in results.items():
         choice = result.get("choice") if isinstance(result, Mapping) else None
         if key.endswith("-route") and choice:
-            lines.append(f"{key}: the round {_ACTIONS[choice['action']]}: {choice['reason']}  {name}.{key}")
+            did = " and ".join(_ACTIONS[action] for action in choice["actions"]) or "routes no failure"
+            lines.append(f"{key}: the round {did}: {choice['reason']}  {name}.{key}")
     if status not in (RunState.SUCCEEDED, RunState.STOPPED, RunState.CANCELLED) and run.get("reason"):
         lines.append(f"reason: {mask_secrets(str(run['reason']))[:500]}")
     if status == RunState.STOPPED and run.get("reason"):

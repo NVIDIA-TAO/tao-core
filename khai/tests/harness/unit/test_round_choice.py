@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A round's one choice between mining and generating (``round_choice``; the failure router's ``advice``),
-totalled from the root-cause ledger the gap analysis' router wrote, and the empty result of the step the round
-did not choose."""
+"""How a round splits its failures between mining and generating (``round_choice``; the failure router's
+``advice``) with the root-cause ledger the gap analysis' router wrote: the causes advised generate that the
+generator can make go to the generator, every other failure to mining, and the empty result of a step that
+gets no failure."""
 
 import json
 from pathlib import Path
@@ -73,40 +74,58 @@ def ledger(*causes):
 GROUPS = {BLACK, HOODIE}
 
 
-def test_a_round_generates_when_the_causes_it_can_make_hold_most_open_failures():
-    report = pas_report((BLACK, 30), (HOODIE, 30), (HAT, 20))
+def test_a_round_generates_for_the_causes_it_can_make_however_few_their_failures():
+    report = pas_report((BLACK, 10), (HOODIE, 10), (HAT, 80))
     advice = ledger((BLACK, "open", "generate"), (HOODIE, "open", "generate"), (HAT, "open", "mine"))
 
     choice, failures = round_choice(report, advice, GROUPS, can_generate=True)
 
-    assert choice["action"] == "generate"
-    assert choice["share"] == pytest.approx(0.75)
+    assert choice["share"] == pytest.approx(0.2)
     assert choice["causes"] == [
-        {"cause": "RC-01", "name": BLACK, "failures": 30},
-        {"cause": "RC-02", "name": HOODIE, "failures": 30},
+        {"cause": "RC-01", "name": BLACK, "failures": 10},
+        {"cause": "RC-02", "name": HOODIE, "failures": 10},
     ]
     assert [failure["slice"] for failure in failures] == [BLACK, HOODIE]
-    assert "RC-01, RC-02" in choice["reason"]
+    assert choice["reason"] == (
+        "RC-01, RC-02, advised generate and made by the generator, hold 20% of the open failures: "
+        "the round generates for them and mines the others"
+    )
 
 
-def test_half_of_the_open_failures_is_not_enough_to_generate():
-    report = pas_report((BLACK, 40), (HAT, 40))
-    advice = ledger((BLACK, "open", "generate"), (HAT, "open", "mine"))
-
-    choice, failures = round_choice(report, advice, GROUPS, can_generate=True)
-
-    assert (choice["action"], choice["share"], choice["causes"], failures) == ("mine", 0.5, [], [])
-    assert "not more than half" in choice["reason"]
-
-
-def test_a_group_the_generator_cannot_make_counts_as_mined():
+def test_a_cause_the_generator_cannot_make_is_mined():
     report = pas_report((BLACK, 20), (HAT, 60))
     advice = ledger((BLACK, "open", "generate"), (HAT, "open", "generate"))
 
-    choice, _ = round_choice(report, advice, GROUPS, can_generate=True)
+    choice, failures = round_choice(report, advice, GROUPS, can_generate=True)
 
-    assert choice["action"] == "mine"
+    assert choice["causes"] == [{"cause": "RC-01", "name": BLACK, "failures": 20}]
     assert choice["share"] == pytest.approx(0.25)
+    assert [failure["slice"] for failure in failures] == [BLACK]
+
+
+def test_when_no_cause_it_can_make_is_advised_generate_every_failure_goes_to_mining():
+    report = pas_report((BLACK, 20), (HAT, 60))
+    unmakeable = "no cause advised generate is one the generator can make"
+    cases = (
+        (ledger((BLACK, "open", "mine"), (HAT, "open", None)), "no cause is advised generate"),
+        (ledger((BLACK, "open", "mine"), (HAT, "open", "generate")), unmakeable),
+    )
+
+    for advice, why in cases:
+        choice, failures = round_choice(report, advice, GROUPS, can_generate=True)
+
+        assert (choice["share"], choice["causes"], failures) == (0.0, [], [])
+        assert choice["reason"] == f"{why}: every failure goes to mining"
+
+
+def test_a_round_that_generates_for_every_failure_has_none_to_mine():
+    report = pas_report((BLACK, 30), (HOODIE, 10))
+    advice = ledger((BLACK, "open", "generate"), (HOODIE, "open", "generate"))
+
+    choice, failures = round_choice(report, advice, GROUPS, can_generate=True)
+
+    assert (choice["share"], len(failures)) == (1.0, 2)
+    assert choice["reason"].endswith("the round generates for them and has none to mine")
 
 
 def test_fixed_and_review_causes_leave_the_total_and_unknown_groups_count_as_open():
@@ -116,7 +135,6 @@ def test_fixed_and_review_causes_leave_the_total_and_unknown_groups_count_as_ope
     choice, failures = round_choice(report, advice, GROUPS, can_generate=True)
 
     # 30 of the 40 open failures: bag=yes has no cause and counts as open, not advised
-    assert choice["action"] == "generate"
     assert choice["share"] == pytest.approx(0.75)
     assert [failure["slice"] for failure in failures] == [BLACK]
 
@@ -137,14 +155,14 @@ def test_without_a_generator_the_round_mines_and_says_how_to_add_one():
 
     choice, failures = round_choice(report, advice, GROUPS, can_generate=False)
 
-    assert (choice["action"], failures) == ("mine", [])
+    assert (choice["causes"], failures) == ([], [])
     assert "/model sdg" in choice["reason"]
 
 
 def test_without_a_ledger_the_round_mines():
     choice, failures = round_choice(pas_report((BLACK, 30)), None, GROUPS, can_generate=True)
 
-    assert (choice["action"], choice["share"], failures) == ("mine", 0.0, [])
+    assert (choice["share"], choice["causes"], failures) == (0.0, [], [])
     assert "no root-cause ledger" in choice["reason"]
 
 
@@ -200,30 +218,42 @@ def routed(router, request, document):
     return result, artifacts
 
 
-def test_a_generating_round_sends_the_chosen_failures_to_the_generator_and_none_to_mining(router):
+def test_a_round_sends_the_causes_it_generates_for_to_the_generator_and_the_others_to_mining(router):
     report = pas_report((BLACK, 30), (HOODIE, 30), (HAT, 20))
     advice = ledger((BLACK, "open", "generate"), (HOODIE, "open", "generate"), (HAT, "open", "mine"))
 
     result, artifacts = routed(router, advice_request(report), advice)
 
     assert artifacts.read == [LEDGER]
+    validate_json(json.loads(json.dumps(result)), kind_schemas(ComponentKind.ROUTING)[1])
     assert result["status"] == "proposed"
-    assert [decision["failure_id"] for decision in result["decisions"]] == ["F-1", "F-2"]
-    assert all(decision["component"] == GENERATE_CALL for decision in result["decisions"])
-    assert {decision["reason_code"] for decision in result["decisions"]} == {RoutingReason.ADVISED_GENERATE}
-    assert result["choice"]["action"] == "generate"
+    routes = {decision["failure_id"]: decision["component"] for decision in result["decisions"]}
+    assert routes == {"F-1": GENERATE_CALL, "F-2": GENERATE_CALL, "F-3": MINE_CALL}
+    generated = [decision for decision in result["decisions"] if decision["component"] == GENERATE_CALL]
+    assert {decision["reason_code"] for decision in generated} == {RoutingReason.ADVISED_GENERATE}
+    assert result["choice"]["actions"] == ["mine", "generate"]
     assert result["choice"]["ledger"] == LEDGER
+
+
+def test_a_round_that_generates_for_every_failure_sends_none_to_mining(router):
+    report = pas_report((BLACK, 30), (HOODIE, 30))
+    advice = ledger((BLACK, "open", "generate"), (HOODIE, "open", "generate"))
+
+    result, _ = routed(router, advice_request(report), advice)
+
+    assert [decision["component"] for decision in result["decisions"]] == [GENERATE_CALL, GENERATE_CALL]
+    assert result["choice"]["actions"] == ["generate"]
 
 
 def test_a_mining_round_keeps_the_explicit_routing_and_records_why(router):
     report = pas_report((BLACK, 10), (HAT, 40))
-    advice = ledger((BLACK, "open", "generate"), (HAT, "open", "mine"))
+    advice = ledger((BLACK, "open", "mine"), (HAT, "open", "generate"))
 
     result, _ = routed(router, advice_request(report), advice)
 
     assert [decision["component"] for decision in result["decisions"]] == [MINE_CALL, MINE_CALL]
-    assert result["choice"]["action"] == "mine"
-    assert result["choice"]["share"] == pytest.approx(0.2)
+    assert (result["choice"]["actions"], result["choice"]["share"]) == (["mine"], 0.0)
+    assert "the generator can make" in result["choice"]["reason"]
 
 
 def test_a_round_without_a_generate_path_mines(router):
@@ -233,6 +263,7 @@ def test_a_round_without_a_generate_path_mines(router):
     result, _ = routed(router, advice_request(report, generate=None), advice)
 
     assert [decision["component"] for decision in result["decisions"]] == [MINE_CALL]
+    assert result["choice"]["actions"] == ["mine"]
     assert "/model sdg" in result["choice"]["reason"]
 
 
@@ -243,7 +274,7 @@ def test_a_report_without_a_ledger_mines_without_reading_anything(router):
     result, artifacts = routed(router, advice_request(report), None)
 
     assert artifacts.read == []
-    assert result["choice"]["action"] == "mine"
+    assert result["choice"]["actions"] == ["mine"]
     assert "ledger" not in result["choice"]
 
 
@@ -269,18 +300,18 @@ def test_the_registered_router_takes_the_advice_groups(router):
         validate_json({**request, "advice": {}}, schema)
 
 
-# --- the step the round did not choose
+# --- a step the round sent no failure
 
 
 def routing(decisions, reason="the causes advised generate hold 20% of the open failures"):
-    return {"decisions": decisions, "choice": {"action": "mine", "share": 0.2, "reason": reason}}
+    return {"decisions": decisions, "choice": {"actions": ["mine"], "share": 0.2, "reason": reason}}
 
 
 def generator():
     return default_registry()._instance(ComponentId.GENERATOR.value, COMPONENT_VERSION)
 
 
-def test_a_generator_the_round_did_not_choose_returns_nothing_without_a_job():
+def test_a_generator_the_round_sent_no_failure_returns_nothing_without_a_job():
     mined = {"failure_id": "F-1", "component": MINE_CALL}
     request = {"schema_version": 1, "routing": routing([mined]), "namespace": "r2"}
 
@@ -295,7 +326,7 @@ def test_a_generator_the_round_did_not_choose_returns_nothing_without_a_job():
     }
 
 
-def test_a_generator_the_round_chose_runs_its_job():
+def test_a_generator_the_round_sent_failures_runs_its_job():
     chosen = {"failure_id": "F-1", "component": GENERATE_CALL}
     request = {"schema_version": 1, "routing": routing([chosen]), "namespace": "r2"}
 
@@ -304,10 +335,10 @@ def test_a_generator_the_round_chose_runs_its_job():
         generator().invoke_with_context(request, SimpleNamespace(operations=None, artifacts=None))
 
 
-def test_a_mine_the_round_did_not_choose_selects_nothing_from_the_pool(tmp_path):
+def test_a_mine_the_round_sent_no_failure_selects_nothing_from_the_pool(tmp_path):
     store = ObjectStore(tmp_path)
     pool = store.put_json({"role": "mining_pool"}, ArtifactSchema.DATASET)
-    unchosen = routing([], reason="the round generates for RC-01")
+    unchosen = routing([], reason="the round generates for them and has none to mine")
     request = {"schema_version": 1, "routing": unchosen, "pool": pool}
 
     result = unrouted("mine", request, store)
@@ -315,4 +346,4 @@ def test_a_mine_the_round_did_not_choose_selects_nothing_from_the_pool(tmp_path)
     validate_json(result, kind_schemas(ComponentKind.ENHANCER)[1])
     assert (result["count"], result["sample_ids"], result["pool"]) == (0, [], pool)
     assert store.path(result["training_manifest"]).read_bytes() == b""
-    assert result["provenance"] == {"reason": "the round generates for RC-01"}
+    assert result["provenance"] == {"reason": "the round generates for them and has none to mine"}

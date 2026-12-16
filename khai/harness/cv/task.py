@@ -55,7 +55,8 @@ from khai.harness.cv.vlm_check import loopback_hint
 COMPILER_VERSION = f"khai.harness {__version__}"
 
 # What a DEFT round that generates does with zimage_t2i_v2, the model stack's pas-sdg run (its skill's
-# workflow), and when a round generates (the failure router's ``round_choice``), as the proposal shows them.
+# workflow), and what a round generates for (the failure router's ``round_choice``), as the proposal shows
+# them.
 PAS_SDG_STEPS = (
     "plan: a quota of images for each failure group the round generates for (an attribute value, such as "
     "shoe type=sandals), with 2-3 target values in each image's text prompt",
@@ -70,11 +71,11 @@ PAS_SDG_STEPS = (
     "captioned training rows (easy, medium, hard) labelled with the verifier's attributes",
 )
 GENERATION_RULE = (
-    "After its gap analysis each round either mines the data pool or generates synthetic images, never both. "
-    "The gap analysis' VLM advises mine or generate for each failure group seen in an earlier round (a group "
-    "seen for the first time mines, so the first round always mines); the round generates, for the groups "
-    "advised generate that the method can make, when they hold more than half of the open failures, "
-    "otherwise it mines. Training uses every sample mined or generated so far."
+    "After its gap analysis a round may mine the data pool and generate synthetic images. The gap "
+    "analysis' VLM advises mine or generate for each failure group seen in an earlier round (a group seen "
+    "for the first time is mined, so the first round only mines); the round generates for the groups "
+    "advised generate that the method can make and mines the failed searches of every other group. "
+    "Training uses every sample mined or generated so far."
 )
 
 _TEXT = TEXT_SCHEMA

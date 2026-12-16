@@ -3,9 +3,9 @@
 """The DEFT loop's history, one record per iteration: root causes, the action taken, its effect.
 
 Built from a finished run's step results (``Runner.result``) by step id: ``baseline``, and per
-iteration ``N`` the steps ``i<N>_evaluate``, ``i<N>_gap``, ``i<N>_route`` (the round's choice of
-mining or generating), ``i<N>_select``, ``i<N>_generate``, ``i<N>_train_accumulate``, ``i<N>_train``,
-``i<N>_best`` and ``i<N>_check``. Numbers are copied, counted or averaged, never
+iteration ``N`` the steps ``i<N>_evaluate``, ``i<N>_gap``, ``i<N>_route`` (how the round split its
+failures between mining and generating), ``i<N>_select``, ``i<N>_generate``, ``i<N>_train_accumulate``,
+``i<N>_train``, ``i<N>_best`` and ``i<N>_check``. Numbers are copied, counted or averaged, never
 judged; the records are bounded (counts, the top confusions, a few example query ids per failure group).
 A round's training set is counted from its train result: ``trained_sample_ids`` (the pool rows and the
 synthetic rows it trained on) and the synthetic sets its provenance lists (``generated``). What its generate
@@ -118,7 +118,9 @@ def _record(
             "trained_rows": len(trained) if trained is not None else None,
             "trained_synthetic": sum(part.get("count") or 0 for part in synthetic) if train else None,
             "epochs": (train.get("provenance") or {}).get("epochs"),
-            "choice": choice.get("action"),
+            # the steps the round's router sent failures to (mine, generate, both or neither; a route result
+            # from before they could both run named one ``action``); None without a router
+            "choice": choice.get("actions", [choice["action"]] if "action" in choice else None),
             "choice_share": choice.get("share"),
             "choice_reason": choice.get("reason"),
             "choice_causes": [cause["name"] for cause in choice.get("causes") or []],

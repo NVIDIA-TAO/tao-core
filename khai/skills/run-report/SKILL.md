@@ -40,12 +40,13 @@ number from the tool results, never from memory or your own arithmetic.
   missing): report no change. When only the changes are null, say the baseline was not measured.
 - **Always**: the `finish` result's `delivery` folder (the best weights, `report.md` and, when the
   gap analysis wrote a root-cause ledger, `root_cause_report_round_<nn>.md`) and, for each attempt's
-  rounds, the failures found -> the round's choice (mine or generate, and the reason its router line
-  gives) -> pool samples mined or synthetic samples generated -> proxy KPI and whether it was kept,
+  rounds, the failures found -> how the round split them (mine, generate or both, and the reason its
+  router line gives) -> pool samples mined and synthetic samples generated -> proxy KPI and whether it was kept,
   with numbers only from the segments' digests (`workflow_status`), each with its evidence id
   (`round-2.eval`).
 - **Every plan that ran DEFT rounds**: a table with one row per round, copied from the `finish`
-  result's `delivery.rounds`, its `start` row first: the round, its choice (`mine` or `generate`),
+  result's `delivery.rounds`, its `start` row first: the round, its choice (`mine`, `generate` or
+  both),
   the pool samples mined (`mined`), the synthetic samples generated (`generated`), the new samples it
   added to training (`added`), the training set's total size (`training_set`, of which `synthetic`
   are synthetic), for a round that generated the share of its generated images the verifier VLM

@@ -66,9 +66,9 @@ ROUTING = {
     "status": "proposed",
     "decisions": [],
     "choice": {
-        "action": "generate",
+        "actions": ["mine", "generate"],
         "share": 0.75,
-        "reason": "the causes advised generate hold 75% of the open failures",
+        "reason": "RC-01, advised generate and made by the generator, hold 75% of the open failures",
         "causes": [{"cause": "RC-01", "name": "shoe color=black", "failures": 30}],
         "ledger": REF,
     },
@@ -90,9 +90,13 @@ def test_a_namespace_keeps_to_the_ids_it_prefixes(namespace):
         validate_json(request_, kind_schemas("generator")[0])
 
 
-def test_a_round_choice_is_mine_or_generate_with_its_share():
+def test_a_round_choice_names_its_steps_mine_or_generate_with_its_share():
     inputs = kind_schemas("generator")[0]
-    for choice in ({"action": "augment"}, {"share": 1.5}, {"reason": ""}):
+    for actions in (["generate"], [], ["mine"]):
+        routing = {**ROUTING, "choice": {**ROUTING["choice"], "actions": actions}}
+        validate_json({"schema_version": 1, "routing": routing, "namespace": "r2"}, inputs)
+    wrong = ({"actions": ["augment"]}, {"actions": "mine"}, {"action": "mine"})
+    for choice in (*wrong, {"share": 1.5}, {"reason": ""}):
         routing = {**ROUTING, "choice": {**ROUTING["choice"], **choice}}
         with pytest.raises(ValueError):
             validate_json({"schema_version": 1, "routing": routing, "namespace": "r2"}, inputs)

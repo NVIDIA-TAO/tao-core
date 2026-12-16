@@ -776,8 +776,8 @@ class OperationComponent:
 
 def unrouted(operation: str, request: Mapping[str, Any], artifacts: Any) -> dict[str, Any]:
     """The empty result of a mine or generate step whose routing sent it no failure (the round's router
-    chose the other one), saying why: the routing's ``choice`` reason. An empty selection keeps the pool
-    and has an empty training manifest."""
+    sent every failure to the other one), saying why: the routing's ``choice`` reason. An empty selection
+    keeps the pool and has an empty training manifest."""
     choice = request["routing"].get("choice") or {}
     provenance = {"reason": choice.get("reason") or f"the routing sent no failure to {operation}"}
     if operation == Operation.MINE:

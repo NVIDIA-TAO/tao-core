@@ -120,13 +120,12 @@ def test_a_round_counts_the_training_set_its_train_job_read_and_the_synthetic_im
     assert (none["action"]["trained_rows"], none["action"]["trained_synthetic"]) == (None, None)
 
 
-def test_a_round_records_its_choice_of_mining_or_generating_and_what_it_generated():
+def test_a_round_records_how_it_split_its_failures_and_what_it_generated():
     chosen = [{"cause": "RC-01", "name": "top outer type=shirt", "failures": 30}]
+    split = {"actions": ["mine", "generate"], "share": 0.75, "reason": "RC-01 holds 75%", "causes": chosen}
     results = {
         **RESULTS,
-        "i1_route": {
-            "choice": {"action": "generate", "share": 0.75, "reason": "RC-01 holds 75%", "causes": chosen}
-        },
+        "i1_route": {"choice": split},
         "i1_generate": {"count": 40, "provenance": {"causes": ["RC-01"]}},
     }
 
@@ -135,7 +134,7 @@ def test_a_round_records_its_choice_of_mining_or_generating_and_what_it_generate
 
     action = record["action"]
     assert (action["choice"], action["choice_share"], action["choice_reason"]) == (
-        "generate",
+        ["mine", "generate"],
         0.75,
         "RC-01 holds 75%",
     )
@@ -144,6 +143,15 @@ def test_a_round_records_its_choice_of_mining_or_generating_and_what_it_generate
     # a round with no router choice (a fixed DEFT workflow) records none
     assert (plain["action"]["choice"], plain["action"]["generated"]) == (None, None)
     assert plain["action"]["choice_causes"] == []
+
+
+def test_a_route_result_from_before_a_round_could_mine_and_generate_reads_as_its_one_step():
+    earlier = {"action": "generate", "share": 0.75, "reason": "RC-01 holds 75%", "causes": []}
+    results = {**RESULTS, "i1_route": {"choice": earlier}}
+
+    (record,) = iteration_records(results, lambda ref: ARTIFACTS[ref["key"]])
+
+    assert record["action"]["choice"] == ["generate"]
 
 
 def test_a_round_records_what_its_verifier_judged_and_how_long_its_generate_step_took():

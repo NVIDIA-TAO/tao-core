@@ -167,7 +167,8 @@ It always says whether the plan uses synthetic data generation (`summary.synthet
 before the reply, whatever the model writes). A DEFT plan uses it when
 the request or the teacher names `zimage_t2i_v2` (siglip2-pas does) and `/model` → `sdg` is set: the proposal then
 shows the method, its algorithm step by step, the text-to-image model, the verifier VLM, the follow-up VLM (the
-DEFT VLM, for dress and cropped jacket), how much a round makes and when a round generates instead of mining.
+DEFT VLM, for dress and cropped jacket), how much a round makes and which failure groups a round generates for
+(the others it mines).
 Otherwise it says no synthetic data generation is used, and why. Changing either profile
 is an operator setting. A proposal with a conflicting Astra model, URL or credential reference is refused.
 An approved plan continues to dispatch Astra jobs against its saved DEFT endpoint.

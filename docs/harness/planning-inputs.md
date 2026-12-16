@@ -21,7 +21,7 @@
   `source` `request` or `default`), stop latency, maximum rounds/early stopping and conditional Model
   Gear delivery. `summary.warnings` lists what the user is told before approving that does not block
   the plan; the gateway shows each one before the reply (`proposal_warnings`). `summary.synthetic_data`
-  says whether the plan's DEFT rounds may generate synthetic data instead of mining, and the gateway
+  says whether the plan's DEFT rounds may generate synthetic data besides mining, and the gateway
   shows it before the reply too (`proposal_synthetic_data`): why not, or the method, the text-to-image
   model, the verifier, the follow-up VLM, how much a round makes, when a round generates and the
   algorithm step by step. These facts accompany the persisted approved summary. Artifact availability must come
