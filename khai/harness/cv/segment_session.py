@@ -39,7 +39,7 @@ from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.schema.request import GpuDevices, GpuType
 from khai.core.cv.validation import atomic_json, json_schema
-from khai.core.cv.vocab import ErrorCode, Method, Module, Role, RunState
+from khai.core.cv.vocab import ErrorCode, Method, Module, Operation, Role, RunState
 from khai.core.errors import NotFoundError
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import (
@@ -351,7 +351,8 @@ class SegmentSessions(GearSessions):
     def rounds(self, job_id: str) -> list[dict[str, Any]]:
         """The plan's rounds once the segment ``job_id`` ended, as the run record reads them
         (``runner.report.iteration_records`` over ``segments.round_results``): each segment that trained,
-        its cost its session's GPU and execution seconds by step; empty for an unknown segment."""
+        its cost its session's GPU and execution seconds by step, and how long its last generate step took
+        (the wall seconds its run's step state keeps); empty for an unknown segment."""
         record = self._load(job_id)
         if record is None:
             return []
@@ -359,15 +360,21 @@ class SegmentSessions(GearSessions):
         bound, _ = self._runner(job)
         history = [self._done(job, name, bound) for name in (*job["after"], job["segment"]["segment"])]
         results, names = round_results(self._envelope(job, bound, {}), history)
+        steps = {done.segment["segment"]: done.segment["steps"] for done in history}
         usage: dict[str, float] = {}
         execution: dict[str, float | None] = {}
+        generation: dict[str, float] = {}
         for number, name in enumerate(names, start=1):
             ran = self._load(segment_job_id(job["plan_id"], job["revision"], name)) or {}
             usage.update({f"i{number}_{step}": s for step, s in (ran.get("gpu_by_step") or {}).items()})
             execution.update(
                 {f"i{number}_{step}": s for step, s in (ran.get("execution_by_step") or {}).items()}
             )
-        return iteration_records(results, bound.runner.artifacts.read_json, (), usage, execution)
+            made = [step["id"] for step in steps[name] if step.get("op") == Operation.GENERATE.value]
+            state = ((self._run_of(ran) or {}).get("steps") or {}).get(made[-1]) if made else None
+            if state and state.get("duration_seconds") is not None:
+                generation[f"i{number}_generate"] = state["duration_seconds"]
+        return iteration_records(results, bound.runner.artifacts.read_json, (), usage, execution, generation)
 
     def close(self, job_id: str) -> None:
         """Close the plan's containers once it ends: the worker of its last segment, ``job_id``."""

@@ -146,6 +146,25 @@ def test_a_round_records_its_choice_of_mining_or_generating_and_what_it_generate
     assert plain["action"]["choice_causes"] == []
 
 
+def test_a_round_records_what_its_verifier_judged_and_how_long_its_generate_step_took():
+    run = {"images": 2, "attempts": 10, "pass_rate": 0.2, "verified": 5, "verifier_pass_rate": 0.4}
+    made = {"count": 6, "provenance": {"causes": ["RC-01"], "run": run}}
+    nothing = {"count": 0, "provenance": {"reason": "the round's routing chose no generation"}}
+
+    def records(generate, seconds):
+        results = {**RESULTS, "i1_generate": generate} if generate else RESULTS
+        (record,) = iteration_records(results, lambda ref: ARTIFACTS[ref["key"]], generation=seconds)
+        action = record["action"]
+        return action["verifier_judged"], action["verifier_pass_rate"], action["generation_seconds"]
+
+    assert records(made, {"i1_generate": 312.5}) == (5, 0.4, 312.5)
+    # a generate step that made nothing (its round mined) ran no verifier; its time is its own
+    assert records(nothing, {"i1_generate": 4.0}) == (None, None, 4.0)
+    # a round without a generate step has no generation time, whatever the caller passes
+    assert records(None, {"i1_generate": 9.0}) == (None, None, None)
+    assert records(made, None) == (5, 0.4, None)
+
+
 def test_decisions_outside_an_iteration_are_kept_as_iteration_zero():
     decisions = [
         {"point": "next_branch", "step": "baseline_check"},

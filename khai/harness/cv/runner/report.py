@@ -8,7 +8,9 @@ mining or generating), ``i<N>_select``, ``i<N>_generate``, ``i<N>_train_accumula
 ``i<N>_best`` and ``i<N>_check``. Numbers are copied, counted or averaged, never
 judged; the records are bounded (counts, the top confusions, a few example query ids per failure group).
 A round's training set is counted from its train result: ``trained_sample_ids`` (the pool rows and the
-synthetic rows it trained on) and the synthetic sets its provenance lists (``generated``).
+synthetic rows it trained on) and the synthetic sets its provenance lists (``generated``). What its generate
+step's run did comes from that result's ``provenance.run`` (``zimage_t2i_v2``: the images its verifier judged
+and the share it confirmed) and how long the step took from the caller (``generation``).
 
 A failure group (a gap analysis failure with a ``slice``, e.g. Astra's ``top outer type=shirt``) carries
 the mean average precision of the queries it failed, before and after the iteration, and the KPI change
@@ -35,23 +37,35 @@ def iteration_records(
     decisions: Sequence[Mapping[str, Any]] = (),
     usage: Mapping[str, float] | None = None,
     execution: Mapping[str, float | None] | None = None,
+    generation: Mapping[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """One record per iteration of the run: ``root_causes``, ``action``, ``effect``, ``cost`` (its steps'
     ``gpu_seconds``, wall time x GPUs, from ``usage`` by step id, and their ``execution_seconds``, the
     time their GPU Jobs ran as the plan's budget counts it, from ``execution`` by step id; see ``_cost``)
     and the gear ``decisions`` answered in it (matched by their step's ``i<N>_`` prefix); decisions
-    outside an iteration (e.g. the baseline's) come first, as iteration 0.
+    outside an iteration (e.g. the baseline's) come first, as iteration 0. ``generation`` gives how long
+    each iteration's generate step took, its wall seconds by ``i<N>_generate`` (the action's
+    ``generation_seconds``).
     """
     iterations = sorted({int(m.group(1)) for key in results if (m := _ITERATION.match(key))})
+    seconds = generation or {}
     records = [
-        {**_record(n, results, read_json, decisions), "cost": _cost(n, usage, execution)} for n in iterations
+        {
+            **_record(n, results, read_json, decisions, seconds.get(f"i{n}_generate")),
+            "cost": _cost(n, usage, execution),
+        }
+        for n in iterations
     ]
     outside = [dict(d) for d in decisions if not _ITERATION.match(str(d.get("step", "")))]
     return [{"iteration": 0, "decisions": outside}, *records] if outside else records
 
 
 def _record(
-    n: int, results: Mapping[str, Any], read_json: ReadJson, decisions: Sequence[Mapping[str, Any]]
+    n: int,
+    results: Mapping[str, Any],
+    read_json: ReadJson,
+    decisions: Sequence[Mapping[str, Any]],
+    generation_seconds: float | None = None,
 ) -> dict[str, Any]:
     def step(name: str) -> Mapping[str, Any]:
         return results.get(f"i{n}_{name}") or {}
@@ -73,6 +87,8 @@ def _record(
     train = step("train")
     trained = train.get("trained_sample_ids")
     synthetic = (train.get("provenance") or {}).get("generated") or ()
+    made = step("generate")
+    run = (made.get("provenance") or {}).get("run") or {}
     check = step("check")
     return {
         "iteration": n,
@@ -106,7 +122,12 @@ def _record(
             "choice_share": choice.get("share"),
             "choice_reason": choice.get("reason"),
             "choice_causes": [cause["name"] for cause in choice.get("causes") or []],
-            "generated": step("generate").get("count"),
+            "generated": made.get("count"),
+            # the generated images the verifier judged and the share it confirmed (None: no run, or a method
+            # without a verifier) and the generate step's wall seconds (None without a generate step)
+            "verifier_judged": run.get("verified"),
+            "verifier_pass_rate": run.get("verifier_pass_rate"),
+            "generation_seconds": generation_seconds if made else None,
         },
         "effect": {
             "metric_before": dict(before.get("metrics", {})),

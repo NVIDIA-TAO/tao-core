@@ -132,13 +132,14 @@ working directory, and mounts. Run the launcher scripts from the checkout's `kha
 | --- | --- | --- |
 | `/model` → `khai llm` | Intake and CV endpoint, model and optional key | After a successful Chat Completions check |
 | `/model` → `deft vlm` | Plan supervisor and Astra endpoint, model and optional key | After successful Responses image and function-call checks |
+| `/model` → `sdg` | The synthetic-data services of a DEFT round that generates: the image generator's endpoint, model and optional key, and the PAS verifier's endpoint, optional model (a chat VLM; none: a `/v1/verify_pas` service) and optional key | At once, without a check: a generate Job checks the services before it starts. Both URLs empty remove them, and every round then mines. |
 | `/effort high`, `/effort low` | Intake's reasoning effort: `high` (the default) lets a thinking model reason before each answer; `low` turns its reasoning off for faster turns | At the next turn, without a restart. `/effort` alone shows the current effort. |
 | `/hugging_face`, `/ngc_api` | Model-source credentials | After validation. An empty value clears the credential immediately. |
 | `/system` | Token ceilings, inference timeout, gateway port, worker address and port, telemetry enablement and queue capacity | After the gateway restarts. The CLI shows the command for the deployment mode. |
 
-The API exposes `GET /v1/config` and `PUT /v1/config/{group}`. Groups are `khai`, `deft`, `hugging_face`, `ngc_api`, `system`, and `effort`. The two model groups take `base_url`, `model`, and `api_key`; registry groups take `api_key`; `effort` takes `effort` (`high` or `low`). System updates take the names shown by `/system`. A failed probe preserves the saved profile. The read API returns only whether each credential is configured.
+The API exposes `GET /v1/config` and `PUT /v1/config/{group}`. Groups are `khai`, `deft`, `sdg`, `hugging_face`, `ngc_api`, `system`, and `effort`. The two model groups take `base_url`, `model`, and `api_key`; `sdg` takes those three for the generator and `verifier_base_url`, `verifier_model` and `verifier_api_key`; registry groups take `api_key`; `effort` takes `effort` (`high` or `low`). System updates take the names shown by `/system`. A failed probe preserves the saved profile. The read API returns only whether each credential is configured.
 
-The eight user settings live under `userconfig`. Secrets are stored in the owner-readable configuration file
+The user settings (the two model profiles, the SDG services, the registry credentials and the effort) live under `userconfig`. Secrets are stored in the owner-readable configuration file
 in the working directory. The gateway retains credentials for previously approved DEFT endpoints in a private
 file there so their plans can resume. Protect access to this directory on hosts shared with GPU workers.
 System settings live under `systemconfig`. The loopback gateway serves configuration requests even before chat is configured.
@@ -150,6 +151,10 @@ System settings live under `systemconfig`. The loopback gateway serves configura
 | Intake, CV agent and chat feedback | `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL` | `KHAI_LLM_API_KEY`, or the variable named by `KHAI_LLM_API_KEY_ENV` | Chat Completions |
 | Plan supervisor | `KHAI_DEFT_MODEL`, `KHAI_DEFT_BASE_URL` | `KHAI_DEFT_API_KEY` (optional on a keyless endpoint) | Responses, including function tools for the supervisor |
 | Astra attribute gap analysis | Same DEFT model and endpoint | Same DEFT credential | Responses with images |
+| Synthetic data (a DEFT round that generates, `zimage_t2i_v2`) | `KHAI_SDG_BASE_URL`, `KHAI_SDG_MODEL` (the generator); `KHAI_SDG_VERIFIER_BASE_URL`, `KHAI_SDG_VERIFIER_MODEL` (the verifier) | `KHAI_SDG_API_KEY`, `KHAI_SDG_VERIFIER_API_KEY` (each optional) | OpenAI images API (generator); `/v1/verify_pas`, or Chat Completions when the verifier names a model |
+
+The worker's generate Job calls the synthetic-data services, not the gateway: they need no rule in the
+gateway's network policy, but the worker's containers must reach them.
 
 The two profiles can use different servers or different models and credentials on one server. Set both
 DEFT settings to enable autonomous plan execution. A harness-only configuration supports chat.
@@ -157,7 +162,13 @@ Both profiles accept HTTP or HTTPS. Under OpenShell, allow the endpoint in
 the gateway's network policy. Workers running Astra must also be able to reach that endpoint.
 
 The gears' decisions such as `iteration_settings`, `routing` and `next_branch` use their coded rules.
-Before approval, the proposal shows the configured model for the plan supervisor. When Astra verification is enabled, it also shows Astra's endpoint. Changing either profile
+Before approval, the proposal shows the configured model for the plan supervisor. When Astra verification is enabled, it also shows Astra's endpoint.
+It always says whether the plan uses synthetic data generation (`summary.synthetic_data`; the gateway shows it
+before the reply, whatever the model writes). A DEFT plan uses it when
+the request or the teacher names `zimage_t2i_v2` (siglip2-pas does) and `/model` → `sdg` is set: the proposal then
+shows the method, its algorithm step by step, the text-to-image model, the verifier VLM, the follow-up VLM (the
+DEFT VLM, for dress and cropped jacket), how much a round makes and when a round generates instead of mining.
+Otherwise it says no synthetic data generation is used, and why. Changing either profile
 is an operator setting. A proposal with a conflicting Astra model, URL or credential reference is refused.
 An approved plan continues to dispatch Astra jobs against its saved DEFT endpoint.
 
@@ -172,7 +183,7 @@ provenance. The latter is present when the endpoint reports the served model. `a
 records a fallback. Model Gear also uses this executor for agent-backed decisions such as student selection.
 The HPO gear currently proposes trials deterministically. Astra runs in the worker's `analyze` operation.
 
-Astra is a gap analysis for person attribute search (PAS) data: its queries ask for attributes, and its images have them. It is the siglip2-pas model's own gap analysis: its catalog entry (`khai/core/cv/config/models/siglip2_pas/catalog.yaml`) declares `methods: {gap_analysis: astra_attribute}`, so a plan on that teacher uses it without being asked (a request's `methods` can still choose another). What it reads:
+Astra is a gap analysis for person attribute search (PAS) data: its queries ask for attributes, and its images have them. It is the siglip2-pas model's own gap analysis: its catalog entry (`khai/core/cv/config/models/siglip2_pas/catalog.yaml`) declares `methods: {gap_analysis: astra_attribute, synthetic: zimage_t2i_v2}`, so a plan on that teacher uses Astra, and generates with pas-sdg in a round that generates, without being asked (a request's `methods` can still choose others). What it reads:
 
 - `trace_depth` (5, `default_config.py`) makes `predict` save each query's ranking (`top_ids`, `gt_ids`).
 - The dataset's PAS vocabulary: a `vocab/` folder beside the dataset's `proxy/` (`attribute_vocab.json`, `accessory_vocab.json`, from the PAS export's `meta/`), which the plan passes as `gap_options.vocab_dir`. A dataset without it stops at staging: prepare it with the dataset.

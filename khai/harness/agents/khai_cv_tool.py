@@ -405,7 +405,8 @@ def _origin(context: ToolContext) -> dict[str, Any]:
 
 def _show_proposal(context: ToolContext, proposal: Mapping[str, Any] | None) -> None:
     """Replace the turn's proposal notices with those of ``proposal`` (``proposal_notices``: its
-    recorded DEFT model and its warnings); none when there is no proposal."""
+    recorded DEFT model, whether it uses synthetic data generation and its warnings); none when there is
+    no proposal."""
     for name in PROPOSAL_NOTICES:
         context.reply_notices.pop(name, None)
     if proposal:

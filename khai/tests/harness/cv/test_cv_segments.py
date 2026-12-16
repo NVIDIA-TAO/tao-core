@@ -836,11 +836,17 @@ def test_the_plans_rounds_are_recorded_as_the_run_record_reads_them(sessions):
     record = segments._load(job_ids["round-1"])
     usage = {"gpu_by_step": {"gap": 60.0, "train": 120.0}, "execution_by_step": {"gap": 30.0, "train": 90.0}}
     segments._save(job_ids["round-1"], {**record, **usage})
-    second = request(envelope, round_segment(2, previous=True), after=["baseline", "round-1"])
-    ended(segments, "round-2", second)
+    # round 2 has a generate step too (without a generator, its round mines and it makes nothing)
+    ops = [*request(envelope, BASELINE)["ops"], "generate"]
+    second = request(envelope, generating_round(2), after=["baseline", "round-1"], ops=ops)
+    assert ended(segments, "round-2", second).state is JobState.SUCCEEDED
 
     assert segments.rounds(job_ids["baseline"]) == []  # no segment trained yet
     first, second = segments.rounds(job_ids["round-2"])
+    # how long a round's generate step took: the wall seconds its run's step state keeps
+    run = segments._run_of(segments._load(job_ids["round-2"]))
+    assert second["action"]["generation_seconds"] == run["steps"]["generate"]["duration_seconds"] is not None
+    assert first["action"]["generation_seconds"] is None  # round 1 has no generate step
     assert [first["iteration"], second["iteration"]] == [1, 2]
     # each round starts from the evaluation kept before it: the baseline's, then round 1's
     before = [r["effect"]["metric_before"]["retrieval_map"] for r in (first, second)]

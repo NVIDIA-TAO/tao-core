@@ -145,7 +145,11 @@ COLUMNS = (
         "its workflow's id: deft_mining (the DEFT loop), evaluate, train, ..., or user_<digest> for one"
         " composed from the user's ask (an evaluation, a gap analysis, mining or training on its own)",
     ),
-    Column("workflow_title", "TEXT", "its workflow's title, e.g. 'DEFT loop, mining path (data gear)'"),
+    Column(
+        "workflow_title",
+        "TEXT",
+        "its workflow's title, e.g. 'DEFT loop, mining or synthetic data (data gear)'",
+    ),
     Column(
         "workflow_kind",
         "TEXT",
@@ -826,6 +830,9 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
                         "generated",
                         "added",
                         "training_set",
+                        "verifier_pass_rate",
+                        "verifier_judged",
+                        "generation_seconds",
                         "scores",
                         "epochs",
                         "tuning",

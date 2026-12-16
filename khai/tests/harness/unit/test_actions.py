@@ -404,10 +404,13 @@ def test_a_proposal_with_a_short_maximum_runtime_is_shown_with_its_warning(confi
     assert [item["code"] for item in proposed.output["result"]["summary"]["warnings"]] == ["short_runtime"]
     approved = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), reading)
     assert approved.ok and "proposal_warnings" not in reading.reply_notices
+    assert "proposal_synthetic_data" not in reading.reply_notices
     plain = ToolContext(owner="s1")
     again = {"task": task(), "idempotency_key": "p2"}
     _dispatch(settings, CV_AGENT_ROLE, _call("plan_propose", again), plain)
-    assert set(plain.reply_notices) == {"proposal"}  # a 100-hour default warns of nothing
+    # a 100-hour default warns of nothing; every proposal says whether it generates synthetic data
+    assert set(plain.reply_notices) == {"proposal", "proposal_synthetic_data"}
+    assert plain.reply_notices["proposal_synthetic_data"].startswith("No synthetic data generation is used")
 
 
 def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(config):

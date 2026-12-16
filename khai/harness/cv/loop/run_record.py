@@ -24,8 +24,10 @@ from khai.core.cv.vocab import Operation
 
 # v0.3 adds the KPI's absolute and relative change and the outcome; v0.4 drops provenance.decision_provenance
 # (the gear agent's decisions), which readers of an older record ignore; v0.5 adds each DEFT round's choice
-# between mining and generating (an iteration's ``choice``; a generate round's aim and causes' routes)
-SCHEMA_VERSION = "khai.run-record.v0.6"
+# between mining and generating (an iteration's ``choice``; a generate round's aim and causes' routes); v0.6
+# each round's samples mined, generated and added, its training set and every tuning-set score; v0.7 a round
+# that generated's verifier pass rate (``verifier_pass_rate`` of ``verifier_judged``) and generation time
+SCHEMA_VERSION = "khai.run-record.v0.7"
 GENERATE = Operation.GENERATE.value  # a round's router choice to generate
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
 RUNNING, FINAL = "running", "final"
@@ -118,6 +120,12 @@ VOCABULARY = {
     "training_set": "the samples (rows) a round's training read, as its train Job counts them: every pool "
     "row mined and every synthetic row generated so far; training_synthetic is how many of them are "
     "synthetic",
+    "verifier_pass_rate": "for a round that generated: the share of its generated images the synthetic-data "
+    "verifier (a VLM) confirmed, of the images it judged (verifier_judged); an image dropped before the "
+    "verifier (by the generator, the person detector's framing check or a verifier error) is not judged. "
+    "None for a round that did not generate, a method without a verifier, or when it judged no image",
+    "generation_seconds": "for a round that generated: how long its synthetic data generation step took, "
+    "from its start to its result (wall time); None for a round that did not generate",
     "scores": "every metric the tuning-set evaluation reported after the round's training (scores_before: "
     "the checkpoint the round started from). For PAS retrieval, retrieval_map is the mean average precision "
     "(mAP), recall_at_1 the rank-1 and recall_at_5 the rank-5 accuracy: the share of searches with a "
@@ -364,8 +372,10 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     tuning-set ``scores`` of the checkpoint it started from; then for each round its router ``choice``
     (mine or generate; None without a router), the pool rows it ``mined``, the synthetic rows it
     ``generated``, the rows it ``added`` to training, the ``training_set`` its training read (every pool
-    row mined and synthetic row generated so far) and how many of those are ``synthetic``, its
-    tuning-set ``scores`` after training and whether it was ``kept``. Empty for a plan that ran no round."""
+    row mined and synthetic row generated so far) and how many of those are ``synthetic``, for a round
+    that generated its ``verifier_pass_rate`` (of the ``verifier_judged`` images) and how long its
+    generation took (``generation_minutes``), its tuning-set ``scores`` after training and whether it was
+    ``kept``. Empty for a plan that ran no round."""
     table: list[dict[str, Any]] = []
     attempt = None
     for key, it in record["iterations"].items():
@@ -383,6 +393,9 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "added": it.get("added"),
                 "training_set": it.get("training_set"),
                 "synthetic": it.get("training_synthetic"),
+                "verifier_pass_rate": it.get("verifier_pass_rate"),
+                "verifier_judged": it.get("verifier_judged"),
+                "generation_minutes": _minutes(it.get("generation_seconds")),
                 "scores": it.get("scores") or {},
                 "kept": it.get("kept"),
             }
@@ -493,21 +506,26 @@ def render(record: Mapping[str, Any]) -> str:
             "",
             "The samples (rows) each round added to training (pool rows mined, synthetic rows generated), "
             "the training set it trained on and its tuning-set scores after training; a start row scores the "
-            "checkpoint the rounds started from.",
+            "checkpoint the rounds started from. For a round that generated: the share of its generated "
+            "images the verifier confirmed, of those it judged, and how long its generation step took.",
             "",
-            "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | "
+            "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | Verifier pass "
+            "| SDG time | "
             + "".join(f"{METRIC_LABELS.get(name, name)} | " for name in names)
             + "Kept |",
-            "|---" * (8 + len(names)) + "|",
+            "|---" * (10 + len(names)) + "|",
         ]
         for row in table:
             scores = [_fmt(row["scores"].get(name)) for name in names]
             if "choice" not in row:  # a start row
-                cells = [row["round"], *[""] * 6, *scores, ""]
+                cells = [row["round"], *[""] * 8, *scores, ""]
             else:
                 fields = ("mined", "generated", "added", "training_set", "synthetic")
                 counts = [_fmt(row[field]) for field in fields]
-                cells = [row["round"], row["choice"] or "n/a", *counts, *scores, _yes(row["kept"])]
+                verifier = _verifier(row["verifier_pass_rate"], row["verifier_judged"])
+                minutes = "n/a" if row["generation_minutes"] is None else f"{row['generation_minutes']} min"
+                sdg = [verifier, minutes]
+                cells = [row["round"], row["choice"] or "n/a", *counts, *sdg, *scores, _yes(row["kept"])]
             lines.append("| " + " | ".join(cells) + " |")
     budget = record["constraints"]["budget"]
     lines += [
@@ -672,6 +690,8 @@ def _failure_base(rounds: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] |
 def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
     effect, action = record["effect"], record["action"]
     before, after = _metric(effect["metric_before"], metric), _metric(effect["metric_after"], metric)
+    # a round that generated: its router chose to, or (without a router) its generate step made rows
+    generating = action.get("choice") == GENERATE or bool(action.get("generated"))
     return {
         "asked": action.get("max_samples"),
         "mined": action.get("selected"),
@@ -680,6 +700,9 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
         "training_rows": action.get("training_rows"),
         "training_set": action.get("trained_rows"),
         "training_synthetic": action.get("trained_synthetic"),
+        "verifier_pass_rate": action.get("verifier_pass_rate") if generating else None,
+        "verifier_judged": action.get("verifier_judged") if generating else None,
+        "generation_seconds": action.get("generation_seconds") if generating else None,
         "epochs": action.get("epochs"),
         "scores_before": _scores(effect["metric_before"]),
         "scores": _scores(effect["metric_after"]),
@@ -1000,6 +1023,16 @@ def _signed(value: float | None) -> str:
 
 def _pct(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.0%}"
+
+
+def _verifier(rate: float | None, judged: int | None) -> str:
+    """A round's verifier pass rate with how many images it judged, e.g. ``40% of 5 judged``."""
+    return "n/a" if rate is None else f"{rate:.0%} of {_fmt(judged)} judged"
+
+
+def _minutes(seconds: float | None) -> float | None:
+    """Seconds as minutes, to a tenth; None stays None."""
+    return None if seconds is None else round(seconds / 60, 1)
 
 
 def _goal(headline: Mapping[str, Any]) -> str:

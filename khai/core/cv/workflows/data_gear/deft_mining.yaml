@@ -1,13 +1,17 @@
-# DEFT on its built path: the data-gear loop with mining as the only fix. It is ``deft`` without the augmentation,
-# generation, auto-labelling and verification steps, whose components are not built yet (a plan naming them fails to
-# compile). The planner's default data-gear workflow until they are (``planner.workflows.data_gear``).
+# DEFT on its built path: the data-gear loop with mining as the fix its ``round`` below runs. It is ``deft`` without
+# the augmentation, auto-labelling and verification steps, whose components are not built yet (a plan naming them
+# fails to compile). The planner's default data-gear workflow until they are (``planner.workflows.data_gear``). The
+# plan supervisor's rounds (segments) also have a generate step: a round generates synthetic images instead of
+# mining when the plan's synthetic method has its text-to-image model and verifier (/model sdg).
 id: deft_mining
 version: 1
-title: DEFT loop, mining path (data gear)
+title: DEFT loop, mining or synthetic data (data gear)
 description: >-
   Evaluate on the proxy set and check; then per round: diagnose the proxy failures of the kept checkpoint's
-  evaluation (no new proxy pass), route them to mining, mine pool samples near the failures, train the
-  starting weights on every sample mined so far, re-evaluate, keep the better checkpoint and check again.
+  evaluation (no new proxy pass), then either mine pool samples near the failures or, when the plan uses
+  synthetic data generation, generate synthetic images for the failure groups the gap analysis advises (one
+  of the two per round), train the starting weights on every sample mined or generated so far, re-evaluate,
+  keep the better checkpoint and check again.
 optional_roles: [benchmark]
 settings:
   iterations: {type: integer, minimum: 1, maximum: 20, default: 1, description: "Maximum DEFT rounds"}

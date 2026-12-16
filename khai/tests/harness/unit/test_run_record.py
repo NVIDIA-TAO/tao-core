@@ -255,7 +255,14 @@ def test_a_round_without_a_router_choice_reports_no_choice():
 def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_scores_after_training():
     first = _round(1, [_group(*GREY, 10, 0.2, 0.32)], 0.60, 0.62)
     second = _round(2, [_group(*SHIRT, 8, 0.1, 0.4)], 0.62, 0.61, kept=False)
-    mined = {"choice": "mine", "generated": 0, "trained_rows": 600, "trained_synthetic": 0}
+    # a mining round's generate step ran too (it made nothing): its seconds are not generation time
+    mined = {
+        "choice": "mine",
+        "generated": 0,
+        "trained_rows": 600,
+        "trained_synthetic": 0,
+        "generation_seconds": 6.0,
+    }
     first["action"] = {**first["action"], **mined}
     second["action"] = {
         "training_rows": 600,
@@ -265,6 +272,9 @@ def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_s
         "generated": 40,
         "trained_rows": 640,
         "trained_synthetic": 40,
+        "verifier_judged": 25,
+        "verifier_pass_rate": 0.4,
+        "generation_seconds": 750.0,
     }
     after_one = {"retrieval_map": 0.62, "recall_at_1": 0.72, "recall_at_5": 0.91}
     first["effect"].update(
@@ -276,7 +286,7 @@ def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_s
 
     record = run_record.build(_plan([first, second], value=0.62), run_record.FINAL)
 
-    two = record["iterations"]["r2"]
+    one, two = record["iterations"]["r1"], record["iterations"]["r2"]
     assert (two["mined"], two["generated"], two["added"], two["training_set"], two["training_synthetic"]) == (
         0,
         40,
@@ -284,6 +294,9 @@ def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_s
         640,
         40,
     )
+    sdg = ("verifier_pass_rate", "verifier_judged", "generation_seconds")
+    assert [two[key] for key in sdg] == [0.4, 25, 750.0]
+    assert [one[key] for key in sdg] == [None, None, None]
     assert run_record.rounds(record) == [
         # the checkpoint the rounds started from; its scores are the numbers its evaluation reported
         {"round": "start", "scores": {"retrieval_map": 0.60, "recall_at_1": 0.70, "recall_at_5": 0.90}},
@@ -295,6 +308,9 @@ def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_s
             "added": 600,
             "training_set": 600,
             "synthetic": 0,
+            "verifier_pass_rate": None,
+            "verifier_judged": None,
+            "generation_minutes": None,
             "scores": after_one,
             "kept": True,
         },
@@ -306,18 +322,32 @@ def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_s
             "added": 40,
             "training_set": 640,
             "synthetic": 40,
+            "verifier_pass_rate": 0.4,
+            "verifier_judged": 25,
+            "generation_minutes": 12.5,
             "scores": after_two,
             "kept": False,
         },
     ]
     report = run_record.render(record)
     assert (
-        "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it "
-        "| mAP | rank-1 | rank-5 | Kept |" in report
+        "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | Verifier pass "
+        "| SDG time | mAP | rank-1 | rank-5 | Kept |" in report
     )
-    assert "| start |  |  |  |  |  |  | 0.600 | 0.700 | 0.900 |  |" in report
-    assert "| r1 | mine | 600 | 0 | 600 | 600 | 0 | 0.620 | 0.720 | 0.910 | yes |" in report
-    assert "| r2 | generate | 0 | 40 | 40 | 640 | 40 | 0.610 | 0.710 | 0.920 | no |" in report
+    assert "| start |  |  |  |  |  |  |  |  | 0.600 | 0.700 | 0.900 |  |" in report
+    assert "| r1 | mine | 600 | 0 | 600 | 600 | 0 | n/a | n/a | 0.620 | 0.720 | 0.910 | yes |" in report
+    sdg_cells = "40% of 25 judged | 12.5 min"
+    assert f"| r2 | generate | 0 | 40 | 40 | 640 | 40 | {sdg_cells} | 0.610 | 0.710 | 0.920 | no |" in report
+
+
+def test_a_round_without_a_router_that_generated_rows_reports_its_verifier_and_generation_time():
+    rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
+    sdg = {"generated": 30, "verifier_judged": 12, "verifier_pass_rate": 0.75, "generation_seconds": 90.0}
+    rounds[0]["action"].update(sdg)
+
+    one = run_record.build(_plan(rounds), run_record.FINAL)["iterations"]["r1"]
+
+    assert (one["verifier_pass_rate"], one["verifier_judged"], one["generation_seconds"]) == (0.75, 12, 90.0)
 
 
 def test_each_attempts_rounds_follow_a_start_row_of_their_own_and_a_plan_without_rounds_has_none():
@@ -808,7 +838,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.6"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.7"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report

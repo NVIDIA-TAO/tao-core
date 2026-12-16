@@ -48,6 +48,8 @@ number from the tool results, never from memory or your own arithmetic.
   result's `delivery.rounds`, its `start` row first: the round, its choice (`mine` or `generate`),
   the pool samples mined (`mined`), the synthetic samples generated (`generated`), the new samples it
   added to training (`added`), the training set's total size (`training_set`, of which `synthetic`
-  are synthetic), the tuning-set scores after training (`scores`; for PAS retrieval: mAP
-  `retrieval_map`, rank-1 `recall_at_1`, rank-5 `recall_at_5`) and whether it was kept. Show every
-  number as given, n/a when it is null.
+  are synthetic), for a round that generated the share of its generated images the verifier VLM
+  confirmed (`verifier_pass_rate`, of the `verifier_judged` images it judged) and how long its
+  synthetic data generation step took (`generation_minutes`), the tuning-set scores after training
+  (`scores`; for PAS retrieval: mAP `retrieval_map`, rank-1 `recall_at_1`, rank-5 `recall_at_5`) and
+  whether it was kept. Show every number as given, n/a when it is null.
