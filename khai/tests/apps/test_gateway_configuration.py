@@ -161,7 +161,8 @@ def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
             assert live.profiles.current[2].supervisor._agent.definition.model.model.name == "new"
             # /model sdg: saved and applied without calling the services; each key scoped to its URL
             sdg = {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo", "api_key": "",
-                   "verifier_base_url": "https://pas.example/v1", "verifier_api_key": "verifier-key"}
+                   "verifier_base_url": "https://pas.example/v1", "verifier_model": "",
+                   "verifier_api_key": "verifier-key"}
             assert live.profiles.current[0].sdg is None and live.profiles.current[1].sdg_endpoint is None
             assert put("sdg", **{**sdg, "verifier_base_url": ""}).status_code == 422
             assert put("sdg", **{**sdg, "base_url": "ftp://images"}).status_code == 422
@@ -178,6 +179,10 @@ def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
             assert live.profiles.current[1].credentials[verifier_ref] == "https://pas.example/v1"
             assert store.read()["userconfig"]["KHAI_SDG_BASE_URL"] == "http://127.0.0.1:8091/v1"
             assert "verifier-key" not in api.get("/v1/config").text
+            # a verifier with a model: a chat VLM the generate Job asks for the attributes
+            assert put("sdg", **{**sdg, "verifier_model": "pas-vlm"}).status_code == 200
+            assert live.profiles.current[1].sdg_endpoint["verifier"]["model"] == "pas-vlm"
+            assert store.read()["userconfig"]["KHAI_SDG_VERIFIER_MODEL"] == "pas-vlm"
             assert put("sdg", **{k: "" for k in sdg}).status_code == 200
             assert live.profiles.current[0].sdg is None and live.profiles.current[1].sdg_endpoint is None
             assert put("hugging_face", api_key="hf-test").status_code == 200
@@ -247,11 +252,19 @@ def test_cli_uses_config_api_and_keeps_keys_out_of_output(monkeypatch):
     )
     client.configuration.return_value = {"userconfig": {**dict.fromkeys(SDG_KEYS.values(), ""),
                                                         "KHAI_SDG_MODEL": "Tongyi-MAI/Z-Image-Turbo"}}
-    answers = iter(("3", "http://127.0.0.1:8091/v1", "", "https://pas.example/v1"))
+    answers = iter(("3", "http://127.0.0.1:8091/v1", "", "https://pas.example/v1", "pas-vlm"))
     configure("/model", client, renderer)
     client.update_configuration.assert_called_with("sdg", {
         "base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo", "api_key": "fixture-secret",
-        "verifier_base_url": "https://pas.example/v1", "verifier_api_key": "fixture-secret"})
+        "verifier_base_url": "https://pas.example/v1", "verifier_model": "pas-vlm",
+        "verifier_api_key": "fixture-secret"})
+    # the verifier's model is kept on Enter and cleared with "-" (a PAS verify service again)
+    saved = {**dict.fromkeys(SDG_KEYS.values(), "x"), "KHAI_SDG_VERIFIER_MODEL": "pas-vlm"}
+    for answer, model in (("", "pas-vlm"), ("-", "")):
+        client.configuration.return_value = {"userconfig": saved}
+        answers = iter(("3", "", "", "", answer))
+        configure("/model", client, renderer)
+        assert client.update_configuration.call_args.args[1]["verifier_model"] == model
     client.configuration.return_value = state
     for group in ("hugging_face", "ngc_api"):
         configure("/" + group, client, renderer)

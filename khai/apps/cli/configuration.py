@@ -50,21 +50,26 @@ SDG_PROMPTS = (
     ("base_url", "Image generation endpoint (OpenAI images API, e.g. http://127.0.0.1:8091/v1)"),
     ("model", "Image model name"),
     ("api_key", "Image endpoint API key (empty for none): "),
-    ("verifier_base_url", "PAS verifier endpoint"),
+    ("verifier_base_url", "PAS verifier endpoint (a PAS verify service, or a chat VLM's endpoint)"),
+    ("verifier_model", "Verifier VLM model (a chat VLM asked for the attributes; - for none: a PAS verify service)"),
     ("verifier_api_key", "Verifier API key (empty for none): "),
 )
+OPTIONAL = {"verifier_model"}  # answered "-": cleared
+CLEAR = "-"
 
 
 def configure_sdg(settings):
     """The ``/model sdg`` answers: the image generator and the PAS verifier a DEFT round generates
-    synthetic data with (keys asked without echo; empty keys for services without one)."""
+    synthetic data with (keys asked without echo; empty keys for services without one; the verifier's
+    model is kept on Enter and cleared with ``-``)."""
     body = {}
     for field, label in SDG_PROMPTS:
         if field.endswith("api_key"):
             body[field] = getpass(label)
             continue
         current = settings[SDG_KEYS[field]]
-        body[field] = input(f"{label} [{current}]: ").strip() or current
+        answer = input(f"{label} [{current}]: ").strip()
+        body[field] = "" if field in OPTIONAL and answer == CLEAR else answer or current
     return body
 
 

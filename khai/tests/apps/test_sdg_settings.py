@@ -42,6 +42,16 @@ def test_the_profile_names_each_service_and_only_the_keys_it_has():
     assert LLMSettings.from_environment({**LLM, **SDG}).sdg == sdg
 
 
+def test_a_verifier_with_a_model_is_a_chat_vlm_the_generate_job_asks_for_the_attributes():
+    sdg = SdgSettings.from_environment({**SDG, "KHAI_SDG_VERIFIER_MODEL": " azure/openai/gpt-6-astra "})
+
+    assert sdg.method_params()["verifier"] == {
+        "base_url": VERIFIER,
+        "model": "azure/openai/gpt-6-astra",
+        "api_key_env": "KHAI_SDG_VERIFIER_API_KEY",
+    }
+
+
 @pytest.mark.parametrize("missing", ["KHAI_SDG_BASE_URL", "KHAI_SDG_MODEL", "KHAI_SDG_VERIFIER_BASE_URL"])
 def test_a_partial_profile_is_refused_saying_what_to_set(missing):
     with pytest.raises(ValidationError, match="/model sdg") as refused:

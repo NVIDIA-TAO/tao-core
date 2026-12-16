@@ -102,7 +102,8 @@ class GatewayConfiguration:
 
     async def _update_sdg(self, body):
         """Save the synthetic-data services (``/model sdg``: the image generator's URL, model and key, the
-        PAS verifier's URL and key; a key may be empty, and both URLs empty remove the profile) and apply
+        PAS verifier's URL, model (empty: a PAS verify service; else a chat VLM asked for the attributes) and
+        key; a key may be empty, and both URLs empty remove the profile) and apply
         them at once: the agents are rebuilt with them from the current model settings, so the next
         segment's generate step uses them. The services are not called here: a generate Job checks them
         before it spends anything."""

@@ -273,7 +273,8 @@ def create_app(
                 description=(
                     "Model profiles require base_url, model and api_key (which may be empty). "
                     "The sdg profile takes the image generator's base_url, model and api_key and the PAS "
-                    "verifier's verifier_base_url and verifier_api_key (keys may be empty; both URLs empty "
+                    "verifier's verifier_base_url, verifier_model (empty for a PAS verify service; a chat VLM's "
+                    "model, asked for the attributes) and verifier_api_key (keys may be empty; both URLs empty "
                     "remove it). "
                     "Registry profiles take api_key. An empty string clears the credential. "
                     "System updates take one or more editable systemconfig fields from GET /v1/config. "
@@ -283,7 +284,7 @@ def create_app(
                     "model": {"value": {"base_url": "http://localhost:8000/v1", "model": "my-model", "api_key": ""}},
                     "sdg": {"value": {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo",
                                       "api_key": "", "verifier_base_url": "https://verifier.example",
-                                      "verifier_api_key": ""}},
+                                      "verifier_model": "", "verifier_api_key": ""}},
                     "registry": {"value": {"api_key": ""}},
                     "system": {"value": {"KHAI_GATEWAY_PORT": 8650}},
                     "effort": {"value": {"effort": "low"}},

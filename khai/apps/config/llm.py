@@ -89,14 +89,16 @@ SDG_KEYS = {
     "model": "KHAI_SDG_MODEL",
     "api_key": "KHAI_SDG_API_KEY",
     "verifier_base_url": "KHAI_SDG_VERIFIER_BASE_URL",
+    "verifier_model": "KHAI_SDG_VERIFIER_MODEL",
     "verifier_api_key": "KHAI_SDG_VERIFIER_API_KEY",
 }
 
 
 @dataclass(frozen=True, kw_only=True)
 class SdgEndpointSettings:
-    """One synthetic-data service: its URL, the model it serves (None for the verifier) and the reference
-    of its key (``api_key_set``: whether there is one; none: it is called without a key)."""
+    """One synthetic-data service: its URL, the model it serves (for the verifier: None for a PAS verify
+    service, a chat VLM's model otherwise) and the reference of its key (``api_key_set``: whether there is
+    one; none: it is called without a key)."""
 
     base_url: str
     model: str | None = None
@@ -126,7 +128,8 @@ class SdgEndpointSettings:
 class SdgSettings:
     """The services a DEFT round generates synthetic data with (``/model sdg``): the text-to-image
     ``generator`` (an OpenAI images API, such as ``vllm serve Tongyi-MAI/Z-Image-Turbo --omni``) and the
-    PAS attribute ``verifier`` that labels each generated person. Only the key references are stored."""
+    PAS attribute ``verifier`` that labels each generated person: a PAS verify service (``/v1/verify_pas``),
+    or, with its model set, a chat VLM asked for the attributes. Only the key references are stored."""
 
     generator: SdgEndpointSettings
     verifier: SdgEndpointSettings
@@ -145,6 +148,7 @@ class SdgSettings:
                 "Set KHAI_SDG_BASE_URL, KHAI_SDG_MODEL and KHAI_SDG_VERIFIER_BASE_URL (/model sdg)",
             )
         generator_key, verifier_key = SDG_KEYS["api_key"], SDG_KEYS["verifier_api_key"]
+        verifier_model = environment.get(SDG_KEYS["verifier_model"], "").strip()
         return cls(
             generator=SdgEndpointSettings(
                 base_url=url,
@@ -154,6 +158,7 @@ class SdgSettings:
             ),
             verifier=SdgEndpointSettings(
                 base_url=verifier,
+                model=verifier_model or None,
                 api_key_env_var=verifier_key,
                 api_key_set=bool(environment.get(verifier_key, "").strip()),
             ),
