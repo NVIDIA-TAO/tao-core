@@ -92,9 +92,17 @@ READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
 DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-logs"})
 # What finds and compares past plans, of every conversation on the gateway: the plan index's search.
 HISTORY_ACTIONS = frozenset({"plan-search"})
+# What checks a plan's next workflow segment and reads its segments, their steps' results and Jobs.
+WORKFLOW_READ_ACTIONS = frozenset({"workflow-validate", "workflow-status", "step-result", "step-logs"})
 # The actions that change nothing, bound as read-only tools: a failed call is never an unknown
 # outcome to reconcile.
-READ_ONLY_ACTIONS = READ_ACTIONS | DIAGNOSIS_ACTIONS | HISTORY_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
+READ_ONLY_ACTIONS = (
+    READ_ACTIONS
+    | DIAGNOSIS_ACTIONS
+    | HISTORY_ACTIONS
+    | WORKFLOW_READ_ACTIONS
+    | {PROPOSAL_ACTION, CATALOG_ACTION}
+)
 APPROVAL_PENDING = "approval_pending"
 # The CV agent's name (``cv_agent.CV_AGENT``): only its run in a turn proposed the plan of that turn.
 CV_AGENT_NAME = "khai-cv-agent"
@@ -149,7 +157,9 @@ CV_AGENT_ROLE = KhaiCvRole(
 PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     actions=READ_ACTIONS
     | DIAGNOSIS_ACTIONS
-    | {"catalog", "model", "task-draft", "revision-validate", "propose", "model-gear", "finish"}
+    | WORKFLOW_READ_ACTIONS
+    | {"workflow-run", "workflow-cancel"}
+    | {"catalog", "model", "task-draft", "revision-validate", "propose", "finish"}
     | {"replan", "stop"},
     instructions=PLAN_SUPERVISOR,
     rules=DIAGNOSIS_RULES,
@@ -209,7 +219,8 @@ class KhaiCvToolSettings:
     ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
     supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
     ``model_store`` are the composition root's injected providers. The gateway supplies its DEFT
-    profile in ``vlm_endpoint`` and only that profile's key reference and base URL in ``credentials``.
+    profile in ``vlm_endpoint``, its synthetic-data services in ``sdg_endpoint`` (``/model sdg``) and only
+    those profiles' key references and base URLs in ``credentials``.
     Standalone callers may use the older ``llm_endpoint``. ``vlm_check`` is an optional probe, and
     ``log_dir`` (absolute) is the gateway's log folder, which
     ``diagnose`` and ``search_logs`` read; None: no log.
@@ -230,6 +241,7 @@ class KhaiCvToolSettings:
     telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
     llm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
     vlm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
+    sdg_endpoint: Mapping[str, Any] | None = field(default=None, compare=False)
     credentials: Mapping[str, str] = field(default_factory=dict, compare=False)
     current_settings: Callable | None = field(default=None, compare=False, repr=False)
     vlm_check: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
@@ -393,7 +405,8 @@ def _origin(context: ToolContext) -> dict[str, Any]:
 
 def _show_proposal(context: ToolContext, proposal: Mapping[str, Any] | None) -> None:
     """Replace the turn's proposal notices with those of ``proposal`` (``proposal_notices``: its
-    recorded DEFT model and its warnings); none when there is no proposal."""
+    recorded DEFT model, whether it uses synthetic data generation and its warnings); none when there is
+    no proposal."""
     for name in PROPOSAL_NOTICES:
         context.reply_notices.pop(name, None)
     if proposal:
@@ -412,6 +425,7 @@ async def run_action_async(
         "telemetry": settings.telemetry,
         "llm_endpoint": settings.llm_endpoint,
         "vlm_endpoint": settings.vlm_endpoint,
+        "sdg_endpoint": settings.sdg_endpoint,
         "credentials": settings.credentials,
         "vlm_check": settings.vlm_check,
         "log_dir": settings.log_dir,

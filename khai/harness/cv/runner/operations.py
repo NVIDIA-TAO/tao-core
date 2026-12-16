@@ -50,6 +50,7 @@ import signal
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -67,7 +68,7 @@ from khai.core.cv.resolved import DATASETS, Uses, resolve, with_values
 from khai.core.cv.schema import CONTRACT_VERSION
 from khai.core.cv.schema.packs import IMAGES_DIR, LABEL_MAP_FILE, PackJob, PackResult
 from khai.core.cv.validation import atomic_json, canonical_json, digest
-from khai.core.cv.vocab import ErrorCode, IdPrefix, Operation, StopCause
+from khai.core.cv.vocab import ArtifactSchema, ErrorCode, IdPrefix, Operation, StopCause
 from khai.core.errors import ErrorCategory, ErrorInfo, KhaiError
 from khai.harness.cv.errors import RunCancelled
 from khai.harness.cv.ids import new_id
@@ -746,10 +747,17 @@ class OperationComponent:
         self.descriptor, self.target = descriptor, target
 
     def invoke_with_context(self, request: Mapping[str, Any], context: Any) -> dict[str, Any]:
-        """Run the request as one Job on the target's binding and return the Job's result document.
-        ``ValueError`` when the runner has no Jobs or the binding's pack changed since it was
-        registered.
+        """Run the request as one Job on the target's binding and return the Job's result document; a
+        routed request (mine, generate) whose routing sends this component no failure gets the empty
+        result at once, without a Job (``unrouted``). ``ValueError`` when the runner has no Jobs or the
+        binding's pack changed since it was registered.
         """
+        routing = request.get("routing")
+        if routing is not None and not any(
+            (decision.get("component") or {}).get("component_id") == self.descriptor.id
+            for decision in routing["decisions"]
+        ):
+            return unrouted(self.target.operation, request, context.artifacts)
         if context.operations is None:
             raise ValueError(f"{self.descriptor.id} runs as a Job: compose the runner with its Jobs")
         binding = self.target.binding
@@ -764,6 +772,33 @@ class OperationComponent:
         payload = with_values(component_payload(self.target, request, self.descriptor.id), values)
         outcome = context.operations.run(Job(payload, inputs, timeout))
         return outcome.document(context.artifacts)
+
+
+def unrouted(operation: str, request: Mapping[str, Any], artifacts: Any) -> dict[str, Any]:
+    """The empty result of a mine or generate step whose routing sent it no failure (the round's router
+    sent every failure to the other one), saying why: the routing's ``choice`` reason. An empty selection
+    keeps the pool and has an empty training manifest."""
+    choice = request["routing"].get("choice") or {}
+    provenance = {"reason": choice.get("reason") or f"the routing sent no failure to {operation}"}
+    if operation == Operation.MINE:
+        manifest = artifacts.put_stream(BytesIO(b""), ArtifactSchema.TRAINING_SAMPLES)
+        return {
+            "schema_version": request["schema_version"],
+            "count": 0,
+            "sample_ids": [],
+            "pool": request["pool"],
+            "training_manifest": manifest,
+            "provenance": provenance,
+        }
+    if operation == Operation.GENERATE:
+        return {
+            "schema_version": request["schema_version"],
+            "count": 0,
+            "sample_ids": [],
+            "dataset": None,
+            "provenance": provenance,
+        }
+    raise ValueError(f"{operation} takes no routing")
 
 
 def _documents(bundle: Mapping[str, Any]) -> list[dict[str, str]]:

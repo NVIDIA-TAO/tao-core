@@ -25,6 +25,30 @@ from khai.core.cv.vocab import BudgetPart, Gear, Module, Orientation, Role
 # Read workflow identities only when validating a supplied configuration.
 WORKFLOWS = Path(__file__).resolve().parent / "workflows"
 Seconds = float
+# The PAS failure groups (gap analysis slices, ``attribute=value``) the ``pas-sdg`` run can make: its
+# planner's slots A (top outer type, dress), A+ (beige top), B (grey or beige bottom), C (shoe colour,
+# sandals) and D (one-colour bags and backpacks, black glasses and hats). A round generates only for these.
+_SDG_COLORS = (
+    "beige", "black", "blue", "brown", "gray", "green", "orange", "pink", "purple", "red", "white", "yellow"
+)
+SDG_GROUPS = [
+    *(
+        f"top outer type={value}"
+        for value in (
+            "camisole", "cropped jacket", "hoodie", "knee length coat", "robe",
+            "shirt", "sweater", "t shirt", "vest",
+        )
+    ),
+    "bottom type=dress",
+    "top outer color=beige",
+    "bottom color=grey",
+    "bottom color=beige",
+    "shoe type=sandals",
+    *(f"shoe color={value}" for value in ("grey", "beige", "white", "brown", "green", "black")),
+    *(f"accessory={color} {kind}" for color in _SDG_COLORS for kind in ("bag", "backpack")),
+    "accessory=black glasses",
+    "accessory=black hat",
+]
 
 
 class Limits(Document):
@@ -537,6 +561,7 @@ def default_values() -> dict[str, Any]:
                     "base_url": "https://inference-api.nvidia.com/v1",
                     "api_key_env": "NVIDIA_API_KEY",
                     "max_output_tokens": 1024,
+                    "advice_max_output_tokens": 6000,  # 1024 truncated the answer for 31 causes: none was usable
                     "timeout_s": 180.0,
                     "image_side": 512,
                 },
@@ -565,7 +590,22 @@ def default_values() -> dict[str, Any]:
                 "deterministic_v2": {"neighbors_per_query": 25, "max_samples": None},
             },
             "auto_labeling": {"default": "model_pseudo_label", "model_pseudo_label": {"min_confidence": 0.5}},
-            "synthetic": {"default": "copy_paste", "copy_paste": {"objects_per_image": 3}},
+            "synthetic": {
+                "default": "copy_paste",
+                "copy_paste": {"objects_per_image": 3},
+                "zimage_t2i_v2": {
+                    "domain_config": "skills/pas-sdg/configs/domains/nv_pas_cctv.json",
+                    "milestone": 500,
+                    "count": 100,
+                    "candidates": 500,  # a pilot run: it stops after this many candidates
+                    "seed": 20261203,
+                    "exclude": [],
+                    "groups": SDG_GROUPS,
+                    "generator": None,  # /model sdg
+                    "verifier": None,  # /model sdg
+                    "vlm": None,  # the DEFT profile (/model deft vlm)
+                },
+            },
             "augment": {
                 "default": "guided_augment",
                 "guided_augment": {

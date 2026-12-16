@@ -13,12 +13,19 @@ Each failure kind goes down one of three paths (``PATHS``, named by their step /
 filtering (``mine``), mining & augmentation (``augment``) and data generation (``generate``); each path's
 output is then auto-labelled and verified. The coded default (``default_routes``) sends every kind down
 the first path the workflow configures, in that order; Astra may answer another configured path per kind
-(``check_routes``). Today the route step's rules name the mining component only: augmentation and
-generation are not built yet (building a workflow with their steps fails).
+(``check_routes``). Today the route step's rules name the mining component only; augmentation is not
+built yet (building a workflow with its steps fails).
+
+A round with a generate step asks the root-cause ledger's advice (``advice``), the per-cause suggestions the
+gap analysis' router (its LLM) wrote: the failures of the causes advised ``generate`` that the generator can
+make go to the generator (``round_choice``), every other failure keeps its explicit routing above (to
+mining), so a round may mine and generate. The result's ``choice`` names the steps that got failures, with
+the generated causes' share and the reason.
 """
 
 import math
 from copy import deepcopy
+from typing import Any
 
 from khai.core.cv.schema import ComponentDescriptor, kind_schemas
 from khai.core.cv.schema.components import ComponentSchemas
@@ -43,6 +50,9 @@ from khai.harness.cv.runner.gears.common.decisions.parking import Question, deci
 
 # Mining & filtering, mining & augmentation, generation
 PATHS = (Operation.MINE, Operation.AUGMENT, Operation.GENERATE)
+LEDGER_SCHEMA = "khai.root-cause-ledger.v1"  # the gap analysis' root-cause ledger (its router's output)
+TO_MINING = "every failure goes to mining"  # a round that generates for no cause
+NO_ADVICE = "no cause is advised generate"
 QUESTION = (
     "Gap analysis found failure kinds no rule routes: {kinds}. Route each down one of the configured "
     "paths ({paths})."
@@ -177,20 +187,108 @@ def route_failures(report, rules, registry, kinds=None):
         "task_profile": report["task_profile"],
         "report_digest": digest(report),
         "rules_digest": digest(rules),
-        "status": RoutingStatus.NEEDS_REVIEW
-        if any(d["disposition"] == Disposition.REVIEW for d in decisions)
-        else RoutingStatus.PROPOSED
-        if decisions
-        else RoutingStatus.NO_ACTION,
+        "status": _status(decisions),
         "decisions": decisions,
     }
     check_json(result, outputs, "routing result")
     return result
 
 
+def _status(decisions):
+    """A routing's status: ``needs_review`` when a failure has no route, ``proposed`` when every one has,
+    ``no_action`` when there is no failure."""
+    if any(d["disposition"] == Disposition.REVIEW for d in decisions):
+        return RoutingStatus.NEEDS_REVIEW
+    return RoutingStatus.PROPOSED if decisions else RoutingStatus.NO_ACTION
+
+
+def round_choice(report, ledger, groups, can_generate):
+    """The failures the round generates for and why: ``({share, reason, causes}, [failure])``; every other
+    failure goes to mining (``advised``).
+
+    The round generates for the failures of the open causes advised ``generate`` (``ledger``: the root-cause
+    ledger the round's gap analysis wrote, whose causes are named by their failure group, a failure's
+    ``slice``; None when it wrote none) that the generator can make (``groups``) when a generator is
+    configured (``can_generate``), however small their part of the failures. ``share`` is that part of the
+    open causes' failures: a failure of no ledger cause counts as open; one of a ``fixed`` or ``review``
+    cause does not count. ``ValueError`` for a ledger of another schema.
+    """
+    if ledger is None:
+        reason = "the gap analysis wrote no root-cause ledger, so there is no advice: " + TO_MINING
+        return {"share": 0.0, "reason": reason, "causes": []}, []
+    if ledger.get("schema_version") != LEDGER_SCHEMA:
+        found = ledger.get("schema_version")
+        raise ValueError(f"root-cause ledger schema {found!r}, expected {LEDGER_SCHEMA!r}")
+    causes = {cause["name"]: (key, cause) for key, cause in ledger["causes"].items()}
+    total, advice, chosen = 0, False, []
+    for failure in report["failures"]:
+        key, cause = causes.get(failure.get("slice"), (None, None))
+        if cause is not None and cause["status"] != "open":
+            continue
+        total += failure["affected_count"]
+        if ((cause or {}).get("suggestion") or {}).get("action") == Operation.GENERATE:
+            advice = True
+            if failure.get("slice") in groups:
+                chosen.append((key, failure))
+    if not chosen:
+        why = "no cause advised generate is one the generator can make" if advice else NO_ADVICE
+        return {"share": 0.0, "reason": f"{why}: {TO_MINING}", "causes": []}, []
+    share = sum(failure["affected_count"] for _, failure in chosen) / total
+    counts: dict[str, dict[str, Any]] = {}
+    for key, failure in chosen:
+        entry = counts.setdefault(key, {"cause": key, "name": failure["slice"], "failures": 0})
+        entry["failures"] += failure["affected_count"]
+    held = f"{', '.join(counts)}, advised generate and made by the generator, hold {share:.0%} of the open "
+    held += "failures"
+    if not can_generate:
+        reason = f"{held}, but no generator is configured (/model sdg): {TO_MINING}"
+        return {"share": share, "reason": reason, "causes": []}, []
+    rest = "mines the others" if len(chosen) < len(report["failures"]) else "has none to mine"
+    reason = f"{held}: the round generates for them and {rest}"
+    return {"share": share, "reason": reason, "causes": list(counts.values())}, [f for _, f in chosen]
+
+
+def advised(result, request, registry, ledger):
+    """``result`` (the explicit routing) with the round's choice (``round_choice``): the failures the round
+    generates for go to the request's generate path and every other failure keeps its explicit route (to
+    mining), so a round may do both; ``choice.actions`` names the steps that got failures. ``ledger``: the
+    root-cause ledger, or None. ``ValueError`` when the round generates and the generate path names no
+    registered generator at that version."""
+    report = request["report"]
+    generator = request.get("paths", {}).get(Operation.GENERATE.value)
+    choice, failures = round_choice(report, ledger, set(request["advice"]["groups"]), generator is not None)
+    reference = (report.get("provenance") or {}).get("ledger")
+    if reference is not None:
+        choice["ledger"] = deepcopy(reference)
+    if failures:
+        catalog = {(c["id"], c["version"]): c for c in registry.list()}
+        component = catalog.get((generator["component_id"], generator["version"]))
+        if component is None or component["kind"] != ComponentKind.GENERATOR:
+            raise ValueError("the generate path must name a registered generator and exact version")
+    sent = {failure["id"] for failure in failures}
+    mined = [decision for decision in result["decisions"] if decision["failure_id"] not in sent]
+    generated = [
+        {
+            "failure_id": failure["id"],
+            "disposition": Disposition.PROPOSE,
+            "reason_code": RoutingReason.ADVISED_GENERATE,
+            "component": deepcopy(generator),
+            "selectors": deepcopy(failure.get("selectors") or {}),
+            "query_sample_ids": failure["sample_ids"][:],
+        }
+        for failure in failures
+    ]
+    steps = ((Operation.MINE, mined), (Operation.GENERATE, generated))
+    choice = {"actions": [step.value for step, routed in steps if routed], **choice}
+    decisions = mined + generated
+    return {**result, "status": _status(decisions), "decisions": decisions, "choice": choice}
+
+
 def router_schemas() -> ComponentSchemas:
     """The routing kind's schemas, its request with ``ask`` (the run's answerer decides: park on a
-    ``routing`` decision) and ``only_kinds`` (route only the failures of those kinds).
+    ``routing`` decision), ``only_kinds`` (route only the failures of those kinds) and ``advice`` (the
+    round generates for the causes the report's root-cause ledger advises generating and mines the other
+    failures; ``groups``: the failure groups the generator can make).
     """
     inputs, outputs = kind_schemas(ComponentKind.ROUTING)
     inputs = deepcopy(inputs)
@@ -200,6 +298,14 @@ def router_schemas() -> ComponentSchemas:
         "items": {"type": "string", "minLength": 1},
         "minItems": 1,
         "uniqueItems": True,
+    }
+    inputs["properties"]["advice"] = {
+        "type": "object",
+        "required": ["groups"],
+        "additionalProperties": False,
+        "properties": {
+            "groups": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": True}
+        },
     }
     return ComponentSchemas(inputs, outputs)
 
@@ -245,11 +351,17 @@ class FailureRouter:
         return Question(text, ask, within)
 
     def invoke_with_context(self, request, context):
-        """Explicit routing; when the request asks, a parked ``routing`` decision then the answer's
-        (nothing is asked when no failure of ``only_kinds`` is reported)."""
+        """Explicit routing, with the round's choice when the request asks the ledger's ``advice``; when
+        the request asks, a parked ``routing`` decision then the answer's (nothing is asked when no failure
+        of ``only_kinds`` is reported)."""
         report, only = request["report"], request.get("only_kinds")
         if context.decision is None and (not request.get("ask") or not _routed_kinds(request, report)):
-            return route_failures(report, request["rules"], self.registry, only)
+            result = route_failures(report, request["rules"], self.registry, only)
+            if "advice" not in request:
+                return result
+            reference = (report.get("provenance") or {}).get("ledger")
+            ledger = None if reference is None else context.artifacts.read_json(reference)
+            return advised(result, request, self.registry, ledger)
         return decide(request, context, self._asked(request, report))
 
 

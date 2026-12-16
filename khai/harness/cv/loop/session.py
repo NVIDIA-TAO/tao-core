@@ -25,8 +25,9 @@ execution's ``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` a
 (``SITE_DATA_GEAR_SCHEMA``).
 ``defaults`` is optional: the site's task defaults that complete partial TaskSpecs
 (``cv/defaults.py``). ``domain`` is optional: ``scripted`` (default) runs the gear recipes on the
-scripted backends; ``production`` runs the Data Gear and the Model Gear as sessions on the workflow
-runner (``DataGearSessions``, ``ModelGearSessions``). Production needs ``data_gear``::
+scripted backends; ``production`` runs the workflow segments the plan supervisor writes as sessions
+on the workflow runner (``SegmentSessions``; ``ServicePorts.segments``). Production needs
+``data_gear``::
 
     "data_gear": {"root": "gears", "gpus": 1,
                   "execution": {"images": {...}, "default_image": ...}}
@@ -76,6 +77,7 @@ from khai.harness.cv.recipes import STAGES
 from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.schema import read_json, require_schema
+from khai.harness.cv.segment_session import SegmentSessions
 from khai.harness.cv.stores import STORES_SCHEMA, ContainerPaths, Stores
 from khai.harness.cv.targets import Gear
 
@@ -336,24 +338,29 @@ def service_session(
     vlm_check: Callable[[str, str], None] | None = None,
     vlm_endpoint: Mapping[str, str] | None = None,
     credentials: Mapping[str, str] | None = None,
+    sdg_endpoint: Mapping[str, Any] | None = None,
 ) -> Iterator[CvService]:
     """``owner``'s service over the configured store and backends, under an exclusive file lock
     (``compute`` and ``model_store``: the composition root's injected providers; ``llm_endpoint`` and
     ``vlm_endpoint``: the gateway's LLM endpoint and its gap analysis' VLM endpoint,
     ``ENDPOINT_PARAMS``; ``credentials``: the API keys their gear Jobs get, ``GearSite.credentials``;
     ``log_dir``: the gateway's log folder, which a diagnosis searches; ``vlm_check``: the check of a
-    VLM model a request chooses, which a draft runs)."""
+    VLM model a request chooses, which a draft runs; ``sdg_endpoint``: its synthetic-data services,
+    ``CvContext.sdg_endpoint``)."""
     config.db.parent.mkdir(parents=True, exist_ok=True)
     with open(f"{config.db}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         store = LoopStore(config.db)
         try:
-            context = load_site(config.site, llm_endpoint, vlm_endpoint)
-            execution, model_gear = _backends(config, context, compute, model_store, telemetry, credentials)
+            context = load_site(config.site, llm_endpoint, vlm_endpoint, sdg_endpoint)
+            execution, model_gear, segments = _backends(
+                config, context, compute, model_store, telemetry, credentials
+            )
             ports = ServicePorts(
                 store=store,
                 execution=execution,
                 model_gear=model_gear,
+                segments=segments,
                 context=context,
                 defaults=SiteDefaults.load(config.defaults) if config.defaults else SiteDefaults(),
                 stages=PRODUCTION_STAGES if config.domain == PRODUCTION_DOMAIN else STAGES,
@@ -381,7 +388,10 @@ def service_session(
 
 
 def load_site(
-    path: Path, llm_endpoint: Mapping[str, str] | None = None, vlm_endpoint: Mapping[str, str] | None = None
+    path: Path,
+    llm_endpoint: Mapping[str, str] | None = None,
+    vlm_endpoint: Mapping[str, str] | None = None,
+    sdg_endpoint: Mapping[str, Any] | None = None,
 ) -> CvContext:
     """The site a khai.op config names: the model catalog's bindings (``catalog_bindings``: one per
     built-in model), khai's CV defaults over ``vlm_endpoint``'s, else ``llm_endpoint``'s
@@ -417,6 +427,7 @@ def load_site(
         stores=stores,
         llm_endpoint=dict(llm_endpoint) if llm_endpoint is not None else None,
         vlm_endpoint=dict(vlm_endpoint) if vlm_endpoint is not None else None,
+        sdg_endpoint=dict(sdg_endpoint) if sdg_endpoint is not None else None,
     )
 
 
@@ -513,15 +524,16 @@ def _backends(
     model_store: Any = None,
     telemetry: TelemetryRecorder | None = None,
     credentials: Mapping[str, str] | None = None,
-) -> tuple[ExecutionPort, ExecutionPort]:
-    """Data Gear and Model Gear backends: the gear sessions in production, else scripted."""
+) -> tuple[ExecutionPort, ExecutionPort, SegmentSessions | None]:
+    """Data Gear and Model Gear backends and the plan supervisor's segment sessions: in production the
+    plans run segments (the gear sessions are no longer driven), else the scripted gear stages."""
     if config.domain == PRODUCTION_DOMAIN:
         site = gear_site(config, context, compute, model_store, telemetry=telemetry, credentials=credentials)
-        return DataGearSessions(site), ModelGearSessions(site)
+        return DataGearSessions(site), ModelGearSessions(site), SegmentSessions(site)
     scenario: Mapping[str, Any] = read_json(config.scenario, "scenario")
     config.backend_state.mkdir(parents=True, exist_ok=True)
     task_profiles = {host.binding.model: host.binding.profile for host in context.bindings.values()}
     execution = ScriptedExecution(scenario, task_profiles, config.backend_state / "execution.json")
     if "model_gear" not in scenario:
-        return execution, UnavailableModelGear()
-    return execution, ScriptedModelGear(scenario, config.backend_state / "model_gear.json")
+        return execution, UnavailableModelGear(), None
+    return execution, ScriptedModelGear(scenario, config.backend_state / "model_gear.json"), None

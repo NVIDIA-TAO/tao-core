@@ -34,6 +34,7 @@ from khai.core.contracts.requests import UserRequest
 from khai.core.contracts.runtime import Publication, RuntimeCommit, RuntimeReceipt
 from khai.core.contracts.scope import ExchangeKey, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage, SessionState
+from khai.core.contracts.tools import ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import (
     ConflictError,
     ErrorCategory,
@@ -70,8 +71,9 @@ _END = object()
 
 @dataclass(frozen=True, kw_only=True)
 class ChatEvent:
-    """One server-sent event: ``accepted``, then ``message`` or ``error``, then ``done``; a stream that
-    asks for them also gets a ``keepalive`` for each silent interval."""
+    """One server-sent event: ``accepted``, a ``tool`` for each tool call the gateway agent makes (its
+    ``tool`` name and a ``summary`` snippet of its arguments), then ``message`` or ``error``, then
+    ``done``; a stream that asks for them also gets a ``keepalive`` for each silent interval."""
 
     name: str
     data: dict[str, Any]
@@ -297,9 +299,10 @@ class ChatService:
         Called on the chat event loop. Per-checkpoint commits take the session lock;
         model/tool execution does not hold it. An unfinished prior invocation for
         this plan is never automatically retried after interruption: one that left no
-        tool call pending (every effect it caused has its result recorded) is closed as
+        tool call pending (every effect it caused has its result recorded), or only calls to
+        read-only tools (``agent.read_only``: nothing they did can be uncertain), is closed as
         interrupted (``_closed_interrupted``) and this run starts afresh from the plan's
-        state; one with a pending call needs reconciliation (``agent_reconciliation_required``).
+        state; one with any other call pending needs reconciliation (``agent_reconciliation_required``).
         """
         identity = (session_id, plan_id)
         if identity in self._supervising:
@@ -319,7 +322,8 @@ class ChatService:
                         and _report_plan_id(state) == plan_id
                         and not state.is_terminal
                     ):
-                        if state.checkpoint.pending_calls:
+                        pending = state.checkpoint.pending_calls
+                        if not all(agent.read_only(call.name) for call in pending):
                             raise ConflictError(
                                 "agent_reconciliation_required",
                                 "The interrupted plan agent needs reconciliation before another attempt",
@@ -332,6 +336,7 @@ class ChatService:
                             plan_id=plan_id,
                             invocation_id=state.key.invocation_id,
                             phase=state.checkpoint.phase.value,
+                            pending_calls=[call.name for call in pending],
                         )
                         session = await self._sessions.restore(session_id)
                 origin = await self._plan_origin(session, plan_id)
@@ -359,20 +364,34 @@ class ChatService:
                 self._supervisor_tasks.discard(current_task)
 
     def _closed_interrupted(self, session: SessionState, state: InvocationState) -> RuntimeCommit:
-        """``state``, an invocation interrupted with no tool call pending, ended with an
-        ``agent_interrupted`` error as its outcome: its history is kept as it is, and nothing it did is
-        repeated."""
+        """``state``, an invocation interrupted with no tool call pending or only read-only ones,
+        ended with an ``agent_interrupted`` error as its outcome: its history is kept, each pending
+        call gets a ``cancelled`` result saying it did not finish, and nothing it did is repeated."""
         outcome = ExchangeKey(session=state.key.session, exchange_id=f"{state.key.invocation_id}:outcome")
         error = ErrorInfo(
             code="agent_interrupted",
             message="The run stopped (its gateway stopped) before it finished; a new run took over",
             category=ErrorCategory.CANCELLED,
         )
+        unfinished = tuple(
+            Message.from_tool_result(
+                ToolResult.failed(
+                    call.call_id,
+                    ToolFailure(
+                        kind=ToolFailureKind.CANCELLED,
+                        message="The run stopped before this read-only call returned; it changed nothing",
+                    ),
+                )
+            )
+            for call in state.checkpoint.pending_calls
+        )
         closed = replace(
             state,
+            messages=(*state.messages, *unfinished),
             checkpoint=replace(
                 state.checkpoint,
                 phase=AgentPhase.COMPLETED,
+                pending_calls=(),
                 state={**state.checkpoint.state, "failure": error.to_dict()},
             ),
             completion=CompletionRef(exchange=outcome),
@@ -669,6 +688,18 @@ class ChatService:
             invocation_id=invocation_key.invocation_id,
             checkpoint=checkpoint,
             user_prompts=_user_prompts(prepared.transcript),
+            on_tool=lambda tool, summary: queue.put(
+                ChatEvent(
+                    name="tool",
+                    data={
+                        "api_version": API_VERSION,
+                        "session_id": key.session_id,
+                        "request_id": request_id,
+                        "tool": tool,
+                        "summary": summary,
+                    },
+                )
+            ),
         )
         window = await self._history_window(prepared)
         try:

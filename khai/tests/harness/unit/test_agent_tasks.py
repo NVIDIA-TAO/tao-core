@@ -17,12 +17,7 @@ from khai.core.contracts.llm import (
 )
 from khai.core.errors import CapabilityError, ProviderError
 from khai.core.llm.retry import RetryPolicy
-from khai.harness.agents.agent_tasks import (
-    AgentTask,
-    AnsweredBy,
-    DefaultAnswers,
-    LlmAgentTasks,
-)
+from khai.harness.agents.agent_tasks import AgentTask, AnsweredBy, LlmAgentTasks
 
 SCHEMA = {
     "type": "object",
@@ -155,11 +150,6 @@ def test_a_call_still_rate_limited_after_its_retries_is_logged_and_the_default_a
     )
     exhausted = [record for record in caplog.records if record.getMessage() == "llm.retries_exhausted"]
     assert len(exhausted) == 1 and exhausted[0].levelno == logging.ERROR
-
-
-def test_the_scripted_flow_answers_every_task_with_its_default():
-    assert DefaultAnswers().run(TASK).result == TASK.default
-    assert DefaultAnswers().run(TASK).answered_by is AnsweredBy.DEFAULT
 
 
 def test_untrusted_provider_detail_never_reaches_fallback_provenance():

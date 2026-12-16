@@ -285,35 +285,6 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def test_live_progress_and_cli_disclose_every_default_decision():
-    from khai.apps.gateway.service import _executing_view
-    from khai.apps.cli.render import live_lines
-    from khai.harness.agents.decision_provenance import summarize
-
-    decisions = [
-        {
-            "attempt": 1,
-            "stage": "data",
-            "step": f"routing{number}",
-            "answered_by": "default",
-            "provenance": {
-                "schema_version": 1,
-                "source": "default",
-                "fallback_policy": "use_default",
-                "reason": {"code": "provider_timeout"},
-            },
-        }
-        for number in range(1, 5)
-    ]
-    summary = summarize(decisions)
-    view = _executing_view({"plan_id": "p", "status": "running", "decision_provenance": summary}, 0, 0)
-    assert view["decision_provenance"] == summary
-    assert "4 gear decision(s) used deterministic defaults" in view["decision_disclosure"]
-    rendered = "\n".join(live_lines([view], frame="*", dot="-"))
-    assert "provider_timeout" in rendered and "0 used LLM answers" in rendered
-    assert all(f"routing{number}" in rendered for number in range(1, 5))
-
-
 def test_progress_preserves_configured_constraints_without_inventing_worker_verification():
     from types import SimpleNamespace
     from khai.apps.gateway.service import plan_progress

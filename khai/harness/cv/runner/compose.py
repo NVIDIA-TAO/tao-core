@@ -4,7 +4,7 @@
 
 The working components run as Jobs (``runner.operations.OperationComponent``: the request goes to
 ``khai-op run`` in the operation container, the result comes back): each model's analyzer, the
-pool check, the model-gear work and every bound model's operations
+pool check, the synthetic-data generator, the model-gear work and every bound model's operations
 (``mine`` too, for a model that declares it). The runner adds its own decisions in-process (routing,
 the iteration settings, the accumulated selection, checkpoint choice, the NAS controller).
 ``JOB_COMPONENTS`` maps each fixed Job component to its contract kind, the operation that runs it, its
@@ -46,6 +46,12 @@ from khai.harness.cv.runner.operations import OperationComponent, Target
 # component -> (contract kind, the operation whose Job does its work, description, the decision values it
 # uses)
 JOB_COMPONENTS = {
+    ComponentId.GENERATOR: (
+        ComponentKind.GENERATOR,
+        Operation.GENERATE,
+        "Generate synthetic training rows for the failure groups a round routes to generation.",
+        Uses((Module.SYNTHETIC,)),
+    ),
     ComponentId.POOL_CHECKER: (
         ComponentKind.CHECKER,
         Operation.PROFILE,

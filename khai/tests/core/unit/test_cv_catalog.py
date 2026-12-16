@@ -612,5 +612,6 @@ def test_a_run_models_config_carries_tuned_values_into_a_revision():
 
 def test_siglip2_pas_names_astra_as_its_gap_analysis_and_saves_the_ranking_it_reads():
     entries = {entry["id"]: entry for entry in reader.model_metadata().values()}
-    assert entries["siglip2-pas"]["methods"] == {"gap_analysis": "astra_attribute"}
+    methods = {"gap_analysis": "astra_attribute", "synthetic": "zimage_t2i_v2"}
+    assert entries["siglip2-pas"]["methods"] == methods
     assert PasExperimentConfig().task_options == {"trace_depth": 5}

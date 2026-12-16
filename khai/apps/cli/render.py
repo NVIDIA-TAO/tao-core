@@ -260,6 +260,14 @@ class Renderer:
             print(self.style(text, "dim"), file=self.out)
             self.flush()
 
+    def tool(self, name: str, summary: str) -> None:
+        """A dimmed line for a tool call the agent is making, above the waiting timer."""
+        with self.lock:
+            self.clear_line()
+            arrow = "▸" if self.unicode else ">"
+            print(self.style(f"  {arrow} {name}  {summary}", "dim"), file=self.out)
+            self.flush()
+
     def error(self, code: str, message: str) -> None:
         """An error, on the error stream."""
         with self.lock:
@@ -441,7 +449,7 @@ def _queue_parts(plan: Mapping[str, Any], since: float = 0.0) -> list[str]:
 
 def _disclosure_lines(plan: Mapping[str, Any]) -> list[str]:
     """The service's mandatory facts, kept separate from the live activity line."""
-    return [f"  {plan[key]}" for key in ("execution_disclosure", "decision_disclosure") if plan.get(key)]
+    return [f"  {plan['execution_disclosure']}"] if plan.get("execution_disclosure") else []
 
 
 def _duration(seconds: float) -> str:
