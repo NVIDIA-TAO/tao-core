@@ -575,7 +575,7 @@ class PlanCompiler:
         }
 
     def _synthetic_data(self, workflow: Workflow, gears: Mapping[str, Any]) -> dict[str, Any]:
-        """Whether the plan's DEFT rounds may generate synthetic data instead of mining (``used``), for the
+        """Whether the plan's DEFT rounds may generate synthetic data besides mining (``used``), for the
         proposal. When they may: the first teacher's synthetic ``method`` and whose choice it is (``source``:
         the ``request`` or the ``model``'s own), its ``algorithm``, the ``text_to_image_model`` and the
         ``verifier`` a round that generates calls (``/model sdg``: each one's ``model`` and ``base_url``,
