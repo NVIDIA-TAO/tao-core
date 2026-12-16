@@ -25,7 +25,7 @@ from khai.core.cv.vocab import Operation
 # v0.3 adds the KPI's absolute and relative change and the outcome; v0.4 drops provenance.decision_provenance
 # (the gear agent's decisions), which readers of an older record ignore; v0.5 adds each DEFT round's choice
 # between mining and generating (an iteration's ``choice``; a generate round's aim and causes' routes)
-SCHEMA_VERSION = "khai.run-record.v0.5"
+SCHEMA_VERSION = "khai.run-record.v0.6"
 GENERATE = Operation.GENERATE.value  # a round's router choice to generate
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
 RUNNING, FINAL = "running", "final"
@@ -75,6 +75,8 @@ MINE_ROUTE = "search the data pool (every failed search)"
 GENERATE_ROUTE = "generate synthetic images"
 OTHER_GROUPS = "nothing: the round generated images for other groups"
 ONE_RUN = "one training run per round"
+SCORE_COLUMNS = 4  # tuning-set metrics the report's table of rounds shows, the KPI first
+METRIC_LABELS = {"retrieval_map": "mAP", "recall_at_1": "rank-1", "recall_at_5": "rank-5"}  # its column names
 
 # How each stop case is decided (``stop_case``) and what it says.
 STOP_RULES = {
@@ -111,6 +113,14 @@ VOCABULARY = {
     "the generator can make) when they hold more than half of the open failures and a generator is set "
     "(/model sdg); otherwise it searches the data pool for every failed search. Its share is those groups' "
     "part of the open failures",
+    "added": "the rows a round added to training: the pool rows it mined plus the synthetic images it "
+    "generated",
+    "training_set": "the rows a round's training read, as its train Job counts them: every pool row mined "
+    "and every synthetic image generated so far; training_synthetic is how many of them are synthetic",
+    "scores": "every metric the tuning-set evaluation reported after the round's training (scores_before: "
+    "the checkpoint the round started from). For PAS retrieval, retrieval_map is the mean average precision "
+    "(mAP), recall_at_1 the rank-1 and recall_at_5 the rank-5 accuracy: the share of searches with a "
+    "relevant image among their first 1 or 5 results",
     "gap_analysis": {
         "failed": "tuning-set samples with at least one failure (the analyzer's count); None when the "
         "analyzer counted them by a hardness threshold, which is not the population of its failure groups",
@@ -347,6 +357,38 @@ def kpi_change(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The DEFT rounds as the final report tabulates them, from the record's ``iterations``: before each
+    attempt's first round a ``start`` row (``t<n>.start`` when the plan had several attempts) with the
+    tuning-set ``scores`` of the checkpoint it started from; then for each round its router ``choice``
+    (mine or generate; None without a router), the pool rows it ``mined``, the synthetic images it
+    ``generated``, the rows it ``added`` to training, the ``training_set`` its training read (every pool
+    row mined and synthetic image generated so far) and how many of those are ``synthetic``, its
+    tuning-set ``scores`` after training and whether it was ``kept``. Empty for a plan that ran no round."""
+    table: list[dict[str, Any]] = []
+    attempt = None
+    for key, it in record["iterations"].items():
+        prefix = key.rpartition(".")[0]
+        if not table or prefix != attempt:
+            attempt = prefix
+            start = f"{prefix}.{START}" if prefix else START
+            table.append({"round": start, "scores": it.get("scores_before") or {}})
+        table.append(
+            {
+                "round": key,
+                "choice": (it.get("choice") or {}).get("action"),
+                "mined": it.get("mined"),
+                "generated": it.get("generated"),
+                "added": it.get("added"),
+                "training_set": it.get("training_set"),
+                "synthetic": it.get("training_synthetic"),
+                "scores": it.get("scores") or {},
+                "kept": it.get("kept"),
+            }
+        )
+    return table
+
+
 def render(record: Mapping[str, Any]) -> str:
     """``report.md`` from the record alone: the first screen, then the detail."""
     header, final = record["header"], record["final"]
@@ -441,6 +483,31 @@ def render(record: Mapping[str, Any]) -> str:
             "",
             *(f"- {key}: {choice['action']}; {choice['reason']}" for key, choice in chosen.items()),
         ]
+    table = rounds(record)
+    if table:
+        names = _score_names(table, headline["metric"])
+        lines += [
+            "",
+            "## Data and scores by round",
+            "",
+            "The rows each round added to training (pool rows mined, synthetic images generated), the "
+            "training set it trained on and its tuning-set scores after training; a start row scores the "
+            "checkpoint the rounds started from.",
+            "",
+            "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | "
+            + "".join(f"{METRIC_LABELS.get(name, name)} | " for name in names)
+            + "Kept |",
+            "|---" * (8 + len(names)) + "|",
+        ]
+        for row in table:
+            scores = [_fmt(row["scores"].get(name)) for name in names]
+            if "choice" not in row:  # a start row
+                cells = [row["round"], *[""] * 6, *scores, ""]
+            else:
+                fields = ("mined", "generated", "added", "training_set", "synthetic")
+                counts = [_fmt(row[field]) for field in fields]
+                cells = [row["round"], row["choice"] or "n/a", *counts, *scores, _yes(row["kept"])]
+            lines.append("| " + " | ".join(cells) + " |")
     budget = record["constraints"]["budget"]
     lines += [
         "",
@@ -501,6 +568,15 @@ def _round_key(attempt: Mapping[str, Any], record: Mapping[str, Any], attempts: 
 def _metric(metrics: Mapping[str, Any], name: str) -> float | None:
     value = metrics.get(name)
     return float(value) if isinstance(value, (int, float)) else None
+
+
+def _scores(metrics: Mapping[str, Any]) -> dict[str, float]:
+    """The evaluation's metrics that are numbers, by name."""
+    return {
+        name: value
+        for name, value in metrics.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
 
 
 def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -597,15 +673,30 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
     before, after = _metric(effect["metric_before"], metric), _metric(effect["metric_after"], metric)
     return {
         "asked": action.get("max_samples"),
+        "mined": action.get("selected"),
+        "generated": action.get("generated"),
         "added": _added(action),
         "training_rows": action.get("training_rows"),
+        "training_set": action.get("trained_rows"),
+        "training_synthetic": action.get("trained_synthetic"),
         "epochs": action.get("epochs"),
+        "scores_before": _scores(effect["metric_before"]),
+        "scores": _scores(effect["metric_after"]),
         "tuning": [before, after],
         **changes(before, after),
         "change": effect.get("map_change"),
         "gpu_hours": _hours(record),
         "kept": effect.get("kept"),
     }
+
+
+def _score_names(table: Sequence[Mapping[str, Any]], kpi: str) -> list[str]:
+    """The metrics the report's table of rounds shows: the KPI first, then the others in the order the rounds
+    reported them, at most ``SCORE_COLUMNS``."""
+    names = [kpi]
+    for row in table:
+        names += [name for name in row["scores"] if name not in names]
+    return names[:SCORE_COLUMNS]
 
 
 def _added(action: Mapping[str, Any]) -> int | None:
@@ -707,11 +798,7 @@ def _evaluation(
     """What the plan's evaluation scored on the tuning set: which checkpoint (``START``, the round whose
     checkpoint it scored, or None while the plan runs), the KPI against its target and every metric the
     evaluation reported; None when it measured nothing."""
-    measured = {
-        name: value
-        for name, value in metrics.items()
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-    }
+    measured = _scores(metrics)
     if kpi.get("value") is None and not measured:
         return None
     return {

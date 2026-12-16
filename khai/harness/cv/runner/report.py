@@ -7,6 +7,8 @@ iteration ``N`` the steps ``i<N>_evaluate``, ``i<N>_gap``, ``i<N>_route`` (the r
 mining or generating), ``i<N>_select``, ``i<N>_generate``, ``i<N>_train_accumulate``, ``i<N>_train``,
 ``i<N>_best`` and ``i<N>_check``. Numbers are copied, counted or averaged, never
 judged; the records are bounded (counts, the top confusions, a few example query ids per failure group).
+A round's training set is counted from its train result: ``trained_sample_ids`` (the pool rows and the
+synthetic images it trained on) and the synthetic sets its provenance lists (``generated``).
 
 A failure group (a gap analysis failure with a ``slice``, e.g. Astra's ``top outer type=shirt``) carries
 the mean average precision of the queries it failed, before and after the iteration, and the KPI change
@@ -68,6 +70,9 @@ def _record(
     provenance = step("select").get("provenance") or {}
     seeds = provenance.get("query_sample_ids") or []
     similarities = _similarities(provenance.get("selection"), read_json)
+    train = step("train")
+    trained = train.get("trained_sample_ids")
+    synthetic = (train.get("provenance") or {}).get("generated") or ()
     check = step("check")
     return {
         "iteration": n,
@@ -93,7 +98,10 @@ def _record(
             "selected": step("select").get("count"),
             "similarity": ({"min": min(similarities), "max": max(similarities)} if similarities else None),
             "training_rows": step("train_accumulate").get("count"),
-            "epochs": (step("train").get("provenance") or {}).get("epochs"),
+            # what the train Job read: every pool row mined so far and every synthetic image generated so far
+            "trained_rows": len(trained) if trained is not None else None,
+            "trained_synthetic": sum(part.get("count") or 0 for part in synthetic) if train else None,
+            "epochs": (train.get("provenance") or {}).get("epochs"),
             "choice": choice.get("action"),
             "choice_share": choice.get("share"),
             "choice_reason": choice.get("reason"),

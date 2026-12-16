@@ -100,6 +100,26 @@ def test_an_iteration_record_traces_root_causes_actions_and_their_effect():
     )
 
 
+def test_a_round_counts_the_training_set_its_train_job_read_and_the_synthetic_images_in_it():
+    generated = [{"dataset": {"key": "g1"}, "count": 2}, {"dataset": {"key": "g2"}, "count": 1}]
+    trained = {
+        "trained_sample_ids": ["p1", "p2", "s1", "s2", "s3"],
+        "provenance": {"epochs": 1, "generated": generated},
+    }
+    untrained = {key: value for key, value in RESULTS.items() if key != "i1_train"}
+
+    (record,) = iteration_records({**RESULTS, "i1_train": trained}, lambda ref: ARTIFACTS[ref["key"]])
+    (plain,) = iteration_records(RESULTS, lambda ref: ARTIFACTS[ref["key"]])
+    (none,) = iteration_records(untrained, lambda ref: ARTIFACTS[ref["key"]])
+
+    # the pool rows mined so far and the synthetic images generated so far
+    assert (record["action"]["trained_rows"], record["action"]["trained_synthetic"]) == (5, 3)
+    # a train result that lists no ids and trained on no synthetic set
+    assert (plain["action"]["trained_rows"], plain["action"]["trained_synthetic"]) == (None, 0)
+    # a round that trained nothing
+    assert (none["action"]["trained_rows"], none["action"]["trained_synthetic"]) == (None, None)
+
+
 def test_a_round_records_its_choice_of_mining_or_generating_and_what_it_generated():
     chosen = [{"cause": "RC-01", "name": "top outer type=shirt", "failures": 30}]
     results = {

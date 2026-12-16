@@ -2027,7 +2027,9 @@ class CvService:
         ``root_cause_report``; none, and the plan still delivers, for a ledger of another schema or one
         that does not read as its own).
         Returns where they are, with the card's ``kpi_change`` and the record's ``outcome`` (None for the
-        DEFT loop), for the plan supervisor to report.
+        DEFT loop), and for a plan that ran DEFT rounds their table (``rounds``, ``run_record.rounds``: what
+        each round mined or generated, its training set and its tuning-set scores after training), for the
+        plan supervisor to report.
         """
         directory = self._workspace / plan.plan_id / DELIVERY_DIR
         directory.mkdir(parents=True, exist_ok=True)
@@ -2067,7 +2069,7 @@ class CvService:
         record = self._write_record(self._store.plan(plan.plan_id), card)
         card["kpi_change"] = run_record.kpi_change(record)
         (directory / MODEL_CARD).write_text(json.dumps(card, indent=2))
-        return {
+        delivery = {
             "directory": str(directory),
             "model": str(delivered) if delivered else None,
             "model_card": str(directory / MODEL_CARD),
@@ -2076,6 +2078,10 @@ class CvService:
             "kpi_change": card["kpi_change"],
             "outcome": record["outcome"],
         }
+        table = run_record.rounds(record)
+        if table:
+            delivery["rounds"] = table
+        return delivery
 
     def _made(self, plan_id: str, candidate: Mapping[str, Any]) -> dict[str, Any]:
         """What the delivered stage made besides its model (``DataGearResult.artifacts``: its training's

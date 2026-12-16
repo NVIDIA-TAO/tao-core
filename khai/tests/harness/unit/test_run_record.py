@@ -252,6 +252,93 @@ def test_a_round_without_a_router_choice_reports_no_choice():
     assert "choice between mining and generating" not in run_record.render(record)
 
 
+def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_scores_after_training():
+    first = _round(1, [_group(*GREY, 10, 0.2, 0.32)], 0.60, 0.62)
+    second = _round(2, [_group(*SHIRT, 8, 0.1, 0.4)], 0.62, 0.61, kept=False)
+    mined = {"choice": "mine", "generated": 0, "trained_rows": 600, "trained_synthetic": 0}
+    first["action"] = {**first["action"], **mined}
+    second["action"] = {
+        "training_rows": 600,
+        "epochs": 1,
+        "choice": "generate",
+        "selected": 0,
+        "generated": 40,
+        "trained_rows": 640,
+        "trained_synthetic": 40,
+    }
+    after_one = {"retrieval_map": 0.62, "recall_at_1": 0.72, "recall_at_5": 0.91}
+    first["effect"].update(
+        metric_before={"retrieval_map": 0.60, "recall_at_1": 0.70, "recall_at_5": 0.90, "passed": True},
+        metric_after=after_one,
+    )
+    after_two = {"retrieval_map": 0.61, "recall_at_1": 0.71, "recall_at_5": 0.92}
+    second["effect"].update(metric_before=after_one, metric_after=after_two)
+
+    record = run_record.build(_plan([first, second], value=0.62), run_record.FINAL)
+
+    two = record["iterations"]["r2"]
+    assert (two["mined"], two["generated"], two["added"], two["training_set"], two["training_synthetic"]) == (
+        0,
+        40,
+        40,
+        640,
+        40,
+    )
+    assert run_record.rounds(record) == [
+        # the checkpoint the rounds started from; its scores are the numbers its evaluation reported
+        {"round": "start", "scores": {"retrieval_map": 0.60, "recall_at_1": 0.70, "recall_at_5": 0.90}},
+        {
+            "round": "r1",
+            "choice": "mine",
+            "mined": 600,
+            "generated": 0,
+            "added": 600,
+            "training_set": 600,
+            "synthetic": 0,
+            "scores": after_one,
+            "kept": True,
+        },
+        {
+            "round": "r2",
+            "choice": "generate",
+            "mined": 0,
+            "generated": 40,
+            "added": 40,
+            "training_set": 640,
+            "synthetic": 40,
+            "scores": after_two,
+            "kept": False,
+        },
+    ]
+    report = run_record.render(record)
+    assert (
+        "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it "
+        "| mAP | rank-1 | rank-5 | Kept |" in report
+    )
+    assert "| start |  |  |  |  |  |  | 0.600 | 0.700 | 0.900 |  |" in report
+    assert "| r1 | mine | 600 | 0 | 600 | 600 | 0 | 0.620 | 0.720 | 0.910 | yes |" in report
+    assert "| r2 | generate | 0 | 40 | 40 | 640 | 40 | 0.610 | 0.710 | 0.920 | no |" in report
+
+
+def test_each_attempts_rounds_follow_a_start_row_of_their_own_and_a_plan_without_rounds_has_none():
+    iterations = {
+        "t1.r1": {"scores_before": {"miou": 0.5}, "scores": {"miou": 0.6}},
+        "t1.r2": {"scores_before": {"miou": 0.6}, "scores": {"miou": 0.65}},
+        "t2.r1": {"scores_before": {"miou": 0.4}, "scores": {"miou": 0.45}},
+    }
+
+    table = run_record.rounds({"iterations": iterations})
+
+    assert [(row["round"], row["scores"]["miou"]) for row in table] == [
+        ("t1.start", 0.5),
+        ("t1.r1", 0.6),
+        ("t1.r2", 0.65),
+        ("t2.start", 0.4),
+        ("t2.r1", 0.45),
+    ]
+    assert run_record.rounds({"iterations": {}}) == []
+
+
 def test_a_running_record_names_no_model_and_suggests_nothing():
     record = run_record.build(
         _plan([_round(1, [], 0.6, 0.62)], status="awaiting_decision", card=False), "running"
@@ -721,13 +808,22 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.5"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.6"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
     assert "- **Change from the baseline:** +0.070 (+10.0%)" in report
     # what the plan supervisor's final report quotes
     assert (finished["delivery"]["kpi_change"], finished["delivery"]["outcome"]) == (card["kpi_change"], None)
+    assert finished["delivery"]["rounds"] == run_record.rounds(record)
+    assert [(row["round"], row["scores"]) for row in finished["delivery"]["rounds"]] == [
+        ("start", {"miou": 0.70}),
+        ("r1", {"miou": 0.77}),
+    ]
+    # and what the Feedback agent reads about the plan later
+    (entry,) = harness.service.plan_facts([plan_id])["plans"]
+    (facts_round,) = entry["facts"]["results"]["rounds"]
+    assert (facts_round["mined"], facts_round["added"], facts_round["scores"]) == (600, 600, {"miou": 0.77})
 
 
 def test_a_run_given_no_benchmark_says_the_test_set_was_not_given():

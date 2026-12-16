@@ -204,7 +204,7 @@ COLUMNS = (
     Column("record_state", "TEXT", "running or final: whether its results are final"),
     Column("rounds", "INTEGER", "how many DEFT (Data Gear) rounds it ran"),
     Column("gpu_hours_used", "REAL", "the GPU-hours it used"),
-    Column("images_added", "INTEGER", "the pool images its rounds added to training"),
+    Column("images_added", "INTEGER", "the pool and synthetic images its rounds added to training"),
     Column("mined_samples", "INTEGER", "the pool samples a mining-only plan mined"),
     Column("root_causes", "JSON", "the failure groups its gap analyses found, first found first: [name]"),
     Column("plan_dir", "TEXT", "its folder"),
@@ -822,7 +822,11 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
                     field: _mapping(item).get(field)
                     for field in (
                         "aimed_at",
+                        "mined",
+                        "generated",
                         "added",
+                        "training_set",
+                        "scores",
                         "epochs",
                         "tuning",
                         "absolute_change",

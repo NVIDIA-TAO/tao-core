@@ -44,3 +44,10 @@ number from the tool results, never from memory or your own arithmetic.
   gives) -> pool samples mined or synthetic images generated -> proxy KPI and whether it was kept,
   with numbers only from the segments' digests (`workflow_status`), each with its evidence id
   (`round-2.eval`).
+- **Every plan that ran DEFT rounds**: a table with one row per round, copied from the `finish`
+  result's `delivery.rounds`, its `start` row first: the round, its choice (`mine` or `generate`),
+  the pool samples mined (`mined`), the synthetic images generated (`generated`), the new samples it
+  added to training (`added`), the training set's total size (`training_set`, of which `synthetic`
+  are synthetic), the tuning-set scores after training (`scores`; for PAS retrieval: mAP
+  `retrieval_map`, rank-1 `recall_at_1`, rank-5 `recall_at_5`) and whether it was kept. Show every
+  number as given, n/a when it is null.
