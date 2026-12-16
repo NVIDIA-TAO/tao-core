@@ -13,10 +13,7 @@ It runs its own event loop on its own thread. ``submit`` (called by the plan sch
    command (the user commanded a change or a stop of the plan) first, then for ``next``
    ``decide`` (a gear stage ended). Its report is stored with the plan (``record_run``, which
    marks the plan command handled) and its private history in the chat database
-   (``ChatHost.store_agent_run`` on the chat thread). For ``next`` ``gear_decision`` (a running
-   gear stage parked on a decision) the executor answers it with an agent task (``tasks``; the
-   decision's recommendation when no agent is configured) and posts the answer
-   (``PlanBackend.answer_decision``);
+   (``ChatHost.store_agent_run`` on the chat thread);
 3. when the plan has ended, or another executor holds its lease, the execution ends and
    ``on_done`` tells the scheduler.
 
@@ -42,7 +39,6 @@ from typing import Any, TypeVar
 
 from khai.core.errors import KhaiError
 from khai.core.telemetry import TelemetryRecorder, observe
-from khai.harness.agents.agent_tasks import AgentTask, AgentTasks, DefaultAnswers
 from khai.harness.logs import bind, log_event
 from khai.harness.planning.ports import PlanAgent, PlanBackend
 from khai.harness.runtime.host import ChatHost
@@ -51,6 +47,10 @@ _LOGGER = logging.getLogger(__name__)
 T = TypeVar("T")
 EARLIER_REPORTS = 5
 LEASED = "plan_leased"
+# How long a plan's commands wait after handling them failed (the plan agent raised, or its run
+# ended without a report) before they are handed again, so a failure that repeats at once does
+# not wake the plan agent every scheduler round.
+COMMAND_RETRY_SECONDS = 60.0
 
 
 class PlanExecutor:
@@ -62,20 +62,19 @@ class PlanExecutor:
         agent: PlanAgent,
         poll_seconds: float,
         max_plans: int,
-        tasks: AgentTasks | None = None,
         telemetry: TelemetryRecorder | None = None,
     ) -> None:
         self._telemetry = telemetry
         self.executor_id = f"executor-{uuid.uuid4().hex[:12]}"
         self._backend = backend
-        self.select_agents = None
+        self.select_agent = None
         self._agent = agent
-        self._tasks = tasks or DefaultAnswers()
         self._poll_seconds = poll_seconds
         self._max_plans = max_plans
         self._lock = threading.Lock()  # guards _executing: thread 2 submits, thread 3 finishes
         self._executing: dict[str, Future[None]] = {}
         self._handling: dict[str, Future[None]] = {}  # plans whose commands handle_commands handles
+        self._retry_at: dict[str, float] = {}  # plans whose command handling failed: when to try again
         # The last status each executing plan read: its owner, the status and when (epoch seconds).
         self._latest: dict[str, tuple[str, Mapping[str, Any], float]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -144,12 +143,15 @@ class PlanExecutor:
 
     def handle_commands(self, plan: Mapping[str, Any]) -> bool:
         """Wake the plan agent for the pending plan commands of ``plan`` (a ``queue``
-        ``commands`` entry) on thread 3; False when they are already being handled. Thread-safe."""
+        ``commands`` entry) on thread 3; False when they are already being handled, or handling them
+        failed less than ``COMMAND_RETRY_SECONDS`` ago. Thread-safe."""
         if self._loop is None:
             raise RuntimeError("the plan executor is not started")
         plan_id = plan["plan_id"]
         with self._lock:
             if plan_id in self._handling or plan_id in self._executing:
+                return False
+            if time.monotonic() < self._retry_at.get(plan_id, 0.0):
                 return False
             future = asyncio.run_coroutine_threadsafe(self._handle_commands(dict(plan)), self._loop)
             self._handling[plan_id] = future
@@ -179,37 +181,7 @@ class PlanExecutor:
             return True
         if status["next"] == "decide":
             await self._supervise(owner, plan_id)
-        if status["next"] == "gear_decision":
-            await self._answer(owner, plan_id, status)
         return False
-
-    async def _answer(self, owner: str, plan_id: str, status: Mapping[str, Any]) -> None:
-        """Answer the running stage's parked decision with an agent task and post the answer."""
-        decision = status["decision"]
-        task = AgentTask(
-            name=f"decide.{decision['point']}",
-            request={key: decision.get(key) for key in ("question", "context", "recommendation")},
-            result_schema=decision["answer_schema"],
-            default=decision["recommendation"],
-        )
-        tasks = self.select_agents(plan_id)[1] if self.select_agents else self._tasks
-        outcome = await asyncio.to_thread(tasks.run, task)
-        answer = {
-            "attempt": status["active"]["attempt"],
-            "step": decision["step"],
-            "answer": outcome.result,
-            "answered_by": outcome.answered_by.value,
-        }
-        if outcome.provenance is not None:
-            answer["provenance"] = dict(outcome.provenance)
-        await self._call(self._backend.answer_decision, owner, plan_id, answer)
-        log_event(
-            _LOGGER,
-            "plan.gear_decision",
-            point=decision["point"],
-            step=decision["step"],
-            answered_by=outcome.answered_by.value,
-        )
 
     async def _execute(self, plan: dict[str, Any]) -> None:
         """Execute ``plan`` until it ends, logged as ``plan.execution_started`` and
@@ -241,8 +213,8 @@ class PlanExecutor:
 
     async def _handle_commands(self, plan: dict[str, Any]) -> None:
         """Each pending plan command once, oldest first, read again before each one (handling
-        one can move the rest to the plan that replaced this one); one that fails waits for the
-        next round of the scheduler."""
+        one can move the rest to the plan that replaced this one); one that fails (the plan agent
+        raised, or its run ended without a report) is tried again after ``COMMAND_RETRY_SECONDS``."""
         owner, plan_id = plan["owner"], plan["plan_id"]
         with bind(session_id=owner, plan_id=plan_id):
             handled: set[str] = set()
@@ -250,9 +222,12 @@ class PlanExecutor:
                 status = await self._call(self._backend.status, owner, plan_id)
                 pending = [c for c in status["commands"] if c["command_id"] not in handled]
                 if not pending:
+                    with self._lock:
+                        self._retry_at.pop(plan_id, None)
                     return
                 handled.add(pending[0]["command_id"])
                 if not await self._supervise(owner, plan_id, pending[0]):
+                    self._retry_later(plan_id)
                     return
 
     async def _supervise(self, owner: str, plan_id: str, command: Mapping[str, Any] | None = None) -> bool:
@@ -274,7 +249,7 @@ class PlanExecutor:
                 kind=None if command is None else command["kind"],
             )
             earlier = await self._call(self._backend.runs, owner, plan_id, EARLIER_REPORTS)
-            agent = self.select_agents(plan_id)[0] if self.select_agents else self._agent
+            agent = self.select_agent(plan_id) if self.select_agent else self._agent
             hosted = self._host is not None and hasattr(self._host, "supervise_agent")
             if hosted:
                 assert self._chat_loop is not None
@@ -318,11 +293,31 @@ class PlanExecutor:
             _LOGGER.error("plan %s execution failed", plan_id, exc_info=done.exception())
         self.on_done()
 
+    def _retry_later(self, plan_id: str) -> None:
+        with self._lock:
+            self._retry_at[plan_id] = time.monotonic() + COMMAND_RETRY_SECONDS
+
     def _handled(self, plan_id: str, done: Future[None]) -> None:
         with self._lock:
             self._handling.pop(plan_id, None)
-        if not done.cancelled() and done.exception() is not None:
-            _LOGGER.error("plan %s plan commands failed", plan_id, exc_info=done.exception())
+        error = None if done.cancelled() else done.exception()
+        if error is not None:
+            self._retry_later(plan_id)
+            if isinstance(error, KhaiError):  # e.g. the plan's conversation is not in this gateway's store
+                _LOGGER.warning(
+                    "plan %s plan commands failed: %s (%s); trying again in %g s",
+                    plan_id,
+                    error.info.message,
+                    error.info.code,
+                    COMMAND_RETRY_SECONDS,
+                )
+            else:
+                _LOGGER.error(
+                    "plan %s plan commands failed; trying again in %g s",
+                    plan_id,
+                    COMMAND_RETRY_SECONDS,
+                    exc_info=error,
+                )
         self.on_done()
 
 

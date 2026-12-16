@@ -13,7 +13,7 @@ from dataclasses import replace
 from khai.core.errors import ValidationError
 
 from khai.apps.bootstrap.llm import vlm_check
-from khai.apps.config.llm import DeftModelSettings
+from khai.apps.config.llm import SDG_KEYS, DeftModelSettings
 from khai.apps.config.workspace import atomic_yaml, read_yaml
 
 
@@ -40,7 +40,14 @@ class PlanProfiles:
         profile = llm.deft
         if profile:
             profile = replace(profile, api_key_env_var=credential_name("DEFT", profile.base_url))
-        return replace(llm, api_key_env_var=harness_key, deft=profile)
+        sdg = llm.sdg
+        if sdg:  # each service's key is scoped to its URL, as the DEFT profile's
+            sdg = replace(
+                sdg,
+                generator=replace(sdg.generator, api_key_env_var=credential_name("SDG", sdg.generator.base_url)),
+                verifier=replace(sdg.verifier, api_key_env_var=credential_name("SDG", sdg.verifier.base_url)),
+            )
+        return replace(llm, api_key_env_var=harness_key, deft=profile, sdg=sdg)
 
     def archive_credentials(self, llm, user):
         """Keep approved endpoint credentials available across restarts, including a manual config edit."""
@@ -55,6 +62,7 @@ class PlanProfiles:
 
     def publish_credentials(self, llm, user, history):
         os.environ[llm.api_key_env_var] = user["KHAI_LLM_API_KEY"]
+        names = set()
         if llm.deft:
             self.history = history
             profiles = history["endpoints"]
@@ -64,11 +72,17 @@ class PlanProfiles:
             legacy = profiles[history["legacy_endpoint"]]
             os.environ["KHAI_DEFT_API_KEY"] = legacy
             os.environ["KHAI_VLM_API_KEY"] = legacy
-            if self.listener is not None:
-                names = {credential_name("DEFT", endpoint) for endpoint, key in profiles.items() if key}
-                if legacy:
-                    names.update(("KHAI_DEFT_API_KEY", "KHAI_VLM_API_KEY"))
-                self.listener.credentials = frozenset(names)
+            names = {credential_name("DEFT", endpoint) for endpoint, key in profiles.items() if key}
+            if legacy:
+                names.update(("KHAI_DEFT_API_KEY", "KHAI_VLM_API_KEY"))
+        if llm.sdg:  # the generate Jobs' keys (/model sdg), each under its scoped reference
+            for endpoint, field in ((llm.sdg.generator, "api_key"), (llm.sdg.verifier, "verifier_api_key")):
+                key = user.get(SDG_KEYS[field], "")
+                os.environ[endpoint.api_key_env_var] = key
+                if key:
+                    names.add(endpoint.api_key_env_var)
+        if self.listener is not None and (llm.deft or llm.sdg):
+            self.listener.credentials = frozenset(names)
 
     def install(self, llm, cv, agents, build, workspace):
         with self.lock:
@@ -109,7 +123,8 @@ class PlanProfiles:
                 raise ValidationError("deft_profile_unavailable", "The approved plan's DEFT endpoint credentials are unavailable")
             profile = DeftModelSettings(model=model, base_url=url, api_key_env_var=ref, api_key_set=bool(endpoints[endpoint]))
             pinned = replace(llm, deft=profile)
+            sdg = llm.sdg.credentials() if llm.sdg else {}
             settings = replace(cv, vlm_endpoint=profile.method_params(), vlm_check=vlm_check(pinned),
-                               credentials={ref: url} if profile.api_key_set else {})
+                               credentials={**sdg, **({ref: url} if profile.api_key_set else {})})
             self.generations[ident] = (pinned, settings, self.build(pinned, settings))
         return self.generations[ident]

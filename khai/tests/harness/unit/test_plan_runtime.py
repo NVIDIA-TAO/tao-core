@@ -5,11 +5,11 @@
 
 import asyncio
 import threading
+import time
 
 import pytest
 
-from khai.core.errors import ConflictError
-from khai.harness.agents.agent_tasks import AgentTaskResult, AnsweredBy
+from khai.core.errors import ConflictError, NotFoundError
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR, PlanSupervisor
 from khai.harness.cv.loop.backend import CvPlanBackend
 from khai.harness.planning.manager import (
@@ -19,6 +19,7 @@ from khai.harness.planning.manager import (
     queue_places,
     without_raw_error,
 )
+from khai.harness.projects import supervisor as plan_executor
 from khai.harness.projects.supervisor import PlanExecutor
 
 OWNER = "session-1"
@@ -96,67 +97,6 @@ def test_the_executor_only_advances_a_plan_that_has_nothing_to_decide(tmp_path, 
         asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "p", "owner": OWNER})) is False
     )
     assert supervisor.tasks == []
-
-
-ROUTING = {
-    "point": "routing",
-    "step": "i1_route",
-    "question": "Route occlusion?",
-    "answer_schema": {"type": "object", "required": ["routes"]},
-    "recommendation": {"routes": {"occlusion": "mine"}},
-    "context": {"gaps": []},
-}
-GEAR_DECISION = {"next": "gear_decision", "commands": [], "decision": ROUTING, "active": {"attempt": 2}}
-
-
-class FakeTasks:
-    def __init__(self, result):
-        self.result, self.tasks = result, []
-
-    def run(self, task):
-        self.tasks.append(task)
-        return AgentTaskResult(self.result, AnsweredBy.AGENT)
-
-
-def test_a_parked_gear_decision_is_answered_by_an_agent_task(tmp_path):
-    endpoint = {"model": "plan-vlm", "base_url": "https://vlm.example/v1"}
-    status = {**GEAR_DECISION, "decision": {**ROUTING, "model_endpoint": endpoint}}
-    actions = Actions({"status": status, "decision-answer": {}})
-    tasks = FakeTasks({"routes": {"occlusion": "augment"}})
-    executor = PlanExecutor(_backend(tmp_path, actions), FakeSupervisor(), 0.0, 1, tasks)
-
-    assert asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER})) is False
-
-    [task] = tasks.tasks
-    assert (task.name, task.result_schema, task.default) == (
-        "decide.routing",
-        ROUTING["answer_schema"],
-        ROUTING["recommendation"],
-    )
-    assert "model_endpoint" not in task.request  # historic records cannot reroute inference
-    assert task.request == {key: ROUTING[key] for key in ("question", "context", "recommendation")}
-    _, answer_call = actions.calls
-    assert answer_call[1:] == (
-        "decision-answer",
-        {
-            "plan_id": "plan-1",
-            "decision": {
-                "step": "i1_route",
-                "answer": {"routes": {"occlusion": "augment"}},
-                "answered_by": "agent",
-            },
-            "idempotency_key": "decide-plan-1-2-i1_route",
-        },
-    )
-
-
-def test_without_an_agent_a_gear_decision_takes_its_recommendation(tmp_path):
-    actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
-
-    asyncio.run(_executor(tmp_path, actions).step({"plan_id": "plan-1", "owner": OWNER}))
-
-    decision = actions.calls[1][2]["decision"]
-    assert (decision["answer"], decision["answered_by"]) == (ROUTING["recommendation"], "default")
 
 
 def test_the_last_status_an_executing_plan_read_is_its_live_progress_until_it_ends(tmp_path):
@@ -456,6 +396,55 @@ def test_the_commands_are_read_again_after_each_one_is_handled(tmp_path):
     assert [task["command"]["command_id"] for task in supervisor.inputs] == ["command-1"]
 
 
+class StuckHost:
+    """A chat host whose plan-agent runs are refused at once, as a run left waiting for
+    reconciliation makes every later one."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def supervise_agent(self, owner, agent, plan_id, command, earlier_reports):
+        self.calls += 1
+        raise ConflictError("agent_reconciliation_required", "needs reconciliation")
+
+
+def _handled_once(executor, plan):
+    """Hand ``plan``'s commands to the started ``executor`` and wait until it is done with them."""
+    assert executor.handle_commands(plan)
+    deadline = time.monotonic() + 5
+    while executor.busy(plan["plan_id"]):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_plan_commands_whose_handling_failed_are_not_handed_again_at_once(tmp_path, chat_loop, monkeypatch):
+    """The plan agent's run for a command was refused at once (07:52 on Dec 13 it was, twice a
+    second for 20 minutes): the command is handed again only after ``COMMAND_RETRY_SECONDS``."""
+    plan = {"plan_id": "plan-1", "owner": OWNER}
+    actions = Actions({"status": {"commands": [COMMAND]}, "runs": {"runs": []}})
+
+    host = StuckHost()
+    executor = _executor(tmp_path, actions)
+    executor.start(host, chat_loop)
+    try:
+        _handled_once(executor, plan)
+        assert executor.handle_commands(plan) is False  # still within COMMAND_RETRY_SECONDS
+        assert host.calls == 1
+    finally:
+        executor.stop(5)
+
+    monkeypatch.setattr(plan_executor, "COMMAND_RETRY_SECONDS", 0.0)
+    host = StuckHost()
+    executor = _executor(tmp_path, actions)
+    executor.start(host, chat_loop)
+    try:
+        _handled_once(executor, plan)
+        _handled_once(executor, plan)  # the wait is over: handed again
+        assert host.calls == 2
+    finally:
+        executor.stop(5)
+
+
 def test_the_scheduler_has_plan_commands_of_plans_without_an_execution_handled(tmp_path, chat_loop):
     waiting = {"plan_id": "p1", "owner": OWNER, "status": "queued"}
     executor = FakeExecutor()
@@ -490,22 +479,6 @@ def test_the_user_is_told_what_the_plan_supervisor_did_about_a_plan_command(tmp_
     )
 
 
-def test_executor_forwards_safe_fallback_provenance_to_the_plan_backend(tmp_path):
-    from khai.harness.agents.agent_tasks import DefaultAnswers
-
-    actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
-    executor = PlanExecutor(_backend(tmp_path, actions), FakeSupervisor(), 0.0, 1, DefaultAnswers())
-    asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER}))
-    decision = actions.calls[1][2]["decision"]
-    assert decision["answered_by"] == "default"
-    assert decision["provenance"] == {
-        "schema_version": 1,
-        "source": "default",
-        "fallback_policy": "use_default",
-        "reason": {"code": "agent_not_configured"},
-    }
-
-
 def test_each_queued_plan_gets_its_place_and_wait_in_the_order_plans_are_submitted():
     """Slots go first to the started plans nobody drives, then to queued plans oldest first; each plan
     holds its slot for its expected run time, and a plan with none holds it for good."""
@@ -532,3 +505,28 @@ def test_each_queued_plan_gets_its_place_and_wait_in_the_order_plans_are_submitt
     assert waits(1) == [("q1", 1, 3, 300), ("q2", 2, 3, 600), ("q3", 3, 3, 1500)]
     # No slot at all: nothing can be estimated, the places stay.
     assert waits(0, here=()) == [("q1", 1, 3, None), ("q2", 2, 3, None), ("q3", 3, 3, None)]
+
+
+def test_a_plan_whose_conversation_is_missing_is_logged_as_a_warning_without_a_traceback(
+    tmp_path, chat_loop, caplog
+):
+    """A gateway with a new session store has no conversation for an older plan's owner."""
+
+    class MissingSessionHost:
+        async def supervise_agent(self, owner, agent, plan_id, command, earlier_reports):
+            raise NotFoundError("session_not_found", "Conversation was not found")
+
+    plan = {"plan_id": "plan-1", "owner": OWNER}
+    actions = Actions({"status": {"commands": [COMMAND]}, "runs": {"runs": []}})
+    executor = _executor(tmp_path, actions)
+    executor.start(MissingSessionHost(), chat_loop)
+    try:
+        with caplog.at_level("WARNING", logger=plan_executor._LOGGER.name):
+            _handled_once(executor, plan)
+            assert not executor.handle_commands(plan)  # still waits COMMAND_RETRY_SECONDS
+    finally:
+        executor.stop(5)
+
+    [record] = [r for r in caplog.records if "plan commands failed" in r.getMessage()]
+    assert record.levelname == "WARNING" and record.exc_info is None
+    assert "session_not_found" in record.getMessage()

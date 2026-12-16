@@ -130,12 +130,24 @@ def same_machine(registration: WorkerRegistration, machine_id: str | None) -> bo
 
 def gpu_matches(name: str, gpu_type: str) -> bool:
     """Whether the GPU named ``name`` is of ``gpu_type``: each word of the type (letters and digits) is a
-    whole word of the name, in the same order, ignoring case. ``A100`` matches ``NVIDIA A100 80GB PCIe``
-    and ``NVIDIA A100-SXM4-40GB`` but not ``NVIDIA A10``; ``Jetson Orin`` matches ``NVIDIA Jetson AGX Orin
-    Developer Kit``; ``H100 PCIe`` matches ``NVIDIA H100 80GB PCIe``."""
+    whole word of the name, or several consecutive ones written together, in the same order, ignoring
+    case. ``A100`` matches ``NVIDIA A100 80GB PCIe`` and ``NVIDIA A100-SXM4-40GB`` but not ``NVIDIA A10``;
+    ``Jetson Orin`` matches ``NVIDIA Jetson AGX Orin Developer Kit``; ``H100 PCIe`` matches ``NVIDIA H100
+    80GB PCIe``; ``RTX PRO4500`` matches ``NVIDIA RTX PRO 4500 Blackwell Server Edition``."""
     words = _WORDS.findall(gpu_type.lower())
-    named = iter(_WORDS.findall(name.lower()))
-    return bool(words) and all(word in named for word in words)
+    named = _WORDS.findall(name.lower())
+    start = 0
+    for word in words:
+        ends = (
+            end
+            for begin in range(start, len(named))
+            for end in range(begin + 1, len(named) + 1)
+            if "".join(named[begin:end]) == word
+        )
+        start = next(ends, -1)  # the next word is looked for after this one
+        if start < 0:
+            return False
+    return bool(words)
 
 
 def gpu_types(registration: WorkerRegistration) -> tuple[str, ...]:

@@ -616,7 +616,9 @@ def _send(view: ChatView, renderer: Renderer, text: str) -> int | None:
     try:
         with Waiting(renderer) as waiting:
             for name, data in view.client.chat_stream(view.session_id, text):
-                if name == "message":
+                if name == "tool":
+                    renderer.tool(data["tool"], data["summary"])
+                elif name == "message":
                     waiting.stop()
                     renderer.message("assistant", data["content"])
                 elif name == "error":

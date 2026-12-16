@@ -113,6 +113,16 @@ ORIGIN = Param(
 )
 
 
+# A workflow segment (``cv/segments.py``) and one of its steps, for the plan supervisor's workflow actions.
+SEGMENT = Param(
+    "segment",
+    "{segment, round?, steps: [{id, op | builtin, method?, params?, in: {name: @step | @seg.step | @start"
+    " | @best | @best.eval | @trained | role:<name>}}]}",
+    Kind.JSON,
+)
+STEP_REF = Param("ref", "<segment>.<step>, e.g. round-1.eval")
+
+
 ACTIONS: dict[str, Action] = {
     "catalog": Action(
         "List the site's model bindings (the teachers) and the gear recipes.",
@@ -287,21 +297,6 @@ ACTIONS: dict[str, Action] = {
         ),
         True,
     ),
-    "decision-answer": Action(
-        "Answer the decision a running gear stage is parked on (status next 'gear_decision'; for the"
-        " plan executor).",
-        (
-            PLAN,
-            Param(
-                "decision",
-                "{step, answer, answered_by: agent | default, provenance?: versioned source/model/reason}",
-                Kind.JSON,
-            ),
-            IDEMPOTENCY_KEY,
-        ),
-        lambda service, v: service.answer_decision(v["idempotency_key"], v["plan_id"], v["decision"]),
-        True,
-    ),
     "record-run": Action(
         "Store an agent's report about the plan.",
         (PLAN, Param("run", "{agent, report, command_id?}", Kind.JSON)),
@@ -452,6 +447,44 @@ ACTIONS: dict[str, Action] = {
         lambda service, v: service.stop(v["idempotency_key"], v["plan_id"], v["reason"]),
         True,
     ),
+    # The plan supervisor's workflow segments (``CvService.run_segment``): on a site whose plans run them.
+    "workflow-validate": Action(
+        "Check a workflow segment as the plan's next one: every problem, nothing runs.",
+        (PLAN, SEGMENT),
+        lambda service, v: service.validate_segment(v["plan_id"], v["segment"]),
+        False,
+    ),
+    "workflow-run": Action(
+        "Run a workflow segment as the plan's next one; the plan waits for you again once it ended.",
+        (PLAN, SEGMENT, IDEMPOTENCY_KEY),
+        lambda service, v: service.run_segment(v["idempotency_key"], v["plan_id"], v["segment"]),
+        True,
+    ),
+    "workflow-status": Action(
+        "Show the plan's segments, their digests and their attempt's GPU hours, and the running one's"
+        " progress.",
+        (PLAN,),
+        lambda service, v: service.segment_status(v["plan_id"]),
+        True,
+    ),
+    "step-result": Action(
+        "Show the result of a completed step of the plan's latest attempt.",
+        (PLAN, STEP_REF),
+        lambda service, v: service.step_result(v["plan_id"], v["ref"]),
+        False,
+    ),
+    "step-logs": Action(
+        "Show a step's latest Jobs: folder, error and the end of each operation log.",
+        (PLAN, STEP_REF),
+        lambda service, v: service.step_logs(v["plan_id"], v["ref"]),
+        False,
+    ),
+    "workflow-cancel": Action(
+        "Cancel the plan's running segment; the plan waits for you again once it stopped.",
+        (PLAN, IDEMPOTENCY_KEY),
+        lambda service, v: service.cancel_segment(v["idempotency_key"], v["plan_id"]),
+        True,
+    ),
 }
 
 
@@ -470,6 +503,7 @@ def run_action(
     vlm_check: Callable[[str, str], None] | None = None,
     vlm_endpoint: Mapping[str, str] | None = None,
     credentials: Mapping[str, str] | None = None,
+    sdg_endpoint: Mapping[str, Any] | None = None,
 ) -> Any:
     """Run the action ``name`` for ``owner`` with its parameter values, in this thread (``compute``,
     ``model_store``: the composition root's injected providers; ``base``: the folder the config's
@@ -478,7 +512,8 @@ def run_action(
     ``context.ENDPOINT_PARAMS``, which the methods that call one may ask (the VLM's by default);
     ``credentials``: the API keys the gateway gives their Jobs, ``GearSite.credentials``;
     ``log_dir``: the gateway's log folder, which ``diagnose`` and ``search-logs`` read;
-    ``vlm_check``: the composition root's check of a VLM model a request chooses, which a draft runs).
+    ``vlm_check``: the composition root's check of a VLM model a request chooses, which a draft runs;
+    ``sdg_endpoint``: the gateway's synthetic-data services, ``CvContext.sdg_endpoint``).
 
     Blocks while another action holds the loop lock. Returns the action's result; raises its
     error (``KhaiError``), ``unknown_action`` for a name that is not an action. Each run is logged
@@ -520,6 +555,7 @@ def run_action(
                 credentials=credentials,
                 log_dir=log_dir,
                 vlm_check=vlm_check,
+                sdg_endpoint=sdg_endpoint,
             )
         except KhaiError as error:
             log_event(

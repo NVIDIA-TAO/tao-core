@@ -135,7 +135,9 @@ def test_a_final_record_answers_the_first_screen_from_rules_and_measurements():
     assert record["constraints"]["data_sent_off_site"] == [
         {
             "method": "gap_analysis.astra_attribute",
-            "sends": "tuning-set images and attribute claims, to its VLM endpoint (verification)",
+            "sends": "tuning-set images and attribute claims, to its VLM endpoint (verification); the "
+            "failure groups' names and error rates by round, to the same endpoint (advice on mining or "
+            "generating)",
         }
     ]
     cost = record["cost"]
@@ -146,6 +148,29 @@ def test_a_final_record_answers_the_first_screen_from_rules_and_measurements():
     assert "0.600 → 0.620 (+0.020 ± 0.010, 100 searches); target ≥ 0.900, short by 0.280" in report
     row = "| RC-01 | top outer type=shirt | 50% (20 of 40 in r1) | 0.100 → 0.300 | +0.100 | improved |"
     assert row in report
+
+
+def test_a_v0_3_record_with_the_gear_agents_decision_provenance_renders_without_it():
+    """v0.4 dropped ``provenance.decision_provenance``: a saved v0.3 record that carries it is read as
+    before, the field ignored."""
+    rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
+    record = run_record.build(_plan(rounds), run_record.FINAL)
+    assert set(record["provenance"]) == {"teachers", "checkpoint_source"}
+    decision = {"attempt": 1, "stage": "data", "step": "i1_route", "answered_by": "default"}
+    saved = {
+        **record,
+        "header": {**record["header"], "schema_version": "khai.run-record.v0.3"},
+        "provenance": {
+            **record["provenance"],
+            "decision_provenance": {
+                "schema_version": 1,
+                "llm_decisions": 0,
+                "default_decisions": 1,
+                "decisions": [decision],
+            },
+        },
+    }
+    assert run_record.render(saved) == run_record.render(record)
 
 
 def test_a_cause_keeps_its_id_across_rounds_and_pauses_after_two_unclear_attempts():
@@ -161,13 +186,215 @@ def test_a_cause_keeps_its_id_across_rounds_and_pauses_after_two_unclear_attempt
     assert (grey["status"], record["root_causes"]["RC-02"]["name"]) == ("paused", "top outer type=shirt")
     assert record["header"]["headline"]["end_is"] == "r1"  # the last kept round
     assert record["do_not_retry"] == [
-        {"cause": "RC-01", "route": "search the data pool (every failed search)", "reason": "paused"}
+        {"cause": "RC-01", "route": "search the data pool (its failed searches)", "reason": "paused"}
     ]
     assert {
         "who": "you",
         "what": "add labelled images of bottom color=grey",
         "from_cause": "RC-01",
     } in record["next_actions"]
+
+
+def test_a_round_that_mines_and_generates_is_reported_with_both_and_each_cause_routed():
+    mine = {
+        "choice": ["mine"],
+        "choice_share": 0.0,
+        "choice_reason": "no cause is advised generate: every failure goes to mining",
+    }
+    both = {
+        "choice": ["mine", "generate"],
+        "choice_share": 0.6,
+        "choice_reason": "RC-02, advised generate and made by the generator, hold 60% of the open failures: "
+        "the round generates for them and mines the others",
+        "choice_causes": ["top outer type=shirt"],
+        "selected": 120,
+        "generated": 40,
+    }
+    first = _round(1, [_group(*GREY, 10, 0.2, 0.32)], 0.60, 0.61)
+    second = _round(2, [_group(*SHIRT, 8, 0.1, 0.4), _group(*GREY, 9, 0.3, 0.41)], 0.61, 0.60, kept=False)
+    first["action"] = {**first["action"], **mine, "generated": 0}
+    second["action"] = {"training_rows": 760, "epochs": 1, **both}
+    plan = _plan([first, second], value=0.61)
+    plan["attempts"][0]["methods"]["synthetic"] = {"name": "zimage_t2i_v2"}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    one, two = record["iterations"]["r1"], record["iterations"]["r2"]
+    assert (one["aimed_at"], one["how"], one["added"]) == (
+        "all failed searches",
+        "searched the data pool",
+        600,
+    )
+    assert (two["aimed_at"], two["how"], two["added"]) == (
+        "top outer type=shirt; the other failed searches",
+        "generated synthetic images; searched the data pool",
+        160,
+    )
+    assert two["choice"] == {"actions": ["mine", "generate"], "share": 0.6, "reason": both["choice_reason"]}
+    # grey was not generated for: the round mined its failed searches too
+    grey, shirt = record["root_causes"]["RC-01"], record["root_causes"]["RC-02"]
+    assert [a["route"] for a in grey["attempts"]] == [run_record.MINE_ROUTE, run_record.MINE_ROUTE]
+    assert [a["route"] for a in shirt["attempts"]] == [run_record.GENERATE_ROUTE]
+    assert record["do_not_retry"] == [{"cause": "RC-01", "route": run_record.MINE_ROUTE, "reason": "paused"}]
+    assert record["cost"]["images_added"] == 760
+    assert [d["method"] for d in record["constraints"]["data_sent_off_site"]] == [
+        "gap_analysis.astra_attribute",
+        "synthetic.zimage_t2i_v2",
+    ]
+    report = run_record.render(record)
+    assert f"- r1: mine; {mine['choice_reason']}" in report
+    assert f"- r2: mine + generate; {both['choice_reason']}" in report
+    assert "| r2 | mine + generate | 120 | 40 | 160 |" in report
+
+
+def test_a_round_that_only_generates_sends_its_other_groups_nowhere():
+    only = {
+        "choice": ["generate"],
+        "choice_share": 1.0,
+        "choice_reason": "the round generates for them and has none to mine",
+        "choice_causes": ["top outer type=shirt"],
+        "selected": 0,
+        "generated": 40,
+    }
+    rounds = [_round(1, [_group(*SHIRT, 8, 0.1, 0.4), _group(*GREY, 9, 0.3, 0.41)], 0.61, 0.60)]
+    rounds[0]["action"] = {"training_rows": 40, "epochs": 1, **only}
+
+    record = run_record.build(_plan(rounds, value=0.61), run_record.FINAL)
+
+    it = record["iterations"]["r1"]
+    assert (it["aimed_at"], it["how"]) == ("top outer type=shirt", "generated synthetic images")
+    shirt, grey = record["root_causes"]["RC-01"], record["root_causes"]["RC-02"]
+    assert (shirt["attempts"][0]["route"], grey["attempts"][0]["route"]) == (
+        run_record.GENERATE_ROUTE,
+        run_record.OTHER_GROUPS,
+    )
+    assert f"- r1: generate; {only['choice_reason']}" in run_record.render(record)
+
+
+def test_a_round_without_a_router_choice_reports_no_choice():
+    rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
+    record = run_record.build(_plan(rounds), run_record.FINAL)
+
+    assert "choice" not in record["iterations"]["r1"]
+    assert record["root_causes"]["RC-01"]["attempts"][0]["route"] == run_record.MINE_ROUTE
+    assert "split its failures between mining and generating" not in run_record.render(record)
+
+
+def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_scores_after_training():
+    first = _round(1, [_group(*GREY, 10, 0.2, 0.32)], 0.60, 0.62)
+    second = _round(2, [_group(*SHIRT, 8, 0.1, 0.4)], 0.62, 0.61, kept=False)
+    # a mining round's generate step ran too (it made nothing): its seconds are not generation time
+    mined = {
+        "choice": ["mine"],
+        "generated": 0,
+        "trained_rows": 600,
+        "trained_synthetic": 0,
+        "generation_seconds": 6.0,
+    }
+    first["action"] = {**first["action"], **mined}
+    second["action"] = {
+        "training_rows": 600,
+        "epochs": 1,
+        "choice": ["generate"],
+        "selected": 0,
+        "generated": 40,
+        "trained_rows": 640,
+        "trained_synthetic": 40,
+        "verifier_judged": 25,
+        "verifier_pass_rate": 0.4,
+        "generation_seconds": 750.0,
+    }
+    after_one = {"retrieval_map": 0.62, "recall_at_1": 0.72, "recall_at_5": 0.91}
+    first["effect"].update(
+        metric_before={"retrieval_map": 0.60, "recall_at_1": 0.70, "recall_at_5": 0.90, "passed": True},
+        metric_after=after_one,
+    )
+    after_two = {"retrieval_map": 0.61, "recall_at_1": 0.71, "recall_at_5": 0.92}
+    second["effect"].update(metric_before=after_one, metric_after=after_two)
+
+    record = run_record.build(_plan([first, second], value=0.62), run_record.FINAL)
+
+    one, two = record["iterations"]["r1"], record["iterations"]["r2"]
+    assert (two["mined"], two["generated"], two["added"], two["training_set"], two["training_synthetic"]) == (
+        0,
+        40,
+        40,
+        640,
+        40,
+    )
+    sdg = ("verifier_pass_rate", "verifier_judged", "generation_seconds")
+    assert [two[key] for key in sdg] == [0.4, 25, 750.0]
+    assert [one[key] for key in sdg] == [None, None, None]
+    assert run_record.rounds(record) == [
+        # the checkpoint the rounds started from; its scores are the numbers its evaluation reported
+        {"round": "start", "scores": {"retrieval_map": 0.60, "recall_at_1": 0.70, "recall_at_5": 0.90}},
+        {
+            "round": "r1",
+            "choice": ["mine"],
+            "mined": 600,
+            "generated": 0,
+            "added": 600,
+            "training_set": 600,
+            "synthetic": 0,
+            "verifier_pass_rate": None,
+            "verifier_judged": None,
+            "generation_minutes": None,
+            "scores": after_one,
+            "kept": True,
+        },
+        {
+            "round": "r2",
+            "choice": ["generate"],
+            "mined": 0,
+            "generated": 40,
+            "added": 40,
+            "training_set": 640,
+            "synthetic": 40,
+            "verifier_pass_rate": 0.4,
+            "verifier_judged": 25,
+            "generation_minutes": 12.5,
+            "scores": after_two,
+            "kept": False,
+        },
+    ]
+    report = run_record.render(record)
+    assert (
+        "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | Verifier pass "
+        "| SDG time | mAP | rank-1 | rank-5 | Kept |" in report
+    )
+    assert "| start |  |  |  |  |  |  |  |  | 0.600 | 0.700 | 0.900 |  |" in report
+    assert "| r1 | mine | 600 | 0 | 600 | 600 | 0 | n/a | n/a | 0.620 | 0.720 | 0.910 | yes |" in report
+    sdg_cells = "40% of 25 judged | 12.5 min"
+    assert f"| r2 | generate | 0 | 40 | 40 | 640 | 40 | {sdg_cells} | 0.610 | 0.710 | 0.920 | no |" in report
+
+
+def test_a_round_without_a_router_that_generated_rows_reports_its_verifier_and_generation_time():
+    rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
+    sdg = {"generated": 30, "verifier_judged": 12, "verifier_pass_rate": 0.75, "generation_seconds": 90.0}
+    rounds[0]["action"].update(sdg)
+
+    one = run_record.build(_plan(rounds), run_record.FINAL)["iterations"]["r1"]
+
+    assert (one["verifier_pass_rate"], one["verifier_judged"], one["generation_seconds"]) == (0.75, 12, 90.0)
+
+
+def test_each_attempts_rounds_follow_a_start_row_of_their_own_and_a_plan_without_rounds_has_none():
+    iterations = {
+        "t1.r1": {"scores_before": {"miou": 0.5}, "scores": {"miou": 0.6}},
+        "t1.r2": {"scores_before": {"miou": 0.6}, "scores": {"miou": 0.65}},
+        "t2.r1": {"scores_before": {"miou": 0.4}, "scores": {"miou": 0.45}},
+    }
+
+    table = run_record.rounds({"iterations": iterations})
+
+    assert [(row["round"], row["scores"]["miou"]) for row in table] == [
+        ("t1.start", 0.5),
+        ("t1.r1", 0.6),
+        ("t1.r2", 0.65),
+        ("t2.start", 0.4),
+        ("t2.r1", 0.45),
+    ]
+    assert run_record.rounds({"iterations": {}}) == []
 
 
 def test_a_running_record_names_no_model_and_suggests_nothing():
@@ -639,13 +866,22 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.3"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.8"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
     assert "- **Change from the baseline:** +0.070 (+10.0%)" in report
     # what the plan supervisor's final report quotes
     assert (finished["delivery"]["kpi_change"], finished["delivery"]["outcome"]) == (card["kpi_change"], None)
+    assert finished["delivery"]["rounds"] == run_record.rounds(record)
+    assert [(row["round"], row["scores"]) for row in finished["delivery"]["rounds"]] == [
+        ("start", {"miou": 0.70}),
+        ("r1", {"miou": 0.77}),
+    ]
+    # and what the Feedback agent reads about the plan later
+    (entry,) = harness.service.plan_facts([plan_id])["plans"]
+    (facts_round,) = entry["facts"]["results"]["rounds"]
+    assert (facts_round["mined"], facts_round["added"], facts_round["scores"]) == (600, 600, {"miou": 0.77})
 
 
 def test_a_run_given_no_benchmark_says_the_test_set_was_not_given():

@@ -1054,6 +1054,47 @@ class OpenTests(ComputeBackendTestCase):
         declared = [job.spec.container.credentials for job in self.controller.jobs.values()]
         self.assertEqual(declared, [("KHAI_DEFT_API_KEY",)] * 2)
 
+    def test_a_generate_jobs_services_each_get_only_their_own_key_and_their_localhost_rewritten(self):
+        """The synthetic method names three services (``generator``, ``verifier``, ``vlm``): each key goes
+        only to the URL it was given for, and each localhost URL is sent as the host to a worker on the
+        gateway's machine."""
+        services = {
+            "generator": {"base_url": "http://127.0.0.1:8091/v1", "model": "z-image"},
+            "verifier": {"base_url": "https://pas.example/v1", "api_key_env": "KHAI_SDG_KEY_V"},
+            "vlm": {
+                "model": "qwen3-vl",
+                "base_url": "http://localhost:8000/v1",
+                "api_key_env": "KHAI_DEFT_API_KEY",
+            },
+        }
+        synthetic = {"name": "zimage_t2i_v2", "params": {"count": 10, **services}}
+        site = replace(
+            self.site,
+            credentials={"KHAI_SDG_KEY_V": "https://pas.example/v1", "KHAI_DEFT_API_KEY": "http://localhost:8000/v1"},
+        )
+        job = request("generate", key="g" * 64, methods={"synthetic": synthetic})
+        with (
+            self.on_the_gateways_machine(HERE),
+            self.assertLogs("khai.harness.cv.gear_session", "INFO") as logs,
+        ):
+            site.submit(job)
+        written = json.loads((site.folder(job) / "job.json").read_text())["payload"]["options"]["methods"]
+        params = written["synthetic"]["params"]
+        self.assertEqual(params["generator"]["base_url"], "http://host.docker.internal:8091/v1")
+        self.assertEqual(params["vlm"]["base_url"], "http://host.docker.internal:8000/v1")
+        self.assertEqual(params["verifier"], services["verifier"])
+        self.assertEqual(params["count"], 10)
+        self.assertEqual(len([line for line in logs.output if "gear.endpoint_rewritten" in line]), 2)
+        jobs = self.controller.jobs.values()
+        (spec,) = [found.spec for found in jobs if found.spec.submission_key == job_id(job)]
+        self.assertEqual(spec.container.credentials, ("KHAI_DEFT_API_KEY", "KHAI_SDG_KEY_V"))
+        # the verifier's key is never sent to another URL
+        moved = {**synthetic, "params": {**synthetic["params"], "verifier": {
+            **services["verifier"], "base_url": "https://elsewhere.example/v1"}}}
+        with self.assertRaises(ValidationError) as raised:
+            site.submit(request("generate", key="h" * 64, methods={"synthetic": moved}))
+        self.assertEqual(raised.exception.code, "credential_endpoint_mismatch")
+
     def test_a_busy_vlm_was_reached_so_the_check_passes(self):
         self.controller.vlm_exit = EXIT_BUSY
         with self.assertLogs("khai.harness.cv.gear_session", "WARNING"):

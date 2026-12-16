@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The plan runtime the factory composes: the plan supervisor and the gear agent; and the start line
-that says where the gateway keeps its state."""
+"""The plan runtime the factory composes: the plan supervisor; and the start line that says where the
+gateway keeps its state."""
 
 import asyncio
 import json
@@ -16,19 +16,23 @@ from unittest import mock
 import httpx
 import pytest
 from apps_support import make_config
-from khai.harness.agents.agent_tasks import AgentTask, AnsweredBy, DefaultAnswers
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.cv_agent import CV_AGENT
+from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
+from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR
 
 from khai.harness.context.retrieval import RetrievalPorts
 from khai.harness.tools.registry import ToolContext
 
+from khai.apps.bootstrap import factory
 from khai.apps.bootstrap.factory import _Agents, _AgentSettings, _build_agents, _log_paths, _plan_runtime
 from khai.apps.config.cv import BUILTIN_CV_CONFIG, PlanRuntimeSettings
 from khai.apps.config.llm import DeftModelSettings, LLMSettings
+from khai.integrations.sandbox import LocalSandbox
 
 
 @pytest.mark.parametrize(("keyed", "same_url"), [(False, False), (True, False), (True, True)])
-def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path, monkeypatch, keyed, same_url):
+def test_supervisor_tools_and_inference_use_only_the_deft_profile(tmp_path, monkeypatch, keyed, same_url):
     chat_url = "https://chat.example/v1"
     profile = DeftModelSettings(
         model="vision", base_url=chat_url if same_url else "https://deft.example/v1", api_key_set=keyed,
@@ -93,23 +97,120 @@ def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path,
     run = asyncio.run(agents.supervisor.supervise("owner", "plan-1", None, ()))
     assert run.error is None
     assert len(requests) == 2
-    assert requests[0][2]["tools"]
-
-    for point in ("iteration_settings", "routing", "next_branch", "students", "next_fit_action"):
-        task = AgentTask(f"decide.{point}", {}, {"type": "object", "required": ["ok"]}, {"ok": False})
-        result = agents.gear.run(task)
-        assert result.answered_by is AnsweredBy.AGENT
-        assert (result.input_tokens, result.output_tokens) == (23, 7)
-        assert result.provenance["requested_model"]["name"] == profile.model
-        assert result.provenance["effective_model"]["name"] == "vision-served"
-    assert len(requests) == 7
+    assert requests[0][2]["tools"][-1]["name"] == "skill_load"
+    # The supervisor's prompt lists its skills; their instructions arrive only through skill_load.
+    system = requests[0][2]["input"][0]["content"]
+    assert "- `run-report`:" in system and "- `next-teacher`:" in system and "- `plan-command`:" in system
+    assert "mined_selection.json" not in system and "supports_epochs" not in system
     assert all((url, key, body["model"]) == (
         profile.base_url + "/responses", "Bearer vision-key" if keyed else None, profile.model,
     ) for url, key, body in requests)
 
     chat_only = _build_agents(replace(settings, llm=replace(llm, deft=None)), RetrievalPorts())
     assert chat_only.intake is not None
-    assert chat_only.supervisor is None and chat_only.gear is None
+    assert chat_only.supervisor is None
+
+
+def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scripts(tmp_path, monkeypatch):
+    built = {}  # each agent's definition, as the factory builds it
+
+    def record(cls):
+        class Recording(cls):
+            def __init__(self, definition, llm, builder):
+                built[definition.ref] = definition
+                super().__init__(definition, llm, builder)
+
+        return Recording
+
+    monkeypatch.setattr(factory, "SubAgent", record(factory.SubAgent))
+    monkeypatch.setattr(factory, "PlanSupervisor", record(factory.PlanSupervisor))
+    llm = LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        deft=DeftModelSettings(model="vision", base_url="https://deft.example/v1"),
+    )
+    settings = _AgentSettings(
+        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+    )
+
+    def tools(agent):
+        return {ref.name for ref in built[agent].allowed_tools}
+
+    built[settings.gateway] = _build_agents(settings, RetrievalPorts()).intake.definition
+    assert not {"exec_bash", "exec_python"} & (tools(CV_AGENT) | tools(PLAN_SUPERVISOR) | tools(settings.gateway))
+    assert "`run-code`" not in built[CV_AGENT].instructions + built[PLAN_SUPERVISOR].instructions
+
+    built[settings.gateway] = _build_agents(replace(settings, sandbox=SimpleNamespace(writable=())), RetrievalPorts()).intake.definition
+    for agent in (settings.gateway, CV_AGENT, PLAN_SUPERVISOR):
+        assert {"exec_bash", "exec_python", "skill_load"} <= tools(agent)
+        assert "- `run-code`:" in built[agent].instructions
+    assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)
+
+
+class CodeSandboxTests(unittest.TestCase):
+    """``_code_sandbox``: where agents run their scripts, by where the gateway runs."""
+
+    def config(self, root: Path, **changes):
+        work = root / "work"
+        work.mkdir()
+        stores = {name: {"backend": "local", "root": name} for name in ("data", "models")}
+        (work / "site.json").write_text(json.dumps({"stores": stores}))
+        cv = KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=work, log_dir=work / "logs" / "gateway")
+        return replace(make_config(root), cv=cv, **changes), work
+
+    def test_in_an_openshell_sandbox_scripts_run_in_place_reading_the_datasets_and_the_plans(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading") as threads:
+            config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            with mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
+                sandbox = factory._code_sandbox(config)
+        self.assertIsInstance(sandbox, LocalSandbox)
+        self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
+        threads.Thread.assert_called_once()  # what an earlier gateway left is cleared in the background
+
+    def test_scripts_may_change_the_derived_folder_of_the_working_folder_and_it_is_made_when_missing(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
+            config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            self.assertFalse((work / "derived").exists())
+            with mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
+                sandbox = factory._code_sandbox(config)
+            self.assertEqual(sandbox.writable, (str((work / "derived").resolve()),))
+            self.assertTrue((work / "derived").is_dir())
+            # the datasets and the plans stay read-only, whatever is in the derived folder
+            self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
+
+    def test_a_derived_folder_that_cannot_be_made_is_a_warning_and_scripts_change_nothing_else(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
+            config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            (work / "derived").write_text("a file, not a folder")
+            with (
+                mock.patch("khai.integrations.sandbox.confine.supported", return_value=True),
+                self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs,
+            ):
+                sandbox = factory._code_sandbox(config)
+        self.assertEqual(sandbox.writable, ())
+        self.assertIn("cannot change", logs.output[0])
+
+    def test_without_landlock_a_gateway_in_a_sandbox_runs_no_scripts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config, _ = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            with (
+                mock.patch("khai.integrations.sandbox.confine.supported", return_value=False),
+                self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs,
+            ):
+                self.assertIsNone(factory._code_sandbox(config))
+        self.assertIn("no Landlock", logs.output[0])
+
+    def test_a_gateway_in_a_container_runs_no_scripts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config, _ = self.config(Path(folder), exec_image=None, exec_in_place=False)
+            self.assertIsNone(factory._code_sandbox(config))
+
+    def test_a_gateway_on_the_host_runs_no_scripts_while_its_openshell_sandboxes_are_disabled(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading") as threads:
+            config, _ = self.config(Path(folder), exec_image="python:3.12-slim-bookworm", exec_in_place=False)
+            with self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs:
+                self.assertIsNone(factory._code_sandbox(config))
+        self.assertIn("disabled until the openshell SDK is an approved dependency", logs.output[0])
+        threads.Thread.assert_not_called()  # and no OpenShell gateway is asked for sandboxes to delete
 
 
 class GatewayPathsTests(unittest.TestCase):
@@ -159,19 +260,15 @@ class PlanWiringTests(unittest.TestCase):
     def setUp(self):
         self.cv = KhaiCvToolSettings(config_path=Path("khai-cv.json"))
 
-    def test_the_executor_answers_gear_decisions_with_the_gear_agent(self):
-        gear = DefaultAnswers()
-        agents = _Agents(intake=object(), supervisor=object(), gear=gear)
-
-        runtime = _plan_runtime(self.cv, agents, PlanRuntimeSettings(poll_seconds=5))
-
-        self.assertIs(runtime.executor._tasks, gear)
-
     def test_the_plans_actions_run_on_the_injected_compute_backend_and_model_store(self):
         compute, store, check = object(), object(), object()
         endpoint = {"model": "vlm", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
         vlm = {"model": "qwen3-vl", "base_url": "http://10.0.0.5:8000/v1", "api_key_env": "KHAI_VLM_API_KEY"}
         credentials = {"KHAI_LLM_API_KEY": "https://llm.example/v1", "KHAI_VLM_API_KEY": "http://10.0.0.5:8000/v1"}
+        sdg = {
+            "generator": {"base_url": "http://127.0.0.1:8091/v1", "model": "Tongyi-MAI/Z-Image-Turbo"},
+            "verifier": {"base_url": "https://verifier.example"},
+        }
         cv = KhaiCvToolSettings(
             config_path=Path("khai-cv.json"),
             work_dir=Path("/work"),
@@ -179,6 +276,7 @@ class PlanWiringTests(unittest.TestCase):
             model_store=store,
             llm_endpoint=endpoint,
             vlm_endpoint=vlm,
+            sdg_endpoint=sdg,
             credentials=credentials,
             vlm_check=check,
         )
@@ -201,6 +299,7 @@ class PlanWiringTests(unittest.TestCase):
                     "vlm_endpoint": vlm,
                     "credentials": credentials,
                     "vlm_check": check,
+                    "sdg_endpoint": sdg,
                 }
             ],
         )

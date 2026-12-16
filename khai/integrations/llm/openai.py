@@ -68,7 +68,7 @@ class OpenAICompatibleConfig:
     max_response_bytes: int
     output_token_parameter: OutputTokenParameter
     allow_http: bool = False
-    use_responses: bool = False  # DEFT supervisor and gear decisions
+    use_responses: bool = False  # DEFT supervisor
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, ModelRef) or not isinstance(self.capabilities, ModelCapabilities):
@@ -437,6 +437,8 @@ def _responses_payload(request: LLMRequest) -> dict[str, Any]:
         }
     if request.model.reasoning_effort is not None:
         payload["reasoning"] = {"effort": request.model.reasoning_effort}
+    if request.model.thinking is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": request.model.thinking}
     return payload
 
 

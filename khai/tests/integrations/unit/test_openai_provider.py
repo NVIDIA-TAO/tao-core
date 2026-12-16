@@ -354,6 +354,33 @@ def test_a_thinking_setting_is_sent_as_the_chat_templates_enable_thinking(
     assert captured[0]["chat_template_kwargs"] == {"enable_thinking": thinking}
 
 
+def test_a_thinking_setting_is_sent_on_the_responses_api_too(config, model_request) -> None:
+    captured = []
+    answer = {
+        "model": "reported-resolved-model",
+        "status": "completed",
+        "output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}
+        ],
+    }
+
+    def handle(submitted: httpx.Request) -> httpx.Response:
+        captured.append((submitted.url.path, json.loads(submitted.content)))
+        return httpx.Response(200, json=answer)
+
+    async def run(thinking):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            request = replace(model_request, model=replace(model_request.model, thinking=thinking))
+            provider = OpenAICompatibleProvider(replace(config, use_responses=True), client)
+            return await provider.generate(request)
+
+    assert asyncio.run(run(False)).text == "Done"
+    asyncio.run(run(None))
+    (path, sent), (_, default) = captured
+    assert path.endswith("/responses") and sent["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in default
+
+
 @pytest.mark.parametrize("field", ["reasoning_content", "thinking", "reasoning"])
 def test_the_models_reasoning_is_accepted_and_dropped(config, model_request, field) -> None:
     response = _completion({"role": "assistant", "content": "answer", field: "private-reasoning"})

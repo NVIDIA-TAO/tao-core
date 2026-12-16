@@ -44,6 +44,7 @@ from khai.core.cv.vocab import (
     FitAction,
     HpoMethod,
     Method,
+    Operation,
     Precision,
     QuantizedPrecision,
     Role,
@@ -224,9 +225,33 @@ class RoutingDecisionItem(Document):
     query_sample_ids: UniqueIds = Field(min_length=1)
 
 
+class ChosenCause(Document):
+    """A root cause a round generates for: its ledger id (``RC-nn``), its failure group (``attribute=value``)
+    and the group's failures in the round's report."""
+
+    cause: Text
+    name: Text
+    failures: int = Field(ge=0)
+
+
+class RoundChoice(Document):
+    """How a round splits its failures between mining and generating, from the root-cause ledger's per-cause
+    advice: the failures of the open causes advised ``generate`` that the generator can make go to the
+    generator (``causes``) when one is configured, every other failure to mining, so a round may do both.
+    ``actions``: the steps that got failures (mine, generate, both or neither); ``share``: the generated
+    causes' part of the open causes' failures. ``ledger`` is the ledger the advice came from."""
+
+    actions: list[Literal[Operation.MINE.value, Operation.GENERATE.value]]
+    share: Fraction
+    reason: Text
+    causes: list[ChosenCause] = []
+    ledger: Optional[Ref] = None
+
+
 class RoutingResult(Versioned):
     """The ``routing`` result: one decision per failure and the overall status, tied to the report and the
-    rules by digest.
+    rules by digest. ``choice``: how the round split its failures between mining and generating, when the
+    request asked the ledger's advice (a round with a generate step).
     """
 
     task_profile: Text
@@ -234,6 +259,7 @@ class RoutingResult(Versioned):
     rules_digest: Sha256
     status: RoutingStatus
     decisions: list[RoutingDecisionItem]
+    choice: Optional[RoundChoice] = None
 
 
 # ---- model operations (one binding) ------------------------------------------------------------------------
@@ -298,10 +324,32 @@ _ONE_TRAINING_SOURCE = {
 }
 
 
+class GenerateRequest(Versioned):
+    """The ``generator`` request: the round's routing (its decisions for the generator name the failures to
+    generate for, its ``choice`` their causes and the ledger they come from) and the ``namespace`` that keeps
+    the new rows' ids apart from every other round's (the segment's name)."""
+
+    routing: RoutingResult
+    namespace: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,31}$")]
+
+
+class GenerateResult(Versioned):
+    """The ``generator`` result: the synthetic rows made for the round (``count``, their ``sample_ids``) as a
+    ``training`` dataset snapshot (``dataset``; None when nothing was made, such as in a round that mines)
+    and how they were made (``provenance``: ``causes``, the ledger ids generated for, then the method's
+    plan and numbers; ``reason`` when nothing was made)."""
+
+    count: int = Field(ge=0)
+    sample_ids: Ids
+    dataset: Optional[Ref]
+    provenance: Object
+
+
 class TrainRequest(Versioned):
     """The ``trainer`` request: train from ``checkpoint``, validating on ``validation``. Its data is either
     ``pool`` + ``selection`` (DEFT: a mined selection) or ``training`` (the train workflow), never both and
-    never neither; the published JSON Schema says the same (``oneOf``).
+    never neither; the published JSON Schema says the same (``oneOf``). ``generated``: the synthetic sets the
+    plan made so far (generator results), trained on with the selection; their rows are never pool rows.
     """
 
     model_config = ConfigDict(json_schema_extra=_ONE_TRAINING_SOURCE)
@@ -311,6 +359,7 @@ class TrainRequest(Versioned):
     pool: Optional[Ref] = None
     selection: Optional[Selection] = None
     training: Optional[Ref] = None
+    generated: list[GenerateResult] = []
     epochs: Optional[int] = Field(None, ge=1)
     hyperparameters: Optional[Object] = None  # a trial's tuned values (flat dot path -> value)
 
@@ -741,6 +790,7 @@ KINDS = {
     ComponentKind.VERIFIER: (GearRequest, Enriched),
     ComponentKind.KPI_CHECKER: (GearRequest, CheckResult),
     ComponentKind.TRIAL_PROPOSER: (TrialProposalRequest, TrialProposal),
+    ComponentKind.GENERATOR: (GenerateRequest, GenerateResult),
 }
 
 

@@ -54,6 +54,30 @@ from khai.harness.cv.vlm_check import loopback_hint
 
 COMPILER_VERSION = f"khai.harness {__version__}"
 
+# What a DEFT round that generates does with zimage_t2i_v2, the model stack's pas-sdg run (its skill's
+# workflow), and what a round generates for (the failure router's ``round_choice``), as the proposal shows
+# them.
+PAS_SDG_STEPS = (
+    "plan: a quota of images for each failure group the round generates for (an attribute value, such as "
+    "shoe type=sandals), with 2-3 target values in each image's text prompt",
+    "generate: the text-to-image model draws a person for each prompt",
+    "detect and crop: a person detector (Faster R-CNN) crops the person and drops an image with no person, "
+    "a cut-off head or feet, or a second person",
+    "degrade: each crop takes the height, JPEG quality and sharpness of a random real crop in the method's "
+    "calibration table (measured on PAS benchmark crops)",
+    "verify: the verifier names the person's attributes; the DEFT VLM answers follow-up questions for dress "
+    "and cropped jacket",
+    "keep: an image is kept only when the verifier confirms its target values; each kept image becomes three "
+    "captioned training rows (easy, medium, hard) labelled with the verifier's attributes",
+)
+GENERATION_RULE = (
+    "After its gap analysis a round may mine the data pool and generate synthetic images. The gap "
+    "analysis' VLM advises mine or generate for each failure group seen in an earlier round (a group seen "
+    "for the first time is mined, so the first round only mines); the round generates for the groups "
+    "advised generate that the method can make and mines the failed searches of every other group. "
+    "Training uses every sample mined or generated so far."
+)
+
 _TEXT = TEXT_SCHEMA
 _OBJECT = {"type": "object"}
 BUDGET_SCHEMA = {
@@ -321,6 +345,7 @@ class PlanCompiler:
                 **self._teacher_settings(gears),
                 "deft_model": (self._context.vlm_endpoint or {}).get("model"),
                 "deft_base_url": (self._context.vlm_endpoint or {}).get("base_url"),
+                "synthetic_data": self._synthetic_data(workflow, gears),
                 "loop": self._loop(task),
                 "execution_constraints": constraints,
                 "execution_disclosure": execution_disclosure(constraints),
@@ -547,6 +572,55 @@ class PlanCompiler:
         return {
             "methods": self._teacher_methods(gears),
             "model_config": {path: _at(config, path) for path in manifest.get("shown_config") or []},
+        }
+
+    def _synthetic_data(self, workflow: Workflow, gears: Mapping[str, Any]) -> dict[str, Any]:
+        """Whether the plan's DEFT rounds may generate synthetic data instead of mining (``used``), for the
+        proposal. When they may: the first teacher's synthetic ``method`` and whose choice it is (``source``:
+        the ``request`` or the ``model``'s own), its ``algorithm``, the ``text_to_image_model`` and the
+        ``verifier`` a round that generates calls (``/model sdg``: each one's ``model`` and ``base_url``,
+        never a key; the verifier is a ``chat VLM`` when it has a model, else a ``PAS verify service``), the
+        ``follow_up_vlm`` (the DEFT VLM, for dress and cropped jacket; None without one: those are not made),
+        how much a round makes (``per_round``) and ``when`` a round generates. When they may not, the
+        ``reason``: a workflow without rounds, no synthetic method that can generate, or no ``/model sdg``.
+        """
+        module, model = Module.SYNTHETIC.value, gears["model"]["model_id"]
+        requested = (gears.get("methods") or {}).get(module)
+        own = self._context.host(model).binding.spec.manifest.get("methods") or {}
+        name = requested["name"] if requested is not None else own.get(module)
+        if "propose" not in workflow.profile().actions:
+            reason = f"the workflow {workflow.title} has no DEFT rounds"
+            return {"used": False, "method": name, "reason": reason}
+        if name is None:
+            reason = f"neither the request nor the model {model} names a synthetic method"
+        elif name != Method.ZIMAGE_T2I_V2:
+            reason = f"its synthetic method {name} cannot generate for a DEFT round (only zimage_t2i_v2 can)"
+        elif not self._context.sdg_endpoint:
+            reason = "no text-to-image model and verifier are set (/model → sdg sets them)"
+        else:
+            reason = None
+        if reason is not None:
+            return {"used": False, "method": name, "reason": f"{reason}, so every round mines the data pool"}
+        chosen = with_methods(self._context.defaults, {module: requested or {"name": name}})
+        params = chosen["methods"][module][name]
+        generator, verifier = self._context.sdg_endpoint["generator"], self._context.sdg_endpoint["verifier"]
+        vlm = self._context.vlm_endpoint
+        if params.get("candidates"):
+            limit = f"at most {params['candidates']} candidate images (a pilot run)"
+        else:
+            limit = f"until {params['milestone']} images are accepted"
+        per_round = f"{limit}, aiming at {params['count']} images for each failure group it generates for"
+        kind = "chat VLM" if verifier.get("model") else "PAS verify service"
+        return {
+            "used": True,
+            "method": name,
+            "source": "request" if requested is not None else "model",
+            "algorithm": list(PAS_SDG_STEPS),
+            "text_to_image_model": _service(generator),
+            "verifier": {**_service(verifier), "kind": kind},
+            "follow_up_vlm": _service(vlm) if vlm else None,
+            "per_round": per_round,
+            "when": GENERATION_RULE,
         }
 
     def _teacher_methods(self, gears: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -798,6 +872,11 @@ def _summary(task: Mapping[str, Any], gears: Mapping[str, Any]) -> dict[str, Any
             f"{deployment.get('precision', 'runtime default')})"
         )
     return summary
+
+
+def _service(endpoint: Mapping[str, Any]) -> dict[str, Any]:
+    """A service as the proposal shows it: its ``model`` and ``base_url``, never its key."""
+    return {key: endpoint[key] for key in ("model", "base_url") if endpoint.get(key)}
 
 
 def _at(config: Mapping[str, Any], path: str) -> Any:

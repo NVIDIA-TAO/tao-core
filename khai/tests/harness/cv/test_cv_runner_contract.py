@@ -28,7 +28,6 @@ from khai.harness.cv.runner import (
     default_tasks,
     register_operations,
 )
-from khai.harness.cv.runner.gears.common.decisions import rootcause
 
 REF = {"uri": "file:///fixture", "sha256": "a" * 64, "schema": "fixture.v1"}
 
@@ -209,26 +208,6 @@ class ComponentRegistryTests(unittest.TestCase):
             },
         )
         self.assertEqual(result["failures"][0]["kind"], "retrieval_miss")
-
-
-class RootCauseContractTests(unittest.TestCase):
-    def test_the_report_shape_is_fixed_and_the_rules_are_delegated(self):
-        kpi = {"objectives": [{"task": "segmentation.semantic.v1", "metric": "mIoU", "target": 0.5}]}
-        cause = {
-            "cause": "data_coverage",
-            "confidence": 0.7,
-            "recommendation": "Add night scenes to the mining pool",
-        }
-        document = rootcause.report(
-            rootcause.RunOutcome("run_1", kpi, {"segmentation.semantic.v1": {"mIoU": 0.42}}, 3),
-            [{**cause, "cause": "capacity", "confidence": 0.2}, cause],
-            stop_reason="no_gain",
-        )
-        self.assertEqual([item["cause"] for item in document["causes"]], ["data_coverage", "capacity"])
-        with self.assertRaises(ValueError):
-            rootcause.report(rootcause.RunOutcome("run_1", kpi, {}, 3), [{**cause, "cause": "bad_luck"}])
-        with self.assertRaisesRegex(KhaiError, "not built yet"):
-            rootcause.diagnose(None, {})
 
 
 if __name__ == "__main__":

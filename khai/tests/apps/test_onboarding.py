@@ -1069,7 +1069,7 @@ class OnboardingTests(unittest.TestCase):
         result = self.onboard("n", "n", url, "qwen3-vl", key, "", "n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("The plan supervisor, gear agents and Astra use this model too.", result.stdout)
+        self.assertIn("The plan supervisor and Astra use this model too.", result.stdout)
         self.assertIn("/model", result.stdout)
         settings = self.settings()
         self.assertNotIn("KHAI_DEFT_ALLOW_HTTP", settings)

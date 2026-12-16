@@ -8,7 +8,7 @@ import inspect
 import json
 import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol
@@ -45,7 +45,8 @@ class ToolContext:
     ``created_plan_id`` is the last plan a khai.cv action created; ``posted_command`` is whether a
     ``plan-command`` action posted a plan command. ``invocation_id`` is local runtime identity;
     ``checkpoint`` persists original private progress before external effects, and
-    ``last_checkpoint`` lets failure handling preserve pending calls without inventing results.
+    ``last_checkpoint``, the last checkpoint ``checkpoint`` saved, lets failure handling preserve
+    pending calls without inventing results (a call whose checkpoint was never saved never ran).
     ``user_prompts`` are the conversation's user prompts up to this turn's, oldest first
     (``{"message_id", "text"}``; a sub-agent's run sees its turn's): a plan the turn creates keeps those
     since the conversation's plan before it in its record (``plan.json``), and a proposal or plan
@@ -68,6 +69,8 @@ class ToolContext:
     reply_notices: dict[str, str] = field(default_factory=dict)
     user_prompts: tuple[Mapping[str, str], ...] = ()
     handoff: Mapping[str, Any] | None = None
+    # Told each tool call about to run: its name and a short snippet of its arguments (``call_summary``).
+    on_tool: Callable[[str, str], None] | None = field(default=None, repr=False)
 
 
 class ToolHandler(Protocol):

@@ -6,8 +6,11 @@
 A request is, in order: the agent's instructions; retrieved evidence (memory for the gateway agent,
 knowledge for any agent whose definition has a retrieval policy); the public conversation (the
 gateway agent only), as whole exchanges; the task (an internal agent's structured task, or the
-user's new message); and the run's tool exchange so far, kept whole. The model must support the
-request (``require_supported_by``), and the output plus ``context_reserve_tokens`` are kept free.
+user's new message); and the run's tool exchange so far, in which a result over the agent's
+``long_tool_result_tokens`` carries its summary once the agent has read it whole, and every skill
+the run loaded stays whole until compaction, after which the skills its summary names follow it
+(``tool_results.request_exchange``). The model must support the request
+(``require_supported_by``), and the output plus ``context_reserve_tokens`` are kept free.
 
 Size is governed by the tokens the provider reports for each call (Chat Completions ``usage``),
 which count the whole request as the model saw it:
@@ -63,6 +66,7 @@ from khai.harness.context.retrieval import (
     RetrievalQueries,
 )
 from khai.harness.context.summaries import ContextSummary, SummaryKind
+from khai.harness.context.tool_results import request_exchange
 from khai.harness.tools.dispatcher import ToolDispatcher
 
 SHRINK_ABOVE = 0.8  # share of the input budget the previous turn used: drop old exchanges
@@ -86,7 +90,8 @@ class ContextInput:
     ``task`` is an internal agent's structured task; for the gateway agent it is
     ``{"text": <the user's message>}`` and ``history`` is the conversation before it, of which the
     last ``window`` messages are kept (default: the definition's ``history_messages``).
-    ``session`` scopes retrieval; ``exchange`` is the run's tool exchange so far.
+    ``session`` scopes retrieval; ``exchange`` is the run's tool exchange so far, and
+    ``result_summaries`` the summaries of its long results, by call id.
     """
 
     definition: AgentDefinition
@@ -99,6 +104,7 @@ class ContextInput:
     invocation_id: str | None = None
     history_summary: ContextSummary | None = field(default=None, repr=False)
     exchange_summary: ContextSummary | None = field(default=None, repr=False)
+    result_summaries: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
 class ContextBuilder:
@@ -321,7 +327,7 @@ class ContextBuilder:
             messages=(
                 request.messages[0],
                 Message(role=Role.USER, content=self._task_text(context)),
-                *context.exchange,
+                *request_exchange(context.exchange, summaries=context.result_summaries),
             ),
         )
         return packer.pack(
@@ -410,7 +416,13 @@ class ContextBuilder:
             instructions += "\n\n" + EVIDENCE_RULES
         if summaries:
             instructions += "\n\n" + SUMMARY_RULES
-        start = 0 if context.exchange_summary is None else context.exchange_summary.source_count
+        compacted = context.exchange_summary
+        exchange = request_exchange(
+            context.exchange,
+            0 if compacted is None else compacted.source_count,
+            () if compacted is None else compacted.skills,
+            context.result_summaries,
+        )
         request = LLMRequest(
             request_id=uuid.uuid4().hex,
             model=definition.model,
@@ -421,7 +433,7 @@ class ContextBuilder:
                 *(message for group in self._exchanges(context) for message in group),
                 Message(role=Role.USER, content=self._task_text(context)),
                 *((summaries[SummaryKind.EXCHANGE],) if SummaryKind.EXCHANGE in summaries else ()),
-                *context.exchange[start:],
+                *exchange,
             ),
             tools=self.definitions_for(definition) if definition.limits.max_tool_calls > 0 else (),
             response_schema=definition.output_schema,
