@@ -65,6 +65,7 @@ class ScriptedSegments:
         self.nothing_kept: set[str] = set()  # the segments that failed before they kept a checkpoint
         self.kept_trained: list[bool] = []  # what each kept call was asked: the trained checkpoint or not
         self.runtime_changes: list[tuple[str, dict[str, Any]]] = []
+        self.ledger: dict[str, Any] | None = None  # the root-cause ledger each round's gap analysis wrote
 
     def known(self, job_id: str) -> bool:
         return job_id in self.jobs
@@ -118,7 +119,8 @@ class ScriptedSegments:
         return {"checkpoint": {"uri": str(path)}, "evaluation": evaluation, "step": f"{name}.eval"}
 
     def made(self, job_id: str, kept: dict[str, Any]) -> dict[str, str]:
-        """A gap report and, when the segment named a round, its training's resume file."""
+        """A gap report and, when the segment named a round, its training's resume file and the
+        root-cause ledger (``ledger``, when a test gives one)."""
         name = self.name(job_id)
         folder = self.checkpoints / f"{name}-made"
         folder.mkdir(parents=True, exist_ok=True)
@@ -127,6 +129,9 @@ class ScriptedSegments:
         if "round" in self.jobs[job_id]["segment"]:
             (folder / "resume.ckpt").write_bytes(b"resume " + name.encode())
             made["training/resume.ckpt"] = (folder / "resume.ckpt").as_uri()
+            if self.ledger is not None:
+                (folder / "ledger").write_text(json.dumps(self.ledger))
+                made["root_cause_ledger"] = (folder / "ledger").as_uri()
         return made
 
     def rounds(self, job_id: str) -> list[dict[str, Any]]:
@@ -464,6 +469,59 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert segments.closed == [f"{plan_id}.1.round-1"]
     assert card["sha256"] == cached(tmp_path / "checkpoints", "round-1").name
     assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [])]
+
+
+LEDGER = {
+    "schema_version": "khai.root-cause-ledger.v1",
+    "latest_round": 1,
+    "summary": {"found": 1},
+    "rounds": [{"round": 1, "pool_used": 0.1}],
+    "causes": {
+        "RC-01": {
+            "name": "shoe color=black",
+            "status": "open",
+            "attempts": [{"round": 1, "model_error_rate": 0.25}],
+            "suggestion": {"action": "generate", "reason": "rare in the pool"},
+        }
+    },
+}
+
+
+@pytest.mark.parametrize("ledger", ["v1", "v2", "v1 without its latest round"])
+def test_finish_delivers_the_last_root_cause_ledger_and_the_report_printed_from_it(tmp_path, ledger):
+    harness, segments, plan_id = _segment_plan(
+        tmp_path, task(kpi={"objectives": [{"metric": "miou", "target": 0.8}]}, budget={"gpu_hours": 1})
+    )
+    segments.ledger = {**LEDGER, "schema_version": f"khai.root-cause-ledger.{ledger[:2]}"}
+    if ledger == "v1 without its latest round":
+        del segments.ledger["latest_round"]
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    _until_waiting(harness, plan_id)
+    segments.scores["round-1"] = 0.88
+    harness.service.run_segment("seg-2", plan_id, ROUND_1)
+    _until_waiting(harness, plan_id)
+    decision = {
+        "kind": "candidate_found",
+        "candidate": {"attempt": 1, "stage": "data"},
+        "judgment": {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": 0.88, "met": True}}},
+        "reason": "accuracy met",
+    }
+
+    finished = harness.service.finish("finish-1", plan_id, decision)
+
+    delivery = Path(finished["delivery"]["directory"])
+    assert json.loads((delivery / "root_cause_ledger.json").read_text()) == segments.ledger
+    files = json.loads(Path(finished["delivery"]["model_card"]).read_text())["files"]
+    assert files["root_cause_ledger"] == "root_cause_ledger.json"
+    if ledger == "v1":
+        assert files["root_cause_report"] == "root_cause_report_round_01.md"
+        report = (delivery / "root_cause_report_round_01.md").read_text()
+        assert report.startswith("# Root-cause report, round 1")
+        assert "| RC-01 | shoe color=black | 25.0% | – | sdg | rare in the pool |" in report
+    else:  # a ledger of another schema, or one that does not read as its own, is delivered without a report
+        assert finished["status"] == "candidate_found"
+        assert "root_cause_report" not in files
+        assert not list(delivery.glob("root_cause_report_*"))
 
 
 def test_a_plan_whose_first_segment_failed_before_any_stage_can_still_finish(run):

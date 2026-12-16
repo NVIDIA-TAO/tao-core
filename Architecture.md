@@ -116,10 +116,17 @@ target unless it keeps the better checkpoint.
 
 | Kind | Sample request | Delivers |
 |---|---|---|
-| DEFT (default) | "Fine-tune the siglip2-pas model for PAS person re-identification on `<data>/` (proxy/ validation, mining_pool/ mining, benchmark/ held out). DEFT 2 rounds, 1 epoch per round. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | The best model, its run record, and the deployment when one was asked for |
+| DEFT (default) | "Fine-tune the siglip2-pas model for PAS person re-identification on `<data>/` (proxy/ validation, mining_pool/ mining, benchmark/ held out). DEFT 2 rounds, 1 epoch per round. Target proxy retrieval_map >= 0.85. Budget 5 GPU-hours. Propose the plan." | The best model, its run record, the root-cause ledger of its last gap analysis (`root_cause_ledger.json`) with its report (`root_cause_report_round_<nn>.md`) when the analysis wrote one, and the deployment when one was asked for |
 | Gap analysis only | "Run a gap analysis only of the siglip2-pas model on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy and analyze its failures. No training, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | `gap_report.json`, the run record (its Outcome section summarizes what the evaluation scored and what the gap analysis found) and a model card with `"file": null` (no model file) |
 | Training only | "Train the siglip2-pas model on the training set `<data>/mining_pool/`, validating on `<data>/proxy/`. Training only: 1 epoch, batch size 4, then evaluate the trained checkpoint on proxy, and keep the trained checkpoint as it is. No gap analysis, no mining, no deployment. Budget 5 GPU-hours. Propose the plan." | The trained model, `training/training.json` (the trainer's per-epoch log) and `training/resume.ckpt` (its resume state), and the run record |
 | Mining only | "Mine the pool `<data>/mining_pool/` for samples near the siglip2-pas model's failures on the proxy set `<data>/proxy/`. Evaluate the start checkpoint on proxy, analyze its failures and mine near them. No training, no deployment. Budget 5 GPU-hours. Propose the plan." Name failure kinds ("only for ...") to mine for those alone. | `gap_report.json`, `mined_samples.jsonl` (the mined pool rows), `mined_selection.json` (their ids, and per failure kind the failures they were mined for), the run record (its first screen says how many were mined, and its Outcome section summarizes the evaluation, the gap analysis and the mining) and a model card with `"file": null` |
+
+Each DEFT round either searches the mining pool or generates synthetic images, never both. The gap
+analysis advises per failure group, from its trend over the rounds, and the loop code totals that
+advice: the round generates for the groups advised to generate when they hold more than half of the
+open failures and an image generator is registered (`/model` → `sdg`, see [Which model a plan
+uses](docs/apps/gateway-configuration.md#which-model-a-plan-uses)); otherwise it mines. Training then
+uses every row mined and generated so far. The run record gives each round's choice and its reason.
 
 A gap analysis only, training only or mining only plan ends `completed` once its steps have run; it
 does not stop early at the KPI. A mining only plan also ends `completed`, with nothing mined, when the

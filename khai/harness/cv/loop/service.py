@@ -103,7 +103,7 @@ from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
 from khai.harness.cv.documents import plain
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
-from khai.harness.cv.loop import plan_index, request_trace, run_record
+from khai.harness.cv.loop import plan_index, request_trace, root_cause_report, run_record
 from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.loop.records import (
     DEFAULT_OWNER,
@@ -304,9 +304,12 @@ _LOGGER = logging.getLogger(__name__)
 VALUE_TOLERANCE = 1e-6
 DECISION_KINDS = (LoopStatus.CANDIDATE_FOUND.value, LoopStatus.EXHAUSTED.value, LoopStatus.COMPLETED.value)
 GAP_REPORT = "gap_report"  # the gap report's artifact name; ``GAP_REPORT_FILE`` is its delivered file
+ROOT_CAUSE_LEDGER = "root_cause_ledger"  # the ledger the last gap analysis wrote (``SegmentSessions.made``)
+ROOT_CAUSE_REPORT = "root_cause_report"  # the report printed from it (``root_cause_report.write``)
 # the delivery folder's name of a delivered stage's artifact (``DataGearResult.artifacts``), when not its own
 DELIVERY_FILES = {
     GAP_REPORT: GAP_REPORT_FILE,
+    ROOT_CAUSE_LEDGER: "root_cause_ledger.json",
     "mined_selection": "mined_selection.json",
     "mined_samples": "mined_samples.jsonl",
 }
@@ -2017,8 +2020,12 @@ class CvService:
         a local file and the workflow delivers a checkpoint: a gap analysis alone delivers no model),
         its model card (``model_card.json``: the task, the deployed model, where it came from, every
         target with its judged value and ``met``, the KPI's change from the baseline (``kpi_change``,
-        ``run_record.kpi_change``) and the file's sha256) and
-        the plan's run record (``report.json``, final) and ``report.md`` printed from it (``run_record``).
+        ``run_record.kpi_change``) and the file's sha256),
+        the plan's run record (``report.json``, final) and ``report.md`` printed from it (``run_record``),
+        and for a plan whose last gap analysis wrote a root-cause ledger, the ledger
+        (``root_cause_ledger.json``) and its report (``root_cause_report_round_<nn>.md``,
+        ``root_cause_report``; none, and the plan still delivers, for a ledger of another schema or one
+        that does not read as its own).
         Returns where they are, with the card's ``kpi_change`` and the record's ``outcome`` (None for the
         DEFT loop), for the plan supervisor to report.
         """
@@ -2032,6 +2039,12 @@ class CvService:
             delivered = directory / f"{candidate['deploy_model']}{source.suffix or MODEL_SUFFIX}"
             shutil.copyfile(source, delivered)
         files = _deliver_files(directory, self._made(plan.plan_id, candidate)) if candidate else {}
+        ledger = _delivered_json(directory, files.get(ROOT_CAUSE_LEDGER))
+        if ledger is not None and ledger.get("schema_version") == root_cause_report.SCHEMA_VERSION:
+            try:
+                files[ROOT_CAUSE_REPORT] = root_cause_report.write(ledger, directory).name
+            except (KeyError, TypeError, ValueError) as error:  # a ledger that does not read as its schema
+                log_event(_LOGGER, "plan.root_cause_report_skipped", plan_id=plan.plan_id, error=repr(error))
         task = plan.spec["source_task"]
         targets = self._view(plan)["targets"]
         judged = self._judged(plan.plan_id, candidate, decision["judgment"])

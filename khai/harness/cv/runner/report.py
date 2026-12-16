@@ -64,6 +64,7 @@ def _record(
     gap = step("gap")
     analysis = gap.get("gap_report") or {}
     failures = gap.get("failures", [])
+    choice = step("route").get("choice") or {}
     provenance = step("select").get("provenance") or {}
     seeds = provenance.get("query_sample_ids") or []
     similarities = _similarities(provenance.get("selection"), read_json)
@@ -93,11 +94,11 @@ def _record(
             "similarity": ({"min": min(similarities), "max": max(similarities)} if similarities else None),
             "training_rows": step("train_accumulate").get("count"),
             "epochs": (step("train").get("provenance") or {}).get("epochs"),
-            "choice": (step("route").get("choice") or {}).get("action"),
-            "choice_share": (step("route").get("choice") or {}).get("share"),
-            "choice_reason": (step("route").get("choice") or {}).get("reason"),
+            "choice": choice.get("action"),
+            "choice_share": choice.get("share"),
+            "choice_reason": choice.get("reason"),
+            "choice_causes": [cause["name"] for cause in choice.get("causes") or []],
             "generated": step("generate").get("count"),
-            "generated_causes": (step("generate").get("provenance") or {}).get("causes"),
         },
         "effect": {
             "metric_before": dict(before.get("metrics", {})),

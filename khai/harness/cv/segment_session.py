@@ -76,9 +76,11 @@ from khai.harness.logs import log_event
 PART = "Segments"
 SEGMENT_REFUSED = "segment_refused"
 # What a plan made besides its checkpoint, by name (``DataGearResult.artifacts``, ``SegmentSessions.made``):
-# ``training/<file>`` for the files of the training that made the checkpoint, and the last gap report.
+# ``training/<file>`` for the files of the training that made the checkpoint, the last gap report and the
+# root-cause ledger that gap analysis wrote.
 TRAINING_ARTIFACTS = "training"
 GAP_REPORT = "gap_report"
+ROOT_CAUSE_LEDGER = "root_cause_ledger"
 STAGED_DIR = "staged"  # <sessions>/staged/<plan>.<revision>.json: the plan's staged data
 # The files of a Job's folder that outlive its plan: what a diagnosis reads (``GearSessions._job_evidence``).
 KEPT_JOB_FILES = frozenset((f"{OUTPUTS_DIR}/{RESULT_FILE}", f"{OUTPUTS_DIR}/{LOG_FILE}", PROGRESS_FILE))
@@ -309,8 +311,10 @@ class SegmentSessions(GearSessions):
     def made(self, job_id: str, kept: Mapping[str, Any] | None) -> dict[str, str]:
         """What the plan made besides its ``kept`` checkpoint (``kept``) once the segment ``job_id`` ended,
         by URI on this host, as the Data Gear delivered it: the files of the training that made it
-        (``training/<name>``) and the last gap analysis (``gap_report``: its result written into this
-        segment's run workspace, which ``clean`` removes); empty for a segment that ran no step."""
+        (``training/<name>``), the last gap analysis (``gap_report``: its result written into this
+        segment's run workspace, which ``clean`` removes) and the root-cause ledger it wrote
+        (``root_cause_ledger``: the runner's cached copy of its ``provenance.ledger``, when it wrote one);
+        empty for a segment that ran no step."""
         record = self._load(job_id)
         run = None if record is None else self._run_of(record)
         if run is None:
@@ -337,6 +341,11 @@ class SegmentSessions(GearSessions):
             path = providers.work / run["id"] / f"{GAP_REPORT}.json"
             atomic_json(path, report)
             made[GAP_REPORT] = path.as_uri()
+            ledger = (report.get("provenance") or {}).get("ledger")
+            if is_reference(ledger):
+                local = bound.runner.artifacts.held(ledger["sha256"], ledger["schema"])
+                if local is not None:
+                    made[ROOT_CAUSE_LEDGER] = local["uri"]
         return made
 
     def rounds(self, job_id: str) -> list[dict[str, Any]]:

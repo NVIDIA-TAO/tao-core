@@ -135,7 +135,9 @@ def test_a_final_record_answers_the_first_screen_from_rules_and_measurements():
     assert record["constraints"]["data_sent_off_site"] == [
         {
             "method": "gap_analysis.astra_attribute",
-            "sends": "tuning-set images and attribute claims, to its VLM endpoint (verification)",
+            "sends": "tuning-set images and attribute claims, to its VLM endpoint (verification); the "
+            "failure groups' names and error rates by round, to the same endpoint (advice on mining or "
+            "generating)",
         }
     ]
     cost = record["cost"]
@@ -191,6 +193,63 @@ def test_a_cause_keeps_its_id_across_rounds_and_pauses_after_two_unclear_attempt
         "what": "add labelled images of bottom color=grey",
         "from_cause": "RC-01",
     } in record["next_actions"]
+
+
+def test_a_round_that_generates_is_reported_as_generating_for_its_groups_not_as_mining():
+    mine = {"choice": "mine", "choice_share": 0.0, "choice_reason": "first round: the round mines"}
+    generate = {
+        "choice": "generate",
+        "choice_share": 0.6,
+        "choice_reason": "the causes advised generate hold 60% of the open failures: the round generates "
+        "for RC-02",
+        "choice_causes": ["top outer type=shirt"],
+        "selected": 0,
+        "generated": 40,
+    }
+    first = _round(1, [_group(*GREY, 10, 0.2, 0.32)], 0.60, 0.61)
+    second = _round(2, [_group(*SHIRT, 8, 0.1, 0.4), _group(*GREY, 9, 0.3, 0.41)], 0.61, 0.60, kept=False)
+    first["action"] = {**first["action"], **mine, "generated": 0}
+    second["action"] = {"training_rows": 640, "epochs": 1, **generate}
+    plan = _plan([first, second], value=0.61)
+    plan["attempts"][0]["methods"]["synthetic"] = {"name": "zimage_t2i_v2"}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    one, two = record["iterations"]["r1"], record["iterations"]["r2"]
+    assert (one["aimed_at"], one["how"], one["added"]) == (
+        "all failed searches",
+        "searched the data pool",
+        600,
+    )
+    assert (two["aimed_at"], two["how"], two["added"]) == (
+        "top outer type=shirt",
+        "generated synthetic images",
+        40,
+    )
+    assert two["choice"] == {"action": "generate", "share": 0.6, "reason": generate["choice_reason"]}
+    grey, shirt = record["root_causes"]["RC-01"], record["root_causes"]["RC-02"]
+    assert [a["route"] for a in grey["attempts"]] == [run_record.MINE_ROUTE, run_record.OTHER_GROUPS]
+    assert [a["route"] for a in shirt["attempts"]] == [run_record.GENERATE_ROUTE]
+    assert record["do_not_retry"] == [
+        {"cause": "RC-01", "route": f"{run_record.MINE_ROUTE}; {run_record.OTHER_GROUPS}", "reason": "paused"}
+    ]
+    assert record["cost"]["images_added"] == 640
+    assert [d["method"] for d in record["constraints"]["data_sent_off_site"]] == [
+        "gap_analysis.astra_attribute",
+        "synthetic.zimage_t2i_v2",
+    ]
+    report = run_record.render(record)
+    assert f"- r1: mine; {mine['choice_reason']}" in report
+    assert f"- r2: generate; {generate['choice_reason']}" in report
+
+
+def test_a_round_without_a_router_choice_reports_no_choice():
+    rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
+    record = run_record.build(_plan(rounds), run_record.FINAL)
+
+    assert "choice" not in record["iterations"]["r1"]
+    assert record["root_causes"]["RC-01"]["attempts"][0]["route"] == run_record.MINE_ROUTE
+    assert "choice between mining and generating" not in run_record.render(record)
 
 
 def test_a_running_record_names_no_model_and_suggests_nothing():
@@ -662,7 +721,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.4"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.5"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report

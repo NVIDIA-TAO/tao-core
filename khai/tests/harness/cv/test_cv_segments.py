@@ -873,9 +873,25 @@ def test_the_plan_delivers_the_kept_trainings_files_and_its_last_gap_report(sess
     report = Path(urlparse(made["gap_report"]).path)
     assert json.loads(report.read_text()) == segments.step_result(job_id, "gap")
     assert report.parent.name == segments._run_of(segments._load(job_id))["id"]
+    assert "root_cause_ledger" not in made  # its gap analysis wrote no ledger
     # the baseline trained and analysed nothing
     baseline = segment_job_id(PLAN, REVISION, "baseline")
     assert segments.made(baseline, segments.kept(baseline)) == {}
+
+
+def test_the_plan_delivers_the_root_cause_ledger_its_last_gap_analysis_wrote(sessions, monkeypatch):
+    segments, _, envelope, _ = sessions
+    monkeypatch.setitem(globals(), "LEDGER", GENERATE_SHOES)
+    ended(segments, "baseline", request(envelope, BASELINE))
+    ended(segments, "round-1", request(envelope, round_segment(1), after=["baseline"]))
+    job_id = segment_job_id(PLAN, REVISION, "round-1")
+
+    made = segments.made(job_id, segments.kept(job_id))
+
+    # this host's cached copy of it, which finish copies into the delivery folder
+    ledger = segments.step_result(job_id, "gap")["provenance"]["ledger"]
+    assert made["root_cause_ledger"] == (segments.runner.artifacts.root / ledger["sha256"]).as_uri()
+    assert json.loads(Path(urlparse(made["root_cause_ledger"]).path).read_text()) == GENERATE_SHOES
 
 
 def test_a_refused_segment_fails_with_every_reason_and_runs_nothing(sessions):

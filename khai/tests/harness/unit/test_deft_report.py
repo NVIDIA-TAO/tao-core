@@ -101,9 +101,12 @@ def test_an_iteration_record_traces_root_causes_actions_and_their_effect():
 
 
 def test_a_round_records_its_choice_of_mining_or_generating_and_what_it_generated():
+    chosen = [{"cause": "RC-01", "name": "top outer type=shirt", "failures": 30}]
     results = {
         **RESULTS,
-        "i1_route": {"choice": {"action": "generate", "share": 0.75, "reason": "RC-01 holds 75%"}},
+        "i1_route": {
+            "choice": {"action": "generate", "share": 0.75, "reason": "RC-01 holds 75%", "causes": chosen}
+        },
         "i1_generate": {"count": 40, "provenance": {"causes": ["RC-01"]}},
     }
 
@@ -116,9 +119,11 @@ def test_a_round_records_its_choice_of_mining_or_generating_and_what_it_generate
         0.75,
         "RC-01 holds 75%",
     )
-    assert (action["generated"], action["generated_causes"]) == (40, ["RC-01"])
+    # the failure groups it generated for, by name: the run record matches them to its own causes
+    assert (action["generated"], action["choice_causes"]) == (40, ["top outer type=shirt"])
     # a round with no router choice (a fixed DEFT workflow) records none
     assert (plain["action"]["choice"], plain["action"]["generated"]) == (None, None)
+    assert plain["action"]["choice_causes"] == []
 
 
 def test_decisions_outside_an_iteration_are_kept_as_iteration_zero():

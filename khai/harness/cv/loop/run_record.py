@@ -20,9 +20,13 @@ planning-model tokens per plan, and a root cause status outside the model.
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from khai.core.cv.vocab import Operation
+
 # v0.3 adds the KPI's absolute and relative change and the outcome; v0.4 drops provenance.decision_provenance
-# (the gear agent's decisions), which readers of an older record ignore
-SCHEMA_VERSION = "khai.run-record.v0.4"
+# (the gear agent's decisions), which readers of an older record ignore; v0.5 adds each DEFT round's choice
+# between mining and generating (an iteration's ``choice``; a generate round's aim and causes' routes)
+SCHEMA_VERSION = "khai.run-record.v0.5"
+GENERATE = Operation.GENERATE.value  # a round's router choice to generate
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
 RUNNING, FINAL = "running", "final"
 IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets them
@@ -48,7 +52,14 @@ SENT_BY_METHOD = {
     (
         "gap_analysis",
         "astra_attribute",
-    ): "tuning-set images and attribute claims, to its VLM endpoint (verification)",
+    ): "tuning-set images and attribute claims, to its VLM endpoint (verification); the failure groups' "
+    "names and error rates by round, to the same endpoint (advice on mining or generating)",
+    (
+        "synthetic",
+        "zimage_t2i_v2",
+    ): "prompts built from the failure groups' attributes, to the image generator; the generated images, "
+    "to the PAS verifier and, for dress and cropped-jacket checks, to the DEFT VLM (no tuning-set or pool "
+    "image)",
 }
 TEST_NOT_SCORED = "not scored (a plan does not score the sealed benchmark yet)"
 TEST_NOT_GIVEN = "not scored (no benchmark was given)"
@@ -58,6 +69,11 @@ KEEP_TRAINED_RULE = "keep the trained checkpoint as it is (the workflow judges n
 NOTHING_TRAINED_RULE = "the workflow trains nothing: the end score is the start checkpoint's"
 MINED = {"aimed_at": "all failed searches", "how": "searched the data pool"}
 TRAINED = {"aimed_at": "the whole training set", "how": "trained on the user's training set"}
+GENERATED = "generated synthetic images"
+# Where a round sent a failure group (a root cause's attempt): mining searches for every failed search.
+MINE_ROUTE = "search the data pool (every failed search)"
+GENERATE_ROUTE = "generate synthetic images"
+OTHER_GROUPS = "nothing: the round generated images for other groups"
 ONE_RUN = "one training run per round"
 
 # How each stop case is decided (``stop_case``) and what it says.
@@ -90,6 +106,11 @@ VOCABULARY = {
     "score is 0",
     "outcome": "what a plan that runs one workflow (not the DEFT loop) found: what its evaluation scored, "
     "its gap analysis summarized and what it mined, copied or counted from their results",
+    "choice": "a DEFT round's one choice between mining and generating, made by the loop code from the gap "
+    "analysis's advice per failure group: the round generates for the groups advised to generate (those "
+    "the generator can make) when they hold more than half of the open failures and a generator is set "
+    "(/model sdg); otherwise it searches the data pool for every failed search. Its share is those groups' "
+    "part of the open failures",
     "gap_analysis": {
         "failed": "tuning-set samples with at least one failure (the analyzer's count); None when the "
         "analyzer counted them by a hardness threshold, which is not the population of its failure groups",
@@ -219,10 +240,14 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         "failure_base": base,
         "root_causes": causes,
         "unexplained_share": unexplained,
-        "iterations": {r["key"]: {**_iteration(r, kpi["metric"]), **route} for r in rounds},
+        "iterations": {r["key"]: {**_iteration(r, kpi["metric"]), **_aim(r, route)} for r in rounds},
         "next_actions": _next_actions(case, causes, rounds),
         "do_not_retry": [
-            {"cause": key, "route": "search the data pool (every failed search)", "reason": "paused"}
+            {
+                "cause": key,
+                "route": "; ".join(dict.fromkeys(attempt["route"] for attempt in cause["attempts"])),
+                "reason": "paused",
+            }
             for key, cause in causes.items()
             if cause["status"] == "paused"
         ],
@@ -238,7 +263,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             "gpu_hours": budget["gpu_hours_used"],
             "wall_hours": plan["wall_seconds"] / 3600 if plan.get("wall_seconds") is not None else None,
             "gpu_hours_by_round": {r["key"]: _hours(r) for r in rounds},
-            "images_added": sum(r["action"].get("selected") or 0 for r in rounds),
+            "images_added": sum(_added(r["action"]) or 0 for r in rounds),
             "planning_model": (
                 {**plan["planning_model"], "counted": PLANNING_MODEL_COUNTED}
                 if plan.get("planning_model") is not None
@@ -407,6 +432,15 @@ def render(record: Mapping[str, Any]) -> str:
             f"| {_change_pair(it) if it.get('absolute_change') is not None else 'n/a'} "
             f"| {_fmt(it['gpu_hours'])} | {_yes(it['kept'])} |"
         )
+    chosen = {key: it["choice"] for key, it in record["iterations"].items() if it.get("choice")}
+    if chosen:
+        lines += [
+            "",
+            "Each round's choice between mining and generating, made by the loop code from the gap "
+            "analysis's advice per failure group:",
+            "",
+            *(f"- {key}: {choice['action']}; {choice['reason']}" for key, choice in chosen.items()),
+        ]
     budget = record["constraints"]["budget"]
     lines += [
         "",
@@ -498,7 +532,7 @@ def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
             causes[keys[identity]]["attempts"].append(
                 {
                     "round": record["key"],
-                    "route": "search the data pool (every failed search)",
+                    "route": _route(record["action"], failure["group"]),
                     "group_map": [group_map["before"], group_map["after"]],
                     "of": group_map["of"],
                     "gain_over_failed": gain,
@@ -563,7 +597,7 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
     before, after = _metric(effect["metric_before"], metric), _metric(effect["metric_after"], metric)
     return {
         "asked": action.get("max_samples"),
-        "added": action.get("selected"),
+        "added": _added(action),
         "training_rows": action.get("training_rows"),
         "epochs": action.get("epochs"),
         "tuning": [before, after],
@@ -572,6 +606,39 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
         "gpu_hours": _hours(record),
         "kept": effect.get("kept"),
     }
+
+
+def _added(action: Mapping[str, Any]) -> int | None:
+    """The images a round added: what it mined and what it generated; None when it recorded neither."""
+    counts = [count for count in (action.get("selected"), action.get("generated")) if count is not None]
+    return sum(counts) if counts else None
+
+
+def _aim(record: Mapping[str, Any], route: Mapping[str, str]) -> dict[str, Any]:
+    """What a round aimed at and how: the failure groups it generated images for when its router chose
+    to generate, else ``route`` (mining every failed search, or training on the user's training set);
+    with the router's ``choice`` (action, share, reason) when it made one."""
+    action = record["action"]
+    if action.get("choice") == GENERATE:
+        aim: dict[str, Any] = {"aimed_at": ", ".join(action.get("choice_causes") or []), "how": GENERATED}
+    else:
+        aim = dict(route)
+    if action.get("choice"):
+        aim["choice"] = {
+            "action": action["choice"],
+            "share": action.get("choice_share"),
+            "reason": action.get("choice_reason"),
+        }
+    return aim
+
+
+def _route(action: Mapping[str, Any], group: str) -> str:
+    """Where a round sent a failure group: to synthetic images when its router chose to generate for it,
+    to nothing when it generated for other groups, else to the data pool (mining searches for every
+    failed search)."""
+    if action.get("choice") != GENERATE:
+        return MINE_ROUTE
+    return GENERATE_ROUTE if group in (action.get("choice_causes") or []) else OTHER_GROUPS
 
 
 def _hours(record: Mapping[str, Any]) -> float | None:
