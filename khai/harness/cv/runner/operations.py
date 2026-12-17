@@ -312,7 +312,7 @@ class OperationClient:
             raise
         self._record_usage(request, status)
         if status.state is JobState.CANCELLED:
-            cancelled = RunCancelled(StopCause.CANCEL_REQUESTED.value, f"Job {job_id(request)} was cancelled")
+            cancelled = self._cancelled(request, status)
             self._log_end(request, record, status.state.value, cancelled)
             raise cancelled
         if status.state is not JobState.SUCCEEDED:
@@ -564,6 +564,14 @@ class OperationClient:
         if isinstance(stop, RunCancelled) and status.state is JobState.CANCELLED:
             raise stop
         return status
+
+    def _cancelled(self, request: Mapping[str, Any], status: JobStatus) -> RunCancelled:
+        """The stop of a Job that ended cancelled: on the budget (``StopCause.BUDGET_EXHAUSTED``) when its
+        worker stopped it once it used the plan's GPU-hour allowance, so the run stops on its budget;
+        else a cancel request."""
+        budget = status.error_code == StopCause.BUDGET_EXHAUSTED.value
+        cause = StopCause.BUDGET_EXHAUSTED if budget else StopCause.CANCEL_REQUESTED
+        return RunCancelled(cause.value, f"Job {job_id(request)} was cancelled")
 
     def _failed(self, request: Mapping[str, Any], status: JobStatus) -> OperationFailed:
         """The error of a Job that ended without succeeding: the worker's (``result.json``), else the

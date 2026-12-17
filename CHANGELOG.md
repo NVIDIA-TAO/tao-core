@@ -33,7 +33,9 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
   plan's gear stages, wake the plan supervisor, and post automatic chat updates (submitted, stage
   ended, decision overdue, ended).
 - **Budgets and stop rules in code**: the service enforces wall time, plan and per-attempt GPU-hour
-  budgets, and user stops; these rules are not left to prompts.
+  budgets, and user stops; these rules are not left to prompts. A plan a budget stops still delivers
+  its best checkpoint so far (a kept round's, else the starting one with its baseline metric) with its
+  model card and final record, and reports its end.
 - **Change, stop and resume**: a change creates a new linked plan, a stop ends the plan once its
   running stage has drained, and a plan that failed the worker's preflight check resumes from where
   it stopped.
@@ -45,6 +47,10 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
 - **Run record**: each plan writes `report.json` and `report.md`: the stop case, the KPI with its
   95% range, the Data Gear rounds, root causes, and cost in GPU-hours and LLM tokens. A
   self-consistency check rejects a record that contradicts itself.
+- **Final benchmark (test set)**: once the plan supervisor ended a plan, KHAI scores the delivered
+  checkpoint and its starting checkpoint on the sealed benchmark once, on the benchmark's own GPU
+  allowance, and adds the score to the run record, the model card and the end-of-plan message. The
+  plan supervisor never sees it.
 
 #### Harness
 
@@ -178,7 +184,8 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
 - These methods are still skeletons that raise `not_implemented`: `distill.logit_kd`,
   `quantize.qkd`, `nas.*`, `measure.trt_accuracy`, `synthetic.copy_paste`,
   `auto_labeling.model_pseudo_label` and `verify.vlm_verify`.
-- The run record has no sealed benchmark (test-set) score yet.
+- The sealed benchmark (test set) scores only a delivered Data Gear checkpoint, never a Model Gear
+  student. It is checked only with scripted backends; it has not yet run on a GPU worker.
 - The keyword grouping in deterministic gap analysis (KHAI-476) is on tao-data-services `khai` but
   not yet in the `khai-data-services` image that khai pins.
 - KHAI reads a dataset only in its prepared layout: a folder per role (`proxy/`, `benchmark/`,

@@ -1872,6 +1872,27 @@ def test_worker_refuses_state_closed_to_its_group_or_open_to_everyone(
     assert list(state.iterdir()) == []
 
 
+def test_a_restarted_worker_refuses_a_corrupt_job_journal(tmp_path, project):
+    runtime = FakeRuntime()
+
+    async def scenario():
+        first = worker(tmp_path, project, runtime)
+        await first.start()
+        await first.prepare_project(project)
+        await first.shutdown()
+        path = tmp_path / "worker" / "jobs.sqlite"
+        for suffix in ("-wal", "-shm"):
+            path.with_name(path.name + suffix).unlink(missing_ok=True)
+        path.write_bytes(b"\x00damaged\xff" * 1024)
+        with pytest.raises(ProviderError) as error:
+            worker(tmp_path, project, runtime)
+        assert error.value.code == "job_journal_corrupt"
+        assert "corrupt" in error.value.message and str(path) not in error.value.message
+        assert path.read_bytes() == b"\x00damaged\xff" * 1024  # kept for the operator
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("missing", ["projects.sqlite", "jobs.sqlite"])
 def test_missing_identity_journal_is_not_silently_recreated(tmp_path, project, missing):
     runtime = FakeRuntime()

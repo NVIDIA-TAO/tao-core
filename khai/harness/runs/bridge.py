@@ -14,6 +14,11 @@ backend charges for a finished job is recorded on its step, and a failed job's e
 
 A gear session backend may report where its run is (``ProgressPort``: ``progress``) for the plan's
 status, and what it saved about a job (``evidence``) for a diagnosis.
+
+A cancelled job (a budget ran out, or the plan was stopped) whose backend kept what its completed work
+measured (``StoppedResultPort``: the Data Gear's best checkpoint so far) keeps that result on its
+CANCELLED step, so the stage outcome holds its values and checkpoint; a stage whose job was cancelled
+ends CANCELLED, not FAILED.
 """
 
 from collections.abc import Callable, Mapping
@@ -22,6 +27,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from khai.core.cv.container import ExecutionPort, JobState, JobStatus
+from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import KhaiError
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.cv.extract import StepReport
@@ -30,6 +36,10 @@ from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput
 from khai.harness.cv.schema import schema_issues
 from khai.harness.cv.targets import Gear
+
+#: A submit refused for the request itself: an invalid request, an id or a dataset the backend does not
+#: have. Sending it again cannot change the answer, so the step fails (its stage ends) instead.
+REFUSED_REQUEST = frozenset({ErrorCode.INVALID_ARGUMENTS, ErrorCode.UNKNOWN_ID, ErrorCode.DATASET})
 
 
 @runtime_checkable
@@ -43,6 +53,15 @@ class ProgressPort(Protocol):
     def evidence(self, job_id: str) -> Mapping[str, Any] | None:
         """What the session saved, for a diagnosis (state, error and details, model files, failed
         run steps), or None."""
+
+
+@runtime_checkable
+class StoppedResultPort(Protocol):
+    """A gear backend whose cancelled job may still have a result: what the work it completed before it
+    was stopped measured (``cv/gear_session.py``)."""
+
+    def stopped_result(self, job_id: str) -> Mapping[str, Any] | None:
+        """The cancelled job's result, or None when it has none."""
 
 
 @runtime_checkable
@@ -96,6 +115,8 @@ class StageRunner:
                 record = self._reconcile(record)
             if record.status is StepStatus.SUBMITTED:
                 record = self._poll(record, step)
+            if record.status is StepStatus.CANCELLED:
+                return StageStatus.CANCELLED
             if record.status is not StepStatus.SUCCEEDED:
                 return StageStatus.FAILED if record.status.terminal else StageStatus.RUNNING
             done[step.name] = _output(record)
@@ -154,12 +175,13 @@ class StageRunner:
         return changed
 
     def reports(self, stage: Stage) -> list[StepReport]:
-        """Every step of the stage, as the report extractor reads it."""
+        """Every step of the stage, as the report extractor reads it: with its output when it succeeded,
+        or was cancelled with a result (``StoppedResultPort``)."""
         return [
             StepReport(
                 step=step,
                 status=record.status.value,
-                output=_output(record) if record.status is StepStatus.SUCCEEDED else None,
+                output=_output(record) if record.result is not None else None,
                 error=record.error,
             )
             for record, step in self._pairs(stage)
@@ -176,9 +198,14 @@ class StageRunner:
         return self._send(record)
 
     def _send(self, record: StepRecord) -> StepRecord:
+        """Submit the step's Job: SUBMITTED, or still SUBMITTING with the error to send it again; FAILED when
+        the backend refused the request itself (``REFUSED_REQUEST``), which sending it again cannot change."""
         try:
             self._backend(record).submit(record.job_id, record.job)
         except KhaiError as error:
+            if error.code in REFUSED_REQUEST:
+                failed = replace(record, status=StepStatus.FAILED, error=error.message, error_code=error.code)
+                return self._save(failed)
             return self._save(replace(record, error=error.message))
         return self._save(replace(record, status=StepStatus.SUBMITTED, error=None))
 
@@ -195,7 +222,7 @@ class StageRunner:
         if not status.state.terminal:
             return self._save(record)
         if status.state is not JobState.SUCCEEDED:
-            return self._finish(record, status)
+            return self._finish(record, status, step)
         result = dict(self._backend(record).result(record.job_id))
         issues = schema_issues(step.result_schema, result)
         if issues:
@@ -224,17 +251,31 @@ class StageRunner:
         self._backend(record).cancel(record.job_id)
         return True
 
-    def _finish(self, record: StepRecord, status: JobStatus) -> StepRecord:
+    def _finish(self, record: StepRecord, status: JobStatus, step: Step) -> StepRecord:
+        """Save the step ended as its job did; a cancelled one with the result its backend kept."""
+        result = self._stopped_result(record, step) if status.state is JobState.CANCELLED else None
         return self._save(
             replace(
                 record,
                 status=_FINAL_STEP_STATUS[status.state],
+                result=result,
                 error=status.error,
                 error_code=status.error_code,
                 error_details=status.error_details,
                 gpu_seconds=max(record.gpu_seconds, status.gpu_seconds),
             )
         )
+
+    def _stopped_result(self, record: StepRecord, step: Step) -> Mapping[str, Any] | None:
+        """The result a ``StoppedResultPort`` backend kept for the cancelled job, when it is valid for the
+        step; else None."""
+        backend = self._backend(record)
+        if not isinstance(backend, StoppedResultPort):
+            return None
+        result = backend.stopped_result(record.job_id)
+        if result is None or schema_issues(step.result_schema, result):
+            return None
+        return dict(result)
 
     def _save(self, record: StepRecord) -> StepRecord:
         with self._store.transaction():

@@ -27,7 +27,7 @@ from khai.core.contracts.llm import (
     TokenUsage,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailureKind
+from khai.core.contracts.tools import ToolCall, ToolDefinition
 from khai.core.errors import ProviderError
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
@@ -647,9 +647,6 @@ class Supervisor:
     def __init__(self):
         self.runs = 0
 
-    def read_only(self, tool):
-        return tool == "status"
-
     async def supervise(self, session_id, plan_id, command, earlier_reports, context=None):
         from khai.harness.agents.plan_supervisor import SUPERVISE_TASK_NAME
         from khai.harness.agents.task_agent import AgentRun
@@ -709,9 +706,9 @@ def test_a_plan_supervisor_run_stopped_with_no_call_pending_is_closed_and_a_new_
 
 
 def test_a_plan_supervisor_run_stopped_with_only_a_read_only_call_pending_is_closed(tmp_path):
-    """A pending ``status`` call changed nothing whether it ran or not, so nothing is uncertain: the
-    run is closed as interrupted, the call gets a ``cancelled`` result, and a new run starts. On Dec 13
-    such a run kept a plan's command from being handled for good."""
+    """A pending ``status`` call changes nothing, so reconciling it runs it again: the run is closed as
+    interrupted with the call's result, and a new run starts. On Dec 13 such a run kept a plan's command
+    from being handled for good."""
 
     async def scenario():
         call = ToolCall(call_id="call-1", name="status", arguments={})
@@ -720,14 +717,14 @@ def test_a_plan_supervisor_run_stopped_with_only_a_read_only_call_pending_is_clo
             Message(role=Role.ASSISTANT, content="", tool_calls=(call,)),
         )
         store, service, stopped = await _with_stopped_run(tmp_path, messages)
-        supervisor = Supervisor()
+        supervisor = ReconcilingSupervisor({"status": "running"})
         run = await service.supervise_agent("session", supervisor, "plan-1", None, [])
         closed = await store.invocations.load(stopped.key)
         assert (supervisor.runs, run.report) == (1, "done")
         assert closed.is_terminal and closed.messages[:2] == messages
         assert closed.checkpoint.pending_calls == ()
         result = closed.messages[-1].tool_result
-        assert (result.call_id, result.failure.kind) == ("call-1", ToolFailureKind.CANCELLED)
+        assert (result.call_id, result.output) == ("call-1", {"status": "running"})
         assert closed.checkpoint.state["failure"]["code"] == "agent_interrupted"
 
     asyncio.run(scenario())
@@ -748,6 +745,71 @@ def test_a_plan_supervisor_run_stopped_with_a_call_pending_still_needs_reconcili
         with pytest.raises(ConflictError) as refused:
             await service.supervise_agent("session", supervisor, "plan-1", None, [])
         kept = await store.invocations.load(stopped.key)
-        assert (refused.value.code, supervisor.runs, kept.is_terminal) == ("agent_reconciliation_required", 0, False)
+        assert (refused.value.code, supervisor.runs) == ("agent_reconciliation_required", 0)
+        assert not kept.is_terminal
+
+    asyncio.run(scenario())
+
+
+class ReconcilingSupervisor(Supervisor):
+    """A plan supervisor that reconciles the calls a stopped run left pending with ``outcome`` (a
+    result per call, or None: it cannot)."""
+
+    def __init__(self, outcome):
+        super().__init__()
+        self.outcome = outcome
+        self.reconciled = []
+
+    async def reconcile(self, calls, context):
+        from khai.core.contracts.tools import ToolResult
+
+        self.reconciled.append((tuple(call.call_id for call in calls), context.owner, context.invocation_id))
+        if self.outcome is None:
+            return None
+        return tuple(ToolResult.succeeded(call.call_id, self.outcome) for call in calls)
+
+
+def _stopped_mid_call():
+    call = ToolCall(call_id="call-1", name="plan_propose", arguments={"idempotency_key": "k-1"})
+    return (
+        Message(role=Role.USER, content='{"plan_id": "plan-1"}'),
+        Message(role=Role.ASSISTANT, content="", tool_calls=(call,)),
+    )
+
+
+def test_a_plan_supervisor_run_stopped_mid_call_is_reconciled_closed_and_a_new_run_starts(tmp_path):
+    """The gateway stopped while a plan-supervisor write ran: the write is reconciled (its first
+    response, not a second effect), its result joins the stopped run's history, the run is closed as
+    interrupted and the plan gets a new supervisor run instead of waiting forever."""
+
+    async def scenario():
+        store, service, stopped = await _with_stopped_run(tmp_path, _stopped_mid_call())
+        supervisor = ReconcilingSupervisor({"revision": 2})
+        run = await service.supervise_agent("session", supervisor, "plan-1", None, [])
+        closed = await store.invocations.load(stopped.key)
+        assert supervisor.reconciled == [(("call-1",), "session", "stopped")]
+        assert (supervisor.runs, run.report) == (1, "done")
+        assert closed.is_terminal and closed.checkpoint.pending_calls == ()
+        assert closed.messages[: len(stopped.messages)] == stopped.messages
+        assert closed.messages[-1].role is Role.TOOL and closed.messages[-1].tool_call_id == "call-1"
+        assert closed.checkpoint.state["failure"]["code"] == "agent_interrupted"
+        await service.supervise_agent("session", supervisor, "plan-1", None, [])  # nothing left to reconcile
+        assert len(supervisor.reconciled) == 1 and supervisor.runs == 2
+
+    asyncio.run(scenario())
+
+
+def test_a_plan_supervisor_run_whose_call_cannot_be_reconciled_still_waits(tmp_path):
+    from khai.core.errors import ConflictError
+
+    async def scenario():
+        store, service, stopped = await _with_stopped_run(tmp_path, _stopped_mid_call())
+        supervisor = ReconcilingSupervisor(None)
+        with pytest.raises(ConflictError) as refused:
+            await service.supervise_agent("session", supervisor, "plan-1", None, [])
+        kept = await store.invocations.load(stopped.key)
+        assert (refused.value.code, supervisor.runs) == ("agent_reconciliation_required", 0)
+        assert not kept.is_terminal
+        assert (kept.messages, kept.checkpoint) == (stopped.messages, stopped.checkpoint)
 
     asyncio.run(scenario())

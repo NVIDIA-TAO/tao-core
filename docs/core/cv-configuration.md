@@ -184,7 +184,17 @@ schema = model_schema("siglip2-pas")
 
 `cv/defaults.py` owns the existing planner, runner, container and worker-service
 settings. Their values and public imports are preserved; they are not model
-experiment defaults and do not belong in `config/common/`.
+experiment defaults and do not belong in `config/common/`. Its `limits` include the
+largest budget a plan may be given: `max_gpu_hours` (GPU-hours, GPUs x hours; 10000) and
+`max_wall_clock_s` (the maximum runtime; 2592000 s, 30 days). A site overrides them like any
+other default; `check` refuses a `planner.budget` above them.
+
+A request's `budget` (`schema.common.RequestBudget`) holds `gpu_hours` and `wall_clock_s`, each
+positive. `max_model_operations`, which it once accepted although nothing counted model
+operations, is refused with what bounds a plan instead; a plan or gear request an earlier
+release stored with it still loads (`schema.common.Budget` ignores it). A request's `gpu_count` (1 to 64) is
+how many GPUs of one worker its plan gets; with `gpu_devices` it must be their number. The gear
+requests (`data-gear-request.v1`, `model-gear-request.v1`) carry it as an optional field.
 
 ## Compatibility and delivery
 

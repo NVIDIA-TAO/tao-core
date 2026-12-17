@@ -23,7 +23,12 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration, has_gpu_devices, has_gpu_type
+from khai.core.contracts.worker_channels import (
+    WorkerRegistration,
+    has_gpu_count,
+    has_gpu_devices,
+    has_gpu_type,
+)
 from khai.core.errors import ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.backends._base import TransportComputePlugin
@@ -400,11 +405,12 @@ class WorkerComputes:
             return compute
 
     def with_gpu_type(
-        self, gpu_type: str | None, gpu_devices: Sequence[int] | None = None
+        self, gpu_type: str | None, gpu_devices: Sequence[int] | None = None, *, gpu_count: int | None = None
     ) -> WorkerRegistration | None:
         """The first worker, in registration order, with a GPU of ``gpu_type`` (``has_gpu_type``; any
         worker when None) and, with ``gpu_devices``, a GPU at each of those host indexes, each of the type
-        (``has_gpu_devices``), waited for up to ``timings.worker_wait_seconds``; None when none is connected
+        (``has_gpu_devices``), and with ``gpu_count`` at least that many GPUs of the type
+        (``has_gpu_count``), waited for up to ``timings.worker_wait_seconds``; None when none is connected
         by then. Blocks: call it from a driver thread, never the event loop."""
         deadline = time.monotonic() + self.timings.worker_wait_seconds
         while True:
@@ -414,6 +420,7 @@ class WorkerComputes:
                     for worker in self.workers()
                     if (gpu_type is None or has_gpu_type(worker, gpu_type))
                     and (not gpu_devices or has_gpu_devices(worker, gpu_devices, gpu_type))
+                    and (not gpu_count or has_gpu_count(worker, gpu_count, gpu_type))
                 ),
                 None,
             )

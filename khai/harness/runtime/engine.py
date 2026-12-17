@@ -34,7 +34,7 @@ from khai.core.contracts.requests import UserRequest
 from khai.core.contracts.runtime import Publication, RuntimeCommit, RuntimeReceipt
 from khai.core.contracts.scope import ExchangeKey, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage, SessionState
-from khai.core.contracts.tools import ToolFailure, ToolFailureKind, ToolResult
+from khai.core.contracts.tools import ToolResult
 from khai.core.errors import (
     ConflictError,
     ErrorCategory,
@@ -298,11 +298,13 @@ class ChatService:
 
         Called on the chat event loop. Per-checkpoint commits take the session lock;
         model/tool execution does not hold it. An unfinished prior invocation for
-        this plan is never automatically retried after interruption: one that left no
-        tool call pending (every effect it caused has its result recorded), or only calls to
-        read-only tools (``agent.read_only``: nothing they did can be uncertain), is closed as
+        this plan is never automatically retried after interruption: it is closed as
         interrupted (``_closed_interrupted``) and this run starts afresh from the plan's
-        state; one with any other call pending needs reconciliation (``agent_reconciliation_required``).
+        state. Before that, the tool calls it left pending (its gateway stopped while they
+        ran) are reconciled by ``agent.reconcile`` (each khai-cv write runs again with its own
+        idempotency key, so one that happened returns its first response and is not repeated),
+        and their results join its history. When the agent cannot reconcile one, the run is left
+        as it is and this one is refused (``agent_reconciliation_required``).
         """
         identity = (session_id, plan_id)
         if identity in self._supervising:
@@ -322,13 +324,13 @@ class ChatService:
                         and _report_plan_id(state) == plan_id
                         and not state.is_terminal
                     ):
-                        pending = state.checkpoint.pending_calls
-                        if not all(agent.read_only(call.name) for call in pending):
+                        results = await self._reconciled(agent, session_id, session, state)
+                        if results is None:
                             raise ConflictError(
                                 "agent_reconciliation_required",
                                 "The interrupted plan agent needs reconciliation before another attempt",
                             )
-                        await self._commit(self._closed_interrupted(session, state))
+                        await self._commit(self._closed_interrupted(session, state, results))
                         log_event(
                             _LOGGER,
                             "agent.interrupted_closed",
@@ -336,7 +338,7 @@ class ChatService:
                             plan_id=plan_id,
                             invocation_id=state.key.invocation_id,
                             phase=state.checkpoint.phase.value,
-                            pending_calls=[call.name for call in pending],
+                            reconciled_calls=len(results),
                         )
                         session = await self._sessions.restore(session_id)
                 origin = await self._plan_origin(session, plan_id)
@@ -363,31 +365,41 @@ class ChatService:
             if current_task is not None:
                 self._supervisor_tasks.discard(current_task)
 
-    def _closed_interrupted(self, session: SessionState, state: InvocationState) -> RuntimeCommit:
-        """``state``, an invocation interrupted with no tool call pending or only read-only ones,
-        ended with an ``agent_interrupted`` error as its outcome: its history is kept, each pending
-        call gets a ``cancelled`` result saying it did not finish, and nothing it did is repeated."""
+    @staticmethod
+    async def _reconciled(
+        agent: PlanAgent, session_id: str, session: SessionState, state: InvocationState
+    ) -> tuple[ToolResult, ...] | None:
+        """The results of the tool calls the interrupted invocation ``state`` left pending, from
+        ``agent.reconcile`` (none when it left none); None when the agent cannot reconcile them."""
+        calls = state.checkpoint.pending_calls
+        if not calls:
+            return ()
+        reconcile = getattr(agent, "reconcile", None)
+        if reconcile is None:
+            return None
+        context = ToolContext(
+            owner=session_id,
+            session=session.key,
+            invocation_id=state.key.invocation_id,
+            parent_invocation_id=None if state.parent is None else state.parent.invocation_id,
+        )
+        return await reconcile(calls, context)
+
+    def _closed_interrupted(
+        self, session: SessionState, state: InvocationState, results: Sequence[ToolResult] = ()
+    ) -> RuntimeCommit:
+        """``state``, an interrupted invocation, ended with an ``agent_interrupted`` error as its
+        outcome: its history is kept, followed by ``results``, the reconciled results of the calls it
+        left pending; nothing it did is repeated."""
         outcome = ExchangeKey(session=state.key.session, exchange_id=f"{state.key.invocation_id}:outcome")
         error = ErrorInfo(
             code="agent_interrupted",
             message="The run stopped (its gateway stopped) before it finished; a new run took over",
             category=ErrorCategory.CANCELLED,
         )
-        unfinished = tuple(
-            Message.from_tool_result(
-                ToolResult.failed(
-                    call.call_id,
-                    ToolFailure(
-                        kind=ToolFailureKind.CANCELLED,
-                        message="The run stopped before this read-only call returned; it changed nothing",
-                    ),
-                )
-            )
-            for call in state.checkpoint.pending_calls
-        )
         closed = replace(
             state,
-            messages=(*state.messages, *unfinished),
+            messages=(*state.messages, *(Message.from_tool_result(result) for result in results)),
             checkpoint=replace(
                 state.checkpoint,
                 phase=AgentPhase.COMPLETED,

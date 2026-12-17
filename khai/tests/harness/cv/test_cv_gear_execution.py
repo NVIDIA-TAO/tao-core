@@ -13,9 +13,10 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from harness_support import dataset_folder
 
 from khai.core.cv.container import JobState
-from khai.core.errors import ProviderError, ValidationError
+from khai.core.errors import NotFoundError, ProviderError, ValidationError
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, run_action_async
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSessions, GearSite, SessionState, _preparation_phase
@@ -316,6 +317,28 @@ def test_a_failed_release_is_logged_and_the_session_keeps_its_outcome(tmp_path, 
     assert "could not release the execution resources of plan plan-a" in caplog.text
 
 
+def test_only_a_cancelled_session_that_kept_what_it_completed_has_a_stopped_result(tmp_path):
+    """QAA-165: a cancelled session's ``stopped`` record (by default, cancelled with its run's reason; the
+    Data Gear adds the result of what its run completed) is what the run bridge reads back through
+    ``stopped_result``; ``result`` stays a succeeded session's only."""
+    sessions = EndingGear(GearSite(CvContext(None), tmp_path, FakeCompute()))
+    run = {"id": "run-a", "status": "cancelled", "reason": "budget_exhausted"}
+    stopped = sessions.stopped({"job": {"plan_id": "plan-a"}}, None, run)
+    assert (stopped["state"], stopped["error"]) == (SessionState.CANCELLED, "budget_exhausted")
+    best = {"status": "cancelled", "metrics": {"miou": 0.5}, "checkpoint": "file:///start.pt"}
+    records = {
+        "kept": {**stopped, "result": best},
+        "plain": stopped,
+        "succeeded": {**stopped, "state": SessionState.SUCCEEDED, "result": best},
+    }
+    for job_id, record in records.items():
+        sessions._save(job_id, record)
+
+    assert [sessions.stopped_result(job_id) for job_id in (*records, "unknown")] == [best, None, None, None]
+    with pytest.raises(NotFoundError):
+        sessions.result("kept")
+
+
 class UnsharedSite:
     """A gear site whose worker passes its preflight check (``preflight``: ``checked``) but shares none
     of its folders: ``open`` refuses."""
@@ -406,6 +429,38 @@ def test_a_failed_preflight_check_fails_the_session_with_its_code_and_opens_no_c
     )
     assert (site.checked, site.opened) == ([("plan-a", "r3")], [])
     assert site.released == [("plan-a", SessionState.FAILED)]
+
+
+def test_a_dataset_folder_that_is_not_there_fails_the_session_before_anything_runs(tmp_path):
+    """No worker check, container, VLM check or download for a dataset folder that is not there: the
+    session fails resumable, naming the role, the folder and the cause; resumed once the folder is there,
+    it goes on to the worker check. A missing ``if_present`` role is not a failure."""
+    site = UnsharedSite(tmp_path)
+    sessions = OpeningGear(site)
+    pool = tmp_path / "missingpool"
+    data = {
+        "proxy": {"uri": dataset_folder(tmp_path, "proxy")},
+        "mining_pool": {"uri": str(pool)},
+        "benchmark": {"uri": str(tmp_path / "benchmark"), "if_present": True},
+    }
+    request = {"plan_id": "plan-a", "revision": 3, "data": data}
+    sessions.submit("plan-a.3.data", request)
+
+    status = wait_ended(sessions, "plan-a.3.data")
+
+    assert (status.state, status.error_code) == (JobState.FAILED, "worker_preflight_failed")
+    assert status.error == (
+        "Plan plan-a's data failed the preflight check, so its gear cannot run (1 dataset folder):\n"
+        f"- The mining_pool dataset folder {pool} does not exist on the gateway's machine. Give the folder"
+        " that holds the mining_pool annotations.jsonl and images/\n"
+        "Nothing ran. Put the dataset there and resume the plan, or ask for a new plan with the right folder."
+    )
+    assert (site.checked, site.opened) == ([], [])
+
+    dataset_folder(tmp_path, "missingpool")
+    sessions.submit("plan-a.3.data", request)  # its plan resumed
+    assert wait_ended(sessions, "plan-a.3.data").error_code == "worker_files_unshared"
+    assert site.checked == site.opened == [("plan-a", "r3")]
 
 
 def test_the_preflight_check_runs_each_time_the_session_starts_or_resumes(tmp_path):
@@ -501,6 +556,42 @@ def test_a_session_cancelled_before_its_driver_ran_opens_no_container(tmp_path):
     assert (site.opened, site.released) == ([], [("plan-a", SessionState.CANCELLED)])
 
 
+SESSION = {"job": {"plan_id": "plan-a"}, "run_id": "run-a"}
+
+
+class RunningGear(GearSessions):
+    """A gear whose run finished its first step and runs its second again (its first Job was lost
+    with its worker), the third still to run."""
+
+    part = "Running Gear"
+    request_schema = {"type": "object"}
+
+    def _run_of(self, record):
+        graph = [{"id": name, "component": "train"} for name in ("prepare", "i1_train", "i1_mine")]
+        steps = {
+            "prepare": {"status": "completed", "attempt": 0},
+            "i1_train": {"status": "running", "attempt": 1},
+            "i1_mine": {"status": "pending", "attempt": 0},
+        }
+        return {"id": "run-a", "status": "running", "graph": {"steps": graph}, "steps": steps}
+
+
+def test_a_running_session_shows_each_step_with_its_status_and_attempt(tmp_path):
+    """A status view shows that a step finished while the next one runs, and that the running one
+    runs again (its attempt), not only how many steps are done."""
+    sessions = RunningGear(UnsharedSite(tmp_path))
+    sessions._save("plan-a.1.data", {**SESSION, "spec": {}, "state": SessionState.RUNNING})
+
+    progress = sessions.progress("plan-a.1.data")
+
+    assert progress["steps"] == [
+        {"step": "prepare", "status": "completed", "attempt": 1},
+        {"step": "i1_train", "status": "running", "attempt": 2},
+        {"step": "i1_mine", "status": "pending", "attempt": 1},
+    ]
+    assert (progress["steps_done"], progress["running"], progress["next"]) == (1, ["i1_train"], "i1_mine")
+
+
 class DrivenGear(GearSessions):
     """A gear whose driver records each run of the session (``drives``) and leaves it as it was."""
 
@@ -589,9 +680,14 @@ def test_a_step_its_worker_stopped_on_an_accounting_failure_runs_again_only_once
 
 def test_a_step_killed_before_job_killed_existed_runs_again_once_its_plan_was_resumed():
     """Recorded as ``op_failed`` with exit code 137, it is a killed Job's step all the same."""
-    message = "Job j failed: operation_failed: Container operation returned a nonzero exit code (exit code 137)"
-    killed = {"status": "failed", "attempt": 0, "error_detail": {"error_code": "op_failed", "message": message}}
-    other = {"status": "failed", "attempt": 0, "error_detail": {"error_code": "op_failed", "message": "exit code 1"}}
+    message = (
+        "Job j failed: operation_failed: Container operation returned a nonzero exit code (exit code 137)"
+    )
+    killed = {
+        "status": "failed", "attempt": 0, "error_detail": {"error_code": "op_failed", "message": message}
+    }
+    exited = {"error_code": "op_failed", "message": "exit code 1"}
+    other = {"status": "failed", "attempt": 0, "error_detail": exited}
     steps = {"i4_train": killed, "i4_evaluate": other}
     assert recovered(steps, retry_code="job_killed") == (True, [("retry", "i4_train")])
 
@@ -625,7 +721,8 @@ def test_a_session_takes_new_runtime_settings_for_its_steps_still_to_run_and_rec
         "dataset": {"train": {"batch_size": 32, "num_workers": 4}},
         "inference": {"num_workers": 8},
     }
-    assert [change["config"] for change in record["runtime_changes"]] == [{"dataset": {"train": {"num_workers": 4}}}]
+    changes = [change["config"] for change in record["runtime_changes"]]
+    assert changes == [{"dataset": {"train": {"num_workers": 4}}}]
     assert record["state"] == SessionState.FAILED  # resuming it is the plan's resume
 
 
@@ -750,3 +847,73 @@ def test_production_plans_run_the_plan_supervisors_segments(tmp_path):
     config = SessionConfig.load(write_config(tmp_path, {"execution": COMPUTE}))
     with service_session(config, DEFAULT_OWNER, compute=FakeCompute()) as service:
         assert isinstance(service._ports.segments, SegmentSessions)
+
+
+# --- the final benchmark's session (``cv/benchmark.py``)
+
+DATA_GEAR_JOB = "plan-a.1.data.data_gear"
+SNAPSHOT = {"uri": "file:///cache/benchmark", "sha256": "1" * 64, "schema": "khai.dataset.v1"}
+START = {"uri": "file:///cache/start.pth", "sha256": "2" * 64, "schema": "model-checkpoint"}
+SCORING = {
+    "schema_version": 1,
+    "request": {
+        "teacher": "teacher-a",
+        "metric": "miou",
+        "checkpoint": "file:///cache/trained.pth",
+        "candidate": {"attempt": 1, "stage": "data"},
+        "budget": {"gpu_hours": 0.5},
+    },
+    "plan_id": "plan-a",
+    "revision": 3,
+    "data_gear": DATA_GEAR_JOB,
+}
+
+
+def benchmark_sessions(site, spec):
+    """Benchmark sessions over a Data Gear session that staged ``spec`` (None: staged nothing)."""
+    from khai.harness.cv.benchmark import BenchmarkSessions
+
+    data_gear = OpeningGear(site)
+    job = {"plan_id": "plan-a", "revision": 1, "binding": "teacher-a", "config": {"weights": "/models/a"}}
+    data_gear._save(DATA_GEAR_JOB, {"job": job, "state": SessionState.SUCCEEDED, "spec": spec})
+    return BenchmarkSessions(site, data_gear)
+
+
+def test_a_benchmark_session_scores_the_snapshot_its_data_gear_held_out_on_its_own_allowance(tmp_path):
+    staged = {"datasets": {"benchmark": SNAPSHOT}, "checkpoint": START}
+    sessions = benchmark_sessions(GearSite(CvContext(None), tmp_path), staged)
+    sessions._drive = lambda job_id: None
+
+    sessions.submit("plan-a.1.benchmark.final_benchmark", SCORING)
+
+    job = sessions._load("plan-a.1.benchmark.final_benchmark")["job"]
+    assert (job["benchmark"], job["baseline"], job["winner"]) == (SNAPSHOT, START, "file:///cache/trained.pth")
+    assert (job["binding"], job["config"], job["metric"]) == ("teacher-a", {"weights": "/models/a"}, "miou")
+    # its own allowance and Project, not the plan's ``r3`` group a budget stop may have used up
+    assert (job["execution_budget_seconds"], job["execution_budget_group"]) == (1800.0, "r3-final_benchmark")
+
+
+@pytest.mark.parametrize(
+    ("spec", "code"),
+    [(None, "unknown_id"), ({"datasets": {"proxy": SNAPSHOT}, "checkpoint": START}, "dataset")],
+)
+def test_a_benchmark_session_whose_data_gear_staged_no_benchmark_is_refused(tmp_path, spec, code):
+    from khai.core.errors import KhaiError
+
+    sessions = benchmark_sessions(GearSite(CvContext(None), tmp_path), spec)
+
+    with pytest.raises(KhaiError) as refused:
+        sessions.submit("plan-a.1.benchmark.final_benchmark", SCORING)
+    assert refused.value.code == code
+    assert sessions.record("plan-a.1.benchmark.final_benchmark") is None
+
+
+def test_a_benchmark_session_checks_and_opens_the_final_benchmark_project(tmp_path):
+    site = UnsharedSite(tmp_path)
+    sessions = benchmark_sessions(site, {"datasets": {"benchmark": SNAPSHOT}, "checkpoint": START})
+    sessions._budget_site = lambda job: site  # the stand-in site takes no allowance
+
+    sessions.submit("plan-a.1.benchmark.final_benchmark", SCORING)
+    wait_ended(sessions, "plan-a.1.benchmark.final_benchmark")
+
+    assert site.checked == site.opened == [("plan-a", "r3-final_benchmark")]

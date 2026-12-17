@@ -19,6 +19,11 @@ is resumed (``submit`` again).
 ``status`` reads the session record; a session no driver of this process advances is resumed by a new
 one (the run is saved, so it continues where it stopped). ``result`` is the gear's result document
 (``finished``).
+A plan whose GPU-hour budget counts its GPUs (the job's ``budget_counts_gpus``) is charged its Jobs'
+wall time times the GPUs its containers get (``BUDGET_GPUS``: the plan's ``gpu_count``, its
+``gpu_devices``' count, else every GPU of the worker the session runs on), and the worker's allowance
+is its GPU-hours over those GPUs, in wall seconds. A session saved before has neither: its wall time is
+charged as it was.
 A driver error fails the session with its message (an unexpected one is also logged), so the stage
 never waits on a dead driver. ``cancel`` during staging cancels the staging Job that runs
 (``SessionCancel``); during the run, the run stops at its next safe point. An ended session releases
@@ -59,7 +64,13 @@ from khai.core.contracts.jobs import (
     TransferDirection,
 )
 from khai.core.contracts.jobs import JobState as ComputeState
-from khai.core.contracts.worker_channels import WorkerRegistration, gpu_types, machine_identity, same_machine
+from khai.core.contracts.worker_channels import (
+    WorkerRegistration,
+    gpu_indexes,
+    gpu_types,
+    machine_identity,
+    same_machine,
+)
 from khai.core.contracts.workers import MOUNT_CHECK_FILE, READINESS_GPU, READINESS_IMAGE
 from khai.core.cv.container import (
     ENTRYPOINT,
@@ -103,6 +114,7 @@ from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
 from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.gear_models import prepare_models
+from khai.harness.cv.planner.feasibility import dataset_folder_issues
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.runner.compose import default_registry, register_model
 from khai.harness.cv.runner.engine import RecoveryRequired, Runner, RunnerOptions
@@ -216,10 +228,17 @@ JOB_KILLED = ErrorCode.JOB_KILLED.value
 # plan is resumed (by the plan scheduler, by itself).
 WORKER_STOPPED = ErrorCode.WORKER_ACCOUNTING_UNAVAILABLE.value
 ACCOUNTING_STOP = "accounting_unavailable"  # the worker's stop reason for the Projects it stopped so
+# The worker's stop reason for a Project that used the session's GPU-hour allowance
+# (``execution_budget_seconds``): its Jobs are cancelled by the budget (``StopCause.BUDGET_EXHAUSTED``),
+# not killed by their host, though they exit with 137 too.
+BUDGET_STOP = "budget_exhausted"
 # a failed session with one of these resumes
 RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED, WORKER_STOPPED)
 # The session job's field for the worker it runs on, when the site's compute drives several (``routes``)
 WORKER = "worker_id"
+# The session job's fields for the GPUs its GPU-hour budget counts (a plan whose budget counts GPUs:
+# ``budget_counts_gpus``), and for ``gpu_devices`` chosen on its worker from the plan's ``gpu_count``
+BUDGET_GPUS, DEVICES_FROM_COUNT = "budget_gpus", "gpu_devices_from_count"
 # a resumed session runs its step failed with one again
 RETRIED_ON_RESUME = (RATE_LIMITED, JOB_KILLED, WORKER_STOPPED)
 RETRY_ON_RESUME = "retry_on_resume"  # the record's flag: the error code of the step _recover retries once
@@ -745,16 +764,24 @@ class GearSite:
             self._deliver(project, self._store_files(paths))
 
     def choose_worker(
-        self, plan_id: str, project_id: str, gpu_type: str | None, gpu_devices: Sequence[int] | None = None
+        self,
+        plan_id: str,
+        project_id: str,
+        gpu_type: str | None,
+        gpu_devices: Sequence[int] | None = None,
+        gpu_count: int | None = None,
     ) -> WorkerRegistration:
         """The worker a gear session of plan ``plan_id`` runs on, when the compute drives several
         (``routes``): the first, in the order they registered, with a GPU of ``gpu_type`` (the plan's;
         any worker when None) and, with ``gpu_devices`` (the plan's), one of the type at each of those
-        indexes, waited for up to the compute's worker wait. ``worker_preflight_failed`` when none is
-        registered by then, so the plan resumes like one any other check failed: its message names the
-        GPU type and the GPUs of the workers that are registered."""
+        indexes, or with ``gpu_count`` at least that many of the type, waited for up to the compute's
+        worker wait. ``worker_preflight_failed`` when none is registered by then, so the plan resumes
+        like one any other check failed: its message names the GPU type and the GPUs of the workers that
+        are registered."""
         if gpu_devices:
             worker = self.compute.with_gpu_type(gpu_type, gpu_devices)
+        elif gpu_count:
+            worker = self.compute.with_gpu_type(gpu_type, gpu_count=gpu_count)
         else:
             worker = self.compute.with_gpu_type(gpu_type)
         if worker is not None:
@@ -763,6 +790,8 @@ class GearSite:
         wanted = f"{gpu_type} GPUs" if gpu_type else "GPUs"
         if gpu_devices:
             wanted += " at indexes " + ", ".join(str(index) for index in gpu_devices)
+        elif gpu_count:
+            wanted = f"{gpu_count} {wanted}"
         have = "; ".join(
             f"{item.worker_id}: {', '.join(gpu_types(item)) or 'no GPU listed'}" for item in registered
         )
@@ -777,6 +806,7 @@ class GearSite:
                 "worker": "worker_gpu_unavailable",
                 "gpu_type": gpu_type,
                 **({"gpu_devices": list(gpu_devices)} if gpu_devices else {}),
+                **({"gpu_count": gpu_count} if gpu_count and not gpu_devices else {}),
                 "available": {item.worker_id: list(gpu_types(item)) for item in registered},
             },
         )
@@ -1281,6 +1311,12 @@ class GearSite:
                 " (most often a disk stall); the worker restarts and the plan resumes by itself"
             )
             return JobStatus(JobState.FAILED, reason, self._gpu_seconds(request), WORKER_STOPPED)
+        if stopped == BUDGET_STOP and snapshot_.state in (ComputeState.FAILED, ComputeState.CANCELLED):
+            # the worker stopped the Project once it used the session's GPU-hour allowance (exit code 137
+            # from that stop): the run stops on its budget and keeps what it completed
+            reason = f"{BUDGET_STOP}: the worker stopped it when the plan's GPU-hour allowance was used"
+            budget = StopCause.BUDGET_EXHAUSTED.value
+            return JobStatus(JobState.CANCELLED, reason, self._gpu_seconds(request), budget)
         if snapshot_.state is ComputeState.FAILED and snapshot_.exit_code == Exit.CANCELLED:
             state = JobState.CANCELLED  # khai-op's cancelled exit
         else:
@@ -1589,6 +1625,36 @@ class GearSite:
         return float((result.get("usage") or {}).get("gpu_seconds") or 0.0)
 
 
+def _allowance(job: Mapping[str, Any], gpus: int | None) -> dict[str, Any]:
+    """The job's allowance fields for its GPU-hours counted over ``gpus`` GPUs: ``BUDGET_GPUS`` and the
+    worker's ``execution_budget_seconds`` (wall seconds: GPU-hours x 3600 / GPUs); the GPU-hours as
+    wall seconds for a plan whose budget counts no GPUs; nothing while its GPUs are not known yet."""
+    hours = job["budget"]["gpu_hours"]
+    if not job.get("budget_counts_gpus"):
+        return {"execution_budget_seconds": hours * 3600}
+    if gpus is None:
+        return {}
+    return {BUDGET_GPUS: gpus, "execution_budget_seconds": hours * 3600 / gpus}
+
+
+def _on_worker_gpus(
+    job: Mapping[str, Any], worker: WorkerRegistration, named: Sequence[int] | None
+) -> dict[str, Any]:
+    """``job`` on ``worker``: a plan that asks for ``gpu_count`` GPUs without naming them (``named``)
+    gets the first that many of its type there (``gpu_devices``, ``DEVICES_FROM_COUNT``), and a plan
+    whose GPU-hour budget counts GPUs its allowance over the GPUs it gets there: those, else every GPU
+    of the worker (``_allowance``)."""
+    job = dict(job)
+    count = job.get("gpu_count")
+    if count and not named:
+        job["gpu_devices"] = list(gpu_indexes(worker, job.get("gpu_type"))[:count])
+        job[DEVICES_FROM_COUNT] = True
+    if (job.get("budget") or {}).get("gpu_hours") and job.get("budget_counts_gpus"):
+        gpus = len(job["gpu_devices"]) if job.get("gpu_devices") else max(1, len(worker.gpus))
+        job.update(_allowance(job, gpus))
+    return job
+
+
 def routes(compute: Any) -> bool:
     """Whether ``compute`` drives several workers (the gateway's ``WorkerComputes``: ``ROUTES_WORKERS``),
     so each gear session runs on one it chooses (``GearSessions._bound``) instead of the compute's one."""
@@ -1606,7 +1672,8 @@ def _worker_of(record: Mapping[str, Any], checked: bool = False) -> str | None:
 def _resumable(record: Mapping[str, Any]) -> bool:
     """Whether a failed session resumes when its plan is resumed: it failed with one of
     ``RESUMABLE_CODES``, or its Job was killed (``killed_job``, also as recorded before ``job_killed``)."""
-    return record.get("error_code") in RESUMABLE_CODES or killed_job(record.get("error_code"), record.get("error"))
+    code = record.get("error_code")
+    return code in RESUMABLE_CODES or killed_job(code, record.get("error"))
 
 
 def _failed_with(detail: Mapping[str, Any], code: str) -> bool:
@@ -1814,11 +1881,14 @@ class GearSessions:
     for a session its worker's failed preflight check or a rate-limited gap analysis ended: that
     session resumes (``_resume``; the stage runner submits it again only when its plan was resumed).
     A gear gives its request schema
-    (``request_schema``), its run spec (``spec``) and its result (``finished``).
+    (``request_schema``), its run spec (``spec``) and its result (``finished``); its Jobs run in its
+    ``stage``'s plan Project (``r<revision>``, or ``r<revision>-final_benchmark`` for the benchmark
+    scoring, which alone mounts the sealed data) on that Project's own allowance.
     """
 
     part: str
     request_schema: Mapping[str, Any]
+    stage: Stage = Stage.RUN
 
     def __init__(self, site: GearSite) -> None:
         self._site = site
@@ -1835,6 +1905,11 @@ class GearSessions:
         checks none (the Data Gear names its gap analysis' VLM)."""
         return None
 
+    def staged_data(self, job: Mapping[str, Any]) -> Mapping[str, Any]:
+        """The job's datasets the session stages, by role: all of its ``data`` unless a gear reads
+        fewer (the Data Gear: its workflow's roles and the held-out ones)."""
+        return job.get("data") or {}
+
     def submit(self, job_id: str, job: Mapping[str, Any]) -> None:
         record = self._load(job_id)
         if record is not None:
@@ -1847,14 +1922,28 @@ class GearSessions:
         request = self.job(job)
         hours = (request.get("budget") or {}).get("gpu_hours")
         if hours is not None:
-            request["execution_budget_seconds"] = hours * 3600
-            request["execution_budget_group"] = execution_project_id(request["revision"], Stage.RUN)
+            request["execution_budget_group"] = execution_project_id(request["revision"], self.stage)
+            request.update(_allowance(request, self._submitted_gpus(request)))
         self._save(job_id, {"job": request, "state": SessionState.SUBMITTED})
         self._drive(job_id)
 
     def known(self, job_id: str) -> bool:
         """Whether ``job_id`` has a session (``submit`` started it)."""
         return self._load(job_id) is not None
+
+    def _submitted_gpus(self, job: Mapping[str, Any]) -> int | None:
+        """The GPUs the session's GPU-hour budget counts, as far as they are known when it is submitted:
+        None for a plan whose budget counts none (``budget_counts_gpus`` false: its wall time is charged)
+        and for one on every GPU of a worker it has yet to choose (``routes``: ``_bound`` counts them);
+        the plan's ``gpu_count``, else its ``gpu_devices``' count, else the site's ``gpus`` (1 when not
+        configured) on a compute that drives one worker."""
+        if not job.get("budget_counts_gpus"):
+            return None
+        if job.get("gpu_count") or job.get("gpu_devices"):
+            return job.get("gpu_count") or len(job["gpu_devices"])
+        if routes(self._site.compute):
+            return None
+        return self._site.gpus or 1
 
     def change_runtime_config(self, job_id: str, config: Mapping[str, Any]) -> None:
         """Merge ``config`` (settings that change only how the work runs: the model's
@@ -1879,7 +1968,8 @@ class GearSessions:
         state = SessionState.RUNNING if record.get("spec") is not None else SessionState.SUBMITTED
         dropped = ("error", "error_code", "error_details")
         kept = {key: value for key, value in record.items() if key not in dropped}
-        code = JOB_KILLED if killed_job(record.get("error_code"), record.get("error")) else record.get("error_code")
+        code = record.get("error_code")
+        code = JOB_KILLED if killed_job(code, record.get("error")) else code
         if code in RETRIED_ON_RESUME:
             kept[RETRY_ON_RESUME] = code
         self._save(job_id, {**kept, "state": state})
@@ -1917,23 +2007,28 @@ class GearSessions:
     def _budget_site(self, job: Mapping[str, Any]) -> GearSite:
         """The site for the session's ``job``: on the worker it runs on (``WORKER``) when the compute
         drives several (``routes``), its containers given only the plan's GPUs when it names them
-        (``gpu_devices``), with the immutable allowance saved before the session starts any external
-        work. The allowance counts wall time whatever the GPUs: a plan on 2 GPUs spends its GPU hours
-        as one on every GPU does."""
+        (``gpu_devices``, also those chosen from its ``gpu_count``) and its Jobs ``gpu_count`` GPUs on a
+        compute that drives one worker, with the immutable allowance saved before the session starts
+        any external work. The allowance is wall time: the GPU-hours over the GPUs they count
+        (``BUDGET_GPUS``), or the GPU-hours themselves for a session whose budget counts none. A
+        session saved before shared worker budgets (no ``execution_budget_group``), or one whose
+        allowance waits for its worker, submits no Job (``legacy_budget``)."""
         site = self._site
         if job.get(WORKER) is not None and routes(site.compute):
             site = replace(site, compute=site.compute.for_worker(job[WORKER]))
         if job.get("gpu_devices"):
             devices = tuple(job["gpu_devices"])
             site = replace(site, gpu_devices=devices, gpus=len(devices))
+        elif job.get("gpu_count"):
+            site = replace(site, gpus=job["gpu_count"])
         if not (job.get("budget") or {}).get("gpu_hours"):
             return site
+        seconds = job.get("execution_budget_seconds")
         return replace(
             site,
-            execution_budget_seconds=job.get("execution_budget_seconds"),
-            execution_budget_group=job.get("execution_budget_group"),
-            legacy_budget=bool((job.get("budget") or {}).get("gpu_hours"))
-            and "execution_budget_seconds" not in job,
+            execution_budget_seconds=seconds,
+            execution_budget_group=job.get("execution_budget_group") if seconds is not None else None,
+            legacy_budget="execution_budget_group" not in job or seconds is None,
         )
 
     def _settled(self, record: Mapping[str, Any]) -> bool:
@@ -1946,14 +2041,15 @@ class GearSessions:
         try:
             return self._on_worker(record).compute.call(
                 lambda controller: controller.execution_settled(
-                    job["plan_id"], execution_project_id(job["revision"], Stage.RUN)
+                    job["plan_id"], execution_project_id(job["revision"], self.stage)
                 )
             )
         except KhaiError:
             return False
 
     def _usage(self, record: Mapping[str, Any]) -> float:
-        """Worker duration across every image/generation, including active and failed Jobs."""
+        """Worker duration across every image/generation, including active and failed Jobs, times the
+        GPUs the session's budget counts (``BUDGET_GPUS``; 1 for a session whose budget counts none)."""
         saved = float(record.get("gpu_seconds", 0.0))
         job = record["job"]
         if (
@@ -1964,7 +2060,7 @@ class GearSessions:
             return saved
         if routes(self._site.compute) and _worker_of(record) is None:
             return saved  # it chose no worker: nothing ran
-        project = execution_project_id(job["revision"], Stage.RUN)
+        project = execution_project_id(job["revision"], self.stage)
         try:
             measured = self._on_worker(record).compute.call(
                 lambda controller: controller.execution_usage(job["plan_id"], project)
@@ -1972,12 +2068,14 @@ class GearSessions:
         except KhaiError:
             # Preserve known usage while disconnected; the worker still owns the bound.
             return saved
-        return max(saved, measured)
+        return max(saved, measured * job.get(BUDGET_GPUS, 1))
 
     def progress(self, job_id: str) -> dict[str, Any] | None:
         """Where the session's run is, for a status view: ``state``; before the run exists, its
         ``phase`` (staging the data, checking the run's inputs); once it exists, its ``run`` status,
-        ``steps_done`` of ``steps_total``, the DEFT iteration being run (``round``; 0: the
+        ``steps_done`` of ``steps_total``, every step of the run in order with its status and
+        attempt (``steps``: ``{step, status, attempt}``, the attempt from 1: a step run again after a
+        failure or a lost Job has a higher one), the DEFT iteration being run (``round``; 0: the
         baseline), the ``running`` steps, the ``next`` step, the ``loop_ends_at`` time (the
         teacher's loop time) and each finished evaluation's ``metrics`` by step with its iteration
         (``evaluations``, in order). None for an unknown session.
@@ -2004,6 +2102,14 @@ class GearSessions:
             run=run["status"],
             steps_done=sum(value == StepState.COMPLETED for value in status.values()),
             steps_total=len(steps),
+            steps=[
+                {
+                    "step": step["id"],
+                    "status": StepState(status[step["id"]]).value,
+                    "attempt": int(states[step["id"]].get("attempt") or 0) + 1,
+                }
+                for step in steps
+            ],
             round=round_of(running[0] if running else pending[0] if pending else steps[-1]["id"]) or 0,
             running=running,
             next=pending[0] if pending else None,
@@ -2170,6 +2276,14 @@ class GearSessions:
             raise NotFoundError("no_result", f"Session {job_id} has no result", {"job_id": job_id})
         return record["result"]
 
+    def stopped_result(self, job_id: str) -> Mapping[str, Any] | None:
+        """The result of a cancelled session whose run measured what it completed (``stopped``), else
+        None (``bridge.StoppedResultPort``)."""
+        record = self._load(job_id)
+        if record is None or record["state"] != SessionState.CANCELLED:
+            return None
+        return record.get("result")
+
     def cancel(self, job_id: str) -> None:
         record = self._load(job_id)
         if record is None or record["state"] in _JOB_STATE:
@@ -2264,7 +2378,7 @@ class GearSessions:
             self._usage(record) if self._site.compute is not None else sum(record["gpu_by_step"].values())
         )
         if run["status"] == RunState.CANCELLED:
-            return {**record, "state": SessionState.CANCELLED, "error": run.get("reason")}
+            return self.stopped(record, bound, run)
         return self.finished(record, bound, run)
 
     def _opened(self, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
@@ -2278,9 +2392,14 @@ class GearSessions:
         check that passed (``preflight``); a failed check raises ``worker_preflight_failed`` and no
         container opens. An open container is kept (``GearSite.open``). Once they are open, a gear that
         names a VLM endpoint (``vlm_endpoint``) checks it from inside them (``GearSite.check_vlm``,
-        saving ``OPENING_VLM`` meanwhile): it fails with ``worker_preflight_failed`` too."""
+        saving ``OPENING_VLM`` meanwhile): it fails with ``worker_preflight_failed`` too.
+
+        First of all, before any Job, the gateway checks the dataset folders the session stages
+        (``_check_data``), so a folder that is not there fails the session with
+        ``worker_preflight_failed`` without a worker check, a container, a VLM check or a download."""
         job = record["job"]
-        plan_id, project_id = job["plan_id"], execution_project_id(job["revision"], Stage.RUN)
+        plan_id, project_id = job["plan_id"], execution_project_id(job["revision"], self.stage)
+        self._check_data(job, project_id)
         self._save(job_id, {**record, "opening": OPENING_WORKER})
         try:
             site = self._budget_site(self._bound(job_id, project_id))
@@ -2297,21 +2416,55 @@ class GearSessions:
             self._save(job_id, record)
         return record
 
+    def _check_data(self, job: Mapping[str, Any], project_id: str) -> None:
+        """Raise ``worker_preflight_failed`` when a dataset folder the session stages (``staged_data``)
+        cannot be read on the gateway's machine (``feasibility.dataset_folder_issues``): the
+        message names each role, its folder and the cause. The plan resumes like one any other check
+        failed, once the folder is there. Staging's own checks stay the last ones."""
+        issues = dataset_folder_issues(self.staged_data(job))
+        if not issues:
+            return
+        plan_id = job["plan_id"]
+        count = "1 dataset folder" if len(issues) == 1 else f"{len(issues)} dataset folders"
+        message = "\n".join(
+            [
+                f"Plan {plan_id}'s data failed the preflight check, so its gear cannot run ({count}):",
+                *(f"- {issue['message']}" for issue in issues),
+                "Nothing ran. Put the dataset there and resume the plan, or ask for a new plan with the"
+                " right folder.",
+            ]
+        )
+        failed = {"/".join(issue["path"]): issue["message"] for issue in issues}
+        log_event(_LOGGER, "gear.preflight", plan_id=plan_id, project_id=project_id, failed=sorted(failed))
+        raise ProviderError(
+            PREFLIGHT_FAILED,
+            message,
+            {
+                "plan_id": plan_id,
+                "project_id": project_id,
+                "failed": failed,
+                "codes": {"/".join(issue["path"]): str(issue["code"]) for issue in issues},
+            },
+        )
+
     def _bound(self, job_id: str, project_id: str) -> dict[str, Any]:
         """The session's job with the worker it runs on (``WORKER``) when the compute drives several
         (``routes``), saved: the worker a preflight check passed on, once one did (the session's
         Projects and Jobs are there, so it stays, waiting for that worker when it is gone), else the
         first registered with a GPU of the plan's type (``GearSite.choose_worker``, chosen afresh at each
-        start until a check passes)."""
+        start until a check passes). A choice gives the job the GPUs it runs on there and its allowance
+        (``_on_worker_gpus``)."""
         record = self._load(job_id)
         job = record["job"]
         if not routes(self._site.compute):
             return job
         worker = _worker_of(record, checked=True)
         if worker is None:
+            named = None if job.get(DEVICES_FROM_COUNT) else job.get("gpu_devices")
             chosen = self._site.choose_worker(
-                job["plan_id"], project_id, job.get("gpu_type"), job.get("gpu_devices")
+                job["plan_id"], project_id, job.get("gpu_type"), named, job.get("gpu_count")
             )
+            job = _on_worker_gpus(job, chosen, named)
             worker = chosen.worker_id
             log_event(
                 _LOGGER,
@@ -2323,7 +2476,7 @@ class GearSessions:
                 gpus=list(gpu_types(chosen)),
                 gpu_devices=job.get("gpu_devices") or "all",
             )
-        if job.get(WORKER) != worker:
+        if job.get(WORKER) != worker or job != record["job"]:
             job = {**job, WORKER: worker}
             self._save(job_id, {**record, "job": job})
         return job
@@ -2364,6 +2517,11 @@ class GearSessions:
                     raise
         return bound.runner.resume(self.run_id(job, bound, spec))
 
+    def record(self, job_id: str) -> dict[str, Any] | None:
+        """The session's saved record (its job, state and, once its data is staged, its run ``spec``), or
+        None for a job without a session."""
+        return self._load(job_id)
+
     def _recover(self, job_id: str, runner: Runner, run_id: str, retry_code: str | None = None) -> bool:
         """Re-arm the interrupted steps of a run that needs recovery (see ``_run_recovering``), and the
         steps that failed with ``retry_code`` (``RETRIED_ON_RESUME``); whether any was."""
@@ -2383,7 +2541,11 @@ class GearSessions:
             ):
                 runner.retry_step(run_id, step)
                 recovered.append(f"{step}: attempt {state['attempt'] + 1}")
-            elif state["status"] == StepState.FAILED and retry_code is not None and _failed_with(detail, retry_code):
+            elif (
+                state["status"] == StepState.FAILED
+                and retry_code is not None
+                and _failed_with(detail, retry_code)
+            ):
                 runner.retry_step(run_id, step)
                 recovered.append(f"{step}: attempt {state['attempt'] + 1} after {retry_code}")
         if recovered:
@@ -2429,6 +2591,12 @@ class GearSessions:
         """The session record once its run ended: succeeded with the gear's ``result``, or failed."""
         raise NotImplementedError
 
+    def stopped(self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]) -> dict[str, Any]:
+        """The session record once its run was cancelled (its plan's budget ran out, or it was stopped):
+        cancelled with the run's reason. A gear whose completed steps are worth keeping adds them as its
+        ``result`` (the Data Gear's best checkpoint so far), which ``stopped_result`` reads."""
+        return {**record, "state": SessionState.CANCELLED, "error": run.get("reason")}
+
     def staged(
         self,
         job: Mapping[str, Any],
@@ -2454,7 +2622,7 @@ class GearSessions:
         staging = StagingContext(
             context, services, bound.runner.artifacts, site.gpus, pinned=site.gpu_devices is not None
         )
-        datasets, issues, skipped = stage_datasets(staging, job["data"], host.binding.format)
+        datasets, issues, skipped = stage_datasets(staging, self.staged_data(job), host.binding.format)
         for role, location in skipped.items():
             log_event(
                 _LOGGER, "gear.dataset_skipped", gear=self.part, job_id=job.get("plan_id"),
@@ -2480,8 +2648,9 @@ class GearSessions:
         registry = default_registry(context.models)
         pack = None if model.pack == model.model else model.pack
         config = merged(model.config, job["config"])
-        if job.get("gpu_devices"):
-            config = pin_gpus(config, len(job["gpu_devices"]))
+        count = len(job["gpu_devices"]) if job.get("gpu_devices") else job.get("gpu_count")
+        if count:
+            config = pin_gpus(config, count)
         binding = register_model(
             registry, BindingRequest(model.model, pack, config, timeout_seconds=model.timeout_seconds)
         )
@@ -2489,7 +2658,7 @@ class GearSessions:
         methods = (spec or {}).get("methods") or job.get("methods") or {}
         defaults = with_methods(context.defaults, methods)
         client = self._budget_site(job).client(providers, defaults)
-        operations = RevisionOperations(client, job["plan_id"], job["revision"])
+        operations = RevisionOperations(client, job["plan_id"], job["revision"], self.stage)
         runner = Runner(registry, providers, RunnerOptions(defaults=defaults, operations=operations))
         return BoundRunner(runner, binding), providers
 

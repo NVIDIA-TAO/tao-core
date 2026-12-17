@@ -94,13 +94,17 @@ DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-
 HISTORY_ACTIONS = frozenset({"plan-search"})
 # What checks a plan's next workflow segment and reads its segments, their steps' results and Jobs.
 WORKFLOW_READ_ACTIONS = frozenset({"workflow-validate", "workflow-status", "step-result", "step-logs"})
+# What checks a draft or shows a model binding, storing nothing.
+CHECK_ACTIONS = frozenset({"model", "task-draft", "revision-validate"})
 # The actions that change nothing, bound as read-only tools: a failed call is never an unknown
-# outcome to reconcile.
+# outcome to reconcile. Every other action takes an ``idempotency_key``, so a call a stopped run left
+# pending is reconciled by repeating it (``ToolDispatcher.reconcile``).
 READ_ONLY_ACTIONS = (
     READ_ACTIONS
     | DIAGNOSIS_ACTIONS
     | HISTORY_ACTIONS
     | WORKFLOW_READ_ACTIONS
+    | CHECK_ACTIONS
     | {PROPOSAL_ACTION, CATALOG_ACTION}
 )
 APPROVAL_PENDING = "approval_pending"
@@ -159,7 +163,7 @@ PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     | DIAGNOSIS_ACTIONS
     | WORKFLOW_READ_ACTIONS
     | {"workflow-run", "workflow-cancel"}
-    | {"catalog", "model", "task-draft", "revision-validate", "propose", "finish"}
+    | {"catalog", "model", "task-draft", "revision-validate", "propose", "model-gear", "finish"}
     | {"replan", "stop"},
     instructions=PLAN_SUPERVISOR,
     rules=DIAGNOSIS_RULES,
@@ -203,7 +207,9 @@ INTAKE_ROLE = KhaiCvRole(
         " stopped instead.\n"
         "- `catalog` lists every CV teacher available for training (`models`: each one's `id`, `name`,"
         " `model`, `task_profiles` and `metrics`). When the user asks which teachers there are, how many, or"
-        " whether one is supported, call it and answer from its result only.\n"
+        " whether one is supported, call it and answer from its result only. Its"
+        " `planning.required_without_default` lists the plan values no configured default gives: ask"
+        " for each one a training request leaves out with everything else missing, in one message.\n"
     ),
 )
 

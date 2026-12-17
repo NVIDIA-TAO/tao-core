@@ -39,7 +39,7 @@ every wake-up and names five skills (`SKILLS`):
 
 | Skill | Loaded when |
 | --- | --- |
-| `deft-loop` | the plan waits for it: run an attempt's baseline or its next DEFT round, or stop the rounds; its templates `baseline.json` and `round.json` |
+| `deft-loop` | the plan waits for it: run an attempt's baseline or its next DEFT round, or stop the rounds; start the Model Gear when the status shows `model_gear_due`; what ends a teacher after a failed segment or gear stage; its templates `baseline.json` and `round.json` |
 | `workflow` | before it checks or runs a segment: the segment format, the steps and their inputs, the references, the workflow tools and their errors |
 | `plan-command` | it is woken for a plan command: `stop` or `replan` |
 | `next-teacher` | its decision is the next teacher: `catalog`, `model`, `revision_validate`, `propose` |

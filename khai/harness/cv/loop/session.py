@@ -26,8 +26,8 @@ execution's ``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` a
 ``defaults`` is optional: the site's task defaults that complete partial TaskSpecs
 (``cv/defaults.py``). ``domain`` is optional: ``scripted`` (default) runs the gear recipes on the
 scripted backends; ``production`` runs the workflow segments the plan supervisor writes as sessions
-on the workflow runner (``SegmentSessions``; ``ServicePorts.segments``). Production needs
-``data_gear``::
+on the workflow runner (``SegmentSessions``; ``ServicePorts.segments``) and a plan's final benchmark
+as a session (``BenchmarkSessions``). Production needs ``data_gear``::
 
     "data_gear": {"root": "gears", "gpus": 1,
                   "execution": {"images": {...}, "default_image": ...}}
@@ -47,7 +47,8 @@ Standalone callers can still provide a site default through ``llm_endpoint``.
 
 Only the scripted backend exists; the session refuses any other rather than pretending to train.
 The Model Gear is scripted when the scenario has a ``model_gear`` section, otherwise it is the
-placeholder that fails every request.
+placeholder that fails every request. The final benchmark is scripted when the scenario has a
+``benchmark`` section; otherwise the scripted domain scores none (its plans' records say why).
 """
 
 import fcntl
@@ -62,10 +63,11 @@ from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.vocab import Operation
 from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
+from khai.harness.cv.benchmark import BENCHMARK_STEPS, BenchmarkSessions
 from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
 from khai.harness.cv.data_gear import DATA_GEAR_STEPS, DataGearSessions
 from khai.harness.cv.defaults import SiteDefaults
-from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
+from khai.harness.cv.execution.fake import ScriptedBenchmark, ScriptedExecution, ScriptedModelGear
 from khai.harness.cv.execution.model_gear import UnavailableModelGear
 from khai.harness.cv.gear_session import JOBS_DIR, RUNNER_DIR, SESSIONS_DIR, GearSite, routes
 from khai.harness.cv.loop.plan_index import index_path
@@ -84,7 +86,11 @@ from khai.harness.cv.targets import Gear
 SCRIPTED_BACKEND = "scripted"
 SCRIPTED_DOMAIN = "scripted"
 PRODUCTION_DOMAIN = "production"
-PRODUCTION_STAGES = {Gear.DATA: DATA_GEAR_STEPS, Gear.MODEL: MODEL_GEAR_STEPS}
+PRODUCTION_STAGES = {
+    Gear.DATA: DATA_GEAR_STEPS,
+    Gear.MODEL: MODEL_GEAR_STEPS,
+    Gear.BENCHMARK: BENCHMARK_STEPS,
+}
 
 # ``data_gear.execution``: how the gear Jobs run on a worker through ComputeController: the images and
 # which one each operation uses, the worker (None: the first to register), the containers' user and
@@ -353,13 +359,14 @@ def service_session(
         store = LoopStore(config.db)
         try:
             context = load_site(config.site, llm_endpoint, vlm_endpoint, sdg_endpoint)
-            execution, model_gear, segments = _backends(
+            execution, model_gear, benchmark, segments = _backends(
                 config, context, compute, model_store, telemetry, credentials
             )
             ports = ServicePorts(
                 store=store,
                 execution=execution,
                 model_gear=model_gear,
+                benchmark=benchmark,
                 segments=segments,
                 context=context,
                 defaults=SiteDefaults.load(config.defaults) if config.defaults else SiteDefaults(),
@@ -524,16 +531,21 @@ def _backends(
     model_store: Any = None,
     telemetry: TelemetryRecorder | None = None,
     credentials: Mapping[str, str] | None = None,
-) -> tuple[ExecutionPort, ExecutionPort, SegmentSessions | None]:
-    """Data Gear and Model Gear backends and the plan supervisor's segment sessions: in production the
-    plans run segments (the gear sessions are no longer driven), else the scripted gear stages."""
+) -> tuple[ExecutionPort, ExecutionPort, ExecutionPort | None, SegmentSessions | None]:
+    """Data Gear, Model Gear and final benchmark backends and the plan supervisor's segment sessions: in
+    production the plans run segments (the gear sessions are no longer driven), else the scripted gear
+    stages (no final benchmark without the scenario's ``benchmark`` section)."""
     if config.domain == PRODUCTION_DOMAIN:
         site = gear_site(config, context, compute, model_store, telemetry=telemetry, credentials=credentials)
-        return DataGearSessions(site), ModelGearSessions(site), SegmentSessions(site)
+        data_gear = DataGearSessions(site)
+        return data_gear, ModelGearSessions(site), BenchmarkSessions(site, data_gear), SegmentSessions(site)
     scenario: Mapping[str, Any] = read_json(config.scenario, "scenario")
     config.backend_state.mkdir(parents=True, exist_ok=True)
     task_profiles = {host.binding.model: host.binding.profile for host in context.bindings.values()}
     execution = ScriptedExecution(scenario, task_profiles, config.backend_state / "execution.json")
+    benchmark = None
+    if "benchmark" in scenario:
+        benchmark = ScriptedBenchmark(scenario, config.backend_state / "benchmark.json")
     if "model_gear" not in scenario:
-        return execution, UnavailableModelGear(), None
-    return execution, ScriptedModelGear(scenario, config.backend_state / "model_gear.json"), None
+        return execution, UnavailableModelGear(), benchmark, None
+    return execution, ScriptedModelGear(scenario, config.backend_state / "model_gear.json"), benchmark, None

@@ -7,10 +7,12 @@ user's commands about it.
 The plan executor wakes it for two reasons:
 
 - ``decide``: the plan waits for it (``next`` is ``decide``): a new attempt needs its baseline, or a
-  workflow segment ended (``cv/segments.py``). It reads the plan's status and runs one thing: the
-  attempt's next segment (``workflow-run``: the baseline, then one DEFT round each), or, judging the
-  attempt's kept checkpoint against its targets, a decision: the next teacher (``propose``) or the end
-  of the plan (``finish``); each decision writes the plan's next revision. When the plan ends, its
+  workflow segment (``cv/segments.py``) or a gear stage ended. It reads the plan's status and runs one
+  thing: the attempt's next segment (``workflow-run``: the baseline, then one DEFT round each), or,
+  judging the attempt's latest stage against its targets, a decision: the attempt's Model Gear
+  (``model-gear``, when the teacher meets the accuracy KPI but not a latency or memory target), the
+  next teacher (``propose``) or the end of the plan (``finish``); each decision writes the plan's
+  next revision. When the plan ends, its
   report is the final report that Intake gives the user.
 - ``command``: the user told Intake to change or stop the plan (a plan command, ``next`` is
   ``command``). It replaces the plan with one that has the change (``replan``) or stops it
@@ -32,6 +34,7 @@ from typing import Any
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
+from khai.core.contracts.tools import ToolCall, ToolResult
 from khai.core.interfaces.llm import LLMPort
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
@@ -63,9 +66,10 @@ user's commands about it with the khai-cv tools, following your instructions bel
 You are woken with a JSON task: `instruction`, the `plan_id`, the `command` (with `command`) and
 your `earlier_reports` for this plan, oldest first.
 
-- `decide`: the plan waits for you: a new attempt needs its baseline, or a workflow segment ended.
-  Read the plan's status; when `next` is `decide`, run the attempt's next segment or, judging the
-  attempt's kept checkpoint, the matching decision action; when it is `wait`, `queued` or `done`,
+- `decide`: the plan waits for you: a new attempt needs its baseline, or a workflow segment or a gear
+  stage (Data Gear, Model Gear) ended. Read the plan's status; when `next` is `decide`, run the
+  attempt's next segment or, judging the attempt's latest stage, the matching decision action (the
+  Model Gear when the status shows `model_gear_due`); when it is `wait`, `queued` or `done`,
   change nothing. Run at most one segment or decision per wake-up, then end with your report: the
   plan executor wakes you again when the segment ends, even if a later `status` already shows it.
 - `command`: the user commanded a change or a stop of the plan (`command.kind`, and
@@ -81,8 +85,9 @@ You never talk to the user and never ask questions. End with a short report:
   user, complete: the model to deploy and its checkpoint, what it measured against every target
   and the GPU hours used; or, when nothing fits, what each teacher measured and what the user
   could change. Never shorten it to one line;
-- otherwise: what the last segment measured (the numbers and evidence ids of its digest), what you
-  ran or decided and why, and the plan's status and `next` after your action.
+- otherwise: what the last segment or stage measured (the numbers and evidence ids of its digest, or
+  the failed step and its error), what you ran or decided and why, and the plan's status and `next`
+  after your action.
 """
 
 
@@ -149,10 +154,6 @@ class PlanSupervisor:
     def __init__(self, definition: AgentDefinition, llm: LLMPort, builder: ContextBuilder) -> None:
         self._agent = TaskAgent(definition, llm, builder)
 
-    def read_only(self, tool: str) -> bool:
-        """Whether the supervisor's tool named ``tool`` changes nothing."""
-        return self._agent.read_only(tool)
-
     async def run(
         self,
         task: SuperviseTask,
@@ -169,6 +170,14 @@ class PlanSupervisor:
             None if context is None else context.session,
             context=context,
         )
+
+    async def reconcile(
+        self, calls: Sequence[ToolCall], context: ToolContext
+    ) -> tuple[ToolResult, ...] | None:
+        """The outcomes of the tool calls an interrupted run left pending (``TaskAgent.reconcile``):
+        its khai-cv writes run again with their own ``idempotency_key``, so one that happened returns
+        its first response and is not repeated; None when one cannot be known."""
+        return await self._agent.reconcile(calls, context)
 
     async def supervise(
         self,

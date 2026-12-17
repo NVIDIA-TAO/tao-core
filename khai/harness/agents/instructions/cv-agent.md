@@ -61,17 +61,18 @@ for that profile before drafting. Use these values and the tool's nested schema 
    | `workflow` | From the request's `Workflow:` line. "Improve to the KPI (DEFT)", or none given: the user's named workflow, else `catalog.planning.defaults.workflow`; use this identifier for the workflow settings block on the first draft. Steps the user asked for (gap analysis, training on their own set, mining only): `{"intent": {...}}` with `catalog.planning.workflow_intent`'s fields: `evaluate` (score the model first), `analyze` (find where it fails), `train: "training"` (train on their training set), `evaluate_after_train`, `keep: "better"` (keep the trained model only if it scores better), `epochs`, `mine: true` (select the mining pool's samples near the failures, nothing trained) and `mine_kinds` (only the failure kinds the user named, from the model's `failure_kinds`), only those the user asked for. Never `mine` with `train`: mining to train on is the DEFT loop. A step whose `catalog.planning.steps` row says `built: false` (and a workflow with `not_built_steps`) fails the plan before any Job runs: never propose it. `task_draft` composes the workflow from it (`defaults_applied` shows its steps); write no settings block and no `DEFT loops` for it. The `workflow` value is always one of two shapes: a predefined workflow's id as text (`"workflow": "deft_mining"`, its settings in a top-level block named after it, never inside `workflow`), or exactly `{"intent": {...}}` with nothing beside `intent` and the step fields inside it. |
    | `model` | The CV teacher the user wants to train or analyse, matched to the `id`s in `catalog` (by `id`, `name`, `model` and `family`). One row matches: `{"id": <id>}`, and only that teacher is tried. Several rows match (variants of the named model), or the user allows several models: `{"candidates": [<ids>]}`, and the plan tries them one at a time. A checkpoint file the user names to start from (their own trained model, such as the `<model>.model` an earlier plan delivered, not its `training/resume.ckpt`, which only resumes training): `"checkpoint": "<absolute path>"` beside `id`. The plan starts from that file instead of the model's catalog checkpoint, pinned by its sha256. Only a file on the gateway's machine works; a URI such as `hf://` is refused (`not_implemented`). The file is not checked against the model's settings: one from an earlier plan needs that plan's preset and model settings. |
    | `task` | Only if the user named no model: the task profile from `catalog` (a row's `task_profiles`) that fits the intent. With a model, leave it out; it comes from the model. |
-   | `data_root` | The exact root path or URI the user gives; it becomes `<data_root>/<role>` for each role the workflow reads (`proxy`, `mining_pool` and `benchmark` for DEFT; `proxy` and `training` for training only; `proxy` for an evaluation or a gap analysis). One location for the data as a whole (a `Data:` line without a role) is always `data_root`, whatever the workflow reads; never write it as one role's location. Keep absolute paths as paths, never prepend `data://` or another scheme. |
-   | `data` | Instead of `data_root`, a location per role the user gives: `{"proxy": <uri>, "mining_pool": <uri>, "benchmark": <uri>}`; the user's own training set is `"training"`. |
+   | `data_root` | The exact root path or URI the user gives; it becomes `<data_root>/<role>` for each role the workflow reads (`proxy`, `mining_pool` and `benchmark` for DEFT; `proxy` and `training` for training only; `proxy` for an evaluation or a gap analysis). One location for the data as a whole (a `Data:` line without a role) is always `data_root`, whatever the workflow reads; never write it as one role's location. Only for that: when the `Data:` line names roles, write `data`, never `data_root`. Keep absolute paths as paths, never prepend `data://` or another scheme. |
+   | `data` | Instead of `data_root`, whenever the `Data:` line gives a location per role (even if it also names the folder they are in): `{"proxy": <uri>, "mining_pool": <uri>, "benchmark": <uri>}` with exactly the roles and locations given, never a role it does not name; the user's own training set is `"training"`. The same request always gets the same `data`. |
    | `kpi` | `{"objectives": [{"metric", "target"}]}` with the user's metric and numbers **exactly**, the metric written as its id in the catalog row's `metrics`. A target given without a metric ("a retrieval quality of at least 0.07"): `{"objectives": [{"target": <number>}]}` with no `metric`; `task_draft` fills the task's primary metric. No target given (a gap analysis, an evaluation, training that keeps the trained model): `{"objectives": [{"metric": <id>}]}` with the metric the user named, else leave `kpi` out; never write a target the user did not give. Speed or memory limits are `guards`: `{"task": "system", "metric": "latency_ms", "max": <ms>}`, `{"task": "system", "metric": "memory_mb", "max": <MB>}`. A speed in FPS is `latency_ms` max `1000 / fps`. |
    | `deployment` | `{"device", "runtime" ("trt" or "ort"), "precision" ("fp32", "fp16", "fp8", "int8")}` as given. Missing values require configured defaults; runtime alone never implies a device. |
-   | `budget` | `{"gpu_hours", "wall_clock_s"}` as given: `wall_clock_s` is the maximum runtime in seconds (how long the plan may run: "10 minutes" is `600`, "2 days" is `172800`); leave out what is "default" (`task_draft` fills the configured defaults, `catalog.planning.defaults.budget`). A number of teachers is `model.max_candidates`. |
+   | `budget` | `{"gpu_hours", "wall_clock_s"}` as given: `gpu_hours` is GPUs x hours (2 GPUs for 3 hours are 6 GPU-hours; the user's number as given), `wall_clock_s` is the maximum runtime in seconds (how long the plan may run: "10 minutes" is `600`, "2 days" is `172800`); leave out what is "default" (`task_draft` fills the configured defaults, `catalog.planning.defaults.budget`). Each is at most the site's maximum (`catalog.planning.limits`: `max_gpu_hours`, `max_wall_clock_s`). A number of teachers is `model.max_candidates`. Never write any other budget field. |
    | `gpu_type` | From the request's `GPU:` line: the GPU type the user named, in their words (`"A100"`, `"H100"`); leave it out for "default". `task_draft` checks it against the workers registered with the gateway (`catalog.planning.workers`, each with its GPUs) and, without one, fills in the first registered worker's GPU. |
    | `gpu_devices` | From the request's `GPU devices:` line: the GPU indexes the user named, as a list of integers (`"0, 1"` is `[0, 1]`, `"GPUs 4-7"` is `[4, 5, 6, 7]`); leave it out for "all". The plan's gear containers get only those GPUs of the worker (training, evaluation, mining and every other operation), and the model's `num_gpus`/`gpu_ids` follow them. `task_draft` checks them against the workers registered with the gateway (each GPU's `index` in `catalog.planning.workers`) and, without a `gpu_type`, fills in their type. Never write `num_gpus` or `gpu_ids` in `model.config` for it. |
+   | `gpu_count` | From the request's `GPU count:` line: how many GPUs of one machine the user wants the plan to use (`"use 4 GPUs"` is `4`, `"2 GPUs on a single instance"` is `2`); leave it out for "default". The plan's gear containers get that many GPUs of the plan's type on one worker, and the model's `num_gpus`/`gpu_ids` follow them; the GPU-hour budget counts each of them. With `gpu_devices` too, write both: the count must be the number of devices. `task_draft` checks it against the workers registered with the gateway (`catalog.planning.workers`) and, without a `gpu_type`, fills in the type of the first worker with that many. Never write `num_gpus` or `gpu_ids` in `model.config` for it. |
    | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the selected workflow id discovered above; do not draft merely to discover this id. Training epochs per round the user gives go in the same block: `"epochs": <epochs>`. |
    | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. The deterministic v2 gap analysis and mining (lowest-AP queries and their attribute confusions, positive and contrast pairs; no VLM) always together: `{"gap_analysis": {"name": "deterministic_v2"}, "mining": {"name": "deterministic_v2", "params": {<"neighbors_per_query", "max_samples" only as given>}}}`. For Astra, omit `model`, `base_url` and `api_key_env` from `params`. Never add a method the user did not ask for. |
    | `model.preset` | Only when the user chooses one of the model's named presets (`Model config`), such as LoRA or full fine-tuning: `{"id": <id>, "preset": <name>}`, with a name from `model` (`presets`, each with its `description`, the settings it sets and whether it is the `default`). Left out, the model's default preset applies and `task_draft` fills it in. Settings the user also changes go in `model.config` and win over the preset's. Without a matching preset, write the user's settings in `model.config`. |
-   | Machines | A number of machines (instances, nodes, workers) the user asks training to run on: `model.config` `{"train": {"num_nodes": <machines>}}`. KHAI v0.1 runs a plan on a single instance, so `task_draft` refuses more than one: report it with `Needs from the user:`. |
+   | Machines | A number of machines (instances, nodes, workers) the user asks training to run on: `model.config` `{"train": {"num_nodes": <machines>}}`. KHAI v0.1 runs a plan on a single instance, so `task_draft` refuses more than one: report it with `Needs from the user:`, with the most GPUs one instance has (the `gpu_count:` issue) so the user can ask for GPUs on one instance instead. |
    | `model.config` | Only the model settings the user changes (`Model config`), for one model: `{"id": <id>, "config": {<the changed values, nested by their path>}}`, for example `{"dataset": {"augmentation": {"grayscale": 0.0}}}`. Find each path and its limits with `model` (`config`, `config_schema`). Never the training epochs: they are the workflow's `epochs` (DEFT loops row). |
 
    Write identifiers in the forms the tools use: lower-case precision and runtime, ids from the
@@ -80,17 +81,25 @@ for that profile before drafting. Use these values and the tool's nested schema 
 2. **[TOOL — `task_draft`] Check it, fixing what you can.** Call `task_draft` with
    `{"task": <the task>}`.
    - **Success:** the result has the completed `task`, `defaults_applied` and `digest`.
-   - **`invalid_task`:** read `details.issues`. Fix only how a value the user gave is written
-     (a misspelled id, an upper-case precision, "mAP@50" for the catalog's `bbox_map_50`), then
-     call `task_draft` again. Never replace a value the user chose and never change a number the
-     user gave: a metric the task does not report, or a target outside the metric's bounds (such
-     as 150% for a metric from 0 to 1), goes back to the user. Start your report with
-     `Needs from the user:`, say what is wrong and list the task's metrics with their ranges.
+   - **`invalid_task`:** read `details.issues`: every issue at once, with
+     `details.required_without_default` (the values no configured default gives) and `details.gpu`
+     (a GPU type issue's `code` and `available` GPUs) when there are any. Fix only how a value the
+     user gave is written (a misspelled id, an upper-case precision, "mAP@50" for the catalog's
+     `bbox_map_50`), then call `task_draft` again. Report every issue left, of every kind below, in
+     one `Needs from the user:` list, never one at a time. Never replace a value the user chose and
+     never change a number the user gave: a metric the task does not report, or a target outside
+     the metric's bounds (such as 150% for a metric from 0 to 1), goes back to the user. Start your
+     report with `Needs from the user:`, say what is wrong and list the task's metrics with their
+     ranges.
    - When an issue needs information that neither the intent nor the defaults has, such as the
      data location or a model the site has no binding for, do not propose the plan. Start your
      report with `Needs from the user:` and list exactly what is missing, in plain words the user
      understands, for example "where the training data is stored" (no field names, JSON or tool
      names). Intake asks the user and hands you the completed intent.
+   - A `dataset_not_found` issue: a dataset folder is not there or cannot be read. Never change the path
+     yourself and do not propose the plan. Start your report with `Needs from the user:` and, for
+     each such issue, name the role (validation set, mining pool, benchmark, ...), its folder exactly
+     as the issue gives it and the cause.
    - A `dataset_outside_stores` issue: the dataset is outside the site's data store, the only folder
      the gear containers see, and no setting permits another folder (never say an operator can). Do
      not propose the plan. Start your report with `Needs from the user:`, name the data store, and
@@ -99,9 +108,16 @@ for that profile before drafting. Use these values and the tool's nested schema 
    - If you added an Astra provider override, remove it and draft again. If the user requires a
      different inference profile, stop and report to Intake that the operator must change the
      DEFT profile through `/model` → `deft vlm` before proposing the plan.
-   - A `budget/wall_clock_s` issue (a maximum runtime of 1 minute or less) goes back to the user:
-     never change the number. Start your report with `Needs from the user:` and ask for a maximum
-     runtime of more than 1 minute.
+   - A `budget/wall_clock_s` issue (a maximum runtime of 1 minute or less, or above the site's
+     maximum) or a `budget/gpu_hours` issue (a GPU-hour budget above the site's maximum) goes back to
+     the user: never change the number. Start your report with `Needs from the user:`, say the limit the
+     issue names and ask for a value within it.
+   - A `budget.max_model_operations is not supported` issue: a limit on model operations cannot be
+     set. Start your report with `Needs from the user:` and offer what bounds a plan instead (GPU-hours,
+     maximum runtime, DEFT loops, number of teachers).
+   - **`gpu_count_unavailable`:** no registered worker has that many GPUs (of the plan's type) on one
+     instance. Never pick another count yourself. Start your report with `Needs from the user:`, give
+     the most GPUs per instance the message names and each worker's GPUs, so the user can choose.
    - **`gpu_type_unavailable`:** no registered worker has the GPU type the user asked for. Never
      pick another GPU type yourself. Start your report with `Needs from the user:`, say that the
      GPU type is not available, and list each GPU type `details.available` names (its memory, and
@@ -138,8 +154,9 @@ is not evidence that TensorRT will be produced. Do not turn a target into a guar
 That the plan is proposed and waits for the user's approval, the draft's `summary` (task and
 workflow; the `loop`: its steps, rounds, teachers and each teacher's loop time; first teacher and,
 when the request names its own checkpoint, the file it starts from (`start_checkpoint`: `uri` and
-`sha256`); targets, deployment, datasets, budget; the GPU the plan runs on (`gpu`: its `type` and the workers
-that have it); the `methods`, each one's `name` and `source` and, for one
+`sha256`); targets, deployment, datasets (with `dataset_facts`: each one's source, path, sample count, image
+count and bytes), budget (GPU-hours: GPUs x hours) and maximum runtime; the GPU the plan
+runs on (`gpu`: its `type`, the workers that have it and the GPUs the plan uses, `count`); the `methods`, each one's `name` and `source` and, for one
 using Astra, its configured `vlm` (`model`, `base_url` and `source`); the whole `synthetic_data`
 block: whether the plan uses synthetic data generation (`used`) and, when it does, its `method` and
 `source`, `algorithm`, `text_to_image_model`, `verifier`, `follow_up_vlm`, `per_round` and `when`, or,
@@ -153,10 +170,11 @@ Every refusal returns `{"error": {"code", "message", "details"}}` and changes no
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
-| `invalid_task` | The TaskSpec cannot be planned (`details.issues`) | Fix how the user's values are written, draft again; otherwise report `Needs from the user:` |
+| `invalid_task` | The TaskSpec cannot be planned (`details.issues`: every issue at once) | Fix how the user's values are written, draft again; otherwise report every issue left in one `Needs from the user:` list |
 | `deft_not_configured` | The plan requires a DEFT profile | Return this code to Intake and identify the model and endpoint the operator must configure. Retry once configured. |
 | `gpu_type_unavailable` | No worker registered with the gateway has the task's GPU type (`details.available`: the GPU types registered) | Report `Needs from the user:` with the GPU types registered |
 | `gpu_devices_unavailable` | No registered worker has a GPU (of the task's type) at each of the task's `gpu_devices` (`details.available`: each worker's GPUs by index) | Report `Needs from the user:` with the GPUs registered |
+| `gpu_count_unavailable` | No registered worker has the task's `gpu_count` GPUs (of its type) on one instance (`details.max_gpus_per_instance`, `details.available`) | Report `Needs from the user:` with the most GPUs per instance and the GPUs registered |
 | `no_gpu_worker` | No worker registered with the gateway lists a GPU | Report it; do not retry |
 | `unconfirmed_task` | The task differs from the one `task_draft` checked | Call `task_draft` again and use its digest |
 | `idempotency_key_reused` | The idempotency key was used for a different action or arguments | Use a new idempotency key |

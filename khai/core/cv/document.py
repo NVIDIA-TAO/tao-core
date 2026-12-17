@@ -19,7 +19,11 @@ _DocumentT = TypeVar("_DocumentT", bound="Document")
 
 def first_error(error: ValidationError) -> str:
     """``loc: message`` of a pydantic error's first problem."""
-    problem = error.errors()[0]
+    return _located(error.errors()[0])
+
+
+def _located(problem: Mapping[str, Any]) -> str:
+    """``loc: message`` of one pydantic problem (the message alone when it has no location)."""
     where = ".".join(str(part) for part in problem["loc"])
     return f"{where}: {problem['msg']}" if where else problem["msg"]
 
@@ -52,6 +56,18 @@ class Document(BaseModel):
         """Validate plain JSON data and return it unchanged."""
         cls.parse(value, name)
         return value
+
+    @classmethod
+    def problems(cls, value: Any, name: str | None = None) -> list[str]:
+        """Every invalid field of plain JSON data, one ``Invalid <name>: loc: message`` line each, so a
+        caller can report them all at once (``parse`` names only the first); empty when it is valid."""
+        try:
+            cls.model_validate_json(json.dumps(value))
+        except ValidationError as error:
+            return [f"Invalid {name or cls.__name__}: {_located(problem)}" for problem in error.errors()]
+        except (TypeError, ValueError) as error:
+            return [f"Invalid {name or cls.__name__}: {error}"]
+        return []
 
     def to_json(self) -> dict[str, Any]:
         """The document as plain JSON data (only the fields that were set)."""

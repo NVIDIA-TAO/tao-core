@@ -5,7 +5,6 @@
 from collections.abc import Mapping
 from typing import Any
 
-
 # The notices the gateway shows with a proposal (``proposal_notices``), by name.
 MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE = "proposal", "proposal_synthetic_data", "proposal_warnings"
 PROPOSAL_NOTICES = (MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE)
@@ -97,7 +96,7 @@ def execution_disclosure(constraints: Mapping[str, Any]) -> str:
     limit = budget.get("limit_hours")
     maximum = rounds.get("maximum")
     runtime = constraints.get("runtime", {}).get("limit_seconds")
-    budget_text = f"{limit:g} active-Job hours" if isinstance(limit, (float, int)) else "not recorded"
+    budget_text = _budget_text(budget) if isinstance(limit, (float, int)) else "not recorded"
     runtime_text = (
         f", maximum runtime {duration_text(runtime)} from the plan's start"
         if isinstance(runtime, (float, int))
@@ -115,3 +114,18 @@ def execution_disclosure(constraints: Mapping[str, Any]) -> str:
         "Model Gear and deployment are conditional on results, policy and remaining budget. "
         "A deployment target does not guarantee an artifact; completion requires delivered evidence."
     )
+
+
+def _budget_text(budget: Mapping[str, Any]) -> str:
+    """A recorded GPU-hour budget: GPU-hours counted as active-Job hours times the plan's GPUs, with
+    their count (``gpu_count``) or that it is every GPU of the worker; active-Job hours for a plan
+    approved before the budget counted GPUs (``multiplied_by_gpu_count`` false or missing)."""
+    limit = budget["limit_hours"]
+    if budget.get("multiplied_by_gpu_count") is not True:
+        return f"{limit:g} active-Job hours"
+    count = budget.get("gpu_count")
+    if budget.get("gpu_count_basis") == "every_gpu_of_worker":
+        gpus = "every GPU of the worker it runs on" + (f" ({count} now)" if count else "")
+    else:
+        gpus = f"{count} GPU{'' if count == 1 else 's'}"
+    return f"{limit:g} GPU-hours (active-Job hours x GPUs; the plan uses {gpus})"

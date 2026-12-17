@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.invocations import AgentPhase
-from khai.core.contracts.llm import LLMRequest, LLMTurn, Message, pending_tool_calls
+from khai.core.contracts.llm import FinishReason, LLMRequest, LLMTurn, Message, Role, pending_tool_calls
 from khai.core.errors import BudgetExceeded, CapabilityError, KhaiError, ProviderError
 from khai.core.interfaces.llm import LLMPort
 from khai.core.llm.retry import RetryPolicy, with_retries
@@ -26,6 +26,14 @@ if TYPE_CHECKING:
     from khai.harness.context.builder import ContextBuilder, ContextInput
 
 _LOGGER = logging.getLogger(__name__)
+
+# A final answer the output limit cut off (``FinishReason.MAX_TOKENS`` with text) is continued this many
+# times at most, each a model call of the run, and delivered as one answer.
+MAX_ANSWER_CONTINUATIONS = 3
+CONTINUE_ANSWER = (
+    "Your answer above was cut off by the output limit. Continue it exactly where it stopped: do not "
+    "repeat any of it, do not start over, and close any open code block or table."
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -155,12 +163,16 @@ async def _run(
             knowledge=report["knowledge"]["status"],
             retrieval_seconds=round(prepared.retrieval_seconds, 3),
         )
+    parts: list[LLMTurn] = []  # the cut-off pieces of the answer being continued
     summarizing: dict[str, asyncio.Task[str | None]] = {}  # long results' summaries, by call id
     made: dict[str, asyncio.Task[str | None]] = {}  # the same, by ``summary_key``: one per result a run
     newest: set[str] = set()  # the calls of the latest model turn, whose results no call has read
     try:
         for index in range(limits.max_model_turns):
-            if index:
+            if index and parts:  # the continuation messages go only to the model, never into the checkpoint
+                continuing = replace(context, exchange=(*context.exchange, *_continued(parts)))
+                request = await asyncio.to_thread(builder.build, continuing, evidence)
+            elif index:
                 read = [call_id for call_id in summarizing if call_id not in newest]
                 if read:  # results the last call read whole: from now on, their summaries
                     summaries = dict(context.result_summaries)
@@ -176,6 +188,14 @@ async def _run(
             model_turns += 1
             await save(context)
             turn = await _generate(llm, request, limits.model_timeout_seconds, builder.retries)
+            continuable = len(parts) < MAX_ANSWER_CONTINUATIONS and index + 1 < limits.max_model_turns
+            if _cut_off(turn) and continuable:
+                parts.append(turn)
+                log_event(_LOGGER, "llm.answer_continued", continuation=len(parts), chars=len(turn.text))
+                continue
+            if parts and not turn.tool_calls:
+                turn = _joined(parts, turn)
+            parts.clear()
             if not turn.tool_calls or not definition.allowed_tools:
                 return ToolLoopResult(
                     turn=turn,
@@ -215,6 +235,32 @@ async def _run(
     finally:  # a summary no request will carry: the run ended
         for task in made.values():
             task.cancel()
+
+
+def _cut_off(turn: LLMTurn) -> bool:
+    """Whether ``turn`` is a final answer the output limit stopped mid-way."""
+    return turn.finish_reason is FinishReason.MAX_TOKENS and not turn.tool_calls and bool(turn.text.strip())
+
+
+def _continued(parts: list[LLMTurn]) -> tuple[Message, ...]:
+    """The cut-off ``parts`` of the answer so far, each followed by the request to continue it."""
+    return tuple(
+        message
+        for part in parts
+        for message in (part.as_message(), Message(role=Role.USER, content=CONTINUE_ANSWER))
+    )
+
+
+def _joined(parts: list[LLMTurn], last: LLMTurn) -> LLMTurn:
+    """One answer of the cut-off ``parts`` and the ``last`` turn that continued them: their texts in order,
+    the last turn's finish, the summed output tokens."""
+    outputs = [turn.usage.output_tokens for turn in (*parts, last)]
+    usage = replace(
+        last.usage,
+        output_tokens=sum(outputs) if all(count is not None for count in outputs) else None,
+        reasoning_output_tokens=None,
+    )
+    return replace(last, text="".join(turn.text for turn in (*parts, last)), usage=usage)
 
 
 async def _generate(

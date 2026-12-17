@@ -63,21 +63,24 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   recorded with the plan command's id, marks it handled, and the scheduler tells the user. The
   replaced plan's other pending plan commands move to the new plan when that report is recorded,
   so a second change the user gave before the replan is handled on the new plan.
-- **Intake talks; the CV agent proposes plans; the user approves them.** Intake makes the
-  intent clear (for the DEFT loop: the data, the accuracy KPI and the number of loops; anything
-  else comes from the defaults) and writes the request the CV agent plans from: it is the CV
-  agent's prompt upsampler. It hands the request to the CV agent through its `cv_agent` tool with
-  structured input (`CvTask`: `propose` with the request). The CV agent checks it against the
-  catalog and the defaults, keeps it as the conversation's plan proposal (`plan-propose`) and
-  ends with a report. It never sees the user's conversation and never talks to the user: when
-  the request lacks something that neither it nor the defaults give, the run ends with a report
-  starting `Needs from the user:`; Intake asks the user and hands over a new `propose` task with
-  the completed request. Intake shows the proposal and asks the user to approve it; on approval
-  it creates exactly that plan (`plan-approve`). The CV agent has no tool that creates a plan,
-  and `plan-approve` is refused in the turn the proposal was made (`approval_pending`), so the
-  user has always seen what they approve. Intake's own khai-cv tools (`INTAKE_ROLE`) read plans, list
-  the site's models (`catalog`, to answer the user's questions about them) and post
-  plan commands.
+- **Intake talks; the CV agent proposes plans; the user approves them.** Intake makes the intent
+  clear (for the DEFT loop: the data, the accuracy KPI, the number of loops and each value no
+  configured default gives, which `catalog.planning.required_without_default` lists; anything else,
+  a benchmark included, comes from the defaults or a proposal warning), asking for everything
+  missing in one message and never for what the user gave, and writes the request the CV agent plans
+  from: it is the CV agent's prompt upsampler. It hands the request to the CV agent through its
+  `cv_agent` tool with structured input (`CvTask`: `propose` with the request). The CV agent checks
+  it against the catalog and the defaults, keeps it as the conversation's plan proposal
+  (`plan-propose`) and ends with a report. It never sees the user's conversation and never talks to
+  the user: when the request lacks something that neither it nor the defaults give, the run ends
+  with a report starting `Needs from the user:`, which lists every issue left (a refused draft names
+  them all at once); Intake asks the user and hands over a new `propose` task with the completed
+  request. Intake shows the proposal and asks the user to approve it; on approval it creates exactly
+  that plan (`plan-approve`). The CV agent has no tool that creates a plan, and `plan-approve` is
+  refused in the turn the proposal was made (`approval_pending`), so the user has always seen what
+  they approve. Intake's own khai-cv tools (`INTAKE_ROLE`) read plans, list the site's models and
+  the plan values without a default (`catalog`, to answer the user's questions about them and to ask
+  for every missing value at once) and post plan commands.
 - **Intake resumes a failed plan itself.** A plan fails (`failed`) only when its worker fails the
   gear session's preflight check, which the user, not an agent, must fix on the worker. Resuming it
   changes nothing in the plan: the same revision runs again from where it stopped. So, like
@@ -187,7 +190,10 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   complete a partial TaskSpec from the site's task defaults file named in the
   khai-cv config, then with the planner's input determination, and list every filled value in
   `defaults_applied`; a value the intent gives is never replaced.
-  - `data_root` expands into `<data_root>/<role>` for each dataset role the workflow reads.
+  - `data_root` expands into `<data_root>/<role>` for each dataset role the workflow reads. An
+    optional role (the benchmark) is recorded plainly when the gateway finds its folder at draft
+    time, and `if_present` otherwise, so the same data completes to the same `data` whether the
+    request gives a data root or each role's folder (two identical requests give one plan spec).
   - The task comes from the binding `model.id` names.
   - The task profile's section, then the general `request` defaults, fill the rest (KPI,
     workflow and its settings, deployment, budget); a KPI objective takes its metric's direction
@@ -209,7 +215,18 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   - accuracy met but performance not → Model Gear;
   - everything met → done, deploy the teacher.
 
-  After the Model Gear, the student is judged on the same targets.
+  After the Model Gear, the student is judged on the same targets. The service enforces the
+  Model Gear branch: while the latest attempt's succeeded Data Gear stage meets the accuracy
+  target and misses a performance target (a value not measured misses it), and its Model Gear
+  can still start (no Model Gear yet, wall time and GPU hours left), the status shows
+  `model_gear_due` and the next segment, `propose` and an `exhausted` `finish` are refused
+  (`model_gear_due`). A plan run in workflow segments has the same gate: its Data Gear stage is
+  the attempt's kept checkpoint, the segments measure no latency or memory (they stay null), and
+  its Model Gear runs from that checkpoint as a gear stage, after which the attempt runs no
+  segment (`model_gear_started`). A failed Data Gear stage (the teacher's checkpoint missing,
+  corrupt or failing its sha256, or another of its steps) ends that teacher, not the plan: the
+  plan supervisor's instructions and `deft-loop` skill propose the next untried teacher, and
+  finish `exhausted` only when none is left or the budget is used (QAA-136/146).
 - **Gear decision points.** The coded rules answer the decision points inside a gear
   (`decisions.answerer: policy`, deterministic). Nothing answers a run that parks on one
   (`decisions.answerer: agent`): the gear agent that did is gone, as the plan supervisor now writes
@@ -227,14 +244,22 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   - The Model Gear starts only after a succeeded Data Gear judged as "accuracy met,
     performance not".
 - **Budgets.**
-  - **Plan GPU hours:** `budget.gpu_hours`; 200 (the CV defaults' `planner.budget`) when neither the
-    request nor the site's task defaults give it.
+  - **Plan GPU hours:** `budget.gpu_hours`, GPUs x hours (a session's Job wall time times the GPUs its
+    containers get: `gpu_count`, the number of `gpu_devices`, else every GPU of its worker; the
+    worker's allowance is the GPU-hours over those GPUs); 200 (the CV defaults' `planner.budget`) when
+    neither the request nor the site's task defaults give it, at most the CV defaults'
+    `limits.max_gpu_hours` (10000). A plan approved before (`multiplied_by_gpu_count` not true) counts
+    wall time. `budget.max_model_operations` is refused: nothing counts model operations, so a
+    limit on them would be ignored.
+  - **GPU count:** `gpu_count`, how many GPUs of the one worker a plan runs on; refused when no
+    registered worker has that many of the plan's type (`gpu_count_unavailable`).
   - **Per-teacher GPU hours:** `gears.budget.gpu_hours` of the revision, which defaults to what
     the plan has left.
   - **Teacher cap:** `scope.max_teachers`.
   - **Wall time (maximum runtime):** `budget.wall_clock_s`, counted from the plan's start; 100 hours
     (the CV defaults' `planner.budget`) when neither the request nor the site's task defaults give
-    it. It must be more than 1 minute (`invalid_task` otherwise). One of 30 minutes or less is kept,
+    it. It must be more than 1 minute and at most the CV defaults' `limits.max_wall_clock_s` (30 days;
+    `invalid_task` otherwise). One of 30 minutes or less is kept,
     with a `short_runtime` warning in the proposal (`summary.warnings`) that suggests at least 1 hour:
     the user decides. A replan keeps a default runtime a default (the new plan gets the one
     configured then), and queue estimates are capped only by a runtime the user gave.
@@ -244,8 +269,15 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
     running round finishes and keep-best holds the best checkpoint) and ends the loop as after its
     last round, so the plan supervisor can propose the next teacher.
 
-  Running out of GPU hours cancels the running stage and returns the decision to the agent, so
-  an earlier candidate can still be chosen. Running out of the plan's wall time stops the loop.
+  Running out of GPU hours or of the plan's wall time cancels the running stage and returns the
+  decision to the agent, so an earlier candidate can still be chosen; past the wall time only `finish`
+  is allowed (`wall_time_exhausted`). The cancelled Data Gear stage keeps what its session measured
+  before it stopped: the best checkpoint so far (the kept round's, else the starting one with its
+  baseline metric, never a candidate the keep step has not judged) with its rounds, so `finish`
+  delivers it with its model card, the record ends final (stop case `budget` or `wall_time`) and the
+  plan's end is reported. The worker's own stop of a session that used its GPU-hour allowance (stop
+  reason `budget_exhausted`, exit code 137) is the same budget stop, not a Job its host killed. A
+  user's stop ends the plan `stopped`, without a decision or a delivery.
 - **Iteration settings.** Each DEFT iteration's `route` step first runs `decide.iteration.settings`
   (`runner/decisions/data_gear/iteration.py`, decision point `iteration_settings`): it settles the
   iteration's mining params, which the routing rules and the `mine` request carry as `configuration`,
@@ -378,8 +410,11 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   read started the next pass.
 - **The Model Gear session cannot run `compress` yet.** Its `fit` and `measure_students` steps are
   not built (`runner/steps/model_gear.py`), and khai.cv's Model Gear methods (quantize, nas, distill,
-  measure, compile) are not implemented; a production Model Gear session fails with the step's
-  reason, and the plan supervisor decides the plan from the Data Gear's outcome.
+  measure, compile) are not implemented, and the deploy image's `measure` methods that time the
+  engines are skeletons; a production Model Gear session (a segment plan's too) fails with the
+  step's reason, and the plan supervisor decides the plan from the Data Gear's outcome (the next
+  teacher, or `exhausted`). So on a GPU worker no latency or memory is measured yet: the Model Gear
+  stage is started and recorded, but its values stay null.
 - **Not implemented:**
   - enrichment (canonical metric, default precision);
   - `adapter`, `install requirements`;

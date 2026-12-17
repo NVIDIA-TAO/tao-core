@@ -98,7 +98,14 @@ the worker never holds S3 credentials).
    asked for another kind of plan, see [Kinds of plans](#kinds-of-plans)).
 4. When the stage ends, the plan supervisor judges it and decides the next step: another teacher, the
    Model Gear, or the end. Rules in code, not in prompts, enforce the budgets, the deadline and
-   stop requests.
+   stop requests: the GPU-hour budget counts each GPU the plan's containers get (GPUs x hours: the
+   request's GPU count, its named GPUs, else every GPU of the worker), the worker's allowance is those
+   GPU-hours over its GPUs in wall time, and a budget or maximum runtime above the site's maximum
+   (`limits.max_gpu_hours`, `limits.max_wall_clock_s` of the CV defaults) is refused before a proposal.
+   Once it decided the end of a plan whose request gave a benchmark, the plan runs on (`running`): one final
+   benchmark stage scores the delivered Data Gear checkpoint and the checkpoint it started from on
+   the sealed benchmark, once, then the plan ends as decided (see [The test set](#the-test-set)). A plan
+   run in workflow segments is not scored on the benchmark yet.
 5. Intake tells you in the chat when the plan is submitted, when a stage ends, when a decision waits
    too long and when the plan ends. When you ask why something failed or what happened to a plan,
    or the CV agent could not propose one, Intake asks the Feedback agent. It gathers the evidence
@@ -166,6 +173,29 @@ change. The report of a gap analysis only, training only or mining only plan als
 section: what its evaluation scored, what its gap analysis found (samples analysed and failed, the
 failure groups per kind and the top-ranked groups) and what it mined. The plan supervisor's final
 message in the chat quotes the change and the outcome.
+
+### The test set
+
+The benchmark is the test set: KHAI never trains on it and never uses it to choose. The Data Gear
+stages it only to hold its samples out of mining and to check that no role shares a sample with it.
+Once the plan supervisor finished the plan, KHAI scores the benchmark once (stage `final_benchmark`):
+the delivered Data Gear checkpoint (the winner) and the checkpoint it started from (the baseline),
+each with one evaluate Job on the snapshot the Data Gear held out. These Jobs run in the plan's
+`r<revision>-final_benchmark` Project, the only one that mounts the sealed data, on their own GPU
+allowance (the CV defaults' `planner.plan.final_benchmark_gpu_hours`, 1 GPU-hour), not the plan's.
+A plan whose GPU hours or wall time ran out is not scored: nothing starts after a budget ran out, and
+the record says the test set was not scored and why. Once the scoring started, the plan's wall time
+does not stop it. The plan supervisor never
+sees the score: it is measured after the last decision. A stop sent while it scores cancels only the
+scoring. The scoring runs once per plan; after a restart it picks up the same Jobs and run.
+
+The run record gives the result as `final.test` (the metric, the winner's and the baseline's score,
+their `change` and how many queries it averages, `of`) and `header.test_set` in words; `report.md`
+prints it on its `Test set` line, the model card repeats it as `test`, and the end-of-plan message in
+the chat adds it. A benchmark that fails is recorded as `failed: <reason>`, and the plan is delivered
+as decided anyway. A plan given no benchmark, or an `if_present` one that was not there, says
+`not scored (no benchmark was given)`. The benchmark scores only a Data Gear checkpoint, so a plan
+that delivers a Model Gear student or no model gives the reason it was not scored.
 
 ## Ask about past plans
 

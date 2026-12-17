@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """What a proposal fills in and checks before the user approves it: the plan's maximum runtime (100 hours
-when the user gives none; refused at a minute or less; kept with a warning up to 30 minutes), and the same
-TaskSpec fields whichever defaults the CV agent writes out."""
+when the user gives none; refused at a minute or less or above the site's maximum; kept with a warning up to
+30 minutes), its GPU-hour budget (positive, at most the site's maximum, no model-operation count) and the
+same TaskSpec fields whichever defaults the CV agent writes out."""
 
 import pytest
 from harness_support import site, task
@@ -34,7 +35,7 @@ def test_a_plan_without_a_maximum_runtime_gets_100_hours_and_the_proposal_says_s
     summary = draft["summary"]
     assert draft["task"]["budget"] == {"gpu_hours": 10, "wall_clock_s": 360000}
     assert "budget.wall_clock_s = 360000 (planner.budget)" in draft["defaults_applied"]
-    assert summary["budget"] == "10 GPU hours, a maximum runtime of 100 hours"
+    assert summary["budget"] == "10 GPU hours (GPUs x hours), a maximum runtime of 100 hours"
     assert summary["execution_constraints"]["runtime"] == {
         "limit_seconds": 360000,
         "limit_hours": 100.0,
@@ -59,6 +60,57 @@ def test_a_maximum_runtime_of_a_minute_or_less_is_refused(seconds, shown):
         assert list(refused.value.info.details["issues"]) == [
             f"budget/wall_clock_s: the plan's maximum runtime must be more than 1 minute; it is {shown}"
         ]
+
+
+@pytest.mark.parametrize(
+    "budget, issue",
+    [
+        (
+            {"gpu_hours": 10001},
+            "budget/gpu_hours: the plan's GPU-hour budget (GPUs x hours) must be at most 10000 GPU-hours"
+            " (this site's maximum); it is 10001",
+        ),
+        (
+            {"gpu_hours": 10, "wall_clock_s": 3000000},
+            "budget/wall_clock_s: the plan's maximum runtime must be at most 720 hours (this site's"
+            " maximum); it is 833.33 hours",
+        ),
+    ],
+)
+def test_a_budget_above_the_sites_maximum_is_refused(budget, issue):
+    """A GPU-hour budget or maximum runtime above the site's ``limits`` (``max_gpu_hours``,
+    ``max_wall_clock_s``) is refused before the plan is proposed or created."""
+    for attempt in (compiler().draft, lambda value: compiler().compile(value, None, HEADER)):
+        with pytest.raises(ValidationError) as refused:
+            attempt(task(budget=budget))
+
+        assert refused.value.code == "invalid_task"
+        assert list(refused.value.info.details["issues"]) == [issue]
+    at_most = compiler().draft(task(budget={"gpu_hours": 10000, "wall_clock_s": 2592000}))
+    assert at_most["task"]["budget"] == {"gpu_hours": 10000, "wall_clock_s": 2592000}
+
+
+@pytest.mark.parametrize(
+    "budget", [{"gpu_hours": 0}, {"gpu_hours": -2}, {"gpu_hours": 5, "wall_clock_s": -1}]
+)
+def test_a_budget_that_is_not_positive_is_refused(budget):
+    with pytest.raises(ValidationError) as refused:
+        compiler().draft(task(budget=budget))
+    assert refused.value.code == "invalid_task"
+
+
+def test_a_budget_with_a_model_operation_count_is_refused_with_what_bounds_a_plan():
+    """No plan counts model operations, so ``max_model_operations`` is refused rather than ignored."""
+    with pytest.raises(ValidationError) as refused:
+        compiler().draft(task(budget={"gpu_hours": 10, "max_model_operations": 20}))
+
+    assert refused.value.code == "invalid_task"
+    issues = refused.value.info.details["issues"]
+    assert any("budget.max_model_operations is not supported" in issue for issue in issues)
+
+
+def test_the_catalog_names_the_sites_largest_budget():
+    assert compiler().input_requirements()["limits"] == {"max_gpu_hours": 10000, "max_wall_clock_s": 2592000}
 
 
 @pytest.mark.parametrize("seconds, shown", [(61, "1.02 minutes"), (600, "10 minutes"), (1800, "30 minutes")])

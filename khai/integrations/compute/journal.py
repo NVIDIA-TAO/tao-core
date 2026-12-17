@@ -38,10 +38,15 @@ from khai.core.errors import (
 )
 
 # The table layout (``compute_metadata``). Version 2 added the indexed ``project`` column, so the
-# Jobs of one Project are read without decoding the whole journal. Version 1 journals are migrated
-# when opened.
-_SCHEMA_VERSION = 2
+# Jobs of one Project are read without decoding the whole journal. Version 3 keys each row by its
+# JobKey itself rather than by its digest, so a row whose record is damaged still names its Job.
+# Version 1 and 2 journals are migrated when opened.
+_SCHEMA_VERSION = 3
 _RECORD_VERSION = 1  # the layout of each stored ``record``, unchanged by the table migrations
+# SQLite's primary result codes for a damaged database file (SQLITE_CORRUPT) and for a file that is
+# not a database (SQLITE_NOTADB), and their messages for Pythons without ``sqlite_errorcode``
+_CORRUPT_CODES = (11, 26)
+_CORRUPT_MESSAGES = ("database disk image is malformed", "file is not a database")
 
 
 def utc_now() -> str:
@@ -53,7 +58,53 @@ def _json(value: Any) -> str:
 
 
 def _key(key: JobKey) -> str:
-    return hashlib.sha256(_json(key.to_dict()).encode()).hexdigest()
+    """The ``job_key`` column of a Job: its JobKey as canonical JSON."""
+    return _json(key.to_dict())
+
+
+def _digest_key(key: JobKey) -> str:
+    """The ``job_key`` column of a Job in a version 1 or 2 journal: the digest of its JobKey."""
+    return hashlib.sha256(_key(key).encode()).hexdigest()
+
+
+def _stored_key(column: Any) -> JobKey | None:
+    """The JobKey a ``job_key`` column names; None when it names none (a digest, or damaged)."""
+    try:
+        return JobKey.from_dict(json.loads(column))
+    except (ValueError, TypeError, KeyError, KhaiError):
+        return None
+
+
+def _named(
+    message: str, key: JobKey | None, submission_key: str | None = None
+) -> tuple[str, dict[str, str]]:
+    """``message`` naming the Job it is about by its plan, Job and submission ids (those known), and
+    those ids as error details; nothing else of the Job's record."""
+    details: dict[str, str] = {}
+    if key is not None:
+        execution = key.execution
+        details = {
+            name: value
+            for name in ("plan_id", "project_id", "run_id", "job_id")
+            if (value := getattr(execution, name)) is not None
+        }
+    if submission_key is not None:
+        details["submission_key"] = submission_key
+    names = [
+        f"{label} {details[name]}"
+        for label, name in (("plan", "plan_id"), ("job", "job_id"), ("submission", "submission_key"))
+        if name in details
+    ]
+    return (f"{message} ({', '.join(names)})" if names else message), details
+
+
+def _corrupt(error: sqlite3.Error) -> bool:
+    """Whether ``error`` says the database file is damaged or is not a database."""
+    code = getattr(error, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return code & 0xFF in _CORRUPT_CODES
+    text = str(error).lower()
+    return isinstance(error, sqlite3.DatabaseError) and any(item in text for item in _CORRUPT_MESSAGES)
 
 
 def _project_column(key: ProjectKey) -> str:
@@ -182,15 +233,15 @@ class JobJournal:
                 )
             db.execute("CREATE TABLE IF NOT EXISTS compute_metadata (version INTEGER NOT NULL)")
             versions = db.execute("SELECT version FROM compute_metadata").fetchall()
-            migrate = False
+            migrate = None
             if not versions:
                 if "compute_metadata" in tables:
                     raise SchemaVersionError(
                         "unsupported_job_journal", "Job journal schema is incomplete"
                     )
                 db.execute("INSERT INTO compute_metadata(version) VALUES(?)", (_SCHEMA_VERSION,))
-            elif versions == [(1,)]:
-                migrate = True
+            elif versions in ([(1,)], [(2,)]):
+                migrate = versions[0][0]
             elif versions != [(_SCHEMA_VERSION,)]:
                 raise SchemaVersionError(
                     "unsupported_job_journal", "Unsupported job journal schema version"
@@ -202,8 +253,10 @@ class JobJournal:
                 "truncated INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0, "
                 "project TEXT)"
             )
-            if migrate:
+            if migrate == 1:
                 self._add_project_column(db)
+            if migrate is not None:
+                self._key_by_job(db)
             db.execute("CREATE INDEX IF NOT EXISTS compute_jobs_project ON compute_jobs(project)")
 
     def _add_project_column(self, db: sqlite3.Connection) -> None:
@@ -213,6 +266,17 @@ class JobJournal:
         for identity, raw in db.execute("SELECT job_key,record FROM compute_jobs").fetchall():
             column = _project_column(project_key(self._decode(raw).handle.key))
             db.execute("UPDATE compute_jobs SET project=? WHERE job_key=?", (column, identity))
+
+    def _key_by_job(self, db: sqlite3.Connection) -> None:
+        """Migrate a version 2 journal (or a version 1 one, after ``_add_project_column``) in the opening
+        transaction: key each row by its record's JobKey instead of its digest. A record that cannot be
+        read, or whose digest is not its row's, fails the open and leaves the journal as it was."""
+        for identity, raw in db.execute("SELECT job_key,record FROM compute_jobs").fetchall():
+            key = self._decode(raw).handle.key
+            if identity != _digest_key(key):
+                message, details = _named("Stored Job does not match its journal indexes", key)
+                raise ConflictError("job_identity_conflict", message, details)
+            db.execute("UPDATE compute_jobs SET job_key=? WHERE job_key=?", (_key(key), identity))
         db.execute("UPDATE compute_metadata SET version=?", (_SCHEMA_VERSION,))
 
     @contextmanager
@@ -223,6 +287,12 @@ class JobJournal:
             with db:
                 yield db
         except sqlite3.Error as error:
+            if _corrupt(error):
+                raise ProviderError(
+                    "job_journal_corrupt",
+                    "Job journal is corrupt and cannot be read; stop its worker, restore the journal from a"
+                    " backup or move it aside, and reconcile its Jobs before retry",
+                ) from None
             code = getattr(error, "sqlite_errorcode", None)
             retryable = isinstance(code, int) and code & 0xFF in (5, 6)
             raise ProviderError(
@@ -253,7 +323,9 @@ class JobJournal:
         )
 
     @staticmethod
-    def _decode(raw: str) -> JobEntry:
+    def _decode(raw: str, key: JobKey | None = None, submission_key: str | None = None) -> JobEntry:
+        """The entry a stored ``record`` holds. A record that cannot be read raises an error naming the
+        Job by ``key`` and ``submission_key``, those known."""
         try:
             data = json.loads(raw)
             fields = {
@@ -270,9 +342,8 @@ class JobJournal:
             if type(data) is not dict or not fields <= set(data) or set(data) - fields - optional:
                 raise ValueError("Invalid stored record shape")
             if type(data["schema_version"]) is not int or data["schema_version"] != _RECORD_VERSION:
-                raise SchemaVersionError(
-                    "unsupported_job_record", "Unsupported stored job record version"
-                )
+                message, details = _named("Unsupported stored job record version", key, submission_key)
+                raise SchemaVersionError("unsupported_job_record", message, details)
             return JobEntry(
                 handle=JobHandle.from_dict(data["handle"]),
                 spec=JobSpec.from_dict(data["spec"]) if data["spec"] is not None else None,
@@ -292,7 +363,8 @@ class JobJournal:
         except SchemaVersionError:
             raise
         except (ValueError, TypeError, KeyError, KhaiError):
-            raise ProviderError("invalid_job_record", "Stored job evidence is malformed") from None
+            message, details = _named("Stored job evidence is malformed", key, submission_key)
+            raise ProviderError("invalid_job_record", message, details) from None
 
     @staticmethod
     def _check(entry: JobEntry, handle: JobHandle) -> JobEntry:
@@ -325,7 +397,7 @@ class JobJournal:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT record FROM compute_jobs WHERE job_key=?", (identity,)).fetchone()
             if row:
-                old = self._check(self._decode(row[0]), handle)
+                old = self._check(self._decode(row[0], handle.key, handle.submission_key), handle)
                 receipt = self._worker_admission(old)
                 if receipt is not None:
                     return receipt
@@ -456,7 +528,7 @@ class JobJournal:
             ).fetchone()
             if row is None:
                 raise NotFoundError("job_not_found", "Job is absent from this journal")
-            old = self._check(self._decode(row[0]), handle)
+            old = self._check(self._decode(row[0], handle.key, handle.submission_key), handle)
             if old.submission_attempt != attempt or old.submission_state not in (
                 SubmissionState.ATTEMPTED,
                 SubmissionState.UNKNOWN,
@@ -581,7 +653,7 @@ class JobJournal:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT record FROM compute_jobs WHERE job_key=?", (identity,)).fetchone()
             if row:
-                entry = self._check(self._decode(row[0]), handle)
+                entry = self._check(self._decode(row[0], handle.key, handle.submission_key), handle)
                 if entry.spec is None and spec is not None:
                     entry = replace(entry, spec=spec)
                     db.execute(
@@ -625,7 +697,7 @@ class JobJournal:
             ).fetchone()
         if row is None:
             raise NotFoundError("job_not_found", "Job is absent from this journal")
-        return self._check(self._decode(row[0]), handle)
+        return self._check(self._decode(row[0], handle.key, handle.submission_key), handle)
 
     def lookup(self, key: JobKey, submission_key: str) -> JobHandle | None:
         if (
@@ -639,7 +711,7 @@ class JobJournal:
             row = db.execute("SELECT record FROM compute_jobs WHERE job_key=?", (_key(key),)).fetchone()
         if row is None:
             return None
-        handle = self._decode(row[0]).handle
+        handle = self._decode(row[0], key, submission_key).handle
         if handle.key != key:
             raise ConflictError("job_identity_conflict", "Stored Job does not match its journal key")
         if handle.submission_key != submission_key:
@@ -664,8 +736,14 @@ class JobJournal:
                 (_project_column(key),),
             ).fetchall()
         entries = self._validated(rows)
-        if any(project_key(entry.handle.key) != key for entry in entries):
-            raise ConflictError("job_identity_conflict", "Stored Job does not match its journal indexes")
+        for entry in entries:
+            if project_key(entry.handle.key) != key:
+                message, details = _named(
+                    "Stored Job does not match its journal indexes",
+                    entry.handle.key,
+                    entry.handle.submission_key,
+                )
+                raise ConflictError("job_identity_conflict", message, details)
         return entries
 
     def empty(self) -> bool:
@@ -692,7 +770,7 @@ class JobJournal:
     def _validated(self, rows: list[tuple[str, str, str]]) -> tuple[JobEntry, ...]:
         entries = []
         for key, submission, raw in rows:
-            entry = self._decode(raw)
+            entry = self._decode(raw, _stored_key(key))
             expected_submission = _json(
                 [
                     entry.handle.key.scope.to_dict(),
@@ -701,9 +779,12 @@ class JobJournal:
                 ]
             )
             if key != _key(entry.handle.key) or submission != expected_submission:
-                raise ConflictError(
-                    "job_identity_conflict", "Stored Job does not match its journal indexes"
+                message, details = _named(
+                    "Stored Job does not match its journal indexes",
+                    entry.handle.key,
+                    entry.handle.submission_key,
                 )
+                raise ConflictError("job_identity_conflict", message, details)
             entries.append(entry)
         return tuple(entries)
 
@@ -717,7 +798,7 @@ class JobJournal:
             ).fetchone()
             if row is None:
                 raise NotFoundError("job_not_found", "Job is absent from this journal")
-            old = self._check(self._decode(row[0]), handle)
+            old = self._check(self._decode(row[0], handle.key, handle.submission_key), handle)
             candidate = update(old)
             if not isinstance(candidate, JobEntry):
                 raise ValidationError("invalid_job_update", "Update must return a validated JobEntry")
@@ -811,7 +892,7 @@ class JobJournal:
             ).fetchone()
             if row is None:
                 raise NotFoundError("job_not_found", "Job is absent from this journal")
-            self._check(self._decode(row[0]), handle)
+            self._check(self._decode(row[0], handle.key, handle.submission_key), handle)
             if type(row[1]) is not bytes or row[2] not in (0, 1):
                 raise ProviderError("invalid_job_logs", "Stored log evidence is malformed")
             data = row[1] + chunk[-self.log_limit_bytes :]
@@ -843,7 +924,7 @@ class JobJournal:
             ).fetchone()
         if row is None:
             raise NotFoundError("job_not_found", "Job is absent from this journal")
-        self._check(self._decode(row[0]), handle)
+        self._check(self._decode(row[0], handle.key, handle.submission_key), handle)
         if type(row[1]) is not bytes or row[2] not in (0, 1) or row[3] not in (0, 1):
             raise ProviderError("invalid_job_logs", "Stored log evidence is malformed")
         original: bytes = row[1]

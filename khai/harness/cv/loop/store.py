@@ -649,20 +649,22 @@ class LoopStore:
             ),
         )
 
-    def gpu_seconds(self, plan_id: str, attempt: int | None = None) -> float:
-        """GPU time charged so far to the plan, or to one of its attempts: its gear steps' and, for each
-        attempt, the GPU time its last read segment measured (``Segment.gpu_seconds``: every segment of
-        the attempt so far)."""
-        steps = "SELECT COALESCE(SUM(gpu_seconds), 0) FROM steps WHERE plan_id = ?"
+    def gpu_seconds(self, plan_id: str, attempt: int | None = None, gear: Gear | None = None) -> float:
+        """GPU time charged so far to the plan's budget, or to one of its attempts: its Data Gear and Model
+        Gear steps' and, for each attempt, the GPU time its last read segment measured
+        (``Segment.gpu_seconds``: every segment of the attempt so far); with ``gear``, that gear's steps
+        only (``Gear.BENCHMARK``: the benchmark scoring, which has its own allowance and is never charged
+        to the plan's budget)."""
+        where, attempts = ("", ()) if attempt is None else (" AND attempt = ?", (attempt,))
+        steps = f"SELECT COALESCE(SUM(gpu_seconds), 0) FROM steps WHERE plan_id = ? AND gear {{}} ?{where}"
+        if gear is not None:
+            return self._connection.execute(steps.format("="), (plan_id, gear.value, *attempts)).fetchone()[0]
         segments = (
             "SELECT COALESCE(SUM(used), 0) FROM (SELECT MAX(gpu_seconds) AS used FROM segments"
-            " WHERE plan_id = ?{} GROUP BY attempt)"
+            f" WHERE plan_id = ?{where} GROUP BY attempt)"
         )
-        where, parameters = ("", (plan_id,)) if attempt is None else (" AND attempt = ?", (plan_id, attempt))
-        total = 0.0
-        for query in (steps + where, segments.format(where)):
-            total += self._connection.execute(query, parameters).fetchone()[0]
-        return total
+        charged = self._connection.execute(steps.format("!="), (plan_id, Gear.BENCHMARK.value, *attempts))
+        return charged.fetchone()[0] + self._connection.execute(segments, (plan_id, *attempts)).fetchone()[0]
 
     def add_segment(self, segment: Segment) -> None:
         self._connection.execute(

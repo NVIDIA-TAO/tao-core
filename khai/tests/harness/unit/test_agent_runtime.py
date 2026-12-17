@@ -162,15 +162,6 @@ def test_a_run_that_times_out_while_saving_a_checkpoint_reports_the_last_one_it_
     assert pending_tool_calls(context.last_checkpoint.exchange) == ()
 
 
-def test_only_a_tool_bound_read_only_is_read_only_to_its_agent():
-    """A plan agent's run interrupted with only read-only calls pending is closed, not left waiting
-    for reconciliation (``ChatService.supervise_agent``): only a binding marked ``READ_ONLY`` counts,
-    never one whose effect is unknown, nor a tool the agent does not have."""
-    assert TaskAgent(_definition(), _Model(), _builder()).read_only("echo") is False
-    agent = TaskAgent(_definition(), _Model(), _builder(ToolEffect.READ_ONLY))
-    assert agent.read_only("echo") is True and agent.read_only("finish") is False
-
-
 FAST_RETRIES = RetryPolicy(max_retries=5, base_seconds=0.001, max_backoff_seconds=0.002)
 
 
@@ -418,3 +409,58 @@ def test_agent_context_telemetry_keeps_correlation_and_budget_failures():
     assert prepared.measurements["input_budget_tokens"] == 1500
     assert prepared.attributes["memory_status"] == "disabled"
     assert all("PRIVATE_TASK" not in str(event.to_dict()) for event in events)
+
+
+class _CutOffModel:
+    """Answers in ``pieces``: each but the last stopped by the output limit (``max_tokens``)."""
+
+    def __init__(self, *pieces):
+        self.requests, self.pieces = [], list(pieces)
+
+    async def generate(self, request):
+        self.requests.append(request)
+        text = self.pieces.pop(0)
+        finish = FinishReason.MAX_TOKENS if self.pieces else FinishReason.END_TURN
+        return LLMTurn(text=text, finish_reason=finish, usage=TokenUsage(input_tokens=10, output_tokens=7))
+
+
+def test_an_answer_the_output_limit_cut_off_is_continued_and_delivered_whole(caplog):
+    model = _CutOffModel('```json\n{"a": ', '1, "b": ', "2}\n```")
+    with caplog.at_level(logging.INFO, logger="khai.harness.tools.loop"):
+        result = _loop(model, _definition())
+    assert result.turn.text == '```json\n{"a": 1, "b": 2}\n```'
+    assert result.turn.finish_reason is FinishReason.END_TURN and result.turn.usage.output_tokens == 21
+    assert result.exchange == ()  # the pieces are one answer, not an exchange
+    last = model.requests[-1].messages[2:]
+    assert [m.role for m in last] == [Role.ASSISTANT, Role.USER, Role.ASSISTANT, Role.USER]
+    assert [m.content for m in last[::2]] == ['```json\n{"a": ', '1, "b": ']
+    assert "cut off by the output limit" in last[1].content
+    assert sum("llm.answer_continued" in r.getMessage() for r in caplog.records) == 2
+
+
+def test_a_continued_answer_never_writes_its_pieces_into_the_checkpoints():
+    """The engine refuses a result whose messages rewrite a checkpoint's (``agent_run_history_changed``):
+    the pieces and the requests to continue go only to the model."""
+    snapshots = []
+
+    async def checkpoint(snapshot):
+        snapshots.append(snapshot)
+
+    model = _CutOffModel("a", "b", "c")
+    context = ContextInput(definition=_definition(), task={"instruction": "go"})
+    result = asyncio.run(
+        run_tool_loop(model, _builder(), context, ToolContext(owner="s", checkpoint=checkpoint))
+    )
+
+    assert result.turn.text == "abc" and len(model.requests) == 3
+    assert snapshots and all(snapshot.exchange == result.exchange == () for snapshot in snapshots)
+
+
+def test_an_answer_is_continued_at_most_the_allowed_times_and_within_the_model_turns():
+    model = _CutOffModel("a", "b", "c", "d", "e", "f")
+    result = _loop(model, _definition())
+    assert len(model.requests) == 4 and result.turn.text == "abcd"
+    assert result.turn.finish_reason is FinishReason.MAX_TOKENS
+    model = _CutOffModel("a", "b", "c")
+    result = _loop(model, _definition(max_model_turns=2))
+    assert len(model.requests) == 2 and result.turn.text == "ab"

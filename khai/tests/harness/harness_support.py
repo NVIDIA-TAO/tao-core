@@ -93,6 +93,15 @@ def task(**changes: Any) -> dict[str, Any]:
     return value
 
 
+def dataset_folder(root: Path, name: str) -> str:
+    """A dataset folder ``root/name`` in the prepared layout (an ``annotations.jsonl`` and an ``images/``
+    folder), as the planner's dataset check finds one; its path."""
+    folder = root / name
+    (folder / "images").mkdir(parents=True, exist_ok=True)
+    (folder / "annotations.jsonl").write_text('{"sample_id": "s1", "file_name": "s1.jpg"}\n')
+    return str(folder)
+
+
 def scenario(**changes: Any) -> dict[str, Any]:
     value = copy.deepcopy(SCENARIO)
     value.update(changes)
