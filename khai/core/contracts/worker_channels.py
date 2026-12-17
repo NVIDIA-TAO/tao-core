@@ -171,3 +171,15 @@ def has_gpu_devices(
         index in listed and (gpu_type is None or gpu_matches(listed[index].name, gpu_type))
         for index in devices
     )
+
+
+def gpu_indexes(registration: WorkerRegistration, gpu_type: str | None = None) -> tuple[int, ...]:
+    """The host indexes of the worker's GPUs of ``gpu_type`` (every GPU when None), in index order."""
+    return tuple(
+        sorted(gpu.index for gpu in registration.gpus if gpu_type is None or gpu_matches(gpu.name, gpu_type))
+    )
+
+
+def has_gpu_count(registration: WorkerRegistration, count: int, gpu_type: str | None = None) -> bool:
+    """Whether the worker lists at least ``count`` GPUs of ``gpu_type`` (any GPUs when None)."""
+    return len(gpu_indexes(registration, gpu_type)) >= count

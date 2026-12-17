@@ -13,6 +13,25 @@ supervisor judges the stage against its targets, then:
 - every target met: finish with that stage as the candidate to deploy;
 - nothing left to try: finish as exhausted.
 
+A budget that runs out (the plan's wall time, the plan's or the attempt's GPU hours) cancels the running
+stage like a stop, but returns the decision to the plan supervisor: once the wall time is used only
+``finish`` is allowed (``wall_time_exhausted``), and once the GPU hours are, no next teacher fits. The
+cancelled stage keeps what its gear measured before it stopped (the Data Gear's best checkpoint so far:
+the kept round's, else the starting one with its baseline), so finishing delivers it, writes the final
+record and reports the plan's end. A user's stop ends the plan ``stopped`` and delivers nothing.
+
+Once the plan supervisor finished a plan whose request gave a benchmark (one its staging did not skip),
+that delivers a Data Gear checkpoint and that ended inside its budget, the plan runs on (``running``,
+its ``finish`` answers ``scoring``): one ``benchmark`` stage scores that checkpoint and the one its
+attempt started from on the sealed benchmark
+(``ServicePorts.benchmark``), on its own GPU allowance (``planner.plan.final_benchmark_gpu_hours``) apart
+from the plan's budget and wall time, then the plan ends as decided and its delivery gets the score. A
+plan whose wall time or GPU hours ran out starts nothing more: its record says the test set was not
+scored and why. The plan supervisor, its views
+(``status``, ``attempt_result``, ``diagnose``) and every decision see nothing of it: it runs after the
+last decision, and only the delivery (``report.json``, ``report.md``, the model card) and the user's
+``ended`` item show it.
+
 Write actions take a caller-chosen ``idempotency_key``: repeating a call returns the first
 response, and reusing a key for different arguments is a conflict. Write actions only change
 stored state; ``reconcile`` is what submits, polls and cancels jobs.
@@ -68,7 +87,15 @@ refuses it as ``segment_refused``) and the next ``reconcile`` submits it; once i
 for the supervisor again with the segment's digest as its reason. A segment that failed with one of
 ``RESUMABLE_CODES`` fails the plan as a gear stage does, and ``resume_plan`` runs it again. The
 attempt's segments share one GPU allowance (``_attempt_allowance``): a segment is refused once it is
-used, and a running one is cancelled when it passes it.
+used, and a running one is cancelled when it passes it. Its Model Gear (``start_model_gear``) starts from
+the attempt's kept checkpoint (its Data Gear stage record, ``_attempt_result``) and runs as a gear stage
+(``_running_model_gear``), which measures what the segments do not: the deployed model's latency and
+memory on the deployment target. The attempt runs no segment after it (``model_gear_started``).
+
+Whenever the latest attempt's Data Gear stage meets the accuracy KPI but a performance target is not met
+(a segment measures no latency or memory: not met), its Model Gear is due (``_model_gear_due``, the
+status' ``model_gear_due``) while the wall time and GPU hours allow it: the next segment, ``propose`` and
+an ``exhausted`` ``finish`` are refused (``model_gear_due``) until the supervisor starts it.
 """
 
 import hashlib
@@ -101,6 +128,7 @@ from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
 from khai.harness.cv.documents import plain
+from khai.harness.cv.errors import fail
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
 from khai.harness.cv.loop import plan_index, request_trace, root_cause_report, run_record
@@ -129,7 +157,7 @@ from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.segment_session import SegmentSessions, plan_methods, segment_job_id
 from khai.harness.cv.segments import BUILTINS, OP_MODULES, OPS
-from khai.harness.cv.targets import ACCURACY, PERFORMANCE, Gear, bound, meets, targets
+from khai.harness.cv.targets import ACCURACY, JUDGED_GEARS, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
     FROM_DEFAULT,
     INVALID_PLAN_SPEC,
@@ -276,6 +304,15 @@ REPORT_TEXTS = {
         " continues where it stopped."
     ),
 }
+# What the ``ended`` item of a plan whose request gave a benchmark adds: its test set
+# (``run_record.test_set``).
+TEST_SET_TEXT = (
+    "Test set (the sealed benchmark, held out: never trained on and never used to choose, so its score is"
+    " independent of the tuning-set results above): {test_set}."
+)
+# What the ``ended`` item of a plan that delivered a model file adds: the file and its size (the model
+# card's ``size`` and ``size_bytes``).
+MODEL_SIZE_TEXT = "Delivered model file: {file}, {size} ({size_bytes:,} bytes)."
 PREFLIGHT_FAILED = ErrorCode.WORKER_PREFLIGHT_FAILED.value  # a step's error code that fails its plan
 # A step's error code that fails its plan until the plan scheduler resumes it by itself.
 RATE_LIMITED = ErrorCode.VLM_RATE_LIMITED.value
@@ -325,7 +362,7 @@ PLAN_IDS_SCHEMA = {
 }
 _STAGE_REF = {
     "attempt": {"type": "integer", "minimum": 1},
-    "stage": {"enum": [gear.value for gear in Gear]},
+    "stage": {"enum": [gear.value for gear in JUDGED_GEARS]},
 }
 ARGUMENTS_MESSAGE = "The arguments do not match the tool schema"
 # A partial TaskSpec: only the fields the user changed. The new task is checked in full later.
@@ -443,7 +480,9 @@ def _new_plan_id() -> str:
 
 @dataclass(frozen=True)
 class ServicePorts:
-    """``execution`` runs operation Jobs; ``model_gear`` runs Model Gear requests. ``context`` is
+    """``execution`` runs operation Jobs; ``model_gear`` runs Model Gear requests; ``benchmark`` scores a
+    plan's final checkpoint on its sealed benchmark once (None: no plan is scored, and its record says
+    so). ``context`` is
     the site the plans are made against (its bindings are the teachers), ``defaults`` the site's task
     defaults and ``stages`` the Data Gear and Model Gear stages (the scripted recipes of
     ``cv/recipes.py`` by default, or the gear sessions). ``vlm_check`` checks a VLM model a request
@@ -455,6 +494,7 @@ class ServicePorts:
     execution: ExecutionPort
     model_gear: ExecutionPort
     context: CvContext
+    benchmark: ExecutionPort | None = None
     defaults: SiteDefaults = field(default_factory=SiteDefaults)
     stages: Mapping[Gear, tuple[Step, ...]] = field(default_factory=lambda: STAGES)
     clock: Callable[[], float] = time.time
@@ -507,17 +547,31 @@ class CvService:
         )
         self._stages = ports.stages
         self._compiler = PlanCompiler(ports.context, ports.defaults, ports.vlm_check, ports.workers)
-        self._runner = StageRunner(
-            ports.store,
-            {Gear.DATA: ports.execution, Gear.MODEL: ports.model_gear},
-            ports.stages,
-            telemetry=ports.telemetry,
-        )
+        backends = {Gear.DATA: ports.execution, Gear.MODEL: ports.model_gear}
+        if ports.benchmark is not None:
+            backends[Gear.BENCHMARK] = ports.benchmark
+        self._runner = StageRunner(ports.store, backends, ports.stages, telemetry=ports.telemetry)
         self._workspace = workspace
         self._recorded_profiles: dict[str, Any] = {}  # by plan: its record's DEFT profile (it never changes)
         self._run_seconds: dict[str, float] = {}  # by plan that ran to its end: how long it ran
 
     def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
+        """The site's catalog: its model rows (of ``task_profile`` when given), the recipes and the
+        planning inputs; ``unknown_task`` for a task profile the site does not have, naming the ones it
+        has (``details.task_profiles``: each id and category), so a filter never reads as an empty
+        catalog (QAB-070)."""
+        if task_profile is not None and task_profile not in self._context.tasks.ids():
+            known = [
+                {"id": key, "category": self._context.tasks.describe(key)["category"]}
+                for key in self._context.tasks.ids()
+            ]
+            fail(
+                ErrorCode.UNKNOWN_TASK,
+                f"No task profile {task_profile!r}; the site's task profiles: "
+                + ", ".join(f"{t['id']} ({t['category']})" for t in known)
+                + ". Ask again with one of them, or without a task profile for every model",
+                details={"task_profiles": known},
+            )
         recipes = {
             gear.value: [{"step": step.name, "operation": step.operation} for step in steps]
             for gear, steps in self._stages.items()
@@ -741,7 +795,7 @@ class CvService:
     def attempt_result(self, plan_id: str, number: int) -> dict[str, Any]:
         self._owned_plan(plan_id)
         attempt = self._attempt(plan_id, number)
-        stages = [stage for stage in self._store.stages(plan_id) if stage.attempt == number]
+        stages = [stage for stage in self._loop_stages(plan_id) if stage.attempt == number]
         return {
             "attempt": number,
             "revision": attempt.revision,
@@ -785,7 +839,7 @@ class CvService:
             return masked_json({**found, "attempt": None, "stages": []})
         chosen = self._attempt(plan_id, number)
         stages = []
-        for stage in self._store.stages(plan_id):
+        for stage in self._loop_stages(plan_id):
             if stage.attempt != number:
                 continue
             sessions = self._runner.evidence(stage)
@@ -867,7 +921,7 @@ class CvService:
         details) and every plan command with its handling. A typed read of the plan store: no other
         plan or owner can be reached through it. Secrets are masked."""
         plan = self._owned_plan(plan_id)
-        stages = self._store.stages(plan_id)
+        stages = self._loop_stages(plan_id)
         return masked_json(
             {
                 "plan_id": plan_id,
@@ -1259,11 +1313,14 @@ class CvService:
             return self._once(call, lambda: self._run_segment(self._owned_plan(plan_id), segment))
 
     def segment_status(self, plan_id: str) -> dict[str, Any]:
-        """The plan's status and reason, its segments (each one's attempt, status, GPU hours and digest)
-        and the running one's progress."""
+        """The plan's status and reason, its segments (each one's attempt, status, GPU hours and digest),
+        the running one's progress and, when its Model Gear is due, ``model_gear_due``."""
         view = self._view(self._owned_plan(plan_id))
         fields = ("plan_id", "status", "next", "reason", "budget", "segments", "active")
-        return {key: view.get(key) for key in fields}
+        shown = {key: view.get(key) for key in fields}
+        if "model_gear_due" in view:
+            shown["model_gear_due"] = view["model_gear_due"]
+        return shown
 
     def step_result(self, plan_id: str, ref: str) -> dict[str, Any]:
         """The result of a completed step of the plan's latest attempt, ``<segment>.<step>``; refused
@@ -1696,10 +1753,21 @@ class CvService:
         self, plan: Plan, event: str, ref: str | None = None, text: str | None = None, **fields: Any
     ) -> dict[str, Any]:
         """A ``to_report`` item: whose plan, the event, its ``ref`` (what ``reported`` names) and the
-        ``text`` the user is told (``REPORT_TEXTS[text or event]``, filled from ``fields``)."""
+        ``text`` the user is told (``REPORT_TEXTS[text or event]``, filled from ``fields``; a plan's plain
+        ``ended`` text, for a request that gave a benchmark, with its test set: ``TEST_SET_TEXT``, and for
+        a plan that delivered a model file, with its size: ``MODEL_SIZE_TEXT``)."""
+        plain = text is None
         text = REPORT_TEXTS[text or event].format(plan_id=plan.plan_id, status=plan.status.value, **fields)
         if event == "submitted":
             text += "\n\n" + self._execution_facts(plan)["execution_disclosure"]
+        if event == "ended" and plain and "benchmark" in self._record_data(plan):
+            text += "\n\n" + TEST_SET_TEXT.format(test_set=self._test_set(plan))
+        if event == "ended" and plain:
+            card = _delivered_json(self._workspace / plan.plan_id / DELIVERY_DIR, MODEL_CARD) or {}
+            if card.get("file") and isinstance(card.get("size_bytes"), int) and card.get("size"):
+                text += "\n\n" + MODEL_SIZE_TEXT.format(
+                    file=card["file"], size=card["size"], size_bytes=card["size_bytes"]
+                )
         return {
             **self._entry(plan),
             "event": event,
@@ -1736,7 +1804,7 @@ class CvService:
         that judges candidates never fails on a step, so it is never one."""
         if plan.status is not LoopStatus.FAILED or not self._judges_nothing(plan):
             return False
-        stages = self._store.stages(plan.plan_id)
+        stages = self._loop_stages(plan.plan_id)
         if not stages:
             return False
         steps = self._store.steps(stages[-1])
@@ -1751,7 +1819,7 @@ class CvService:
         its worker stopped its Jobs (``worker_stopped``) or its gap analysis was rate-limited
         (``rate_limited``), and it resumes by itself or no more (``..._final``). A plan run in
         segments failed with its last segment's error code."""
-        stages = self._store.stages(plan.plan_id)
+        stages = self._loop_stages(plan.plan_id)
         steps = self._store.steps(stages[-1]) if stages else []
         segments = self._store.segments(plan.plan_id)  # a plan run in segments: its last one failed it
         code = segments[-1].error_code if segments else None
@@ -1775,7 +1843,7 @@ class CvService:
     def _unreported_stages(self, plan: Plan) -> list[dict[str, Any]]:
         """The running plan's ended stages the user was not told about (``progress``), and its
         decision when it is overdue (``decision_overdue``)."""
-        stages = self._store.stages(plan.plan_id)
+        stages = self._loop_stages(plan.plan_id)
         ended = [
             stage for stage in stages if stage.ended_at is not None and stage.progress_reported_at is None
         ]
@@ -1887,6 +1955,8 @@ class CvService:
         require_schema(PROPOSAL_SCHEMA, proposal, "invalid_proposal", ARGUMENTS_MESSAGE)
         plan = self._awaiting_decision(plan_id)
         self._allowed(plan, "propose")
+        self._refuse_past_deadline(plan)
+        self._refuse_while_model_gear_due(plan, "the next teacher")
         self._record_judgment(plan, proposal["judgment"])
         number = len(self._store.attempts(plan_id)) + 1
         if number > plan.max_teachers:
@@ -1911,18 +1981,26 @@ class CvService:
         require_schema(MODEL_GEAR_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
         plan = self._awaiting_decision(plan_id)
         self._allowed(plan, "model-gear")
-        if self._ports.segments is not None:
-            raise ValidationError(
-                ErrorCode.NOT_IMPLEMENTED.value,
-                "A plan run in segments has no Model Gear yet: finish with the teacher, or try another one",
-                {"part": "model_gear"},
-            )
-        latest = self._store.stages(plan_id)[-1]
-        if latest.gear is not Gear.DATA or latest.status is not StageStatus.SUCCEEDED:
+        self._refuse_past_deadline(plan)
+        # A plan run in segments has its attempt's Data Gear stage once a segment kept a checkpoint
+        # (``_attempt_result``): the Model Gear starts from that kept checkpoint.
+        stages = self._loop_stages(plan_id)
+        current = len(self._store.attempts(plan_id))
+        latest = stages[-1] if stages else None
+        if (
+            latest is None
+            or latest.attempt != current
+            or latest.gear is not Gear.DATA
+            or latest.status is not StageStatus.SUCCEEDED
+        ):
             raise ConflictError(
                 "model_gear_not_ready",
-                "The Model Gear needs the latest attempt's Data Gear stage to have succeeded",
-                {"attempt": latest.attempt, "stage": latest.gear.value},
+                "The Model Gear needs the latest attempt's Data Gear stage to have succeeded (a plan run in"
+                " segments: a segment of the attempt kept a checkpoint)",
+                {
+                    "attempt": current,
+                    "stage": None if latest is None or latest.attempt != current else latest.gear.value,
+                },
             )
         judged = self._record_judgment(plan, decision["judgment"])["targets"]
         performance_met = all(judged[name]["met"] for name in PERFORMANCE if name in judged)
@@ -1980,15 +2058,24 @@ class CvService:
     def _finish(self, plan_id: str, decision: Any) -> dict[str, Any]:
         require_schema(DECISION_SCHEMA, decision, "invalid_decision", ARGUMENTS_MESSAGE)
         plan = self._awaiting_decision(plan_id)
+        decision = self._ended_as(plan, decision)
         self._allowed(plan, "finish", decision["kind"])
+        if decision["kind"] == LoopStatus.EXHAUSTED.value:
+            self._refuse_while_model_gear_due(plan, "finishing exhausted")
         self._record_judgment(plan, decision["judgment"])
         status = LoopStatus(decision["kind"])
         outcome = {"action": "finish", "kind": status.value, **_decision_fields(decision)}
         if status is LoopStatus.CANDIDATE_FOUND:
             outcome["candidate"] = self._candidate(plan_id, decision["candidate"])
         plan = self._revise(plan, outcome)
+        scoring = self._unscored_reason(plan) is None
+        if scoring:  # the final checkpoint is chosen: the plan runs on while it is scored once, then ends
+            status = LoopStatus.RUNNING
+            self._start_scoring(plan)
         self._store.update_plan(replace(plan, status=status, reason=decision["reason"]))
-        response = {"plan_id": plan_id, "status": status.value, "revision": plan.revision}
+        response = {"plan_id": plan_id, "status": status.value, "revision": plan.revision, "scoring": scoring}
+        if "kind_asked" in decision:
+            response["kind_asked"] = decision["kind_asked"]
         if "candidate" in outcome:
             response["candidate"] = outcome["candidate"]
         delivered = outcome.get("candidate") or self._best_data_gear(plan_id)
@@ -1997,13 +2084,28 @@ class CvService:
             self._end_segments(plan_id)
         return response
 
+    def _ended_as(self, plan: Plan, decision: Mapping[str, Any]) -> Mapping[str, Any]:
+        """A workflow that judges no candidate ends only ``completed`` (``Workflow.profile``): its
+        ``exhausted`` finish (nothing more to do, e.g. after a failed step its supervisor cannot fix) ends
+        it ``completed``, so a plan never waits on a finish its workflow refuses; its record still reports
+        the failed step (``stop_case`` ``step_failed``). The decision keeps the kind it asked for
+        (``kind_asked``)."""
+        ends_as = self._profile(plan).ends_as
+        if decision["kind"] == LoopStatus.EXHAUSTED.value and LoopStatus.EXHAUSTED.value not in ends_as:
+            if LoopStatus.COMPLETED.value in ends_as:
+                return {**decision, "kind": LoopStatus.COMPLETED.value, "kind_asked": decision["kind"]}
+        return decision
+
     def _best_data_gear(self, plan_id: str) -> dict[str, Any] | None:
         """Without a candidate, the best checkpoint the plan has: the latest succeeded Data Gear
         stage's (its run's best, which may be the starting checkpoint; a training-only run's trained
-        one), named after the teacher.
+        one), or the latest one a budget cancelled after its run measured a checkpoint (the best of
+        the steps it completed: the kept round's, else the starting one), named after the teacher.
         """
         for stage in reversed(self._store.stages(plan_id)):
-            if stage.gear is Gear.DATA and stage.status is StageStatus.SUCCEEDED:
+            kept = ((stage.outcome or {}).get("artifacts") or {}).get("checkpoint")
+            stopped = stage.status is StageStatus.CANCELLED and kept is not None
+            if stage.gear is Gear.DATA and (stage.status is StageStatus.SUCCEEDED or stopped):
                 return {
                     "attempt": stage.attempt,
                     "stage": stage.gear.value,
@@ -2020,13 +2122,15 @@ class CvService:
         a local file and the workflow delivers a checkpoint: a gap analysis alone delivers no model),
         its model card (``model_card.json``: the task, the deployed model, where it came from, every
         target with its judged value and ``met``, the KPI's change from the baseline (``kpi_change``,
-        ``run_record.kpi_change``) and the file's sha256),
+        ``run_record.kpi_change``), the file's sha256 and its size: ``size_bytes`` and ``size`` in MB,
+        ``run_record.model_size``),
         the plan's run record (``report.json``, final) and ``report.md`` printed from it (``run_record``),
         and for a plan whose last gap analysis wrote a root-cause ledger, the ledger
         (``root_cause_ledger.json``) and its report (``root_cause_report_round_<nn>.md``,
         ``root_cause_report``; none, and the plan still delivers, for a ledger of another schema or one
         that does not read as its own).
-        Returns where they are, with the card's ``kpi_change`` and the record's ``outcome`` (None for the
+        Returns where they are, with the delivered model's size (``model_size``: ``bytes`` and ``text``;
+        None without a model file), the card's ``kpi_change`` and the record's ``outcome`` (None for the
         DEFT loop), and for a plan that ran DEFT rounds their table (``rounds``, ``run_record.rounds``: what
         each round mined or generated, its training set and its tuning-set scores after training), for the
         plan supervisor to report.
@@ -2050,6 +2154,7 @@ class CvService:
         task = plan.spec["source_task"]
         targets = self._view(plan)["targets"]
         judged = self._judged(plan.plan_id, candidate, decision["judgment"])
+        size = delivered.stat().st_size if delivered else None
         card = {
             "plan_id": plan.plan_id,
             "revision": plan.revision,
@@ -2062,16 +2167,20 @@ class CvService:
             "targets": {name: _card_target(target, judged.get(name, {})) for name, target in targets.items()},
             "file": delivered.name if delivered else None,
             "sha256": _sha256(delivered) if delivered else None,
+            "size_bytes": size,
+            "size": run_record.model_size(size) if size is not None else None,
             "source": candidate.get("checkpoint"),
             **({"files": files} if files else {}),
             **({"mined": mined} if (mined := _mined_summary(directory, files)) else {}),
         }
         record = self._write_record(self._store.plan(plan.plan_id), card)
         card["kpi_change"] = run_record.kpi_change(record)
+        card["test"] = {"test_set": record["header"]["test_set"], "score": record["final"]["test"]}
         (directory / MODEL_CARD).write_text(json.dumps(card, indent=2))
         delivery = {
             "directory": str(directory),
             "model": str(delivered) if delivered else None,
+            "model_size": {"bytes": size, "text": card["size"]} if size is not None else None,
             "model_card": str(directory / MODEL_CARD),
             "report": str(directory / run_record.REPORT_FILE),
             "record": str(directory / run_record.RECORD_FILE),
@@ -2095,10 +2204,11 @@ class CvService:
     def _write_record(self, plan: Plan, card: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """The plan's run record and its report into the delivery folder: ``final`` with the delivered
         model ``card`` or once a failed workflow step ended the plan (``_step_failed``), else ``running``
-        (written each time a gear stage ends or its run finishes a step). Returns the record."""
+        (written each time a gear stage ends or its run finishes a step, and while the plan's benchmark scores
+        its delivered model). Returns the record."""
         directory = self._workspace / plan.plan_id / DELIVERY_DIR
         directory.mkdir(parents=True, exist_ok=True)
-        final = card is not None or self._step_failed(plan)
+        final = (card is not None and not self._scoring(plan.plan_id)) or self._step_failed(plan)
         state = run_record.FINAL if final else run_record.RUNNING
         record = run_record.build(self._record_inputs(plan, card), state)
         (directory / run_record.RECORD_FILE).write_text(json.dumps(record, indent=2))
@@ -2110,17 +2220,12 @@ class CvService:
         by the latest judged stage), the budget, every attempt's Data Gear rounds, the model card, and
         for a plan that runs one workflow rather than the DEFT loop (its plan supervisor may only
         finish it) its ``outcome``: the workflow, what its stage measured and the gap report it
-        delivered."""
-        stages = self._store.stages(plan.plan_id)
+        delivered, and its benchmark scoring (``test``, ``_benchmark_test``)."""
+        stages = self._loop_stages(plan.plan_id)
         attempts = self._store.attempts(plan.plan_id)
         workflow = self._workflow(plan)
         profile = workflow.profile()
-        skipped = {
-            role
-            for stage in stages
-            for role in (((stage.outcome or {}).get("signals") or {}).get("skipped_datasets") or {})
-        }
-        data = run_record.data_of(plan.spec["source_task"]["data"], skipped)
+        data = self._record_data(plan)
         kpi = targets(plan.spec["gears"])[ACCURACY]
         judged = (card or {}).get("targets", {}).get(ACCURACY)
         if judged is None:
@@ -2160,6 +2265,7 @@ class CvService:
             "progress": self._live_progress(stages),
             "wall_seconds": self._ports.clock() - plan.started_at if plan.started_at is not None else None,
             "outcome": None if "propose" in profile.actions else self._outcome(plan, workflow, stages, card),
+            "test": self._benchmark_test(plan),
         }
 
     def _outcome(
@@ -2257,7 +2363,7 @@ class CvService:
     def _ended_by_killed_job(self, plan: Plan) -> bool:
         """Whether ``plan`` ended ``exhausted`` because its last stage's Job was killed (``killed_job``):
         a plan that ended so before a killed Job failed its plan instead, and that resumes like one."""
-        stages = self._store.stages(plan.plan_id)
+        stages = self._loop_stages(plan.plan_id)
         killed = bool(stages) and _killed_failure(self._store.steps(stages[-1])) is not None
         return plan.status is LoopStatus.EXHAUSTED and killed
 
@@ -2298,7 +2404,7 @@ class CvService:
                 {"auto_resumes": plan.auto_resumes},
             )
         now = self._ports.clock()
-        if self._ports.segments is not None:
+        if self._ports.segments is not None and not self._model_gear_ended_last(plan):
             if not self._store.segments(plan.plan_id):
                 raise ConflictError(
                     "plan_not_resumable",
@@ -2307,7 +2413,7 @@ class CvService:
                     {"status": plan.status.value},
                 )
             return self._resume_segment(plan, automatic, runtime_config, now)
-        stage = self._store.stages(plan.plan_id)[-1]
+        stage = self._loop_stages(plan.plan_id)[-1]
         if runtime_config:
             self._change_runtime_config(stage, runtime_config)
         rate_limited = _rate_limited_failure(self._store.steps(stage)) is not None
@@ -2436,6 +2542,7 @@ class CvService:
             "budget": {"gpu_hours": self._attempt_allowance(plan, attempt) / SECONDS_PER_HOUR},
             "ops": list(SEGMENT_OPS),
             "rounds": gears["data_gear"].get("iterations", 1),
+            "workflow": task["workflow"],
             **({"gpu_type": task["gpu_type"]} if task.get("gpu_type") else {}),
             **({"gpu_devices": list(devices)} if devices else {}),
         }
@@ -2463,6 +2570,14 @@ class CvService:
                 {"status": plan.status.value},
             )
         attempt = self._store.attempts(plan.plan_id)[-1]
+        if self._model_gear_ended_last(plan):
+            raise ConflictError(
+                "model_gear_started",
+                f"Attempt {attempt.number} ran its Model Gear: its rounds are over. Finish the plan, or"
+                " propose the next teacher",
+                {"attempt": attempt.number},
+            )
+        self._refuse_while_model_gear_due(plan, "another segment")
         allowance = self._attempt_allowance(plan, attempt)
         used = self._store.gpu_seconds(plan.plan_id, attempt.number)
         if used >= allowance:
@@ -2526,7 +2641,7 @@ class CvService:
         last = segments[-1] if segments else None
         if last is None or last.status.terminal:
             if plan.status is LoopStatus.STOPPING:
-                self._end_segments(plan.plan_id)
+                self._close_segments(plan.plan_id)
                 with self._store.transaction():
                     self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
             return
@@ -2615,12 +2730,20 @@ class CvService:
             plan_status=plan.status.value,
         )
 
+    def _close_segments(self, plan_id: str) -> None:
+        """Once a plan run in segments stopped (once no segment runs): close its open containers and keep
+        what its segments made, the partial artifacts of its completed Jobs (US-064)."""
+        segments = self._store.segments(plan_id)
+        if segments:
+            self._segment_sessions().close(segments[-1].job_id)
+
     def _end_segments(self, plan_id: str) -> None:
-        """Once a plan run in segments ended (``finish``, or a stop once no segment runs): close its open
-        containers and remove what its segments made (``SegmentSessions.clean``), keeping each attempt's
-        kept checkpoint, which a stopped plan has not delivered. The checkpoint ``finish`` copied into the
-        delivery folder is not kept in the runner's cache: the cache names an object by its sha256, which
-        the model card records for the delivered file."""
+        """Once a plan run in segments ended for good (``finish``, or a failed plan a replan replaced): close
+        its open containers and remove the large files its segments made (``SegmentSessions.clean``, which
+        keeps every file up to the CV defaults' ``planner.plan.clean_keep_bytes`` as the evidence of what
+        ran), keeping each attempt's kept checkpoint. The checkpoint ``finish`` copied into the delivery
+        folder is not kept in the runner's cache: the cache names an object by its sha256, which the model
+        card records for the delivered file."""
         segments = self._store.segments(plan_id)
         if not segments:
             return
@@ -2636,7 +2759,8 @@ class CvService:
             and (checkpoint := stage.outcome["artifacts"].get("checkpoint"))
             and PurePosixPath(urlparse(str(checkpoint)).path).name != delivered
         ]
-        removed = sessions.clean([segment.job_id for segment in segments], kept)
+        limit = self._context.defaults["planner"]["plan"]["clean_keep_bytes"]
+        removed = sessions.clean([segment.job_id for segment in segments], kept, limit)
         log_event(_LOGGER, "plan.cleaned", plan_id=plan_id, **removed)
 
     def _attempt_result(
@@ -2734,14 +2858,26 @@ class CvService:
         }
 
     def _reconcile(self, plan: Plan) -> None:
-        if past_deadline(plan.deadline, self._ports.clock()) and plan.status is not LoopStatus.STOPPING:
-            with self._store.transaction():
-                self._stop(plan, WALL_TIME_REASON)
-            plan = self._store.plan(plan.plan_id)
-            if plan.status.terminal:
-                return
+        """Advance the plan's running stage, or drain it once the plan is stopping or a budget ran out
+        (``_budget_stop``: the wall time or the GPU hours). A budget stop ends the stage like any other
+        end: the plan waits for the plan supervisor, who finishes it, so its best checkpoint so far is
+        delivered and its end reported. A plan run in segments is stopped once its wall time is used and
+        reconciles its segment (``_reconcile_segment``), or its running Model Gear stage as a gear stage
+        (``_running_model_gear``)."""
         if self._ports.segments is not None:
-            self._reconcile_segment(plan)
+            if past_deadline(plan.deadline, self._ports.clock()) and plan.status is not LoopStatus.STOPPING:
+                with self._store.transaction():
+                    self._stop(plan, WALL_TIME_REASON)
+                plan = self._store.plan(plan.plan_id)
+                if plan.status.terminal:
+                    return
+            if self._running_model_gear(plan) is None:
+                self._reconcile_segment(plan)
+                return
+            # the attempt's Model Gear runs as a gear stage, below, like a plan that runs gear stages
+        stages = self._store.stages(plan.plan_id)
+        if stages and stages[-1].gear is Gear.BENCHMARK:
+            self._score(plan, stages[-1])
             return
         stage = self._store.stages(plan.plan_id)[-1]
         if stage.status is not StageStatus.RUNNING:
@@ -2749,14 +2885,14 @@ class CvService:
                 with self._store.transaction():
                     self._store.update_plan(replace(plan, status=LoopStatus.STOPPED))
             return
-        budget_reason = self._gpu_exhausted(plan, stage)
+        budget_reason = self._budget_stop(plan, stage)
         if plan.status is LoopStatus.STOPPING or budget_reason:
             status = self._runner.drain(stage)
         else:
             status = self._runner.advance(
-                stage, self._inputs(plan, stage), lambda: bool(self._gpu_exhausted(plan, stage))
+                stage, self._inputs(plan, stage), lambda: bool(self._budget_stop(plan, stage))
             )
-            budget_reason = self._gpu_exhausted(plan, stage)
+            budget_reason = self._budget_stop(plan, stage)
             if budget_reason and status is StageStatus.RUNNING:
                 status = self._runner.drain(stage)
         if status is not StageStatus.RUNNING:
@@ -2764,12 +2900,74 @@ class CvService:
         else:
             self._record_progress(plan, stage)
 
+    def _running_model_gear(self, plan: Plan) -> Stage | None:
+        """The plan's running Model Gear stage, or None: a plan run in segments runs its attempt's Model Gear
+        (``start_model_gear``) as a gear stage, not as a segment."""
+        stages = self._loop_stages(plan.plan_id)
+        if stages and stages[-1].gear is Gear.MODEL and stages[-1].status is StageStatus.RUNNING:
+            return stages[-1]
+        return None
+
+    def _model_gear_due(self, plan: Plan) -> dict[str, Any] | None:
+        """``{attempt, missed}`` when the plan's next step must be its Model Gear (``start_model_gear``), else
+        None: the latest attempt's Data Gear stage succeeded (a plan run in segments: a segment kept a
+        checkpoint), its measured KPI meets the accuracy target and a performance target (latency, memory)
+        is not met (a value not measured is not met), the attempt ran no Model Gear yet, the plan's workflow
+        has a Model Gear, and the wall time and GPU hours allow it to start. ``propose``, an ``exhausted``
+        ``finish`` and the attempt's next segment are refused meanwhile (``model_gear_due``)."""
+        stages = self._loop_stages(plan.plan_id)
+        attempts = self._store.attempts(plan.plan_id)
+        if not stages or not attempts or "model-gear" not in self._profile(plan).actions:
+            return None
+        latest = stages[-1]
+        if latest.attempt != len(attempts) or latest.gear is not Gear.DATA:
+            return None
+        if latest.status is not StageStatus.SUCCEEDED or not latest.outcome:
+            return None
+        measured = latest.outcome.get("targets") or {}
+        accuracy = measured.get(ACCURACY)
+        if accuracy is None or not meets(accuracy.get("value"), accuracy):
+            return None
+        missed = [
+            name
+            for name in PERFORMANCE
+            if name in measured
+            and measured[name].get("target") is not None
+            and not meets(measured[name].get("value"), measured[name])
+        ]
+        if not missed or past_deadline(plan.deadline, self._ports.clock()):
+            return None
+        if self._gpu_exhausted(plan, latest) is not None:
+            return None
+        return {"attempt": latest.attempt, "missed": missed}
+
+    def _refuse_while_model_gear_due(self, plan: Plan, action: str) -> None:
+        """Refuse (``model_gear_due``) ``action`` while the plan's Model Gear is due (``_model_gear_due``)."""
+        due = self._model_gear_due(plan)
+        if due is not None:
+            raise ConflictError(
+                "model_gear_due",
+                f"Attempt {due['attempt']}'s teacher meets the accuracy KPI but not"
+                f" {' or '.join(due['missed'])}: start the Model Gear (model_gear) instead of {action}",
+                due,
+            )
+
+    def _model_gear_ended_last(self, plan: Plan) -> bool:
+        """Whether the plan's latest attempt ended with its Model Gear stage (a plan run in segments: no
+        segment runs after it in that attempt), which ``resume_plan`` then runs again as a gear stage."""
+        stages = self._loop_stages(plan.plan_id)
+        attempts = self._store.attempts(plan.plan_id)
+        if not (stages and attempts and self._store.segments(plan.plan_id)):
+            return False
+        return stages[-1].gear is Gear.MODEL and stages[-1].attempt == len(attempts)
+
     def _record_progress(self, plan: Plan, stage: Stage) -> None:
-        """Rewrite the plan's running record when its run finished another step since it was written."""
+        """Rewrite the plan's running record when a step of its run changed since it was written: it
+        finished, or it started or started again (its ``steps``' status or attempt)."""
         progress = self._runner.progress(stage) or {}
         path = self._workspace / plan.plan_id / DELIVERY_DIR / run_record.RECORD_FILE
-        written = json.loads(path.read_text()).get("progress") if path.is_file() else None
-        if (written or {}).get("steps_done") != progress.get("steps_done"):
+        written = (json.loads(path.read_text()).get("progress") if path.is_file() else None) or {}
+        if any(written.get(key) != progress.get(key) for key in ("steps_done", "steps")):
             self._write_record(plan)
 
     def _end_stage(self, plan: Plan, stage: Stage, budget_reason: str | None) -> None:
@@ -2795,6 +2993,8 @@ class CvService:
         worker_stopped = _worker_stopped_failure(self._store.steps(stage))
         failed_unjudged = stage.status is StageStatus.FAILED and self._judges_nothing(plan)
         now = self._ports.clock()
+        if plan.status is LoopStatus.STOPPING and self._store.segments(plan.plan_id):
+            self._close_segments(plan.plan_id)  # a plan run in segments stopped in its Model Gear
         with self._store.transaction():
             self._store.update_stage(replace(stage, outcome=outcome, ended_at=now))
             if plan.status is LoopStatus.STOPPING:
@@ -2891,6 +3091,197 @@ class CvService:
             preflight_failed=preflight is not None,
         )
 
+    def _budget_stop(self, plan: Plan, stage: Stage) -> str | None:
+        """Why a budget stops the plan's running ``stage``: its wall time (``WALL_TIME_REASON``), then its
+        GPU hours (``_gpu_exhausted``); None while both have time left."""
+        if past_deadline(plan.deadline, self._ports.clock()):
+            return WALL_TIME_REASON
+        return self._gpu_exhausted(plan, stage)
+
+    def _refuse_past_deadline(self, plan: Plan) -> None:
+        """Refuse (``wall_time_exhausted``) a decision that would run more once the plan's wall time is
+        used: only ``finish`` is left."""
+        if past_deadline(plan.deadline, self._ports.clock()):
+            raise BudgetExceeded(
+                "wall_time_exhausted",
+                "The plan's wall-time budget is used; finish the loop",
+                {"wall_clock_s": plan.spec["budget"].get("wall_clock_s")},
+            )
+
+    # --- the final benchmark: scored once, after the last decision
+
+    def _unscored_reason(self, plan: Plan) -> str | None:
+        """Why the finished ``plan`` does not score its final checkpoint on the benchmark, or None when it
+        does (``_start_scoring``): its request gave no benchmark (or its staging skipped an ``if_present``
+        one), this service has no benchmark backend, it ran in workflow segments (the benchmark scores what a
+        Data Gear session staged), its workflow delivers no model, it delivered no
+        Data Gear checkpoint (a Model Gear student is not scored), or its budget ran out
+        (``_budget_used``)."""
+        if "benchmark" not in self._record_data(plan):
+            return "no benchmark was given"
+        if self._ports.benchmark is None or Gear.BENCHMARK not in self._stages:
+            return "this KHAI service has no benchmark scorer configured"
+        if self._store.segments(plan.plan_id):
+            return "the benchmark does not score a plan run in workflow segments yet"
+        if CHECKPOINT not in self._profile(plan).delivers:
+            return "the plan's workflow delivers no model to score"
+        candidate = self._delivered_candidate(plan)
+        if candidate is None or candidate.get("checkpoint") is None:
+            return "the plan delivered no checkpoint"
+        if Gear(candidate["stage"]) is not Gear.DATA:
+            return "the benchmark scores a Data Gear checkpoint; a Model Gear student is not scored yet"
+        return self._budget_used(plan)
+
+    def _budget_used(self, plan: Plan) -> str | None:
+        """Why the plan's own budget leaves its final checkpoint unscored: its wall time or its GPU hours
+        ran out, and no stage starts after a budget ran out (the benchmark's own allowance is for a plan
+        that ended inside its budget); None while both have time left."""
+        if past_deadline(plan.deadline, self._ports.clock()):
+            return "the plan's wall-time budget ran out, and nothing runs after it"
+        if budget_spent(self._store.gpu_seconds(plan.plan_id), plan.gpu_seconds):
+            return "the plan's GPU-hour budget ran out, and nothing runs after it"
+        return None
+
+    def _delivered_candidate(self, plan: Plan) -> dict[str, Any] | None:
+        """What a finished plan delivers: its decision's candidate, else its best Data Gear checkpoint."""
+        return (plan.spec.get("decision") or {}).get("candidate") or self._best_data_gear(plan.plan_id)
+
+    def _start_scoring(self, plan: Plan) -> None:
+        """Add the plan's one ``benchmark`` stage, on the delivered attempt; ``reconcile`` runs it."""
+        candidate = self._delivered_candidate(plan) or {}
+        self._add_stage(
+            Stage(
+                plan_id=plan.plan_id,
+                attempt=candidate["attempt"],
+                gear=Gear.BENCHMARK,
+                status=StageStatus.RUNNING,
+            )
+        )
+        log_event(
+            _LOGGER,
+            "plan.scoring",
+            plan_id=plan.plan_id,
+            revision=plan.revision,
+            attempt=candidate["attempt"],
+            checkpoint=candidate.get("checkpoint"),
+        )
+
+    def _scoring(self, plan_id: str) -> bool:
+        """Whether the plan's benchmark stage runs: its final checkpoint is chosen and is scored once while
+        the plan stays ``running``, as any plan with a running stage."""
+        stages = self._store.stages(plan_id)
+        return bool(stages) and stages[-1].gear is Gear.BENCHMARK and stages[-1].status is StageStatus.RUNNING
+
+    def _benchmark_hours(self) -> float:
+        """The GPU hours a plan's benchmark scoring may use, apart from the plan's budget."""
+        return self._context.defaults["planner"]["plan"]["final_benchmark_gpu_hours"]
+
+    def _score(self, plan: Plan, stage: Stage) -> None:
+        """Advance the plan's benchmark stage, apart from the plan's GPU budget and wall time: drained once
+        a stop was asked or its own allowance (``_benchmark_hours``) is spent. Once it ended, the plan
+        ends as decided (``_end_scoring``)."""
+        allowance = self._benchmark_hours() * SECONDS_PER_HOUR
+        spent = budget_spent(self._store.gpu_seconds(plan.plan_id, gear=Gear.BENCHMARK), allowance)
+        if plan.status is LoopStatus.STOPPING or spent:
+            status = self._runner.drain(stage)
+        else:
+            status = self._runner.advance(stage, self._inputs(plan, stage))
+        if status is not StageStatus.RUNNING:
+            self._end_scoring(plan, replace(stage, status=status), spent)
+
+    def _end_scoring(self, plan: Plan, stage: Stage, spent: bool) -> None:
+        """Record the benchmark stage's outcome (``test``: its scores, or why it failed), end the plan as
+        its plan supervisor decided (a stop asked while it scored cancels only the scoring) and write the
+        delivery again, with the scores (``_deliver``)."""
+        decision = plan.spec["decision"]
+        (step,) = self._store.steps(stage)
+        if stage.status is StageStatus.SUCCEEDED:
+            result = step.result or {}
+            test = {
+                "status": run_record.SCORED,
+                **{key: result.get(key) for key in ("metric", "winner", "baseline", "of")},
+                "checkpoint": dict((step.job or {}).get("request", {}).get("candidate") or {}),
+                "gpu_hours": self._store.gpu_seconds(plan.plan_id, gear=Gear.BENCHMARK) / SECONDS_PER_HOUR,
+            }
+        else:
+            if plan.status is LoopStatus.STOPPING:
+                reason = f"stopped before it was scored ({plan.reason})"
+            elif spent:
+                reason = f"its own {self._benchmark_hours()} GPU-hour allowance was used before it was scored"
+            else:
+                reason = step.error or f"the benchmark stage {stage.status.value}"
+            test = {"status": run_record.FAILED, "reason": reason}
+        with self._store.transaction():
+            self._store.update_stage(replace(stage, outcome={"test": test}, ended_at=self._ports.clock()))
+            self._store.update_plan(
+                replace(plan, status=LoopStatus(decision["kind"]), reason=decision["reason"])
+            )
+        plan = self._store.plan(plan.plan_id)
+        self._deliver(plan, self._delivered_candidate(plan), decision)
+        log_event(
+            _LOGGER,
+            "plan.scored",
+            plan_id=plan.plan_id,
+            revision=plan.revision,
+            status=plan.status.value,
+            test=test["status"],
+            reason=test.get("reason"),
+        )
+
+    def _scoring_inputs(self, plan: Plan, stage: Stage) -> StageInputs:
+        """The benchmark stage's inputs: the delivered attempt's teacher, the finish revision, the scoring's
+        own allowance as its budget and what it scores (``StageInputs.scored``)."""
+        attempt = self._attempt(plan.plan_id, stage.attempt)
+        data_stage = self._stage(plan.plan_id, attempt.number, Gear.DATA)
+        gears = {**attempt.gears, "budget": {**attempt.gears["budget"], "gpu_hours": self._benchmark_hours()}}
+        return StageInputs(
+            gears=gears,
+            binding=self._catalog.get(attempt.model_id),
+            output_root=self._workspace / plan.plan_id / f"attempt-{attempt.number}" / stage.gear.value,
+            plan_id=plan.plan_id,
+            revision=plan.revision,
+            gpu_type=plan.spec["source_task"].get("gpu_type"),
+            gpu_devices=_gpu_devices(plan.spec["source_task"]),
+            scored={
+                "candidate": self._delivered_candidate(plan),
+                "metric": targets(attempt.gears)[ACCURACY]["metric"],
+                "data_gear": self._store.steps(data_stage)[0].job_id,
+            },
+        )
+
+    def _benchmark_test(self, plan: Plan) -> dict[str, Any] | None:
+        """The plan's benchmark scoring for its record (``run_record.build``'s ``test``): its benchmark
+        stage's outcome (``scoring`` while it runs); for a finished plan that scored none, why; for a plan
+        that ended before its final checkpoint was chosen, that; None while it runs."""
+        stage = next((st for st in self._store.stages(plan.plan_id) if st.gear is Gear.BENCHMARK), None)
+        if stage is not None:
+            return dict((stage.outcome or {}).get("test") or {"status": run_record.SCORING})
+        if (plan.spec.get("decision") or {}).get("action") == "finish":
+            return {"status": run_record.UNSCORED, "reason": self._unscored_reason(plan)}
+        if plan.status.terminal:
+            reason = "the plan ended before its final checkpoint was chosen"
+            return {"status": run_record.UNSCORED, "reason": reason}
+        return None
+
+    def _record_data(self, plan: Plan) -> dict[str, Any]:
+        """The request's datasets by role, without the ``if_present`` roles its staging skipped
+        (``run_record.data_of``)."""
+        skipped = {
+            role
+            for stage in self._store.stages(plan.plan_id)
+            for role in (((stage.outcome or {}).get("signals") or {}).get("skipped_datasets") or {})
+        }
+        return run_record.data_of(plan.spec["source_task"]["data"], skipped)
+
+    def _test_set(self, plan: Plan) -> str:
+        """The plan's test set in words, as its record says it (``run_record.test_set``)."""
+        return run_record.test_set(self._benchmark_test(plan))
+
+    def _loop_stages(self, plan_id: str) -> list[Stage]:
+        """The plan's Data Gear and Model Gear stages, in order: what the plan supervisor judges and sees
+        (the benchmark stage is never shown to it)."""
+        return [stage for stage in self._store.stages(plan_id) if stage.gear in JUDGED_GEARS]
+
     def _gpu_exhausted(self, plan: Plan, stage: Stage) -> str | None:
         attempt = self._attempt(plan.plan_id, stage.attempt)
         return gpu_stop_reason(
@@ -2922,6 +3313,8 @@ class CvService:
         self._store.add_stage(stage, tuple(step.name for step in self._stages[stage.gear]))
 
     def _inputs(self, plan: Plan, stage: Stage) -> StageInputs:
+        if stage.gear is Gear.BENCHMARK:
+            return self._scoring_inputs(plan, stage)
         attempt = self._attempt(plan.plan_id, stage.attempt)
         trained_teacher = None
         if stage.gear is Gear.MODEL:
@@ -2947,6 +3340,8 @@ class CvService:
             or mining_method(self._context.defaults),
             gpu_type=plan.spec["source_task"].get("gpu_type"),
             gpu_devices=_gpu_devices(plan.spec["source_task"]),
+            gpu_count=plan.spec["source_task"].get("gpu_count"),
+            budget_counts_gpus=_budget_counts_gpus(plan),
         )
 
     def _stage_revision(self, plan: Plan, attempt: Attempt, gear: Gear) -> int:
@@ -3069,7 +3464,7 @@ class CvService:
 
     def _view(self, plan: Plan) -> dict[str, Any]:
         attempts = self._store.attempts(plan.plan_id)
-        stages = self._store.stages(plan.plan_id)
+        stages = self._loop_stages(plan.plan_id)
         gears = plan.spec["gears"]
         view = {
             **self._brief(plan),
@@ -3102,6 +3497,10 @@ class CvService:
                 for command in self._store.pending_commands(plan.plan_id)
             ],
         }
+        if plan.status is LoopStatus.AWAITING_DECISION:
+            due = self._model_gear_due(plan)
+            if due is not None:  # the decision the service allows next: the Model Gear
+                view["model_gear_due"] = due
         if self._ports.segments is not None:
             segments = self._store.segments(plan.plan_id)
             view["segments"] = [_segment_view(segment) for segment in segments]
@@ -3111,7 +3510,15 @@ class CvService:
                 progress = self._ports.segments.progress(running.job_id)
                 if progress is not None:
                     view["active"]["progress"] = dict(progress)
-        if stages and stages[-1].status is StageStatus.RUNNING:
+        scoring = [stage for stage in self._store.stages(plan.plan_id) if stage.gear is Gear.BENCHMARK]
+        if scoring and scoring[0].status is StageStatus.RUNNING:  # its steps, never what it measured
+            steps = self._store.steps(scoring[0])
+            view["active"] = {
+                "attempt": scoring[0].attempt,
+                "stage": scoring[0].gear.value,
+                "steps": [{"step": step.name, "status": step.status.value} for step in steps],
+            }
+        elif stages and stages[-1].status is StageStatus.RUNNING:
             view["active"] = {
                 "attempt": stages[-1].attempt,
                 "stage": stages[-1].gear.value,
@@ -3125,12 +3532,18 @@ class CvService:
         return view
 
     def _budget_view(self, plan: Plan, teachers_used: int) -> dict[str, Any]:
+        """The plan's limits and what it used: teachers, GPU-hours (``gpu_hours``, ``gpu_hours_used``),
+        the GPUs the GPU-hours count (``_gpu_count``), its maximum runtime (``wall_clock_s``, when it has
+        one) and the seconds left of it once it started (``seconds_left``)."""
         budget = {
             "max_teachers": plan.max_teachers,
             "teachers_used": teachers_used,
             "gpu_hours": plan.spec["budget"]["gpu_hours"],
             "gpu_hours_used": self._store.gpu_seconds(plan.plan_id) / SECONDS_PER_HOUR,
+            **_gpu_count(plan),
         }
+        if plan.spec["budget"].get("wall_clock_s") is not None:
+            budget["wall_clock_s"] = plan.spec["budget"]["wall_clock_s"]
         if plan.deadline is not None:
             budget["seconds_left"] = max(0, round(plan.deadline - self._ports.clock()))
         return budget
@@ -3283,6 +3696,24 @@ def _default_runtime(plan: Plan) -> bool:
     (``execution_constraints.runtime.source``, recorded when the plan was compiled)."""
     runtime = (plan.spec.get("execution_constraints") or {}).get("runtime") or {}
     return runtime.get("source") == FROM_DEFAULT
+
+
+def _budget_counts_gpus(plan: Plan) -> bool:
+    """Whether the plan's GPU-hour budget counts each GPU its gear containers get (GPUs x hours), as the
+    budget it was approved with says (``execution_constraints.budget.multiplied_by_gpu_count``); a plan
+    approved before that counts its Jobs' wall time."""
+    budget = (plan.spec.get("execution_constraints") or {}).get("budget") or {}
+    return budget.get("multiplied_by_gpu_count") is True
+
+
+def _gpu_count(plan: Plan) -> dict[str, Any]:
+    """The GPUs the plan's GPU-hours count, as approved (``execution_constraints.budget``): ``gpu_count``
+    (None while not known: every GPU of a worker not chosen yet) and its ``gpu_count_basis``; nothing for a
+    plan approved before its GPU-hours counted GPUs."""
+    if not _budget_counts_gpus(plan):
+        return {}
+    budget = plan.spec["execution_constraints"]["budget"]
+    return {"gpu_count": budget.get("gpu_count"), "gpu_count_basis": budget.get("gpu_count_basis")}
 
 
 def _gpu_devices(task: Mapping[str, Any]) -> tuple[int, ...] | None:

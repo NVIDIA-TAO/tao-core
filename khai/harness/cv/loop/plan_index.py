@@ -130,8 +130,8 @@ COLUMNS = (
     Column(
         "status",
         "TEXT",
-        "queued, running, awaiting_decision, stopping, candidate_found, exhausted, completed, stopped or"
-        " failed",
+        "queued, running, awaiting_decision, scoring (its benchmark scores its final checkpoint), stopping,"
+        " candidate_found, exhausted, completed, stopped or failed",
     ),
     Column("reason", "TEXT", "why it has its status, in the plan supervisor's or the loop's words"),
     Column("revision", "INTEGER", "its current revision: 1, and one more per plan supervisor decision"),
@@ -202,8 +202,8 @@ COLUMNS = (
     Column(
         "stop_case",
         "TEXT",
-        "why it stopped: target_met, teachers_tried, budget, user_stop, worker_failed, step_failed,"
-        " completed (a workflow that judges no candidate ran its steps) or running",
+        "why it stopped: target_met, teachers_tried, budget, wall_time, user_stop, worker_failed,"
+        " step_failed, completed (a workflow that judges no candidate ran its steps) or running",
     ),
     Column("record_state", "TEXT", "running or final: whether its results are final"),
     Column("rounds", "INTEGER", "how many DEFT (Data Gear) rounds it ran"),

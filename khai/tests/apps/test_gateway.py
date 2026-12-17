@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime
 from unittest import mock
 
+import khai
 from khai.core.contracts.requests import UserRequest
 from khai.core.contracts.scope import SessionKey
 from khai.harness.sessions.lifecycle import SessionReferences
@@ -68,7 +69,10 @@ class GatewayTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertIn("/openapi.json", redoc.text)
 
         schema = self.client.get("/openapi.json").json()
-        self.assertEqual(schema["info"]["version"], str(self.client.get("/v1/user").json()["api_version"]))
+        # QAA-010: the documented version is the application's; the API major is the /v1 prefix and the
+        # envelope's api_version.
+        self.assertEqual(schema["info"]["version"], khai.__version__)
+        self.assertEqual(self.client.get("/v1/user").json()["api_version"], 1)
         paths = schema["paths"]
         self.assertNotIn("/", paths)
         self.assertIn("post", paths["/v1/sessions"])
@@ -204,6 +208,10 @@ RUNNING = {
             "run": "running",
             "steps_done": 4,
             "steps_total": 9,
+            "steps": [
+                {"step": "i0_evaluate", "status": "completed", "attempt": 1},
+                {"step": "i1_gap", "status": "running", "attempt": 2},
+            ],
             "round": 1,
             "running": ["i1_gap"],
             "next": "i1_route",
@@ -245,6 +253,10 @@ class PlanProgressTests(unittest.TestCase):
                     "phase": None,
                     "steps_done": 4,
                     "steps_total": 9,
+                    "steps": [  # a step finished while the next one runs again
+                        {"step": "i0_evaluate", "status": "completed", "attempt": 1},
+                        {"step": "i1_gap", "status": "running", "attempt": 2},
+                    ],
                     "running": ["i1_gap"],
                     "next_step": "i1_route",
                     "round": 1,
@@ -264,7 +276,8 @@ class PlanProgressTests(unittest.TestCase):
         view, _ = self.view({"executing": [{"status": preparing, "read_at": 0.0}]}, now=0.0)
         (plan,) = view["plans"]
         self.assertEqual(
-            (plan["phase"], plan["steps_total"], plan["running"]), ("staging the data", None, [])
+            (plan["phase"], plan["steps_total"], plan["steps"], plan["running"]),
+            ("staging the data", None, [], []),
         )
 
     def test_the_route_serves_the_plan_runtimes_view_and_nothing_without_one(self):

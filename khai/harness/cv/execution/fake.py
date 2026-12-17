@@ -9,12 +9,14 @@ A scenario says what each job reports::
                               "latency": {"metrics": {"latency_ms": 80}},
                               "train": {"error": "out of memory"}}},
      "model_gear": {"segformer-b2": {"student": "student-s",
-                                     "metrics": {"miou": 0.91, "latency_ms": 24}}}}
+                                     "metrics": {"miou": 0.91, "latency_ms": 24}}},
+     "benchmark": {"winner": 0.9, "baseline": 0.85, "of": 500}}
 
 Operation Jobs are keyed by model id (the binding's architecture) and recipe step name (the last
-part of the job id); Model Gear runs by teacher (the site binding id). Jobs without an entry
-succeed with no metrics. With a ``state_file`` the jobs survive between processes; without one they
-live only in memory.
+part of the job id); Model Gear runs by teacher (the site binding id); the final benchmark is one per
+plan (``benchmark``: the KPI metric's score of the winner and the baseline, or an ``error``). Jobs
+without an entry succeed with no metrics. With a ``state_file`` the jobs survive between processes;
+without one they live only in memory.
 """
 
 import json
@@ -158,3 +160,21 @@ class ScriptedModelGear(_ScriptedBackend):
             result["student"] = {"model_id": script["student"]}
             result["checkpoint"] = f"{job['output']}/{script['student']}.ckpt"
         return result
+
+
+class ScriptedBenchmark(_ScriptedBackend):
+    """A stand-in for the final benchmark: reports the scenario's ``benchmark`` scores for the job's
+    metric."""
+
+    def _script(self, job_id: str) -> Mapping[str, Any]:
+        return self._scenario.get("benchmark", {})
+
+    def _result(self, job: Mapping[str, Any], script: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "status": "succeeded",
+            "metric": job["request"]["metric"],
+            "winner": script.get("winner"),
+            "baseline": script.get("baseline", script.get("winner")),
+            "of": script.get("of"),
+        }

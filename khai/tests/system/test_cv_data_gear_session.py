@@ -132,6 +132,10 @@ class DataGearSessionTests(unittest.TestCase):
         self.assertEqual(status.state, JobState.SUCCEEDED, status.error)
         result = self.sessions.result("plan-dg.1.data.data_gear")
         self.assertEqual(result["metrics"]["mean_expression_iou"], 1)
+        # the starting checkpoint's measurement, before any round: the plan's baseline telemetry
+        before = result["rounds"][0]["effect"]["metric_before"]["mean_expression_iou"]
+        self.assertEqual(result["baseline_metrics"]["mean_expression_iou"], before)
+        self.assertLess(before, 1)
         self.assertTrue(Path(result["checkpoint"].removeprefix("file://")).is_file())
         rounds = result["rounds"]  # one record per DEFT iteration, no gear decisions in this flow
         self.assertEqual([r["iteration"] for r in rounds], [1])

@@ -8,17 +8,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from harness_support import SCENARIO, TASK_PROFILES, TEACHER_B, Harness, judgment, task, teacher
+from harness_support import SCENARIO, TASK_PROFILES, TEACHER_A, TEACHER_B, Harness, judgment, task, teacher
 
 from khai.core.cv.container import JobState, JobStatus
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ConflictError, KhaiError, ValidationError
-from khai.harness.cv.data_gear import DataGearSession, DataGearSessions, _staged_role, run_job
+from khai.harness.cv.data_gear import DataGearSession, DataGearSessions, run_job
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.execution.fake import ScriptedExecution
+from khai.harness.cv.gear_session import SessionState
 from khai.harness.cv.loop.service import _deliver_files
 from khai.harness.cv.planner.compose import compose
-from khai.harness.cv.recipes import StageInputs
+from khai.harness.cv.recipes import StageInputs, staged_role
 from khai.harness.cv.registries.workflows import PlanProfile, resolve_workflow
 from khai.harness.cv.runner.results import ResultScope, run_result, training_of
 from khai.harness.cv.task import PlanCompiler
@@ -353,7 +354,7 @@ def test_the_session_gives_the_run_a_custom_workflows_config_by_its_sha256(harne
 
 
 CANDIDATE = {"sha256": "c" * 64, "uri": "u://trained", "schema": "model-checkpoint"}
-START = {"sha256": "s" * 64, "uri": "u://start", "schema": "model-checkpoint"}
+START = {"sha256": "5" * 64, "uri": "u://start", "schema": "model-checkpoint"}
 
 
 def finished_run(components):
@@ -395,6 +396,85 @@ def test_a_trained_checkpoint_reports_its_own_evaluation_not_the_baselines():
     assert result["baseline_metrics"] == {"task": {"miou": 0.5}}
 
 
+# A DEFT round as the runner records it: evaluated on the proxy set, then the better checkpoint kept.
+DEFT_ROUND = {
+    "baseline": "evaluate.m",
+    "i1_train": "train.m",
+    "i1_evaluate": "evaluate.m",
+    "i1_best": "select.checkpoint.better",
+}
+
+
+def proxy_evaluation(checkpoint, miou):
+    return {"metrics": {"miou": miou}, "provenance": {"dataset_role": "proxy", "checkpoint": checkpoint}}
+
+
+def cancelled_run(results):
+    """A cancelled run of ``DEFT_ROUND`` that completed the steps of ``results``."""
+    return {
+        **finished_run(DEFT_ROUND),
+        "status": "cancelled",
+        "reason": "budget_exhausted",
+        "steps": {key: {"status": "completed" if key in results else "cancelled"} for key in DEFT_ROUND},
+    }
+
+
+BASELINE = {"baseline": proxy_evaluation(START, 0.5)}
+EVALUATED = {
+    **BASELINE,
+    "i1_train": {"checkpoint": CANDIDATE, "provenance": {}},
+    "i1_evaluate": proxy_evaluation(CANDIDATE, 0.4),
+}
+KEPT = {**EVALUATED, "i1_evaluate": proxy_evaluation(CANDIDATE, 0.7)}
+KEPT["i1_best"] = {"accepted": True, "evaluation": KEPT["i1_evaluate"]}
+
+
+@pytest.mark.parametrize(
+    ("results", "best", "miou"),
+    [(BASELINE, START, 0.5), (EVALUATED, START, 0.5), (KEPT, CANDIDATE, 0.7)],
+)
+def test_a_cancelled_run_reports_the_kept_checkpoint_else_the_starting_one_not_an_unjudged_candidate(
+    results, best, miou
+):
+    """QAA-165: a budget cancelled the run before or after its round's keep step. Its best is the kept
+    checkpoint, else the starting one with its baseline: a candidate evaluated but not yet judged by the
+    keep step is not the best so far."""
+    result = run_result(results, cancelled_run(results), scope())
+
+    assert (result["status"], result["best_checkpoint"]) == ("cancelled", best)
+    assert result["metrics"] == {"task": {"miou": miou}}
+
+
+def test_a_data_gear_session_its_budget_cancelled_keeps_the_best_so_far_as_its_result(harness, tmp_path):
+    """QAA-165: a Data Gear session whose run a budget cancelled after it measured a checkpoint is
+    cancelled with the result of what it completed (``stopped``): the kept checkpoint with its metric and
+    its rounds; one cancelled before it measured anything has no result."""
+    sessions = DataGearSessions.__new__(DataGearSessions)
+    sessions._site = SimpleNamespace(context=harness.context)
+    binding = harness.context.host(TEACHER_A).binding
+    record = {
+        "job": {"workflow": "deft_mining"},
+        "spec": {"checkpoint": START, "kpi": task()["kpi"]},
+        "state": SessionState.RUNNING,
+    }
+
+    def bound(results):
+        artifacts = SimpleNamespace(path=lambda ref: tmp_path / ref["sha256"][:8], read_json=lambda ref: {})
+        runs = SimpleNamespace(get=lambda run_id: cancelled_run(results))
+        runner = SimpleNamespace(result=lambda run_id: results, runs=runs, artifacts=artifacts)
+        return SimpleNamespace(binding=binding, runner=runner)
+
+    stopped = sessions.stopped(record, bound(KEPT), cancelled_run(KEPT))
+    nothing = sessions.stopped(record, bound({}), cancelled_run({}))
+
+    assert (stopped["state"], stopped["error"]) == (SessionState.CANCELLED, "budget_exhausted")
+    result = stopped["result"]
+    assert (result["status"], result["metrics"]) == ("cancelled", {"miou": 0.7})
+    assert result["checkpoint"] == (tmp_path / CANDIDATE["sha256"][:8]).as_uri()
+    assert [r["effect"]["kept"] for r in result["rounds"]] == [True]
+    assert (nothing["state"], "result" in nothing) == (SessionState.CANCELLED, False)
+
+
 def test_an_ask_without_training_may_give_the_training_fields_at_the_value_that_asks_for_nothing():
     """The agent may fill every field: ``evaluate_after_train: false`` and ``keep: trained`` ask for
     nothing."""
@@ -417,14 +497,13 @@ def test_a_training_only_plan_may_only_finish_and_ends_completed(tmp_path):
     with pytest.raises(ValidationError) as refused:
         harness.service.propose("propose-1", plan_id, proposal)
     assert (refused.value.code, list(refused.value.detail["actions"])) == ("action_not_allowed", ["finish"])
+    assert status["workflow"]["ends_as"] == ["completed"]
     exhausted = {"kind": "exhausted", "judgment": judgment(status), "reason": "done"}
-    with pytest.raises(ValidationError) as refused:
-        harness.service.finish("finish-1", plan_id, exhausted)
-    assert list(refused.value.detail["ends_as"]) == ["completed"]
 
-    finished = harness.service.finish("finish-2", plan_id, {**exhausted, "kind": "completed"})
+    # it ends only completed: an exhausted finish ends it completed (QAA-226), never waits refused
+    finished = harness.service.finish("finish-1", plan_id, exhausted)
 
-    assert finished["status"] == "completed"
+    assert finished["status"] == "completed" and finished["kind_asked"] == "exhausted"
     assert harness.service.status(plan_id)["next"] == "done"
     card = json.loads(Path(finished["delivery"]["model_card"]).read_text())
     assert card["workflow"] == compose(TRAINING)["id"]
@@ -654,7 +733,7 @@ def test_the_session_stages_only_the_roles_its_workflow_reads_and_the_sealed_ben
     data = {role: {"uri": f"s3://data/{role}"} for role in ("proxy", "training", "mining_pool", "benchmark")}
     flow = resolve_workflow(workflow)
 
-    assert {role for role, value in data.items() if _staged_role(flow, role, value)} == staged
+    assert {role for role, value in data.items() if staged_role(flow, role, value)} == staged
 
 
 def test_the_delivery_copies_the_training_files_and_the_gap_report(tmp_path):

@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Gear sessions: what the fine-tune loop (khai.harness) sends a Data Gear or a Model Gear session, and what
-it reads back when the session succeeded.
+it reads back when the session succeeded (or, for the Data Gear, was cancelled after it measured a
+checkpoint).
 
 A session runs a whole gear for one teacher as one Job: the Data Gear's DEFT rounds (evaluate, mine, train,
 measure until the KPI is met, the rounds stop improving or the budget runs out), or the Model Gear's student
@@ -22,7 +23,7 @@ from khai.core.cv.document import Versioned
 from khai.core.cv.kpi import Kpi
 from khai.core.cv.schema.common import Budget, Document, Identifier, Object, Positive, Text
 from khai.core.cv.schema.methods import MethodSpec
-from khai.core.cv.schema.request import Dataset, GpuDevices, GpuType
+from khai.core.cv.schema.request import Dataset, GpuCount, GpuDevices, GpuType
 from khai.core.cv.schema.workflow import Deployment, SearchSpace
 from khai.core.cv.vocab import Module, Role, RunResultStatus
 
@@ -75,17 +76,23 @@ class DataGearRequest(Versioned):
     output: Text
     gpu_type: Optional[GpuType] = None  # the plan's: the session runs on a worker with a GPU of the type
     gpu_devices: Optional[GpuDevices] = None  # the plan's: the worker GPUs its containers get (all when None)
+    gpu_count: Optional[GpuCount] = None  # the plan's: how many of the worker's GPUs its containers get
 
 
 class DataGearResult(Document):
     """A succeeded Data Gear session (``data-gear-result.v1``): the trained teacher and its final measurements
-    (the KPI metrics, and the deployment measurements such as ``latency_ms`` and ``memory_mb``). A failed or
-    cancelled session reports through the Job's status instead.
+    (the KPI metrics, and the deployment measurements such as ``latency_ms`` and ``memory_mb``). A session
+    cancelled after its run measured a checkpoint (a budget or a stop ended it early) reports, as
+    ``cancelled``, the best checkpoint of the steps it completed and its measurements, so the best so far is
+    kept; a failed session, or one cancelled before it measured anything, reports through the Job's status
+    instead.
     """
 
-    status: Literal[RunResultStatus.SUCCEEDED.value]
+    status: Literal[RunResultStatus.SUCCEEDED.value, RunResultStatus.CANCELLED.value]
     metrics: dict[str, float]
     checkpoint: Text
+    # the KPI metrics of the checkpoint the session started from, measured before any round
+    baseline_metrics: dict[str, float] = {}
     rounds: list[Object] = []  # the session's history, one entry per round
     # the ``if_present`` roles the session left out because their location was not there
     skipped_datasets: dict[Text, Text] = {}
@@ -116,6 +123,7 @@ class ModelGearRequest(Versioned):
     output: Text
     gpu_type: Optional[GpuType] = None  # the plan's: the session runs on a worker with a GPU of the type
     gpu_devices: Optional[GpuDevices] = None  # the plan's: the worker GPUs its containers get (all when None)
+    gpu_count: Optional[GpuCount] = None  # the plan's: how many of the worker's GPUs its containers get
 
 
 class Student(Document):

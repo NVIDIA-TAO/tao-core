@@ -41,7 +41,7 @@ LIVE_TICK_SECONDS = 0.25  # how often the live status's spinner turns
 # How long after a line more input may arrive and still be the same paste (a terminal sends a paste at
 # once, in chunks over SSH): the lines that arrive within it are one message (``Renderer.read_line``).
 PASTE_SECONDS = 0.1
-_GEARS = {"data": "Data Gear", "model": "Model Gear"}
+_GEARS = {"data": "Data Gear", "model": "Model Gear", "benchmark": "Final benchmark"}
 _LIVE_STATUS = {"awaiting_decision": "waiting for a decision"}
 _SAVE_CURSOR, _RESTORE_CURSOR = "\0337", "\0338"
 

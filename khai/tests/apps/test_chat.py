@@ -19,6 +19,7 @@ from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.config.llm import DeftModelSettings, LLMSettings
 from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.intake import INTAKE_BASE_PROMPT
+from khai.harness.context.tool_results import RESULT_SUMMARY_INSTRUCTIONS
 from khai.harness.runtime.engine import MAX_USER_TEXT_CHARS
 from khai.harness.planning.manager import automatic_message
 from apps_support import (
@@ -29,6 +30,19 @@ from apps_support import (
     make_chat_service,
     make_config,
 )
+
+
+def scripted(turns):
+    """The model's ``turns`` in order; a long tool result's summary call (``summarize_result``) gets a
+    short summary apart from them, whenever it runs."""
+    remaining = iter(turns)
+
+    async def generate(request):
+        if request.messages[0].content == RESULT_SUMMARY_INSTRUCTIONS:
+            return LLMTurn(text="summary", finish_reason=FinishReason.END_TURN)
+        return next(remaining)
+
+    return generate
 
 
 class FlakyRuntime:
@@ -103,6 +117,9 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         (self.directory / "scenario.json").write_text("{}")
         stores = {key: {"backend": "local", "root": key} for key in ("data", "models")}
         (self.directory / "site.json").write_text(json.dumps({"stores": stores}))
+        for role in ("proxy", "mining_pool"):  # dataset folders in the prepared layout; the benchmark is optional
+            (self.directory / "data" / role / "images").mkdir(parents=True)
+            (self.directory / "data" / role / "annotations.jsonl").write_text("")
         llm = LLMSettings(
             model_name="harness-chat", base_url="https://chat.example/v1", max_context_tokens=32000,
             max_output_tokens=512,
@@ -132,7 +149,7 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         ]
         with (
             mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
-            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=turns),
+            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=scripted(turns)),
         ):
             application = await ApplicationFactory(config).open()
             self.addAsyncCleanup(application.close_resources)
@@ -181,7 +198,7 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         prompts = ["Train a retrieval model to mAP 0.8", "Yes, approve it"]
         with (
             mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
-            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=turns),
+            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=scripted(turns)),
         ):
             application = await ApplicationFactory(config).open()
             self.addAsyncCleanup(application.close_resources)
@@ -218,7 +235,7 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         ]
         with (
             mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
-            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=turns),
+            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=scripted(turns)),
         ):
             application = await ApplicationFactory(config).open()
             self.addAsyncCleanup(application.close_resources)

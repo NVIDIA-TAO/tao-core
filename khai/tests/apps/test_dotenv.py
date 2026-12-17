@@ -133,6 +133,26 @@ class LLMSettingsTests(unittest.TestCase):
             with self.subTest(override=override), self.assertRaises(ValidationError):
                 LLMSettings.from_environment({**LLM, **override})
 
+    def test_allow_http_false_refuses_a_plain_http_endpoint_and_unset_allows_it(self):
+        """QAB-165: KHAI_LLM_ALLOW_HTTP=false refuses a plain-http harness endpoint; left unset (or true),
+        a local http endpoint keeps working; https is never refused."""
+        local = {**LLM, "KHAI_LLM_BASE_URL": "http://127.0.0.1:8000/v1"}
+        for refuse in ("false", "0", "no", " FALSE "):
+            with self.subTest(value=refuse), self.assertRaises(ValidationError) as caught:
+                LLMSettings.from_environment({**local, "KHAI_LLM_ALLOW_HTTP": refuse})
+            self.assertEqual(caught.exception.code, "insecure_provider_endpoint")
+            with self.assertRaises(ValidationError) as caught:
+                AppConfig.from_environment({**local, "KHAI_LLM_ALLOW_HTTP": refuse})
+            self.assertEqual(caught.exception.code, "insecure_provider_endpoint")
+        for allow in ({}, {"KHAI_LLM_ALLOW_HTTP": ""}, {"KHAI_LLM_ALLOW_HTTP": "true"}):
+            with self.subTest(allow=allow):
+                self.assertTrue(LLMSettings.from_environment({**local, **allow}).allow_http)
+        secure = LLMSettings.from_environment({**LLM, "KHAI_LLM_ALLOW_HTTP": "false"})
+        self.assertFalse(secure.allow_http)
+        with self.assertRaises(ValidationError) as caught:
+            LLMSettings.from_environment({**local, "KHAI_LLM_ALLOW_HTTP": "maybe"})
+        self.assertEqual(caught.exception.code, "invalid_llm_setting")
+
     def test_app_config_carries_llm_settings_only_when_configured(self):
         agent = {}
         self.assertIsNone(AppConfig.from_environment(agent).llm)

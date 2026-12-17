@@ -192,6 +192,10 @@ class LLMSettings:
     ``effort`` (``KHAI_LLM_EFFORT``, ``high`` by default) is Intake's reasoning effort: ``low`` turns
     a thinking model's reasoning off for Intake's turns.
 
+    ``allow_http`` (``KHAI_LLM_ALLOW_HTTP``): unset, a plain ``http://`` base URL is used as given;
+    ``false`` refuses one (``insecure_provider_endpoint``), so the gateway does not start with it.
+    After validation it says whether the base URL is plain http.
+
     The optional DEFT profile owns inference for plan execution; the optional SDG profile (``sdg``)
     names the services a DEFT round generates synthetic data with.
     """
@@ -204,7 +208,9 @@ class LLMSettings:
     timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
     max_response_bytes: int = DEFAULT_LLM_MAX_RESPONSE_BYTES
     output_token_parameter: str = DEFAULT_LLM_OUTPUT_TOKEN_PARAMETER
-    allow_http: bool = False
+    # None (KHAI_LLM_ALLOW_HTTP unset): a plain-http base URL is allowed. False (KHAI_LLM_ALLOW_HTTP=false):
+    # it is refused (``insecure_provider_endpoint``). Normalized to whether the URL is plain http.
+    allow_http: bool | None = None
     anonymous: bool = False
     history_messages: int = DEFAULT_HISTORY_MESSAGES
     context_reserve_tokens: int = DEFAULT_CONTEXT_RESERVE_TOKENS
@@ -256,9 +262,16 @@ class LLMSettings:
             raise ValidationError(
                 "invalid_llm_setting", "output_token_parameter must be max_completion_tokens or max_tokens"
             )
-        if type(self.allow_http) is not bool:
+        if self.allow_http is not None and type(self.allow_http) is not bool:
             raise ValidationError("invalid_llm_setting", "allow_http must be a boolean")
-        object.__setattr__(self, "allow_http", urlsplit(self.base_url).scheme == "http")
+        plain_http = urlsplit(self.base_url).scheme == "http"
+        if plain_http and self.allow_http is False:
+            raise ValidationError(
+                "insecure_provider_endpoint",
+                "KHAI_LLM_BASE_URL is plain http:// and KHAI_LLM_ALLOW_HTTP=false refuses it: give an https://"
+                " endpoint, or unset KHAI_LLM_ALLOW_HTTP to allow plain http",
+            )
+        object.__setattr__(self, "allow_http", plain_http)
         if self.compaction is not None:
             if not isinstance(self.compaction, CompactionSettings):
                 raise ValidationError("invalid_llm_setting", "compaction must be typed settings")
@@ -298,6 +311,7 @@ class LLMSettings:
             output_token_parameter=environment.get(
                 "KHAI_LLM_OUTPUT_TOKEN_PARAMETER", DEFAULT_LLM_OUTPUT_TOKEN_PARAMETER
             ),
+            allow_http=_optional_flag(environment, "KHAI_LLM_ALLOW_HTTP"),
             anonymous=not bool(environment.get(environment.get("KHAI_LLM_API_KEY_ENV", DEFAULT_LLM_API_KEY_ENV_VAR))),
             history_messages=_int_from(environment, "KHAI_CHAT_HISTORY_MESSAGES", DEFAULT_HISTORY_MESSAGES),
             context_reserve_tokens=_int_from(
@@ -329,6 +343,19 @@ def _is_endpoint(value: str) -> bool:
         )
     except ValueError:
         return False
+
+
+def _optional_flag(environment: Mapping[str, str], name: str) -> bool | None:
+    """A yes/no setting: None when it is unset or empty, else true (``1``, ``true``, ``yes``, ``on``) or
+    false (``0``, ``false``, ``no``, ``off``); any other value is ``invalid_llm_setting``."""
+    value = environment.get(name, "").strip().lower()
+    if not value:
+        return None
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValidationError("invalid_llm_setting", f"{name} must be true or false")
 
 
 def _int_from(environment: Mapping[str, str], name: str, default: int) -> int:

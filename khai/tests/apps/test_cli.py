@@ -179,6 +179,24 @@ class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
                 self.assertEqual(main(["gateway", "serve"], environment=environment, stdout=out, stderr=err), 1)
                 self.assertIn(expected, err.getvalue())
 
+    def test_gateway_serve_refuses_a_plain_http_model_endpoint_with_allow_http_false(self):
+        """QAB-165: KHAI_LLM_ALLOW_HTTP=false reaches the settings (it is no longer dropped as retired),
+        so a plain-http KHAI_LLM_BASE_URL stops the gateway before it starts; nothing is saved."""
+        home = self.directory / "insecure"
+        home.mkdir()
+        environment = {
+            "HOME": str(home),
+            "KHAI_ENV_FILE": str(home / "no-such.env"),
+            "KHAI_LLM_MODEL": "chat-model",
+            "KHAI_LLM_BASE_URL": "http://127.0.0.1:9/v1",
+            "KHAI_LLM_ALLOW_HTTP": "false",
+        }
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(main(["gateway", "serve"], environment=environment, stdout=out, stderr=err), 1)
+        self.assertIn("insecure_provider_endpoint", err.getvalue())
+        saved = home / ".khai" / "working_directory" / "config.yaml"
+        self.assertTrue(not saved.exists() or "KHAI_LLM_ALLOW_HTTP" not in saved.read_text())
+
     def run_cli_with_env_file(self, env_text, *argv, environment=None):
         env_file = self.directory / ".env"
         env_file.write_text(env_text, encoding="utf-8")

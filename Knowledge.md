@@ -41,7 +41,10 @@ and an `images/` folder:
 └── vocab/                  PAS only: attribute_vocab.json, accessory_vocab.json
 ```
 
-The `proxy` set drives the loop: the gap analysis, the KPI check and which checkpoint is kept. A plan reads
+The `proxy` set drives the loop: the gap analysis, the KPI check and which checkpoint is kept. The `benchmark`
+set never does: once the plan supervisor ended the plan, KHAI scores the delivered checkpoint and its starting
+checkpoint on it once, and the run record reports that score as the test set
+([The test set](Architecture.md#the-test-set)). A plan reads
 only the roles its steps need ([Kinds of plans](Architecture.md#kinds-of-plans)); a training only plan reads its training
 set, in the same layout, as the `training` role. The folder names are the ones the sample requests use: the
 request says which folder plays which role. The `vocab/` folder beside `proxy/` is the PAS vocabulary the
@@ -61,6 +64,16 @@ In each role folder:
   relevant images are then those whose attributes and accessories match the ones its caption asks for,
   within the query's own `dataset`.
 - Mining refuses a `mining_pool` that shares a sample id or an image (compared by content) with `proxy`.
+
+Before it proposes a plan, and again when the plan is approved, KHAI checks on the gateway each role folder the
+plan reads: the folder is there, the gateway can read it, and it holds a readable `annotations.jsonl` and an
+`images/` folder. A folder that fails is refused before anything runs, naming the role, the folder and the cause
+(`dataset_not_found`: it does not exist, is not a folder or cannot be read; `dataset_layout`: it has no readable
+`annotations.jsonl` or `images/` folder), for example `The mining_pool dataset folder /data/missingpool does not
+exist on the gateway's machine. Give the folder that holds the mining_pool annotations.jsonl and images/`. Nothing
+is proposed until the request names folders that pass. An optional role filled from the data root (`benchmark`,
+used if present) is not checked: the plan leaves it out when it is not there. The rows themselves are checked when
+the plan stages the data.
 
 A PAS row of a `benchmark/` folder (PAS exports keep their own `images/` level, so its image is
 `benchmark/images/images/CUHK_PEDES/11811/p8795_s17600.jpg`):
@@ -310,10 +323,34 @@ indexes as `nvidia-smi` numbers them, such as `[0, 1]`. Without them a plan uses
   operation of the plan (training, evaluation, mining, ...) runs on them; the teacher's `train`,
   `evaluate` and `inference` settings run on all of them (`num_gpus: n`, `gpu_ids: [0..n-1]`).
 - Nothing restarts: neither the gateway nor the worker service; each plan opens its own containers.
-- The GPU-hour budget counts a Job's wall time once, whatever its GPUs: a plan on 2 GPUs spends its
-  hours as one on every GPU does.
+- The GPU-hour budget counts each of those GPUs (GPUs x hours, below).
 - The GPUs are not reserved: another plan, or other work on the machine, may still use them. A plan's
   GPUs are fixed when its containers open; other GPUs need a new plan.
+
+A request may instead give only how many GPUs of one worker the plan uses ("use 4 GPUs"): `gpu_count`.
+
+- The draft refuses a count no registered worker has of the plan's type (`gpu_count_unavailable`: a plan
+  runs on one instance, and the message names the most GPUs one instance has), and a count that is not
+  the number of `gpu_devices` when both are given. A request with a count but no type gets the type of
+  the first worker with that many GPUs of one type. The proposal shows the count (`summary.gpu.count`).
+- Each gear session runs on the first registered worker with that many GPUs of the type and gets the
+  first that many of them by index; from there on it runs as if the request had named them.
+- A request that needs several instances (`train.num_nodes` > 1) is refused, with the most GPUs one
+  instance has.
+
+The GPU-hour budget (`budget.gpu_hours`) is GPUs x hours: a gear session is charged its Jobs' wall
+time (the worker's measured active-Job time) times the GPUs its containers get: the plan's `gpu_count`,
+the number of its `gpu_devices`, else every GPU of the worker the session runs on. The worker's
+allowance (`execution_budget_seconds`) is the session's GPU-hours over those GPUs, in wall seconds. The
+proposal's `execution_constraints.budget` says so (`multiplied_by_gpu_count`, `gpu_count`,
+`gpu_count_basis`), and the plan's status, run record (`constraints.budget`) and each round's GPU-hours
+count the same way. A plan approved before the budget counted GPUs (its constraints say
+`multiplied_by_gpu_count: false`, or have none) and a session saved before keep counting wall time.
+
+Each site bounds what a request may ask for in the CV defaults' `limits`: `max_gpu_hours` (10000
+GPU-hours) and `max_wall_clock_s` (2592000 s, 30 days). A larger, or a non-positive, budget or maximum
+runtime is refused (`invalid_task`). `budget.max_model_operations` is refused too: no plan counts model
+operations. KHAI has no cost (money) limit: it has no pricing to enforce one.
 
 The worker registration carries the GPUs since its version 2, and the worker's machine since version 3
 (a digest of `/etc/machine-id`, by which the gateway tells a worker on its own machine): upgrade the
@@ -336,6 +373,10 @@ gateway runs the gear sessions' Jobs through its worker listener when `KHAI_WORK
   restart, an answered decision, a resumed plan), the gateway runs the worker's preflight check
   (`GearSite.preflight`). Every check runs again each time: the worker machine can change, so
   nothing an earlier check found is kept.
+  - **Data**, first, on the gateway: each dataset folder the gear stages is still there and readable, in
+    the dataset layout ([Dataset layout](#dataset-layout)). A folder that fails fails the plan the same way
+    as a worker check (below), before the worker is checked or any Job runs; once the folder is there,
+    resume the plan.
   - **Registry login**, for each image the worker does not hold yet (an image it holds, by its pinned
     digest, needs no pull and no login): the worker's Docker can pull it with the registry login of
     the account the worker runs as (`worker.check_readiness` asks the image's registry for its

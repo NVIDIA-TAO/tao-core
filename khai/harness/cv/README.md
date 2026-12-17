@@ -48,7 +48,8 @@ loop/           the CV service (the khai.op actions), its store and session
 recipes.py  execution/  the scripted gear recipes and backends
 data_gear.py    the Data Gear session: stages the data and runs the revision on runner/
 model_gear.py   the Model Gear session: runs the compress workflow on runner/
-gear_session.py what both gear sessions share (records, driver, decisions)
+benchmark.py    the final benchmark session: scores the delivered checkpoint once on the sealed benchmark
+gear_session.py what the gear sessions share (records, driver, decisions)
 runner/         one gear session (one gear's run of one teacher); every Job through operations.py
                 staging.py               the request's data staged and checked
                 run_spec.py  check.py   a revision's run spec → step graph → run; the image check
@@ -72,6 +73,7 @@ Tests are in `tests/cv` (shared fixtures in `tests/cv_support.py`).
 | `ModelSelection` | `planner/model_selection.py`: `TeacherSelection` |
 | `DataGear` | `data_gear.py`: `DataGearSessions` over `runner/staging.py` and `runner/run_spec.py` |
 | `ModelGear` | `model_gear.py`: `ModelGearSessions` (the `compress` workflow; its `fit` and `measure_students` steps are not built yet) |
+| Final benchmark | `benchmark.py`: `BenchmarkSessions` (`runner/run_spec.py` `benchmark_graph`, once per plan, in stage `final_benchmark`) |
 
 The loop's TaskSpec is the core CV request (`khai.core.cv.schema.Request`): `task.py` completes it with the site's task defaults (`defaults.py`) and then `RequestInputDetermination`, and `gears.py` (`Teachers`) checks and compiles each revision's teacher through `TeacherSelection`.
 

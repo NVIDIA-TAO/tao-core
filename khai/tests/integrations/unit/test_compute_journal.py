@@ -3,6 +3,7 @@
 
 """Real SQLite job intent, identity, recovery and bounded log evidence."""
 
+import hashlib
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -361,7 +362,7 @@ def test_unknown_database_and_record_schema_versions_fail_explicitly(journal, sp
     with pytest.raises(SchemaVersionError):
         journal.load(handle)
     with sqlite3.connect(journal.path) as db:
-        db.execute("UPDATE compute_metadata SET version=3")
+        db.execute("UPDATE compute_metadata SET version=4")
     with pytest.raises(SchemaVersionError):
         JobJournal(journal.path)
 
@@ -572,6 +573,32 @@ def _rows(journal):
         return db.execute("SELECT job_key,submission,record FROM compute_jobs ORDER BY rowid").fetchall()
 
 
+def _digest_keyed(rows):
+    """``rows`` of a current journal keyed as version 1 and 2 journals key them: by the digest of the
+    JobKey each ``job_key`` holds."""
+    return [(hashlib.sha256(key.encode()).hexdigest(), submission, raw) for key, submission, raw in rows]
+
+
+def _version_2_journal(path, rows):
+    """A journal in the version 2 layout (rows keyed by their JobKey's digest) holding ``rows``."""
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE compute_metadata (version INTEGER NOT NULL)")
+        db.execute("INSERT INTO compute_metadata(version) VALUES(2)")
+        db.execute(
+            "CREATE TABLE compute_jobs (job_key TEXT PRIMARY KEY, submission TEXT UNIQUE NOT NULL, "
+            "record TEXT NOT NULL, logs BLOB NOT NULL DEFAULT X'', "
+            "truncated INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0, project TEXT)"
+        )
+        db.execute("CREATE INDEX compute_jobs_project ON compute_jobs(project)")
+        for key, submission, raw in rows:
+            job = JobKey.from_dict(json.loads(raw)["handle"]["key"])
+            db.execute(
+                "INSERT INTO compute_jobs(job_key,submission,record,project) VALUES(?,?,?,?)",
+                (key, submission, raw, project_identity(project_key(job))),
+            )
+
+
 def _version_1_journal(path, rows):
     """A journal in the version 1 layout (no ``project`` column) holding ``rows``."""
     with sqlite3.connect(path) as db:
@@ -629,10 +656,10 @@ def test_a_version_1_journal_is_migrated_in_place_when_opened(tmp_path, spec):
     other = source.reserve(_job(spec, project_id="other", job_id="other", submission="submit-other"))
     second = source.reserve(_job(spec))
     path = tmp_path / "version-1.sqlite"
-    _version_1_journal(path, _rows(source))
+    _version_1_journal(path, _digest_keyed(_rows(source)))
     migrated = JobJournal(path)
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT version FROM compute_metadata").fetchall() == [(2,)]
+        assert db.execute("SELECT version FROM compute_metadata").fetchall() == [(3,)]
         assert db.execute("SELECT COUNT(*) FROM compute_jobs WHERE project IS NULL").fetchone() == (0,)
         indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     assert "compute_jobs_project" in indexes
@@ -647,10 +674,132 @@ def test_a_version_1_journal_that_cannot_be_migrated_is_left_unchanged(tmp_path,
     source = JobJournal(tmp_path / "source.sqlite")
     source.reserve(spec)
     path = tmp_path / "version-1.sqlite"
-    _version_1_journal(path, [*_rows(source), ("key", "submission", "unreadable")])
+    _version_1_journal(path, [*_digest_keyed(_rows(source)), ("key", "submission", "unreadable")])
     with pytest.raises(ProviderError):
         JobJournal(path)
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT version FROM compute_metadata").fetchall() == [(1,)]
         columns = {row[1] for row in db.execute("PRAGMA table_info(compute_jobs)")}
     assert "project" not in columns
+
+
+def test_a_version_2_journal_is_keyed_by_job_in_place_when_opened(tmp_path, spec):
+    source = JobJournal(tmp_path / "source.sqlite")
+    first = source.reserve_submission(spec)
+    source.begin_submission(first.handle, "attempt-one")
+    other = source.reserve(_job(spec, project_id="other", job_id="other", submission="submit-other"))
+    path = tmp_path / "version-2.sqlite"
+    _version_2_journal(path, _digest_keyed(_rows(source)))
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE compute_jobs SET logs=? WHERE rowid=1", (b"line one\n",))
+    migrated = JobJournal(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT version FROM compute_metadata").fetchall() == [(3,)]
+    assert _rows(migrated) == _rows(source)
+    assert migrated.entries() == source.entries()
+    assert migrated.load(first.handle).submission_attempt == "attempt-one"
+    assert migrated.lookup(spec.key, "submit") == first.handle
+    assert migrated.logs(first.handle, tail=10, max_bytes=100).text == "line one\n"
+    assert [e.handle for e in migrated.project_entries(project_key(other.handle.key))] == [other.handle]
+    migrated.accept_submission(first.handle)
+    assert JobJournal(path).load(first.handle).submission_state is SubmissionState.ACCEPTED
+
+
+def test_a_version_2_journal_with_a_row_under_another_key_is_left_unchanged(tmp_path, spec):
+    source = JobJournal(tmp_path / "source.sqlite")
+    source.reserve(spec)
+    source.reserve(_job(spec))
+    rows = _digest_keyed(_rows(source))
+    (_, submission, raw), second = rows
+    path = tmp_path / "version-2.sqlite"
+    _version_2_journal(path, [("f" * 64, submission, raw), second])
+    with pytest.raises(ConflictError) as failure:
+        JobJournal(path)
+    assert failure.value.detail["job_id"] == "job"
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT version FROM compute_metadata").fetchall() == [(2,)]
+        assert [row[0] for row in db.execute("SELECT job_key FROM compute_jobs ORDER BY rowid")] == [
+            "f" * 64,
+            second[0],
+        ]
+
+
+def _drop_sidecars(path):
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+
+
+def test_a_file_that_is_not_a_journal_database_is_reported_corrupt(journal, spec):
+    journal.reserve(spec)
+    _drop_sidecars(journal.path)
+    journal.path.write_bytes(b"\x00not-a-database\xff" * 512)
+    with pytest.raises(ProviderError) as failure:
+        JobJournal(journal.path)
+    assert failure.value.code == "job_journal_corrupt"
+    assert "corrupt" in failure.value.message
+    assert not failure.value.info.retryable
+    assert str(journal.path) not in str(failure.value)
+
+
+def test_a_damaged_journal_page_is_reported_corrupt(journal, spec):
+    for number in range(200):
+        journal.reserve(_job(spec, job_id=f"job-{number}", submission=f"submit-{number}"))
+    with sqlite3.connect(journal.path) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        page = db.execute("PRAGMA page_size").fetchone()[0]
+    _drop_sidecars(journal.path)
+    data = bytearray(journal.path.read_bytes())
+    data[page : len(data)] = b"\xa5" * (len(data) - page)  # every page after the schema's
+    journal.path.write_bytes(bytes(data))
+    with pytest.raises(ProviderError) as failure:
+        JobJournal(journal.path).entries()
+    assert failure.value.code == "job_journal_corrupt"
+
+
+def test_a_damaged_database_is_recognised_by_its_message_without_a_result_code(journal, monkeypatch):
+    class Damaged(sqlite3.DatabaseError):
+        sqlite_errorcode = None
+
+    def damaged(*args, **kwargs):
+        raise Damaged("database disk image is malformed")
+
+    monkeypatch.setattr(sqlite3, "connect", damaged)
+    with pytest.raises(ProviderError) as failure:
+        journal.empty()
+    assert failure.value.code == "job_journal_corrupt"
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sqlite3, "connect", locked)
+    with pytest.raises(ProviderError) as failure:
+        journal.empty()
+    assert failure.value.code == "job_journal_failed"
+
+
+def test_damaged_records_name_their_job_but_not_their_contents(journal, spec):
+    handle = journal.reserve(spec).handle
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE compute_jobs SET submission=?, record=?, project=?", ("{secret",) * 3)
+    with pytest.raises(ProviderError) as failure:
+        JobJournal(journal.path).entries()
+    assert failure.value.code == "invalid_job_record"
+    assert "plan plan" in failure.value.message and "job job" in failure.value.message
+    assert {"plan_id": "plan", "job_id": "job"}.items() <= failure.value.detail.items()
+    with pytest.raises(ProviderError) as failure:
+        journal.load(handle)
+    assert "submission submit" in failure.value.message
+    assert failure.value.detail["submission_key"] == "submit"
+    for shown in (str(failure.value), json.dumps(dict(failure.value.detail))):
+        assert "secret" not in shown and str(journal.path) not in shown
+
+
+def test_a_record_under_another_jobs_indexes_names_that_job(journal, spec):
+    journal.reserve(spec)
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE compute_jobs SET submission=?", ("[]",))
+    with pytest.raises(ConflictError) as failure:
+        journal.entries()
+    assert failure.value.code == "job_identity_conflict"
+    assert "plan plan" in failure.value.message
+    assert failure.value.detail["submission_key"] == "submit"

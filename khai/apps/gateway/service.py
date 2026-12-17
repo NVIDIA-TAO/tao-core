@@ -140,7 +140,8 @@ def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> di
     """An executing plan's progress from the status the plan executor last read (``read_at``):
     ``elapsed_seconds`` since it started, the ``attempt`` of ``max_attempts`` (teachers) and the
     gear ``stage`` running; while its run is prepared, the ``phase``; once it runs, ``steps_done`` of
-    ``steps_total``, the ``running`` steps, the ``next_step`` and the DEFT ``round``."""
+    ``steps_total``, every step with its status and attempt (``steps``), the ``running`` steps, the
+    ``next_step`` and the DEFT ``round``."""
     active = status.get("active") or {}
     progress = active.get("progress") or {}
     budget = status.get("budget") or {}
@@ -156,6 +157,7 @@ def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> di
         "phase": progress.get("phase"),
         "steps_done": progress.get("steps_done"),
         "steps_total": progress.get("steps_total"),
+        "steps": [dict(step) for step in progress.get("steps") or ()],
         "running": list(progress.get("running") or ()),
         "next_step": progress.get("next"),
         "round": progress.get("round"),

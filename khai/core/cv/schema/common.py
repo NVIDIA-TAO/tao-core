@@ -18,6 +18,7 @@ from khai.core.cv.vocab import Precision, Runtime, SearchMethod
 
 __all__ = [
     "Budget",
+    "RequestBudget",
     "CacheRef",
     "Count",
     "Deployment",
@@ -57,12 +58,46 @@ Object = dict[str, Any]
 Metrics = dict[str, dict[str, float]]  # {task_id: {metric_id: value}}; metadata lives in the task profile
 
 
+# A budget field requests once accepted that no plan ever counted, and why it is refused now.
+UNSUPPORTED_BUDGET_FIELDS = {
+    "max_model_operations": (
+        "budget.max_model_operations is not supported: no plan counts model operations. Bound a plan with"
+        " budget.gpu_hours (GPU-hours: GPUs x hours), budget.wall_clock_s (its maximum runtime), its DEFT"
+        " loops and its number of teachers (model.max_candidates)"
+    ),
+}
+
+
 class Budget(Document):
-    """One budget vocabulary for requests, plans and run specs: GPU-hours, wall-clock seconds, operations."""
+    """One budget vocabulary for plans and run specs: GPU-hours (each of the plan's GPUs counts: 2 GPUs for
+    1 hour are 2 GPU-hours) and the maximum runtime in wall-clock seconds. A field of
+    ``UNSUPPORTED_BUDGET_FIELDS`` a plan stored by an earlier release carries is ignored, so the plan still
+    loads; a request's is refused (``RequestBudget``)."""
 
     gpu_hours: Optional[float] = Field(None, gt=0)
     wall_clock_s: Optional[float] = Field(None, gt=0)
-    max_model_operations: Optional[int] = Field(None, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _unsupported_fields(cls, value: Any) -> Any:
+        """``value`` without the unsupported fields: no plan ever counted them."""
+        if isinstance(value, dict) and any(name in value for name in UNSUPPORTED_BUDGET_FIELDS):
+            return {key: item for key, item in value.items() if key not in UNSUPPORTED_BUDGET_FIELDS}
+        return value
+
+
+class RequestBudget(Budget):
+    """A request's budget: a field of ``UNSUPPORTED_BUDGET_FIELDS`` is refused with its reason."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _unsupported_fields(cls, value: Any) -> Any:
+        """``ValueError`` naming the first unsupported field ``value`` gives and why."""
+        if isinstance(value, dict):
+            for name, reason in UNSUPPORTED_BUDGET_FIELDS.items():
+                if name in value:
+                    raise ValueError(reason)
+        return value
 
 
 class CacheRef(Document):

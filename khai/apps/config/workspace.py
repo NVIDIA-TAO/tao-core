@@ -35,7 +35,10 @@ SYSTEM_DEFAULTS = {
 BOOTSTRAP = {"KHAI_WORK_DIR", "KHAI_DEPLOY_MODE", "KHAI_ENV_FILE", "KHAI_MODEL_CREDENTIALS_FILE"}
 # Settings only the launcher reads (scripts/lib/common.sh DEPLOY_SETTING_PREFIXES): never gateway settings.
 LAUNCHER_PREFIXES = ("KHAI_DEPLOY_", "KHAI_SANDBOX_", "KHAI_CONTAINER_")
-RETIRED = {"KHAI_DEFT_ALLOW_HTTP", "KHAI_LLM_ALLOW_HTTP", "KHAI_VLM_ALLOW_HTTP"}
+RETIRED = {"KHAI_DEFT_ALLOW_HTTP", "KHAI_VLM_ALLOW_HTTP"}
+# Read from the gateway's environment (or its .env file) at each start, never saved to config.yaml:
+# KHAI_LLM_ALLOW_HTTP=false refuses a plain-http harness endpoint (khai.apps.config.llm.LLMSettings).
+ENVIRONMENT_ONLY = {"KHAI_LLM_ALLOW_HTTP"}
 RESTART = {
     "host": "systemctl --user restart khai-gateway.service",
     "docker": "./scripts/container.sh stop && ./scripts/container.sh start",
@@ -117,7 +120,7 @@ class WorkspaceConfig:
             for k in USER_KEYS & source.keys():
                 user.setdefault(k, source[k])
             candidates = set(file_keys) | {name for name in source if name.startswith("KHAI_")}
-            for k in candidates - USER_KEYS - BOOTSTRAP - RETIRED:
+            for k in candidates - USER_KEYS - BOOTSTRAP - RETIRED - ENVIRONMENT_ONLY:
                 if not k.startswith((
                     "KHAI_VLM_", "KHAI_HARNESS_KEY_", "KHAI_DEFT_KEY_", "KHAI_SDG_KEY_", *LAUNCHER_PREFIXES,
                 )) and k not in (custom, "KHAI_LLM_API_KEY_ENV"):

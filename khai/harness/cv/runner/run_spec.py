@@ -145,6 +145,11 @@ def run_key(spec: Mapping[str, Any]) -> str:
     return f"{spec['plan_id']}.r{spec['revision']}"
 
 
+def benchmark_key(plan_id: str) -> str:
+    """The idempotency key of the one sealed benchmark run a plan has (``benchmark_graph``)."""
+    return f"{plan_id}.{FINAL_BENCHMARK_STEP}"
+
+
 def run_revision(
     bound: BoundRunner, spec: Mapping[str, Any], sources: WorkflowSources = WorkflowSources()
 ) -> dict[str, Any]:
@@ -172,6 +177,7 @@ def revision_run_id(
 __all__ = [
     "WorkflowSources",
     "benchmark_graph",
+    "benchmark_key",
     "bind_model",
     "localize",
     "revision_run_id",

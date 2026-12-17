@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from harness_support import GPU_SECONDS_PER_JOB, Harness, task
+from harness_support import GPU_SECONDS_PER_JOB, STUDENT, TEACHER_A, TEACHER_B, Harness, scenario, task
 
 from khai.core.cv.container import JobState, JobStatus
 from khai.core.errors import BudgetExceeded, ConflictError, NotFoundError, ValidationError
@@ -100,7 +100,7 @@ class ScriptedSegments:
     def close(self, job_id: str) -> None:
         self.closed.append(job_id)
 
-    def clean(self, job_ids: list[str], keep: list[str]) -> dict[str, int]:
+    def clean(self, job_ids: list[str], keep: list[str], limit: int | None = None) -> dict[str, int]:
         self.cleaned.append((list(job_ids), list(keep)))
         return {"objects": 1, "job_files": 2, "workspaces": 1, "bytes": 10}
 
@@ -205,6 +205,7 @@ def test_an_attempt_waits_for_its_supervisor_then_runs_its_segments_one_after_an
     assert harness.service.run_segment("seg-1", plan_id, BASELINE) == started  # a repeat is answered again
     request = segments.checked[-1]
     assert request["after"] == [] and request["segment"] == BASELINE
+    assert request["workflow"] == harness.service._store.plan(plan_id).spec["source_task"]["workflow"]
     assert request["budget"] == {"gpu_hours": 1.0} and "evaluate" in request["ops"]
 
     harness.service.reconcile()
@@ -334,7 +335,9 @@ def test_a_failed_segment_is_reported_by_its_error_code(run, code, starts):
         assert "automatic resume 1 of 3" in ended["text"]
 
 
-def test_a_failed_plan_keeps_what_it_made_until_it_is_stopped_or_replaced(run):
+def test_a_failed_plan_keeps_what_it_made_when_it_is_stopped(run):
+    """A stopped plan keeps the partial artifacts of its completed Jobs (US-064, QAA-169): its containers
+    close; only a finished plan or a failed one a replan replaced is cleaned."""
     harness, segments, plan_id = run
     segments.ends["baseline"] = (JobState.FAILED, RATE_LIMITED, 60.0)
     harness.service.run_segment("seg-1", plan_id, BASELINE)
@@ -343,7 +346,7 @@ def test_a_failed_plan_keeps_what_it_made_until_it_is_stopped_or_replaced(run):
     harness.service.stop("stop-1", plan_id, "the user stopped it")
     harness.service.reconcile()
     assert harness.service.status(plan_id)["status"] == "stopped"
-    assert [job_ids for job_ids, _ in segments.cleaned] == [[f"{plan_id}.1.baseline"]]
+    assert segments.closed == [f"{plan_id}.1.baseline"] and segments.cleaned == []
 
 
 def test_a_replaced_failed_plan_is_cleaned(run):
@@ -375,7 +378,7 @@ def test_cancelling_a_segment_and_stopping_the_plan_close_its_containers(run):
     assert segments.closed == [f"{plan_id}.1.baseline"]
 
 
-def test_stopping_a_running_segment_cancels_it_then_stops_the_plan_and_cleans_it(run, tmp_path):
+def test_stopping_a_running_segment_cancels_it_then_stops_the_plan_and_keeps_what_it_made(run):
     harness, segments, plan_id = run
     segments.running_polls = 3
     harness.service.run_segment("seg-1", plan_id, BASELINE)
@@ -385,12 +388,10 @@ def test_stopping_a_running_segment_cancels_it_then_stops_the_plan_and_cleans_it
     assert segments.cancelled == [f"{plan_id}.1.baseline"]
     assert _until_waiting(harness, plan_id)["status"] == "stopping"  # the segment ended cancelled
     assert segments.closed == []
-    harness.service.reconcile()  # then its containers close and what it made is cleaned
+    harness.service.reconcile()  # then its containers close; what it made stays (US-064)
     assert harness.service.status(plan_id)["status"] == "stopped"
     assert segments.closed == [f"{plan_id}.1.baseline"]
-    # a stopped plan delivered nothing: its kept checkpoint stays in the cache
-    kept = str(cached(tmp_path / "checkpoints", "baseline"))
-    assert segments.cleaned == [([f"{plan_id}.1.baseline"], [kept])]
+    assert segments.cleaned == []
 
 
 def test_a_site_whose_plans_run_gear_stages_has_no_segments(tmp_path):
@@ -471,6 +472,34 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [])]
 
 
+
+def test_a_segment_plan_given_a_benchmark_ends_at_its_finish_and_says_why_it_was_not_scored(tmp_path):
+    """The final benchmark scores what a Data Gear session staged, which a plan run in segments has
+    none of: its finish ends it, and its record says the test set was not scored and why."""
+    from khai.harness.cv.execution.fake import ScriptedBenchmark
+
+    harness = Harness(tmp_path)
+    segments = ScriptedSegments(tmp_path / "checkpoints")
+    scorer = ScriptedBenchmark(harness.script, tmp_path / "benchmark.json")
+    harness.reopen(ScriptedExecution(harness.script, {}), segments=segments, benchmark=scorer)
+    plan_id = harness.create(task(kpi={"objectives": [{"metric": "miou", "target": 0.8}]}))
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    _until_waiting(harness, plan_id)
+    judgment = {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": 0.85, "met": True}}}
+    candidate = {"attempt": 1, "stage": "data"}
+    decision = {"kind": "candidate_found", "candidate": candidate, "judgment": judgment, "reason": "met"}
+
+    finished = harness.service.finish("finish-1", plan_id, decision)
+
+    assert (finished["status"], finished["scoring"]) == ("candidate_found", False)
+    assert scorer.submitted == []
+    record = json.loads(Path(finished["delivery"]["record"]).read_text())
+    assert record["header"]["record_state"] == "final"
+    assert record["final"]["test"] is None
+    test_set = record["header"]["test_set"]
+    assert test_set.startswith("not scored (") and "workflow segments" in test_set
+
+
 LEDGER = {
     "schema_version": "khai.root-cause-ledger.v1",
     "latest_round": 1,
@@ -542,7 +571,8 @@ def test_a_plan_whose_first_segment_failed_before_any_stage_can_still_finish(run
 
     judgment = {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": None, "met": False}}}
     reason = "the baseline failed on its dataset"
-    finished = harness.service.finish("finish-1", plan_id, {"kind": "exhausted", "judgment": judgment, "reason": reason})
+    decision = {"kind": "exhausted", "judgment": judgment, "reason": reason}
+    finished = harness.service.finish("finish-1", plan_id, decision)
     assert finished["status"] == "exhausted"
     assert harness.service.status(plan_id)["next"] == "done"
 
@@ -573,6 +603,25 @@ def test_a_gap_analysis_plan_finishes_completed_with_what_it_measured_and_its_ga
     assert segments.cleaned[-1][1] == [str(cached(tmp_path / "checkpoints", "baseline"))]
 
 
+def test_an_exhausted_finish_of_a_workflow_that_judges_nothing_ends_it_completed(tmp_path):
+    """QAA-226: a gap analysis whose analyze step failed was finished `exhausted` by its supervisor, which
+    its workflow refuses (it ends only `completed`); refused 93 times, the plan waited for an hour. Such a
+    finish now ends it `completed`, and the response says what was asked."""
+    analysis = task(workflow={"intent": {"analyze": True}}, kpi={"objectives": [{"metric": "miou"}]})
+    analysis["data"] = {"proxy": "s3://data/proxy"}
+    del analysis["deployment"]
+    harness, segments, plan_id = _segment_plan(tmp_path, analysis)
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    _until_waiting(harness, plan_id)
+
+    judgment = {"attempt": 1, "stage": "data", "targets": {ACCURACY: {"value": 0.85, "met": False}}}
+    decision = {"kind": "exhausted", "judgment": judgment, "reason": "the analysis failed on the data"}
+    finished = harness.service.finish("finish-1", plan_id, decision)
+
+    assert finished["status"] == "completed" and finished["kind_asked"] == "exhausted"
+    assert harness.service.status(plan_id)["status"] == "completed"
+
+
 def test_a_segment_plan_shows_only_the_methods_its_segments_ran(run):
     harness, _, plan_id = run
     harness.service.run_segment("seg-1", plan_id, BASELINE)
@@ -595,7 +644,7 @@ def test_the_next_teacher_starts_an_attempt_that_waits_for_its_own_baseline(run)
     judgment = _judgment(1, 0.85, {"value": None, "met": False})
     with pytest.raises(ValidationError) as no_model_gear:
         harness.service.start_model_gear("gear-1", plan_id, {"judgment": judgment, "reason": "r"})
-    assert no_model_gear.value.code == "not_implemented"
+    assert no_model_gear.value.code == "model_gear_not_needed"  # the teacher misses the accuracy KPI
 
     proposal = {"judgment": judgment, "gears": {"model": {"model_id": "teacher-b"}}, "reason": "next teacher"}
     proposed = harness.service.propose("propose-1", plan_id, proposal)
@@ -615,3 +664,110 @@ def test_a_plan_that_ran_gear_stages_does_not_resume_as_segments(tmp_path):
     with pytest.raises(ConflictError) as refused:
         harness.service.resume_plan("resume-1", plan_id)
     assert refused.value.code == "plan_not_resumable"
+
+
+def _model_gear_plan(tmp_path, gear):
+    """A segment plan whose teacher A meets the 0.9 miou KPI at its baseline (0.95) under the 33.3 ms latency
+    guard, which a segment does not measure; ``gear`` is what the scripted Model Gear reports for it."""
+    harness = Harness(tmp_path, scenario(model_gear={TEACHER_A: gear}))
+    segments = ScriptedSegments(tmp_path / "checkpoints")
+    harness.reopen(ScriptedExecution(harness.script, {}), segments=segments)
+    plan_id = harness.create(task(budget={"gpu_hours": 2}))
+    segments.scores["baseline"] = 0.95
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    return harness, segments, plan_id
+
+
+STUDENT_GEAR = {"student": STUDENT, "metrics": {"miou": 0.92, "latency_ms": 24.0}}
+TEACHER_JUDGED = {
+    "attempt": 1,
+    "stage": "data",
+    "targets": {ACCURACY: {"value": 0.95, "met": True}, "latency": {"value": None, "met": False}},
+}
+
+
+def test_a_segment_plan_whose_kept_checkpoint_meets_the_kpi_but_not_latency_runs_its_model_gear(tmp_path):
+    harness, segments, plan_id = _model_gear_plan(tmp_path, STUDENT_GEAR)
+    waiting = _until_waiting(harness, plan_id)
+    assert waiting["model_gear_due"] == {"attempt": 1, "missed": ["latency"]}
+    assert harness.service.segment_status(plan_id)["model_gear_due"] == {"attempt": 1, "missed": ["latency"]}
+    # meanwhile nothing else may run: not another round, not the next teacher, not an exhausted finish
+    with pytest.raises(ConflictError) as no_round:
+        harness.service.run_segment("seg-2", plan_id, ROUND_1)
+    proposal = {"judgment": TEACHER_JUDGED, "gears": {"model": {"model_id": TEACHER_B}}, "reason": "r"}
+    with pytest.raises(ConflictError) as no_teacher:
+        harness.service.propose("propose-1", plan_id, proposal)
+    exhausted = {"kind": "exhausted", "judgment": TEACHER_JUDGED, "reason": "r"}
+    with pytest.raises(ConflictError) as no_end:
+        harness.service.finish("finish-0", plan_id, exhausted)
+    assert {no_round.value.code, no_teacher.value.code, no_end.value.code} == {"model_gear_due"}
+
+    started = harness.service.start_model_gear(
+        "gear-1", plan_id, {"judgment": TEACHER_JUDGED, "reason": "accuracy met, latency not measured"}
+    )
+
+    assert (started["status"], started["stage"]) == ("running", "model")
+    status = harness.reconcile_until_decision(plan_id)
+    # the Model Gear started from the attempt's kept checkpoint
+    (job,) = (record["job"] for record in harness.model_gear._jobs.values())
+    assert job["teacher"]["checkpoint"] == str(cached(tmp_path / "checkpoints", "baseline"))
+    assert status["reason"] == "attempt 1 model gear succeeded" and "model_gear_due" not in status
+    model = status["attempts"][0]["stages"][1]
+    # the Model Gear measured the deployed model's latency
+    assert (model["stage"], model["status"]) == ("model", "succeeded")
+    assert model["values"] == {ACCURACY: 0.92, "latency": 24.0}
+    assert harness.service.plan_revisions(plan_id)["spec"]["decision"]["action"] == "model-gear"
+    with pytest.raises(ConflictError) as over:  # the attempt's rounds are over once its Model Gear ran
+        harness.service.run_segment("seg-3", plan_id, ROUND_1)
+    assert over.value.code == "model_gear_started"
+
+    judged = {
+        "attempt": 1,
+        "stage": "model",
+        "targets": {ACCURACY: {"value": 0.92, "met": True}, "latency": {"value": 24.0, "met": True}},
+    }
+    candidate = {"attempt": 1, "stage": "model"}
+    decision = {"kind": "candidate_found", "candidate": candidate, "judgment": judged, "reason": "met"}
+    finished = harness.service.finish("finish-1", plan_id, decision)
+    assert finished["status"] == "candidate_found" and finished["candidate"]["deploy_model"] == STUDENT
+    assert segments.closed  # the plan's segment containers close once it ended
+
+
+def test_a_failed_model_gear_returns_the_segment_plan_to_its_supervisor(tmp_path):
+    harness, _, plan_id = _model_gear_plan(tmp_path, {"error": "the fit ladder needs a fitter component"})
+    _until_waiting(harness, plan_id)
+    harness.service.start_model_gear("gear-1", plan_id, {"judgment": TEACHER_JUDGED, "reason": "latency"})
+
+    status = harness.reconcile_until_decision(plan_id)
+
+    assert status["reason"] == "attempt 1 model gear failed" and "model_gear_due" not in status
+    # the next teacher may start: its attempt waits for its own baseline
+    unmeasured = {"value": None, "met": False}
+    judged = {"attempt": 1, "stage": "model", "targets": {ACCURACY: unmeasured, "latency": unmeasured}}
+    proposal = {"judgment": judged, "gears": {"model": {"model_id": TEACHER_B}}, "reason": "no student"}
+    proposed = harness.service.propose("propose-1", plan_id, proposal)
+    assert proposed["attempt"] == 2
+    assert harness.service.status(plan_id)["reason"] == FIRST_SEGMENT.format(attempt=2)
+    harness.service.run_segment("seg-2", plan_id, BASELINE)
+
+
+def test_stopping_a_segment_plan_in_its_model_gear_cancels_it_and_keeps_what_it_made(tmp_path):
+    harness, segments, plan_id = _model_gear_plan(tmp_path, STUDENT_GEAR)
+    _until_waiting(harness, plan_id)
+    harness.service.start_model_gear("gear-1", plan_id, {"judgment": TEACHER_JUDGED, "reason": "latency"})
+
+    assert harness.service.stop("stop-1", plan_id, "user stop")["status"] == "stopping"
+    for _ in range(5):
+        harness.service.reconcile()
+
+    assert harness.service.status(plan_id)["status"] == "stopped"
+    assert segments.closed and segments.cleaned == []
+
+
+def test_the_model_gear_is_not_due_without_a_performance_target(tmp_path):
+    kpi = {"objectives": [{"metric": "miou", "target": 0.8}]}
+    harness, _, plan_id = _segment_plan(tmp_path, task(kpi=kpi))
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+
+    assert "model_gear_due" not in _until_waiting(harness, plan_id)
+    harness.service.run_segment("seg-2", plan_id, ROUND_1)  # its rounds run on

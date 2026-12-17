@@ -8,6 +8,7 @@ a plan runs as one session on the worker (``segment_session.py``)."""
 
 import json
 import os
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +17,7 @@ from urllib.parse import urlparse
 
 import pytest
 from harness_cv_support import deft_runner
+from harness_support import dataset_folder
 
 from khai.core.cv.container import JobState
 from khai.core.cv.defaults import load as load_defaults
@@ -33,6 +35,7 @@ from khai.core.cv.vocab import (
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import SESSIONS_DIR, SessionState
+from khai.harness.cv.registries.workflows import default_workflows
 from khai.harness.cv.runner import default_models
 from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA
 from khai.harness.cv.runner.engine.components import ComponentRegistry
@@ -804,9 +807,21 @@ def sessions(plan, tmp_path):
     return Segments(site, runner, envelope.roles), site, envelope, calls
 
 
+DATA_ROLES = ("proxy", "mining_pool", "benchmark")
+DATA = {role: {"uri": f"/data/{role}"} for role in DATA_ROLES}
+
+
+@pytest.fixture(autouse=True)
+def dataset_folders(tmp_path, monkeypatch):
+    """The plan's dataset folders in the prepared layout: a segment's session checks them on the
+    gateway before it runs anything (``GearSessions._check_data``)."""
+    folders = {role: {"uri": dataset_folder(tmp_path / "datasets", role)} for role in DATA_ROLES}
+    monkeypatch.setitem(globals(), "DATA", folders)
+
+
 def request(envelope, segment, after=(), **changes):
     """The CV service's request for one segment of the plan."""
-    data = {role: {"uri": f"/data/{role}"} for role in ("proxy", "mining_pool", "benchmark")}
+    data = {role: dict(entry) for role, entry in DATA.items()}
     return {
         "plan_id": PLAN,
         "revision": REVISION,
@@ -834,6 +849,18 @@ def ended(segments, segment, request_):
         assert time.monotonic() < deadline, "the segment's session did not end"
         time.sleep(0.01)
     return status
+
+
+def test_a_segments_run_spec_pins_the_plans_workflow_id_and_version(sessions):
+    """QAA-226 (US-090 AC4): a segment's run spec pins the plan's workflow as the Data Gear's did: its id
+    and exact version, and for a composed one its ``workflow_ref``; a request naming none pins nothing."""
+    segments, _, envelope, _ = sessions
+    ended(segments, "baseline", request(envelope, BASELINE, workflow="deft_mining"))
+    spec = segments._load(segment_job_id(PLAN, REVISION, "baseline"))["spec"]
+    workflow = default_workflows().get("deft_mining")
+
+    assert (spec["workflow"], spec["workflow_version"]) == ("deft_mining", workflow.version)
+    assert "workflow_ref" not in spec
 
 
 def test_segments_run_one_after_another_on_the_plans_open_containers(sessions):
@@ -1025,6 +1052,58 @@ def test_a_steps_method_is_over_the_plans_and_an_unknown_earlier_segment_is_refu
     status = ended(segments, "orphan", request(envelope, {**segment, "segment": "orphan"}, after=["round-9"]))
     assert (status.state, status.error_code) == (JobState.FAILED, "invalid_arguments")
     assert "no earlier segment round-9" in status.error
+
+
+def test_cleaning_with_a_size_limit_keeps_the_small_evidence_of_what_ran(sessions, tmp_path):
+    """With ``limit``, only what is larger goes: every Job output, cached object and step file up to it stays
+    as the evidence of what ran (QAB-049/062/115: manifests and the files they list; QAB-035/058: step
+    receipts and the objects they name; QAA-156/242: gap reports), a Job's manifest only when every file it
+    lists stayed, a step receipt only when every object it names stayed."""
+    segments, site, envelope, _ = sessions
+    ended(segments, "baseline", request(envelope, BASELINE))
+    ended(segments, "round-1", request(envelope, round_segment(1), after=["baseline"]))
+    job_ids = [segment_job_id(PLAN, REVISION, name) for name in ("baseline", "round-1")]
+    runner, objects = segments.runner, segments.runner.artifacts.root
+    kept = segments.kept(job_ids[-1])["checkpoint"]
+    before = {path.name: path.stat().st_size for path in objects.iterdir()}
+    limit = sorted(before.values())[len(before) // 2]
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / "image.jpg").write_text("pixels")
+    small, large = site.jobs / f"{PLAN}.r{REVISION}.small", site.jobs / f"{PLAN}.r{REVISION}.large"
+    for folder, listed in ((small, ["metrics.json"]), (large, ["metrics.json", "model.pt"])):
+        job_folder(folder, dataset)
+        (folder / "job.json").write_text(json.dumps({"operation": "evaluate"}))
+        (folder / "outputs" / "metrics.json").write_text("{}")
+        (folder / "outputs" / "model.pt").write_bytes(b"w" * (limit + 1))
+        entries = [{"path": name, "sha256": "0" * 64} for name in listed]
+        (folder / "outputs" / "manifest.json").write_text(json.dumps({"files": entries}))
+
+    segments.clean(job_ids, [kept["uri"]], limit)
+
+    held = {path.name for path in objects.iterdir()}
+    # the kept checkpoint and every cached object up to the limit stay; some larger one went
+    assert kept["sha256"] in held
+    assert all(name in held for name, size in before.items() if size <= limit)
+    assert any(name not in held for name, size in before.items() if size > limit)
+    # each Job keeps its request, result, log, progress and small outputs; its large output and links go,
+    # and a manifest that lists a removed file goes with it
+    assert files(small) == [
+        "job.json",
+        "outputs/manifest.json",
+        "outputs/metrics.json",
+        "outputs/operation.log",
+        "outputs/result.json",
+        "progress.jsonl",
+    ]
+    assert "outputs/manifest.json" not in files(large) and "outputs/metrics.json" in files(large)
+    assert (dataset / "image.jpg").read_text() == "pixels"
+    # every step receipt left names only objects the cache still holds, and some are left
+    receipts = list(runner.workspace.rglob("receipt.json"))
+    assert receipts
+    for receipt in receipts:
+        named = re.findall(r'"sha256": "([0-9a-f]{64})"', receipt.read_text())
+        assert all((objects / sha).is_file() for sha in named), receipt
 
 
 def job_folder(folder, dataset):

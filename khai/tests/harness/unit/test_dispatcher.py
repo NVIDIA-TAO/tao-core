@@ -416,3 +416,67 @@ def test_the_snippet_is_the_most_telling_argument_on_one_short_line():
     assert call_summary({"limit": 3, "kind": {"a": 1}}) == '{"limit":3,"kind":{"a":1}}'
     long = call_summary({"script": "x" * 500})
     assert len(long) == SUMMARY_CHARS and long.endswith("…")
+
+
+def _write_tool(handler, *, keyed: bool):
+    """A side-effecting ``echo`` that requires an ``idempotency_key`` when ``keyed``."""
+    properties = {"x": {"type": "integer"}, "idempotency_key": {"type": "string"}}
+    definition = ToolDefinition(
+        name="echo",
+        version="1",
+        description="Echo",
+        input_schema={
+            "type": "object",
+            "properties": properties,
+            "required": ["x", "idempotency_key"] if keyed else ["x"],
+            "additionalProperties": False,
+        },
+    )
+    binding = BoundTool(definition=definition, handler=handler, effect=ToolEffect.SIDE_EFFECTING)
+    return ToolDispatcher(ToolRegistry((binding,)))
+
+
+def test_reconciling_a_keyed_write_repeats_the_identical_call_without_a_second_effect():
+    effects, responses = [], {}
+
+    async def write(args, ctx):
+        key = args["idempotency_key"]
+        if key not in responses:  # a repeat returns the first response
+            effects.append(args["x"])
+            responses[key] = {"answer": len(effects)}
+        return responses[key]
+
+    tool = _write_tool(write, keyed=True)
+    call = ToolCall(call_id="c", name="echo", arguments={"x": 2, "idempotency_key": "k-1"})
+    first = asyncio.run(tool.invoke(call, context()))  # had its effect; its result was lost
+    reconciled = asyncio.run(tool.reconcile(call, context()))
+    assert reconciled == first and effects == [2]
+    unsent = ToolCall(call_id="d", name="echo", arguments={"x": 3, "idempotency_key": "k-2"})
+    assert asyncio.run(tool.reconcile(unsent, context())).output == {"answer": 2}  # never ran: runs once
+    assert effects == [2, 3]
+
+
+def test_a_write_without_an_idempotency_key_or_with_an_unknown_repeat_is_not_reconciled():
+    calls = []
+
+    async def write(args, ctx):
+        calls.append(args)
+        raise ProviderError("backend_down", "Backend unavailable")
+
+    call = ToolCall(call_id="c", name="echo", arguments={"x": 2})
+    assert asyncio.run(_write_tool(write, keyed=False).reconcile(call, context())) is None
+    assert calls == []
+    keyed = ToolCall(call_id="c", name="echo", arguments={"x": 2, "idempotency_key": "k"})
+    assert asyncio.run(_write_tool(write, keyed=True).reconcile(keyed, context())) is None
+    assert len(calls) == 1  # run once, and its outcome is again unknown
+
+
+def test_reconciling_a_read_or_a_refused_call_gives_its_definite_result():
+    async def echo(args, ctx):
+        return {"answer": args["x"]}
+
+    tool = dispatcher(echo, effect=ToolEffect.READ_ONLY)
+    assert asyncio.run(tool.reconcile(ToolCall(call_id="c", name="echo", arguments={"x": 2}), context())).ok
+    other = ToolCall(call_id="c", name="other", arguments={})
+    refused = asyncio.run(tool.reconcile(other, context()))
+    assert refused.failure.kind is ToolFailureKind.NOT_ALLOWED

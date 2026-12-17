@@ -20,6 +20,7 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
       guards: [{task: system, metric: latency_ms, max: 40}]
     budget: {gpu_hours: 20, wall_clock_s: 172800}
     gpu_devices: [0, 1]       # optional: the worker GPUs (host indexes) the gears use; all when left out
+    # gpu_count: 2            # ... or how many GPUs of the worker they use (with gpu_devices: as many)
 
 Your own workflow: put its config (``khai.cv.workflow.v1``) under ``workflow:`` and its settings under a block
 named after its ``id``; it must not reuse a predefined id. Role names other documents use (``validation``,
@@ -36,7 +37,7 @@ import yaml
 from pydantic import Field, model_validator
 
 from khai.core.cv import kpi as M
-from khai.core.cv.schema.common import Budget, Document, Object, OpenDocument, Text
+from khai.core.cv.schema.common import Document, Object, OpenDocument, RequestBudget, Text
 from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import Deployment
 from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Gear, Module, Orientation, PoolSource, Role, TargetKind
@@ -88,6 +89,8 @@ GpuType = Annotated[str, Field(min_length=1, max_length=128, pattern=r"[A-Za-z0-
 # Host GPU indexes (``nvidia-smi``'s) a plan's gear containers get: distinct, at most ``MAX_GPU_DEVICES``.
 MAX_GPU_DEVICES = 64
 GpuDevices = Annotated[list[Annotated[int, Field(ge=0)]], Field(min_length=1, max_length=MAX_GPU_DEVICES)]
+# How many GPUs of one worker a plan's gear containers get (a single instance: at most ``MAX_GPU_DEVICES``).
+GpuCount = Annotated[int, Field(ge=1, le=MAX_GPU_DEVICES)]
 
 
 class Candidates(OpenDocument):
@@ -180,7 +183,7 @@ class Requirements(Document):
     # {module: {name, params}}: the methods the user chose, each over defaults.py ``methods:`` (params left
     # out stay the defaults'); checked by the planner
     methods: Optional[dict[Module, MethodSpec]] = None
-    budget: Optional[Budget] = None
+    budget: Optional[RequestBudget] = None
     deployment: Optional[Deployment] = None  # where the deployable model runs
     # The GPU type the plan runs on: words of the GPU's name (``A100`` for ``NVIDIA A100 80GB PCIe``). A
     # draft refuses one no registered worker has, and gives a request without one the GPU of the first
@@ -190,6 +193,11 @@ class Requirements(Document):
     # every GPU when left out. A draft refuses indexes no registered worker has with GPUs of the plan's
     # type; the containers see them as GPUs 0..n-1 and the binding's ``num_gpus``/``gpu_ids`` follow.
     gpu_devices: Optional[GpuDevices] = None
+    # How many GPUs of the plan's worker (one instance) its gear containers get: the first ``gpu_count`` of
+    # its type there, chosen when a gear session starts on it; with ``gpu_devices``, as many as it names. A
+    # draft refuses a count no registered worker has of the plan's type. Left out: ``gpu_devices``' count,
+    # else every GPU of the worker. The GPU-hour budget counts each of these GPUs (GPUs x hours).
+    gpu_count: Optional[GpuCount] = None
     target: Optional[Target] = None
     preferences: Optional[Object] = None
     decisions: Optional[Decisions] = None
@@ -217,6 +225,11 @@ class Requirements(Document):
                 raise ValueError(f"settings block {key!r} must be a mapping")
         if self.gpu_devices is not None and len(set(self.gpu_devices)) != len(self.gpu_devices):
             raise ValueError("gpu_devices must name each GPU once")
+        named = len(self.gpu_devices) if self.gpu_devices is not None else None
+        if named is not None and self.gpu_count is not None and named != self.gpu_count:
+            raise ValueError(
+                f"gpu_count is {self.gpu_count} but gpu_devices names {named} GPUs: give as many"
+            )
         for key, value in (self.data or {}).items():
             role = canonical_role(key)
             split_by_source = isinstance(value, dict) and set(value) <= set(PoolSource.values())

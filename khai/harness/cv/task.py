@@ -27,23 +27,26 @@ from typing import Any
 
 from khai.core.contracts.worker_channels import (
     WorkerRegistration,
+    gpu_indexes,
     gpu_types,
+    has_gpu_count,
     has_gpu_devices,
     has_gpu_type,
     machine_identity,
     same_machine,
 )
 from khai.core.cv.defaults import with_methods
-from khai.core.cv.schema import workflow_id
+from khai.core.cv.schema import Deployment, workflow_id
 from khai.core.cv.vocab import ComponentKind, ErrorCode, Gear, Method, Module
 from khai.core.cv.workflows.steps import steps
 from khai.core.errors import ConflictError, KhaiError, ValidationError
 from khai.harness import __version__
 from khai.harness.cv.approval import duration_text, execution_disclosure
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.defaults import SiteDefaults
+from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
 from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
 from khai.harness.cv.planner.compose import INTENT_SCHEMA
+from khai.harness.cv.planner.feasibility import dataset_folder_facts, dataset_issues
 from khai.harness.cv.planner.input_determination import RequestInputDetermination
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 from khai.harness.cv.runner.gears import builder as step_builder
@@ -53,6 +56,9 @@ from khai.harness.cv.targets import bound, targets
 from khai.harness.cv.vlm_check import loopback_hint
 
 COMPILER_VERSION = f"khai.harness {__version__}"
+# What only the user or a configured default gives a plan: ``input_requirements`` lists those no default
+# gives (``required_without_default``), and an ``invalid_task`` refusal those its task still lacks.
+USER_INPUTS = ("deployment.device", "deployment.runtime", "budget.gpu_hours")
 
 # What a DEFT round that generates does with zimage_t2i_v2, the model stack's pas-sdg run (its skill's
 # workflow), and what a round generates for (the failure router's ``round_choice``), as the proposal shows
@@ -205,6 +211,10 @@ LOOPBACK_VLM = "vlm_endpoint_loopback"  # the gap analysis' VLM URL names the ma
 # Whose a plan's maximum runtime is (``execution_constraints.runtime.source``): the request's, or a
 # default's (the site's task defaults, else the CV defaults' ``planner.budget``).
 FROM_REQUEST, FROM_DEFAULT = "request", "default"
+# Where a plan's held-out benchmark comes from (``execution_constraints.benchmark.source``): a location the
+# request gave (its own path, or under the data root it gave), the site's default data root, or none. KHAI
+# never splits a dataset to make one (``split``: ``none``).
+USER_PROVIDED, SITE_DEFAULT, NO_BENCHMARK = "user_provided", "site_default", "none"
 
 
 INVALID_PLAN_SPEC = "invalid_plan_spec"
@@ -240,6 +250,7 @@ class _Checked:
     task: dict[str, Any]
     applied: list[str]
     runtime_source: str = FROM_REQUEST  # whose the maximum runtime is (``FROM_REQUEST``, ``FROM_DEFAULT``)
+    benchmark_source: str = NO_BENCHMARK  # where its benchmark is from (``USER_PROVIDED``, ``SITE_DEFAULT``)
 
 
 class PlanCompiler:
@@ -285,13 +296,15 @@ class PlanCompiler:
             key = workflow_id(completed)
             if key in completed:
                 defaults[key] = completed[key]
-        required = []
-        for field in ("deployment.device", "deployment.runtime", "budget.gpu_hours"):
-            if _at(completed, field) is None:
-                required.append(field)
+        limits = self._context.defaults["limits"]
         return {
             "defaults": defaults,
-            "required_without_default": required,
+            "required_without_default": [field for field in USER_INPUTS if _at(completed, field) is None],
+            # the largest GPU-hour budget (GPUs x hours) and maximum runtime a plan may be given
+            "limits": {
+                "max_gpu_hours": limits["max_gpu_hours"],
+                "max_wall_clock_s": limits["max_wall_clock_s"],
+            },
             "workflows": [
                 {
                     "id": name,
@@ -324,15 +337,14 @@ class PlanCompiler:
 
     def draft(self, partial: Any) -> dict[str, Any]:
         """Complete and check ``partial``, each VLM model its methods choose included
-        (``_check_vlms``); return the TaskSpec, its defaults, summary and digest. The summary's
+        (``_vlm_issues``); return the TaskSpec, its defaults, summary and digest. The summary's
         ``warnings`` (``_warnings``, left out when there is none) are what the user is told before
         approving and do not block the plan, such as a maximum runtime that may be too short
         (``short_runtime``) or no benchmark (``no_benchmark``)."""
-        checked = self._checked(partial)
+        checked = self._checked(partial, vlms=True)
         task = checked.task
-        self._check_vlms(task, checked.applied)
         gears = self._first_gears(task)
-        constraints = self.execution_constraints(task, checked.runtime_source)
+        constraints = self.execution_constraints(task, checked.runtime_source, checked.benchmark_source)
         workflow = resolve_workflow(task["workflow"], self._context.workflows)
         remote = self._remote_workers(task)
         warnings = [*_warnings(task, workflow), *_vlm_warnings(task, workflow, self._context, remote)]
@@ -380,7 +392,9 @@ class PlanCompiler:
             "budget": task["budget"],
             "compiled_at": header.compiled_at,
             "compiler_version": COMPILER_VERSION,
-            "execution_constraints": self.execution_constraints(task, checked.runtime_source),
+            "execution_constraints": self.execution_constraints(
+                task, checked.runtime_source, checked.benchmark_source
+            ),
         }
         if header.trace is not None:
             spec["trace"] = dict(header.trace)
@@ -391,35 +405,97 @@ class PlanCompiler:
         return spec
 
     def execution_constraints(
-        self, task: Mapping[str, Any], runtime_source: str = FROM_REQUEST
+        self,
+        task: Mapping[str, Any],
+        runtime_source: str = FROM_REQUEST,
+        benchmark_source: str | None = None,
     ) -> dict[str, Any]:
         """Approval facts from a checked TaskSpec, not evidence of worker admission or delivery
-        (``runtime_source``: whose its maximum runtime is, ``FROM_REQUEST`` or ``FROM_DEFAULT``)."""
-        return _execution_constraints(task, self._loop(task), runtime_source)
+        (``runtime_source``: whose its maximum runtime is, ``FROM_REQUEST`` or ``FROM_DEFAULT``), with the
+        GPUs its GPU-hour budget counts (``_gpu_count``) and, with ``benchmark_source``, where its benchmark
+        comes from (``benchmark``: ``source``, ``USER_PROVIDED``, ``SITE_DEFAULT`` or ``NO_BENCHMARK``, and
+        ``split``: ``none``, KHAI never splits a dataset into one; QAA-192, US-068 AC11)."""
+        constraints = _execution_constraints(task, self._loop(task), self._gpu_count(task), runtime_source)
+        if benchmark_source is not None:
+            constraints["benchmark"] = {"source": benchmark_source, "split": "none"}
+        return constraints
 
-    def _checked(self, partial: Any) -> _Checked:
-        """Complete ``partial``; raise ``invalid_task`` listing every issue that blocks compiling it.
-        The maximum runtime is the request's (``runtime_source``) when ``partial`` gives one."""
+    def _checked(self, partial: Any, *, vlms: bool = False) -> _Checked:
+        """Complete ``partial``; raise ``invalid_task`` listing every issue that blocks compiling it, so
+        one refusal names everything the user must give or change. A request that does not validate
+        stops at its own issues (the later checks read the validated request), each invalid field
+        listed; a valid one gets its loop issues (``_loop_issues``), its datasets'
+        (``feasibility.dataset_issues``: a folder that is not there is reported whatever else is wrong),
+        its teacher issues, its GPU type's (``_with_gpu_type``) and, with ``vlms``, its VLM models'
+        (``_vlm_issues``) together. A
+        deployment target without the device or runtime no default gave is one of those issues, not a
+        stop. The refusal's ``required_without_default`` lists the ``USER_INPUTS`` the completed task
+        still lacks (its deployment's only when its workflow needs one). A GPU type refusal with no
+        other issue keeps its own code (``gpu_type_unavailable``, ``gpu_devices_unavailable``,
+        ``no_gpu_worker``). The maximum runtime is the request's (``runtime_source``) when ``partial``
+        gives one."""
         given = (partial.get("budget") if isinstance(partial, Mapping) else None) or {}
         runtime_given = isinstance(given, Mapping) and given.get("wall_clock_s") is not None
         runtime_source = FROM_REQUEST if runtime_given else FROM_DEFAULT
+        asked = partial if isinstance(partial, Mapping) else {}
+        own_data = asked.get("data") if isinstance(asked.get("data"), Mapping) else {}
+        benchmark_given = own_data.get("benchmark") is not None or bool(asked.get(DATA_ROOT_FIELD))
         site = self._defaults.complete(partial, self._context)
         if not isinstance(site.task, Mapping):
             _invalid(["<root>: the TaskSpec is a JSON object (a CV request)"], site.applied)
+        required = self._required_without_default(site.task)
+        request, deployment, issues = _without_incomplete_deployment(site.task)
         try:
-            completion = self._completion.complete(site.task)
+            completion = self._completion.complete(request)
         except KhaiError as error:
             if error.code != ErrorCode.INVALID_ARGUMENTS:
                 raise
-            _invalid(render(error.info.details["issues"]), site.applied)
+            _invalid(issues + render(error.info.details["issues"]), site.applied, required)
         task, applied = completion.request, site.applied + completion.applied
-        issues = _loop_issues(task, resolve_workflow(task["workflow"], self._context.workflows))
-        issues = issues or self._teachers.task_issues(task)
+        if deployment is not None:
+            task["deployment"] = deployment  # its missing fields are issues already
+        workflow = resolve_workflow(task["workflow"], self._context.workflows)
+        issues += _loop_issues(task, workflow, self._context.defaults["limits"])
+        data_issues = render(dataset_issues(self._context, task.get("data") or {}, workflow))
+        teacher_issues = self._teachers.task_issues(task)
+        issues += data_issues + [issue for issue in teacher_issues if issue not in data_issues]
+        if not teacher_issues:
+            applied += self._teachers.with_default_preset(task)
+        refused_gpu = None
+        try:
+            applied += self._with_gpu_type(task)
+        except KhaiError as error:
+            refused_gpu = error
+        if vlms:
+            issues += self._vlm_issues(task)
+        if refused_gpu is not None and not issues:
+            raise refused_gpu
+        issues += self._instance_size(issues)
         if issues:
-            _invalid(issues, applied)
-        applied += self._teachers.with_default_preset(task)
-        applied += self._with_gpu_type(task)
-        return _Checked(task, applied, runtime_source)
+            if refused_gpu is not None:
+                issues.append(f"{_gpu_path(refused_gpu)}: {refused_gpu.message}")
+            _invalid(issues, applied, required, refused_gpu)
+        if not (task.get("data") or {}).get("benchmark"):
+            benchmark_source = NO_BENCHMARK
+        else:
+            benchmark_source = USER_PROVIDED if benchmark_given else SITE_DEFAULT
+        return _Checked(task, applied, runtime_source, benchmark_source)
+
+    def _required_without_default(self, task: Mapping[str, Any]) -> list[str]:
+        """The ``USER_INPUTS`` that ``task`` (filled from the defaults) still lacks; its deployment's
+        only when its workflow needs a deployment target (``Workflow.profile``) or it gives one."""
+        try:
+            workflow = resolve_workflow(task.get("workflow"), self._context.workflows)
+        except KhaiError:
+            workflow = None
+        wants_deployment = (
+            workflow is None or "deployment" in workflow.profile().requires or "deployment" in task
+        )
+        return [
+            field
+            for field in USER_INPUTS
+            if _at(task, field) is None and (wants_deployment or not field.startswith("deployment."))
+        ]
 
     def _with_gpu_type(self, task: dict[str, Any]) -> list[str]:
         """Check the task's GPU type against the workers registered now (``workers``), or give it one:
@@ -444,9 +520,11 @@ class PlanCompiler:
                 + ". Start a worker with a GPU, then ask again",
                 {"gpu_type": task.get("gpu_type"), "workers": unlisted},
             )
-        wanted, devices = task.get("gpu_type"), task.get("gpu_devices")
+        wanted, devices, count = task.get("gpu_type"), task.get("gpu_devices"), task.get("gpu_count")
         if wanted is None and devices:
             return self._with_devices_type(task, listing, devices)
+        if wanted is None and count:
+            return self._with_count_type(task, listing, count)
         if wanted is None:
             first = listing[0]
             task["gpu_type"] = gpu_types(first)[0]
@@ -464,7 +542,66 @@ class PlanCompiler:
             )
         if devices and not any(has_gpu_devices(worker, devices, wanted) for worker in listing):
             _devices_unavailable(devices, wanted, listing)
+        if count and not any(has_gpu_count(worker, count, wanted) for worker in listing):
+            _count_unavailable(count, wanted, listing)
         return []
+
+    def _with_count_type(
+        self, task: dict[str, Any], listing: Sequence[WorkerRegistration], count: int
+    ) -> list[str]:
+        """Give a task that asks for ``gpu_count`` GPUs but names no GPU type the type of the first GPU
+        type, in index order, of which the first registered worker with at least that many has them;
+        ``gpu_count_unavailable`` when no registered worker has that many GPUs of one type."""
+        for worker in listing:
+            for name in gpu_types(worker):
+                if len(gpu_indexes(worker, name)) >= count:
+                    task["gpu_type"] = name
+                    return [
+                        f"gpu_type: {name} (worker {worker.worker_id}'s: the first worker registered"
+                        f" with {count} GPUs of one type)"
+                    ]
+        _count_unavailable(count, None, listing)
+        return []
+
+    def _instance_size(self, issues: Sequence[str]) -> list[str]:
+        """With an issue that the plan needs more than one instance (``train/num_nodes``), the most GPUs
+        one instance has: the registered worker with the most GPUs; nothing without ``workers``."""
+        if self._workers is None or not any("/train/num_nodes:" in issue for issue in issues):
+            return []
+        listing = [worker for worker in self._workers() if worker.gpus]
+        if not listing:
+            return []
+        largest = max(listing, key=lambda worker: len(worker.gpus))
+        return [
+            f"gpu_count: a plan runs on one instance with at most {len(largest.gpus)} GPUs per instance"
+            f" (worker {largest.worker_id}: {_gpu_names(largest)}); ask for up to {len(largest.gpus)}"
+            " GPUs on one instance instead"
+        ]
+
+    def _gpu_count(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        """The GPUs the plan's gear containers get, which its GPU-hour budget counts: ``count`` and
+        ``basis``: the request's ``gpu_count`` (``gpu_count``), as many as its ``gpu_devices``
+        (``gpu_devices``), else every GPU of the worker it runs on (``every_gpu_of_worker``: the GPUs of
+        the first registered worker with its GPU type now, None without ``workers``; a gear session
+        counts those of the worker it starts on)."""
+        if task.get("gpu_count"):
+            return {"count": task["gpu_count"], "basis": "gpu_count"}
+        if task.get("gpu_devices"):
+            return {"count": len(task["gpu_devices"]), "basis": "gpu_devices"}
+        wanted = task.get("gpu_type")
+        first = next(
+            (
+                worker
+                for worker in (self._workers() if self._workers else ())
+                if worker.gpus and (not wanted or has_gpu_type(worker, wanted))
+            ),
+            None,
+        )
+        return {
+            "count": len(first.gpus) if first is not None else None,
+            "basis": "every_gpu_of_worker",
+            **({"worker": first.worker_id} if first is not None else {}),
+        }
 
     def _with_devices_type(
         self, task: dict[str, Any], listing: Sequence[WorkerRegistration], devices: Sequence[int]
@@ -489,13 +626,7 @@ class PlanCompiler:
         are not known (no ``workers``, or none registered): a loopback VLM URL then gets the warning."""
         if self._workers is None:
             return None
-        wanted, devices = task.get("gpu_type"), task.get("gpu_devices")
-        candidates = [
-            worker
-            for worker in self._workers()
-            if not wanted
-            or (has_gpu_type(worker, wanted) and (not devices or has_gpu_devices(worker, devices, wanted)))
-        ]
+        candidates = [worker for worker in self._workers() if not task.get("gpu_type") or _fits(worker, task)]
         if not candidates:
             return None
         here = machine_identity()
@@ -504,23 +635,25 @@ class PlanCompiler:
     def _gpu_summary(self, task: Mapping[str, Any]) -> dict[str, Any]:
         """The draft's GPU: its type and the registered workers with a GPU of it (each gear session of the
         plan runs on the first of them registered when it starts); with ``gpu_devices``, the GPU indexes
-        the plan's containers get (``devices``) and only the workers that have them."""
+        the plan's containers get (``devices``), with ``gpu_count`` how many, and only the workers that
+        have them; the GPUs the GPU-hour budget counts (``count``, ``count_basis``: ``_gpu_count``)."""
         wanted, devices = task.get("gpu_type"), task.get("gpu_devices")
-        workers = [
-            worker.worker_id
-            for worker in self._workers()
-            if wanted
-            and has_gpu_type(worker, wanted)
-            and (not devices or has_gpu_devices(worker, devices, wanted))
-        ]
-        return {"type": wanted, "workers": workers, **({"devices": list(devices)} if devices else {})}
+        workers = [worker.worker_id for worker in self._workers() if wanted and _fits(worker, task)]
+        counted = self._gpu_count(task)
+        return {
+            "type": wanted,
+            "workers": workers,
+            **({"devices": list(devices)} if devices else {}),
+            "count": counted["count"],
+            "count_basis": counted["basis"],
+        }
 
-    def _check_vlms(self, task: Mapping[str, Any], applied: list[str]) -> None:
-        """``invalid_task`` naming each VLM model the task's methods choose (``CvContext.vlm``: the
+    def _vlm_issues(self, task: Mapping[str, Any]) -> list[str]:
+        """An issue naming each VLM model the task's methods choose (``CvContext.vlm``: the
         ``request``'s, not the gateway's own) that fails ``vlm_check`` at the endpoint it asks, with
         the check's reason."""
         if self._vlm_check is None:
-            return
+            return []
         issues = []
         for module, method in (task.get("methods") or {}).items():
             vlm = self._context.vlm(module, method)
@@ -530,8 +663,7 @@ class PlanCompiler:
                 self._vlm_check(vlm["model"], vlm["base_url"])
             except KhaiError as error:
                 issues.append(f"methods/{module}/params/model: {error.message}")
-        if issues:
-            _invalid(issues, applied)
+        return issues
 
     def _first_gears(self, task: Mapping[str, Any]) -> dict[str, Any]:
         """Revision 1's gears: the first teacher, with the whole plan budget."""
@@ -734,6 +866,46 @@ def _indexes(devices: Sequence[int]) -> str:
     return ", ".join(str(index) for index in devices)
 
 
+def _fits(worker: WorkerRegistration, task: Mapping[str, Any]) -> bool:
+    """Whether ``worker`` has a GPU of the task's type and, with them, its ``gpu_devices`` of the type
+    and at least ``gpu_count`` GPUs of the type."""
+    wanted, devices, count = task.get("gpu_type"), task.get("gpu_devices"), task.get("gpu_count")
+    return (
+        has_gpu_type(worker, wanted)
+        and (not devices or has_gpu_devices(worker, devices, wanted))
+        and (not count or has_gpu_count(worker, count, wanted))
+    )
+
+
+def _gpu_names(worker: WorkerRegistration) -> str:
+    """The worker's GPUs as ``<count> x <name>`` for each name, in index order."""
+    return ", ".join(f"{len(gpu_indexes(worker, name))} x {name}" for name in gpu_types(worker))
+
+
+def _count_unavailable(count: int, gpu_type: str | None, workers: Sequence[WorkerRegistration]) -> None:
+    """``gpu_count_unavailable``: no registered worker has ``count`` GPUs (of ``gpu_type`` when given) on
+    one instance; its message and details give the most one has (``max_gpus_per_instance``) and each
+    worker's GPUs (``available``)."""
+    of_type = f" {gpu_type}" if gpu_type else ""
+    most = max(
+        (
+            len(gpu_indexes(worker, gpu_type if gpu_type else name))
+            for worker in workers
+            for name in gpu_types(worker)
+        ),
+        default=0,
+    )
+    available = {worker.worker_id: [_gpu_row(gpu) for gpu in sorted(worker.gpus, key=lambda gpu: gpu.index)]
+                 for worker in workers}
+    raise ValidationError(
+        "gpu_count_unavailable",
+        f"No worker registered with the gateway has {count}{of_type} GPUs: a plan runs on one instance,"
+        f" which has at most {most}{of_type} GPUs per instance now; the GPUs registered now: "
+        + "; ".join(f"{worker.worker_id}: {_gpu_names(worker)}" for worker in workers),
+        {"gpu_count": count, "gpu_type": gpu_type, "max_gpus_per_instance": most, "available": available},
+    )
+
+
 def _devices_unavailable(
     devices: Sequence[int], gpu_type: str | None, workers: Sequence[WorkerRegistration]
 ) -> None:
@@ -754,28 +926,88 @@ def _devices_unavailable(
     )
 
 
-def _invalid(issues: list[str], applied: list[str]) -> None:
-    raise ValidationError(
-        "invalid_task", "The task cannot be planned", {"issues": issues, "defaults_applied": applied}
-    )
+def _invalid(
+    issues: list[str],
+    applied: list[str],
+    required: Sequence[str] = (),
+    refused_gpu: KhaiError | None = None,
+) -> None:
+    """``invalid_task`` with every issue, the defaults applied, the ``USER_INPUTS`` no default gave
+    (``required_without_default``, when any) and the GPU type refusal among the issues (``gpu``: its
+    ``code`` and details, such as the GPU types registered now), when there is one."""
+    details: dict[str, Any] = {"issues": issues, "defaults_applied": applied}
+    if required:
+        details["required_without_default"] = list(required)
+    if refused_gpu is not None:
+        details["gpu"] = {"code": refused_gpu.code, **refused_gpu.detail}
+    raise ValidationError("invalid_task", "The task cannot be planned", details)
 
 
-def _loop_issues(task: Mapping[str, Any], workflow: Workflow) -> list[str]:
-    """What the plan needs beyond a valid request: a GPU budget, a maximum runtime of more than
-    ``MIN_RUNTIME_S`` when it has one, its own dataset location for every role (equal or nested
+def _gpu_path(error: KhaiError) -> str:
+    """The TaskSpec field a GPU type refusal is about."""
+    return "gpu_devices" if error.code == "gpu_devices_unavailable" else "gpu_type"
+
+
+def _without_incomplete_deployment(
+    task: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], dict[str, Any] | None, list[str]]:
+    """``task`` without its deployment target when that lacks a field of ``USER_INPUTS`` (the defaults
+    already filled what they could), that target, and an issue for each missing field and each other
+    invalid field of the target: the user must give them, so the refusal names them with the task's
+    other issues instead of stopping at the schema. ``task``, ``None`` and no issue when its deployment
+    target is complete or absent."""
+    deployment = task.get("deployment")
+    if not isinstance(deployment, Mapping):
+        return task, None, []
+    missing = [
+        field.removeprefix("deployment.")
+        for field in USER_INPUTS
+        if field.startswith("deployment.") and deployment.get(field.removeprefix("deployment.")) is None
+    ]
+    if not missing:
+        return task, None, []
+    issues = [
+        f"deployment.{name}: the deployment target needs a {name}, and no default is configured"
+        for name in missing
+    ]
+    issues += [
+        f"deployment: {problem}"
+        for problem in Deployment.problems(deployment, "deployment")
+        if not any(problem.startswith(f"Invalid deployment: {name}: ") for name in missing)
+    ]
+    rest = {key: value for key, value in task.items() if key != "deployment"}
+    return rest, dict(deployment), issues
+
+
+def _loop_issues(task: Mapping[str, Any], workflow: Workflow, limits: Mapping[str, Any]) -> list[str]:
+    """What the plan needs beyond a valid request: a GPU budget of at most the site's
+    ``limits.max_gpu_hours``, a maximum runtime of more than ``MIN_RUNTIME_S`` and at most
+    ``limits.max_wall_clock_s`` when it has one, its own dataset location for every role (equal or nested
     locations overlap) and what its workflow's profile requires (``Workflow.profile``): a deployment
     and a KPI target to judge for the DEFT loop, a KPI target for a workflow that keeps the better
     checkpoint.
     """
     issues = []
     requires = workflow.profile().requires
-    if not (task.get("budget") or {}).get("gpu_hours"):
+    gpu_hours = (task.get("budget") or {}).get("gpu_hours")
+    if not gpu_hours:
         issues.append("budget/gpu_hours: the plan needs a GPU-hour budget")
+    elif gpu_hours > limits["max_gpu_hours"]:
+        issues.append(
+            f"budget/gpu_hours: the plan's GPU-hour budget (GPUs x hours) must be at most "
+            f"{limits['max_gpu_hours']:g} GPU-hours (this site's maximum); it is {gpu_hours:g}"
+        )
     wall_clock_s = (task.get("budget") or {}).get("wall_clock_s")
     if wall_clock_s is not None and wall_clock_s <= MIN_RUNTIME_S:
         issues.append(
             f"budget/wall_clock_s: the plan's maximum runtime must be more than "
             f"{duration_text(MIN_RUNTIME_S)}; it is {duration_text(wall_clock_s)}"
+        )
+    elif wall_clock_s is not None and wall_clock_s > limits["max_wall_clock_s"]:
+        issues.append(
+            f"budget/wall_clock_s: the plan's maximum runtime must be at most "
+            f"{duration_text(limits['max_wall_clock_s'])} (this site's maximum); it is "
+            f"{duration_text(wall_clock_s)}"
         )
     if "deployment" in requires and not task.get("deployment"):
         issues.append("deployment: the plan needs a deployment target (device and runtime)")
@@ -863,6 +1095,9 @@ def _summary(task: Mapping[str, Any], gears: Mapping[str, Any]) -> dict[str, Any
         "datasets": {role: _location(dataset) for role, dataset in task["data"].items()},
         "budget": _budget_text(task),
     }
+    facts = dataset_folder_facts(task["data"])
+    if facts:  # what each dataset folder the gateway reads holds: its source, sample count and size
+        summary["dataset_facts"] = facts
     if (task.get("model") or {}).get("checkpoint"):  # the request's own file, not the model's catalog one
         start = gears["model"]["checkpoint"]
         summary["start_checkpoint"] = {"uri": start["uri"], "sha256": start["sha256"]}
@@ -899,7 +1134,7 @@ def _location(dataset: Any) -> Any:
 
 def _budget_text(task: Mapping[str, Any]) -> str:
     budget = task["budget"]
-    parts = [f"{budget['gpu_hours']} GPU hours"]
+    parts = [f"{budget['gpu_hours']} GPU hours (GPUs x hours)"]
     if budget.get("wall_clock_s"):
         parts.append(f"a maximum runtime of {duration_text(budget['wall_clock_s'])}")
     return ", ".join(parts)
@@ -962,17 +1197,24 @@ def _runtime_warnings(task: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _execution_constraints(
-    task: Mapping[str, Any], loop: Mapping[str, Any], runtime_source: str = FROM_REQUEST
+    task: Mapping[str, Any],
+    loop: Mapping[str, Any],
+    gpus: Mapping[str, Any],
+    runtime_source: str = FROM_REQUEST,
 ) -> dict[str, Any]:
-    """Approval facts derived from the checked task; targets are not promised outcomes. The maximum
-    runtime (``runtime``, when the task has one) is counted from the plan's start and stops the plan
-    once used up; ``source`` says whose it is (``runtime_source``)."""
+    """Approval facts derived from the checked task; targets are not promised outcomes. The GPU-hour
+    budget counts active Job time times the GPUs the plan's containers get (``gpus``: their ``count``,
+    None when not known yet, and its ``basis``). The maximum runtime (``runtime``, when the task has
+    one) is counted from the plan's start and stops the plan once used up; ``source`` says whose it is
+    (``runtime_source``)."""
     wall_clock_s = task["budget"].get("wall_clock_s")
     return {
         "budget": {
             "limit_hours": task["budget"]["gpu_hours"],
-            "accounting": "active_job_elapsed_time",
-            "multiplied_by_gpu_count": False,
+            "accounting": "active_job_elapsed_time_x_gpu_count",
+            "multiplied_by_gpu_count": True,
+            "gpu_count": gpus["count"],
+            "gpu_count_basis": gpus["basis"],
             "idle_between_jobs_counted": False,
             "action_at_limit": "request_stop_and_block_new_jobs",
             "enforcement_status": "unverified",

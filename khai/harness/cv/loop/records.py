@@ -6,7 +6,9 @@ A plan waits in the queue (``queued``) until the plan executor starts it, then r
 at a time. An attempt is one teacher run with the gears of one plan
 revision. It has a Data Gear stage and, when the agent asks for it, a Model Gear stage. Each
 stage runs steps. A plan fails (``failed``) when the worker fails its preflight check as a stage
-starts there.
+starts there. Once the plan supervisor finished a plan whose request gave a benchmark, the plan scores
+its final checkpoint on it once (a ``benchmark`` stage of the delivered attempt; the plan stays
+``running`` while it runs, as with any running stage) before it ends as decided.
 """
 
 from collections.abc import Mapping

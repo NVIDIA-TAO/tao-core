@@ -31,7 +31,7 @@ The gateway stores credentials on disk in its owner-readable, owner-writable con
 
 ## Runtime user settings
 
-Use the slash commands in an interactive `khai` session. Intake directs requests to change a model or credential to these commands. Both inference profiles accept HTTP or HTTPS, inferred from the endpoint URL. Neither requires an HTTP opt-in flag. Enter the key in the hidden credential prompt and keep credentials, query strings and fragments out of the endpoint URL.
+Use the slash commands in an interactive `khai` session. Intake directs requests to change a model or credential to these commands. Both inference profiles accept HTTP or HTTPS, inferred from the endpoint URL. Neither requires an HTTP opt-in flag. To refuse a plain `http://` harness endpoint, start the gateway with `KHAI_LLM_ALLOW_HTTP=false` in its environment or `.env` file (read at each start, never saved to `config.yaml`): a plain-http `KHAI_LLM_BASE_URL` then stops the gateway at startup, and a `/model` → `khai llm` update to one is refused, with `insecure_provider_endpoint`. Unset (or `true`), a plain-http endpoint keeps working. [LLM settings](../../khai/apps/config/llm.py) Enter the key in the hidden credential prompt and keep credentials, query strings and fragments out of the endpoint URL.
 
 | CLI command and API group | Fields in `userconfig` | Check before saving |
 | --- | --- | --- |

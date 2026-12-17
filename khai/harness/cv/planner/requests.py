@@ -9,6 +9,7 @@ from typing import Any
 
 from khai.core.cv.defaults import method_params
 from khai.core.cv.request import normalize
+from khai.core.cv.schema.request import Request
 from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import KhaiError
 from khai.core.validation import validate_json
@@ -24,17 +25,18 @@ def validate_request(request: Mapping[str, Any], context: CvContext) -> dict[str
     normalize; each KPI objective of a known metric gets its ``direction``, and a method that names one
     of the gateway's inference endpoints by its ``base_url`` that endpoint's key variable and, without a
     ``model``, its model: ``_check_endpoints_filling_keys``) and every issue found: the
-    schema, the workflow, missing dataset roles, the settings and the task profiles. ``workflow`` is
-    absent when the request stops at the schema or the workflow. An objective may already carry the
-    ``direction`` a completed request has; it must match its metric's.
+    schema (each invalid field, all at once), the workflow, missing dataset roles, the settings and the
+    task profiles. ``workflow`` is absent when the request stops at the schema or the workflow. An
+    objective may already carry the ``direction`` a completed request has; it must match its metric's.
     """
     request, given_directions = _without_directions(request)
     try:
         request = normalize(request)
     except ValueError as error:
+        problems = Request.problems(request, "request") or [str(error)]
         return {
             "valid": False,
-            "issues": [{"code": ErrorCode.SCHEMA, "message": str(error)}],
+            "issues": [{"code": ErrorCode.SCHEMA, "message": problem} for problem in problems],
             "request": None,
         }
     try:

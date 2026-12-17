@@ -60,6 +60,9 @@ class Limits(Document):
     student_id_chars: Positive
     report_error_chars: Positive
     report_metrics: Positive
+    # the largest GPU-hour budget (GPUs x hours) and maximum runtime (seconds) a plan may be given
+    max_gpu_hours: PositiveFloat
+    max_wall_clock_s: PositiveFloat
 
 
 class Selection(Document):
@@ -76,10 +79,17 @@ class Catalog(Document):
 
 
 class Plan(Document):
-    """The ``planner.plan`` section: the selection policy, and what "already used" means for pool samples."""
+    """The ``planner.plan`` section: the selection policy, what "already used" means for pool samples, and
+    the GPU hours of a plan's one sealed benchmark scoring (``final_benchmark_gpu_hours``: its own
+    allowance, apart from the plan's budget, so a plan its budget stopped is still scored), and the largest
+    file the cleanup of an ended plan run in segments keeps (``clean_keep_bytes``: every Job output, cached
+    object and step file up to it stays as the evidence of what ran; larger ones, such as checkpoints and
+    embeddings, go)."""
 
     selection_policy: Text
     reuse_identity: Text
+    final_benchmark_gpu_hours: PositiveFloat = 1.0
+    clean_keep_bytes: Positive = 64 * 1024 * 1024
 
 
 class BindingIdentity(Document):
@@ -327,14 +337,20 @@ def _merge(
 
 def check(value: dict[str, Any]) -> dict[str, Any]:
     """Validate a defaults document and return it: the model, then one budget split per gear,
-    each summing to 1, ``planner.selection.k`` within ``limits.candidates``, every module's methods
-    complete and valid, and each gear naming a predefined workflow. ``ValueError`` names the first
-    problem.
+    each summing to 1, ``planner.selection.k`` within ``limits.candidates``, the default plan budget
+    (``planner.budget``) within ``limits.max_gpu_hours`` and ``limits.max_wall_clock_s``, every
+    module's methods complete and valid, and each gear naming a predefined workflow. ``ValueError``
+    names the first problem.
     """
     Defaults.check(value, "khai.op defaults")
     _check_budget_splits(value["planner"]["deployment"]["budget_splits"], value["planner"]["workflows"])
     if value["planner"]["selection"]["k"] > value["limits"]["candidates"]:
         raise ValueError("CV defaults: planner.selection.k exceeds limits.candidates")
+    budget, limits = value["planner"]["budget"], value["limits"]
+    if budget["gpu_hours"] > limits["max_gpu_hours"]:
+        raise ValueError("CV defaults: planner.budget.gpu_hours exceeds limits.max_gpu_hours")
+    if budget["wall_clock_s"] > limits["max_wall_clock_s"]:
+        raise ValueError("CV defaults: planner.budget.wall_clock_s exceeds limits.max_wall_clock_s")
     _check_methods(value["methods"])
     _check_workflow_names(value["planner"])
     return value
@@ -461,6 +477,10 @@ def default_values() -> dict[str, Any]:
             "student_id_chars": 48,
             "report_error_chars": 500,
             "report_metrics": 32,
+            # a plan's largest GPU-hour budget (GPUs x hours) and maximum runtime (30 days); a request
+            # above either is refused
+            "max_gpu_hours": 10000,
+            "max_wall_clock_s": 2592000,
         },
         "planner": {
             "selection": {"k": 3, "orientation": "metric"},
@@ -471,6 +491,8 @@ def default_values() -> dict[str, Any]:
             "plan": {
                 "selection_policy": "best_proxy_then_one_final_benchmark",
                 "reuse_identity": "sample_id",
+                "final_benchmark_gpu_hours": 1.0,
+                "clean_keep_bytes": 64 * 1024 * 1024,
             },
             "bindings": {
                 "requirements": {"device": "cuda", "modules": ["torch"]},

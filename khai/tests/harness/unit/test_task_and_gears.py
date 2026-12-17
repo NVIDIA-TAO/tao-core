@@ -17,6 +17,7 @@ from harness_support import (
     TEACHER_B,
     WEAK,
     checkpoint,
+    dataset_folder,
     site,
     task,
     teacher,
@@ -94,6 +95,84 @@ def test_a_request_checkpoint_that_cannot_be_read_is_refused_before_anything_is_
         issue.startswith("model/checkpoint: ") and "only be a local file" in issue
         for issue in _issues(source)
     )
+
+
+def test_a_dataset_folder_the_gateway_cannot_read_is_refused_before_anything_is_planned(harness, tmp_path):
+    """No proposal over a dataset folder that is not there: each issue names the role, the folder and the
+    cause (QAA-037, QAA-101). What a folder holds is staging's check: an empty one is not refused here."""
+    missing, empty = tmp_path / "missingpool", tmp_path / "empty"
+    empty.mkdir()
+    data = {"proxy": dataset_folder(tmp_path, "proxy"), "mining_pool": str(missing), "benchmark": str(empty)}
+
+    with pytest.raises(ValidationError) as error:
+        PlanCompiler(harness.context).draft(task(data=data))
+
+    assert error.value.code == "invalid_task"
+    assert [issue for issue in _issues(error) if issue.startswith("data/")] == [
+        f"data/mining_pool/uri: The mining_pool dataset folder {missing} does not exist on the gateway's"
+        " machine. Give the folder that holds the mining_pool annotations.jsonl and images/",
+    ]
+
+
+def test_the_draft_summary_shows_each_local_datasets_source_sample_count_and_size(harness, tmp_path):
+    """US-014 AC1 (QAA-036): the task shows each dataset's source, size and sample count."""
+    proxy = Path(dataset_folder(tmp_path, "proxy"))
+    (proxy / "images" / "s1.jpg").write_bytes(b"x" * 100)
+    (proxy / "annotations.jsonl").write_text('{"sample_id": "s1"}\n{"sample_id": "s2"}\n')
+    data = {"proxy": str(proxy), "mining_pool": "s3://data/mining_pool", "benchmark": "s3://data/benchmark"}
+
+    summary = PlanCompiler(harness.context).draft(task(data=data))["summary"]
+
+    manifest_bytes = len('{"sample_id": "s1"}\n{"sample_id": "s2"}\n')
+    assert summary["dataset_facts"] == {
+        "proxy": {
+            "source": "path", "location": str(proxy), "samples": 2, "images": 1, "bytes": 100 + manifest_bytes
+        }
+    }  # a location the gateway cannot look at (s3://) has none
+
+
+def test_a_dataset_folder_gone_since_the_proposal_is_refused_at_approval(harness, tmp_path):
+    """Approval checks the folders again (QAA-096: nothing runs over a folder that is not there)."""
+    data = {role: dataset_folder(tmp_path, role) for role in ("proxy", "mining_pool", "benchmark")}
+    compiler = PlanCompiler(harness.context)
+    draft = compiler.draft(task(data=data))
+    (Path(data["mining_pool"]) / "annotations.jsonl").unlink()
+    (Path(data["mining_pool"]) / "images").rmdir()
+    Path(data["mining_pool"]).rmdir()
+
+    with pytest.raises(ValidationError) as error:
+        compiler.compile(draft["task"], draft["digest"], HEADER)
+
+    assert error.value.code == "invalid_task"
+    gone = "data/mining_pool/uri: The mining_pool dataset folder"
+    assert any(issue.startswith(gone) for issue in _issues(error))
+
+
+def test_a_missing_dataset_folder_is_reported_with_the_loops_own_issues(harness, tmp_path):
+    missing = str(tmp_path / "missing")
+    data = {"proxy": missing, "mining_pool": missing, "benchmark": dataset_folder(tmp_path, "benchmark")}
+
+    with pytest.raises(ValidationError) as error:
+        PlanCompiler(harness.context).check(task(data=data))
+
+    issues = _issues(error)
+    assert any("proxy and mining_pool overlap" in issue for issue in issues), issues
+    assert [issue.split(":")[0] for issue in issues if "does not exist" in issue] == [
+        "data/proxy/uri",
+        "data/mining_pool/uri",
+    ]
+
+
+def test_a_benchmark_given_if_present_may_be_missing(harness, tmp_path):
+    data = {
+        "proxy": dataset_folder(tmp_path, "proxy"),
+        "mining_pool": dataset_folder(tmp_path, "mining_pool"),
+        "benchmark": {"uri": str(tmp_path / "benchmark"), "if_present": True},
+    }
+
+    draft = PlanCompiler(harness.context).draft(task(data=data))
+
+    assert draft["task"]["data"]["benchmark"]["if_present"] is True
 
 
 def test_the_proposal_shows_the_teachers_methods_and_settings_and_the_request_changes_them(harness):
@@ -549,8 +628,10 @@ def test_a_request_that_chooses_hybrid_mining_names_it_with_its_params(harness, 
     mining = envelope["request"]["data_gear"]["methods"]["mining"]
     assert mining["name"] == "hybrid_mining"
     assert mining["params"] == {"max_samples": 200, "neighbors_per_query": 4}  # only the request's
-    run = with_methods(load(), job["methods"])["methods"]["mining"]["hybrid_mining"]  # completed over the defaults
-    assert (run["max_samples"], run["min_similarity"]) == (200, method_params("mining", "hybrid_mining")["min_similarity"])
+    # completed over the defaults
+    run = with_methods(load(), job["methods"])["methods"]["mining"]["hybrid_mining"]
+    default_similarity = method_params("mining", "hybrid_mining")["min_similarity"]
+    assert (run["max_samples"], run["min_similarity"]) == (200, default_similarity)
     assert job["methods"]["mining"] == mining
     other = {**mining, "name": "uncertainty"}
     unknown = {**envelope["request"], "data_gear": {**envelope["request"]["data_gear"]}}
@@ -563,17 +644,21 @@ def test_the_teachers_catalog_methods_apply_unless_the_request_chooses_others(ha
     """A catalog entry's ``methods`` (siglip2-pas: Astra) are the plan's unless its request names another."""
     own = host_binding({"gap_analysis": "astra_attribute"})
     gears = PlanCompiler(harness.context).draft(task())["first_gears"]
-    data_gear = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})["request"]["data_gear"]
+    inputs = StageInputs(gears, own, tmp_path, "plan-1", 1)
+    data_gear = DataGearSession().job(inputs, {})["request"]["data_gear"]
     methods, proxy = data_gear["methods"], location(gears["datasets"]["proxy"]).removeprefix("file://")
-    assert data_gear["config"]["gap_options"]["vocab_dir"] == str(Path(proxy).parent / "vocab")  # the dataset's
+    vocab = str(Path(proxy).parent / "vocab")  # the dataset's
+    assert data_gear["config"]["gap_options"]["vocab_dir"] == vocab
     assert methods["gap_analysis"] == {"name": "astra_attribute", "params": {}}
     # completed over the site's defaults: a gateway's VLM endpoint and key variable stay the site's
-    site = load({"methods": {"gap_analysis": {"astra_attribute": {"model": "gw", "api_key_env": "KHAI_LLM_API_KEY"}}}})
+    gateway = {"astra_attribute": {"model": "gw", "api_key_env": "KHAI_LLM_API_KEY"}}
+    site = load({"methods": {"gap_analysis": gateway}})
     astra = with_methods(site, methods)["methods"]["gap_analysis"]["astra_attribute"]
     assert (astra["model"], astra["api_key_env"]) == ("gw", "KHAI_LLM_API_KEY")
     chosen = {"gap_analysis": {"name": "task_metrics"}}
     gears = PlanCompiler(harness.context).draft(task(methods=chosen))["first_gears"]
-    methods = DataGearSession().job(StageInputs(gears, own, tmp_path, "plan-1", 1), {})["request"]["data_gear"]["methods"]
+    inputs = StageInputs(gears, own, tmp_path, "plan-1", 1)
+    methods = DataGearSession().job(inputs, {})["request"]["data_gear"]["methods"]
     assert methods["gap_analysis"]["name"] == "task_metrics"
 
 
@@ -709,6 +794,26 @@ def test_the_plans_gpus_go_with_both_gear_sessions(harness, tmp_path):
     envelope = DataGearSession().job(replace(data, gpu_devices=None), {})
     assert "gpu_devices" not in envelope["request"]
     assert run_job(envelope)["gpu_devices"] is None
+
+
+def test_the_plans_gpu_count_and_budget_basis_go_with_both_gear_sessions(harness, tmp_path):
+    """Each gear session's request carries how many GPUs the plan asks for and its job whether the plan's
+    GPU-hours count them (GPUs x hours); a plan approved before counts none."""
+    gears = PlanCompiler(harness.context).draft(task())["first_gears"]
+    data = StageInputs(gears, host_binding(), tmp_path, "plan-1", 1, gpu_count=2, budget_counts_gpus=True)
+    model = replace(data, binding=None, trained_teacher=(tmp_path / "trained.pth").as_uri())
+
+    envelope = DataGearSession().job(data, {})
+    assert DataGearRequest.check(envelope["request"], "request")["gpu_count"] == 2
+    assert (run_job(envelope)["gpu_count"], run_job(envelope)["budget_counts_gpus"]) == (2, True)
+    envelope = ModelGearSession().job(model, {})
+    assert ModelGearRequest.check(envelope["request"], "request")["gpu_count"] == 2
+    job = run_model_gear_job(envelope)
+    assert (job["gpu_count"], job["budget_counts_gpus"]) == (2, True)
+
+    envelope = DataGearSession().job(replace(data, gpu_count=None, budget_counts_gpus=False), {})
+    assert "gpu_count" not in envelope["request"] and "budget_counts_gpus" not in envelope
+    assert (run_job(envelope)["gpu_count"], run_job(envelope)["budget_counts_gpus"]) == (None, False)
 
 
 def test_a_given_value_is_never_replaced_by_a_default(harness):
@@ -914,6 +1019,40 @@ def test_a_benchmark_given_if_present_warns_that_it_is_conditional(harness):
     ]
 
 
+def test_a_data_root_with_its_benchmark_folder_completes_like_the_roles_given_by_role(harness, tmp_path):
+    """QAA-130: the same data gives the same task whether the agent writes ``data_root`` or each role's
+    folder: a benchmark folder the gateway finds under the data root is recorded plainly (no
+    ``if_present``, no conditional warning)."""
+    root = tmp_path / "pas"
+    roles = {role: dataset_folder(root, role) for role in ("proxy", "mining_pool", "benchmark")}
+    by_root = {key: value for key, value in task().items() if key != "data"}
+    compiler = PlanCompiler(harness.context)
+
+    from_root = compiler.draft({**by_root, "data_root": f"{root}/"})
+    by_role = compiler.draft(task(data=roles))
+
+    assert from_root["task"]["data"] == by_role["task"]["data"]
+    benchmark = from_root["task"]["data"]["benchmark"]
+    assert benchmark["uri"] == roles["benchmark"] and "if_present" not in benchmark
+    assert "warnings" not in from_root["summary"] and "warnings" not in by_role["summary"]
+    assert f'data.benchmark = "{roles["benchmark"]}" (from the data root, found there)' in (
+        from_root["defaults_applied"]
+    )
+
+
+def test_a_data_root_without_a_benchmark_folder_still_takes_it_if_present(harness, tmp_path):
+    root = tmp_path / "pas"
+    for role in ("proxy", "mining_pool"):
+        dataset_folder(root, role)
+    partial = {key: value for key, value in task().items() if key != "data"}
+
+    draft = PlanCompiler(harness.context).draft({**partial, "data_root": str(root)})
+
+    benchmark = draft["task"]["data"]["benchmark"]
+    assert (benchmark["uri"], benchmark["if_present"]) == (f"{root}/benchmark", True)
+    assert [warning["code"] for warning in draft["summary"]["warnings"]] == ["benchmark_if_present"]
+
+
 def test_if_present_on_a_required_role_is_refused(harness):
     value = task()
     value["data"]["proxy"] = {"uri": "s3://data/proxy", "if_present": True}
@@ -1005,13 +1144,7 @@ def test_overlapping_dataset_locations_name_the_roles_and_paths(harness):
     ), _issues(error)
 
 
-def test_sibling_folders_under_one_data_root_are_not_an_overlap(harness):
-    PlanCompiler(harness.context).check(
-        task(
-            data={
-                "proxy": "/d/proxy",
-                "mining_pool": "/d/mining_pool",
-                "benchmark": "/d/benchmark",
-            }
-        )
-    )
+def test_sibling_folders_under_one_data_root_are_not_an_overlap(harness, tmp_path):
+    roles = ("proxy", "mining_pool", "benchmark")
+    data = {role: dataset_folder(tmp_path / "d", role) for role in roles}
+    PlanCompiler(harness.context).check(task(data=data))

@@ -778,6 +778,21 @@ class LostJobTests(ComputeBackendTestCase):
         job.state, job.exit_code, job.error = ComputeState.CANCELLED, 137, None
         self.assertEqual(self.site.status(request()).state, JobState.CANCELLED)
 
+    def test_a_job_its_worker_stopped_on_the_gpu_allowance_is_cancelled_by_the_budget_not_killed(self):
+        """QAA-165: the worker stops a Project once it used the session's GPU-hour allowance (its stop
+        reason ``budget_exhausted``; the Job's exit code 137 comes from that stop): the Job is cancelled
+        with the budget's stop cause, so its run stops on the budget and keeps what it completed, instead
+        of failing with ``job_killed`` (free memory, then resume)."""
+        self.controller.hold = True
+        self.site.submit(request())
+        (job,) = self.controller.jobs.values()
+        (project,) = self.controller.projects.values()
+        project.state, project.stop_reason = ProjectState.CANCELLED, "budget_exhausted"
+        for job.state, job.exit_code, job.error in ((ComputeState.CANCELLED, 137, None), failed("x", 137)):
+            status = self.site.status(request())
+            self.assertEqual((status.state, status.error_code), (JobState.CANCELLED, "budget_exhausted"))
+            self.assertIn("GPU-hour allowance", status.error)
+
 
 class ProjectLifecycleTests(ComputeBackendTestCase):
     def test_each_image_gets_its_own_project_prepared_on_its_first_job(self):

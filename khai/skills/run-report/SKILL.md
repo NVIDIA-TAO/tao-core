@@ -12,9 +12,10 @@ Intake gives the final report to the user. Write it whole: never shorten it to o
 number from the tool results, never from memory or your own arithmetic.
 
 - **`candidate_found`**: the model to deploy (`deploy_model`), where it was delivered (the
-  `finish` result's `delivery`: the folder, the model file and its `model_card.json`), which
-  attempt and stage produced it, what it measured against every target, its KPI against the
-  baseline (`delivery.kpi_change`, below), and the GPU hours used.
+  `finish` result's `delivery`: the folder, the model file and its `model_card.json`), the model
+  file's size (`delivery.model_size`: its `text` such as "812.3 MB" and its `bytes`, copied as
+  given), which attempt and stage produced it, what it measured against every target, its KPI
+  against the baseline (`delivery.kpi_change`, below), and the GPU hours used.
 - **`completed`**: what the workflow made, from the `delivery` folder: the trained model and its
   training files (`training/`) for training, the gap report (`gap_report.json`) for a gap analysis,
   and for mining only, how many pool samples were mined and for which failure kinds (the model
@@ -38,7 +39,8 @@ number from the tool results, never from memory or your own arithmetic.
   +10%), rounded only for reading, e.g. "retrieval_map 0.70 -> 0.77, +0.07 (+10%)". A null
   `candidate` means no delivered model was scored (the plan trained nothing, or its score is
   missing): report no change. When only the changes are null, say the baseline was not measured.
-- **Always**: the `finish` result's `delivery` folder (the best weights, `report.md` and, when the
+- **Always**: the `finish` result's `delivery` folder (the best weights with their size,
+  `delivery.model_size`, when there is a model file, `report.md` and, when the
   gap analysis wrote a root-cause ledger, `root_cause_report_round_<nn>.md`) and, for each attempt's
   rounds, the failures found -> how the round split them (mine, generate or both, and the reason its
   router line gives) -> pool samples mined and synthetic samples generated -> proxy KPI and whether it was kept,

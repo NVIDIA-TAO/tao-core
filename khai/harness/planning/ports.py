@@ -71,10 +71,9 @@ class PlanAgent(Protocol):
         *,
         context: ToolContext | None = None,
     ) -> AgentRun:
-        """Act once for the plan; failures are returned in the run, not raised."""
-        ...
+        """Act once for the plan; failures are returned in the run, not raised.
 
-    def read_only(self, tool: str) -> bool:
-        """Whether the agent's tool named ``tool`` changes nothing: a run of it that stopped while
-        only such calls were pending is closed, not left waiting for reconciliation."""
+        An agent may also have ``reconcile(calls, context)``: the results of the tool calls an earlier
+        run left pending when its gateway stopped, or None when one cannot be known. Without it such a
+        run is never closed (``agent_reconciliation_required``)."""
         ...

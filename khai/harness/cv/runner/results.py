@@ -193,10 +193,15 @@ def training_of(results, run, checkpoint):
     )
 
 
+def _keeps_best(run):
+    """Whether the run's workflow keeps the better checkpoint (a keep step, ``KEEP_PREFIX``)."""
+    return any(step.get("component", "").startswith(KEEP_PREFIX) for step in run["graph"]["steps"])
+
+
 def _unjudged_training(results, run):
     """The last training's result of a run whose workflow trains but keeps no better checkpoint
     (training only: its trained checkpoint is the run's, judged or not); None for any other run."""
-    if any(step.get("component", "").startswith(KEEP_PREFIX) for step in run["graph"]["steps"]):
+    if _keeps_best(run):
         return None
     return last_result(results, run, TRAINER_PREFIX)
 
@@ -247,7 +252,11 @@ def run_result(results, run, scope):
     # The KPI stop fires on the evaluation that reached it, before a keep step could accept it: that one
     # is the best.
     reached = cause == StopCause.KPI_TARGET_REACHED and evaluations
-    best = evaluations[-1] if reached else kept or (evaluations[-1] if evaluations else None)
+    # A run that keeps the better checkpoint and was stopped or cancelled before its first keep step ran
+    # (a budget ran out mid-round) has judged no trained checkpoint: its best is the starting one, whose
+    # evaluation comes first, not the round's unjudged candidate.
+    unjudged = evaluations[0] if evaluations and _keeps_best(run) else None
+    best = evaluations[-1] if reached else kept or unjudged or (evaluations[-1] if evaluations else None)
     trained = _unjudged_training(results, run)
     if trained is not None:  # its metrics are the trained checkpoint's own evaluation, when it has one
         best = _evaluation_of(evaluations, trained["checkpoint"])

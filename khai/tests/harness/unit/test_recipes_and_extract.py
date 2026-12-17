@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from harness_support import MODEL_B, TEACHER_B, site, task, teacher
 
@@ -158,6 +159,22 @@ def test_outcome_copies_values_from_the_measuring_steps():
         "gap_report": "/out/mine/gap_report.json",
         "checkpoint": "/out/train/model.ckpt",
     }
+
+
+def test_a_data_gear_sessions_baseline_metrics_are_its_stage_signals():
+    step = SimpleNamespace(
+        name="data_gear", operation="data_gear", reports_targets=True, artifacts=lambda output: {}
+    )
+    result = {"metrics": {"miou": 0.93}, "baseline_metrics": {"miou": 0.8}, "rounds": []}
+    report = StepReport(step=step, status="succeeded", output=StepOutput(Path("/out/dg"), result))
+
+    outcome = extract([report], targets(_gears()), LIMITS)
+
+    assert outcome["signals"] == {"baseline_metrics": {"miou": 0.8}, "rounds": []}
+    without = StepReport(
+        step=step, status="succeeded", output=StepOutput(Path("/out/dg"), {**result, "baseline_metrics": {}})
+    )
+    assert "baseline_metrics" not in extract([without], targets(_gears()), LIMITS)["signals"]
 
 
 def test_the_baseline_never_stands_in_for_a_failed_evaluation():

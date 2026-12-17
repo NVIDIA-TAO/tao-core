@@ -13,8 +13,12 @@ evaluation, a gap analysis, mining or training on its own) also gets its ``outco
 scored, a summary of its gap analysis and what it mined. ``check`` refuses a record that contradicts
 itself; ``render`` prints ``report.md`` from the record alone.
 
-Not in this version: the test-set (benchmark) score (the sealed benchmark is not scored by a plan yet),
-planning-model tokens per plan, and a root cause status outside the model.
+The test set (the request's benchmark) is scored once, after the final checkpoint was chosen: the
+delivered Data Gear checkpoint (the winner) and the checkpoint it started from (the baseline) on the
+sealed benchmark (``final.test``: the KPI metric of both, their change and how many queries it
+averages; ``header.test_set`` says it in words). It is never trained on and never used to choose.
+
+Not in this version: planning-model tokens per plan, and a root cause status outside the model.
 """
 
 from collections.abc import Mapping, Sequence
@@ -28,8 +32,9 @@ from khai.core.cv.vocab import Operation
 # each round's samples mined, generated and added, its training set and every tuning-set score; v0.7 a round
 # that generated's verifier pass rate (``verifier_pass_rate`` of ``verifier_judged``) and generation time;
 # v0.8 a round may mine and generate: its ``choice`` names the steps that got failures (``actions``, was one
-# ``action``)
-SCHEMA_VERSION = "khai.run-record.v0.8"
+# ``action``); v0.9 the test set's score (``final.test``); v0.10 the delivered model file's size
+# (``final.model.size_bytes``; an older record has none)
+SCHEMA_VERSION = "khai.run-record.v0.10"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -66,8 +71,15 @@ SENT_BY_METHOD = {
     "to the PAS verifier and, for dress and cropped-jacket checks, to the DEFT VLM (no tuning-set or pool "
     "image)",
 }
-TEST_NOT_SCORED = "not scored (a plan does not score the sealed benchmark yet)"
 TEST_NOT_GIVEN = "not scored (no benchmark was given)"
+TEST_PENDING = "not scored yet: the benchmark scores the final checkpoint once, after it is chosen"
+TEST_SCORING = "being scored: the final checkpoint is chosen, and the benchmark scores it once"
+TEST_NOT_RECORDED = "not scored (no benchmark score was recorded)"
+# The name ``header.test_set`` had for this before the benchmark was scored (readers that import it keep
+# working): the same words, so a record without a benchmark score still says "not scored".
+TEST_NOT_SCORED = TEST_NOT_RECORDED
+# ``test.status`` of a plan's benchmark scoring (``build``'s ``test``)
+SCORED, FAILED, UNSCORED, SCORING = "scored", "failed", "not_scored", "scoring"
 START = "start"  # the delivered checkpoint is the one the attempt started from
 KEEP_BEST_RULE = "keep a round only when it beats the best tuning-set score so far"
 KEEP_TRAINED_RULE = "keep the trained checkpoint as it is (the workflow judges no candidate)"
@@ -89,6 +101,7 @@ STOP_RULES = {
     "target_met": "stop when a candidate meets every target",
     "teachers_tried": "stop when every allowed teacher was tried without meeting the targets",
     "budget": "stop when the GPU-hours are used",
+    "wall_time": "stop when the plan's maximum runtime is used",
     "user_stop": "stop when the user asks",
     "worker_failed": "stop when the worker fails its check before a gear runs",
     "step_failed": "stop when a step fails in a workflow that judges no candidate (it does not resume)",
@@ -103,6 +116,9 @@ VOCABULARY = {
         TEST: "scores the final result once, at the end; never trained on, never used to choose",
         TRAINING: "the user's own training set: trained on as it is, never used to choose",
     },
+    "test_change": "the winner's test-set score minus the baseline's (the start checkpoint's), scored once "
+    "on the held-out benchmark after the final checkpoint was chosen; independent of tuning: it chose "
+    "nothing",
     "group_map": "mean average precision over measured query IDs supplied for the group",
     "gain_over_failed": "the group's mAP change minus the change over measured mining seed queries",
     "change": "the delivered round's mean AP change over the searches scored both before and after that "
@@ -152,8 +168,9 @@ VOCABULARY = {
         "paused": f"{PAUSE_AFTER} attempts without a clear improvement; reopens when new data for it arrives",
     },
     "bars": "placeholders until Applied Science sets them",
-    "gpu_hours": "hours GPU Jobs ran, as the plan's budget counts them: wall time, not multiplied by a Job's "
-    "GPUs; a round recorded before its Jobs' run time was kept has none",
+    "gpu_hours": "GPU-hours as the plan's budget counts them: the hours its GPU Jobs ran times the GPUs the "
+    "plan's containers get (a plan approved before the budget counted GPUs: the hours alone); a round "
+    "recorded before its Jobs' run time was kept has none",
     "status_written_by": "the loop code, from the measurements and the rules above; never by a model",
 }
 
@@ -174,7 +191,9 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     supervisor's words), ``generated_at``, ``data``
     (the request's datasets by role), ``kpi`` (``metric``, ``target``, ``direction``, judged ``value``,
     ``met``; ``target`` and ``met`` None when the plan was given no target: it reports what it measured),
-    ``budget`` (``gpu_hours``, ``gpu_hours_used``, ``max_teachers``, ``teachers_used``),
+    ``budget`` (``gpu_hours``, ``gpu_hours_used``, ``max_teachers``, ``teachers_used`` and, when the plan
+    records them, the GPUs its GPU-hours count, ``gpu_count`` and ``gpu_count_basis``, and its maximum
+    runtime, ``wall_clock_s``),
     ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``), ``delivered``
     (the model card, or None while the plan runs), ``unjudged`` (the workflow judges no candidate: it
     keeps what it trained, ``Workflow.profile``), ``trains`` (the workflow has a training step; True
@@ -183,7 +202,10 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     or None), ``wall_seconds`` (since the plan started, or None) and ``outcome``: for a plan that runs
     one workflow rather than the DEFT loop, its ``workflow`` (``id``, ``title`` and ``steps``), the
     ``metrics`` its delivered stage measured and the ``gap_report`` it delivered (the analyzer's
-    result, or None); None or absent for the DEFT loop.
+    result, or None); None or absent for the DEFT loop. ``test`` is the benchmark scoring (absent or None:
+    none recorded): its ``status`` (``scored``, with the ``metric``, the ``winner``'s and the
+    ``baseline``'s score, how many queries it averages, ``of``, the scored ``checkpoint`` and its
+    ``gpu_hours``; ``failed`` or ``not_scored`` with a ``reason``; ``scoring`` while it runs).
     """
     rounds = [
         {**record, "attempt": attempt["number"], "key": _round_key(attempt, record, plan["attempts"])}
@@ -208,7 +230,9 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     rule = KEEP_BEST_RULE if not unjudged else KEEP_TRAINED_RULE if trained else NOTHING_TRAINED_RULE
     route = TRAINED if unjudged and trains else MINED
     spread = [f"{ONE_RUN}, so the run-to-run spread is not measured"] if trained else []
-    test_set = TEST_NOT_SCORED if "benchmark" in plan["data"] else TEST_NOT_GIVEN
+    test = plan.get("test") if "benchmark" in plan["data"] else None
+    test_set = _test_set(test, "benchmark" in plan["data"], case)
+    scored = (test or {}).get("status") == SCORED
     # A plan that trains nothing has no candidate to compare with its start checkpoint.
     compared = changes(start, end) if rule != NOTHING_TRAINED_RULE else changes(None, None)
     outcome = plan.get("outcome")
@@ -239,7 +263,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
                 "gap": _gap(kpi, end),
             },
             "test_set": test_set,
-            "main_caveat": "; ".join([*spread, test_set]),
+            "main_caveat": "; ".join([*spread, *([] if scored else [test_set])]) or "none recorded",
         },
         "vocabulary": VOCABULARY,
         "constraints": {
@@ -250,12 +274,19 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
                 "limit": budget["gpu_hours"],
                 "spent": budget["gpu_hours_used"],
                 "left": budget["gpu_hours"] - budget["gpu_hours_used"],
+                # the GPUs the GPU-hours count and the maximum runtime, when the plan records them
+                **{
+                    key: budget[key]
+                    for key in ("gpu_count", "gpu_count_basis", "wall_clock_s")
+                    if key in budget
+                },
             },
         },
         "final": _final(
             plan.get("delivered"),
             {"delivered": delivered_round, "selection_rule": rule},
             {"metric": kpi["metric"], "start": start, "end": end},
+            _test(test),
         ),
         "outcome": (
             _outcome(outcome, kpi, delivered_round, plan.get("delivered"), rounds) if outcome else None
@@ -275,7 +306,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             if cause["status"] == "paused"
         ],
         "not_checked": [
-            "the test set: " + test_set,
+            *([] if scored else ["the test set: " + test_set]),
             "near copies and the same person across the tuning set and the data pool: not measured",
             *([f"the run-to-run spread: {ONE_RUN}"] if trained else []),
             "whether the gain holds on live traffic",
@@ -308,7 +339,8 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
 
 def stop_case(status: str, met: bool, budget: Mapping[str, Any]) -> str:
     """The stop case of a plan in ``status`` (``met``: every target met), by the order of
-    ``STOP_RULES``."""
+    ``STOP_RULES``: an ``exhausted`` plan ran out of GPU hours, else of its maximum runtime (``budget``
+    has ``seconds_left`` 0), else of teachers."""
     if status == "candidate_found" and met:
         return "target_met"
     if status == "completed":
@@ -318,7 +350,9 @@ def stop_case(status: str, met: bool, budget: Mapping[str, Any]) -> str:
     if status == "failed":
         return "worker_failed"
     if status == "exhausted":
-        return "budget" if budget["gpu_hours_used"] >= budget["gpu_hours"] else "teachers_tried"
+        if budget["gpu_hours_used"] >= budget["gpu_hours"]:
+            return "budget"
+        return "wall_time" if budget.get("seconds_left") == 0 else "teachers_tried"
     return "running"
 
 
@@ -443,6 +477,8 @@ def render(record: Mapping[str, Any]) -> str:
             f"- **Running now:** step {progress.get('running')}, {progress.get('steps_done')} of "
             f"{progress.get('steps_total')} steps done, round {progress.get('round')}"
         )
+        if progress.get("steps"):
+            lines.append(f"- **Steps:** {_steps_line(progress['steps'])}")
     if stop["planner_note"]:
         lines.append(f"- **Plan supervisor's note:** {stop['planner_note']}")
     lines += _outcome_lines(record)
@@ -783,11 +819,13 @@ def _steps(actions: Sequence[str]) -> str:
 
 
 def _hours(record: Mapping[str, Any]) -> float | None:
-    """The round's GPU-hours as the plan's budget counts them: the hours its GPU Jobs ran, not multiplied
-    by their GPUs (``cost.execution_seconds``). None for a round recorded before its Jobs' run time was
-    kept: its ``gpu_seconds`` alone are wall time x GPUs, which the budget does not count."""
-    seconds = (record.get("cost") or {}).get("execution_seconds")
-    return seconds / 3600 if seconds is not None else None
+    """The round's GPU-hours as the plan's budget counts them: the hours its GPU Jobs ran
+    (``cost.execution_seconds``) times the GPUs the budget counts (``cost.gpus``; 1 for a round of a
+    plan whose budget counts none). None for a round recorded before its Jobs' run time was kept: its
+    ``gpu_seconds`` alone are the GPUs each Job used, not those the budget counts."""
+    cost = record.get("cost") or {}
+    seconds = cost.get("execution_seconds")
+    return seconds * (cost.get("gpus") or 1) / 3600 if seconds is not None else None
 
 
 def _delivered_round(
@@ -952,12 +990,15 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 
 def _final(
-    card: Mapping[str, Any] | None, checkpoints: Mapping[str, Any], tuning: Mapping[str, Any]
+    card: Mapping[str, Any] | None,
+    checkpoints: Mapping[str, Any],
+    tuning: Mapping[str, Any],
+    test: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The delivered result: which checkpoint and by what rule (``checkpoints``), the model file, the
-    tuning-set scores (``tuning``: metric, start, end), the other ``files`` in the delivery folder (name ->
-    path) and, for a mining-only plan, what it ``mined`` (count, by failure kind, its files); None while
-    the plan runs."""
+    tuning-set scores (``tuning``: metric, start, end), the test-set score (``test``, ``_test``), the other
+    ``files`` in the delivery folder (name -> path) and, for a mining-only plan, what it ``mined`` (count,
+    by failure kind, its files); None while the plan runs."""
     if card is None:
         return None
     return {
@@ -965,14 +1006,69 @@ def _final(
         "model": {
             "file": card.get("file"),
             "sha256": card.get("sha256"),
+            "size_bytes": card.get("size_bytes"),
             "name": card.get("model"),
             "teacher": card.get("teacher"),
         },
         "tuning": dict(tuning),
-        "test": None,
+        "test": dict(test) if test is not None else None,
         "files": dict(card.get("files") or {}),
         "mined": dict(card["mined"]) if card.get("mined") else None,
     }
+
+
+def _test(test: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """``final.test``: a scored benchmark's ``metric`` with the ``winner``'s and the ``baseline``'s score
+    on it, their ``change`` (winner minus baseline), how many queries it averages (``of``), the scored
+    ``checkpoint`` and its ``gpu_hours``, as the test role (``data_role``); a failed one's ``reason``;
+    None when it was not scored (``header.test_set`` says why)."""
+    if test is None or test.get("status") not in (SCORED, FAILED):
+        return None
+    if test["status"] == FAILED:
+        return {"status": FAILED, "data_role": TEST, "reason": test.get("reason")}
+    return {
+        "status": SCORED,
+        "data_role": TEST,
+        "dataset": "benchmark",
+        "metric": test["metric"],
+        "winner": test["winner"],
+        "baseline": test["baseline"],
+        "change": test["winner"] - test["baseline"],
+        "of": test.get("of"),
+        "checkpoint": test.get("checkpoint"),
+        "gpu_hours": test.get("gpu_hours"),
+    }
+
+
+def test_set(test: Mapping[str, Any] | None) -> str:
+    """What the test set says of a benchmark scoring (``build``'s ``test``), in words: its scores, why it
+    failed or was not scored, or that it is being scored (None: ``TEST_NOT_RECORDED``)."""
+    status = (test or {}).get("status")
+    if status == SCORED:
+        change, of = test["winner"] - test["baseline"], test.get("of")
+        queries = f", {_fmt(of)} queries" if of is not None else ""
+        return (
+            f"{test['metric']} {_fmt(float(test['winner']))} on the held-out benchmark{queries}, independent"
+            f" of tuning (scored once, after the final checkpoint was chosen); baseline"
+            f" {_fmt(float(test['baseline']))}, change {_signed(change)}"
+        )
+    if status == FAILED:
+        return f"failed: {test.get('reason') or 'no reason recorded'}"
+    if status == UNSCORED:
+        return f"not scored ({test.get('reason') or 'no reason recorded'})"
+    if status == SCORING:
+        return TEST_SCORING
+    return TEST_NOT_RECORDED
+
+
+def _test_set(test: Mapping[str, Any] | None, given: bool, case: str) -> str:
+    """``header.test_set``: ``TEST_NOT_GIVEN`` without a benchmark, ``TEST_PENDING`` while the plan runs
+    and none was recorded, else ``test_set``."""
+    if not given:
+        return TEST_NOT_GIVEN
+    if test is None and case == "running":
+        return TEST_PENDING
+    return test_set(test)
 
 
 def _observed(case: str, budget: Mapping[str, Any]) -> str:
@@ -1019,6 +1115,8 @@ def _next_actions(
             )
     if case == "budget":
         actions.append({"who": "you", "what": "approve more GPU-hours", "from_cause": None})
+    if case == "wall_time":
+        actions.append({"who": "you", "what": "allow a longer maximum runtime", "from_cause": None})
     if case == "teachers_tried":
         actions.append({"who": "you", "what": "allow another teacher or more rounds", "from_cause": None})
     return actions
@@ -1085,6 +1183,19 @@ def _change_pair(scores: Mapping[str, Any]) -> str:
     relative = scores.get("relative_change")
     shown = "relative change n/a: the earlier score is 0" if relative is None else f"{relative:+.1%}"
     return f"{scores['absolute_change']:+.3f} ({shown})"
+
+
+def _steps_line(steps: Sequence[Mapping[str, Any]]) -> str:
+    """The running stage's steps that started, each with its status and, when it runs again, its
+    attempt (``progress.steps``); the steps still pending are counted."""
+    shown = [
+        f"{step['step']} {step['status']}"
+        + (f" (attempt {step['attempt']})" if step.get("attempt", 1) > 1 else "")
+        for step in steps
+        if step["status"] != "pending"
+    ]
+    pending = sum(step["status"] == "pending" for step in steps)
+    return ", ".join([*shown, *([f"{pending} pending"] if pending else [])]) or "none started"
 
 
 def _outcome_lines(record: Mapping[str, Any]) -> list[str]:
@@ -1253,13 +1364,21 @@ def _model_text(final: Mapping[str, Any] | None, case: str) -> str:
     if final is None:
         return "not chosen yet: the plan is running" if case == "running" else "none: the plan delivered none"
     model = final["model"]
+    size = model.get("size_bytes")  # none in a record older than v0.10
     shown = {
         "round": final["checkpoints"]["delivered"],
         "teacher": model["teacher"],
+        "size": f"{model_size(size)} ({size:,} bytes)" if isinstance(size, int) else None,
         "sha256": model["sha256"],
     }
     details = ", ".join(f"{name} {value}" for name, value in shown.items() if value is not None)
     return f"{model['file'] or 'no local file'}" + (f" ({details})" if details else "")
+
+
+def model_size(size_bytes: int) -> str:
+    """A model file's size in words for the model card and the report: megabytes (10^6 bytes) with one
+    decimal, such as ``"812.3 MB"``."""
+    return f"{size_bytes / 1_000_000:,.1f} MB"
 
 
 __all__ = [
@@ -1272,6 +1391,7 @@ __all__ = [
     "changes",
     "check",
     "kpi_change",
+    "model_size",
     "render",
     "stop_case",
 ]

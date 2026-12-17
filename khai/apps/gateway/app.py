@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal
 
+from khai import __version__
 from khai.core.errors import CapabilityError, ErrorCategory, KhaiError
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatEvent, ChatService
@@ -201,7 +202,7 @@ def create_app(
                 configuration.start()
             yield
 
-    app = FastAPI(title="KHAI Gateway API", version=str(API_VERSION), lifespan=lifespan)
+    app = FastAPI(title="KHAI Gateway API", version=__version__, lifespan=lifespan)
 
     @app.get("/", include_in_schema=False)
     async def api_docs() -> RedirectResponse:

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 from harness_support import (
     EXECUTOR,
+    GPU_SECONDS_PER_JOB,
     MODEL_A,
     SCENARIO,
     STUDENT,
@@ -35,18 +36,23 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.telemetry import TelemetryRecorder
-from khai.harness.cv.execution.fake import ScriptedExecution
+from khai.harness.cv.data_gear import DATA_GEAR_STEPS
+from khai.harness.cv.execution.fake import ScriptedBenchmark, ScriptedExecution
 from khai.harness.cv.execution.model_gear import UNAVAILABLE_REASON, UnavailableModelGear
 from khai.harness.cv.loop.records import DEFAULT_OWNER, LoopStatus, Stage, StageStatus
+from khai.harness.cv.loop.run_record import TEST_NOT_GIVEN, TEST_SCORING
 from khai.harness.cv.loop.service import (
     DECISION_OVERDUE_SECONDS,
     LEASE_SECONDS,
     MAX_AUTO_RESUMES,
     RATE_LIMIT_RESUME_SECONDS,
+    TEST_SET_TEXT,
     WORKER_STOPPED_RESUME_SECONDS,
     CvService,
     _overdue_summary,
 )
+from khai.harness.cv.recipes import STAGES
+from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.targets import Gear
 from khai.harness.logs import CorrelationFilter, JsonFormatter, TextFormatter, log_event
 from khai.harness.runs.supervisor import PLAN_GPU_REASON, WALL_TIME_REASON
@@ -127,6 +133,34 @@ def test_a_local_deployable_is_copied_into_the_delivery_folder(tmp_path):
     assert card["sha256"] == hashlib.sha256(b"weights").hexdigest()
 
 
+def test_the_delivered_model_files_size_is_in_the_card_the_report_and_the_end_of_plan_message(tmp_path):
+    """QAA-200: the deployment implications include the delivered model's size: the model card
+    (``size_bytes``, ``size``), the run record and ``report.md``, the ``finish`` result the plan
+    supervisor reports from (``delivery.model_size``) and the ``ended`` message the user is told."""
+    script = scenario()
+    script["models"][MODEL_A]["evaluate"] = {"metrics": {"miou": 0.95}}
+    harness = Harness(tmp_path, script)
+    plan_id = harness.create()
+    status = harness.reconcile_until_decision(plan_id)
+    trained = Path(tmp_path / "work" / plan_id / "attempt-1" / "data" / "train" / "model.ckpt")
+    trained.parent.mkdir(parents=True, exist_ok=True)
+    trained.write_bytes(b"w" * 1_234_567)
+
+    result = _finish(harness, plan_id, status)
+
+    card = json.loads(Path(result["delivery"]["model_card"]).read_text())
+    assert (card["size_bytes"], card["size"]) == (1_234_567, "1.2 MB")
+    assert result["delivery"]["model_size"] == {"bytes": 1_234_567, "text": "1.2 MB"}
+    record = json.loads(Path(result["delivery"]["record"]).read_text())
+    assert record["final"]["model"]["size_bytes"] == 1_234_567
+    report = Path(result["delivery"]["report"]).read_text()
+    assert f"- **Model to use:** {TEACHER_A}.ckpt (round " in report
+    assert "size 1.2 MB (1,234,567 bytes)" in report
+    harness.service.record_run(plan_id, {"agent": "gear", "report": "the model meets every target"})
+    (ended,) = _told(harness, "ended")
+    assert ended["text"].endswith(f"Delivered model file: {TEACHER_A}.ckpt, 1.2 MB (1,234,567 bytes).")
+
+
 def test_a_plan_without_a_candidate_still_delivers_its_best_weights_and_a_report(tmp_path):
     harness = Harness(tmp_path, scenario())
     plan_id = harness.create()
@@ -176,6 +210,25 @@ def test_the_model_gear_runs_only_when_accuracy_is_met_and_performance_is_not(ha
 
     assert error.value.code == "model_gear_not_needed"
     assert harness.service.status(plan_id)["status"] == "awaiting_decision"
+
+
+def test_a_teacher_that_meets_accuracy_but_not_latency_must_go_through_the_model_gear(harness):
+    plan_id = harness.create()
+    first = harness.reconcile_until_decision(plan_id)
+    assert "model_gear_due" not in first  # teacher A misses the accuracy KPI
+    _propose(harness, plan_id, first)
+    status = harness.reconcile_until_decision(plan_id)
+    assert status["model_gear_due"] == {"attempt": 2, "missed": ["latency"]}
+
+    with pytest.raises(ConflictError) as no_teacher:
+        _propose(harness, plan_id, status, idempotency_key="propose-2", gears=teacher(TEACHER_A))
+    with pytest.raises(ConflictError) as no_end:
+        _finish(harness, plan_id, status, kind="exhausted")
+
+    assert (no_teacher.value.code, no_end.value.code) == ("model_gear_due", "model_gear_due")
+    assert "model gear" in no_end.value.message.lower()
+    _model_gear(harness, plan_id, status)
+    assert "model_gear_due" not in harness.reconcile_until_decision(plan_id)
 
 
 def test_the_model_gear_placeholder_returns_the_decision_to_the_agent(tmp_path):
@@ -289,6 +342,188 @@ def test_the_gpu_budget_cancels_the_running_stage_and_blocks_new_teachers(tmp_pa
     assert "no GPU hours left" in error.value.detail["issues"][0]
 
 
+class _DataGearSessions:
+    """A Data Gear backend scripted as its gear session: each status read charges ``seconds`` more GPU
+    time, the session never ends by itself (unless ``allowance`` seconds stop it, as its worker does), and
+    once cancelled it keeps ``stopped`` as the result of the steps its run completed
+    (``bridge.StoppedResultPort``)."""
+
+    def __init__(self, stopped, seconds=600.0, allowance=None):
+        self.stopped, self.seconds, self.allowance = stopped, seconds, allowance
+        self.jobs = {}
+
+    def submit(self, job_id, job):
+        self.jobs.setdefault(job_id, {"state": JobState.RUNNING, "seconds": 0.0})
+
+    def status(self, job_id):
+        job = self.jobs.get(job_id)
+        if job is None:
+            return None
+        if not job["state"].terminal:
+            job["seconds"] += self.seconds
+            if self.allowance is not None and job["seconds"] >= self.allowance:
+                job["state"] = JobState.CANCELLED
+        return JobStatus(job["state"], None, job["seconds"])
+
+    def result(self, job_id):
+        raise NotFoundError("no_result", f"Session {job_id} has no result")
+
+    def cancel(self, job_id):
+        if not self.jobs[job_id]["state"].terminal:
+            self.jobs[job_id]["state"] = JobState.CANCELLED
+
+    def stopped_result(self, job_id):
+        return self.stopped if self.jobs[job_id]["state"] is JobState.CANCELLED else None
+
+
+def _session_harness(tmp_path, checkpoint, miou, rounds, **backend):
+    """A harness whose Data Gear is a session (``DATA_GEAR_STEPS``) that, cancelled, keeps ``checkpoint``
+    (a local file) measured at ``miou`` with ``rounds``."""
+    stopped = {
+        "status": "cancelled",
+        "metrics": {"miou": miou},
+        "checkpoint": checkpoint.as_uri(),
+        "rounds": rounds,
+        "report": "budget: cancel_requested",
+    }
+    harness = Harness(tmp_path)
+    stages = {Gear.DATA: DATA_GEAR_STEPS, Gear.MODEL: STAGES[Gear.MODEL]}
+    harness.reopen(_DataGearSessions(stopped, **backend), stages=stages)
+    return harness
+
+
+def _rounds(baseline, *kept_after):
+    """The rounds a Data Gear session records (``iteration_records``) for a run that measured ``baseline``,
+    then per round the metric its candidate scored and whether it was kept (``(miou, kept)``), or None for
+    a round the budget cancelled before its candidate was evaluated."""
+    results = {"baseline": {"metrics": {"miou": baseline}}}
+    for number, scored in enumerate(kept_after, start=1):
+        results[f"i{number}_gap"] = {"failures": [], "sample_count": 10}
+        if scored is not None:
+            miou, kept = scored
+            results[f"i{number}_evaluate"] = {"metrics": {"miou": miou}}
+            best = {"metrics": {"miou": miou if kept else baseline}}
+            results[f"i{number}_best"] = {"accepted": kept, "evaluation": best}
+    return iteration_records(results, lambda ref: {})
+
+
+def _delivered(result):
+    """The delivered model's bytes and its model card."""
+    card = json.loads(Path(result["delivery"]["model_card"]).read_text())
+    return Path(result["delivery"]["model"]).read_bytes(), card
+
+
+def test_a_gpu_budget_stop_before_any_trained_checkpoint_delivers_the_starting_one_and_its_baseline(
+    tmp_path,
+):
+    """QAA-165: the budget cancelled the Data Gear before a round kept a trained checkpoint. Its session
+    keeps the starting checkpoint and its baseline metric as the result of what it completed, so the
+    stage has its value and the delivery holds that checkpoint, not an empty model card."""
+    start = tmp_path / "start.pt"
+    start.write_bytes(b"starting weights")
+    harness = _session_harness(tmp_path, start, 0.80, _rounds(0.80, None))
+    plan_id = harness.create(task(budget={"gpu_hours": 0.25}))
+
+    status = harness.reconcile_until_decision(plan_id)
+
+    assert status["reason"] == PLAN_GPU_REASON
+    stage = _stage(status, 1, "data")
+    assert (stage["status"], stage["values"]["kpi"]) == ("cancelled", 0.80)
+    [progress] = _told(harness, "progress")
+    assert "cancelled; miou 0.8 (target 0.9)" in progress["text"]
+    model, card = _delivered(_finish(harness, plan_id, status, kind="exhausted"))
+    assert model == b"starting weights"
+    assert card["sha256"] == hashlib.sha256(model).hexdigest()
+    assert (card["from"], card["targets"]["kpi"]["value"], card["targets"]["kpi"]["met"]) == (
+        {"attempt": 1, "stage": "data"},
+        0.80,
+        False,
+    )
+
+
+def test_a_gpu_budget_stop_after_a_kept_round_delivers_that_rounds_checkpoint_with_its_rounds(tmp_path):
+    """The budget cancelled the Data Gear in its second round: the delivery holds the first round's kept
+    checkpoint with its metric, and the cancelled step keeps the rounds the iteration record shows."""
+    kept = tmp_path / "round-1.pt"
+    kept.write_bytes(b"round 1 weights")
+    rounds = _rounds(0.80, (0.86, True), None)
+    harness = _session_harness(tmp_path, kept, 0.86, rounds)
+    plan_id = harness.create(task(budget={"gpu_hours": 0.25}))
+
+    status = harness.reconcile_until_decision(plan_id)
+    model, card = _delivered(_finish(harness, plan_id, status, kind="exhausted"))
+
+    assert (model, card["targets"]["kpi"]["value"]) == (b"round 1 weights", 0.86)
+    assert card["sha256"] == hashlib.sha256(model).hexdigest()
+    (step,) = harness.service.attempt_result(plan_id, 1)["stages"][0]["steps"]
+    assert step["status"] == "cancelled"
+    record = json.loads((tmp_path / "work" / plan_id / "delivery" / "report.json").read_text())
+    assert (record["header"]["record_state"], record["header"]["stop"]["case"]) == ("final", "budget")
+
+
+def test_a_session_its_worker_stopped_on_its_allowance_ends_the_stage_cancelled_with_its_result(tmp_path):
+    """The worker cancels the session's Jobs once they used its GPU-hour allowance: the stage ends
+    cancelled with what the run completed, not failed, and the plan waits on the GPU budget."""
+    start = tmp_path / "start.pt"
+    start.write_bytes(b"starting weights")
+    harness = _session_harness(tmp_path, start, 0.80, [], seconds=300.0, allowance=900.0)
+    plan_id = harness.create(task(budget={"gpu_hours": 0.25}))
+
+    status = harness.reconcile_until_decision(plan_id)
+
+    stage = _stage(status, 1, "data")
+    assert (status["reason"], stage["status"], stage["values"]["kpi"]) == (PLAN_GPU_REASON, "cancelled", 0.80)
+
+
+def test_a_wall_time_stop_delivers_the_best_checkpoint_so_far_and_reports_the_end(tmp_path):
+    """QAA-165: the plan's maximum runtime ran out while its Data Gear ran. The stage is cancelled with
+    what its run completed, the plan supervisor may only finish, and the plan delivers that checkpoint,
+    writes its final record with the wall-time stop case and reports its end."""
+    kept = tmp_path / "round-1.pt"
+    kept.write_bytes(b"round 1 weights")
+    harness = _session_harness(tmp_path, kept, 0.86, _rounds(0.80, (0.86, True)))
+    plan_id = harness.create(task(budget={"gpu_hours": 10, "wall_clock_s": 3600}))
+    harness.service.reconcile()
+    harness.clock.now += 3600
+
+    status = harness.reconcile_until_decision(plan_id)
+
+    assert (status["reason"], _stage(status, 1, "data")["values"]["kpi"]) == (WALL_TIME_REASON, 0.86)
+    with pytest.raises(BudgetExceeded) as error:
+        _propose(harness, plan_id, status)
+    assert error.value.code == "wall_time_exhausted"
+    result = _finish(harness, plan_id, status, kind="exhausted")
+    model, card = _delivered(result)
+    assert (model, card["targets"]["kpi"]["value"]) == (b"round 1 weights", 0.86)
+    record = json.loads(Path(result["delivery"]["record"]).read_text())
+    assert (record["header"]["record_state"], record["header"]["stop"]["case"]) == ("final", "wall_time")
+    harness.service.record_run(plan_id, {"agent": "gear", "report": "the maximum runtime ran out"})
+    (ended,) = _told(harness, "ended")
+    report, _, test_set = ended["text"].partition("\n\nTest set")
+    assert ended["status"] == "exhausted" and report.endswith("the maximum runtime ran out")
+    assert test_set  # the user is told the plan's test set too (here: no scorer)
+    harness.service.reported(plan_id, "ended")
+    assert _told(harness, "ended") == []
+
+
+def test_a_user_stop_still_ends_the_plan_stopped_without_a_delivery(tmp_path):
+    """A user's stop is not a budget: the plan ends ``stopped`` once its stage drained, with no decision
+    and no delivery, whatever its cancelled session kept."""
+    start = tmp_path / "start.pt"
+    start.write_bytes(b"starting weights")
+    harness = _session_harness(tmp_path, start, 0.80, [])
+    plan_id = harness.create()
+    harness.service.reconcile()
+
+    harness.service.stop("stop-1", plan_id, "user asked to stop")
+    harness.service.reconcile()
+    harness.service.reconcile()
+
+    final = harness.service.status(plan_id)
+    assert (final["status"], _stage(final, 1, "data")["status"]) == ("stopped", "cancelled")
+    assert not (tmp_path / "work" / plan_id / "delivery" / "model_card.json").exists()
+
+
 def test_a_failed_step_ends_the_stage_with_no_values(tmp_path):
     script = scenario()
     script["models"][MODEL_A]["train"] = {"error": "CUDA out of memory"}
@@ -319,15 +554,24 @@ def test_stop_cancels_the_running_job_and_submits_nothing_more(tmp_path):
     assert harness.execution.submitted == ["plan-1.1.data.baseline"]
 
 
-def test_the_wall_time_budget_stops_the_loop(harness):
+def test_the_wall_time_budget_cancels_the_running_stage_and_leaves_only_finish(harness):
+    """Like the GPU budget, the wall time drains the running stage and returns the decision to the plan
+    supervisor, who may only finish: the plan then ends ``exhausted`` with its record final and its end
+    reported, instead of ``stopped`` with neither."""
     plan_id = harness.create(task(budget={"gpu_hours": 10, "wall_clock_s": 3600}))
     harness.clock.now += 3600
 
-    harness.service.reconcile()
-    harness.service.reconcile()
+    status = harness.reconcile_until_decision(plan_id)
 
-    final = harness.service.status(plan_id)
-    assert (final["status"], final["reason"]) == ("stopped", WALL_TIME_REASON)
+    assert (status["status"], status["reason"]) == ("awaiting_decision", WALL_TIME_REASON)
+    assert _stage(status, 1, "data")["status"] == "cancelled"
+    with pytest.raises(BudgetExceeded) as error:
+        _propose(harness, plan_id, status)
+    assert error.value.code == "wall_time_exhausted"
+    result = _finish(harness, plan_id, status, kind="exhausted")
+    record = json.loads(Path(result["delivery"]["record"]).read_text())
+    assert (record["header"]["record_state"], record["header"]["stop"]["case"]) == ("final", "wall_time")
+    assert [item["event"] for item in _told(harness, "ended")] == ["ended"]
 
 
 def test_a_restarted_service_resubmits_jobs_the_backend_lost(tmp_path):
@@ -425,10 +669,12 @@ def test_the_start_and_the_end_are_reported_once_with_the_last_agent_report(harn
     harness.service.record_run(plan_id, {"agent": "gear", "report": "nothing left to try"})
 
     (ended,) = harness.service.queue()["to_report"]
+    unscored = "not scored (this KHAI service has no benchmark scorer configured)"
     assert (ended["event"], ended["status"], ended["text"]) == (
         "ended",
         "exhausted",
-        f"Plan {plan_id} has ended (exhausted). The plan supervisor's final report:\n\nnothing left to try",
+        f"Plan {plan_id} has ended (exhausted). The plan supervisor's final report:\n\nnothing left to try"
+        "\n\n" + TEST_SET_TEXT.format(test_set=unscored),
     )
     harness.service.reported(plan_id, "ended")
     assert harness.service.queue()["to_report"] == []
@@ -623,7 +869,8 @@ def test_a_job_its_host_killed_fails_the_plan_without_a_decision_and_resumes_whe
     queue = harness.service.queue()
     assert (queue["executing"], queue["resuming"]) == ([], [])
     (ended,) = queue["to_report"]
-    assert ended["text"].startswith(f"Plan {plan_id} has failed: the host of its worker killed one of its Jobs")
+    killed = f"Plan {plan_id} has failed: the host of its worker killed one of its Jobs"
+    assert ended["text"].startswith(killed)
     harness.service.reported(plan_id, "ended")
     harness.execution.fixed = True
 
@@ -697,7 +944,9 @@ def _teacher_manifest(harness, plan_id):
     return harness.service._context.host(model).binding.spec.manifest
 
 
-def test_a_killed_plan_resumes_with_fewer_loader_workers_its_teacher_names_runtime_config(tmp_path, monkeypatch):
+def test_a_killed_plan_resumes_with_fewer_loader_workers_its_teacher_names_runtime_config(
+    tmp_path, monkeypatch
+):
     """A runtime setting changes on resume: its gear session gets it for the steps still to run, and
     the plan's reason says so."""
     harness, plan_id, _ = _failed_plan(tmp_path, code="job_killed")
@@ -716,7 +965,8 @@ def test_a_setting_that_can_change_results_does_not_change_on_resume(tmp_path, m
     monkeypatch.setitem(_teacher_manifest(harness, plan_id), "runtime_config", ["dataset.train.num_workers"])
     with pytest.raises(ValidationError) as refused:
         harness.service.resume_plan("resume-1", plan_id, runtime_config={"train": {"lr": 0.1}, **WORKERS})
-    assert (refused.value.code, list(refused.value.info.details["settings"])) == ("not_runtime_config", ["train.lr"])
+    refusal = (refused.value.code, list(refused.value.info.details["settings"]))
+    assert refusal == ("not_runtime_config", ["train.lr"])
     assert (harness.execution.runtime_changes, harness.service.status(plan_id)["status"]) == ([], "failed")
 
 
@@ -1406,6 +1656,22 @@ def test_a_replan_keeps_a_default_maximum_runtime_a_default(harness, change, sou
     assert spec["budget"]["wall_clock_s"] == (360000 if source == "default" else 7200)
 
 
+@pytest.mark.parametrize(
+    "data, source",
+    [
+        ({role: f"s3://data/{role}" for role in ("proxy", "mining_pool", "benchmark")}, "user_provided"),
+        ({role: f"s3://data/{role}" for role in ("proxy", "mining_pool")}, "none"),
+    ],
+)
+def test_a_plan_records_where_its_benchmark_comes_from(harness, data, source):
+    """QAA-192 (US-068 AC11): a benchmark the request gave is used as given and labelled user-provided in
+    the plan; KHAI never splits a dataset into one; a request without a benchmark has none."""
+    plan_id = harness.service.create_plan("create-1", task(data=data))["plan_id"]
+
+    spec = harness.service._store.plan(plan_id).spec
+    assert spec["execution_constraints"]["benchmark"] == {"source": source, "split": "none"}
+
+
 def test_a_plan_whose_record_cannot_be_written_is_not_created(harness):
     service = harness.service
     service.propose_plan("propose-1", task())
@@ -1614,6 +1880,8 @@ def test_deft_telemetry_reports_measured_kpis_and_step_states(harness):
     )
     assert metric.plan_id == plan_id and metric.measurements["value"] == 0.85
     assert metric.outcome == "measured"
+    baseline = next(event for event in events if event.event_name == "deft.baseline_metric")
+    assert baseline.plan_id == plan_id and baseline.measurements["value"] == 0.80
     states = [event for event in events if event.event_name == "deft.step_state"]
     assert states and all(event.plan_id == plan_id and event.job_id for event in states)
     assert any(event.outcome == "submitting" for event in states)
@@ -1699,3 +1967,303 @@ def test_the_queue_gives_each_plan_its_expected_run_time(harness):
     harness.clock.now += 7200  # past the typical run time, with no wall-clock budget: not known
     (executing,) = [plan for plan in harness.service.queue()["executing"] if plan["plan_id"] == open_ended]
     assert executing["remaining_seconds"] is None
+
+
+class _SteppingExecution(ScriptedExecution):
+    """A scripted backend whose running Job reports the run's progress the test sets (``shown``)."""
+
+    shown: dict = {}
+
+    def progress(self, job_id):
+        return dict(self.shown) if self.shown else None
+
+    def evidence(self, job_id):
+        return None
+
+
+def _progress(attempt):
+    steps = [
+        {"step": "prepare", "status": "completed", "attempt": 1},
+        {"step": "i1_train", "status": "running", "attempt": attempt},
+        {"step": "i1_mine", "status": "pending", "attempt": 1},
+    ]
+    return {"state": "running", "run": "running", "steps_done": 1, "steps_total": 3, "steps": steps,
+            "round": 1, "running": ["i1_train"], "next": "i1_mine"}  # fmt: skip
+
+
+def test_the_plan_view_and_running_record_show_each_step_with_its_status_and_attempt(tmp_path):
+    """Step 1 completed while step 2 runs is seen in the plan view and the running record; a step run
+    again (its Job was lost with a restarted worker) rewrites the record though no step finished."""
+    harness = Harness(tmp_path, scenario(polls_to_finish=50))
+    execution = _SteppingExecution(harness.script, TASK_PROFILES)
+    harness.reopen(execution)
+    plan_id = harness.create()
+    record_file = tmp_path / "work" / plan_id / "delivery" / "report.json"
+    execution.shown = _progress(1)
+    harness.service.reconcile()
+
+    active = harness.service.status(plan_id)["active"]
+    assert active["steps"][0] == {"step": "baseline", "status": "submitted"}  # the plan steps, unchanged
+    assert active["progress"]["steps"] == _progress(1)["steps"]
+    assert json.loads(record_file.read_text())["progress"]["steps"] == _progress(1)["steps"]
+
+    execution.shown = _progress(2)  # the same step again, as a new attempt: no step finished
+    harness.service.reconcile()
+
+    record = json.loads(record_file.read_text())
+    assert record["progress"]["steps"][1] == {"step": "i1_train", "status": "running", "attempt": 2}
+    report = (record_file.parent / "report.md").read_text()
+    assert "- **Steps:** prepare completed, i1_train running (attempt 2), 1 pending" in report
+
+
+# --- the final benchmark: scored once, after the final checkpoint is chosen
+
+GPU_HOURS_PER_JOB = GPU_SECONDS_PER_JOB / 3600
+BENCHMARK = {"winner": 0.91, "baseline": 0.80, "of": 120}
+
+
+def _scoring_harness(tmp_path, benchmark=None, **changes):
+    """A harness whose teacher meets every target, with a scripted benchmark (its jobs kept in a state
+    file, as across a restart)."""
+    script = scenario(benchmark=benchmark or BENCHMARK, **changes)
+    script["models"][MODEL_A]["evaluate"] = {"metrics": {"miou": 0.95}}
+    harness = Harness(tmp_path, script)
+    scorer = ScriptedBenchmark(script, tmp_path / "benchmark.json")
+    harness.reopen(harness.execution, benchmark=scorer)
+    return harness, scorer
+
+
+def _delivery(tmp_path, plan_id):
+    folder = tmp_path / "work" / plan_id / "delivery"
+    record = json.loads((folder / "report.json").read_text())
+    card = json.loads((folder / "model_card.json").read_text())
+    return record, card, (folder / "report.md").read_text()
+
+
+def test_the_benchmark_scores_the_chosen_checkpoint_once_after_the_finish(tmp_path):
+    harness, scorer = _scoring_harness(tmp_path)
+    plan_id = harness.create()
+    status = harness.reconcile_until_decision(plan_id)
+    assert scorer.submitted == []  # nothing is scored while the plan supervisor still decides
+
+    finished = _finish(harness, plan_id, status)
+
+    assert (finished["status"], finished["scoring"]) == ("running", True)
+    assert finished["candidate"]["stage"] == "data"
+    scoring = harness.service.status(plan_id)
+    # the plan runs while its benchmark stage runs, as with any running stage (US-086, QAA-214)
+    assert (scoring["status"], scoring["next"]) == ("running", "wait")
+    assert scoring["active"]["stage"] == "benchmark"
+    stages = harness.service._store.stages(plan_id)
+    assert [(stage.gear.value, stage.status.value) for stage in stages][-1] == ("benchmark", "running")
+    record, _, _ = _delivery(tmp_path, plan_id)
+    assert (record["header"]["record_state"], record["header"]["test_set"]) == ("running", TEST_SCORING)
+    final = harness.reconcile_until_decision(plan_id)
+    assert (final["status"], final["next"], final["reason"]) == ("candidate_found", "done", "done")
+    assert scorer.submitted == [f"{plan_id}.1.benchmark.final_benchmark"]
+    (job,) = [record["job"] for record in json.loads((tmp_path / "benchmark.json").read_text()).values()]
+    assert job["data_gear"] == f"{plan_id}.1.data.baseline"  # the attempt's Data Gear stage, not a dataset
+    assert "datasets" not in job["request"] and "s3://data/benchmark" not in json.dumps(job)
+    request = job["request"]
+    assert (request["metric"], request["candidate"]) == ("miou", {"attempt": 1, "stage": "data"})
+    record, card, report = _delivery(tmp_path, plan_id)
+    assert record["header"]["record_state"] == "final"
+    assert record["final"]["test"] == {
+        "status": "scored",
+        "data_role": "test",
+        "dataset": "benchmark",
+        "metric": "miou",
+        "winner": 0.91,
+        "baseline": 0.80,
+        "change": pytest.approx(0.11),
+        "of": 120,
+        "checkpoint": {"attempt": 1, "stage": "data"},
+        "gpu_hours": GPU_HOURS_PER_JOB,
+    }
+    assert record["header"]["headline"]["end"] == 0.95  # the tuning-set KPI is not the test set's
+    test_line = next(line for line in report.splitlines() if line.startswith("- **Test set:**"))
+    assert "miou 0.910 on the held-out benchmark, 120 queries, independent of tuning" in test_line
+    assert "baseline 0.800, change +0.110" in test_line
+    assert card["test"] == {"test_set": record["header"]["test_set"], "score": record["final"]["test"]}
+
+
+def test_the_plan_supervisor_never_sees_what_the_benchmark_measured(tmp_path):
+    harness, _ = _scoring_harness(tmp_path, polls_to_finish=2)
+    plan_id = harness.create()
+    finished = _finish(harness, plan_id, harness.reconcile_until_decision(plan_id))
+    assert "0.91" not in json.dumps(finished)
+    harness.service.reconcile()  # the benchmark Job runs
+
+    running = harness.service.status(plan_id)
+    assert running["active"] == {
+        "attempt": 1,
+        "stage": "benchmark",
+        "steps": [{"step": "final_benchmark", "status": "submitted"}],
+    }
+    harness.reconcile_until_decision(plan_id)
+    for view in (
+        harness.service.status(plan_id),
+        harness.service.attempt_result(plan_id, 1),
+        harness.service.diagnose(plan_id),
+        harness.service.plan_history(plan_id),
+    ):
+        text = json.dumps(view)
+        assert "benchmark" not in [stage.get("stage") for stage in view.get("stages", [])]
+        assert "0.91" not in text and "final_benchmark" not in text
+    assert [len(attempt["stages"]) for attempt in harness.service.status(plan_id)["attempts"]] == [1]
+    (ended,) = [item for item in harness.service.queue()["to_report"] if item["event"] == "ended"]
+    assert "Test set (the sealed benchmark, held out" in ended["text"] and "miou 0.910" in ended["text"]
+
+
+def test_a_plan_given_no_benchmark_ends_at_its_finish_and_scores_nothing(tmp_path):
+    harness, scorer = _scoring_harness(tmp_path)
+    data = {role: f"s3://data/{role}" for role in ("proxy", "mining_pool")}
+    plan_id = harness.create(task(data=data))
+
+    finished = _finish(harness, plan_id, harness.reconcile_until_decision(plan_id))
+
+    assert finished["status"] == "candidate_found" and scorer.submitted == []
+    record, card, _ = _delivery(tmp_path, plan_id)
+    assert (record["header"]["test_set"], record["final"]["test"]) == (TEST_NOT_GIVEN, None)
+    assert card["test"] == {"test_set": TEST_NOT_GIVEN, "score": None}
+
+
+def test_a_failed_benchmark_still_delivers_the_plan_as_decided(tmp_path):
+    harness, scorer = _scoring_harness(tmp_path, benchmark={"error": "CUDA out of memory"})
+    plan_id = harness.create()
+    _finish(harness, plan_id, harness.reconcile_until_decision(plan_id))
+
+    final = harness.reconcile_until_decision(plan_id)
+
+    assert final["status"] == "candidate_found" and len(scorer.submitted) == 1
+    record, card, report = _delivery(tmp_path, plan_id)
+    assert record["header"]["test_set"] == "failed: CUDA out of memory"
+    failed = {"status": "failed", "data_role": "test", "reason": "CUDA out of memory"}
+    assert record["final"]["test"] == failed
+    assert record["final"]["model"]["name"] == TEACHER_A and card["model"] == TEACHER_A
+    assert "- **Test set:** failed: CUDA out of memory" in report
+
+
+class _RefusedBenchmark(ScriptedBenchmark):
+    """A benchmark backend that refuses the request itself (its Data Gear session record is gone)."""
+
+    def submit(self, job_id, job):
+        self.submits = getattr(self, "submits", 0) + 1
+        raise NotFoundError("unknown_id", "No Data Gear session to score")
+
+
+def test_a_benchmark_refused_for_its_request_ends_the_scoring_instead_of_sending_it_again(tmp_path):
+    script = scenario(benchmark=BENCHMARK)
+    script["models"][MODEL_A]["evaluate"] = {"metrics": {"miou": 0.95}}
+    harness = Harness(tmp_path, script)
+    scorer = _RefusedBenchmark(script, tmp_path / "benchmark.json")
+    harness.reopen(harness.execution, benchmark=scorer)
+    plan_id = harness.create()
+    _finish(harness, plan_id, harness.reconcile_until_decision(plan_id))
+
+    final = harness.reconcile_until_decision(plan_id)
+    harness.service.reconcile()
+
+    assert final["status"] == "candidate_found" and scorer.submits == 1
+    record, card, _ = _delivery(tmp_path, plan_id)
+    assert record["final"]["test"] == {
+        "status": "failed", "data_role": "test", "reason": "No Data Gear session to score"
+    }
+    assert card["model"] == TEACHER_A
+
+
+def test_a_restart_while_the_benchmark_scores_does_not_score_it_again(tmp_path):
+    harness, scorer = _scoring_harness(tmp_path, polls_to_finish=3)
+    plan_id = harness.create()
+    _finish(harness, plan_id, harness.reconcile_until_decision(plan_id))
+    harness.service.reconcile()
+    assert scorer.submitted == [f"{plan_id}.1.benchmark.final_benchmark"]
+
+    restarted = ScriptedBenchmark(harness.script, tmp_path / "benchmark.json")  # a new process
+    harness.reopen(harness.execution, benchmark=restarted)
+    final = harness.reconcile_until_decision(plan_id)
+
+    assert final["status"] == "candidate_found"
+    assert restarted.submitted == [] and len(json.loads((tmp_path / "benchmark.json").read_text())) == 1
+    assert _delivery(tmp_path, plan_id)[0]["final"]["test"]["winner"] == 0.91
+
+
+def test_a_plan_its_gpu_budget_stopped_starts_no_benchmark_and_says_why(tmp_path):
+    harness, scorer = _scoring_harness(tmp_path)
+    harness.script["models"][MODEL_A]["evaluate"] = {"metrics": {"miou": 0.85}}  # short of the target
+    plan_id = harness.create(task(budget={"gpu_hours": 5 * GPU_HOURS_PER_JOB}))  # its 5 Jobs use it all
+    status = harness.reconcile_until_decision(plan_id)
+    assert status["reason"] == PLAN_GPU_REASON
+
+    finished = _finish(harness, plan_id, status, kind="exhausted")
+    harness.service.reconcile()
+
+    assert finished["status"] == "exhausted" and scorer.submitted == []  # nothing starts past the budget
+    assert "benchmark" not in [stage.gear.value for stage in harness.service._store.stages(plan_id)]
+    record, card, _ = _delivery(tmp_path, plan_id)
+    unscored = "not scored (the plan's GPU-hour budget ran out, and nothing runs after it)"
+    assert record["header"]["test_set"] == unscored and record["final"]["test"] is None
+    assert record["header"]["stop"]["case"] == "budget"
+    assert card["test"]["score"] is None
+
+
+def test_a_plan_its_wall_time_stopped_starts_no_benchmark(tmp_path):
+    harness, scorer = _scoring_harness(tmp_path)
+    harness.script["models"][MODEL_A]["evaluate"] = {"metrics": {"miou": 0.85}}  # short of the target
+    plan_id = harness.create(task(budget={"gpu_hours": 10, "wall_clock_s": 3600}))
+    status = harness.reconcile_until_decision(plan_id)
+    harness.clock.now += 7200  # the wall time ran out before the plan supervisor finished the plan
+
+    finished = _finish(harness, plan_id, status, kind="exhausted")
+
+    assert finished["status"] == "exhausted" and scorer.submitted == []
+    record, _, _ = _delivery(tmp_path, plan_id)
+    wall = "not scored (the plan's wall-time budget ran out, and nothing runs after it)"
+    assert record["header"]["test_set"] == wall
+
+
+def test_a_stop_while_the_benchmark_scores_cancels_only_the_scoring(tmp_path):
+    harness, scorer = _scoring_harness(tmp_path, polls_to_finish=3)
+    plan_id = harness.create()
+    _finish(harness, plan_id, harness.reconcile_until_decision(plan_id))
+    harness.service.reconcile()
+
+    assert harness.service.stop("stop-1", plan_id, "the user asked")["status"] == "stopping"
+    final = harness.reconcile_until_decision(plan_id)
+
+    assert final["status"] == "candidate_found" and scorer.cancelled == scorer.submitted
+    record, _, _ = _delivery(tmp_path, plan_id)
+    assert record["header"]["test_set"] == "failed: stopped before it was scored (the user asked)"
+
+
+def test_the_benchmark_scores_once_whatever_the_wall_time_left(tmp_path):
+    harness, scorer = _scoring_harness(tmp_path, polls_to_finish=2)
+    plan_id = harness.create(task(budget={"gpu_hours": 10, "wall_clock_s": 3600}))
+    _finish(harness, plan_id, harness.reconcile_until_decision(plan_id))
+    harness.clock.now += 7200  # the plan's wall time is used up while it scores
+
+    final = harness.reconcile_until_decision(plan_id)
+
+    assert final["status"] == "candidate_found" and scorer.cancelled == []
+    assert _delivery(tmp_path, plan_id)[0]["final"]["test"]["status"] == "scored"
+
+
+def test_a_service_without_a_benchmark_scorer_says_so_and_ends_at_the_finish(tmp_path):
+    harness = Harness(tmp_path)
+    plan_id = harness.create()
+
+    finished = _finish(harness, plan_id, harness.reconcile_until_decision(plan_id), kind="exhausted")
+
+    assert finished["status"] == "exhausted"
+    record, _, _ = _delivery(tmp_path, plan_id)
+    assert record["header"]["test_set"] == "not scored (this KHAI service has no benchmark scorer configured)"
+
+
+def test_a_judgment_cannot_name_the_benchmark_stage(tmp_path):
+    harness, _ = _scoring_harness(tmp_path)
+    plan_id = harness.create()
+    status = harness.reconcile_until_decision(plan_id)
+    decision = {"kind": "exhausted", "judgment": {**judgment(status), "stage": "benchmark"}, "reason": "x"}
+
+    with pytest.raises(ValidationError):
+        harness.service.finish("finish-1", plan_id, decision)
