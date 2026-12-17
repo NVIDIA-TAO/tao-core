@@ -561,7 +561,8 @@ def test_a_run_record_older_than_v0_3_gets_its_change_by_the_same_rule(tmp_path)
 @pytest.fixture
 def cv_config(tmp_path, monkeypatch):
     """A khai-cv config over the scripted backend, its datasets in the site's data store."""
-    data = {role: str(tmp_path / "data" / role) for role in harness_support.TASK["data"]}
+    roles = harness_support.TASK["data"]
+    data = {role: harness_support.dataset_folder(tmp_path / "data", role) for role in roles}
     monkeypatch.setitem(harness_support.TASK, "data", data)
     write_site(tmp_path / "site.json")
     (tmp_path / "scenario.json").write_text(json.dumps(SCENARIO))

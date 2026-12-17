@@ -23,15 +23,16 @@ from typing import Any, Protocol
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, FinishReason, LLMTurn, Message, Role
 from khai.core.contracts.scope import SessionKey
-from khai.core.contracts.tools import ToolFailure, ToolFailureKind
+from khai.core.contracts.tools import ToolCall, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.interfaces.llm import LLMPort
 from khai.harness.agents.definitions import AgentDefinition
 from khai.harness.context.builder import ContextBuilder, ContextInput
 from khai.harness.context.checkpoints import LoopCheckpoint
 from khai.harness.logs import bind, elapsed_ms, log_event
+from khai.harness.tools.dispatcher import DispatchContext
 from khai.harness.tools.loop import run_tool_loop
-from khai.harness.tools.registry import ToolContext, ToolEffect
+from khai.harness.tools.registry import ToolContext
 
 _LOGGER = logging.getLogger(__name__)
 HANDOFFS_EXHAUSTED = "handoffs_exhausted"  # a turn's sub-agent runs are used up (``SubAgentHandler``)
@@ -99,13 +100,6 @@ class TaskAgent:
     def definition(self) -> AgentDefinition:
         return self._definition
 
-    def read_only(self, tool: str) -> bool:
-        """Whether the agent's tool named ``tool`` changes nothing (its binding is ``READ_ONLY``)."""
-        bindings = self._builder.dispatcher.registry.select(self._definition.allowed_tools)
-        return any(
-            binding.ref.name == tool and binding.effect is ToolEffect.READ_ONLY for binding in bindings
-        )
-
     async def run(
         self,
         task: PlanTask,
@@ -132,6 +126,25 @@ class TaskAgent:
                 created_plan_id=run.created_plan_id,
             )
             return run
+
+    async def reconcile(
+        self, calls: Sequence[ToolCall], context: ToolContext
+    ) -> tuple[ToolResult, ...] | None:
+        """The outcomes of ``calls``, the tool calls an earlier run of this agent left pending when it
+        stopped, each from the dispatcher's ``reconcile`` with this agent's tools; None when any of
+        them cannot be known (the run then still needs reconciliation)."""
+        dispatch = DispatchContext(
+            allowed_tools=self._definition.allowed_tools,
+            tool_timeout_seconds=self._definition.limits.tool_timeout_seconds,
+            tool_context=context,
+        )
+        results = []
+        for call in calls:
+            result = await self._builder.dispatcher.reconcile(call, dispatch)
+            if result is None:
+                return None
+            results.append(result)
+        return tuple(results)
 
     async def _run(
         self,

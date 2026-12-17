@@ -19,6 +19,7 @@ from khai.harness.cv.runner.operations import (
     Job,
     OperationClient,
     OperationScope,
+    RevisionOperations,
     Submission,
     job_id,
     loggable,
@@ -96,6 +97,22 @@ class JobRequestTests(unittest.TestCase):
                 request = self.request(3, stage)
                 self.assertEqual(request["project_id"], container)
                 self.assertTrue(job_id(request).startswith(f"plan_ops.{container}."))
+
+    def test_only_a_final_benchmark_job_carries_the_sealed_grant(self):
+        for stage in Stage:
+            with self.subTest(stage=stage.value):
+                payload = self.request(3, stage)["payload"]
+                granted = True if stage is Stage.FINAL_BENCHMARK else None
+                self.assertEqual(payload.get("sealed_grant"), granted)
+
+    def test_a_revisions_operations_scope_their_jobs_with_their_stage(self):
+        providers = WorkspaceProviders(Path(self.directory.name), defaults=local_defaults())
+        client = OperationClient(None, providers, local_defaults())
+        for stage in (Stage.RUN, Stage.FINAL_BENCHMARK):
+            with self.subTest(stage=stage.value):
+                operations = RevisionOperations(client, "plan_ops", 3, stage)
+                step = operations.step("run_ops", "final_benchmark", 0, None)
+                self.assertEqual(step.submission.scope.stage, stage)
 
     def test_a_different_revision_is_a_different_job(self):
         self.assertNotEqual(job_id(self.request(3, Stage.RUN)), job_id(self.request(4, Stage.RUN)))
@@ -200,6 +217,15 @@ class KilledJobTests(unittest.TestCase):
         error = OperationClient.__new__(OperationClient)._failed(request, status)
         self.assertEqual((error.info.code, error.info.retryable), (code, False))
         self.assertIn("resumes by itself", error.info.details["remediation"])
+
+    def test_a_job_its_worker_stopped_on_the_gpu_allowance_stops_the_run_on_its_budget(self):
+        """QAA-165: cancelled by its worker's budget stop, the step cancels the run with the budget's stop
+        cause, not as a cancel request; any other cancelled Job stays a cancel request."""
+        request = {"plan_id": "plan-a", "project_id": "r1.run", "idempotency_key": "a" * 64}
+        client = OperationClient.__new__(OperationClient)
+        budget = JobStatus(JobState.CANCELLED, "budget_exhausted: stopped", 0.0, "budget_exhausted")
+        self.assertEqual(client._cancelled(request, budget).code, "budget_exhausted")
+        self.assertEqual(client._cancelled(request, JobStatus(JobState.CANCELLED)).code, "cancel_requested")
 
 
 if __name__ == "__main__":

@@ -110,6 +110,16 @@ For a failure, a short report for Intake, in plain words, in this order:
   needs to change and that it should be reported to the KHAI team; or that the evidence does not
   show what to do.
 
+A plan that ended because it used its GPU-hour budget or its maximum runtime (`exhausted` with a
+budget reason) did not fail: say how much it used of what, and that to continue it needs more budget:
+the user can approve a budget increase (more GPU hours, or a longer maximum runtime), which KHAI
+runs as a new plan from this one only after the user approves it; nothing continues on its own.
+
+When the question compares a baseline with an optimized or candidate result (such as a Model Gear student
+against its teacher), give for each metric both values, the change (optimized minus baseline) and the percent
+change, and say in words whether it is an improvement or a regression by the metric's direction (accuracy:
+higher is better; latency and memory: lower is better, so a latency that drops is an improvement).
+
 When there is no failure to explain (no refused call, no failed plan), say so and summarize what
 the evidence shows instead.
 

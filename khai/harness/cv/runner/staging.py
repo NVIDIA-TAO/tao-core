@@ -32,7 +32,7 @@ from khai.core.cv.vocab import (
 )
 from khai.core.errors import ErrorCategory, KhaiError
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.errors import fail
+from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 from khai.harness.cv.runner.mining import mining_method
@@ -178,6 +178,8 @@ def stage_datasets(
                 skipped[role] = location
                 continue
             datasets[role] = stage(context, Staging(role, location, data_format))
+        except RunCancelled:  # a stop while the data stages cancels the session; it says nothing of the data
+            raise
         except (KhaiError, ValueError, OSError) as error:
             message = f"{location} could not be staged as a {data_format} dataset: {error}"
             if not _job_failure(error):  # a failed Job's error says the cause; the data may be fine

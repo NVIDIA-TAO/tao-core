@@ -75,6 +75,8 @@ def _signals(finished: Mapping[str, StepOutput]) -> dict[str, Any]:
         signals["baseline_metrics"] = dict(finished["baseline"].result.get("metrics", {}))
     if "mine" in finished and "count" in finished["mine"].result:
         signals["mined_samples"] = finished["mine"].result["count"]
+    if "data_gear" in finished and finished["data_gear"].result.get("baseline_metrics"):
+        signals["baseline_metrics"] = dict(finished["data_gear"].result["baseline_metrics"])
     if "data_gear" in finished and "rounds" in finished["data_gear"].result:
         signals["rounds"] = finished["data_gear"].result["rounds"]
     if "data_gear" in finished and finished["data_gear"].result.get("skipped_datasets"):

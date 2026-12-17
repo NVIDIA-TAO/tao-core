@@ -19,8 +19,15 @@ from khai.core.cv.kpi import Direction
 
 
 class Gear(str, Enum):
+    """A plan's stages: the Data Gear and the Model Gear, which the plan supervisor judges, and the one
+    sealed benchmark scoring of the final checkpoint (``benchmark``), which nobody judges or decides on."""
+
     DATA = "data"
     MODEL = "model"
+    BENCHMARK = "benchmark"
+
+
+JUDGED_GEARS = (Gear.DATA, Gear.MODEL)  # the stages a plan supervisor judges and decides after
 
 
 ACCURACY = "kpi"

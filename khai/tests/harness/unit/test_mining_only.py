@@ -132,17 +132,14 @@ def test_a_mining_only_plan_may_only_finish_and_ends_completed(tmp_path):
     plan_id = harness.create(mining_only())
     status = harness.reconcile_until_decision(plan_id)
 
-    with pytest.raises(ValidationError) as refused:
-        harness.service.finish(
-            "finish-1", plan_id, {"kind": "exhausted", "judgment": judgment(status), "reason": "done"}
-        )
-    assert list(refused.value.detail["ends_as"]) == ["completed"]
+    assert status["workflow"]["ends_as"] == ["completed"]
 
+    # it ends only completed: an exhausted finish ends it completed (QAA-226), never waits refused
     finished = harness.service.finish(
-        "finish-2", plan_id, {"kind": "completed", "judgment": judgment(status), "reason": "mined"}
+        "finish-1", plan_id, {"kind": "exhausted", "judgment": judgment(status), "reason": "mined"}
     )
 
-    assert finished["status"] == "completed"
+    assert finished["status"] == "completed" and finished["kind_asked"] == "exhausted"
     assert finished["delivery"]["model"] is None  # mining trains nothing: no model is delivered
 
 

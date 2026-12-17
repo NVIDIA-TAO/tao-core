@@ -54,7 +54,8 @@ def catalog_models() -> list[str]:
 @pytest.fixture
 def config(tmp_path, monkeypatch):
     # The requests' datasets sit in the site's data store, as a real site's do.
-    data = {role: str(tmp_path / "data" / role) for role in harness_support.TASK["data"]}
+    roles = harness_support.TASK["data"]
+    data = {role: harness_support.dataset_folder(tmp_path / "data", role) for role in roles}
     monkeypatch.setitem(harness_support.TASK, "data", data)
     write_site(tmp_path / "site.json")
     (tmp_path / "scenario.json").write_text(json.dumps(SCENARIO))
@@ -268,6 +269,26 @@ def test_the_plan_supervisor_reports_the_kpis_change_and_the_outcome_that_finish
     assert "Take the numbers from\n  the `finish` result's `delivery.outcome`" in report
 
 
+def test_the_plan_supervisor_starts_the_model_gear_and_tries_the_next_teacher_after_a_teacher_file_failure(
+    config,
+):
+    """QAB-136, QAA-065: a teacher that meets the accuracy KPI but misses a latency or memory target goes
+    through the Model Gear (`model_gear`, which only the plan supervisor has). QAA-136/146: a gear stage
+    or segment that failed on the teacher's model files ends that teacher, not the plan."""
+    registry = ToolRegistry(khai_cv_bindings(_settings(config)))
+    selected = registry.select(khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE))
+    supervisor = {binding.ref.name: binding for binding in selected}
+    assert "idempotency_key" in supervisor["model_gear"].definition.input_schema["required"]
+    for role in (CV_AGENT_ROLE, FEEDBACK_ROLE, INTAKE_ROLE):
+        assert "model_gear" not in [ref.name for ref in khai_cv_tool_refs(role)]
+    instructions = agent_instructions(PLAN_SUPERVISOR)
+    deft_loop = load_skills().skills["deft-loop"].instructions
+    for text in (instructions, deft_loop):
+        assert "`model_gear_due`" in text and "`model_gear`" in text
+    assert "A gear stage failed on the teacher's model files" in instructions
+    assert "`attempt <n> data gear failed`" in instructions
+
+
 def test_a_role_without_instructions_gets_only_the_tool_rules():
     assert "# Agent:" not in khai_cv_instructions(INTAKE_ROLE)
 
@@ -282,6 +303,102 @@ def test_intake_lists_every_model_of_the_site_with_the_catalog_tool(config):
     rules = khai_cv_instructions(INTAKE_ROLE)
     assert "`catalog` lists every CV teacher available for training" in rules
     assert "answer from its result only" in rules
+
+
+def test_a_catalog_of_an_unknown_task_profile_is_refused_naming_the_profiles(config):
+    """QAB-070: a task profile the site does not have (an agent's guess such as `image_retrieval`) is
+    refused with `unknown_task` and the site's profiles, never answered with an empty model list; a
+    known profile lists its models."""
+    settings = _settings(config)
+    guessed = _dispatch(
+        settings, INTAKE_ROLE, _call("catalog", {"task_profile": "image_retrieval"}), ToolContext(owner="s1")
+    )
+    known = _call("catalog", {"task_profile": "embedding.retrieval.v1"})
+    listed = _dispatch(settings, INTAKE_ROLE, known, ToolContext(owner="s1"))
+
+    assert not guessed.ok
+    error = guessed.failure.details["error"]
+    assert error["code"] == "unknown_task"
+    assert "embedding.retrieval.v1" in error["message"]
+    assert {"id": "embedding.retrieval.v1", "category": "embedding"} in error["details"]["task_profiles"]
+    assert listed.ok and "siglip2-pas" in [model["id"] for model in listed.output["result"]["models"]]
+
+
+def test_intake_asks_for_every_missing_value_in_one_message_from_the_catalog(config):
+    """QAA-073/074: Intake reads the values no default gives from its `catalog` tool and asks for
+    everything missing at once, never what the user gave, and never asks for a benchmark (the
+    proposal's `no_benchmark` warning covers it, QAA-045)."""
+    listed = _dispatch(_settings(config), INTAKE_ROLE, _call("catalog", {}), ToolContext(owner="s1"))
+
+    assert "required_without_default" in listed.output["result"]["planning"]
+    assert "`planning.required_without_default`" in khai_cv_instructions(INTAKE_ROLE)
+    text = " ".join(agent_instructions(INTAKE).split())
+    assert "Ask for everything that is missing or unclear in one short message" in text
+    assert "Never ask again for what the user already gave." in text
+    assert "never ask for it, the proposal warns when there is none" in text
+    assert "ask for it once" not in text
+    cv_agent = " ".join(agent_instructions(CV_AGENT).split())
+    assert "Report every issue left, of every kind below, in one `Needs from the user:` list" in cv_agent
+
+
+def test_intake_says_a_value_the_model_does_not_have_is_not_supported():
+    """QAB-043 (US-061): a preset (metric, model) the user chose that the model does not have is
+    refused by `task_draft`; Intake tells the user that value is not supported and lists the
+    supported ones."""
+    text = " ".join(agent_instructions(INTAKE).split())
+
+    assert "say that the value, by its name, is not supported" in text
+    assert "list the supported ones so the user can choose" in text
+
+
+def test_intake_recommends_a_metric_and_asks_for_latency_with_the_deployment():
+    """QAA-077 (US-022 AC3): a missing metric is asked with a recommendation from the catalog and a
+    reason, and accepting it chooses it. QAA-075 (US-022 AC2): a missing deployment is asked with the
+    latency limit in the same message."""
+    text = " ".join(agent_instructions(INTAKE).split())
+
+    assert "recommend a metric with the question: the `metrics` of the model the user named" in text
+    assert "A reply that accepts the recommendation" in text
+    assert "a target alone needs no question" in text
+    assert "ask in the same message whether the model has a latency limit (or none)" in text
+
+
+def test_feedback_offers_a_budget_increase_for_a_plan_that_used_its_budget():
+    """QAA-102 (US-026 AC6): asked what a plan that used its budget needs to continue, Feedback says it
+    needs more budget, which the user approves before anything runs."""
+    text = " ".join(agent_instructions(FEEDBACK).split())
+
+    assert "to continue it needs more budget: the user can approve a budget increase" in text
+    assert "only after the user approves it; nothing continues on its own" in text
+
+
+def test_intake_says_a_maximum_cost_is_not_supported():
+    """QAA-067 (US-018 AC1): KHAI has no pricing; a maximum cost the user asks for is declined in the
+    reply, never stored or shown as a plan value."""
+    text = " ".join(agent_instructions(INTAKE).split())
+
+    assert "a maximum cost is not supported: KHAI cannot enforce a spending cap" in text
+    assert "Never write a cost into the request or show one as a plan value." in text
+    # it says so in the reply that shows the proposal, before it (QAA-067 reads that first reply)
+    assert "such as a maximum cost, say so first, in this reply, before the proposal" in text
+
+
+def test_a_comparison_says_which_changes_improve_and_which_regress():
+    """QAA-178 (US-067 AC2): a baseline-vs-optimized comparison marks each change as an improvement or a
+    regression by the metric's direction, so a latency drop (a negative delta) reads as an improvement."""
+    for agent in (INTAKE, FEEDBACK):
+        text = " ".join(agent_instructions(agent).split())
+        assert "whether it is an improvement or a regression by the metric's direction" in text
+        assert "so a latency that drops is an improvement" in text
+
+
+def test_the_plan_supervisor_ends_a_workflow_without_exhausted_as_completed():
+    """QAA-226: the supervisor finishes a workflow that judges nothing `completed` and never repeats a
+    refused call (`action_not_allowed`)."""
+    text = " ".join(agent_instructions(PLAN_SUPERVISOR).split())
+    rule = "(a gap analysis, an evaluation, mining or training on its own) ends `completed`"
+    assert rule in text
+    assert "| `action_not_allowed` |" in text and "never repeat a refused call" in text
 
 
 def test_a_tool_runs_its_action_in_process_and_records_the_created_plan(config):
@@ -317,6 +434,26 @@ def test_the_cv_agent_can_draft_a_target_without_a_metric_and_sees_it_filled(con
     assert drafted.ok, drafted.failure
     applied = drafted.output["result"]["defaults_applied"]
     assert any(line.startswith("kpi.objectives[0].metric = ") for line in applied), applied
+
+
+def test_the_cv_agent_sees_every_missing_user_input_in_one_draft_refusal(config):
+    """QAA-073: the ``task_draft`` refusal names the missing deployment target and KPI target together,
+    with the inputs no default gives (``required_without_default``), so one question covers them."""
+    partial = task(kpi={"objectives": [{"metric": "miou"}]})
+    partial.pop("deployment")
+
+    drafted = _dispatch(
+        _settings(config), CV_AGENT_ROLE, _call("task_draft", {"task": partial}), ToolContext(owner="s1")
+    )
+
+    error = drafted.failure.details["error"]
+    assert error["code"] == "invalid_task"
+    assert list(error["details"]["issues"]) == [
+        "deployment: the plan needs a deployment target (device and runtime)",
+        "kpi/objectives: at least one objective needs a target",
+    ]
+    required = list(error["details"]["required_without_default"])
+    assert required == ["deployment.device", "deployment.runtime"]
 
 
 def test_an_approved_plan_keeps_the_turns_user_prompts_which_the_model_cannot_supply(config):
@@ -411,6 +548,27 @@ def test_a_proposal_with_a_short_maximum_runtime_is_shown_with_its_warning(confi
     # a 100-hour default warns of nothing; every proposal says whether it generates synthetic data
     assert set(plain.reply_notices) == {"proposal", "proposal_synthetic_data"}
     assert plain.reply_notices["proposal_synthetic_data"].startswith("No synthetic data generation is used")
+
+
+def test_a_proposal_keeps_and_shows_its_gpu_count_gpu_hours_and_maximum_runtime(config):
+    """The GPU count, GPU-hours and maximum runtime a user sets are kept in the stored proposal (its task
+    and draft) and shown in its summary, with GPU-hours counted as GPUs x hours."""
+    settings = _settings(config)
+    limited = task(gpu_count=2, budget={"gpu_hours": 24, "wall_clock_s": 21600})
+
+    call = _call("plan_propose", {"task": limited, "idempotency_key": "p1"})
+    proposed = _dispatch(settings, CV_AGENT_ROLE, call, ToolContext(owner="s1"))
+
+    assert proposed.ok, proposed.failure
+    with closing(LoopStore(config.parent / "state" / "loop.sqlite")) as store:
+        stored = store.proposal("s1")
+    assert (stored.task["gpu_count"], stored.task["budget"]) == (2, {"gpu_hours": 24, "wall_clock_s": 21600})
+    summary = stored.draft["summary"]
+    assert summary["budget"] == "24 GPU hours (GPUs x hours), a maximum runtime of 6 hours"
+    budget = summary["execution_constraints"]["budget"]
+    assert (budget["gpu_count"], budget["multiplied_by_gpu_count"]) == (2, True)
+    assert summary["execution_constraints"]["runtime"]["limit_seconds"] == 21600
+    assert "24 GPU-hours (active-Job hours x GPUs; the plan uses 2 GPUs)" in summary["execution_disclosure"]
 
 
 def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(config):
@@ -1110,6 +1268,27 @@ def test_a_vlm_model_the_user_chooses_is_checked_before_the_plan_is_proposed(con
     assert waiting["summary"]["methods"]["gap_analysis"]["vlm"]["model"] == "user-vlm"
 
 
+def test_a_draft_names_a_refused_vlm_with_the_other_issues_in_one_refusal(config):
+    """A VLM model the endpoint does not serve is named with the task's other issues (the missing KPI
+    target and deployment target), not after they are fixed."""
+
+    def check(model, base_url):
+        raise CapabilityError("vlm_model_not_found", f"{base_url} serves no model {model!r}")
+
+    astra = {**task()["methods"], "gap_analysis": {"name": "astra_attribute", "params": {"model": "nope"}}}
+    partial = task(methods=astra, kpi={"objectives": [{"metric": "miou"}]})
+    partial.pop("deployment")
+    with pytest.raises(ValidationError) as refused:
+        run_action(config, "s1", "task-draft", {"task": partial}, llm_endpoint=ENDPOINT, vlm_check=check)
+
+    assert refused.value.code == "invalid_task"
+    assert list(refused.value.detail["issues"]) == [
+        "deployment: the plan needs a deployment target (device and runtime)",
+        "kpi/objectives: at least one objective needs a target",
+        f"methods/gap_analysis/params/model: {LLM_URL} serves no model 'nope'",
+    ]
+
+
 def test_the_tools_pass_the_gateways_vlm_check_to_the_actions(config, monkeypatch):
     from khai.harness.agents import khai_cv_tool
 
@@ -1160,3 +1339,42 @@ def test_actions_pass_the_gateways_endpoints_and_keys_into_the_session(config, m
     endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT, "credentials": credentials}
     assert run_action(config, "owner", "status", {}, **endpoints)["plans"] == []
     assert seen == [endpoints]
+
+
+def test_every_agent_tool_that_may_change_something_takes_an_idempotency_key(config):
+    """A call a stopped plan-supervisor run left pending can then always be reconciled: a read-only
+    tool changed nothing, and any other is repeated with its own key (``ToolDispatcher.reconcile``)."""
+    registry = ToolRegistry(khai_cv_bindings(_settings(config)))
+    for role in (CV_AGENT_ROLE, PLAN_SUPERVISOR_ROLE, FEEDBACK_ROLE, INTAKE_ROLE):
+        for binding in registry.select(khai_cv_tool_refs(role)):
+            if binding.effect is not ToolEffect.READ_ONLY:
+                assert "idempotency_key" in binding.definition.input_schema["required"], binding.ref.name
+    supervisor = registry.select(khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE))
+    bindings = {binding.ref.name: binding for binding in supervisor}
+    for name in ("task_draft", "revision_validate", "model"):  # they check or show, storing nothing
+        assert bindings[name].effect is ToolEffect.READ_ONLY
+
+
+def test_a_stop_a_stopped_supervisor_run_left_pending_is_reconciled_without_a_second_effect(config):
+    """The plan supervisor's ``stop`` ran but its gateway stopped before the result was recorded: the
+    identical call returns the first response; a ``stop`` that never ran stops the plan once."""
+    settings = _settings(config)
+    dispatcher = ToolDispatcher(ToolRegistry(khai_cv_bindings(settings)))
+    dispatch = DispatchContext(
+        allowed_tools=khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE),
+        tool_timeout_seconds=30,
+        tool_context=ToolContext(owner="s1"),
+    )
+    plans = [
+        run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": key})["plan_id"]
+        for key in ("c1", "c2")
+    ]
+    ran = _call("stop", {"plan_id": plans[0], "reason": "wrong data", "idempotency_key": "stop-1"})
+    first = asyncio.run(dispatcher.invoke(ran, dispatch))
+    assert first.ok, first.failure
+    reconciled = asyncio.run(dispatcher.reconcile(ran, dispatch))
+    assert reconciled == first
+    unsent = _call("stop", {"plan_id": plans[1], "reason": "wrong data", "idempotency_key": "stop-2"})
+    assert asyncio.run(dispatcher.reconcile(unsent, dispatch)).ok
+    statuses = [run_action(config, "s1", "status", {"plan_id": plan})["status"] for plan in plans]
+    assert statuses == ["stopped", "stopped"]

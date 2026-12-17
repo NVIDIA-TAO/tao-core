@@ -45,6 +45,7 @@ from khai.core.cv.workflows.definitions import workflow_names
 from khai.core.errors import KhaiError, ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.planner.compose import INTENT_FIELD, INTENT_SCHEMA, compose, is_intent
+from khai.harness.cv.planner.feasibility import dataset_folder_readable
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.schema import read_json, require_schema
 
@@ -193,9 +194,11 @@ def _misshapen_workflow(workflow: Any) -> str | None:
 
 def _expand_data_root(task: dict[str, Any], root: Any, context: CvContext, applied: list[str]) -> None:
     """``<root>/<role>`` for each dataset role the task's workflow reads that ``data`` leaves out: required
-    roles are filled plainly; an optional role is filled ``if_present`` (its folder is used when the plan's
-    staging finds it, otherwise the role is left out). A role no step reads is not filled, so its folder
-    need not exist. An unknown workflow fills nothing; the planner reports it."""
+    roles are filled plainly; an optional role whose folder the gateway can read now
+    (``feasibility.dataset_folder_readable``) is filled plainly too, so a task that gives that folder as its
+    role completes to the same ``data``; any other optional role is filled ``if_present`` (its folder is
+    used when the plan's staging finds it, otherwise the role is left out). A role no step reads is not
+    filled, so its folder need not exist. An unknown workflow fills nothing; the planner reports it."""
     if not isinstance(root, str):
         return
     try:
@@ -209,10 +212,16 @@ def _expand_data_root(task: dict[str, Any], root: Any, context: CvContext, appli
         if role not in data:
             data[role] = f"{root.rstrip('/')}/{role}"
             _note(applied, f"data.{role}", data[role], "from the data root")
-    for role in set(workflow.dataset_roles) & set(workflow.optional_roles):
-        if role not in data:
-            data[role] = {"uri": f"{root.rstrip('/')}/{role}", "if_present": True}
-            _note(applied, f"data.{role}", data[role]["uri"], "from the data root, used if present")
+    for role in sorted(set(workflow.dataset_roles) & set(workflow.optional_roles)):
+        if role in data:
+            continue
+        location = f"{root.rstrip('/')}/{role}"
+        if dataset_folder_readable(role, location):
+            data[role] = location
+            _note(applied, f"data.{role}", location, "from the data root, found there")
+        else:
+            data[role] = {"uri": location, "if_present": True}
+            _note(applied, f"data.{role}", location, "from the data root, used if present")
 
 
 def _infer_task(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:

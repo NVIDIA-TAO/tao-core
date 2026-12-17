@@ -416,18 +416,25 @@ def test_a_running_record_names_no_model_and_suggests_nothing():
 
 
 @pytest.mark.parametrize(
-    ("status", "met", "used", "case"),
+    ("status", "met", "used", "seconds_left", "case"),
     [
-        ("candidate_found", True, 1.0, "target_met"),
-        ("stopped", False, 1.0, "user_stop"),
-        ("failed", False, 0.0, "worker_failed"),
-        ("exhausted", False, 2.0, "budget"),
-        ("exhausted", False, 1.0, "teachers_tried"),
-        ("running", False, 1.0, "running"),
+        ("candidate_found", True, 1.0, None, "target_met"),
+        ("stopped", False, 1.0, None, "user_stop"),
+        ("failed", False, 0.0, None, "worker_failed"),
+        ("exhausted", False, 2.0, 0, "budget"),
+        ("exhausted", False, 1.0, 0, "wall_time"),
+        ("exhausted", False, 1.0, 60, "teachers_tried"),
+        ("exhausted", False, 1.0, None, "teachers_tried"),
+        ("running", False, 1.0, None, "running"),
     ],
 )
-def test_the_stop_case_comes_from_the_plan_status_and_the_budget(status, met, used, case):
-    assert run_record.stop_case(status, met, {"gpu_hours": 2, "gpu_hours_used": used}) == case
+def test_the_stop_case_comes_from_the_plan_status_and_the_budget(status, met, used, seconds_left, case):
+    """An ``exhausted`` plan ran out of GPU hours, else of its maximum runtime (none left), else of
+    teachers (QAA-165: a wall-time stop is not a user's stop or a teacher cap)."""
+    budget = {"gpu_hours": 2, "gpu_hours_used": used}
+    if seconds_left is not None:
+        budget["seconds_left"] = seconds_left
+    assert run_record.stop_case(status, met, budget) == case
 
 
 def test_failure_shares_use_the_analyzers_population_even_without_retrieval_metrics():
@@ -516,6 +523,28 @@ def test_a_rounds_gpu_hours_are_the_hours_its_gpu_jobs_ran_as_the_budget_counts_
     assert record["iterations"]["r1"]["gpu_hours"] == 0.5
 
 
+def test_a_rounds_gpu_hours_count_the_gpus_its_plans_budget_counts_and_the_record_shows_the_limits():
+    # A plan on 2 GPUs whose GPU-hours count them: 0.5 h of Jobs are 1 GPU-hour; the record shows the
+    # GPUs the budget counts and the maximum runtime beside the GPU-hours.
+    counted = _round(1, [], 0.6, 0.62, execution_seconds=1800.0, gpus=2)
+    counted["cost"]["gpus"] = 2
+    plan = _plan([counted], used=1.2)
+    plan["budget"].update(gpu_count=2, gpu_count_basis="gpu_count", wall_clock_s=21600)
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    assert record["cost"]["gpu_hours_by_round"] == {"r1": 1.0}
+    assert record["constraints"]["budget"] == {
+        "unit": "GPU-hours",
+        "limit": 2,
+        "spent": 1.2,
+        "left": 0.8,
+        "gpu_count": 2,
+        "gpu_count_basis": "gpu_count",
+        "wall_clock_s": 21600,
+    }
+
+
 def test_a_round_recorded_before_its_jobs_run_time_was_kept_has_no_gpu_hours():
     # Its cost is only GPU-seconds (wall time x 8 GPUs: 4 h), which is not the budget's unit.
     earlier = _round(1, [], 0.6, 0.62, execution_seconds=1800.0, gpus=8)
@@ -539,8 +568,20 @@ def test_a_workflow_that_trains_nothing_reports_the_start_checkpoints_score_as_s
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.78, 0.78, run_record.START)
     assert record["final"]["checkpoints"]["selection_rule"] == run_record.NOTHING_TRAINED_RULE
-    assert record["header"]["main_caveat"] == run_record.TEST_NOT_SCORED  # no training run to repeat
+    assert record["header"]["main_caveat"] == run_record.TEST_NOT_RECORDED  # no training run to repeat
     assert not any("run-to-run" in item for item in record["not_checked"])
+
+
+def test_a_final_record_without_a_benchmark_score_says_not_scored_under_its_earlier_name_too():
+    """QAA-184 reads ``TEST_NOT_SCORED``, the name ``header.test_set`` had before the benchmark was
+    scored: it is still there, with the words a record without a benchmark score shows."""
+    rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
+    record = run_record.build(_plan(rounds), run_record.FINAL)
+
+    assert record["header"]["test_set"] == run_record.TEST_NOT_SCORED == run_record.TEST_NOT_RECORDED
+    lines = run_record.render(record).splitlines()
+    test_line = [line for line in lines if line.startswith("- **Test set:**")]
+    assert len(test_line) == 1 and "not scored" in test_line[0]
 
 
 def test_a_model_line_names_only_what_the_plan_has():
@@ -649,7 +690,7 @@ def test_a_mining_only_round_trains_nothing_so_the_start_checkpoint_is_what_was_
     assert record["header"]["headline"]["end_is"] == run_record.START
     assert record["final"]["checkpoints"]["selection_rule"] == run_record.NOTHING_TRAINED_RULE
     assert record["iterations"]["r1"]["how"] == "searched the data pool"  # not "trained on ..."
-    assert record["header"]["main_caveat"] == run_record.TEST_NOT_SCORED  # no training run to repeat
+    assert record["header"]["main_caveat"] == run_record.TEST_NOT_RECORDED  # no training run to repeat
     assert not any("run-to-run" in item for item in record["not_checked"])
 
 
@@ -869,7 +910,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.8"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.10"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
@@ -910,3 +951,87 @@ def test_a_skipped_if_present_benchmark_reads_as_not_given():
     # A benchmark that was not skipped stays given even when if_present was set.
     kept = run_record.data_of(data, set())
     assert "benchmark" in kept
+
+
+# --- the test set: the sealed benchmark, scored once after the final checkpoint was chosen
+
+SCORED = {
+    "status": "scored",
+    "metric": "retrieval_map",
+    "winner": 0.66,
+    "baseline": 0.60,
+    "of": 500,
+    "checkpoint": {"attempt": 1, "stage": "data"},
+    "gpu_hours": 0.05,
+}
+
+
+def test_a_scored_benchmark_is_the_records_test_set_apart_from_the_tuning_kpi():
+    record = run_record.build({**_plan([_round(1, [], 0.60, 0.62)]), "test": SCORED}, run_record.FINAL)
+
+    assert record["final"]["test"] == {
+        "status": "scored",
+        "data_role": run_record.TEST,
+        "dataset": "benchmark",
+        "metric": "retrieval_map",
+        "winner": 0.66,
+        "baseline": 0.60,
+        "change": pytest.approx(0.06),
+        "of": 500,
+        "checkpoint": {"attempt": 1, "stage": "data"},
+        "gpu_hours": 0.05,
+    }
+    header = record["header"]
+    assert header["headline"]["end"] == 0.62 and header["headline"]["data_role"] == run_record.TUNING
+    assert header["test_set"] == (
+        "retrieval_map 0.660 on the held-out benchmark, 500 queries, independent of tuning (scored once,"
+        " after the final checkpoint was chosen); baseline 0.600, change +0.060"
+    )
+    assert "test set" not in header["main_caveat"] and "benchmark" not in header["main_caveat"]
+    assert not any(item.startswith("the test set") for item in record["not_checked"])
+    lines = run_record.render(record).splitlines()
+    assert f"- **Test set:** {header['test_set']}" in lines
+    assert "- **retrieval_map on the tuning set:** 0.600 → 0.620" in "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    ("test", "state", "test_set"),
+    [
+        (
+            {"status": "failed", "reason": "CUDA out of memory"},
+            run_record.FINAL,
+            "failed: CUDA out of memory",
+        ),
+        (
+            {"status": "not_scored", "reason": "the plan delivered no checkpoint"},
+            run_record.FINAL,
+            "not scored (the plan delivered no checkpoint)",
+        ),
+        ({"status": "scoring"}, run_record.RUNNING, run_record.TEST_SCORING),
+        (None, run_record.RUNNING, run_record.TEST_PENDING),
+        (None, run_record.FINAL, run_record.TEST_NOT_RECORDED),
+    ],
+)
+def test_a_benchmark_not_scored_says_why_and_has_no_score(test, state, test_set):
+    status = "running" if state == run_record.RUNNING else "exhausted"
+    plan = {**_plan([_round(1, [], 0.60, 0.62)], status=status, card=state == run_record.FINAL), "test": test}
+
+    record = run_record.build(plan, state)
+
+    assert record["header"]["test_set"] == test_set
+    assert "the test set: " + test_set in record["not_checked"]
+    final = record["final"]
+    if (test or {}).get("status") == "failed":
+        failed = {"status": "failed", "data_role": run_record.TEST, "reason": "CUDA out of memory"}
+        assert final["test"] == failed
+    elif final is not None:
+        assert final["test"] is None
+
+
+def test_a_score_recorded_for_a_plan_given_no_benchmark_is_not_shown():
+    plan = {**_plan([_round(1, [], 0.6, 0.62)]), "test": SCORED}
+    plan["data"] = {role: location for role, location in DATA.items() if role != "benchmark"}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    assert (record["header"]["test_set"], record["final"]["test"]) == (run_record.TEST_NOT_GIVEN, None)

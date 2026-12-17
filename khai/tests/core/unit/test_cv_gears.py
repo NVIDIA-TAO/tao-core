@@ -65,9 +65,11 @@ def test_a_session_never_reads_the_sealed_benchmark(model, value, datasets):
         model.parse({**value, "datasets": datasets})
 
 
-def test_only_a_succeeded_session_has_a_result_and_a_request_takes_no_other_values():
+def test_only_a_succeeded_or_cancelled_session_has_a_result_and_a_request_takes_no_other_values():
     with pytest.raises(ValueError, match="status"):
         DataGearResult.parse({"status": "failed", "metrics": {}, "checkpoint": "c"})
+    cancelled = DataGearResult.parse({"status": "cancelled", "metrics": {"miou": 0.5}, "checkpoint": "c"})
+    assert cancelled.status == "cancelled"
     with pytest.raises(ValueError, match="mining_budget"):
         DataGearRequest.parse({**DATA_GEAR, "data_gear": {"mining_budget": 200}})
     with pytest.raises(ValueError, match="schema_version"):

@@ -57,7 +57,12 @@ def test_a_draft_without_a_gpu_type_gets_the_first_registered_workers_gpu():
         f"gpu_type: {A100} (worker w1's: the first worker registered with the gateway that lists its GPUs)"
         in draft["defaults_applied"]
     )
-    assert draft["summary"]["gpu"] == {"type": A100, "workers": ["w1"]}
+    assert draft["summary"]["gpu"] == {
+        "type": A100,
+        "workers": ["w1"],
+        "count": 1,
+        "count_basis": "every_gpu_of_worker",
+    }
 
 
 def test_a_gpu_type_a_registered_worker_has_is_kept_in_the_users_words():
@@ -66,7 +71,12 @@ def test_a_gpu_type_a_registered_worker_has_is_kept_in_the_users_words():
 
     assert draft["task"]["gpu_type"] == "gb10"
     assert not [line for line in draft["defaults_applied"] if line.startswith("gpu_type")]
-    assert draft["summary"]["gpu"] == {"type": "gb10", "workers": ["w2", "w3"]}
+    assert draft["summary"]["gpu"] == {
+        "type": "gb10",
+        "workers": ["w2", "w3"],
+        "count": 1,
+        "count_basis": "every_gpu_of_worker",
+    }
 
 
 def test_a_gpu_type_no_registered_worker_has_is_refused_with_the_gpus_registered():

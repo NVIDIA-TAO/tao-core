@@ -4,16 +4,24 @@
 """The site's stores (``cv/stores.py``) and the container path rewrite of a Job request."""
 
 import json
+import os
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
 import pytest
+from harness_support import dataset_folder
 
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.loop.session import load_site
-from khai.harness.cv.planner.feasibility import _same_filesystem, dataset_location_issues
+from khai.harness.cv.planner.feasibility import (
+    _same_filesystem,
+    dataset_folder_issues,
+    dataset_issues,
+    dataset_location_issues,
+)
+from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.stores import ContainerPaths, Stores
 
 ROOTS = load_cv_defaults()["packs"]["container"]["roots"]
@@ -132,6 +140,67 @@ def test_no_command_copies_a_folder_that_holds_the_store_or_a_relative_path(tmp_
     issues = dataset_location_issues(context, {"proxy": str(tmp_path / "work"), "benchmark": "relative/x"})
     assert [issue["code"] for issue in issues] == ["dataset_outside_stores"] * 2
     assert not any("commands" in issue for issue in issues)
+
+
+def test_no_command_brings_into_the_store_a_dataset_folder_that_is_not_there(tmp_path):
+    """A folder that is not there is reported as such, whether or not the site has stores: no copy or move
+    command is suggested for it, and the folders that are there still get theirs."""
+    store, home = tmp_path / "store", tmp_path / "home"
+    store.mkdir()
+    data = {"proxy": dataset_folder(home / "pas", "proxy"), "mining_pool": str(home / "pas" / "missingpool")}
+    workflow = resolve_workflow("deft_mining")
+
+    issues = dataset_issues(CvContext(bindings={}, stores=Stores(store, tmp_path / "m")), data, workflow)
+
+    assert codes_and_paths(issues) == [
+        ("dataset_not_found", ["data", "mining_pool"]),
+        ("dataset_outside_stores", ["data", "proxy"]),
+    ]
+    assert issues[0]["message"] == (
+        f"The mining_pool dataset folder {home / 'pas' / 'missingpool'} does not exist on the gateway's"
+        " machine. Give the folder that holds the mining_pool annotations.jsonl and images/"
+    )
+    assert "commands" not in issues[0]
+    assert issues[1]["commands"][0].startswith(f"cp -al {home / 'pas' / 'proxy'} ")
+    without_stores = dataset_issues(CvContext(bindings={}), data, workflow)
+    assert codes_and_paths(without_stores) == [("dataset_not_found", ["data", "mining_pool"])]
+
+
+def test_the_dataset_folder_check_reads_only_the_folders_a_plan_stages(tmp_path):
+    """Checked: each role the workflow stages, a ``file://`` URI and a mining pool's sources. Left out: an
+    ``if_present`` role, a role the workflow does not read, and a location the gateway cannot look at."""
+    missing = tmp_path / "missing"
+    data = {
+        "proxy": f"file://{missing}",
+        "mining_pool": {"real": {"uri": str(missing)}},
+        "benchmark": {"uri": str(missing), "if_present": True},
+        "calibration": str(missing),
+    }
+    workflow = resolve_workflow("deft_mining")
+
+    assert codes_and_paths(dataset_folder_issues(data, workflow)) == [
+        ("dataset_not_found", ["data", "proxy"]),
+        ("dataset_not_found", ["data", "mining_pool", "real", "uri"]),
+    ]
+    assert dataset_folder_issues({"proxy": "s3://data/proxy", "mining_pool": "relative/pool"}, workflow) == []
+    file = tmp_path / "file"
+    file.write_text("")
+    (issue,) = dataset_folder_issues({"proxy": str(file)})
+    assert issue["message"].startswith(f"The proxy dataset folder {file} is not a folder.")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_dataset_folder_the_gateway_cannot_read_is_reported_and_its_contents_left_to_staging(tmp_path):
+    proxy, pool = tmp_path / "proxy", tmp_path / "pool"
+    proxy.mkdir()
+    pool.mkdir()  # empty: what it holds is staging's check
+    proxy.chmod(0)
+    try:
+        issues = dataset_folder_issues({"proxy": str(proxy), "mining_pool": str(pool)})
+    finally:
+        proxy.chmod(0o755)
+    assert codes_and_paths(issues) == [("dataset_not_found", ["data", "proxy"])]
+    assert f"{proxy} is not readable by the gateway (check its permissions)" in issues[0]["message"]
 
 
 def test_the_same_filesystem_check_follows_the_nearest_existing_folder(tmp_path):

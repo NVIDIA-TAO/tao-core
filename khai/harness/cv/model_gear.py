@@ -60,6 +60,9 @@ SESSION_JOB_SCHEMA = {
         "decisions": _OBJECT,  # {answerer}
         "settings": _OBJECT,  # the compress settings the request has no field for (rounds, ...)
         "config": _OBJECT,  # the binding's configuration to override
+        # the plan's GPU-hour budget counts each GPU the session's containers get (GPUs x hours); left
+        # out for a plan approved before, whose budget counts Job wall time
+        "budget_counts_gpus": {"type": "boolean"},
     },
 }
 MODEL_GEAR_RESULT_SCHEMA = json_schema(ModelGearResult)
@@ -104,6 +107,7 @@ class ModelGearSession(Step):
             "output": f"{inputs.plan_id}/revision-{inputs.revision}/{Gear.MODEL_GEAR.value}",
             **({"gpu_type": inputs.gpu_type} if inputs.gpu_type else {}),
             **({"gpu_devices": list(inputs.gpu_devices)} if inputs.gpu_devices else {}),
+            **({"gpu_count": inputs.gpu_count} if inputs.gpu_count else {}),
         }
         return {
             "request": request,
@@ -112,6 +116,7 @@ class ModelGearSession(Step):
             "decisions": gears["decisions"],
             "settings": settings,
             "config": dict(gears["data_gear"].get("config", {})),
+            **({"budget_counts_gpus": True} if inputs.budget_counts_gpus else {}),
         }
 
 
@@ -224,6 +229,8 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "budget": request["budget"],
         "gpu_type": request.get("gpu_type"),
         "gpu_devices": request.get("gpu_devices"),
+        "gpu_count": request.get("gpu_count"),
+        "budget_counts_gpus": bool(envelope.get("budget_counts_gpus")),
     }
 
 

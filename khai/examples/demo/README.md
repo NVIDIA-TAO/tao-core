@@ -21,8 +21,9 @@ The TaskSpec in `task.json` is a CV request: its KPI is mIoU ≥ 0.9 with a late
 Nothing is trained: `scenario.json` scripts every result, including the Model Gear's student.
 Without the `model_gear` section in the scenario, the loop uses the Model Gear placeholder, which
 fails every request and hands the decision back to the agent. The datasets in `task.json` are
-paths in the demo's data store, relative to this folder (nothing reads them), and nothing is
-downloaded.
+paths in the demo's data store, relative to this folder: empty folders in the dataset layout
+(`annotations.jsonl` and `images/`), there only because a plan is refused over a dataset folder
+that is not there; nothing else reads them, and nothing is downloaded.
 
 SegFormer and OneFormer here are the harness test fixtures (`tests/harness/fixture_models`), not
 built-in models: khai's only built-in model is `siglip2-pas`. The scripted backend keys each

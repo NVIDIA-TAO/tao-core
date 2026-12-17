@@ -570,6 +570,7 @@ class ErrorCode(Name):
     CHECKSUM_MISMATCH = "checksum_mismatch"  # a downloaded model file differs from what its source listed
     DATASET = "dataset"
     DATASET_ABSOLUTE_LINK = "dataset_absolute_link"  # a dataset symlink by absolute path: broken once mounted
+    DATASET_NOT_FOUND = "dataset_not_found"  # a dataset folder that is not there or the gateway cannot read
     DATASET_OUTSIDE_STORES = "dataset_outside_stores"  # a dataset path outside the site's data store
     DEADLINE_PASSED = "deadline_passed"  # a Job stopped at a safe point: its deadline passed
     DISK_FULL = "disk_full"

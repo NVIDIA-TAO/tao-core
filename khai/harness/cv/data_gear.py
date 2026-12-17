@@ -42,14 +42,15 @@ from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import Disposition, ErrorCode, Gear, Module
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import (
+    BUDGET_GPUS,
     GearSessions,
     SessionCancel,
     SessionState,
     astra_endpoint,
     pin_vlm,
 )
-from khai.harness.cv.recipes import StageInputs, Step, StepOutput, sealed
-from khai.harness.cv.registries.workflows import MINED_SELECTION, Workflow, resolve_workflow
+from khai.harness.cv.recipes import StageInputs, Step, StepOutput, held_out, staged_role
+from khai.harness.cv.registries.workflows import MINED_SELECTION, resolve_workflow
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import DETERMINISTIC_V2, KNN, METHODS
@@ -94,6 +95,9 @@ SESSION_JOB_SCHEMA = {
         "decisions": _OBJECT,  # {answerer, no_gain_patience?}
         "settings": _OBJECT,  # the workflow settings the request has no field for (iterations, ...)
         "heldout": _OBJECT,  # the sealed roles by role: the mining step excludes their samples
+        # the plan's GPU-hour budget counts each GPU the session's containers get (GPUs x hours); left
+        # out for a plan approved before, whose budget counts Job wall time
+        "budget_counts_gpus": {"type": "boolean"},
     },
 }
 DATA_GEAR_RESULT_SCHEMA = json_schema(DataGearResult)
@@ -134,7 +138,7 @@ class DataGearSession(Step):
                 "checkpoint": model["checkpoint"].get("uri") or model["checkpoint"]["source"],
             },
             "datasets": {
-                role: data for role, data in gears["datasets"].items() if not _held_out(role, data)
+                role: data for role, data in gears["datasets"].items() if not held_out(role, data)
             },
             "kpi": gears["kpi"],
             **({"deployment": deployment} if deployment is not None else {}),
@@ -143,6 +147,7 @@ class DataGearSession(Step):
             "output": f"{inputs.plan_id}/revision-{inputs.revision}/{Gear.DATA_GEAR.value}",
             **({"gpu_type": inputs.gpu_type} if inputs.gpu_type else {}),
             **({"gpu_devices": list(inputs.gpu_devices)} if inputs.gpu_devices else {}),
+            **({"gpu_count": inputs.gpu_count} if inputs.gpu_count else {}),
         }
         return {
             "request": request,
@@ -151,13 +156,17 @@ class DataGearSession(Step):
             "checkpoint": model["checkpoint"],
             "decisions": gears["decisions"],
             "settings": settings,
-            "heldout": {role: data for role, data in gears["datasets"].items() if _held_out(role, data)},
+            "heldout": {role: data for role, data in gears["datasets"].items() if held_out(role, data)},
+            **({"budget_counts_gpus": True} if inputs.budget_counts_gpus else {}),
         }
 
 
-def _held_out(role: str, data: Any) -> bool:
-    """A sealed role (the benchmark): never in the session request, only held out from mining."""
-    return role == "benchmark" or sealed(data)
+def _with_gpus(rounds: list[dict[str, Any]], gpus: int | None) -> list[dict[str, Any]]:
+    """``rounds`` with the GPUs the session's GPU-hour budget counts (``cost.gpus``), so a round's
+    GPU-hours are its execution hours times them; unchanged for a session whose budget counts none."""
+    if not gpus:
+        return rounds
+    return [{**r, "cost": {**r["cost"], "gpus": gpus}} if "cost" in r else r for r in rounds]
 
 
 class DataGearSessions(GearSessions):
@@ -177,6 +186,15 @@ class DataGearSessions(GearSessions):
         checks it from inside its containers before staging (``GearSite.check_vlm``)."""
         return astra_endpoint(self._site.context.defaults, job.get("methods") or {})
 
+    def staged_data(self, job: Mapping[str, Any]) -> dict[str, Any]:
+        """The job's datasets the session stages (``recipes.staged_role``): the roles its workflow reads
+        or accepts, and the held-out ones."""
+        data = super().staged_data(job)
+        if not data:
+            return {}
+        workflow = resolve_workflow(job["workflow"], self._site.context.workflows)
+        return {role: entry for role, entry in data.items() if staged_role(workflow, role, entry)}
+
     def workflow_sources(self, job: Mapping[str, Any]) -> WorkflowSources:
         """A custom workflow (a config in the job) by its sha256, for the run to resolve it."""
         if not isinstance(job["workflow"], Mapping):
@@ -187,32 +205,71 @@ class DataGearSessions(GearSessions):
     def finished(
         self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]
     ) -> dict[str, Any]:
+        results, summary = self._summary(record, bound, run)
+        if summary["status"] != JobState.SUCCEEDED.value:
+            return {**record, "state": SessionState.FAILED, "error": summary["stop_cause"] or "failed"}
+        result = self._result(record, bound, run, results, summary)
+        return {**record, "state": SessionState.SUCCEEDED, "result": result}
+
+    def stopped(
+        self, record: dict[str, Any], bound: BoundRunner, run: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The session cancelled with the result of the steps its run completed (``cancelled``: the best
+        checkpoint so far, the kept round's else the starting one, and what it measured), so a budget that
+        ends the plan mid-round still delivers it; without a result when the run measured nothing yet."""
+        cancelled = super().stopped(record, bound, run)
+        results, summary = self._summary(record, bound, run)
+        if not summary["metrics"]:
+            return cancelled
+        return {**cancelled, "result": self._result(record, bound, run, results, summary)}
+
+    def _summary(
+        self, record: Mapping[str, Any], bound: BoundRunner, run: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """The run's completed step results and its RunResult (``runner.results.run_result``)."""
         spec, defaults = record["spec"], self._site.context.defaults
         scope = ResultScope(
             spec, bound.binding.profile, resolve_kpi(bound.binding, spec["kpi"]), defaults
         )
         results = bound.runner.result(run["id"])
-        summary = run_result(results, bound.runner.runs.get(run["id"]), scope)
-        if summary["status"] != JobState.SUCCEEDED.value:
-            return {**record, "state": SessionState.FAILED, "error": summary["stop_cause"] or "failed"}
+        return results, run_result(results, bound.runner.runs.get(run["id"]), scope)
+
+    def _result(
+        self,
+        record: Mapping[str, Any],
+        bound: BoundRunner,
+        run: Mapping[str, Any],
+        results: Mapping[str, Any],
+        summary: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """The ``DataGearResult`` of the run's ``summary``: its best checkpoint (the starting one when it
+        has none), metrics, rounds and what else it made, with the run's status."""
+        spec = record["spec"]
         metrics: dict[str, float] = {}
         for task_metrics in summary["metrics"].values():
             metrics.update(task_metrics)
+        baseline: dict[str, float] = {}
+        for task_metrics in (summary.get("baseline_metrics") or {}).values():
+            baseline.update(task_metrics)
         best = summary.get("best_checkpoint") or spec["checkpoint"]
         record_run = bound.runner.runs.get(run["id"])
         trained = training_of(results, record_run, best)
         workflow = resolve_workflow(record["job"]["workflow"], self._site.context.workflows)
         mined = _mined(results, record_run, bound) if MINED_SELECTION in workflow.profile().delivers else {}
         result = {
-            "status": JobState.SUCCEEDED.value,
+            "status": summary["status"],
             "metrics": metrics,
+            "baseline_metrics": baseline,
             "checkpoint": bound.runner.artifacts.path(best).as_uri(),
-            "rounds": iteration_records(
-                results,
-                bound.runner.artifacts.read_json,
-                record.get("decisions", []),
-                record.get("gpu_by_step"),
-                record.get("execution_by_step"),
+            "rounds": _with_gpus(
+                iteration_records(
+                    results,
+                    bound.runner.artifacts.read_json,
+                    record.get("decisions", []),
+                    record.get("gpu_by_step"),
+                    record.get("execution_by_step"),
+                ),
+                record["job"].get(BUDGET_GPUS),
             ),
             "skipped_datasets": dict(spec.get("skipped_datasets") or {}),
             "report": f"{summary['stop_reason']}: {summary['stop_cause']}",
@@ -226,7 +283,7 @@ class DataGearSessions(GearSessions):
             },
         }
         DataGearResult.check(result, "Data Gear result")
-        return {**record, "state": SessionState.SUCCEEDED, "result": result}
+        return result
 
     def spec(
         self,
@@ -240,11 +297,7 @@ class DataGearSessions(GearSessions):
         """
         context = self._site.context
         host = context.host(job["binding"])
-        workflow = resolve_workflow(job["workflow"], context.workflows)
-        read = {role: data for role, data in job["data"].items() if _staged_role(workflow, role, data)}
-        staging, datasets, snapshots, skipped = self.staged(
-            {**job, "data": read}, bound, providers, control
-        )
+        staging, datasets, snapshots, skipped = self.staged(job, bound, providers, control)
         goal = objective(context, {"task": [host.binding.profile], "kpi": job["kpi"]}, [host])
         experiment = {
             "binding": host.id,
@@ -279,13 +332,6 @@ class DataGearSessions(GearSessions):
             "gear": Gear.DATA_GEAR.value,
             "budget": job["budget"],
         }
-
-
-def _staged_role(workflow: Workflow, role: str, data: Any) -> bool:
-    """Whether the session stages ``role``: one the workflow reads or accepts, or a sealed role held out
-    (no role of the run may share samples with it). A role the workflow never reads is not staged, so it
-    is neither snapshot nor checked against the others."""
-    return role in {*workflow.dataset_roles, *workflow.optional_roles} or _held_out(role, data)
 
 
 def _gap_report(results: Mapping[str, Any], run: Mapping[str, Any], bound: BoundRunner) -> dict[str, str]:
@@ -370,6 +416,8 @@ def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:
         "deployment": request.get("deployment"),
         "gpu_type": request.get("gpu_type"),
         "gpu_devices": request.get("gpu_devices"),
+        "gpu_count": request.get("gpu_count"),
+        "budget_counts_gpus": bool(envelope.get("budget_counts_gpus")),
     }
 
 

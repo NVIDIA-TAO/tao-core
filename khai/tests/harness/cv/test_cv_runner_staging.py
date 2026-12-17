@@ -21,7 +21,7 @@ from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ArtifactSchema, ErrorCode
 from khai.core.errors import ErrorCategory, KhaiError
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.errors import fail
+from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.runner import default_models
 from khai.harness.cv.runner.operations import failure
@@ -59,6 +59,8 @@ class FakeDatasets:
     def snapshot(self, location, kind):
         if "broken" in location:
             raise ValueError("Dataset requires annotations.jsonl")
+        if "stopping" in location:  # the session's stop observed while this location stages
+            raise RunCancelled("cancel_requested", "The gear session was asked to stop")
         if "crashed" in location:
             raise failure(
                 "Job j1 failed: khai-op exited 1; its last output: ImportError: no module", PROVIDER
@@ -156,6 +158,12 @@ class StagingTests(StagingCase):
         for location in ("/data/broken", "/data/missing"):
             _, issues, _ = self.stage({"benchmark": location})
             self.assertEqual(self.codes(issues), [(ErrorCode.DATASET, ["data", "benchmark"])])
+
+    def test_a_stop_while_the_data_stages_cancels_instead_of_failing_the_data(self):
+        """QAA-213 (US-086): a user's stop observed while a role stages cancels the session (its segment
+        ends `cancelled`), never a `dataset` issue that fails it as if the data were wrong."""
+        with self.assertRaises(RunCancelled):
+            self.stage({"proxy": "/data/proxy", "benchmark": "/data/stopping"})
 
     def test_only_a_data_problem_asks_for_the_tasks_layout(self):
         _, broken, _ = self.stage({"benchmark": "/data/broken"})

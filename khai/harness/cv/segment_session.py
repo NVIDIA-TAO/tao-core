@@ -32,7 +32,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
 
-from khai.core.cv.container import LOG_FILE, OUTPUTS_DIR, PROGRESS_FILE, RESULT_FILE, JobState
+from khai.core.cv.container import (
+    JOB_FILE,
+    LOG_FILE,
+    MANIFEST_FILE,
+    OUTPUTS_DIR,
+    PROGRESS_FILE,
+    RESULT_FILE,
+    JobState,
+)
 from khai.core.cv.defaults import method_params, with_methods
 from khai.core.cv.runs import RUN_FILE, RUNS_DIR
 from khai.core.cv.schema.common import Ref
@@ -51,6 +59,7 @@ from khai.harness.cv.gear_session import (
     pin_vlm,
 )
 from khai.harness.cv.recipes import location
+from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.runner.cache import CONTAINERS, is_reference
 from khai.harness.cv.runner.engine import RunLimits
 from khai.harness.cv.runner.gears import BoundRunner
@@ -82,8 +91,12 @@ TRAINING_ARTIFACTS = "training"
 GAP_REPORT = "gap_report"
 ROOT_CAUSE_LEDGER = "root_cause_ledger"
 STAGED_DIR = "staged"  # <sessions>/staged/<plan>.<revision>.json: the plan's staged data
-# The files of a Job's folder that outlive its plan: what a diagnosis reads (``GearSessions._job_evidence``).
-KEPT_JOB_FILES = frozenset((f"{OUTPUTS_DIR}/{RESULT_FILE}", f"{OUTPUTS_DIR}/{LOG_FILE}", PROGRESS_FILE))
+# The files of a Job's folder that outlive its plan whatever their size: its request and what a diagnosis
+# reads (``GearSessions._job_evidence``).
+KEPT_JOB_FILES = frozenset(
+    (JOB_FILE, f"{OUTPUTS_DIR}/{RESULT_FILE}", f"{OUTPUTS_DIR}/{LOG_FILE}", PROGRESS_FILE)
+)
+RECEIPT_FILE = "receipt.json"  # a run step's receipt in its workspace: its request digest and result
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _LOGGER = logging.getLogger(__name__)
 _OBJECT = {"type": "object"}
@@ -122,6 +135,8 @@ SEGMENT_JOB_SCHEMA = {
         "rounds": {"type": "integer", "minimum": 0},
         "gpu_type": json_schema(GpuType),
         "gpu_devices": json_schema(GpuDevices),
+        # the plan's workflow (a predefined id or a composed config), which the run spec pins (US-090)
+        "workflow": {"oneOf": [TEXT_SCHEMA, _OBJECT]},
     },
 }
 
@@ -218,8 +233,22 @@ class SegmentSessions(GearSessions):
             "revision": job["revision"],
             "segment": name,
             "key": f"{job['plan_id']}.r{job['revision']}.{name}",
+            **self._workflow_pin(job),
             "graph": compiled.graph,
             "methods": methods,
+        }
+
+    def _workflow_pin(self, job: Mapping[str, Any]) -> dict[str, Any]:
+        """The plan's workflow the run spec pins (US-090 AC4), as the Data Gear's does: its id and exact
+        version and, for a composed one, its ``workflow_ref`` (with the config's sha256); nothing for a
+        request written before segments named it."""
+        if not job.get("workflow"):
+            return {}
+        workflow = resolve_workflow(job["workflow"], self._site.context.workflows)
+        return {
+            "workflow": workflow.id,
+            "workflow_version": workflow.version,
+            **({"workflow_ref": workflow.ref()} if isinstance(job["workflow"], Mapping) else {}),
         }
 
     def problems(self, request: Mapping[str, Any]) -> list[str]:
@@ -382,13 +411,20 @@ class SegmentSessions(GearSessions):
         if record is not None:
             self._on_worker(record).release(record["job"]["plan_id"], SessionState.SUCCEEDED)
 
-    def clean(self, job_ids: Sequence[str], keep: Collection[str] = ()) -> dict[str, int]:
+    def clean(
+        self, job_ids: Sequence[str], keep: Collection[str] = (), limit: int | None = None
+    ) -> dict[str, int]:
         """Remove what an ended plan's segments (``job_ids``: every one of them) made, once its containers
-        are closed: its Jobs' data (each Job folder keeps only ``KEPT_JOB_FILES``), its runs' step
-        workspaces and every object of the runner's cache that only its runs and staged data name. An
-        object that another run, staged data or session record names stays, and so do ``keep`` (artifact
-        URIs: each attempt's kept checkpoint) and the plan's start checkpoints. Its runs' and sessions'
-        records stay. Returns how many objects, Job files and step workspaces it removed, and their bytes.
+        are closed: its Jobs' data (each Job folder keeps ``KEPT_JOB_FILES``), its runs' step workspaces and
+        every object of the runner's cache that only its runs and staged data name. An object that another
+        run, staged data or session record names stays, and so do ``keep`` (artifact URIs: each attempt's
+        kept checkpoint) and the plan's start checkpoints. Its runs' and sessions' records stay.
+
+        With ``limit`` (bytes), only what is larger goes, such as checkpoints, embeddings and staged data
+        copies: every Job output, cached object and step file up to it stays as the evidence of what ran
+        (a Job's ``outputs/manifest.json`` only when every file it lists stayed, a step's receipt only when
+        every object it names stayed); a Job's inputs (links to the data) go. Returns how many objects, Job
+        files and step workspaces (or their files) it removed, and their bytes.
         """
         providers = self._site.providers
         records = {job_id: record for job_id in job_ids if (record := self._load(job_id)) is not None}
@@ -410,17 +446,25 @@ class SegmentSessions(GearSessions):
         kept = _digests(objects, teacher) | {PurePosixPath(urlparse(str(uri)).path).name for uri in keep}
         removed = {"objects": 0, "job_files": 0, "workspaces": 0, "bytes": 0}
         for sha in sorted(own - others - kept):
-            if (objects / sha).is_file():
-                removed["bytes"] += _remove(objects / sha)
+            path = objects / sha
+            if path.is_file() and (limit is None or path.stat().st_size > limit):
+                removed["bytes"] += _remove(path)
                 removed["objects"] += 1
         for run in runs:
-            if (providers.work / run["id"]).is_dir():
-                removed["bytes"] += _remove(providers.work / run["id"])
+            workspace = providers.work / run["id"]
+            if not workspace.is_dir():
+                continue
+            if limit is None:
+                removed["bytes"] += _remove(workspace)
                 removed["workspaces"] += 1
+            else:
+                files, size = _trim_workspace(workspace, limit, objects)
+                removed["workspaces"] += files
+                removed["bytes"] += size
         jobs = self._site.jobs if self._site.execution is not None else None
         for plan_id in {record["job"]["plan_id"] for record in records.values()}:
             for folder in jobs.glob(f"{glob.escape(plan_id)}.*") if jobs is not None else ():
-                files, size = _empty_job_folder(folder)
+                files, size = _empty_job_folder(folder, limit)
                 removed["job_files"] += files
                 removed["bytes"] += size
         log_event(_LOGGER, "gear.cleaned", gear=self.part, job_ids=list(job_ids), **removed)
@@ -536,6 +580,18 @@ def _digests(objects: Path, values: Sequence[Any]) -> set[str]:
     return found
 
 
+def _named(value: Any) -> set[str]:
+    """The digest of every artifact reference written in ``value`` itself (not those nested in the objects
+    they name)."""
+    if is_reference(value):
+        return {str(value["sha256"])} if SHA256.match(str(value["sha256"])) else set()
+    if isinstance(value, Mapping):
+        return set().union(*(_named(item) for item in value.values()))
+    if isinstance(value, (list, tuple)):
+        return set().union(*(_named(item) for item in value))
+    return set()
+
+
 def _remove(path: Path) -> int:
     """Remove a file, a link or a folder tree (never what a link points to); the bytes it held."""
     try:
@@ -552,17 +608,66 @@ def _remove(path: Path) -> int:
         return 0
 
 
-def _empty_job_folder(folder: Path) -> tuple[int, int]:
-    """Remove everything in a Job's folder but ``KEPT_JOB_FILES``, without following a link (its inputs
-    may link the user's datasets: only the link goes); how many files and bytes it removed."""
+def _empty_job_folder(folder: Path, limit: int | None = None) -> tuple[int, int]:
+    """Remove everything in a Job's folder but ``KEPT_JOB_FILES`` and, with ``limit``, its output files up to
+    that size, without following a link (its inputs may link the user's datasets: only the link goes); its
+    ``outputs/manifest.json`` stays only when every file it lists stayed. How many files and bytes it
+    removed."""
     files = size = 0
     for top, folders, names in os.walk(folder, topdown=False):
         here = Path(top)
         for name in [*names, *(name for name in folders if (here / name).is_symlink())]:
             path = here / name
-            if path.relative_to(folder).as_posix() not in KEPT_JOB_FILES:
+            if not _kept_job_file(folder, path, limit):
                 size += _remove(path)
                 files += 1
         if here != folder and not here.is_symlink() and not any(here.iterdir()):
+            here.rmdir()
+    manifest = folder / OUTPUTS_DIR / MANIFEST_FILE
+    if manifest.is_file() and not _listed_files_kept(manifest):
+        size += _remove(manifest)
+        files += 1
+    return files, size
+
+
+def _kept_job_file(folder: Path, path: Path, limit: int | None) -> bool:
+    """Whether a Job folder's file outlives its plan: one of ``KEPT_JOB_FILES``, or an output (not a link)
+    up to ``limit`` bytes."""
+    relative = path.relative_to(folder).as_posix()
+    if relative in KEPT_JOB_FILES:
+        return True
+    if limit is None or path.is_symlink() or not path.is_file() or not relative.startswith(f"{OUTPUTS_DIR}/"):
+        return False
+    return path.stat().st_size <= limit
+
+
+def _listed_files_kept(manifest: Path) -> bool:
+    """Whether every file a Job's ``outputs/manifest.json`` lists is still in its outputs folder."""
+    entries = (_read(manifest) or {}).get("files") or []
+    return all(
+        (manifest.parent / str(entry.get("path") or "")).is_file()
+        for entry in entries
+        if isinstance(entry, Mapping) and entry.get("path")
+    )
+
+
+def _trim_workspace(workspace: Path, limit: int, objects: Path) -> tuple[int, int]:
+    """Remove a run workspace's files larger than ``limit`` (and its links), then each step receipt that
+    names an object the runner's cache no longer holds; how many files and bytes it removed."""
+    files = size = 0
+    for top, folders, names in os.walk(workspace, topdown=False):
+        here = Path(top)
+        for name in [*names, *(name for name in folders if (here / name).is_symlink())]:
+            path = here / name
+            if path.is_symlink() or path.lstat().st_size > limit:
+                size += _remove(path)
+                files += 1
+    for receipt in workspace.rglob(RECEIPT_FILE):
+        if any(not (objects / sha).is_file() for sha in _named(_read(receipt))):
+            size += _remove(receipt)
+            files += 1
+    for top, _, _ in os.walk(workspace, topdown=False):
+        here = Path(top)
+        if here != workspace and not any(here.iterdir()):
             here.rmdir()
     return files, size

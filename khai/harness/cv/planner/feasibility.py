@@ -6,7 +6,10 @@
 * ``task_issues``: why no binding can start the request at all;
 * ``teacher_issues``: why one binding cannot be the request's teacher;
 * ``checkpoint_issues`` and ``request_checkpoint``: the request's own starting checkpoint
-  (``model.checkpoint``), a local file, and its artifact reference, which pins it by its sha256.
+  (``model.checkpoint``), a local file, and its artifact reference, which pins it by its sha256;
+* ``dataset_folder_issues``: each dataset folder a plan stages that the gateway cannot read as a dataset;
+  ``dataset_issues``: those, then the data store's for the folders that are there
+  (``dataset_location_issues``).
 
 The checks on staged data are the runner's (``runner.staging``). Worker readiness (runtime, devices) is
 the image's ``khai-op check``.
@@ -14,18 +17,20 @@ the image's ``khai-op check``.
 
 import os
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from khai.core.cv.schema.packs import DATASET_MANIFEST_FILE, IMAGES_DIR
 from khai.core.cv.validation import file_sha256
 from khai.core.cv.vocab import ArtifactSchema, ErrorCode
 from khai.core.errors import KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import fail
+from khai.harness.cv.recipes import staged_role
 from khai.harness.cv.registries.bindings import HostBinding, starting_checkpoint, weight_source
-from khai.harness.cv.registries.workflows import resolve_workflow
+from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 
 Issue = dict[str, Any]
 CHECKPOINT_PATH = ["model", "checkpoint"]
@@ -56,8 +61,8 @@ def _candidate_ids(candidates: Any) -> list[str]:
 
 def task_issues(context: CvContext, request: Mapping[str, Any]) -> list[Issue]:
     """Why no binding can start the normalized request: none serves its task, the request's own
-    checkpoint cannot start it (``checkpoint_issues``), or the serving bindings read different data
-    formats.
+    checkpoint cannot start it (``checkpoint_issues``), a dataset it stages cannot be read or is outside
+    the data store (``dataset_issues``), or the serving bindings read different data formats.
     """
     hosts = serving_bindings(context, request)
     if not hosts:
@@ -69,7 +74,8 @@ def task_issues(context: CvContext, request: Mapping[str, Any]) -> list[Issue]:
             }
         ]
     issues = checkpoint_issues((request.get("model") or {}).get("checkpoint"), hosts)
-    issues += dataset_location_issues(context, request.get("data") or {})
+    workflow = resolve_workflow(request["workflow"], context.workflows)
+    issues += dataset_issues(context, request.get("data") or {}, workflow)
     formats = sorted({host.binding.format for host in hosts})
     if len(formats) > 1:
         issues.append(
@@ -226,14 +232,125 @@ def _source_issues(context: CvContext, host: HostBinding, request: Mapping[str, 
     return []
 
 
-def dataset_location_issues(context: CvContext, data: Mapping[str, Any]) -> list[Issue]:
+def dataset_issues(context: CvContext, data: Mapping[str, Any], workflow: Workflow) -> list[Issue]:
+    """The issues of a request's datasets (``data``, read by ``workflow``): each folder it stages that the
+    gateway cannot read as a dataset (``dataset_folder_issues``), then the data store's
+    (``dataset_location_issues``) for the other locations, so no command brings into the store a folder
+    that is not there."""
+    folders = dataset_folder_issues(data, workflow)
+    unreadable = {tuple(issue["path"][1:]) for issue in folders}
+    return folders + dataset_location_issues(context, data, unreadable)
+
+
+def dataset_folder_issues(data: Mapping[str, Any], workflow: Workflow | None = None) -> list[Issue]:
+    """Each dataset folder of ``data`` (a request's or a session's datasets by role) that a plan stages
+    and the gateway cannot read, so the plan is refused before anything runs: not there, not a folder or
+    not readable (``dataset_not_found``). Each issue names the role, the folder and the cause. What the
+    folder holds is staging's check (``runner.staging``), as before.
+
+    With ``workflow``, only the roles a Data Gear session of it stages are checked
+    (``recipes.staged_role``); every role without. An ``if_present`` role is left out (staging leaves it
+    out when it is not there), and so is a location the gateway cannot look at: a relative path or a URI
+    of another scheme than ``file://``. The gateway sees the dataset folders whichever way a worker gets
+    them (mounted or transferred), so a folder it cannot read cannot be staged either."""
+    issues = []
+    for role, entry in data.items():
+        if workflow is not None and not staged_role(workflow, role, entry):
+            continue
+        if isinstance(entry, Mapping) and entry.get("if_present"):
+            continue
+        for path, location in _locations(entry, (role,)):
+            folder = _local_folder(location)
+            problem = None if folder is None else _folder_problem(role, folder)
+            if problem is not None:
+                issues.append(
+                    {"code": ErrorCode.DATASET_NOT_FOUND, "path": ["data", *path], "message": problem}
+                )
+    return issues
+
+
+def dataset_folder_readable(role: str, location: str) -> bool:
+    """Whether ``location`` (a path or a ``file://`` URI) names a folder the gateway can read now, the
+    check ``dataset_folder_issues`` makes; False for a location the gateway cannot look at."""
+    folder = _local_folder(location)
+    return folder is not None and _folder_problem(role, folder) is None
+
+
+def dataset_folder_facts(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """What each local dataset folder of ``data`` holds, by its location's path (``proxy``,
+    ``mining_pool/real``): its ``source`` (``path``), ``location``, ``samples`` (the rows of its
+    ``annotations.jsonl``), ``images`` (the files below ``images/``) and ``bytes`` (theirs and the
+    manifest's). A folder the gateway cannot read, or a location it cannot look at, is left out."""
+    facts = {}
+    for role, entry in data.items():
+        for path, location in _locations(entry, (role,)):
+            folder = _local_folder(location)
+            if folder is None or _folder_problem(role, folder) is not None:
+                continue
+            key = "/".join(part for part in path if part != "uri")
+            facts[key] = {"source": "path", "location": str(folder), **_folder_contents(folder)}
+    return facts
+
+
+def _folder_contents(folder: Path) -> dict[str, int]:
+    """The sample rows, image files and bytes of a dataset folder (0 for what it does not have)."""
+    manifest, samples, images, size = folder / DATASET_MANIFEST_FILE, 0, 0, 0
+    try:
+        with manifest.open("rb") as rows:
+            for block in iter(lambda: rows.read(1 << 20), b""):
+                samples += block.count(b"\n")
+                size += len(block)
+    except OSError:
+        pass
+    for root, _, files in os.walk(folder / IMAGES_DIR):
+        for name in files:
+            try:
+                size += os.stat(os.path.join(root, name)).st_size
+            except OSError:
+                continue
+            images += 1
+    return {"samples": samples, "images": images, "bytes": size}
+
+
+def _local_folder(location: str) -> Path | None:
+    """The absolute path a dataset location names (a path or a ``file://`` URI); None for a relative path
+    or a URI of another scheme."""
+    path = location.removeprefix(FILE_URI_PREFIX)
+    if "://" in path or not Path(path).is_absolute():
+        return None
+    return Path(path)
+
+
+def _folder_problem(role: str, folder: Path) -> str | None:
+    """Why the gateway cannot read ``folder``, the ``role`` dataset; None when it is a folder it can
+    list."""
+    try:
+        if not folder.exists():
+            cause = "does not exist on the gateway's machine"
+        elif not folder.is_dir():
+            cause = "is not a folder"
+        elif not os.access(folder, os.R_OK | os.X_OK):
+            cause = "is not readable by the gateway (check its permissions)"
+        else:
+            return None
+    except OSError:  # a folder on the way the gateway may not search
+        cause = "cannot be read by the gateway (a folder on the way denies access)"
+    layout = f"{DATASET_MANIFEST_FILE} and {IMAGES_DIR}/"
+    return f"The {role} dataset folder {folder} {cause}. Give the folder that holds the {role} {layout}"
+
+
+def dataset_location_issues(
+    context: CvContext, data: Mapping[str, Any], left_out: Collection[tuple[str, ...]] = ()
+) -> list[Issue]:
     """Each dataset outside the site's data store or holding an absolute symlink (none without stores).
     A dataset outside the store says how to bring it in (``_into_store``): the commands, in the message
-    and as ``commands``, and the path to use then, ``suggested_location``."""
+    and as ``commands``, and the path to use then, ``suggested_location``. The locations at the paths of
+    ``left_out`` (within ``data``: the folders ``dataset_folder_issues`` found unreadable) are not
+    checked."""
     if context.stores is None:
         return []
     store = context.stores.data
-    locations = _locations(data, ())
+    locations = [(path, location) for path, location in _locations(data, ()) if tuple(path) not in left_out]
     outside = [location for _, location in locations if not context.stores.holds_dataset(location)]
     moves = _into_store(outside, store)
     issues = []

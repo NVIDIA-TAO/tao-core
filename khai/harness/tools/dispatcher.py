@@ -43,6 +43,8 @@ def call_summary(call_arguments: Mapping[str, Any]) -> str:
         text = json.dumps(call_arguments, separators=(",", ":"), default=str)
     text = " ".join(text.split())
     return text if len(text) <= SUMMARY_CHARS else text[: SUMMARY_CHARS - 1] + "…"
+# The argument of a write tool that makes a repeat of the identical call return its first response.
+IDEMPOTENCY_ARGUMENT = "idempotency_key"
 
 
 def logged_call_id(call_id: str) -> str:
@@ -213,6 +215,33 @@ class ToolDispatcher:
             error_code=error.get("code") if isinstance(error, Mapping) else details.get("code"),
             outcome=details.get("outcome"),
         )
+        return result
+
+    async def reconcile(self, call: ToolCall, context: DispatchContext) -> ToolResult | None:
+        """The outcome of ``call``, a call a run left pending when it stopped (its gateway stopped)
+        before the call's result was recorded; None when that outcome cannot be known without
+        risking a repeated effect.
+
+        The call is run again only where a repeat cannot add an effect: a call the dispatcher
+        refuses before any handler runs (a tool not allowed or not registered), a read-only tool, or a
+        tool whose schema requires an ``idempotency_key`` (the identical call returns its first
+        response when it had its effect, and has it once otherwise). A repeat whose outcome is
+        again unknown gives None, as does any other tool.
+        """
+        refs = [ref for ref in context.allowed_tools if ref.name == call.name]
+        binding = None
+        if refs:
+            try:
+                binding = self._registry.resolve(refs[0])
+            except NotFoundError:
+                binding = None
+        if binding is not None and binding.effect is not ToolEffect.READ_ONLY:
+            required = binding.definition.input_schema.get("required") or ()
+            if IDEMPOTENCY_ARGUMENT not in required:
+                return None
+        result = await self.invoke(call, context)
+        if result.failure is not None and result.failure.details.get("outcome") == "unknown":
+            return None
         return result
 
     async def _invoke(self, call: ToolCall, context: DispatchContext) -> ToolResult:
