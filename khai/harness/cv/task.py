@@ -59,16 +59,17 @@ COMPILER_VERSION = f"khai.harness {__version__}"
 # them.
 PAS_SDG_STEPS = (
     "plan: a quota of images for each failure group the round generates for (an attribute value, such as "
-    "shoe type=sandals), with 2-3 target values in each image's text prompt",
+    "shoe type=sandals), with 1-3 target values in each image's text prompt",
     "generate: the text-to-image model draws a person for each prompt",
-    "detect and crop: a person detector (Faster R-CNN) crops the person and drops an image with no person, "
-    "a cut-off head or feet, or a second person",
+    "detect and crop: a person detector (NVIDIA TAO PeopleNet, on the CPU) crops the person and drops an "
+    "image with no person, a cut-off head or feet, or a second person",
     "degrade: each crop takes the height, JPEG quality and sharpness of a random real crop in the method's "
     "calibration table (measured on PAS benchmark crops)",
     "verify: the verifier names the person's attributes; the DEFT VLM answers follow-up questions for dress "
     "and cropped jacket",
-    "keep: an image is kept only when the verifier confirms its target values; each kept image becomes three "
-    "captioned training rows (easy, medium, hard) labelled with the verifier's attributes",
+    "keep: an image is kept only when the verifier confirms two of its target values (its one, when it has "
+    "one); each kept image becomes three captioned training rows (easy, medium, hard) labelled with the "
+    "verifier's attributes",
 )
 GENERATION_RULE = (
     "After its gap analysis a round may mine the data pool and generate synthetic images. The gap "
@@ -575,7 +576,7 @@ class PlanCompiler:
         }
 
     def _synthetic_data(self, workflow: Workflow, gears: Mapping[str, Any]) -> dict[str, Any]:
-        """Whether the plan's DEFT rounds may generate synthetic data instead of mining (``used``), for the
+        """Whether the plan's DEFT rounds may generate synthetic data besides mining (``used``), for the
         proposal. When they may: the first teacher's synthetic ``method`` and whose choice it is (``source``:
         the ``request`` or the ``model``'s own), its ``algorithm``, the ``text_to_image_model`` and the
         ``verifier`` a round that generates calls (``/model sdg``: each one's ``model`` and ``base_url``,

@@ -8,7 +8,7 @@ import pytest
 
 from khai.core.errors import ProviderError
 from khai.integrations.model_sources import HuggingFaceSource, MirrorSource, NgcSource, model_store
-from khai.integrations.model_sources.base import ReleaseFile
+from khai.integrations.model_sources.base import Release, ReleaseFile
 
 COMMIT = "a1b2c3"
 
@@ -176,20 +176,58 @@ def test_an_ngc_version_is_listed_and_downloaded_with_a_token_for_the_org(tmp_pa
     assert (tmp_path / "model.pth").read_bytes() == b"pth!"
 
 
-def test_ngc_without_its_key_fails_before_any_request_and_names_the_variable(monkeypatch):
-    def refuses(request):  # the NGC API answers 401 without a key, public models included
-        raise AssertionError(f"no request without a key: {request.url}")
+def public_catalog(request):
+    """A stub of NGC's public catalog: one public model (PeopleNet), answered only without a header; the
+    org routes and every other model refuse a request without a key (401, or 404 for a model that is not
+    public)."""
+    assert "authorization" not in request.headers, "no header without a key"
+    assert request.url.host != "authn.nvidia.com", "no token exchange without a key"
+    if request.url.path.startswith("/v2/org/"):
+        return httpx.Response(401)
+    base = "/v2/models/nvidia/tao/peoplenet/versions/pruned_v2.3.4/files"
+    if request.url.path == base:
+        return httpx.Response(200, json={"modelFiles": [{"path": "model.onnx", "sizeInBytes": 4}]})
+    if request.url.path == f"{base}/model.onnx":
+        return httpx.Response(200, content=b"onnx")
+    if "forbidden" in request.url.path:
+        return httpx.Response(403)
+    return httpx.Response(404)
 
-    uri = "ngc://nvidia/tao/siglip2_pas:v2.0"
+
+def test_ngc_without_a_key_downloads_a_public_model_from_the_public_catalog(tmp_path, monkeypatch):
     for value in (None, ""):  # unset, or set to nothing (onboarding writes NGC_API_KEY= when skipped)
         if value is not None:
             monkeypatch.setenv("NGC_API_KEY", value)
-        missing = error(lambda: NgcSource(client=client(refuses)).resolve(uri))
+        source = NgcSource(client=client(public_catalog))
+        release = source.resolve("ngc://nvidia/tao/peoplenet:pruned_v2.3.4")
+        assert (release.pinned, release.files) == ("pruned_v2.3.4", (ReleaseFile("model.onnx", 4),))
+        source.fetch(release, release.files[0], tmp_path / "model.onnx", lambda count: None)
+        assert (tmp_path / "model.onnx").read_bytes() == b"onnx"
+
+
+def test_ngc_without_a_key_names_the_variable_when_the_public_catalog_refuses_a_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("NGC_API_KEY", "")
+    for uri in ("ngc://nvidia/tao/siglip2_pas:v2.0", "ngc://nvidia/forbidden:v1"):  # 404 and 403
+        missing = error(lambda: NgcSource(client=client(public_catalog)).resolve(uri))
         assert missing.code == "source_key_missing"
         assert missing.message == (
-            f"Downloading {uri} needs an NGC API key. Set NGC_API_KEY with /ngc_api in the KHAI CLI."
+            f"NGC has no public {uri}: downloading it needs an NGC API key. Set NGC_API_KEY with /ngc_api in"
+            " the KHAI CLI."
         )
         assert dict(missing.detail) == {"uri": uri, "variable": "NGC_API_KEY"}
+    gone = Release("ngc://nvidia/tao/siglip2_pas:v2.0", "v2.0", (ReleaseFile("model.pth", 4),))
+    fetching = error(lambda: NgcSource(client=client(public_catalog)).fetch(
+        gone, gone.files[0], tmp_path / "model.pth", lambda count: None
+    ))
+    assert fetching.code == "source_key_missing"
+
+
+def test_ngc_without_a_key_keeps_a_server_failure_as_it_is(monkeypatch):
+    def failing(request):
+        return httpx.Response(503)
+
+    failed = error(lambda: NgcSource(client=client(failing)).resolve("ngc://nvidia/tao/peoplenet:v1"))
+    assert failed.code == "source_unavailable"
 
 
 def test_a_mirror_serves_its_uris_from_local_paths_and_passes_the_rest_on(tmp_path):

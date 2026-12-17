@@ -585,6 +585,35 @@ def test_a_round_mines_the_groups_it_does_not_generate_for_and_trains_on_both(pl
     assert "mine-route: the round mines and generates" in digest
 
 
+def test_each_round_that_mines_and_generates_trains_on_every_row_mined_and_generated_so_far(
+    plan, monkeypatch
+):
+    runner, envelope, calls = plan
+    envelope = replace(envelope, generator=True, sdg_groups=(SHOES,))
+    hats = {**FAILURES[0], "id": "f2", "slice": "hat=yes", "sample_ids": ["q3", "q4"], "rank": 2}
+    monkeypatch.setitem(globals(), "FAILURES", [{**FAILURES[0], "slice": SHOES}, hats])
+    monkeypatch.setitem(globals(), "LEDGER", GENERATE_SHOES)
+    history = [run(runner, BASELINE, envelope, [])[0]]
+    mined, made = [], []
+
+    for number in (1, 2, 3):
+        done, state, _ = run(runner, generating_round(number, previous=number > 1), envelope, history)
+        history.append(done)
+
+        assert state["status"] == RunState.SUCCEEDED, state.get("reason")
+        assert done.results["mine-route"]["choice"]["actions"] == ["mine", "generate"]
+        mined += done.results["mine"]["sample_ids"]
+        made.append(done.results["generate"]["sample_ids"])
+        # from the start weights, on this round's rows and every earlier round's: mined and synthetic
+        train = trains(calls)[-1]
+        assert train["checkpoint"] == envelope.start
+        assert train["selection"]["sample_ids"] == mined
+        assert [result["sample_ids"] for result in train["generated"]] == made
+
+    assert mined == [f"p{number}" for number in range(1, 10)]
+    assert [ids[0] for ids in made] == ["round-1-RC-01-1", "round-2-RC-01-1", "round-3-RC-01-1"]
+
+
 def test_a_round_without_a_generator_mines_and_says_why(plan, monkeypatch):
     runner, envelope, calls = plan
     envelope = replace(envelope, sdg_groups=(SHOES,))

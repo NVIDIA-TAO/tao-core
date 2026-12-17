@@ -8,6 +8,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from khai.core.cv.container import JobState
@@ -23,7 +24,7 @@ from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.runner.operations import OPERATIONS_DIR, job_id
 from khai.harness.cv.runner.workspace import WorkspaceProviders
-from khai.harness.cv.stores import Stores
+from khai.harness.cv.stores import ContainerPaths, Stores
 from khai.integrations.model_sources.base import Release, ReleaseFile
 from khai.integrations.model_sources.ngc import NgcSource
 from khai.integrations.model_sources.store import ModelFiles
@@ -141,12 +142,21 @@ def test_a_checkpoint_beside_its_training_spec_is_the_releases_pth_file(tmp_path
     assert providers.artifacts.path(prepared["checkpoint"]).read_bytes() == CHECKPOINT_BYTES
 
 
-def test_a_teacher_checkpoint_from_ngc_without_its_key_fails_before_it_is_downloaded(tmp_path, monkeypatch):
+def test_a_teacher_checkpoint_ngc_does_not_serve_publicly_needs_its_key_and_nothing_is_written(
+    tmp_path, monkeypatch
+):
     monkeypatch.delenv("NGC_API_KEY", raising=False)  # onboarding skipped it
+
+    def public_catalog(request):  # NGC's public catalog, asked without a key: not a public model
+        assert "authorization" not in request.headers
+        assert request.url.path.startswith("/v2/models/nvidia/tao/fixture_teacher/")
+        return httpx.Response(404)
+
     context = site(tmp_path)
     providers = WorkspaceProviders(tmp_path / "runner", defaults=context.defaults)
     weights = Source({WEIGHTS: {"config.json": b"{}"}})  # public Hugging Face weights need no token
-    sources = {"hf": weights, "ngc": NgcSource()}  # the gateway's NGC source, its key in NGC_API_KEY
+    ngc = NgcSource(client=httpx.Client(transport=httpx.MockTransport(public_catalog)))
+    sources = {"hf": weights, "ngc": ngc}  # the gateway's NGC source, its key in NGC_API_KEY
     job = {"binding": "pas", "config": {}, "checkpoint": {"source": CHECKPOINT}}
 
     with pytest.raises(ProviderError) as raised:
@@ -154,10 +164,85 @@ def test_a_teacher_checkpoint_from_ngc_without_its_key_fails_before_it_is_downlo
 
     # The gear session fails with this code and message (GearSessions records both).
     assert raised.value.code == "source_key_missing"
-    message = f"Downloading {CHECKPOINT} needs an NGC API key. Set NGC_API_KEY with /ngc_api"
-    assert raised.value.message.startswith(message)
+    message = f"NGC has no public {CHECKPOINT}: downloading it needs an NGC API key. Set NGC_API_KEY"
+    assert raised.value.message.startswith(f"{message} with /ngc_api")
     assert weights.fetched == [(WEIGHTS, "config.json")]
     assert not (tmp_path / "models" / "ngc").exists()  # nothing of the checkpoint was written
+
+
+DETECTOR = load_cv_defaults()["methods"]["synthetic"]["zimage_t2i_v2"]["detector"]
+SDG_SERVICES = {"generator": {"base_url": "http://images:8091/v1"}, "verifier": {"base_url": "http://pas:8092"}}
+
+
+def generating(params=SDG_SERVICES):
+    """A plan's segment job whose synthetic method is ``zimage_t2i_v2`` with ``params`` (by default the
+    generator and verifier ``pin_sdg`` gives a site with an SDG profile)."""
+    methods = {"synthetic": {"name": "zimage_t2i_v2", "params": {"count": 20, **params}}}
+    return {**STORED, "methods": methods}
+
+
+def test_the_person_detector_is_nvidias_peoplenet_from_ngc():
+    assert DETECTOR == {
+        "source": "ngc://nvidia/tao/peoplenet:pruned_quantized_decrypted_v2.3.4",
+        "file": "resnet34_peoplenet_int8.onnx",
+    }
+
+
+def test_a_plan_that_can_generate_gets_the_detectors_file_path_from_the_models_store(tmp_path):
+    context = site(tmp_path)
+    source = Source(
+        {
+            WEIGHTS: {"config.json": b"{}"},
+            DETECTOR["source"]: {"resnet34_peoplenet_int8.onnx": b"onnx", "labels.txt": b"person\n"},
+        }
+    )
+    models = store(context, {"hf": source, "ngc": source})
+
+    job, prepared = prepare_models(context, models, None, generating(), quiet)
+
+    release = tmp_path / "models" / "ngc" / "nvidia" / "tao" / "peoplenet" / "pinned"
+    onnx = release / "resnet34_peoplenet_int8.onnx"
+    assert onnx.read_bytes() == b"onnx"
+    params = job["methods"]["synthetic"]["params"]
+    assert params == {"count": 20, **SDG_SERVICES, "detector": str(onnx)}  # the plan's own params kept
+    assert sorted(prepared["models"]) == sorted([DETECTOR["source"], WEIGHTS])
+    assert job["checkpoint"] == STORED["checkpoint"]
+    # The Job sees the file under the containers' models root.
+    roots = context.defaults["packs"]["container"]["roots"]
+    sent = ContainerPaths.of(context.stores, roots).translate(job)
+    inside = f"{roots['models']}/ngc/nvidia/tao/peoplenet/pinned/resnet34_peoplenet_int8.onnx"
+    assert sent["methods"]["synthetic"]["params"]["detector"] == inside
+    # A second segment of the plan finds it in the store.
+    prepare_models(context, models, None, generating(), quiet)
+    assert source.fetched.count((DETECTOR["source"], "resnet34_peoplenet_int8.onnx")) == 1
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        STORED,  # a gear session without methods
+        generating(params={}),  # no SDG profile: the plan cannot generate
+        generating(params={"generator": SDG_SERVICES["generator"]}),  # no verifier
+        {**STORED, "methods": {"synthetic": {"name": "copy_paste", "params": {}}}},
+        generating(params={**SDG_SERVICES, "detector": "/srv/models/own.onnx"}),  # the site's own file
+    ],
+)
+def test_a_plan_that_cannot_generate_or_names_its_own_detector_downloads_none(tmp_path, job):
+    context = site(tmp_path)
+    source = Source({WEIGHTS: {"config.json": b"{}"}})  # no detector release: asking for it would fail
+
+    prepared_job, prepared = prepare_models(context, store(context, {"hf": source}), None, job, quiet)
+
+    assert list(prepared["models"]) == [WEIGHTS]
+    assert prepared_job.get("methods") == job.get("methods")
+
+
+def test_a_plan_that_can_generate_on_a_site_without_stores_is_refused(tmp_path):
+    context = site(tmp_path, stores=False)
+    with pytest.raises(ValidationError) as raised:
+        prepare_models(context, None, None, generating(), quiet)
+    assert raised.value.code == "model_source_missing"
+    assert "person detector" in raised.value.message
 
 
 def test_a_job_that_needs_model_files_fails_without_stores_or_providers(tmp_path):

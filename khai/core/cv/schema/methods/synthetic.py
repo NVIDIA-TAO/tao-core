@@ -5,9 +5,10 @@ defaults.py
 ``methods.synthetic``).
 """
 
-from typing import Optional
+from typing import Optional, Union
 
 from khai.core.cv.schema.common import Document, Positive, Text
+from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.vocab import Method
 
 
@@ -43,6 +44,9 @@ class ZImageT2IV2(Document):
     generator: Optional[Endpoint] = None  # the text-to-image endpoint (OpenAI images API); /model sdg
     verifier: Optional[Endpoint] = None  # the PAS attribute verifier; /model sdg sets it
     vlm: Optional[Endpoint] = None  # the follow-up checks' VLM (dress, cropped jacket): the DEFT profile's
+    # the person detector that crops each image and checks its framing: its catalog source and file (NVIDIA
+    # PeopleNet on NGC), which the host puts in the site's models store and replaces with the file's path
+    detector: Optional[Union[CheckpointSource, Text]] = None
 
 
 PARAMS = {Method.COPY_PASTE: CopyPaste, Method.ZIMAGE_T2I_V2: ZImageT2IV2}
