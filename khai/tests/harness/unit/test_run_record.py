@@ -245,6 +245,9 @@ def test_a_round_that_mines_and_generates_is_reported_with_both_and_each_cause_r
     assert f"- r1: mine; {mine['choice_reason']}" in report
     assert f"- r2: mine + generate; {both['choice_reason']}" in report
     assert "| r2 | mine + generate | 120 | 40 | 160 |" in report
+    # rows, not images: a synthetic image has several captioned rows, as a pool image can
+    assert "760 samples (rows) added to training;" in report
+    assert "images added" not in report
 
 
 def test_a_round_that_only_generates_sends_its_other_groups_nowhere():

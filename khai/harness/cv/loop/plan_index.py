@@ -208,7 +208,11 @@ COLUMNS = (
     Column("record_state", "TEXT", "running or final: whether its results are final"),
     Column("rounds", "INTEGER", "how many DEFT (Data Gear) rounds it ran"),
     Column("gpu_hours_used", "REAL", "the GPU-hours it used"),
-    Column("images_added", "INTEGER", "the pool and synthetic images its rounds added to training"),
+    Column(
+        "images_added",
+        "INTEGER",
+        "the samples (rows) its rounds added to training: pool rows mined and synthetic rows generated",
+    ),
     Column("mined_samples", "INTEGER", "the pool samples a mining-only plan mined"),
     Column("root_causes", "JSON", "the failure groups its gap analyses found, first found first: [name]"),
     Column("plan_dir", "TEXT", "its folder"),

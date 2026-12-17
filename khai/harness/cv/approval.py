@@ -42,7 +42,7 @@ def synthetic_data_notice(proposal: Mapping[str, Any]) -> str | None:
         return f"No synthetic data generation is used in this plan: {block['reason']}."
     verifier, follow_up = block["verifier"], block.get("follow_up_vlm")
     lines = [
-        f"Synthetic data generation is used in this plan: a round may generate synthetic images instead of "
+        f"Synthetic data generation is used in this plan: a round may generate synthetic images besides "
         f"mining, with {block['method']} ({SOURCES.get(block['source'], block['source'])}).",
         f"- Text-to-image model: {_service(block['text_to_image_model'])}",
         f"- Verifier ({verifier['kind']}): {_service(verifier)}",

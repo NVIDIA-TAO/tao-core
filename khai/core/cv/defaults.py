@@ -603,6 +603,12 @@ def default_values() -> dict[str, Any]:
                     "groups": SDG_GROUPS,
                     "generator": None,  # /model sdg
                     "verifier": None,  # /model sdg
+                    # NVIDIA TAO PeopleNet (ONNX, CPU): the host fetches it into the models store for a
+                    # plan that generates and passes the file's path
+                    "detector": {
+                        "source": "ngc://nvidia/tao/peoplenet:pruned_quantized_decrypted_v2.3.4",
+                        "file": "resnet34_peoplenet_int8.onnx",
+                    },
                     "vlm": None,  # the DEFT profile (/model deft vlm)
                 },
             },

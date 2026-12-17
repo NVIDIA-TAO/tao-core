@@ -105,7 +105,7 @@ def test_the_gateway_says_with_every_proposal_whether_the_plan_generates_synthet
     }
     shown = proposal_notices({"summary": {"synthetic_data": used}})["proposal_synthetic_data"]
     assert shown.splitlines() == [
-        "Synthetic data generation is used in this plan: a round may generate synthetic images instead of "
+        "Synthetic data generation is used in this plan: a round may generate synthetic images besides "
         "mining, with zimage_t2i_v2 (the model's own method).",
         "- Text-to-image model: z-image at http://generator.example/v1",
         "- Verifier (PAS verify service): https://verify.example",

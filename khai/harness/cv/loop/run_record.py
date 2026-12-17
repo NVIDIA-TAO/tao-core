@@ -556,7 +556,8 @@ def render(record: Mapping[str, Any]) -> str:
         "",
         f"{_fmt(budget['spent'])} of {_fmt(budget['limit'])} GPU-hours; "
         f"{_fmt(record['cost']['wall_hours'])} hours since the plan started; "
-        f"{_fmt(record['cost']['images_added'])} images added; {_tokens(record['cost']['planning_model'])}.",
+        f"{_fmt(record['cost']['images_added'])} samples (rows) added to training; "
+        f"{_tokens(record['cost']['planning_model'])}.",
         "",
         "## Next steps",
         "",
@@ -731,7 +732,8 @@ def _score_names(table: Sequence[Mapping[str, Any]], kpi: str) -> list[str]:
 
 
 def _added(action: Mapping[str, Any]) -> int | None:
-    """The images a round added: what it mined and what it generated; None when it recorded neither."""
+    """The samples (rows) a round added: the pool rows it mined and the synthetic rows it generated (an
+    image can have several captioned rows); None when it recorded neither."""
     counts = [count for count in (action.get("selected"), action.get("generated")) if count is not None]
     return sum(counts) if counts else None
 
