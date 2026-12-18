@@ -131,7 +131,7 @@ def create_app(
     from fastapi import Body, FastAPI, Query, Request
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
-    from pydantic import BaseModel
+    from pydantic import BaseModel, StrictBool, StrictStr
     from starlette.exceptions import HTTPException as StarletteHTTPException
 
     from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS, GpuSmokeRequest
@@ -139,8 +139,14 @@ def create_app(
     def respond(envelope: dict[str, Any]) -> JSONResponse:
         return JSONResponse(status_code=envelope["status"], content=envelope["body"])
 
+    class NewSessionBody(BaseModel, extra="forbid"):
+        input_grant: StrictStr | None = None
+
     class ChatBody(BaseModel):
         text: str
+
+    class ChatStreamBody(ChatBody):
+        show_commands: StrictBool = False
 
     class S3Body(BaseModel):
         endpoint_url: str
@@ -166,7 +172,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: Any) -> AsyncIterator[None]:
         # Register cleanup before starting: startup failures must also release RAG/model resources.
-        # Exit callbacks run in reverse: plans, smoke jobs, listener, chat, then RAG.
+        # Stop active GPU scripts before closing the listener that confirms their termination.
         async with AsyncExitStack() as cleanup:
             if close_resources is not None:
                 cleanup.push_async_callback(close_resources)
@@ -188,6 +194,8 @@ def create_app(
                 )
             if gpu_smoke is not None:
                 cleanup.push_async_callback(gpu_smoke.close)
+            if isinstance(service, SessionService) and service.gpu is not None:
+                cleanup.push_async_callback(service.gpu.close)
             if cv_compute is not None:
                 cv_compute.start(asyncio.get_running_loop())
             async def stop_plans():
@@ -298,9 +306,33 @@ def create_app(
     async def get_user() -> Any:
         return service.current_user()
 
+    @app.get("/v1/execution/environments")
+    async def execution_environments() -> Any:
+        return service.environments()
+
+    @app.get("/v1/sessions/{session_id}/artifacts")
+    async def script_artifacts(session_id: str) -> Any:
+        return await service.artifacts(session_id)
+
+    @app.get("/v1/sessions/{session_id}/provenance")
+    async def script_provenance(session_id: str, limit: int = Query(50), before: str | None = None) -> Any:
+        return await service.provenance(session_id, limit, before)
+
+    @app.get("/v1/sessions/{session_id}/provenance/{record_id}/diff")
+    async def workspace_diff(session_id: str, record_id: str) -> JSONResponse:
+        data = await service.workspace_diff(session_id, record_id)
+        return JSONResponse(content=data, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/v1/sessions/{session_id}/gpu-command", status_code=204)
+    async def cancel_script(session_id: str) -> Response:
+        await service.cancel_script(session_id)
+        return Response(status_code=204)
+
     @app.post("/v1/sessions", status_code=201)
-    async def create_session() -> Any:
-        return await service.create()
+    async def create_session(body: NewSessionBody | None = None) -> Any:
+        if body is None:
+            return await service.create()
+        return await service.create(body.input_grant)
 
     @app.get("/v1/sessions")
     async def list_sessions(limit: int = Query(50), cursor: str | None = None) -> Any:
@@ -315,6 +347,11 @@ def create_app(
         await service.delete(session_id)
         return Response(status_code=204)
 
+    @app.delete("/v1/sessions/{session_id}/inputs", status_code=204)
+    async def detach_inputs(session_id: str) -> Response:
+        await service.detach_inputs(session_id)
+        return Response(status_code=204)
+
     @app.get("/v1/sessions/{session_id}/messages")
     async def list_messages(session_id: str) -> Any:
         return await service.messages(session_id)
@@ -325,9 +362,9 @@ def create_app(
         return await handle.result()
 
     @app.post("/v1/sessions/{session_id}/chat/stream", response_class=StreamingResponse, responses=_SSE_RESPONSES)
-    async def chat_turn_stream(session_id: str, body: ChatBody) -> StreamingResponse:
+    async def chat_turn_stream(session_id: str, body: ChatStreamBody) -> StreamingResponse:
         # Validation errors surface here as normal HTTP errors, before the stream opens.
-        handle = await require_chat().start_turn(session_id, body.text)
+        handle = await require_chat().start_turn(session_id, body.text, show_commands=body.show_commands)
 
         async def events() -> AsyncIterator[str]:
             # A turn can think for minutes (the CV agent drafting a plan); keepalives keep the client's

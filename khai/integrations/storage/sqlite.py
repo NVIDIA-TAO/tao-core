@@ -40,6 +40,7 @@ from khai.core.contracts.scope import (
     InvocationKey,
     SessionKey,
 )
+from khai.core.contracts.script_provenance import ScriptRecord, patch_sha256, valid_record_id
 from khai.core.contracts.sessions import (
     ConversationMessage,
     SessionPage,
@@ -195,6 +196,7 @@ class SQLiteAgentStore:
         self.sessions = _Sessions(self)
         self.requests = _Requests(self)
         self.invocations = _Invocations(self)
+        self.provenance = _ScriptProvenance(self)
         self.exchanges = _Exchanges(self)
         self.coordinator = _Coordinator(self)
         self.memory = SQLiteMemory(self)
@@ -900,6 +902,161 @@ class _Invocations:
             return committed
 
         return await self._store._call(save)
+
+
+class _ScriptProvenance:
+    """One private script intent and at most one outcome per session and record ID."""
+
+    def __init__(self, store: SQLiteAgentStore) -> None:
+        self._store = store
+
+    async def start(self, session: SessionKey, record: ScriptRecord) -> None:
+        """Reserve the ID before execution. A duplicate intent never authorizes another launch."""
+        self._store._scope(session)
+        if not isinstance(record, ScriptRecord) or record.state != "pending":
+            raise ValidationError("invalid_script_intent", "Expected a pending script record")
+
+        def start(connection: sqlite3.Connection) -> None:
+            self._store._session(connection, session)
+            key = _RecordKey(kind="script_provenance", session=session, identifier=record.record_id)
+            if _read(connection, key) is not None:
+                raise ConflictError("script_already_started", "Script record already exists")
+            _write(connection, key, record)
+
+        await self._store._call(start)
+
+    async def reserve_process(
+        self, session: SessionKey, request_hash: str, action_hash: str, intent: ScriptRecord | None,
+    ) -> ScriptRecord | None:
+        """Reserve a scoped mutation before execution, including the script intent for starts."""
+        self._store._scope(session)
+        if intent is not None and intent.state != "pending":
+            raise ValidationError("invalid_script_intent", "Expected a pending script record")
+
+        def reserve(connection: sqlite3.Connection) -> ScriptRecord | None:
+            self._store._session(connection, session)
+            key = _RecordKey(kind="process_request", session=session, identifier=request_hash)
+            prior = _read(connection, key)
+            if prior is not None:
+                if prior["action"] != action_hash or (intent is None) != (prior["record_id"] is None):
+                    raise ConflictError("process_request_conflict", "Request ID already in use")
+                if intent is None:
+                    return None
+                original = _RecordKey(
+                    kind="script_provenance", session=session, identifier=prior["record_id"],
+                )
+                value = _read(connection, original)
+                if value is None or value.get("record_id") != original.identifier:
+                    raise ProviderError("invalid_script_identity", "Missing or inconsistent process record")
+                return ScriptRecord.from_dict(value)
+            if intent is not None:
+                script = _RecordKey(kind="script_provenance", session=session, identifier=intent.record_id)
+                if _read(connection, script) is not None:
+                    raise ConflictError("script_already_started", "Script record already exists")
+                _write(connection, script, intent)
+            record_id = intent.record_id if intent is not None else None
+            _write(connection, key, {"action": action_hash, "record_id": record_id})
+            return None
+
+        return await self._store._call(reserve)
+
+    def _record(
+        self, connection: sqlite3.Connection, session: SessionKey, record_id: str,
+    ) -> ScriptRecord | None:
+        self._store._stored_session(connection, session)
+        if not valid_record_id(record_id):
+            raise ValidationError("invalid_record_id", "Expected a script record ID")
+        value = _read(connection, _RecordKey(kind="script_provenance", session=session, identifier=record_id))
+        if value is None:
+            return None
+        record = ScriptRecord.from_dict(value)
+        if record.record_id != record_id:
+            raise ProviderError("invalid_script_identity", "Stored script identity is inconsistent")
+        return record
+
+    async def get(self, session: SessionKey, record_id: str) -> ScriptRecord | None:
+        return await self._store._read_call(lambda connection: self._record(connection, session, record_id))
+
+    async def load_patch(self, session: SessionKey, record_id: str) -> str | None:
+        """Read both rows in a single scoped snapshot. Never return an unverified patch."""
+        def load(connection: sqlite3.Connection) -> str | None:
+            record = self._record(connection, session, record_id)
+            if not record or record.state != "succeeded" or record.request.get("tool") != "workspace_diff":
+                return None
+            key = _RecordKey(kind="workspace_diff", session=session, identifier=record_id)
+            value = _read(connection, key)
+            if not isinstance(value, dict):
+                raise ProviderError("missing_patch", "Stored patch is missing")
+            if type(value.get("version")) is not int or value["version"] != 1:
+                raise SchemaVersionError("unsupported_patch_schema", "Unsupported patch format")
+            patch = value.get("patch")
+            digest = patch_sha256(patch)
+            if digest is None or digest != record.result.get("patch_sha256"):
+                raise ProviderError("invalid_patch", "Stored patch failed verification")
+            return patch
+
+        return await self._store._read_call(load)
+
+    async def finish(self, session: SessionKey, record: ScriptRecord, *, patch: str | None = None) -> None:
+        """Atomically finalize an existing intent, accepting identical completion retries."""
+        self._store._scope(session)
+        if not isinstance(record, ScriptRecord) or record.state == "pending":
+            raise ValidationError("invalid_script_result", "Expected a completed script record")
+        if record.request.get("tool") == "workspace_diff" and record.state == "succeeded":
+            digest = patch_sha256(patch)
+            if digest is None or digest != record.result.get("patch_sha256"):
+                raise ValidationError("invalid_patch", "Expected a patch matching the recorded digest")
+        elif patch is not None:
+            raise ValidationError("unexpected_patch", "Only a successful workspace diff can retain a patch")
+
+        def finish(connection: sqlite3.Connection) -> None:
+            self._store._session(connection, session)
+            key = _RecordKey(kind="script_provenance", session=session, identifier=record.record_id)
+            value = _read(connection, key)
+            if value is None:
+                raise NotFoundError("script_not_found", "Script intent was not found")
+            stored = ScriptRecord.from_dict(value)
+            pending = stored.state == "pending"
+            expected = replace(record, state="pending", result={}) if pending else record
+            # Compare canonical JSON so values such as true and 1 remain distinct.
+            if _json(stored) != _json(expected):
+                raise ConflictError("script_record_conflict", "Script intent or outcome changed")
+            if pending:
+                if patch is not None:
+                    export = _RecordKey(kind="workspace_diff", session=session, identifier=record.record_id)
+                    _write(connection, export, {"version": 1, "patch": patch})
+                _write(connection, key, record)
+
+        await self._store._call(finish)
+
+    async def list(
+        self, session: SessionKey, limit: int, before: str | None
+    ) -> tuple[tuple[ScriptRecord, ...], str | None]:
+        """Read a newest-first page scoped to the complete session key."""
+        self._store._scope(session)
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValidationError("invalid_page_size", "Page size must be between 1 and 200")
+        if before is not None and not valid_record_id(before):
+            raise ValidationError("invalid_script_cursor", "Expected a script record ID")
+
+        def load(connection: sqlite3.Connection) -> tuple[tuple[ScriptRecord, ...], str | None]:
+            self._store._stored_session(connection, session)
+            sql = "SELECT identifier,payload FROM records WHERE kind='script_provenance' AND session_key=?"
+            params = [_json(session)]
+            if before is not None:
+                sql += " AND identifier<?"
+                params.append(before)
+            sql += " ORDER BY identifier DESC LIMIT ?"
+            rows = connection.execute(sql, (*params, limit + 1)).fetchall()
+            records = []
+            for identifier, payload in rows[:limit]:
+                record = ScriptRecord.from_dict(json.loads(payload))
+                if record.record_id != identifier:
+                    raise ProviderError("invalid_script_identity", "Stored script identity is inconsistent")
+                records.append(record)
+            return tuple(records), records[-1].record_id if len(rows) > limit else None
+
+        return await self._store._read_call(load)
 
 
 class _Exchanges:

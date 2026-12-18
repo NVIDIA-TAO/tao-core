@@ -88,6 +88,14 @@ class ChatCliTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(out.split()), 1)
 
+    def test_show_commands_reports_no_execution_for_a_text_only_answer(self):
+        self.start(ScriptedLLM())
+        session = self.run_cli("session", "new", "--no-chat")[1].strip()
+        code, out, err = self.run_cli("session", "resume", session, "--show-commands", typed=["hi", "/exit"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Intake did not call a Python or Bash tool this turn.", out)
+        self.assertIn("khai> echo: hi", out)
+
     def test_resume_shows_history_then_continues_the_same_conversation(self):
         llm = ScriptedLLM()
         self.start(llm)

@@ -214,8 +214,11 @@ class LLMSettings:
     deft: DeftModelSettings | None = None
     effort: str = DEFAULT_LLM_EFFORT
     sdg: SdgSettings | None = None
+    supports_tools: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.supports_tools) is not bool:
+            raise ValidationError("invalid_llm_setting", "supports_tools must be a boolean")
         for name in ("model_name", "base_url", "api_key_env_var"):
             if type(getattr(self, name)) is not str or not getattr(self, name).strip():
                 raise ValidationError("invalid_llm_setting", f"{name} must be non-empty text")
@@ -282,6 +285,9 @@ class LLMSettings:
     def from_environment(cls, environment: Mapping[str, str]) -> "LLMSettings | None":
         """Read harness and DEFT model settings, keeping credentials in the process environment."""
         compaction = CompactionSettings.from_environment(environment)
+        tools = environment.get("KHAI_LLM_SUPPORTS_TOOLS", "true").strip().lower()
+        if tools not in ("true", "false"):
+            raise ValidationError("invalid_llm_setting", "KHAI_LLM_SUPPORTS_TOOLS must be true or false")
         model = environment.get("KHAI_LLM_MODEL", "").strip()
         deft = DeftModelSettings.from_environment(environment)
         if not model:  # no model: no compaction either, unless KHAI_CONTEXT_COMPACTION asks for it
@@ -290,6 +296,7 @@ class LLMSettings:
             return None
         return cls(
             model_name=model,
+            supports_tools=tools == "true",
             max_context_tokens=_optional_int(environment, "KHAI_LLM_MAX_CONTEXT_TOKENS"),
             max_output_tokens=_optional_int(environment, "KHAI_LLM_MAX_OUTPUT_TOKENS"),
             base_url=_required_text(environment, "KHAI_LLM_BASE_URL"),

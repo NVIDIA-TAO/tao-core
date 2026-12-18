@@ -34,7 +34,7 @@ from khai.core.contracts.requests import UserRequest
 from khai.core.contracts.runtime import Publication, RuntimeCommit, RuntimeReceipt
 from khai.core.contracts.scope import ExchangeKey, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage, SessionState
-from khai.core.contracts.tools import ToolFailure, ToolFailureKind, ToolResult
+from khai.core.contracts.tools import ToolCall, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import (
     ConflictError,
     ErrorCategory,
@@ -59,6 +59,7 @@ from khai.harness.planning.ports import PlanAgent
 from khai.harness.sessions.lifecycle import SessionLifecycle, require_gateway_message
 from khai.harness.tools.loop import ToolLoopResult
 from khai.harness.tools.registry import ToolContext
+from khai.harness.tools.sandbox import command_preview
 
 API_VERSION = 1  # wire version of the chat events and replies
 CHAT_STATE_VERSION = 2  # layout of AgentCheckpoint.state written by this service (2: history_window, context)
@@ -72,7 +73,8 @@ _END = object()
 @dataclass(frozen=True, kw_only=True)
 class ChatEvent:
     """One server-sent event: ``accepted``, a ``tool`` for each tool call the gateway agent makes (its
-    ``tool`` name and a ``summary`` snippet of its arguments), then ``message`` or ``error``, then
+    ``tool`` name and a ``summary`` snippet of its arguments), optional ``command`` and
+    ``command_result`` previews for scripts, then ``message`` or ``error``, then
     ``done``; a stream that asks for them also gets a ``keepalive`` for each silent interval."""
 
     name: str
@@ -104,7 +106,8 @@ class _Outcome:
 class _Channel:
     """Ordered events for one turn. ``end`` is idempotent, so any code path may close the stream."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, show_commands: bool = False) -> None:
+        self.show_commands = show_commands
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self.ended = False
         self.complete = False  # the turn emitted all of its own events (success or failure)
@@ -237,11 +240,12 @@ class ChatService:
         self._current_agent = agent
         self._on_plans_changed = on_plans_changed
 
-    async def start_turn(self, session_id: str, text: str) -> TurnHandle:
+    async def start_turn(self, session_id: str, text: str, *, show_commands: bool = False) -> TurnHandle:
         """Validate the request, then run the turn in a task that outlives the caller.
 
         Raises before any persistence for an unknown session, empty or oversized text, or a
-        turn already running in the session.
+        turn already running in the session. Command previews are opt-in, only on this turn's
+        stream. They are never appended to the transcript or replayed on resume.
         """
         if not text.strip():
             raise ValidationError("empty_request", "A message needs text")
@@ -255,7 +259,7 @@ class ChatService:
         except BaseException:
             self._end_turn(session_id)
             raise
-        channel = _Channel()
+        channel = _Channel(show_commands=show_commands)
         token = self._turn_agent.set(self._current_agent)
         try:
             task = asyncio.create_task(self._run(session, text, channel))
@@ -665,17 +669,19 @@ class ChatService:
                 requests=(request,),
             )
         )
-        queue.put(
-            ChatEvent(
-                name="accepted",
-                data={
-                    "api_version": API_VERSION,
-                    "session_id": key.session_id,
-                    "request_id": request_id,
-                    "message_id": user_message.message_id,
-                },
-            )
-        )
+
+        def emit(name: str, **fields: Any) -> None:
+            queue.put(ChatEvent(name=name, data={
+                "api_version": API_VERSION, "session_id": key.session_id, "request_id": request_id, **fields,
+            }))
+
+        def command_activity(call: ToolCall, result: ToolResult | None) -> None:
+            preview = command_preview(call, result)
+            if preview is not None:
+                emit("command" if result is None else "command_result", **preview)
+
+        accepted = {"show_commands": True} if queue.show_commands else {}
+        emit("accepted", message_id=user_message.message_id, **accepted)
         failure: KhaiError | None = None
         answer: ToolLoopResult | None = None
 
@@ -688,18 +694,9 @@ class ChatService:
             invocation_id=invocation_key.invocation_id,
             checkpoint=checkpoint,
             user_prompts=_user_prompts(prepared.transcript),
-            on_tool=lambda tool, summary: queue.put(
-                ChatEvent(
-                    name="tool",
-                    data={
-                        "api_version": API_VERSION,
-                        "session_id": key.session_id,
-                        "request_id": request_id,
-                        "tool": tool,
-                        "summary": summary,
-                    },
-                )
-            ),
+            on_tool=lambda tool, summary: emit("tool", tool=tool, summary=summary),
+            on_tool_activity=command_activity if queue.show_commands else None,
+            on_script_progress=(lambda d: emit("command_progress", **d)) if queue.show_commands else None,
         )
         window = await self._history_window(prepared)
         try:

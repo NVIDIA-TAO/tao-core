@@ -45,7 +45,6 @@ its error).
 import hashlib
 import json
 import logging
-import re
 import signal
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -72,7 +71,7 @@ from khai.core.cv.vocab import ArtifactSchema, ErrorCode, IdPrefix, Operation, S
 from khai.core.errors import ErrorCategory, ErrorInfo, KhaiError
 from khai.harness.cv.errors import RunCancelled
 from khai.harness.cv.ids import new_id
-from khai.harness.logs import log_event
+from khai.harness.logs import log_event, mask_secrets
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -91,24 +90,12 @@ KILLED_EXIT = 128 + signal.SIGKILL  # the exit code of a process killed by SIGKI
 # A failed Job's error ends with the last lines of its output (its traceback), bounded.
 LOG_TAIL_LINES = 12
 LOG_TAIL_CHARS = 1500
-SECRET = re.compile(  # an ``Authorization: Bearer <token>`` header loses its token, not just "Bearer"
-    r"(?i)((?:api[_-]?key|token|secret|password|authorization)[\"']?\s*[=:]\s*)(?:bearer\s+)?\S+|bearer\s+\S+"
-    r"|sk-[\w-]{8,}|nvapi-[\w-]{8,}|hf_[A-Za-z0-9]{8,}"
-)
-# A URL's query: a signed download URL carries its credentials there (NGC's, Hugging Face's, S3's).
-URL_QUERY = re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]*")
 # A Job's arguments in its log line (``loggable``): a longer string is cut, a longer list keeps its first
 # items and counts the rest, and a nested value still longer as JSON is replaced by its size. Most
 # Jobs' arguments are a few kilobytes; a component Job's inline request can be megabytes.
 LOGGED_STRING_CHARS = 500
 LOGGED_LIST_ITEMS = 10
 LOGGED_VALUE_CHARS = 8000
-
-
-def mask_secrets(text: str) -> str:
-    """``text`` with secret-looking values (``SECRET``) and every URL's query string masked."""
-    text = URL_QUERY.sub(r"\1?[redacted]", text)
-    return SECRET.sub(lambda match: f"{match.group(1) or ''}[redacted]", text)
 
 
 def masked_json(value: Any) -> Any:

@@ -22,6 +22,8 @@ dependencies = [
 compute = ["docker>=7.1,<8", "pydantic>=2.11,<3", "requests>=2.26,<3", "websockets>=16,<17"]
 openai = ["httpx>=0.27,<1"]
 s3 = ["boto3>=1.40.28,<2"]
+# Opt-in sandbox provider for a development gateway running on the host.
+sandbox = ["openshell>=0.1.6,<0.2; python_version >= '3.11'"]
 tokenizer = ["transformers>=4.45,<6", "jinja2>=3.1,<4"]
 # Document retrieval. Indexing is embedded; model and PDF dependencies are independently optional.
 rag-index = ["sqlite-vec>=0.1.6,<0.2"]

@@ -22,10 +22,9 @@ from typing import TYPE_CHECKING, Any
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
 from khai.core.errors import ConflictError, NotFoundError, ValidationError
-from khai.core.validation import require_non_empty, validate_json, validate_schema
+from khai.core.validation import digest, require_non_empty, validate_json, validate_schema
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.context.summaries import CompactionPolicy
-from khai.harness.cv.schema import digest
 
 if TYPE_CHECKING:
     from khai.harness.tools.dispatcher import ToolDispatcher
@@ -131,6 +130,7 @@ class AgentDefinition:
     model: AgentModelConfig
     limits: ExecutionLimits
     allowed_tools: tuple[ToolRef, ...] = ()
+    allowed_skills: tuple[str, ...] = ()
     handoff_targets: tuple[AgentRef, ...] = ()
     input_schema: Mapping[str, Any] | None = field(default=None, repr=False)
     output_schema: Mapping[str, Any] | None = field(default=None, repr=False)
@@ -160,6 +160,7 @@ class AgentDefinition:
                 "invalid_context_capacity", "Model output and safety reserve must leave input capacity"
             )
         _require_tuple("allowed_tools", self.allowed_tools, ToolRef)
+        _require_tuple("allowed_skills", self.allowed_skills, str)
         _require_tuple("handoff_targets", self.handoff_targets, AgentRef)
         names = [tool.name for tool in self.allowed_tools]
         if len(names) != len(set(names)):
@@ -228,6 +229,7 @@ class AgentDefinition:
                 "model": self.model.to_dict(),
                 "limits": asdict(self.limits),
                 "tools": dispatcher.binding_fingerprint(self.allowed_tools),
+                **({"allowed_skills": self.allowed_skills} if self.allowed_skills else {}),
                 "handoff_targets": [target.to_dict() for target in self.handoff_targets],
                 "input_schema": _thaw(self.input_schema),
                 "output_schema": _thaw(self.output_schema),

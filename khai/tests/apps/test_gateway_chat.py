@@ -156,6 +156,10 @@ class GatewayChatTests(TemporaryDirectoryMixin, unittest.TestCase):
     def test_invalid_requests_get_normal_http_errors_before_any_stream_opens(self):
         client = self.build(ScriptedLLM())
         session_id = self.new_session(client)
+        invalid = client.post(
+            f"/v1/sessions/{session_id}/chat/stream", json={"text": "hi", "show_commands": "true"}
+        )
+        self.assertEqual(invalid.status_code, 422)
         for suffix in ("chat", "chat/stream"):
             with self.subTest(suffix=suffix):
                 unknown = client.post(f"/v1/sessions/missing/{suffix}", json={"text": "hi"})

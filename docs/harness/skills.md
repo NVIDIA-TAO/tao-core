@@ -18,20 +18,24 @@ The instructions follow the front matter. Any other files in the folder (referen
 served one at a time. Every file must be UTF-8 text of at most 32 KiB (`MAX_FILE_BYTES`); hidden
 files and `__pycache__` are skipped.
 
-- `load_skills(root=SKILLS_ROOT)` reads every skill folder once, at start-up, in name order. A
-  folder that is not a valid skill raises `invalid_skill`, so the gateway does not start. Nothing
-  outside `khai/skills/` is loaded: an installation cannot add or override skills.
+- `load_skills(root=SKILLS_ROOT, names=None)` reads the selected skill folders once, at start-up,
+  in name order. By default it loads every skill. Without CV the script-enabled gateway selects
+  only `run-code`, so unrelated files cannot change its bundle digest. A missing or invalid
+  selected skill raises `invalid_skill`. The gateway reads its skills from `khai/skills/`.
 - `Skills.add_to(definition, names)` appends the index of the agent's own skills (`names`) to its
-  instructions and adds the `skill_load` tool; a name the bundle lacks raises `invalid_skill`. The
-  index gives each skill's name and description and tells the agent to load a skill before it acts
-  in the situation the skill covers. No skill's instructions are put in a prompt up front.
+  instructions, sets `AgentDefinition.allowed_skills` and adds the `skill_load` tool. A name the
+  bundle lacks raises `invalid_skill`. The index gives each skill's name and description and
+  tells the agent to load a skill before it acts in the situation the skill covers. No skill's
+  instructions are put in a prompt up front.
 - `skill_load` (`Skills.binding()`, read-only) takes `name` and an optional `file`. Without
   `file`, it returns the skill's instructions (`SKILL.md` without its front matter) and the names
-  of its other files; with `file`, that file's text. An unknown skill or file is refused
-  (`invalid_arguments`), with the names that exist.
-- `Skills.digest` is a SHA-256 over every file's path and content. It is the `skill_load`
-  binding's `implementation_version`, so changing any skill changes the fingerprint of every agent
-  that can load skills.
+  of its other files. With `file`, it returns that file's text. The tool loop sets
+  `ToolContext.allowed_skills` from the agent definition on each invocation. The shared loader
+  refuses unlisted skills and files (`invalid_arguments`) and lists only the role's choices.
+  A context without grants cannot load any skills.
+- `Skills.digest` is a SHA-256 over the paths and content of the selected files. It is the
+  `skill_load` binding's `implementation_version`, so changes to the bundle affect the fingerprint
+  of every agent using that binding. The fingerprint also covers the role's granted skill names.
 
 The factory registers the `skill_load` binding and gives each agent its skills. The plan supervisor
 (`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
@@ -45,11 +49,18 @@ every wake-up and names five skills (`SKILLS`):
 | `next-teacher` | its decision is the next teacher: `catalog`, `model`, `revision_validate`, `propose` |
 | `run-report` | the plan ends: the final report Intake gives the user |
 
-With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
-`exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
-standard library, bash tools, no network, the datasets read-only, a working folder kept between scripts),
-its limits and how to work in it. A long script result is summarized like any other long result
-(below), so the skill tells the agent to keep long output in a file and print only what it needs.
+With a code sandbox (`tools/sandbox.py`), Intake gets `exec_bash`, `exec_python` and the `run-code`
+skill, including when CV is disabled. When configured, the CV agent and the plan supervisor also
+receive them. Feedback has no script access. Intake alone gets [`inspect_reference`](../integrations/code-sandbox.md#inspect-a-reference-before-reproducing-a-result)
+to check accessible implementations before choosing numerical settings and
+[`compare_results`](../integrations/code-sandbox.md#compare-numerical-results) to compare observed
+measurements against a supplied baseline. The skill explains how to
+distinguish configuration values, code hints and measured runtime settings.
+It also describes the private working folder shared
+within one conversation, script limits and the optional `KHAI_INPUTS_JSON` list of read-only paths.
+The CV instructions cover dataset staging separately. A long script result is summarized like any
+other long result (below), so the skill tells the agent to keep long output in a file and print only
+what it needs.
 
 ## Long tool results and skills in a run's context
 

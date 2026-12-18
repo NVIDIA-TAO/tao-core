@@ -8,6 +8,8 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from khai.core.contracts.script_provenance import patch_sha256, valid_project_metadata, valid_record_id
+
 if TYPE_CHECKING:
     import httpx
 
@@ -40,6 +42,7 @@ class GatewayClient:
 
         self._http = httpx.Client(
             base_url=base_url,
+            trust_env=False,  # Keep local gateway traffic, including one-use grants, off HTTP proxies.
             timeout=timeout_seconds,
             transport=transport,
         )
@@ -71,8 +74,79 @@ class GatewayClient:
     def get_user(self) -> dict[str, Any]:
         return self._request("GET", "/v1/user")
 
-    def create_session(self) -> dict[str, Any]:
-        return self._request("POST", "/v1/sessions")
+    def environments(self) -> dict[str, Any]:
+        """List configured GPU image and advertised local devices."""
+        return self._request("GET", "/v1/execution/environments")
+
+    def artifacts(self, session_id: str) -> dict[str, Any]:
+        """Read the verified local paths of this session's exports."""
+        return self._request("GET", f"/v1/sessions/{_segment(session_id)}/artifacts", timeout=120)
+
+    def provenance(self, session_id: str, limit: int = 50, before: str | None = None) -> dict[str, Any]:
+        """Read one page of this session's script execution records, newest first."""
+        params: dict[str, Any] = {"limit": limit}
+        if before is not None:
+            params["before"] = before
+        page = self._request("GET", f"/v1/sessions/{_segment(session_id)}/provenance", params=params)
+        if page.get("session_id") != session_id:
+            raise GatewayError("invalid_response", "The gateway did not confirm the requested session")
+        records, cursor = page.get("records"), page.get("next_before")
+        if (not isinstance(records, list) or len(records) > limit or "next_before" not in page
+                or (cursor is not None and (not isinstance(cursor, str) or not cursor or not records))):
+            raise GatewayError("invalid_response", "Invalid script history page")
+        return page
+
+    def _verified_export(self, session_id: str, record_id: str) -> dict[str, Any]:
+        """Check the requested identities and the exact patch bytes before use."""
+        if not valid_record_id(record_id):
+            raise GatewayError("invalid_record_id", "Expected a full workspace_diff record ID")
+        data = self._request("GET", f"/v1/sessions/{_segment(session_id)}/provenance/{record_id}/diff")
+        patch = data.get("patch")
+        digest = patch_sha256(patch)
+        if (data.get("session_id") != session_id or data.get("record_id") != record_id
+                or digest is None or data.get("patch_sha256") != digest):
+            raise GatewayError("invalid_response", "Could not verify the requested patch")
+        return data
+
+    def workspace_diff(self, session_id: str, record_id: str) -> str:
+        """Read a patch, including exports made without a host grant."""
+        return self._verified_export(session_id, record_id)["patch"]
+
+    def project_export(self, session_id: str, record_id: str) -> dict[str, Any]:
+        """Read an exact host-bound project proposal for local review."""
+        data = self._verified_export(session_id, record_id)
+        project = data.get("project")
+        if not valid_project_metadata(project):
+            raise GatewayError(
+                "project_unavailable", "No verified host project binding. Use session diff to export the patch.",
+            )
+        return {
+            "session_id": session_id, "record_id": record_id, "patch": data["patch"],
+            "patch_sha256": data["patch_sha256"], **project,
+        }
+
+    def cancel_script(self, session_id: str) -> None:
+        """Cancel the active GPU command and wait for termination evidence."""
+        self._request("DELETE", f"/v1/sessions/{_segment(session_id)}/gpu-command", timeout=60)
+
+    def create_session(
+        self, *, input_grant: str | None = None, gpu_worker: str | None = None,
+        gpu_device: int = 0, has_inputs: bool = True,
+    ) -> dict[str, Any]:
+        """Create a session. Provisioning a verified input sandbox may take longer than a normal POST."""
+        if input_grant is None:
+            return self._request("POST", "/v1/sessions")
+        session = self._request("POST", "/v1/sessions", json={"input_grant": input_grant}, timeout=240.0)
+        if has_inputs and session.get("read_only_inputs") is not True:
+            raise GatewayError(
+                "host_inputs_unavailable", "The gateway did not confirm read-only inputs. Check its version."
+            )
+        if gpu_worker is not None:
+            gpu = session.get("pytorch", {})
+            if (gpu.get("available") is not True or gpu.get("worker") != gpu_worker
+                    or gpu.get("device") != gpu_device):
+                raise GatewayError("gpu_unavailable", "The gateway did not confirm the selected GPU")
+        return session
 
     def list_sessions(self, limit: int = 50, cursor: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {"limit": limit}
@@ -85,6 +159,12 @@ class GatewayClient:
 
     def delete_session(self, session_id: str) -> None:
         self._request("DELETE", f"/v1/sessions/{_segment(session_id)}")
+
+    def detach_inputs(self, session_id: str) -> None:
+        """Wait for the current command to finish and the input sandbox to be removed."""
+        self._request(
+            "DELETE", f"/v1/sessions/{_segment(session_id)}/inputs", timeout=STREAM_READ_TIMEOUT_SECONDS + 120,
+        )
 
     def list_messages(self, session_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/sessions/{_segment(session_id)}/messages")
@@ -110,7 +190,9 @@ class GatewayClient:
         """Send one message and wait for the complete, saved reply."""
         return self._request("POST", f"/v1/sessions/{_segment(session_id)}/chat", json={"text": text})
 
-    def chat_stream(self, session_id: str, text: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    def chat_stream(
+        self, session_id: str, text: str, *, show_commands: bool = False
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
         """Send one message over server-sent events and yield ``(event, data)`` pairs.
 
         The server always ends a turn with ``done``; a stream that stops earlier is an error,
@@ -118,7 +200,7 @@ class GatewayClient:
         """
         return self._event_stream(
             f"/v1/sessions/{_segment(session_id)}/chat/stream",
-            {"text": text},
+            {"text": text, "show_commands": True} if show_commands else {"text": text},
             "The reply stream ended early; check the session history",
         )
 

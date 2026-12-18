@@ -11,7 +11,7 @@ An agent never gets a skill's instructions up front. ``Skills.add_to`` appends t
 agent's own skills (each one's name and description) to its instructions and gives it the
 ``skill_load`` tool, which returns a skill's instructions and the names of its other files, or one
 of those files.
-``load_skills`` reads the bundle once at start-up and refuses it if any skill is invalid; nothing
+``load_skills`` reads the selected bundle once at start-up and refuses it if any skill is invalid; nothing
 outside ``khai/skills/`` is loaded. The bundle's digest is the ``skill_load`` binding's
 implementation version, so a changed skill changes the fingerprint of every agent that loads it.
 """
@@ -109,10 +109,11 @@ class Skills:
             definition,
             instructions=f"{definition.instructions}\n\n{self.index(names)}",
             allowed_tools=(*definition.allowed_tools, SKILL_LOAD_REF),
+            allowed_skills=tuple(names),
         )
 
     def binding(self) -> BoundTool:
-        """The read-only ``skill_load`` tool over this bundle."""
+        """One read-only loader for all roles. Each turn may read only its advertised skills."""
         return BoundTool(
             definition=SKILL_LOAD_DEFINITION,
             handler=self._load,
@@ -124,8 +125,8 @@ class Skills:
         self, arguments: Mapping[str, Any], context: ToolContext
     ) -> Mapping[str, Any] | ToolFailure:
         skill = self.skills.get(arguments["name"])
-        if skill is None:
-            names = ", ".join(self.skills)
+        if skill is None or skill.name not in context.allowed_skills:
+            names = ", ".join(context.allowed_skills) or "none"
             return _refused(f"No skill is named {arguments['name']!r}. The skills are: {names}")
         file = arguments.get("file")
         if file is None:
@@ -136,8 +137,10 @@ class Skills:
         return {"skill": skill.name, "file": file, "content": skill.files[file]}
 
 
-def load_skills(root: Path = SKILLS_ROOT) -> Skills:
-    """Read every skill folder under ``root``, in name order. Raises ``invalid_skill`` for a folder
+def load_skills(root: Path = SKILLS_ROOT, *, names: Sequence[str] | None = None) -> Skills:
+    """Read selected skill folders under ``root`` (by default, all) in name order.
+
+    Only selected files affect the bundle digest. Raises ``invalid_skill`` for a folder
     that is not a valid skill (a missing ``SKILL.md``, bad front matter, a ``name`` that differs
     from the folder's, an empty description or instructions, a file over ``MAX_FILE_BYTES`` or not
     UTF-8), so an invalid bundle stops start-up."""
@@ -145,9 +148,15 @@ def load_skills(root: Path = SKILLS_ROOT) -> Skills:
         raise ValidationError("invalid_skill", "The skills folder does not exist", {"path": str(root)})
     digest = hashlib.sha256()
     skills: dict[str, Skill] = {}
-    for folder in sorted(path for path in root.iterdir() if path.is_dir() and not _ignored(path.name)):
+    for folder in sorted(root.iterdir()):
+        if names is not None and folder.name not in names:
+            continue
+        if _ignored(folder.name) or not folder.is_dir():
+            continue
         skill = _load_skill(folder, digest)
         skills[skill.name] = skill
+    if names is not None and (missing := sorted(set(names) - skills.keys())):
+        raise ValidationError("invalid_skill", "Requested skills do not exist", {"skills": missing})
     return Skills(skills=MappingProxyType(skills), digest=digest.hexdigest())
 
 

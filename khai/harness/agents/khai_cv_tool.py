@@ -66,6 +66,15 @@ are JSON objects.
 - Never invent plan state, values or ids: report only what the tools returned.
 """
 
+CV_SCRIPT_RULES = """
+
+## Dataset files in scripts
+
+Scripts can read only the datasets, plan folders and previous derived files explicitly granted
+to this conversation. Keep inputs unchanged. Stage a new dataset in `derived/<name>` inside your
+private working folder. Staging ends when the gateway shuts down. Only the application can publish
+a granted name to the site's data store. Never treat a staged copy as a published dataset."""
+
 
 @dataclass(frozen=True)
 class KhaiCvRole:

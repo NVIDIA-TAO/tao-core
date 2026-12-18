@@ -30,6 +30,7 @@ from dataclasses import replace
 from typing import Any
 
 from khai.core.contracts.llm import FinishReason, LLMRequest, LLMTurn, Message, Role
+from khai.core.contracts.script_provenance import valid_record_id
 from khai.core.contracts.tools import ToolCall, ToolResult
 from khai.core.errors import KhaiError, ProviderError
 from khai.core.interfaces.llm import LLMPort
@@ -83,6 +84,14 @@ def request_exchange(
             message = Message.from_tool_result(ToolResult.succeeded(result.call_id, {"cleared": CLEARED}))
         elif result is not None and index < read and result.call_id in summaries:
             output = {"summary": summaries[result.call_id], "note": SUMMARIZED}
+            source = result.output or {}
+            # Preserve exact handles even when an LLM shortens free-form output.
+            if valid_record_id(source.get("handle")):
+                for key in ("handle", "state", "next_cursor", "exit_code", "stopped", "cleanup", "gap"):
+                    if key in source:
+                        output[key] = source[key]
+            if valid_record_id(source.get("provenance_id")):
+                output["provenance_id"] = source["provenance_id"]
             message = Message.from_tool_result(ToolResult.succeeded(result.call_id, output))
         shown.append(message)
     return tuple(shown)

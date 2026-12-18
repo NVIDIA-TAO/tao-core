@@ -1,0 +1,244 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""One disposable, offline GPU Project per script, over the registered worker's normal Job API."""
+
+import asyncio
+import json
+import os
+import sqlite3
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from khai.core.contracts.callbacks import ExecutionRef
+from khai.core.contracts.compute_projects import ProjectKey, ProjectSpec, ProjectState, project_handle
+from khai.core.contracts.jobs import BindMount, ContainerSpec, JobKey, JobSpec, JobState, ResourceRequirements
+from khai.core.contracts.worker_channels import WorkerRegistration, machine_identity, same_machine
+from khai.core.errors import KhaiError, NotFoundError, ProviderError, ValidationError
+from khai.core.interfaces.compute import ComputePort
+from khai.integrations.compute.backends.registered import registered_controller
+from khai.integrations.compute.connections import HostWorkerListener
+from khai.integrations.compute.transport import RequestNotSentError
+
+_STARTUP_SECONDS = 30
+_CLEANUP_SECONDS = 25
+_RESULT_GRACE = 5
+_POLL = 0.25
+_EVENT = Callable[[dict[str, Any]], None]
+_ERRORS = (KhaiError, OSError, sqlite3.Error, asyncio.TimeoutError)
+
+
+def _requests(
+    registration: WorkerRegistration, image: str, gpu: int, mounts: tuple[BindMount, ...],
+    argv: tuple[str, ...], timeout: int, identity: str,
+) -> tuple[ProjectSpec, JobSpec]:
+    """The trusted launcher reads the actual script from its private command bind."""
+    uid, gid = os.geteuid(), os.getegid()
+    if (
+        not uid or not gid or type(timeout) is not int or not 1 <= timeout <= 600
+        or type(gpu) is not int or not any(device.index == gpu for device in registration.gpus)
+        or len(argv) != 6 or argv[:4] != ("python3", "-I", "-B", "-c")
+        or [m.target for m in mounts if not m.read_only] != ["/sandbox"]
+        or not any(m.read_only and m.target == "/khai-command" for m in mounts)
+    ):
+        raise ValidationError("invalid_gpu_profile", "Invalid isolated GPU script request")
+    key = ProjectKey(
+        scope=registration.scope, target_id=registration.target_id, plan_id=identity, project_id=identity,
+    )
+    # A host crash must not leave an idle container alive indefinitely, even if heartbeats continue.
+    container = ContainerSpec(
+        image=image, mounts=mounts, workdir="/sandbox",
+        argv=("python3", "-I", "-B", "-c", f"import time; time.sleep({timeout + 60})"),
+        environment={
+            "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1",
+            "NVIDIA_VISIBLE_DEVICES": str(gpu),
+        },
+        resources=ResourceRequirements(
+            cpu_millis=4000, memory_bytes=24 * 1024**3, gpu_devices=(str(gpu),),
+        ),
+        docker_options={
+            "isolated_script": True, "user": f"{uid}:{gid}", "read_only": True, "init": True,
+            "network_mode": "none", "ipc_mode": "private", "shm_size": "2g",
+        },
+    )
+    project = ProjectSpec(key=key, container=container, execution_budget_seconds=timeout + _RESULT_GRACE)
+    execution = ExecutionRef(plan_id=key.plan_id, project_id=key.project_id, run_id=identity, job_id=identity)
+    job = JobSpec(
+        key=JobKey(scope=key.scope, target_id=key.target_id, execution=execution),
+        submission_key=identity, container=replace(container, argv=argv),
+    )
+    return project, job
+
+
+def _last_frame(text: str) -> dict[str, Any]:
+    """Ignore partial journal writes and never forward unframed worker diagnostics."""
+    head, newline, _ = text.rpartition("\n")
+    if newline:
+        try:
+            frame = json.loads(head.rsplit("\n", 1)[-1])
+        except (ValueError, RecursionError):
+            return {}
+        if isinstance(frame, dict):
+            return frame
+    return {}
+
+
+def _result(frame: dict[str, Any]) -> dict[str, Any]:
+    """Require the complete final launcher envelope before trusting a child exit status."""
+    counts = ("duration_ms", "stdout_bytes", "stderr_bytes")
+    streams = ("stdout", "stderr")
+    code = frame.get("exit_code")
+    valid_exit = type(code) is int if frame.get("stopped") is None else code is None
+    if (
+        set(frame) != {"schema", "exit_code", "stopped", "truncated", *counts, *streams}
+        or frame["schema"] != "khai.gpu-result.v1"
+        or frame["stopped"] not in (None, "timeout", "output_limit")
+        or not valid_exit
+        or type(frame["truncated"]) is not bool
+        or any(type(frame[k]) is not int or frame[k] < 0 for k in counts)
+        or any(not isinstance(frame[k], str) or len(frame[k]) > 8400 for k in streams)
+    ):
+        raise ProviderError("gpu_result_invalid", "The GPU supervisor did not return a valid result")
+    return {k: v for k, v in frame.items() if k != "schema"}
+
+
+async def _execute(controller: ComputePort, job: JobSpec, emit: _EVENT) -> dict[str, Any]:
+    handle = await controller.submit(job)
+    previous = None
+    while True:
+        snapshot = await controller.get(handle)
+        if snapshot.state == JobState.SUCCEEDED:
+            # A status read may observe process exit just before the worker finishes draining output.
+            for delay in (0, 0.05, 0.1, 0.2, 0.4):
+                await asyncio.sleep(delay)
+                logs = await controller.logs(handle, tail=1, max_bytes=131072)
+                frame = _last_frame(logs.text)
+                if not logs.incomplete and frame.get("schema") == "khai.gpu-result.v1":
+                    return _result(frame)
+            raise ProviderError("gpu_result_missing", "Missing or incomplete GPU script result")
+        if snapshot.state.terminal or snapshot.state == JobState.UNKNOWN:
+            raise ProviderError("gpu_execution_failed", "The GPU supervisor could not confirm execution")
+        event = {"state": snapshot.state.value}
+        if snapshot.state == JobState.RUNNING:
+            logs = await controller.logs(handle, tail=1, max_bytes=4096)
+            frame = _last_frame(logs.text)
+            if frame.get("schema") == "khai.gpu-progress.v1" and isinstance(frame.get("output"), str):
+                event["output"] = frame["output"][-320:]
+        if event != previous:
+            emit(event)
+            previous = event
+        await asyncio.sleep(_POLL)
+
+
+async def _stop(controller: ComputePort, project: ProjectSpec, finished: bool) -> None:
+    """Close one completed Project or cancel its entire container, including surviving descendants."""
+    handle = await controller.lookup_project(project.key)
+    if handle is None:
+        return  # No durable preparation reservation, so no worker request could have been sent.
+    if handle != project_handle(project):
+        raise ProviderError("gpu_project_mismatch", "The GPU project identity changed")
+    # Even when disconnected, the controller must record the stop intent before contacting the worker.
+    stop = controller.close_project if finished else controller.cancel_project
+    delay = _POLL
+    while True:
+        try:
+            snapshot = await stop(handle)
+            break
+        except NotFoundError as error:
+            # A pre-admission refusal can leave a host-only reservation. The controller verifies it.
+            if error.code != "project_not_found":
+                raise
+            snapshot = await controller.get_project(handle)
+            break
+        except RequestNotSentError as error:
+            # A cancelled RPC can still be in flight. Wait for its response before sending the stop.
+            if error.code != "worker_busy":
+                raise
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 2)
+    while not snapshot.state.terminal:
+        await asyncio.sleep(_POLL)
+        snapshot = await controller.get_project(handle)
+
+
+async def _settle(controller: ComputePort, project: ProjectSpec, finished: bool) -> None:
+    """Keep ownership until the bounded stop has settled even if the caller cancels twice."""
+    stop = asyncio.create_task(asyncio.wait_for(_stop(controller, project, finished), _CLEANUP_SECONDS))
+    cancelled = False
+    try:
+        while not stop.done():
+            try:
+                await asyncio.shield(stop)
+            except asyncio.CancelledError:
+                cancelled = True
+        stop.result()
+    except (*_ERRORS, asyncio.CancelledError):
+        raise ProviderError("cleanup_uncertain", "GPU termination is unconfirmed. Do not retry.") from None
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+class ScriptJobs:
+    """Submit once to the approved local worker process and retain host-side reconciliation records."""
+
+    def __init__(self, listener: HostWorkerListener, journals: Path) -> None:
+        self._listener = listener
+        self._journals = journals
+
+    async def run(
+        self, *, registration: WorkerRegistration, image: str, gpu: int, mounts: tuple[BindMount, ...],
+        argv: tuple[str, ...], timeout_seconds: int, on_event: _EVENT,
+    ) -> dict[str, Any]:
+        """Run the trusted script launcher. Return only after worker-confirmed container termination."""
+        identity = f"script-{uuid.uuid4().hex}"
+        project, job = _requests(registration, image, gpu, mounts, argv, timeout_seconds, identity)
+        if (registration not in self._listener.workers()
+                or not same_machine(registration, await asyncio.to_thread(machine_identity))):
+            raise ProviderError("gpu_unavailable", "The selected local GPU worker is unavailable")
+        controller = await asyncio.to_thread(
+            registered_controller, self._listener, registration, self._journals, pin_registration=True,
+        )
+
+        def emit(event: dict[str, Any]) -> None:
+            on_event({"job_id": identity, **event})
+
+        async def prepare() -> None:
+            handle = await controller.prepare_project(project)
+            while True:
+                state = (await controller.get_project(handle)).state
+                if state == ProjectState.READY:
+                    return
+                if state != ProjectState.STARTING:
+                    raise ProviderError("gpu_unavailable", "The isolated project could not start")
+                await asyncio.sleep(_POLL)
+
+        emit({"state": "queued"})
+        result = None
+        try:
+            await asyncio.wait_for(prepare(), _STARTUP_SECONDS)
+            started = time.monotonic()
+            try:
+                result = await asyncio.wait_for(
+                    _execute(controller, job, emit), timeout_seconds + _RESULT_GRACE,
+                )
+            except asyncio.TimeoutError:
+                result = {
+                    "exit_code": None, "stopped": "timeout", "truncated": True,
+                    "stdout": "", "stderr": "", "stdout_bytes": 0, "stderr_bytes": 0,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                }
+        except _ERRORS as error:
+            message = {
+                "script_image_missing": "The pinned image is not cached on the selected worker",
+                "unsupported_docker_option": "Update the worker to support isolated script jobs",
+                "gpu_execution_failed": "The GPU supervisor could not confirm execution",
+            }.get(getattr(error, "code", ""), "GPU execution failed. Check the worker and mount policy.")
+            raise ProviderError("gpu_execution_failed", message) from None
+        finally:
+            await _settle(controller, project, result is not None and not result["stopped"])
+        emit({"state": "succeeded" if result["exit_code"] == 0 else "failed"})
+        return {**result, "cleanup": "confirmed", "job_id": identity}

@@ -61,7 +61,11 @@ owns_socket() {
   [[ $sockets == *"pid=$pid,"* ]]
 }
 
-for _ in {1..60}; do
+# An opt-in host sandbox may need to pull its image, run the gateway probe and confirm deletion.
+attempts=60
+execution_mode=${SETTINGS[KHAI_EXECUTION_MODE]:-auto}
+if [[ ${execution_mode,,} = scratch ]]; then attempts=180; fi
+for ((attempt = 0; attempt < attempts; attempt++)); do
   systemctl --user is-active --quiet "$unit" || break
   pid=$(systemctl --user show -p MainPID --value "$unit")
   if [[ $pid =~ ^[1-9][0-9]*$ ]] && owns_socket "$port"; then

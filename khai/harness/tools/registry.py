@@ -14,16 +14,22 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol
 
 from khai.core.contracts.scope import SessionKey
-from khai.core.contracts.tools import ToolDefinition, ToolFailure
+from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailure, ToolResult
 from khai.core.errors import ConflictError, NotFoundError, ValidationError
-from khai.core.validation import require_non_empty
+from khai.core.validation import digest, require_non_empty
 from khai.harness.agents.definitions import ToolRef
 
 if TYPE_CHECKING:
     from khai.harness.agents.task_agent import AgentRun
     from khai.harness.context.checkpoints import CheckpointSink, LoopCheckpoint
+    from khai.harness.tools.processes import ProcessGroup
 
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+
+
+def execution_owner(session: SessionKey) -> str:
+    """Stable private workspace identity for all invocations in a fully scoped session."""
+    return digest({"session": session.to_dict()})
 
 
 class ToolEffect(str, Enum):
@@ -69,8 +75,22 @@ class ToolContext:
     reply_notices: dict[str, str] = field(default_factory=dict)
     user_prompts: tuple[Mapping[str, str], ...] = ()
     handoff: Mapping[str, Any] | None = None
-    # Told each tool call about to run: its name and a short snippet of its arguments (``call_summary``).
+    # Told each tool call about to run: its name and a public progress description.
     on_tool: Callable[[str, str], None] | None = field(default=None, repr=False)
+    allowed_skills: tuple[str, ...] = ()
+    # Private, turn-local observer. Only validated calls reach it, first at dispatch, then at completion.
+    on_tool_activity: Callable[[ToolCall, ToolResult | None], None] | None = field(default=None, repr=False)
+    on_script_progress: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+
+    # Private to this invocation. Shared by callback-only dataclass replacements.
+    script_metrics: dict[str, dict[str, int | float]] = field(default_factory=dict, repr=False)
+    script_timeouts: dict[tuple[str, str, str], int] = field(default_factory=dict, repr=False)
+    processes: "ProcessGroup | None" = field(default=None, repr=False)
+
+    @property
+    def execution_owner(self) -> str:
+        """Scope scratch by full session key. Keep sessionless tools in a separate namespace."""
+        return execution_owner(self.session) if self.session is not None else digest({"owner": self.owner})
 
 
 class ToolHandler(Protocol):
@@ -93,6 +113,7 @@ class BoundTool:
     effect: ToolEffect = ToolEffect.UNKNOWN
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     implementation_version: str | None = None
+    private_arguments: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.definition, ToolDefinition):

@@ -121,6 +121,17 @@ def test_a_summarized_result_is_carried_as_its_summary_once_the_agent_has_read_i
     assert seen[0] == exchange[0] and seen[2] == exchange[2]  # calls are unchanged
 
 
+def test_process_summary_preserves_exact_receipt_and_cursor():
+    handle = "1" * 20 + "-" + "a" * 32
+    receipt = {"handle": handle, "next_cursor": 4096, "state": "running", "gap": True}
+    exchange = (
+        turn(call("start", "start_process")), ok("start", **receipt, stdout=LONG),
+        turn(call("list", "list_processes")), ok("list"),
+    )
+    result = request_exchange(exchange, summaries={"start": "verbose output"})[1].tool_result.output
+    assert result == {**receipt, "summary": "verbose output", "note": SUMMARIZED}
+
+
 def test_only_a_long_successful_result_that_is_not_a_skill_read_is_summarized():
     long, short = ToolResult.succeeded("c", {"stdout": LONG}), ToolResult.succeeded("c", {"stdout": "4"})
     failure = ToolResult.failed("c", ToolFailure(kind=ToolFailureKind.TOOL_ERROR, message=LONG))

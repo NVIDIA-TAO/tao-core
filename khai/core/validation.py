@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure validation for shared values and local JSON Schemas."""
+"""Pure validation and canonical digests for shared values and local JSON Schemas."""
 
+import hashlib
+import json
 from datetime import datetime, timedelta
 from typing import Any, Mapping
 
@@ -13,6 +15,12 @@ from referencing.exceptions import NoSuchResource, Unresolvable
 
 from khai.core._json import freeze_json, thaw_json
 from khai.core.errors import ValidationError
+
+
+def digest(value: Any) -> str:
+    """Stable SHA-256 of a JSON value, independent of key order."""
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def require_non_empty(field: str, value: str) -> None:
@@ -88,6 +96,23 @@ def _check_local_references(schema: Any) -> None:
 
 def _deny_schema_lookup(uri: str) -> None:
     raise NoSuchResource(ref=uri)
+
+
+def schema_issues(schema: Mapping[str, Any], value: Any) -> list[str]:
+    """List all issues for a trusted local schema in path order.
+
+    The messages may name rejected values. Use ``validate_json`` for sanitized diagnostics.
+    """
+    # jsonschema recognizes a schema-valued additionalProperties only as a JSON object.
+    # Tool definitions freeze nested mappings, which would otherwise bypass those checks.
+    validator = Draft202012Validator(thaw_json(schema), registry=Registry(retrieve=_deny_schema_lookup))
+    try:
+        errors = sorted(validator.iter_errors(value), key=lambda error: list(error.path))
+    except (Unresolvable, RecursionError) as failure:
+        raise ValidationError("invalid_schema_reference", "Schema reference cannot be resolved") from failure
+    return [
+        f"{'/'.join(str(part) for part in error.path) or '<root>'}: {error.message}" for error in errors
+    ]
 
 
 def validate_schema(schema: Mapping[str, Any]) -> None:

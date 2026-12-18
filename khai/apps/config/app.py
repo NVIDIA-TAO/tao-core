@@ -23,6 +23,7 @@ from khai.apps.config.cv import (
     plan_runtime_settings,
 )
 from khai.apps.config.database import DatabaseConfig
+from khai.apps.config.execution import ExecutionSettings
 from khai.apps.config.gpu_smoke import GpuSmokeConfig
 from khai.apps.config.knowledge import KnowledgeSettings
 from khai.apps.config.llm import LLMSettings
@@ -68,13 +69,22 @@ class AppConfig:
     logging: LogSettings = field(default_factory=LogSettings)
     knowledge: KnowledgeSettings | None = None
     telemetry: TelemetrySettings = field(default_factory=TelemetrySettings)
-    # The image of the OpenShell sandboxes agents run their scripts in; None: no such sandbox. Read but
-    # unused for now: those sandboxes are disabled (``khai.apps.bootstrap.factory._code_sandbox``).
+    # Host-managed OpenShell image. Only used with explicit scratch execution.
     exec_image: str | None = None
     # Agents run their scripts in place, narrowed, in the gateway's own OpenShell sandbox.
     exec_in_place: bool = False
+    execution: ExecutionSettings = field(default_factory=ExecutionSettings)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.execution, ExecutionSettings):
+            raise ValidationError("invalid_config", "execution must be typed settings")
+        if self.execution.gpu_root is not None and (
+            self.exec_in_place or self.exec_image is None or self.worker_listener is None
+            or self.worker_listener.host not in ("127.0.0.1", "::1")
+        ):
+            raise ValidationError(
+                "invalid_config", "GPU scripts require a host gateway and a loopback worker listener",
+            )
         if not isinstance(self.scope, AccessScope) or not isinstance(
             self.gateway_agent, AgentRef
         ):
@@ -140,14 +150,14 @@ class AppConfig:
             telemetry=TelemetrySettings.from_environment(environment),
             exec_image=exec_image(environment),
             exec_in_place=exec_in_place(environment),
+            execution=ExecutionSettings.from_environment(environment),
         )
 
 
 def exec_image(environment: Mapping[str, str]) -> str | None:
     """The image of agents' code sandboxes, ``KHAI_EXEC_IMAGE`` (default ``DEFAULT_EXEC_IMAGE``), for a
     gateway on the host (``KHAI_DEPLOY_MODE`` unset or ``host``): it creates them with the OpenShell
-    SDK. None in a container or an OpenShell sandbox (see ``exec_in_place``). Disabled for now: the
-    gateway makes no such sandbox until the openshell SDK is an approved dependency."""
+    SDK. None in a container or an OpenShell sandbox (see ``exec_in_place``)."""
     if (environment.get("KHAI_DEPLOY_MODE") or "host") != "host":
         return None
     return environment.get("KHAI_EXEC_IMAGE", "").strip() or DEFAULT_EXEC_IMAGE

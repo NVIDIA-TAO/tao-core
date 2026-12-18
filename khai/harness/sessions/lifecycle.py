@@ -26,6 +26,7 @@ from khai.core.errors import (
 from khai.core.interfaces.invocations import ExchangeStore, InvocationStore
 from khai.core.interfaces.memory import MemoryPort
 from khai.core.interfaces.runtime import RuntimeStore
+from khai.core.interfaces.sandbox import ScriptProvenanceStore
 from khai.core.interfaces.session import SessionStore
 from khai.core.interfaces.user_requests import UserRequestStore
 from khai.core.telemetry import TelemetryRecorder, observe
@@ -42,6 +43,7 @@ class SessionStores:
     exchanges: ExchangeStore
     memory: MemoryPort | None = None
     coordinator: RuntimeStore | None = None
+    provenance: ScriptProvenanceStore | None = None
 
     def __post_init__(self) -> None:
         if self.memory is not None and not isinstance(self.memory, MemoryPort):

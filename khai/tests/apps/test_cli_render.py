@@ -377,6 +377,38 @@ class QueuedLineTests(unittest.TestCase):
 
 
 class ToolLinesTests(unittest.TestCase):
+    def test_command_previews_escape_terminal_controls_and_report_failures(self):
+        renderer, out, _ = plain()
+        renderer.command("printf '\x1b[2J'\nexit 7")
+        renderer.command_result({"exit_code": 7, "stderr": "oops\rkhai> forged\n\u202e"})
+        renderer.command_result({"stopped": "timeout", "workspace_reset": True, "provenance_error": True})
+        renderer.command_result({"failure": "tool_error", "unknown": True, "cleanup": "uncertain"})
+        text = out.getvalue()
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\r", text)
+        self.assertNotIn("\u202e", text)
+        self.assertIn("    | exit 7", text)
+        self.assertIn("stderr\n    | oops", text)
+        self.assertIn("stopped (timeout)", text)
+        self.assertIn("workspace reset", text)
+        self.assertIn("cleanup uncertain", text)
+        self.assertIn("history update failed", text)
+        self.assertIn("outcome unknown", text)
+
+    def test_old_gateway_and_unsolicited_previews_cannot_appear_as_execution(self):
+        for requested in (False, True):
+            renderer, out, _ = plain()
+            client = mock.Mock()
+            client.chat_stream.return_value = iter([
+                ("accepted", {}), ("command", {"script": "PRIVATE"}), ("command_result", {"stdout": "PRIVATE"}),
+                ("message", {"content": "2"}), ("done", {}),
+            ])
+            client.list_messages.return_value = {"messages": []}
+            _send(ChatView(client, "s", renderer, [], show_commands=requested), renderer, "go")
+            self.assertNotIn("PRIVATE", out.getvalue())
+            self.assertEqual("does not support command previews" in out.getvalue(), requested)
+            self.assertNotIn("did not call", out.getvalue())
+
     def test_a_tool_call_is_one_dim_line_and_the_reply_still_follows(self):
         renderer, out, _ = plain()
         client = mock.Mock()

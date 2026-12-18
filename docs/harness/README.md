@@ -8,6 +8,10 @@ Also own the host-side CV domain: the CV agent, the khai-cv actions and the fine
 
 ## Components
 
+The [generic code execution roadmap](code-execution-roadmap.md) proposes how to run scripts
+without a CV site, work on a private project copy and manage live commands. For deployment
+support today, see [code sandbox](../integrations/code-sandbox.md).
+
 | Part | Where | What |
 | --- | --- | --- |
 | Tools | `khai/harness/tools/` | The tool registry (exact-version bindings with their effect and limits), the dispatcher (allowlist, schema, deadline, typed failures, unknown outcome of writes) and the tool loop every agent runs on. |

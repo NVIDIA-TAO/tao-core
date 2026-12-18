@@ -16,10 +16,9 @@ from typing import Any
 from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import KhaiError, NotFoundError, ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
-from khai.core.validation import validate_json
+from khai.core.validation import schema_issues, validate_json
 from khai.harness.agents.definitions import ToolRef
 from khai.harness.context.checkpoints import CheckpointPersistenceError
-from khai.harness.cv.schema import schema_issues
 from khai.harness.logs import elapsed_ms, log_event
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect, ToolRegistry
 
@@ -29,12 +28,23 @@ _LOGGER = logging.getLogger(__name__)
 LOGGED_CALL_ID_CHARS = 40
 LOGGED_CALL_ID_DIGEST_CHARS = 12
 SUMMARY_CHARS = 80
-# The argument that says most about a call, first found; else the arguments as compact JSON.
-SUMMARY_ARGUMENTS = ("script", "command", "intent", "instruction", "text", "query", "task", "name", "plan_id")
+# Script source and command inputs must never reach the public progress stream.
+SUMMARY_ARGUMENTS = ("intent", "instruction", "text", "query", "task", "name", "plan_id")
+PRIVATE_ARGUMENTS = frozenset({
+    "files", "modules", "actual_record_id", "reference_record_id", "handle", "request_id",
+    "actual", "reference", "tolerances",
+    "script", "command", "argv", "stdin", "input", "env", "password", "token", "api_key", "credentials",
+})
 
 
 def call_summary(call_arguments: Mapping[str, Any]) -> str:
     """A one-line snippet of a call's arguments for the user to follow, at most ``SUMMARY_CHARS``."""
+    if isinstance(script := call_arguments.get("script"), str):
+        return f"script ({len(script)} characters)"
+    if isinstance(reference := call_arguments.get("reference"), Mapping) and "actual" in call_arguments:
+        return f"{len(reference)} reference metric{'' if len(reference) == 1 else 's'}"
+    if not PRIVATE_ARGUMENTS.isdisjoint(call_arguments):
+        return "private arguments"
     for name in SUMMARY_ARGUMENTS:
         if isinstance(call_arguments.get(name), str):
             text = call_arguments[name]
@@ -239,11 +249,21 @@ class ToolDispatcher:
             return failed_result(
                 call, ToolFailureKind.INVALID_ARGUMENTS, "; ".join(issues), {"code": "schema_violation"}
             )
+        if context.tool_context.on_tool is not None:
+            summary = "private arguments" if binding.private_arguments else call_summary(arguments(call))
+            context.tool_context.on_tool(call.name, summary)
+        activity = context.tool_context.on_tool_activity
+        if activity is not None:
+            activity(call, None)
+        result = await self._execute(call, context, binding)
+        if activity is not None:
+            activity(call, result)
+        return result
+
+    async def _execute(self, call: ToolCall, context: DispatchContext, binding: BoundTool) -> ToolResult:
         timeout = context.tool_timeout_seconds
         if binding.timeout_seconds is not None:
             timeout = min(timeout, binding.timeout_seconds)
-        if context.tool_context.on_tool is not None:
-            context.tool_context.on_tool(call.name, call_summary(arguments(call)))
         # Handlers get a detached ordinary JSON tree, not frozen wire containers.
         operation = asyncio.create_task(binding.handler(arguments(call), context.tool_context))
         try:
@@ -293,8 +313,9 @@ class ToolDispatcher:
                 call.call_id,
                 _execution_failure(binding, _typed_failure(error, ToolFailureKind.TOOL_ERROR)),
             )
-        except Exception:
-            _LOGGER.exception("tool %s failed unexpectedly", call.name)
+        except Exception as error:
+            # Provider exceptions can contain command input, output or credentials.
+            _LOGGER.error("tool %s failed unexpectedly (%s)", call.name, type(error).__name__)
             return ToolResult.failed(
                 call.call_id,
                 _execution_failure(

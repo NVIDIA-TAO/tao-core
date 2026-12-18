@@ -213,7 +213,8 @@ try:
                 present = settings[key] != ""
                 print(f"{key}={present}")
     else:
-        keys = ("KHAI_GATEWAY_PORT", "KHAI_WORKER_LISTENER_ADDRESS", "KHAI_WORKER_LISTENER_PORT")
+        keys = ("KHAI_GATEWAY_PORT", "KHAI_WORKER_LISTENER_ADDRESS", "KHAI_WORKER_LISTENER_PORT",
+                "KHAI_WORKER_LISTENER_ENABLED", "KHAI_EXECUTION_MODE")
     for key in keys:
         if key not in settings:
             continue
@@ -247,7 +248,8 @@ load_settings() {
     network=$(workspace_settings systemconfig <"$config") || fail "cannot read network settings from $config"
     while IFS='=' read -r key value; do
       case "$key" in
-        KHAI_GATEWAY_PORT|KHAI_WORKER_LISTENER_ADDRESS|KHAI_WORKER_LISTENER_PORT) SETTINGS[$key]=$value ;;
+        KHAI_GATEWAY_PORT|KHAI_WORKER_LISTENER_ADDRESS|KHAI_WORKER_LISTENER_PORT|\
+        KHAI_WORKER_LISTENER_ENABLED|KHAI_EXECUTION_MODE) SETTINGS[$key]=$value ;;
       esac
     done <<<"$network"
   fi
