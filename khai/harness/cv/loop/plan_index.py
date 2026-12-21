@@ -613,6 +613,10 @@ def run_query(rows: Sequence[Mapping[str, Any]], sql: str) -> dict[str, Any]:
             f"INSERT INTO {TABLE} VALUES ({', '.join('?' * len(names))})",
             ([row.get(name) for name in names] for row in rows),
         )
+        # SQLite before 3.41 builds json_each/json_tree on their first use in a connection through
+        # writes to sqlite_master, which the read-only authorizer refuses ("vtable constructor
+        # failed"): build them before it is set.
+        connection.execute("SELECT 1 FROM json_each('[]'), json_tree('[]')").fetchall()
         _limit(connection)
         deadline = time.monotonic() + QUERY_SECONDS
         connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)

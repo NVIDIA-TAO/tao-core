@@ -189,7 +189,8 @@ def test_each_row_keeps_the_plans_configuration_and_columns_generated_from_it(tm
         "SELECT DISTINCT fullkey FROM plans, json_tree(plans.plan_config)"
         " WHERE fullkey LIKE '$.methods.mining%'"
     )["rows"]
-    assert {"fullkey": '$.methods.mining.params."top_k"'} in paths  # a path json_extract reads as given
+    # a path json_extract reads as given; SQLite 3.37 leaves the key unquoted
+    assert "$.methods.mining.params.top_k" in {path["fullkey"].replace('"', "") for path in paths}
 
 
 def _path_keys(path):
@@ -418,9 +419,10 @@ def test_a_query_reads_json_elements_and_paths():
     )
     listed = run_query(ROWS, "SELECT COUNT(*) AS n FROM plans, json_each(json_array(1, 2, 3))")
 
-    assert found["rows"] == [
-        {"plan_id": "plan-a", "fullkey": '$.params."top_k"'},
-        {"plan_id": "plan-b", "fullkey": '$.params."top_k"'},
+    # SQLite 3.37 leaves the key unquoted: $.params.top_k
+    assert [{**row, "fullkey": row["fullkey"].replace('"', "")} for row in found["rows"]] == [
+        {"plan_id": "plan-a", "fullkey": "$.params.top_k"},
+        {"plan_id": "plan-b", "fullkey": "$.params.top_k"},
     ]
     assert listed["rows"] == [{"n": 9}]
 
