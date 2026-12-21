@@ -53,6 +53,17 @@ def test_migration_keeps_empty_yaml_values_and_redacts_custom_credentials(tmp_pa
     assert store.path.stat().st_mode & 0o777 == 0o600
 
 
+def test_environment_only_settings_are_never_saved(tmp_path):
+    """KHAI_LLM_ALLOW_HTTP and KHAI_LLM_TRACE_HEADERS are read from the environment at each start;
+    config.yaml never keeps them, so removing them from .env turns them off at the next start."""
+    store = WorkspaceConfig(tmp_path)
+    startup = {"KHAI_LLM_ALLOW_HTTP": "false", "KHAI_LLM_TRACE_HEADERS": "true"}
+    settings = store.migrate(startup, startup)
+    assert not settings.keys() & startup.keys()
+    assert "KHAI_LLM_TRACE_HEADERS" not in store.path.read_text()
+    assert "KHAI_LLM_ALLOW_HTTP" not in store.path.read_text()
+
+
 def test_launcher_settings_stay_out_of_the_gateway_configuration(tmp_path):
     store = WorkspaceConfig(tmp_path)
     launcher = {"KHAI_SANDBOX_NAME": "khai-sandbox", "KHAI_CONTAINER_NAME": "khai-gateway",

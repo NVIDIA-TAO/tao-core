@@ -617,6 +617,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         max_response_bytes=llm.max_response_bytes,
         output_token_parameter=OutputTokenParameter(llm.output_token_parameter),
         allow_http=llm.allow_http,
+        trace_headers=llm.trace_headers,  # the DEFT provider's plan_config below keeps it
     )
     provider = OpenAICompatibleProvider(chat_config, telemetry=settings.telemetry)
     agent_model = AgentModelConfig(model=model, max_output_tokens=llm.max_output_tokens)

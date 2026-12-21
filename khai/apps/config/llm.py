@@ -196,6 +196,11 @@ class LLMSettings:
     ``false`` refuses one (``insecure_provider_endpoint``), so the gateway does not start with it.
     After validation it says whether the base URL is plain http.
 
+    ``trace_headers`` (``KHAI_LLM_TRACE_HEADERS``, off by default): both the harness and the DEFT
+    provider send each model request's correlation as HTTP headers (session, turn, plan, agent; see
+    ``khai.integrations.llm.openai.trace_headers``), for a tracing gateway such as NeMo Relay set as
+    the base URL. Read at each start, never saved to config.yaml.
+
     The optional DEFT profile owns inference for plan execution; the optional SDG profile (``sdg``)
     names the services a DEFT round generates synthetic data with.
     """
@@ -216,6 +221,7 @@ class LLMSettings:
     context_reserve_tokens: int = DEFAULT_CONTEXT_RESERVE_TOKENS
     turn_timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SECONDS
     max_retries: int = DEFAULT_LLM_MAX_RETRIES
+    trace_headers: bool = False
     compaction: CompactionSettings | None = None
     deft: DeftModelSettings | None = None
     effort: str = DEFAULT_LLM_EFFORT
@@ -264,6 +270,8 @@ class LLMSettings:
             )
         if self.allow_http is not None and type(self.allow_http) is not bool:
             raise ValidationError("invalid_llm_setting", "allow_http must be a boolean")
+        if type(self.trace_headers) is not bool:
+            raise ValidationError("invalid_llm_setting", "trace_headers must be a boolean")
         plain_http = urlsplit(self.base_url).scheme == "http"
         if plain_http and self.allow_http is False:
             raise ValidationError(
@@ -321,6 +329,7 @@ class LLMSettings:
                 environment, "KHAI_CHAT_TURN_TIMEOUT_SECONDS", DEFAULT_TURN_TIMEOUT_SECONDS
             ),
             max_retries=_int_from(environment, "KHAI_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES),
+            trace_headers=_optional_flag(environment, "KHAI_LLM_TRACE_HEADERS") or False,
             compaction=compaction,
             deft=deft,
             effort=(environment.get("KHAI_LLM_EFFORT") or DEFAULT_LLM_EFFORT).strip().lower(),

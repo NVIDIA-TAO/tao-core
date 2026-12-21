@@ -312,3 +312,29 @@ class PlanWiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_trace_headers_reach_both_the_harness_and_the_deft_provider(tmp_path, monkeypatch, traced):
+    """KHAI_LLM_TRACE_HEADERS reaches the chat provider and the DEFT provider built from it (plan
+    supervisor), so one tracing gateway sees each agent model call's correlation."""
+    built = []
+    from khai.integrations.llm import openai
+
+    real = openai.OpenAICompatibleProvider
+
+    def capture(config, *args, **kwargs):
+        built.append(config)
+        return real(config, *args, **kwargs)
+
+    monkeypatch.setattr(openai, "OpenAICompatibleProvider", capture)
+    monkeypatch.setenv("KHAI_LLM_API_KEY", "chat-key")
+    llm = LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        deft=DeftModelSettings(model="vision", base_url="https://deft.example/v1"), trace_headers=traced,
+    )
+    settings = _AgentSettings(
+        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+    )
+    _build_agents(settings, RetrievalPorts())
+    assert [(config.use_responses, config.trace_headers) for config in built] == [(False, traced), (True, traced)]

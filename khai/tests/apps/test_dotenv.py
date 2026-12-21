@@ -153,6 +153,19 @@ class LLMSettingsTests(unittest.TestCase):
             LLMSettings.from_environment({**local, "KHAI_LLM_ALLOW_HTTP": "maybe"})
         self.assertEqual(caught.exception.code, "invalid_llm_setting")
 
+    def test_trace_headers_are_an_explicit_opt_in(self):
+        """KHAI_LLM_TRACE_HEADERS=true turns on the correlation headers for a tracing gateway; unset,
+        empty or false leaves them off; anything else is refused."""
+        for on in ("true", "1", "yes", " TRUE "):
+            with self.subTest(value=on):
+                self.assertTrue(LLMSettings.from_environment({**LLM, "KHAI_LLM_TRACE_HEADERS": on}).trace_headers)
+        for off in ({}, {"KHAI_LLM_TRACE_HEADERS": ""}, {"KHAI_LLM_TRACE_HEADERS": "false"}):
+            with self.subTest(off=off):
+                self.assertFalse(LLMSettings.from_environment({**LLM, **off}).trace_headers)
+        with self.assertRaises(ValidationError) as caught:
+            LLMSettings.from_environment({**LLM, "KHAI_LLM_TRACE_HEADERS": "maybe"})
+        self.assertEqual(caught.exception.code, "invalid_llm_setting")
+
     def test_app_config_carries_llm_settings_only_when_configured(self):
         agent = {}
         self.assertIsNone(AppConfig.from_environment(agent).llm)

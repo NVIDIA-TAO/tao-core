@@ -86,6 +86,10 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
   allowlist and the working folder mounted from the host.
 - **Telemetry**: persistent telemetry, including worker events and per-plan model usage.
   `khai telemetry status|export|delete` exports JSONL, CSV, JSON or HTML reports.
+- **Model-call tracing through NeMo Relay**: point `KHAI_LLM_BASE_URL` and `KHAI_DEFT_BASE_URL` at
+  a NeMo Relay gateway to record the agents' and the gap-analysis VLM's model calls.
+  `KHAI_LLM_TRACE_HEADERS=true` (off by default) adds the session, turn, plan and agent of each
+  call as request headers; the VLM's calls carry none.
 
 #### Compute and storage
 

@@ -37,8 +37,9 @@ BOOTSTRAP = {"KHAI_WORK_DIR", "KHAI_DEPLOY_MODE", "KHAI_ENV_FILE", "KHAI_MODEL_C
 LAUNCHER_PREFIXES = ("KHAI_DEPLOY_", "KHAI_SANDBOX_", "KHAI_CONTAINER_")
 RETIRED = {"KHAI_DEFT_ALLOW_HTTP", "KHAI_VLM_ALLOW_HTTP"}
 # Read from the gateway's environment (or its .env file) at each start, never saved to config.yaml:
-# KHAI_LLM_ALLOW_HTTP=false refuses a plain-http harness endpoint (khai.apps.config.llm.LLMSettings).
-ENVIRONMENT_ONLY = {"KHAI_LLM_ALLOW_HTTP"}
+# KHAI_LLM_ALLOW_HTTP=false refuses a plain-http harness endpoint, and KHAI_LLM_TRACE_HEADERS=true sends
+# each model request's correlation headers for a tracing gateway (khai.apps.config.llm.LLMSettings).
+ENVIRONMENT_ONLY = {"KHAI_LLM_ALLOW_HTTP", "KHAI_LLM_TRACE_HEADERS"}
 RESTART = {
     "host": "systemctl --user restart khai-gateway.service",
     "docker": "./scripts/container.sh stop && ./scripts/container.sh start",
