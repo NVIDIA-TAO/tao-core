@@ -138,6 +138,7 @@ the whole new request is shown. For a long session:
 ```sh
 python3 khai/scripts/relay_calls.py events.jsonl --session 6f1c --turns           # one line per turn
 python3 khai/scripts/relay_calls.py events.jsonl --session 6f1c --tail 5 --full   # the last 5 turns
+python3 khai/scripts/relay_calls.py events.jsonl --last-minutes 10 --turns        # the last 10 minutes
 python3 khai/scripts/relay_calls.py events.jsonl --from "2026-12-22 09:00" --to "2026-12-22 10:00" --turns
 ```
 

@@ -10,10 +10,10 @@
   relay_calls.py EVENTS --turn ID             every call of a KHAI chat turn
   relay_calls.py EVENTS --last                the most recent turn
   relay_calls.py EVENTS --full                every call
-  narrow with --tail N (the last N turns), --from TIME and --to TIME (local, "HH:MM" or
-  "YYYY-MM-DD HH:MM"); add --table for one line per chosen call, --raw for the JSON as recorded,
-  --all-messages for whole requests, --export [FOLDER] to write README.md and one
-  request/response JSON pair per call.
+  narrow with --tail N (the last N turns), --last-minutes N (calls started in the last N minutes),
+  --from TIME and --to TIME (local, "HH:MM" or "YYYY-MM-DD HH:MM"); add --table for one line per
+  chosen call, --raw for the JSON as recorded, --all-messages for whole requests, --export [FOLDER]
+  to write README.md and one request/response JSON pair per call.
 
 Each request repeats the conversation so far, so a call shows only the messages that differ from
 the same agent's previous call in the session; --all-messages shows them all. The file is read
@@ -33,6 +33,10 @@ from pathlib import Path
 
 ISOLATED = "gateway-isolated-"
 BUSY = 200  # a listing longer than this ends with a hint to narrow it
+
+
+def epoch(timestamp: str | None) -> float | None:
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp() if timestamp else None
 
 
 def local_time(timestamp: str | None) -> str:
@@ -94,6 +98,7 @@ def index_calls(path: Path) -> list[dict]:
                     "uuid": event["uuid"],
                     "start_offset": here,
                     "time": local_time(event.get("timestamp")),
+                    "epoch": epoch(event.get("timestamp")),
                     "headers": headers,
                     "turn": headers.get("x-khai-turn-id", "-"),
                     "agent": headers.get("x-khai-agent", "-"),
@@ -159,6 +164,12 @@ def within(calls: list[dict], since: str | None, until: str | None) -> list[dict
         c for c in calls
         if (not since or stamp(c, since) >= since) and (not until or stamp(c, until) <= until)
     ]
+
+
+def last_minutes(calls: list[dict], minutes: float, now: float | None = None) -> list[dict]:
+    """Calls that started in the last ``minutes`` before ``now`` (default: the current time)."""
+    cutoff = (datetime.now().timestamp() if now is None else now) - minutes * 60
+    return [c for c in calls if c["epoch"] is not None and c["epoch"] >= cutoff]
 
 
 def last_turns(calls: list[dict], count: int) -> list[dict]:
@@ -369,6 +380,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--last", action="store_true", help="the most recent turn")
     parser.add_argument("--full", action="store_true", help="every chosen call, request and response")
     parser.add_argument("--tail", type=int, metavar="N", help="only the last N turns")
+    parser.add_argument("--last-minutes", type=float, metavar="N",
+                        help="only calls that started in the last N minutes")
     parser.add_argument("--from", dest="since", metavar="TIME",
                         help='calls from TIME, local ("HH:MM" or "YYYY-MM-DD HH:MM")')
     parser.add_argument("--to", dest="until", metavar="TIME", help="calls up to TIME, same forms")
@@ -388,6 +401,8 @@ def main(argv: list[str] | None = None) -> int:
         turn = last["turn"] if last["turn"] != "-" else None
         session = session if turn else last["session"]
     chosen = within(select(calls, turn, session), args.since, args.until)
+    if args.last_minutes is not None:
+        chosen = last_minutes(chosen, args.last_minutes)
     if args.tail:
         chosen = last_turns(chosen, args.tail)
 

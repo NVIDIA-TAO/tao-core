@@ -116,6 +116,17 @@ def test_time_window(relay_calls, events):
     assert relay_calls.within(calls, times[3][:16], None) == calls[3:]
 
 
+def test_last_minutes(relay_calls, events, capsys):
+    calls = relay_calls.index_calls(events)
+    now = calls[3]["epoch"] + 30  # 30 s after the last call; the calls start a minute apart
+
+    assert [c["uuid"] for c in relay_calls.last_minutes(calls, 2, now)] == ["u3", "u4"]
+    assert [c["uuid"] for c in relay_calls.last_minutes(calls, 0.25, now)] == []
+
+    relay_calls.main([str(events), "--last-minutes", "1e9", "--session", "sess-12", "--table"])
+    assert "3 calls in" in capsys.readouterr().out
+
+
 def test_a_call_shows_only_what_changed_since_the_agents_previous_call(relay_calls, events, capsys):
     relay_calls.main([str(events), "--turn", "aaaa"])
     first = capsys.readouterr().out
