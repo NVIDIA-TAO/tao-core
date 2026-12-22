@@ -70,6 +70,10 @@ khai gateway serve
 - With an OTLP endpoint, the gateway posts an empty span batch at startup and logs a warning when the
   backend refuses the credential (401 or 403); without `AURA_OTLP_AUTHORIZATION` it records locally
   only and says so.
+- `AURA_OTLP_AUTHORIZATION` holds the header value alone, `Basic …`. AURA shows it inside a headers
+  line, `Authorization=Basic …,x-langfuse-ingestion-version=4`: keep the part after `Authorization=`
+  and before the comma. The gateway warns at startup when the value still has either part. A value
+  exported in the shell takes precedence over the one in `.env`.
 - When Relay cannot serve the endpoint, the gateway logs a warning and calls the endpoint directly
   (trace headers only with `KHAI_LLM_TRACE_HEADERS=true`): the CLI is missing or does not start, or
   the endpoint is plain `http://` on another machine (Relay forwards to `https://` or loopback

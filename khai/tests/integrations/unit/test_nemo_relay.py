@@ -17,6 +17,7 @@ from khai.integrations.llm.relay import (
     AUTHORIZATION_ENV,
     NemoRelay,
     check_credential,
+    credential_shape_problem,
     plugin_configuration,
 )
 
@@ -139,6 +140,38 @@ def test_spans_are_exported_only_with_a_credential_that_never_reaches_a_file(tmp
         if path.is_file():
             assert "c2VjcmV0" not in path.read_text(errors="replace")
     assert "c2VjcmV0" not in caplog.text
+
+
+def test_a_whole_headers_line_is_named_without_its_value(tmp_path, fake, caplog):
+    """AURA shows its credential as `Authorization=Basic …,x-langfuse-ingestion-version=4`. Copied
+    whole into AURA_OTLP_AUTHORIZATION, the backend refuses it and Relay only logs an export failure,
+    so the gateway says at startup what is wrong with the value, without the value."""
+    assert credential_shape_problem("Basic c2VjcmV0") is None
+    assert credential_shape_problem("Bearer token-1") is None
+    assert "comma" in credential_shape_problem("Basic c2VjcmV0,x-langfuse-ingestion-version=4")
+    assert "Authorization=" in credential_shape_problem("Authorization=Basic c2VjcmV0")
+    binary, _, environment = fake
+    caplog.set_level(logging.WARNING)
+    for value in ("Basic c2VjcmV0,x-langfuse-ingestion-version=4", "Authorization=Basic c2VjcmV0"):
+        caplog.clear()
+        relay = NemoRelay(
+            tmp_path / str(len(value)), environment={**environment, AUTHORIZATION_ENV: value},
+            checker=lambda *_: "accepted",
+        )
+        try:
+            relay.route("https://inference.example/v1", binary=str(binary), otlp_endpoint="https://traces.example/v1")
+        finally:
+            relay.close()
+        assert f"{AUTHORIZATION_ENV} is not a header value" in caplog.text
+        assert "c2VjcmV0" not in caplog.text
+    caplog.clear()
+    good = {**environment, AUTHORIZATION_ENV: "Basic c2VjcmV0"}
+    relay = NemoRelay(tmp_path / "good", environment=good, checker=lambda *_: "accepted")
+    try:
+        relay.route("https://inference.example/v1", binary=str(binary), otlp_endpoint="https://traces.example/v1")
+    finally:
+        relay.close()
+    assert "not a header value" not in caplog.text
 
 
 def test_plugin_configuration_is_valid_toml():

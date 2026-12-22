@@ -79,6 +79,18 @@ def plugin_configuration(log_directory: Path, otlp_endpoint: str | None, service
     return "\n".join(lines) + "\n"
 
 
+def credential_shape_problem(authorization: str) -> str | None:
+    """Why ``authorization`` cannot be an ``Authorization`` header value, or None. AURA shows its
+    credential as a whole OTLP headers line (``Authorization=Basic …,x-langfuse-ingestion-version=4``);
+    copied whole, the backend refuses it and Relay drops every span without saying why. The value is
+    never part of the answer."""
+    if authorization.lower().startswith("authorization="):
+        return "it starts with 'Authorization=', which is the header's name"
+    if "," in authorization:
+        return "it holds a comma, so more than one header (the part after it is another header)"
+    return None
+
+
 def check_credential(endpoint: str, authorization: str, timeout: float = CHECK_TIMEOUT_SECONDS) -> str:
     """Post an empty span batch: ``"rejected"`` on 401 or 403, ``"accepted"`` on any other answer,
     ``"unreachable"`` when none came. Relay drops every span without an error when the endpoint
@@ -177,6 +189,14 @@ class NemoRelay:
                 )
                 otlp = None
             else:
+                problem = credential_shape_problem(authorization)
+                if problem is not None:
+                    _LOGGER.warning(
+                        "%s is not a header value: %s. Set it to the value alone, such as 'Basic …', "
+                        "the part of the backend's headers line after 'Authorization=' and before the "
+                        "first comma; until then Relay drops every span it exports to %s",
+                        AUTHORIZATION_ENV, problem, otlp,
+                    )
                 outcome = self._checker(otlp, authorization)
                 if outcome == "rejected":
                     _LOGGER.warning(
