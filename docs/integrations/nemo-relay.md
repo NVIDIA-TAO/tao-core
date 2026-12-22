@@ -108,6 +108,34 @@ without it (trace headers off, or the VLM) gets its own `gateway-isolated-…` s
 recorded with the call's request headers (`data.headers` of the ATOF start event). Relay also
 forwards them to the upstream endpoint, which must accept unknown headers.
 
+## Reading the recorded calls
+
+Relay has no viewer for its events. [`relay_calls.py`](../../khai/scripts/relay_calls.py) (Python
+standard library only) reads the ATOF file sink's `events.jsonl`, pairs each call's start and end
+events, and shows KHAI's model calls by session and turn. Any part of an id matches.
+
+```sh
+python3 khai/scripts/relay_calls.py /var/log/nemo-relay/events.jsonl                    # one line per call
+python3 khai/scripts/relay_calls.py /var/log/nemo-relay/events.jsonl --session 6f1c --table
+python3 khai/scripts/relay_calls.py /var/log/nemo-relay/events.jsonl --turn turn-1      # requests and responses
+python3 khai/scripts/relay_calls.py /var/log/nemo-relay/events.jsonl --last             # the most recent turn
+```
+
+```
+time                 agent         turn      session     tokens in->out  reply
+2026-12-22 09:22:18  intake        491ec715  dad44ee1    123 -> 11       Hello! How can I help?
+2026-12-22 09:26:47  -             -         i:01a29b92  10 -> 5         OK
+```
+
+`agent`, `turn` and `session` come from the trace headers; `i:` marks Relay's own session for a call
+without them (trace headers off, the VLM, the `/model` check). `--full` shows every call, `--raw`
+prints the request and response JSON as recorded.
+
+`--export [FOLDER]` writes the chosen calls (or all) to a folder, by default
+`./relay-export-<id>-<time>`: `README.md` (a summary table and each call's messages) and one
+`calls/NN-<time>-<agent>-<turn>.request.json` / `.response.json` pair per call (headers, body,
+usage). The folder is readable by its owner only, since it holds prompts and responses.
+
 ## Limitations
 
 - **The VLM calls carry no trace headers.** The gap-analysis VLM client runs in the gear
