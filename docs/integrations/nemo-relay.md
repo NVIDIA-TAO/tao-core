@@ -4,7 +4,7 @@ KHAI talks to its models through an OpenAI-compatible endpoint. To record the mo
 (the request, the response, the timing, the tokens) place a [NeMo Relay](https://docs.nvidia.com/nemo/relay/about-nemo-relay/overview)
 gateway in front of that endpoint and point KHAI's base URLs at the gateway. KHAI's own
 telemetry (`llm.call` in `telemetry.sqlite`) keeps counts and durations only, never content.
-The Relay gateway can record content and export it (ATOF, ATIF, OTLP) to a backend.
+The Relay gateway can record content and export it (ATOF, ATIF, OTLP) to a backend such as AURA.
 
 This is the basic integration. KHAI has no Relay client, SDK or hook: the gateway is a proxy
 on the model path, and KHAI only adds correlation headers when you turn them on.
@@ -151,6 +151,59 @@ new file (stop Relay, move `events.jsonl` away) between test runs.
 `./relay-export-<id>-<time>`: `README.md` (a summary table and what each call changed) and one
 `calls/NN-<time>-<agent>-<turn>.request.json` / `.response.json` pair per call (headers, whole body,
 usage). The folder is readable by its owner only, since it holds prompts and responses.
+
+## Sending the calls to AURA
+
+AURA analyses agent traces it receives as OTLP spans in the OpenInference convention. Relay sends
+them next to the local event file: add an OpenTelemetry endpoint to the same `plugins.toml`.
+
+```
+khai gateway ──► Relay gateway ──► upstream model endpoint
+                     ├─► events.jsonl (ATOF file sink)
+                     └─► OTLP/HTTP, OpenInference spans ──► AURA project (traces, sessions, cost, findings)
+```
+
+1. Create an AURA project for the KHAI deployment. Its page shows the OTLP endpoint and an
+   `Authorization` value once; keep the value out of files and put it in the environment of the
+   process that starts Relay:
+
+   ```sh
+   export AURA_OTLP_AUTHORIZATION="Basic …"      # the project's ingest credential
+   ```
+
+2. Add the endpoint to `plugins.toml`, under the observability component shown in Setup:
+
+   ```toml
+   [components.config.opentelemetry]
+   enabled = true
+
+   [[components.config.opentelemetry.endpoints]]
+   type = "openinference"          # gives AURA the model name and token counts
+   endpoint = "<the project's OTLP traces endpoint>"
+   transport = "http_binary"
+   service_name = "tao-core-khai"  # AURA groups the traces by service name
+
+   [components.config.opentelemetry.endpoints.headers]
+   x-langfuse-ingestion-version = "4"
+
+   [components.config.opentelemetry.endpoints.header_env]
+   authorization = "AURA_OTLP_AUTHORIZATION"
+   ```
+
+3. Check the credential before starting Relay: an empty batch must not be refused with `401`.
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' -X POST "<endpoint>" \
+     -H "Authorization: $AURA_OTLP_AUTHORIZATION" -H 'x-langfuse-ingestion-version: 4' \
+     -H 'Content-Type: application/json' --data '{"resourceSpans":[]}'
+   ```
+
+4. Start Relay from that environment and run one chat turn. The project's traces list it with
+   the model name and the input and output tokens.
+
+Relay drops the spans without an error when the variable is missing or the credential is refused,
+while the local event file keeps recording; `nemo-relay doctor --offline` reports a missing
+variable. With `enable_full_payloads = true` the spans carry the prompts and responses to AURA.
 
 ## Limitations
 
