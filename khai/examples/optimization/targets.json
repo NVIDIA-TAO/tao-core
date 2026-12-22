@@ -1,0 +1,92 @@
+{
+  "schema": "khai.targets.v2",
+  "workers": {
+    "server-a": {
+      "host": "worker@server-a.example",
+      "architecture": "x86_64",
+      "environments": {
+        "khai-deploy": "registry.example/deploy@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "khai-pytorch": "registry.example/pytorch@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "server-b": {
+      "host": "worker@server-b.example",
+      "architecture": "x86_64",
+      "environments": {
+        "khai-deploy": "registry.example/deploy@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "khai-pytorch": "registry.example/pytorch@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "jetson-lab-a": {
+      "host": "worker@thor.example",
+      "architecture": "aarch64",
+      "environments": {
+        "khai-deploy": "registry.example/deploy@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    "jetson-lab-b": {
+      "host": "worker@orin.example",
+      "architecture": "aarch64",
+      "environments": {
+        "khai-deploy": "registry.example/deploy@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }
+    }
+  },
+  "targets": {
+    "cpu-prep": {
+      "worker": "server-a",
+      "resource": "cpu",
+      "environments": [
+        "khai-pytorch"
+      ]
+    },
+    "a100-0": {
+      "worker": "server-a",
+      "resource": "gpu",
+      "device": 0,
+      "gpu_type": "A100",
+      "environments": [
+        "khai-deploy",
+        "khai-pytorch"
+      ]
+    },
+    "h100-0": {
+      "worker": "server-b",
+      "resource": "gpu",
+      "device": 0,
+      "gpu_type": "H100",
+      "environments": [
+        "khai-deploy",
+        "khai-pytorch"
+      ]
+    },
+    "h100-1": {
+      "worker": "server-b",
+      "resource": "gpu",
+      "device": 1,
+      "gpu_type": "H100",
+      "environments": [
+        "khai-deploy",
+        "khai-pytorch"
+      ]
+    },
+    "thor-0": {
+      "worker": "jetson-lab-a",
+      "resource": "gpu",
+      "device": 0,
+      "gpu_type": "Thor",
+      "environments": [
+        "khai-deploy"
+      ]
+    },
+    "orin-0": {
+      "worker": "jetson-lab-b",
+      "resource": "gpu",
+      "device": 0,
+      "gpu_type": "Orin",
+      "environments": [
+        "khai-deploy"
+      ]
+    }
+  }
+}

@@ -2,6 +2,10 @@
 
 Part of the KHAI docs: [README](README.md) · [Architecture](Architecture.md) · [OpenShell](OpenShell.md) · [Knowledge](Knowledge.md)
 
+For standalone Python and Bash, GPU experiments and approved target jobs, see
+[code execution](docs/harness/code-execution.md). To run these alongside managed plans, see
+[enrolling workflow workers](docs/integrations/openshell-unified.md#managed-workflows).
+
 Reference for running and operating KHAI: datasets, development, the gateway and its settings,
 storage, workers and the steps that run on them, tests, CI and telemetry.
 

@@ -22,6 +22,7 @@ Job's arguments (bounded).
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -33,6 +34,18 @@ from typing import Any, Protocol
 FIELDS_ATTRIBUTE = "khai_fields"
 _EVENT_FIELDS_ATTRIBUTE = "khai_event_fields"
 _BOUND: ContextVar[Mapping[str, Any]] = ContextVar("khai_log_fields", default=MappingProxyType({}))
+
+_SECRET = re.compile(
+    r"(?i)((?:api[_-]?key|token|secret|password|authorization)[\"']?\s*[=:]\s*)(?:bearer\s+)?\S+|bearer\s+\S+"
+    r"|sk-[\w-]{8,}|nvapi-[\w-]{8,}|hf_[A-Za-z0-9]{8,}"
+)
+_URL_QUERY = re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]*")
+
+
+def mask_secrets(text: str) -> str:
+    """Mask recognizable credentials and signed URL query strings in display text."""
+    text = _URL_QUERY.sub(r"\1?[redacted]", text)
+    return _SECRET.sub(lambda match: f"{match.group(1) or ''}[redacted]", text)
 
 
 @contextmanager

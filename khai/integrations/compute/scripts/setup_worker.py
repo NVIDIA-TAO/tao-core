@@ -224,18 +224,19 @@ def require_docker_socket(endpoint):
 
 
 def readiness_probe(interpreter, configuration):
-    """Check installed configuration and Docker readiness without exposing diagnostics."""
+    """Check the configured transport and runtime without exposing diagnostics."""
     # Only a sanitized KhaiError code may leave this subprocess. Diagnostics
     # from drivers, credentials and package providers are never forwarded.
     probe = (
-        "from khai.integrations.compute.workers.bootstrap import load_configuration\n"
-        "from khai.integrations.compute.workers.docker import DockerRuntime\n"
+        "from khai.integrations.compute.workers.bootstrap import (\n"
+        " create_runtime, load_configuration, worker_ssl_context)\n"
         "from khai.core.errors import KhaiError\n"
         "from pathlib import Path\nimport sys\nr = None\ntry:\n"
         " c = load_configuration(Path(sys.argv[1]))\n"
         " if c.host_tls is not None:\n  c.host_tls.context()\n"
-        " r = DockerRuntime(c.docker_endpoint)\n"
-        " r.check_prerequisites(c.required_gpu_devices)\n"
+        " worker_ssl_context(c)\n"
+        " r = create_runtime(c)\n"
+        " r.check_prerequisites(c.readiness_devices)\n"
         "except KhaiError as error:\n print(error.code)\n raise SystemExit(1)\n"
         "finally:\n"
         " if r is not None:\n  r.close()\n"
@@ -358,13 +359,17 @@ def unit_directory(value):
     return value.replace("%", "%%").rstrip("/") + "/"
 
 
-def render_unit(values):
+def render_unit(values, *, docker_required=True):
     """Substitute escaped values into the shipped unit template.
 
     Values arrive already escaped for their position; this only places them. A
     placeholder with no value, or any delimiter surviving substitution, is a
     template defect rather than something to install into /etc.
     """
+    values = {
+        **values,
+        "RUNTIME_DEPENDENCIES": "After=docker.service\nRequires=docker.service" if docker_required else "",
+    }
     template_path = pathlib.Path(__file__).resolve().parent / UNIT_TEMPLATE_NAME
     try:
         template = template_path.read_text(encoding="utf-8")
@@ -475,7 +480,7 @@ def install_when_new(path, content, mode):
     atomic_write(path, content, mode)
 
 
-def keep_earlier_settings(environment, root):
+def keep_earlier_settings(environment, earlier):
     """Fill in what the environment does not give and the setup before knew: the target ID, whether the
     channel is encrypted, and how the worker then checks the certificate of its gateway.
 
@@ -485,10 +490,7 @@ def keep_earlier_settings(environment, root):
     def missing(name):
         return not environment.get(name, "").strip()
 
-    previous = root / "worker.json"
-    if previous.is_file() and not previous.is_symlink():
-        earlier = json.loads(previous.read_bytes())
-    else:
+    if earlier is None:
         # The Docker container name includes target_id. Two installs sharing a daemon must
         # get distinct container names even when both gateways submit the same Project key.
         earlier = {"target_id": f"{socket.gethostname()}-{pwd.getpwuid(os.getuid()).pw_name}"}
@@ -525,8 +527,34 @@ def worker_configuration(root):
     try:
         environment = dict(os.environ)
         environment["KHAI_TARGET_ROOT"] = str(root)
-        keep_earlier_settings(environment, root)
+        previous = root / "worker.json"
+        old = None
+        if previous.is_file() and not previous.is_symlink():
+            old = json.loads(previous.read_bytes())
+            if old.get("runtime", "docker") != environment.get("KHAI_WORKER_RUNTIME", "docker"):
+                fail("worker_runtime_change_requires_new_root")
+        keep_earlier_settings(environment, old)
         configuration = settings.worker_document(environment, hostname=socket.gethostname())
+        # Reject incompatible profiles before stopping the service or replacing worker.json.
+        # Bootstrap independently verifies this marker on every startup.
+        if configuration.get("runtime") in ("openshell", "openshell-gpu", "openshell-target"):
+            expected = settings.gpu_runtime_marker(configuration)
+            if old and old.get("transport", "mtls") != configuration.get("transport", "mtls"):
+                fail("worker_runtime_change_requires_new_root")
+            if old and (old.get("target_images") or configuration.get("target_images")):
+                # A new worker can have a configuration before its first startup creates a marker.
+                if settings.gpu_runtime_marker(old) != expected:
+                    fail("worker_runtime_change_requires_new_root")
+            state = root / "state"
+            marker = state / settings.RUNTIME_MARKER_NAME
+            if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+                fail("worker_runtime_change_requires_new_root")
+            if marker.is_file():
+                with marker.open("rb") as stream:
+                    if stream.read(len(expected) + 1) != expected:
+                        fail("worker_runtime_change_requires_new_root")
+            elif any(os.path.lexists(state / name) for name in settings.RUNTIME_STATE_ENTRIES):
+                fail("worker_runtime_change_requires_new_root")
     except settings.SettingsError as error:  # it names the setting at fault
         fail("invalid_worker_settings", str(error))
     except Exception as error:  # noqa: BLE001 - reported as a setup code, never as a stack
@@ -545,8 +573,11 @@ def require_unreachable_sources(configuration, root, checkout):
     code this machine installs or the state it depends on.
     """
     protected = (root.resolve(), checkout.resolve())
-    for value in configuration.get("allowed_mount_roots", ()):
-        mount_root = pathlib.Path(value)
+    roots = [*configuration.get("allowed_mount_roots", ()), *configuration.get("mount_roots", ())]
+    if configuration.get("script_root"):
+        roots.append(configuration["script_root"])
+    for value in roots:
+        mount_root = pathlib.Path(value).resolve()
         if any(path == mount_root or path.is_relative_to(mount_root) for path in protected):
             fail("mount_root_contains_worker_sources")
 
@@ -623,7 +654,7 @@ def deployment_receipt(checkout, configuration_bytes):
     ).encode()
 
 
-def install_environment(root, checkout, python_executable):
+def install_environment(root, checkout, python_executable, *, openshell=False):
     """Build the virtual environment and install exactly this checkout."""
     virtualenv = root / "venv"
     if virtualenv.is_symlink():
@@ -635,7 +666,8 @@ def install_environment(root, checkout, python_executable):
     # Workers move objects over presigned URLs with requests (compute extra), so they need
     # no S3 SDK. The OpenShell SDK (sandbox extra) runs the scripts of agents. Pip leaves it out for an older
     # Python; where it cannot be installed for another reason, the worker does its other work without it.
-    if command([*pip, f"{checkout}[compute,sandbox]"], check=False):
+    # An enrolled OpenShell worker can do nothing without its SDK, so fail early there.
+    if command([*pip, f"{checkout}[compute,sandbox]"], check=openshell):
         log_line("could not install khai[compute,sandbox]; trying without the OpenShell SDK")
         command([*pip, f"{checkout}[compute]"])
     # A source checkout can retain its package version while its contents change.
@@ -655,7 +687,8 @@ def install_service(root, configuration, interpreter):
             "PYTHON": unit_argument(interpreter, exec_expand=True),
             "CONFIG": unit_argument(str(root / "worker.json"), exec_expand=True),
             "TIMEOUT_STOP_SEC": str(stop_timeout_seconds(configuration)),
-        }
+        },
+        docker_required=configuration.get("runtime", "docker") == "docker",
     )
     name = service_name()
     unit_path = root / name
@@ -686,7 +719,9 @@ def report_ready(root, configuration, started=True):
     """Print an operator-facing summary of the installed deployment. ``started``: the service started just
     now, so it has seen the same machine as this report."""
     name = service_name()
-    agents = sandbox_state(str(root / "venv/bin/python"), root / "worker.json")
+    agents = configuration.get("runtime") or sandbox_state(
+        str(root / "venv/bin/python"), root / "worker.json"
+    )
     if not started:
         agents += f" (a change since the service started counts after: sudo systemctl restart {name})"
     print("KHAI worker ready.")
@@ -695,7 +730,9 @@ def report_ready(root, configuration, started=True):
     print(f"  worker id   {configuration['worker_id']}")
     print(f"  target root {root}")
     print(f"  host        {configuration['host']}:{configuration['host_port']}")
-    encrypted = "host_tls" in configuration
+    encrypted = "host_tls" in configuration or (
+        configuration.get("runtime") and configuration.get("transport") != "ws"
+    )
     print(f"  channel     {'encrypted' if encrypted else 'plain text, only for a trusted network'}")
     print(f"  agents      {agents}")
     print(f"  status      systemctl status {name}")
@@ -710,7 +747,9 @@ def install_deployment(root, python_executable):
     report_ignored_settings()
     configuration = worker_configuration(root)
     certificate = host_certificate(root, configuration)
-    require_docker_socket(configuration["docker_endpoint"])
+    openshell = configuration.get("runtime") in ("openshell", "openshell-gpu", "openshell-target")
+    if not openshell:
+        require_docker_socket(configuration["docker_endpoint"])
     configuration_bytes = json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()
     receipt_path = root / ".deployment.json"
     receipt = deployment_receipt(checkout, configuration_bytes)
@@ -742,7 +781,7 @@ def install_deployment(root, python_executable):
     install_certificate(configuration, certificate)
     for name, content in installed.items():
         atomic_write(root / name, content)
-    interpreter = install_environment(root, checkout, python_executable)
+    interpreter = install_environment(root, checkout, python_executable, openshell=openshell)
     readiness_probe(interpreter, root / "worker.json")
     install_service(root, configuration, interpreter)
     atomic_write(receipt_path, receipt)

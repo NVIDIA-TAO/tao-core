@@ -1,12 +1,13 @@
 # Code sandbox
 
-Agents run the scripts they write (the harness `exec_bash` and `exec_python` tools) through the khai.core `CodeSandbox` (`core/interfaces/sandbox.py`). It has three implementations, one for each place where scripts run:
+Agents run the scripts they write (the harness `exec_bash` and `exec_python` tools) through the khai.core `CodeSandbox` (`core/interfaces/sandbox.py`). The default workflow configuration uses these three implementations. For standalone
+scripts and enrolled workers see [Choose an execution mode](#choose-an-execution-mode).
 
 - **For a gateway on the host:** `OpenShellSandbox` (`khai/integrations/sandbox/openshell.py`) creates NVIDIA OpenShell sandboxes with the OpenShell Python SDK. This is an optional part of the install: see [Turn it on](#turn-it-on-for-a-gateway-on-the-host).
 - **For a gateway in an OpenShell sandbox:** `LocalSandbox` (`local.py`) runs each script in place, as a child of the gateway. A gateway in a sandbox may not create sandboxes: the only OpenShell credential that could is an admin bundle able to bind-mount any host path, which would let code in the sandbox escape it. See [In place](#in-place).
 - **On a GPU worker:** `WorkerSandbox` (khai.harness `workflow/steps/worker_sandbox.py`) sends each script to a worker, which runs it in an OpenShell sandbox with GPUs. It is only for the agent of a workflow step whose card says `sandbox: gpu`. This is optional too: see [Turn it on for a GPU worker](#turn-it-on-for-a-gpu-worker) and [On a GPU worker](#on-a-gpu-worker).
 
-Wherever it runs, the launcher `confine.py` narrows each script before it starts, and ends what it leaves running ([The launcher](#the-launcher)). All of them return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `truncated`), keep each owner's files between scripts and keep only the start and end of each output stream.
+In these three implementations, the launcher `confine.py` narrows each script before it starts, and ends what it leaves running ([The launcher](#the-launcher)). All of them return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `truncated`), keep each owner's files between scripts and keep only the start and end of each output stream.
 
 The agents that talk about plans (Intake, the CV agent and the plan supervisor) share the gateway's sandboxes, one for each owner. The agent of a [workflow step](../harness/agent-steps.md) gets [one of its own](#a-sandbox-for-one-piece-of-work).
 
@@ -19,7 +20,7 @@ Without these steps the gateway runs as before, and its agents have no `exec_bas
 3. Install the SDK, the extra `sandbox`, into the gateway's environment (Python 3.11 or later). In `khai/`: `uv sync --locked --inexact --extra apps --extra sandbox`, or `.venv/bin/python -m pip install -e '.[apps,sandbox]'`.
 4. Restart the gateway.
 
-The factory (`_code_sandbox`) then builds the sandbox when `KHAI_WORK_DIR` is set, the gateway runs on the host (`KHAI_DEPLOY_MODE` unset or `host`) and this machine has both the SDK and an active OpenShell gateway in `~/.config/openshell` (`openshell.missing()`). Whether OpenShell answers is seen when it is used: a script then fails with `sandbox_unavailable` and the reason, and the gateway runs on.
+The factory (`_plan_sandbox`) then builds the sandbox when `KHAI_WORK_DIR` is set, the gateway runs on the host (`KHAI_DEPLOY_MODE` unset or `host`) and this machine has both the SDK and an active OpenShell gateway in `~/.config/openshell` (`openshell.missing()`). Whether OpenShell answers is seen when it is used: a script then fails with `sandbox_unavailable` and the reason, and the gateway runs on.
 
 The SDK is pinned to one version, that of `scripts/install_openshell.sh`, because KHAI builds each sandbox's spec from types that are private to the SDK. It is in no other extra and not in the `dev` group, which `uv sync` always installs: whoever installs it decides that agents run scripts on the host. The tests in `tests/integrations/unit/test_openshell_sandbox.py` are skipped without it.
 
@@ -168,3 +169,95 @@ On a GPU worker:
 - Files come back in parts of 512 KiB, so a model of some GB takes long. Let a `docker` step make large files.
 - At most 256 closed files or folders inside the folders of one step.
 - The time that the worker takes to pull the image counts for nobody, but the agent holds one of the gateway's four places for agents.
+
+## Choose an execution mode
+
+Set `KHAI_EXECUTION_MODE` for the gateway, then restart it. A saved `systemconfig` in
+`KHAI_WORK_DIR/config.yaml` takes precedence over the initial environment. Choose a model
+with tools enabled. `KHAI_DEPLOY_MODE` describes where the gateway is actually running.
+
+| Mode | Where Intake can run code |
+| --- | --- |
+| `auto` (default) | With CV, use the workflow sandboxes described above. Without CV, standalone scripts are disabled. |
+| `scratch` | Private per-owner workspace inside the gateway sandbox or through the host's OpenShell SDK. Optional [local GPU](gpu-scripts.md) on a host gateway. |
+| `openshell` | [Enrolled workers](openshell-unified.md) for CPU workspaces, PyTorch, named targets and optionally managed workflows. |
+| `openshell-cpu`, `openshell-gpu` or `openshell-targets` | One dedicated deployment for [CPU](openshell-cpu.md), [GPU experiments](openshell-gpu.md) or [reviewed targets](openshell-targets.md). Set `KHAI_CV_ENABLED=false`. |
+| `targets` | [Explicit SSH inventory](target-execution.md) for reviewed jobs. |
+| `off` | Disable gateway script tools. |
+
+In `auto`, an in-place gateway with `script-inputs.json` uses [per-session grants](../apps/script-grants.md)
+for narrower access. A requested but unusable grant never falls back to site-wide reads.
+For a standalone test use `KHAI_CV_ENABLED=false` and `KHAI_EXECUTION_MODE=scratch`.
+On a host install the [OpenShell SDK](#turn-it-on-for-a-gateway-on-the-host) first. A failed
+runtime probe disables script access. The providers use `session_confine.py` for leased
+sessions and check Landlock ABI 3, process limits and cleanup before reusing scratch space.
+
+## Read-only host folders
+
+On a single-user host with `scratch` mode, run
+`khai session new --read-only /absolute/folder --show-commands`. Up to eight live directories
+appear at their original paths, listed in order in `KHAI_INPUTS_JSON`. The CLI and gateway
+must share the same private work directory and user. Review the whole tree for secrets first.
+The [chat attachment flow](openshell-unified.md#share-local-files-in-chat) instead grants copies.
+
+### How the gateway checks access
+
+The local CLI authorizes the session request. The provider verifies the granted directory and
+its identity at launch and probes access inside the sandbox. Use `khai session show ID`
+to inspect the grant and `khai session detach ID` to revoke it. When cleanup is uncertain,
+reconcile the affected sandbox before retrying.
+
+## Edit a private project and export a patch
+
+In a supported session ask Intake to import an input with `exec_bash` and
+`{"project":{"input_index":0}}`. Keep the returned `provenance_id` as the base ID.
+Change files under `project/` with Python or Bash and run the project's tests there.
+Export with `{"project":{"base_id":"BASE_ID"}}`. Inspect the resulting patch with
+`khai session diff SESSION_ID EXPORT_ID`. The original directory remains unchanged.
+
+## Apply a reviewed patch to the original
+
+For an eligible local export, run `khai session apply SESSION_ID EXPORT_ID --project /absolute/project`.
+The CLI checks the original tree and the patch before requesting terminal approval.
+Inspect an interrupted application with `--status` before considering `--recover`.
+
+## Choose a run mode and timeout
+
+`exec_python` runs Python. `exec_bash` accepts Bash via `script` or a literal argument list
+via `argv` where the environment supports it. The optional run modes are `balanced`,
+`reproduce` and `optimized`. An explicit `timeout_seconds` of 1–600 overrides automatic
+estimates, subject to the remaining grant and turn limits. A timeout does not imply a retry.
+
+## Manage a process within one turn
+
+Commands normally wait for completion. Where supported, include a unique `request_id`
+and `yield_ms: 0` to get a handle. Use `exec_bash` with `{"process":{"handle":"ID","cursor":0}}`
+to read output, `wait_for_exit: true` to wait, or `stop_request_id` to request a stop.
+Check the final state and cleanup. Handles expire after the turn.
+
+## Inspect a reference before reproducing a result
+
+Use the [comparison templates](../../khai/skills/run-code/compare/SKILL.md) to inspect
+a granted reference with Python. Keep the original inputs unchanged.
+
+## Compare numerical results
+
+Compare the candidate and reference on the same inputs. Report the metric, tolerance,
+runtime configuration and missing evidence. Only workflow evaluation establishes plan KPIs.
+
+### Check measured values against a digest
+
+A script can report `KHAI_METRICS=` followed by a JSON object. Keep the source artifacts
+and their hashes to verify the reported values independently.
+
+## Script provenance
+
+`khai session provenance SESSION_ID --limit 8` shows private launch and outcome records,
+including script digests, settings, available timings and cleanup status. Published files
+appear in `khai session artifacts SESSION_ID`. Preserve referenced programs separately.
+
+## Watch a script run
+
+Start a session with `khai session new --show-commands` and ask Intake to calculate
+`sum(range(11))` in Python. Check for 55, a successful exit and the expected execution
+environment. See [the implementation guide](../harness/code-execution.md) for tool routing.

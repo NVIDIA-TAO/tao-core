@@ -1,0 +1,11 @@
+apiVersion: khai.skill/v1
+name: split
+task:
+  type: openshell
+  interpreter: python
+  script_file: split.py
+timeout_seconds: 600
+inputs:
+  dataset: dataset.tar
+outputs:
+  report: split.json

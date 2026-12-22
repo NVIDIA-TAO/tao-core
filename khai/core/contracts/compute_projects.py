@@ -41,7 +41,8 @@ class ProjectSpec(WireRecord):
     The container command must keep the container alive between Jobs. The
     framework never invents a shell or keepalive command for an unknown image.
     Jobs execute their own argv/env/workdir against this prepared container.
-    execution_budget_seconds bounds cumulative GPU Job duration across Runs,
+    execution_budget_seconds bounds cumulative GPU Job duration across Runs
+    and the duration of a standalone OpenShell target Job (CPU or GPU),
     excluding between-Job idle time and without multiplying by GPU count.
     execution_budget_group optionally shares that allowance across every Project
     and generation with the same scope, target, Plan and group. Group members

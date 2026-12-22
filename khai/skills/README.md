@@ -25,10 +25,14 @@ The procedure.
 khai/skills/
   data-gear/      # the DEFT loop: SKILL.md, workflow.yaml, gear.py
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
+    split/  data-aug/  data-gen/      # Intake guides
+  model-catalog/                      # model selection by task
+    depth-estimation/  multimodal/  pose-estimation/
   hpo-gear/       # the search for better training settings
     propose/
   model-gear/     # small copies of the best model
     compile/  export/  ladder/  measure/  quantize/
+    inspect/  baseline/  profile/  optimize-kernel/  build-candidate/  verify/  benchmark/  select-best/
   next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
 ```
 
@@ -71,6 +75,23 @@ follows, so copy it when you write such a skill yourself.
 `hpo-gear` is the gear that searches for better training settings, with the op skill `hpo-gear/propose`. `model-gear` is the
 gear that makes a small copy of the best model, with the five skills in its folder. Their other steps are those of
 `data-gear`. All of them are for KHAI alone.
+
+## Reviewed OpenShell commands
+
+A plan runs the steps in `workflow.yaml` and their `skill.yaml` cards. For standalone work,
+Intake can also request individual job reviews with `run_skill_workflow` on a registered
+target. The master lists these jobs in `execution.yml`, and each operation stores the exact
+program and artifact paths in `command.yml`. The Data Gear offers a train/validation/test
+split. The Model Gear offers a sequence of six checks and conversions for a supplied model.
+
+An operation with `command.yml` belongs to its parent. For an instruction-only guide,
+set `metadata: {khai-guide: true}` in its front matter to give it the same scope.
+Load the parent first, then read the guide by relative path, for example
+`skill_load(name="data-gear", file="split/SKILL.md")`. A subfolder with a plan step card
+has its own skill name, such as `data-gear/train`, and needs a separate grant.
+
+For deployment and the optional compatibility setting on gateways with CV disabled, see
+[install partner skills](../../docs/apps/partner-skills.md).
 
 ## Your own skills
 

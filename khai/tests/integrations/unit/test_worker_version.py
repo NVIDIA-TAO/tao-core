@@ -32,6 +32,8 @@ WORKER_SOURCE = (
     "integrations/preflight/probes.py",
     "integrations/sandbox/confine.py",
     "integrations/sandbox/openshell.py",
+    "integrations/sandbox/session.py",
+    "integrations/sandbox/session_confine.py",
     "integrations/storage/s3_urls.py",
     "integrations/storage/s3_worker.py",
     "core/contracts/_wire.py",

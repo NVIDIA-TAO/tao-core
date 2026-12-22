@@ -1,6 +1,11 @@
 ---
 name: data-gear
-description: DEFT, KHAI's data-gear loop, improves a computer-vision model on its own failures (the built-in model today is siglip2-pas, text-to-person retrieval). Explains what DEFT is, the purpose of each op in a round (evaluate, analyze, route, review, mine, generate/SDG, train, keep-best) and of the data setup before it (snapshot, check_disjoint), which gear container runs each op, and when the loop stops. In KHAI, it holds the ready workflow files of the Data Gear and says which steps to take out. Outside KHAI, scripts/deft.py runs the loop step by step in the pinned images. Use when asked to improve a model with mined or synthetic data, to write the workflow file of a Data Gear, to run, resume or judge a DEFT round, to decide whether to stop, or to find which op skill (data-gear/data, data-gear/evaluate, data-gear/analyze, data-gear/route, data-gear/review, data-gear/mine, data-gear/generate, data-gear/groups, data-gear/train, data-gear/keep-best) covers a step.
+description: >-
+  Prepare train, validation and test splits for image datasets. Plan, run, resume or
+  explain DEFT rounds for improving a computer vision model using its failures.
+  Use for snapshots, disjointness, evaluation, failure analysis, review, mining,
+  synthetic data, training, checkpoint selection and stopping rules. Includes the
+  approved plan's ready workflow files and the standalone DEFT instructions.
 images:
   pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553
   data_services: ghcr.io/nvidia-tao/khai-data-services@sha256:f2ab2e1d70e833bb9493705f9a74383b654496917a9886a8f5b586d42a60ac94
@@ -9,7 +14,23 @@ gear: data
 code: gear.py
 ---
 
-# DEFT: the data-gear loop
+# Data Gear
+
+## Prepare a dataset in Intake
+
+For an unsplit image folder, first ask for the intended use, layout, grouping, seed and
+ratios. Preserve official partitions and keep held-out data separate. Load the guide with
+`skill_load(name="data-gear", file="split/SKILL.md")` before sharing or running anything.
+
+When `run_skill_workflow` is available, use `execution.yml` for the reviewed OpenShell
+split. It only prepares the dataset. Return the published train, validation and test paths,
+counts and warnings. If a training plan is also requested, submit its proposal separately
+for approval. A DEFT mining pool requires a separate input.
+
+The guides `data-aug/SKILL.md` and `data-gen/SKILL.md` reserve future standalone
+operations. For synthetic examples in an approved DEFT round use the existing generate step.
+
+## DEFT and its data loop
 
 DEFT improves a model on its own failures. Each round finds where the kept checkpoint fails on
 the proxy set, gets more data for those failures (it mines similar rows from a pool of real

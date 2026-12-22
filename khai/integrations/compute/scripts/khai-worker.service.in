@@ -1,8 +1,8 @@
 [Unit]
 Description=KHAI execution worker
-After=network-online.target docker.service
+After=network-online.target
 Wants=network-online.target
-Requires=docker.service
+{{RUNTIME_DEPENDENCIES}}
 
 [Service]
 Type=simple

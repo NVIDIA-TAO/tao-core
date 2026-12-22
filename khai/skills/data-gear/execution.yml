@@ -1,0 +1,11 @@
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata:
+  name: data-gear
+delivery: dataset_split
+inputs: [dataset]
+steps:
+  - id: split
+    uses: data-gear/split
+    inputs:
+      dataset: "${inputs.dataset}"

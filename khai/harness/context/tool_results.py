@@ -24,6 +24,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -31,6 +32,8 @@ from dataclasses import replace
 from typing import Any
 
 from khai.core.contracts.llm import FinishReason, LLMRequest, LLMTurn, Message, Role
+from khai.core.contracts.script_provenance import valid_record_id
+from khai.core.contracts.targets import MAX_FILES, valid_path
 from khai.core.contracts.tools import ToolCall, ToolResult
 from khai.core.errors import KhaiError, ProviderError
 from khai.core.interfaces.llm import LLMPort
@@ -84,9 +87,47 @@ def request_exchange(
             message = Message.from_tool_result(ToolResult.succeeded(result.call_id, {"cleared": CLEARED}))
         elif result is not None and index < read and result.call_id in summaries:
             output = {"summary": summaries[result.call_id], "note": SUMMARIZED}
+            source = result.output or {}
+            # Preserve exact handles even when an LLM shortens free-form output.
+            if valid_record_id(source.get("handle")):
+                for key in ("handle", "state", "next_cursor", "exit_code", "stopped", "cleanup", "gap"):
+                    if key in source:
+                        output[key] = source[key]
+            if valid_record_id(source.get("provenance_id")):
+                output["provenance_id"] = source["provenance_id"]
+            output.update(_worker_receipt(source))
             message = Message.from_tool_result(ToolResult.succeeded(result.call_id, output))
         shown.append(message)
     return tuple(shown)
+
+
+def _worker_receipt(source: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep pagination, destination and job identities exact when the model summarizes output."""
+    receipt: dict[str, Any] = {}
+    cursor = source.get("next_cursor")
+    if isinstance(source.get("targets"), Mapping) and type(cursor) is int and cursor >= 0:
+        receipt["next_cursor"] = cursor
+    manifest = source.get("manifest_sha256")
+    valid_manifest = isinstance(manifest, str) and re.fullmatch("[0-9a-f]{64}", manifest)
+    if valid_manifest or valid_record_id(source.get("handle")):
+        target, profile = source.get("target"), source.get("environment")
+        if all(isinstance(v, str) and re.fullmatch("[a-z0-9][a-z0-9_-]{0,63}", v) for v in (target, profile)):
+            receipt.update(target=target, environment=profile)
+    if not valid_manifest:
+        return receipt
+    receipt["manifest_sha256"] = manifest
+    for key in ("approval_id", "job_id"):
+        value = source.get(key)
+        if isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value):
+            receipt[key] = value
+    files = source.get("artifacts")
+    if isinstance(files, (list, tuple)) and 0 < len(files) <= MAX_FILES:
+        receipt["artifacts"] = [
+            {"name": item["name"], "artifact_id": item["artifact_id"]} for item in files
+            if isinstance(item, Mapping) and valid_path(item.get("name"))
+            and isinstance(item.get("artifact_id"), str) and re.fullmatch("[0-9a-f]{64}", item["artifact_id"])
+        ]
+    return receipt
 
 
 def long_result(call: ToolCall, result: ToolResult, limit: int | None) -> bool:

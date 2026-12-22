@@ -1,0 +1,14 @@
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata:
+  name: normalize-data
+inputs: [source]
+steps:
+  - id: clean
+    uses: normalize-data/normalize
+    inputs:
+      source: "${inputs.source}"
+  - id: count
+    uses: normalize-data/summarize
+    inputs:
+      cleaned: "${steps.clean.outputs.cleaned}"

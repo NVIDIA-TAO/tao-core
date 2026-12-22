@@ -218,6 +218,10 @@ class LaunchPolicy:
         for mount in container.mounts:
             _admitted_source(Path(mount.source), roots, docker_socket)
 
+    def validate_job(self, container: ContainerSpec) -> None:
+        """Authorize a Job operation. Docker uses the same policy as Project startup."""
+        self.validate(container)
+
     def check_source(self, source: Path) -> Path:
         """``source`` resolved on the target, once it passes the checks ``validate`` applies to every
         mount source (same error codes); the host's mount check reads the folder it returns."""

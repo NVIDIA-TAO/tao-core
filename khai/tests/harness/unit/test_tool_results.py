@@ -127,6 +127,49 @@ def test_a_summarized_result_is_carried_as_its_summary_once_the_agent_has_read_i
     assert seen[0] == exchange[0] and seen[2] == exchange[2]  # calls are unchanged
 
 
+def test_process_summary_preserves_exact_receipt_and_cursor():
+    handle = "1" * 20 + "-" + "a" * 32
+    receipt = {
+        "handle": handle, "next_cursor": 4096, "state": "running", "gap": True,
+        "target": "a100-1", "environment": "deploy",
+    }
+    exchange = (
+        turn(call("start", "exec_bash", approval_id="b" * 32, request_id="job")),
+        ok("start", **receipt, events=[{"stream": "stdout", "text": LONG}]),
+        turn(call("list", "exec_bash", process={})), ok("list"),
+    )
+    result = request_exchange(exchange, summaries={"start": "verbose output"})[1].tool_result.output
+    assert result == {**receipt, "summary": "verbose output", "note": SUMMARIZED}
+
+
+def test_summarized_discovery_retains_cursor_without_copying_probe_data():
+    exchange = (
+        turn(call("devices", "execution_environments")),
+        ok("devices", targets={"thor": {"runtime": LONG}}, next_cursor=8),
+        turn(call("more", "execution_environments", cursor=8)), ok("more"),
+    )
+    seen = outputs(request_exchange(exchange, summaries={"devices": "eight GPUs"}))
+    assert seen["devices"] == {**summary_of("eight GPUs"), "next_cursor": 8}
+
+
+def test_worker_summary_keeps_exact_approval_and_artifact_references_only():
+    approval, manifest, artifact_id = "a" * 32, "b" * 64, "c" * 64
+    exchange = (
+        turn(call("a", "exec_bash", target="thor", argv=["check"])),
+        ok("a", approval_id=approval, manifest_sha256=manifest, target="thor", environment="deploy"),
+        turn(call("b", "exec_bash")), ok(
+            "b", manifest_sha256=manifest, job_id="d" * 32, stdout=LONG,
+            artifacts=[{"name": "weights.onnx", "artifact_id": artifact_id, "ignored": LONG}],
+        ),
+        turn(call("c", "execution_environments")), ok("c"),
+    )
+    seen = outputs(request_exchange(exchange, summaries={"a": "pending", "b": "published"}))
+    assert seen["a"]["approval_id"] == approval
+    assert seen["a"]["target"] == "thor" and seen["a"]["environment"] == "deploy"
+    assert seen["b"]["manifest_sha256"] == manifest and seen["b"]["job_id"] == "d" * 32
+    assert list(seen["b"]["artifacts"]) == [{"name": "weights.onnx", "artifact_id": artifact_id}]
+
+
 def test_only_a_long_successful_result_that_is_not_a_skill_read_is_summarized():
     long, short = ToolResult.succeeded("c", {"stdout": LONG}), ToolResult.succeeded("c", {"stdout": "4"})
     failure = ToolResult.failed("c", ToolFailure(kind=ToolFailureKind.TOOL_ERROR, message=LONG))

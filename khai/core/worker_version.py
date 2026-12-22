@@ -14,7 +14,7 @@ standard library only, because the installer of the worker reads it before any e
 
 import re
 
-WORKER_SERVICE_VERSION = "v1.1"
+WORKER_SERVICE_VERSION = "v1.2"
 
 MAX_VERSION_CHARS = 32
 _VERSION = re.compile(r"v(\d{1,6})\.(\d{1,6})")

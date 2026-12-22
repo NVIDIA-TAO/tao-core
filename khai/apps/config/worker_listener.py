@@ -27,14 +27,13 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 @dataclass(frozen=True, kw_only=True)
 class WorkerListenerConfig:
-    """Address of the worker channel, and whether it is encrypted.
+    """Address of the worker channel. Port 0 selects a free port.
 
-    There is no login: whoever reaches the port can register as a worker, gets Jobs, and can ask for the
-    credentials that those Jobs name. So expose it only on a trusted network. Without ``certificate``
-    the channel is also plain text.
-
-    Port 0 selects a free port. ``object_url_expiry_seconds`` is how long the presigned URLs signed for
-    workers' transfer Jobs stay valid.
+    The legacy Docker listener accepts any well-formed registration. OpenShell validates
+    enrollment and uses the selected worker transport. Keep plaintext listeners on trusted networks.
+    ``object_url_expiry_seconds`` is how long the presigned URLs signed for workers' transfer
+    Jobs stay valid.
+    For open enrollment, anyone who reaches the port can receive workflow jobs and their credentials.
     """
 
     certificate: HostCertificate | None = None

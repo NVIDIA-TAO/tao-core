@@ -11,7 +11,9 @@ which the host plans and routes by: a plan runs on a worker that has a GPU of it
 (``has_gpu_type``, by ``gpu_matches``). Version 3 added the worker's machine (``machine_id``,
 ``machine_identity``), by which the host tells a worker on its own machine. Version 4 added whether the worker
 can run the scripts of agents (``sandbox_error``). Version 5 added the version of the worker service
-(``service_version``).
+(``service_version``). Enrolled OpenShell workers use versions 8 (CPU), 9 (GPU), 10 (target)
+and 11 (CPU/GPU with target jobs). Versions 4–7 of an earlier OpenShell preview predate
+service version negotiation and cannot share the current channel.
 
 The host uses only workers with its own version of the worker service (``khai.core.worker_version``). It still
 reads enough of every other registration (``outdated_worker``) to tell people which worker has to be upgraded.
@@ -26,11 +28,15 @@ from typing import Any, ClassVar
 
 from khai.core.contracts._wire import WireRecord
 from khai.core.contracts.scope import AccessScope
-from khai.core.errors import ValidationError
+from khai.core.errors import SchemaVersionError, ValidationError
 from khai.core.validation import require_non_empty
 from khai.core.worker_version import MAX_VERSION_CHARS, WORKER_SERVICE_VERSION, is_newer
 
 REGISTRATION_VERSION = 5
+OPENSHELL_REGISTRATION_VERSION = 8
+OPENSHELL_GPU_REGISTRATION_VERSION = 9
+OPENSHELL_TARGET_REGISTRATION_VERSION = 10
+OPENSHELL_SHARED_REGISTRATION_VERSION = 11
 # systemd's machine ID: the same for every process of one machine (and its system services), another on
 # another machine. Only its digest (``machine_identity``) leaves the machine.
 MACHINE_ID_FILE = Path("/etc/machine-id")
@@ -48,6 +54,39 @@ UPGRADE_WORKER = (
 _WORDS = re.compile(r"[a-z0-9]+")
 # Machines that people name in place of their GPU: the driver of a DGX Spark only says GB10
 _MACHINES = {"dgx spark": "gb10", "dgxspark": "gb10"}
+
+
+_GPU_INDEX = re.compile(r"0|[1-9][0-9]*")
+_GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def validate_target_images(images: tuple[str, ...]) -> None:
+    """An explicit target grant is a canonical, bounded set of immutable image references."""
+    if (
+        type(images) is not tuple or not 1 <= len(images) <= 64
+        or any(
+            not isinstance(image, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}@sha256:[0-9a-f]{64}", image)
+            for image in images
+        )
+        or tuple(sorted(set(images))) != images
+    ):
+        raise ValidationError("invalid_target_images", "Expected sorted, distinct pinned target images")
+
+
+def validate_gpu_inventory(gpu_devices: Mapping[str, str]) -> None:
+    """Require one canonical index per physical GPU, without aliases or partial UUIDs."""
+    if (
+        not isinstance(gpu_devices, Mapping)
+        or not 1 <= len(gpu_devices) <= MAX_GPUS
+        or any(
+            not isinstance(index, str) or len(index) > 10 or not _GPU_INDEX.fullmatch(index)
+            or not isinstance(uuid, str) or not _GPU_UUID.fullmatch(uuid)
+            for index, uuid in gpu_devices.items()
+        )
+        or len({uuid.lower() for uuid in gpu_devices.values()}) != len(gpu_devices)
+    ):
+        raise ValidationError("invalid_gpu_inventory", "Expected distinct GPU indices and full UUIDs")
 
 
 def _require_gpu_text(value: str, name: str) -> None:
@@ -72,9 +111,18 @@ class GpuInfo(WireRecord):
     name: str
     memory_mib: int | None = None
     shared_memory: bool = False
+    uuid: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        if self.uuid is None:
+            del data["uuid"]
+        return data
 
     def _validate(self) -> None:
         _require_gpu_text(self.name, "A GPU name")
+        if self.uuid is not None and not _GPU_UUID.fullmatch(self.uuid):
+            raise ValidationError("invalid_worker_gpus", "Expected a full physical GPU UUID")
         if self.index < 0 or (self.memory_mib is not None and self.memory_mib < 0):
             raise ValidationError("invalid_worker_gpus", "A GPU needs a nonnegative index and memory")
 
@@ -105,8 +153,70 @@ class WorkerRegistration(WireRecord):
     machine_id: str | None = None
     sandbox_error: str | None = NO_SANDBOXES
     service_version: str = WORKER_SERVICE_VERSION
+    runtime: str = "docker"
+    target_images: tuple[str, ...] = ()
+
+    @property
+    def supports_targets(self) -> bool:
+        """Whether this peer supports the private approved-command protocol."""
+        return self.runtime == "openshell-target" or bool(self.target_images)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Keep existing Docker connections wire-compatible with version 5."""
+        data = super().to_dict()
+        if self.target_images:
+            data["schema_version"] = OPENSHELL_SHARED_REGISTRATION_VERSION
+            return data
+        del data["target_images"]
+        if self.runtime == "docker":
+            del data["runtime"]
+        elif self.runtime == "openshell-target":
+            data["schema_version"] = OPENSHELL_TARGET_REGISTRATION_VERSION
+        elif self.runtime == "openshell-gpu":
+            data["schema_version"] = OPENSHELL_GPU_REGISTRATION_VERSION
+        else:
+            data["schema_version"] = OPENSHELL_REGISTRATION_VERSION
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "WorkerRegistration":
+        """Bind each OpenShell runtime to a distinct registration version."""
+        if isinstance(data, Mapping):
+            version = data.get("schema_version")
+            versions = {
+                OPENSHELL_REGISTRATION_VERSION: "openshell",
+                OPENSHELL_GPU_REGISTRATION_VERSION: "openshell-gpu",
+                OPENSHELL_TARGET_REGISTRATION_VERSION: "openshell-target",
+            }
+            if type(version) is int and version == OPENSHELL_SHARED_REGISTRATION_VERSION:
+                if data.get("runtime") not in ("openshell", "openshell-gpu") or not data.get("target_images"):
+                    raise SchemaVersionError("unsupported_schema_version", "Expected shared worker")
+                data = {**data, "schema_version": REGISTRATION_VERSION}
+            elif "target_images" in data:
+                raise SchemaVersionError("unsupported_schema_version", "Target images need version 11")
+            elif type(version) is int and version in versions:
+                if data.get("runtime") != versions[version]:
+                    raise SchemaVersionError("unsupported_schema_version", "Expected OpenShell registration")
+                data = {**data, "schema_version": REGISTRATION_VERSION}
+            elif "runtime" in data:
+                raise ValidationError("invalid_worker_runtime", "Legacy workers cannot declare a runtime")
+        return super().from_dict(data)
 
     def _validate(self) -> None:
+        if self.target_images:
+            if self.runtime not in ("openshell", "openshell-gpu"):
+                raise ValidationError("invalid_worker_runtime", "Only CPU and GPU workers share targets")
+            validate_target_images(self.target_images)
+        if self.runtime == "openshell-gpu" or (self.runtime == "openshell-target" and self.gpus):
+            validate_gpu_inventory({str(g.index): g.uuid for g in self.gpus})
+        elif any(g.uuid is not None for g in self.gpus):
+            raise ValidationError("invalid_worker_runtime", "Only GPU or target workers supply UUIDs")
+        if (
+            self.runtime not in ("docker", "openshell", "openshell-gpu", "openshell-target")
+            or (self.runtime == "openshell" and self.gpus)
+            or (self.runtime != "docker" and self.gpu_error is not None)
+        ):
+            raise ValidationError("invalid_worker_runtime", "Invalid worker runtime or inventory")
         if self.machine_id is not None and _MACHINE_DIGEST.fullmatch(self.machine_id) is None:
             raise ValidationError("invalid_worker_identity", "A machine_id is a SHA-256 hex digest")
         for name in ("worker_id", "instance_id", "target_id"):
@@ -178,7 +288,13 @@ def outdated_worker(data: Any, now: float) -> OutdatedWorker | None:
     if not isinstance(data, Mapping) or not _is_identity(data.get("worker_id")):
         return None
     version = data.get("service_version")
-    if data.get("schema_version") == REGISTRATION_VERSION and version == WORKER_SERVICE_VERSION:
+    if version == WORKER_SERVICE_VERSION and data.get("schema_version") in (
+        REGISTRATION_VERSION,
+        OPENSHELL_REGISTRATION_VERSION,
+        OPENSHELL_GPU_REGISTRATION_VERSION,
+        OPENSHELL_TARGET_REGISTRATION_VERSION,
+        OPENSHELL_SHARED_REGISTRATION_VERSION,
+    ):
         return None
     gpus = data.get("gpus")
     found = map(_readable_gpu, gpus[:MAX_GPUS] if isinstance(gpus, (list, tuple)) else ())

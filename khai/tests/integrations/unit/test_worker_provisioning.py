@@ -885,7 +885,8 @@ def test_readiness_probe_runs_the_installed_interpreter_against_the_configuratio
     argv = machine.system.calls[0]
     assert argv[0] == "/venv/bin/python" and argv[1] == "-c"
     assert argv[-1] == str(machine.root / "worker.json")
-    assert "load_configuration" in argv[2] and "DockerRuntime" in argv[2]
+    assert "load_configuration" in argv[2] and "create_runtime(c)" in argv[2]
+    assert argv[2].index("worker_ssl_context(c)") < argv[2].index("create_runtime(c)")
 
 
 def test_readiness_probe_forwards_a_well_formed_reason_code(machine, monkeypatch, capsys):
@@ -1239,6 +1240,166 @@ def test_the_readiness_check_finds_a_damaged_copy_of_the_certificate(encrypted):
     checked = encrypted.system.real_run([sys.executable, *probe[1:]], capture_output=True, text=True)
 
     assert (checked.returncode, checked.stdout) == (1, "host_ca_unavailable\n")
+
+
+def _set_openshell_environment(monkeypatch):
+    monkeypatch.delenv("KHAI_DOCKER_ENDPOINT")
+    monkeypatch.setenv("KHAI_WORKER_RUNTIME", "openshell")
+    monkeypatch.setenv("KHAI_WORKER_IMAGE", "registry.invalid/cpu@sha256:" + "f" * 64)
+    for field in ("CA", "CERT", "KEY"):
+        monkeypatch.setenv(f"KHAI_WORKER_TLS_{field}", f"/srv/khai/{field}.pem")
+
+
+@pytest.mark.parametrize("runtime,version", [("openshell", 3), ("openshell-gpu", 4), ("openshell-target", 5)])
+def test_openshell_installs_sdk_without_direct_docker_requirements(machine, monkeypatch, runtime, version):
+    _set_openshell_environment(monkeypatch)
+    monkeypatch.setenv("KHAI_WORKER_RUNTIME", runtime)
+    if runtime == "openshell-gpu":
+        monkeypatch.setenv("KHAI_WORKER_GPU_MAP", '{"0":"GPU-11111111-1111-1111-1111-111111111111"}')
+        monkeypatch.setenv("KHAI_WORKER_GPU_ROOT", "/srv/scripts")
+    elif runtime == "openshell-target":
+        monkeypatch.delenv("KHAI_WORKER_IMAGE")
+        monkeypatch.setenv("KHAI_WORKER_IMAGES", json.dumps(["registry.invalid/model@sha256:" + "a" * 64]))
+    machine.install()
+    config = json.loads((machine.root / "worker.json").read_text())
+    assert config["runtime"] == runtime and config["schema_version"] == version
+    assert "docker_endpoint" not in config and "data_dir" not in config
+    assert any(
+        "install" in call and call[-1] == str(machine.checkout) + "[compute,sandbox]"
+        for call in machine.system.calls
+    )
+    assert "docker.service" not in (machine.root / SERVICE_NAME).read_text()
+    assert machine.system.active
+
+
+@pytest.mark.parametrize("first", ["mtls", "ws"])
+def test_transport_change_cannot_overwrite_an_installed_worker(machine, monkeypatch, capsys, first):
+    _set_openshell_environment(monkeypatch)
+
+    def set_transport(mode):
+        monkeypatch.setenv("KHAI_WORKER_TRANSPORT", mode)
+        for field in ("CA", "CERT", "KEY"):
+            if mode == "ws":
+                monkeypatch.delenv(f"KHAI_WORKER_TLS_{field}")
+            else:
+                monkeypatch.setenv(f"KHAI_WORKER_TLS_{field}", f"/srv/khai/{field}.pem")
+
+    set_transport(first)
+    machine.install()
+    machine.install()
+    configuration = json.loads((machine.root / "worker.json").read_text())
+    if first == "ws":
+        assert configuration["transport"] == "ws"
+        assert not any(key.startswith("tls_") for key in configuration)
+    original = deployed_files(machine.root)
+    machine.system.calls.clear()
+    set_transport("ws" if first == "mtls" else "mtls")
+    with failing_with(capsys, "worker_runtime_change_requires_new_root"):
+        machine.install()
+    assert machine.system.active and machine.system.calls == []
+    assert deployed_files(machine.root) == original
+
+
+@pytest.mark.parametrize("runtime", ["openshell-gpu", "openshell-target"])
+def test_reinstall_cannot_rebind_gpu_devices_under_a_live_service(machine, monkeypatch, capsys, runtime):
+    from khai.integrations.compute.workers.settings import gpu_runtime_marker
+
+    _set_openshell_environment(monkeypatch)
+    monkeypatch.setenv("KHAI_WORKER_RUNTIME", runtime)
+    monkeypatch.setenv("KHAI_WORKER_GPU_MAP", '{"0":"GPU-11111111-1111-1111-1111-111111111111"}')
+    if runtime == "openshell-target":
+        monkeypatch.delenv("KHAI_WORKER_IMAGE")
+        monkeypatch.setenv("KHAI_WORKER_IMAGES", json.dumps(["registry.invalid/model@sha256:" + "a" * 64]))
+    else:
+        monkeypatch.setenv("KHAI_WORKER_GPU_ROOT", "/srv/scripts")
+    machine.install()
+    config = json.loads((machine.root / "worker.json").read_text())
+    marker = machine.root / "state" / ".khai-runtime-v1"
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_bytes(gpu_runtime_marker(config))
+    machine.install()
+    machine.system.calls.clear()
+    original = deployed_files(machine.root)
+    monkeypatch.setenv("KHAI_WORKER_GPU_MAP", '{"0":"GPU-22222222-2222-2222-2222-222222222222"}')
+    with failing_with(capsys, "worker_runtime_change_requires_new_root"):
+        machine.install()
+    assert machine.system.active and machine.system.calls == []
+    assert deployed_files(machine.root) == original
+
+
+@pytest.mark.parametrize("runtime", ["openshell", "openshell-gpu"])
+@pytest.mark.parametrize("change", ["enable", "disable", "replace", "replace-before-startup"])
+def test_reinstall_preserves_target_image_grants(machine, monkeypatch, capsys, runtime, change):
+    from khai.integrations.compute.workers.settings import gpu_runtime_marker
+
+    _set_openshell_environment(monkeypatch)
+    if runtime == "openshell-gpu":
+        monkeypatch.setenv("KHAI_WORKER_RUNTIME", runtime)
+        monkeypatch.setenv("KHAI_WORKER_GPU_MAP", '{"0":"GPU-11111111-1111-1111-1111-111111111111"}')
+        monkeypatch.setenv("KHAI_WORKER_GPU_ROOT", "/srv/scripts")
+    images = ["edge@sha256:" + "a" * 64, "model@sha256:" + "b" * 64]
+    name = "KHAI_WORKER_TARGET_IMAGES"
+    if change != "enable":
+        monkeypatch.setenv(name, json.dumps(images[::-1]))
+    machine.install()
+    config = json.loads((machine.root / "worker.json").read_text())
+    if change != "enable":
+        assert config["runtime"] == runtime and config["schema_version"] == 6
+        assert config["target_images"] == images
+        monkeypatch.setenv(name, json.dumps(images))
+    if change != "replace-before-startup":
+        marker = machine.root / "state" / ".khai-runtime-v1"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_bytes(gpu_runtime_marker(config))
+    machine.install()
+    machine.system.calls.clear()
+    original = deployed_files(machine.root)
+    if change == "disable":
+        monkeypatch.delenv(name)
+    else:
+        monkeypatch.setenv(name, json.dumps(images[:1]))
+    with failing_with(capsys, "worker_runtime_change_requires_new_root"):
+        machine.install()
+    assert machine.system.active and machine.system.calls == []
+    assert deployed_files(machine.root) == original
+
+
+@pytest.mark.parametrize("marker", [None, b"openshell\n"])
+def test_reinstall_checks_target_grants_against_surviving_state(machine, monkeypatch, capsys, marker):
+    _set_openshell_environment(monkeypatch)
+    monkeypatch.setenv("KHAI_WORKER_TARGET_IMAGES", json.dumps(["edge@sha256:" + "a" * 64]))
+    machine.install()
+    state = machine.root / "state"
+    state.mkdir(exist_ok=True)
+    (state / "projects.sqlite").touch()
+    if marker:
+        (state / ".khai-runtime-v1").write_bytes(marker)
+    machine.system.calls.clear()
+    original = deployed_files(machine.root)
+    with failing_with(capsys, "worker_runtime_change_requires_new_root"):
+        machine.install()
+    assert machine.system.active and machine.system.calls == []
+    assert deployed_files(machine.root) == original
+
+
+@pytest.mark.parametrize("started_openshell", [True, False])
+def test_reinstall_cannot_change_the_runtime_of_existing_journals(
+    machine, monkeypatch, capsys, started_openshell
+):
+    if started_openshell:
+        _set_openshell_environment(monkeypatch)
+    machine.install()
+    machine.system.calls.clear()
+    original = deployed_files(machine.root)
+    if started_openshell:
+        for name in ("RUNTIME", "IMAGE", "TLS_CERT", "TLS_CA", "TLS_KEY"):
+            monkeypatch.delenv(f"KHAI_WORKER_{name}")
+    else:
+        _set_openshell_environment(monkeypatch)
+    with failing_with(capsys, "worker_runtime_change_requires_new_root"):
+        machine.install()
+    assert machine.system.calls == []
+    assert deployed_files(machine.root) == original
 
 
 def test_install_registers_the_named_service_running_as_the_installing_account(machine):
@@ -1864,6 +2025,27 @@ def test_launcher_accepts_python_310_through_312(checkout, stubbed_machine, tmp_
 
     outcome = run_launcher(checkout, environment)
 
+    assert outcome.returncode == 1
+    assert outcome.stderr.endswith(f"KHAI_SETUP_ERROR:{code}\n")
+
+
+@pytest.mark.parametrize(
+    "version,code",
+    [("3.10", "unsupported_python_version"), ("3.11", "configured_python_venv_missing")],
+)
+@pytest.mark.parametrize("runtime", ["openshell", "openshell-gpu", "openshell-target"])
+def test_openshell_launcher_requires_sdk_python_without_docker(
+    checkout, stubbed_machine, tmp_path, version, code, runtime
+):
+    environment = {
+        **GOOD_MACHINE,
+        **stubbed_machine,
+        "KHAI_PYTHON": str(stub_python(tmp_path, version)),
+        "KHAI_WORKER_RUNTIME": runtime,
+        "STUB_DOCKER_GROUP": "absent",
+        "STUB_DOCKER_ACTIVE": "no",
+    }
+    outcome = run_launcher(checkout, environment)
     assert outcome.returncode == 1
     assert outcome.stderr.endswith(f"KHAI_SETUP_ERROR:{code}\n")
 

@@ -10,6 +10,11 @@ installer, run as a systemd user service with Docker as its compute driver) and
 [khai/deploy/openshell/policy.yaml](khai/deploy/openshell/policy.yaml), or the file
 `KHAI_SANDBOX_POLICY_FILE` names.
 
+For agent-written scripts see [execution modes](docs/integrations/code-sandbox.md#choose-an-execution-mode).
+To give Intake access to CPU sessions, GPU experiments or reviewed commands on named targets,
+see [worker enrollment](docs/integrations/openshell-unified.md). The workflow engine still runs
+approved training on its own Docker worker.
+
 ## Network egress allowlist
 
 Only these endpoints are reachable from the sandbox, and only by the listed binaries; everything else
@@ -38,7 +43,7 @@ rule: workers dial in through a forward.
 | Host address | Into | For |
 | --- | --- | --- |
 | `127.0.0.1:KHAI_GATEWAY_PORT` (8650) | the gateway's REST service | The CLI, on loopback only. |
-| `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (`0.0.0.0:2333`) | the worker listener | Workers: one on this machine dials `127.0.0.1:2333`, one on another machine `<this machine's address>:2333`. Inside the sandbox the listener binds `0.0.0.0`, because the forward is its only way in. There is no login: every machine that reaches this port can register as a worker, so use it on a trusted network. The channel is plain text unless you set up an [encrypted channel](docs/integrations/compute.md#encrypted-channel). |
+| `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (`0.0.0.0:2333`) | the worker listener | Workers: one on this machine dials `127.0.0.1:2333`, one on another machine `<this machine's address>:2333`. Inside the sandbox the listener binds `0.0.0.0`, because the forward is its only way in. The default workflow listener allows open registration. The [enrolled listener](docs/integrations/worker-protocol.md#worker-transport) checks worker identities and roles. Restrict plaintext traffic to a trusted network. The channel is plain text unless you set up an [encrypted channel](docs/integrations/compute.md#encrypted-channel). |
 
 ## Folders mounted from the host
 

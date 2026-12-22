@@ -1,0 +1,50 @@
+{
+  "schema": "khai.targets.v3",
+  "workers": {
+    "lab-a": {
+      "target_id": "server-a",
+      "architecture": "x86_64",
+      "gpu_devices": {
+        "2": "GPU-11111111-2222-3333-4444-555555555555"
+      },
+      "environments": {
+        "khai-pytorch": "registry.example/pytorch@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "khai-deploy": "registry.example/deploy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "lab-b": {
+      "target_id": "server-b",
+      "architecture": "aarch64",
+      "gpu_devices": {},
+      "environments": {
+        "khai-cpu": "registry.example/cpu@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    }
+  },
+  "targets": {
+    "cpu-prep": {
+      "worker": "lab-a",
+      "resource": "cpu",
+      "environments": [
+        "khai-pytorch"
+      ]
+    },
+    "h100-2": {
+      "worker": "lab-a",
+      "resource": "gpu",
+      "device": 2,
+      "gpu_type": "H100",
+      "environments": [
+        "khai-deploy",
+        "khai-pytorch"
+      ]
+    },
+    "arm-cpu": {
+      "worker": "lab-b",
+      "resource": "cpu",
+      "environments": [
+        "khai-cpu"
+      ]
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "schema": "khai.workers.v2",
+  "workers": {
+    "cpu-1": {
+      "runtime": "openshell",
+      "target_id": "cpu-lab",
+      "image": "registry.example/khai-cpu@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "capabilities": [
+        "scratch",
+        "targets"
+      ],
+      "architecture": "x86_64",
+      "environments": {
+        "export": "registry.example/export@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "gpu-1": {
+      "runtime": "openshell-gpu",
+      "target_id": "gpu-lab",
+      "gpu_devices": {
+        "2": "GPU-11111111-2222-3333-4444-555555555555"
+      },
+      "capabilities": [
+        "pytorch",
+        "targets"
+      ],
+      "architecture": "x86_64",
+      "environments": {
+        "deploy": "registry.example/deploy@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    }
+  },
+  "targets": {
+    "cpu-export": {
+      "worker": "cpu-1",
+      "resource": "cpu",
+      "environments": [
+        "export"
+      ]
+    },
+    "h100-2": {
+      "worker": "gpu-1",
+      "resource": "gpu",
+      "device": 2,
+      "gpu_type": "H100",
+      "environments": [
+        "deploy"
+      ]
+    }
+  }
+}

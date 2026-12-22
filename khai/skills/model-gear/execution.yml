@@ -1,0 +1,48 @@
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata:
+  name: model-gear
+inputs: [driver, model, examples]
+steps:
+  - id: inspect
+    uses: model-gear/inspect
+    inputs:
+      driver: "${inputs.driver}"
+      model: "${inputs.model}"
+      examples: "${inputs.examples}"
+  - id: baseline
+    uses: model-gear/baseline
+    inputs:
+      driver: "${inputs.driver}"
+      model: "${inputs.model}"
+      examples: "${inputs.examples}"
+      inspection: "${steps.inspect.outputs.inspection}"
+  - id: compile
+    uses: model-gear/build-candidate
+    inputs:
+      driver: "${inputs.driver}"
+      model: "${inputs.model}"
+      inspection: "${steps.inspect.outputs.inspection}"
+  - id: verify
+    uses: model-gear/verify
+    inputs:
+      driver: "${inputs.driver}"
+      model: "${inputs.model}"
+      candidate: "${steps.compile.outputs.candidate}"
+      examples: "${inputs.examples}"
+  - id: benchmark
+    uses: model-gear/benchmark
+    inputs:
+      driver: "${inputs.driver}"
+      candidate: "${steps.compile.outputs.candidate}"
+      examples: "${inputs.examples}"
+      verification: "${steps.verify.outputs.verification}"
+  - id: select-best
+    uses: model-gear/select-best
+    inputs:
+      driver: "${inputs.driver}"
+      model: "${inputs.model}"
+      candidate: "${steps.compile.outputs.candidate}"
+      baseline: "${steps.baseline.outputs.baseline}"
+      timing: "${steps.benchmark.outputs.timing}"
+      verification: "${steps.verify.outputs.verification}"

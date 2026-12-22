@@ -387,12 +387,18 @@ def test_a_long_line_is_cut_and_a_chatty_job_is_capped_per_minute():
     assert lines[-1] == ("5 lines left out of this log (more than 1200 a minute); the Job's logs keep them")
 
 
-def test_a_worker_set_not_to_forward_keeps_job_output_out_of_its_log(tmp_path, project, caplog):
+@pytest.mark.parametrize("isolated", [False, True])
+def test_private_jobs_keep_output_out_of_worker_log(tmp_path, project, caplog, isolated):
     caplog.set_level(logging.INFO, logger="khai.integrations")
     runtime = FakeRuntime()
+    if isolated:
+        project = replace(project, container=replace(project.container, docker_options={
+            "isolated_script": True, "user": "1000:1000", "read_only": True,
+            "network_mode": "none", "ipc_mode": "private",
+        }))
 
     async def scenario():
-        executor = worker(tmp_path, project, runtime, forward_output=False)
+        executor = worker(tmp_path, project, runtime, forward_output=isolated)
         await executor.start()
         try:
             await executor.prepare_project(project)
@@ -406,6 +412,7 @@ def test_a_worker_set_not_to_forward_keeps_job_output_out_of_its_log(tmp_path, p
 
     kept = asyncio.run(scenario())
     assert "secret-looking output" in kept  # still kept with the Job
+    assert "secret-looking output" not in caplog.text
     assert "output:" not in caplog.text
 
 
@@ -744,6 +751,357 @@ def test_worker_restart_observes_existing_exec_without_container_restart_or_job_
             assert count(runtime, "start_container") == 1
         finally:
             await second.shutdown()
+
+    asyncio.run(scenario())
+
+
+class StreamRuntime(FakeRuntime):
+    """Model a runtime whose only execution evidence can disappear with its stream."""
+
+    requires_confirmed_removal = True
+    stream_lost = False
+    pending_removal = False
+
+    def inspect_exec(self, exec_id):
+        if self.stream_lost:
+            raise ProviderError("exec_evidence_lost", "No terminal event")
+        return super().inspect_exec(exec_id)
+
+    def remove_container(self, identity):
+        if self.pending_removal:
+            raise ProviderError("openshell_cleanup_pending", "Removal pending", retryable=True)
+        super().remove_container(identity)
+
+    def container_logs(self, identity, *, tail, max_bytes):
+        raise ProviderError("container_logs_unavailable", "Only Job logs are available")
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_recovery_reaps_idle_disposable_projects_and_preserves_results(tmp_path, project, completed):
+    runtime = StreamRuntime()
+
+    async def scenario():
+        first = worker(tmp_path, project, runtime, max_active_projects=1)
+        await first.start()
+        try:
+            owner = await first.prepare_project(project)
+            if completed:
+                handle = await first.submit(job(project))
+                await wait_for(lambda: "exec-1" in runtime.outputs)
+                runtime.finish("exec-1")
+                assert (await terminal(first, handle)).state is JobState.SUCCEEDED
+            assert (await first.get_project(owner)).state is ProjectState.READY
+        finally:
+            await first.shutdown()
+
+        second = worker(tmp_path, project, runtime, max_active_projects=1)
+        await second.start()
+        try:
+            closed = await second.get_project(owner)
+            assert closed.state is ProjectState.CLOSED and closed.stop_reason == "worker_restarted"
+            assert not runtime.containers
+            if completed:
+                assert (await second.result(handle)).state is JobState.SUCCEEDED
+                assert await second.submit(job(project)) == handle
+            assert count(runtime, "start_exec") == int(completed)
+            next_project = replace(project, key=replace(project.key, project_id="next"))
+            new = await second.prepare_project(next_project)
+            assert (await second.get_project(new)).state is ProjectState.READY
+            await second.close_project(new)
+        finally:
+            await second.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("run_job", [False, True])
+def test_only_idle_disposable_sandboxes_expire_after_two_minutes(tmp_path, project, run_job):
+    clock, runtime = Clock(), StreamRuntime()
+    executor = worker(tmp_path, project, runtime, clock=clock)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            if run_job:
+                handle = await executor.submit(job(project))
+                await wait_for(lambda: "exec-1" in runtime.outputs)
+                clock.value += 300
+                await executor.enforce_safeguards()
+                assert (await executor.get_project(owner)).state is ProjectState.RUNNING
+                runtime.finish("exec-1")
+                assert (await terminal(executor, handle)).state is JobState.SUCCEEDED
+                await wait_for(lambda: not executor._tasks)
+            clock.value += 119
+            await executor.enforce_safeguards()
+            assert (await executor.get_project(owner)).state is ProjectState.READY
+            clock.value += 1
+            await executor.enforce_safeguards()
+            state = await executor.get_project(owner)
+            assert state.state is ProjectState.CLOSED and state.stop_reason == "idle_timeout"
+            assert count(runtime, "remove_container") == 1 and not runtime.containers
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_openshell_rejects_a_project_profile_passed_as_an_operation_at_admission(tmp_path):
+    from khai.core.contracts.worker_channels import WorkerRegistration
+    from khai.integrations.compute.cpu_jobs import cpu_requests
+    from khai.integrations.compute.workers.openshell import OpenShellLaunchPolicy
+
+    registration = WorkerRegistration(
+        worker_id="worker",
+        instance_id="first",
+        target_id="cpu",
+        scope=AccessScope(user_id="user", workspace_id="workspace"),
+        runtime="openshell",
+    )
+    image = "cpu@sha256:" + "f" * 64
+    project, spec, _ = cpu_requests(registration, image, "job", interpreter="python", script="pass")
+    invalid = replace(spec, container=project.container)
+    runtime = StreamRuntime()
+    executor = worker(tmp_path, project, runtime, launch_policy=OpenShellLaunchPolicy(image=image))
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            with pytest.raises(ValidationError) as error:
+                await executor.submit(invalid)
+            assert error.value.code == "invalid_container_request"
+            assert (await executor.admission(job_handle(invalid))).state is JobAdmissionState.REJECTED
+            assert not runtime.execs
+            await executor.close_project(owner)
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_failed_sandbox_creation_is_recovered_for_cleanup_only(tmp_path, project):
+    runtime = StreamRuntime()
+    runtime.fail_create_reply = True
+    runtime.pending_removal = True
+
+    async def scenario():
+        first = worker(tmp_path, project, runtime)
+        await first.start()
+        try:
+            with pytest.raises(ProviderError, match="creation acknowledgement unavailable"):
+                await first.prepare_project(project)
+            owner = project_handle(project)
+            assert first.projects.load(owner).create_requested
+            assert not first.projects.load(owner).create_verified
+        finally:
+            await first.shutdown()
+        second = worker(tmp_path, project, runtime)
+        await second.start()
+        try:
+            pending = await second.get_project(owner)
+            assert pending.state is ProjectState.STOP_REQUESTED
+            assert pending.stop_reason == "project_preparation_uncertain"
+            assert pending.error.details["cause_code"] == "openshell_cleanup_pending"
+            assert second.projects.load(owner).stop_kind == "cancel"
+            runtime.pending_removal = False
+            await second.enforce_safeguards()
+            assert (await second.get_project(owner)).state is ProjectState.CANCELLED
+            assert count(runtime, "create_container") == count(runtime, "remove_container") == 1
+            assert count(runtime, "start_container") == 0 and not runtime.containers
+        finally:
+            await second.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_lost_stream_stops_only_its_project_and_keeps_the_job_unknown(tmp_path, project):
+    class Interrupted(StreamRuntime):
+        def start_exec(self, exec_id):
+            super().start_exec(exec_id)
+
+            def stream():
+                yield b"partial output\n"
+                self.stream_lost = True
+                raise ProviderError("exec_evidence_lost", "Sensitive provider diagnostics")
+
+            return stream()
+
+    runtime = Interrupted()
+    executor = worker(tmp_path, project, runtime)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            other = await executor.prepare_project(
+                replace(project, key=replace(project.key, project_id="other"))
+            )
+            handle = await executor.submit(job(project))
+            await wait_for(lambda: not executor._tasks)
+            assert executor.projects.load(owner).stop_kind == "cancel"
+            state = await executor.get_project(owner)
+            assert state.state is ProjectState.CANCELLED and state.stop_reason == "exec_evidence_lost"
+            assert (await executor.get_project(other)).state is ProjectState.READY
+            assert list(runtime.containers) == ["container-2"]
+            assert count(runtime, "stop_container") == count(runtime, "remove_container") == 1
+            assert (await executor.get(handle)).state is JobState.UNKNOWN
+            assert (await executor.logs(handle)).incomplete
+            assert await executor.result(handle) is None
+            assert await executor.submit(job(project)) == handle
+            assert count(runtime, "start_exec") == 1
+            with pytest.raises(ConflictError):
+                await executor.submit(job(project, "next"))
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("launched", [True, False])
+def test_unrecoverable_exec_after_restart_fences_project_until_confirmed_removal(tmp_path, project, launched):
+    runtime = StreamRuntime()
+
+    async def scenario():
+        first = worker(tmp_path, project, runtime)
+        await first.start()
+        owner = await first.prepare_project(project)
+        if launched:
+            handle = await first.submit(job(project))
+            await wait_for(lambda: len(runtime.outputs) == 1)
+        else:
+            handle = first.journal.reserve(job(project)).handle
+        await first.shutdown()
+        runtime.stream_lost = True
+        runtime.stop_confirms = False
+        second = worker(tmp_path, project, runtime)
+        await second.start()
+        try:
+            assert second.projects.load(owner).stop_kind == "cancel"
+            assert (await second.get_project(owner)).state is ProjectState.STOP_REQUESTED
+            assert (await second.get(handle)).state is JobState.UNKNOWN
+            assert count(runtime, "remove_container") == 0
+            runtime.stop_confirms = True
+            runtime.pending_removal = True
+            pending = await second.get_project(owner)
+            assert pending.state is ProjectState.STOP_REQUESTED
+            assert pending.error.details["cause_code"] == "openshell_cleanup_pending"
+            assert not runtime.containers["container-1"].running
+        finally:
+            await second.shutdown()
+        third = worker(tmp_path, project, runtime)
+        await third.start()
+        try:
+            assert (await third.get_project(owner)).state is ProjectState.STOP_REQUESTED
+            runtime.pending_removal = False
+            await third.enforce_safeguards()
+            assert (await third.get_project(owner)).state is ProjectState.CANCELLED
+            if launched:
+                assert (await third.get(handle)).state is JobState.UNKNOWN
+                assert await third.result(handle) is None
+            else:
+                assert (await third.get(handle)).state is JobState.CANCELLED
+            assert await third.submit(job(project)) == handle
+            assert count(runtime, "start_exec") == int(launched)
+            assert count(runtime, "remove_container") == 1
+            assert not runtime.containers
+        finally:
+            await third.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_strict_runtime_interrupts_a_blocked_reader_before_closing_the_generator(tmp_path, project):
+    reading, interrupted = threading.Event(), threading.Event()
+
+    class BlockingRuntime(StreamRuntime):
+        def start_exec(self, exec_id):
+            super().start_exec(exec_id)
+
+            def stream():
+                reading.set()
+                yield b"pending\n"
+                assert interrupted.wait(3)
+                self.stream_lost = True
+                raise ProviderError("exec_evidence_lost", "Stream interrupted")
+
+            return stream()
+
+        def interrupt_streams(self):
+            self.calls.append(("interrupt", None))
+            interrupted.set()
+
+    runtime = BlockingRuntime()
+    executor = worker(tmp_path, project, runtime)
+
+    async def scenario():
+        await executor.start()
+        await executor.prepare_project(project)
+        handle = await executor.submit(job(project))
+        await wait_for(reading.is_set)
+        await executor.shutdown()
+        assert count(runtime, "interrupt") == 1
+        assert runtime.calls[-1][0] == "close"
+        assert executor.journal.load(handle).snapshot.state is JobState.UNKNOWN
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("crashed", [True, False])
+def test_sandbox_removal_ack_alone_never_releases_the_project(tmp_path, project, crashed):
+    class DelayedRemoval(StreamRuntime):
+        pending_removal = True
+
+        def remove_container(self, identity):
+            if not self.pending_removal:
+                super().remove_container(identity)
+
+    runtime = DelayedRemoval()
+    executor = worker(tmp_path, project, runtime)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            if crashed:
+                runtime.stop_container("container-1")
+            else:
+                with pytest.raises(ProviderError, match="removal needs confirmation"):
+                    await executor.close_project(owner)
+            pending = await executor.get_project(owner)
+            assert pending.state is ProjectState.STOP_REQUESTED
+            assert pending.error.details["cause_code"] == "project_cleanup_pending"
+            assert executor.projects.active_entries()[0].handle == owner
+            runtime.pending_removal = False
+            await executor.enforce_safeguards()
+            final = await executor.get_project(owner)
+            assert final.state is (ProjectState.FAILED if crashed else ProjectState.CLOSED)
+            assert not executor.projects.load(owner).exit_evidence.logs_collected
+            assert not runtime.containers
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_matching_labels_do_not_authorize_stopping_a_replacement_sandbox(tmp_path, project):
+    runtime = StreamRuntime()
+    executor = worker(tmp_path, project, runtime)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            runtime.containers["container-1"] = replace(
+                runtime.containers["container-1"], container_id="other"
+            )
+            with pytest.raises(ConflictError) as error:
+                await executor.cancel_project(owner)
+            assert error.value.code == "container_identity_conflict"
+            assert count(runtime, "stop_container") == count(runtime, "remove_container") == 0
+            assert executor.projects.load(owner).snapshot.state is ProjectState.STOP_REQUESTED
+        finally:
+            await executor.shutdown()
 
     asyncio.run(scenario())
 

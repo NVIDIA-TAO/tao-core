@@ -1,0 +1,17 @@
+apiVersion: khai.skill/v1
+name: select-best
+task:
+  type: openshell
+  interpreter: argv
+  argv: [python3, /inputs/driver.py, select-best]
+timeout_seconds: 300
+inputs:
+  driver: driver.py
+  model: model.onnx
+  candidate: candidate.onnx
+  baseline: baseline.json
+  timing: timing.json
+  verification: verification.json
+outputs:
+  selected: selected.onnx
+  report: report.json

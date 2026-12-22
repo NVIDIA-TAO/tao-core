@@ -2,6 +2,9 @@
 
 Own agent runtime, context/tools, plan/project coordination, the workflow engine, and budgets and stop rules in code. Consume core ports; never import concrete CV/integration classes. Do not implement scientific DEFT policy.
 
+[Code execution](code-execution.md) covers the script tools, private session inputs, approved target
+jobs and their relationship to the [workflow engine](workflow-engine.md).
+
 Also own the host-side CV domain: the CV agent, and the plans for computer vision (catalog, requests, what the steps need, the choice of the best model, the report), with the agent instructions that drive them.
 
 **Status:** the tool registry, dispatcher and tool loop, the session lifecycle, the agent definitions and context builder, the agents, the chat turn runner and the plan runtime are implemented. Importing the package starts no services and accesses no GPUs. The CV agent, the workflow engine and the plans for computer vision are implemented. In the tests whole plans run from start to end, with the real worker program (`khai-op`), a made-up model, and local processes in place of Docker. What has not run for real yet is on the pages of [the steps](cv-workflow-steps.md) and [the plans](cv-workflow-plans.md).

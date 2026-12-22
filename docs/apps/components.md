@@ -2,6 +2,15 @@
 
 Own CLI, application configuration, request validation, composition and execution host. This is the only production composition root that imports all implementation packages. Domain algorithms stay outside this package.
 
+## Optional code execution
+
+[Gateway configuration](../integrations/code-sandbox.md#choose-an-execution-mode) lives in
+`config/execution.py`. The factory binds Intake's commands to the configured providers and keeps a
+private sandbox for workflow steps. The CLI gathers consent in `cli/path_consent.py` and the gateway
+checks it in `bootstrap/host_inputs.py` and `bootstrap/attachments.py`. The gateway publishes reviewed
+dataset outputs through `bootstrap/dataset_delivery.py`. See [input grants](script-grants.md) and
+[worker enrollment](../integrations/openshell-unified.md).
+
 Paths are relative to `khai/apps/`. Files reserve implementation locations. Rows marked *implemented* describe working behavior; the other listed interfaces are proposed, not implemented.
 
 | Module | Responsibility |

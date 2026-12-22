@@ -20,10 +20,14 @@ The steps of a gear are skills in the folder of its master skill:
 khai/skills/
   data-gear/      # the DEFT loop: SKILL.md, workflow.yaml, gear.py
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
+    split/  data-aug/  data-gen/  # direct preparation guides
+  model-catalog/  # guides by task and model
   hpo-gear/       # the search for better training settings
     propose/
   model-gear/     # small copies of the best model
     compile/  export/  ladder/  measure/  quantize/
+    inspect/  baseline/  build-candidate/  verify/  benchmark/  select-best/  # direct jobs
+    profile/  optimize-kernel/  # additional guides
   next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
 ```
 
@@ -32,13 +36,20 @@ change in `mine/` changes neither the files nor the fingerprint of `data-gear`. 
 master skill inside another skill. `skill_folders(root)` finds them all, and `SkillFolders.skill_of(uses)` says which skill a
 step card is from.
 
+A subfolder with `command.yml` or `metadata: {khai-guide: true}` in its `SKILL.md` is a
+guide under the parent. Read it by loading the parent first, then requesting a relative
+file such as `split/SKILL.md`. A native plan step with `skill.yaml` keeps its own name and
+needs a separate grant. The parent can hold both a managed `workflow.yaml` and an
+[OpenShell sequence](skill-workflows.md) in `execution.yml`. These use separate compilers.
+
 The instructions follow the front matter. Any other files in the folder (references, scripts) are
 served one at a time. A file for agents (`.md`, `.yaml`, `.yml`) must be UTF-8 text of at most 32 KiB
 (`MAX_FILE_BYTES`). A program may be larger, or no text at all: then no agent sees it, only the step
 that runs it. Hidden files and `__pycache__` are skipped.
 
-- `load_skills(root=SKILLS_ROOT)` reads every skill folder once, at start-up, in name order. A
-  folder that is not a valid skill raises `invalid_skill`, so the gateway does not start.
+- `load_skills(root=SKILLS_ROOT, names=None, extra=())` reads the selected skills at start-up in name
+  order. An invalid folder raises `invalid_skill`. For read-only text extensions with CV disabled,
+  see [partner skills](../apps/partner-skills.md).
 - **A skill of your own is one more folder there.** KHAI trusts everything in `khai/skills`. How to write
   such a skill: [a step](add-your-own.md), [a gear](add-a-gear.md) or [a pipeline](add-a-pipeline.md).
 - **A master skill** (`Skills.masters()`) puts the steps of other skills together, such as `data-gear`. Its front
@@ -56,17 +67,21 @@ that runs it. Hidden files and `__pycache__` are skipped.
   (`invalid_arguments`), with the names that exist. Several skills that are too long for one answer
   (63 KiB, `MAX_ANSWER_BYTES`) are refused too, with the size of each one, so that the agent can
   load them in two calls.
-- `Skills.digest` is a SHA-256 over every file's path and content. It is the `skill_load`
+- `Skills.digest` is a SHA-256 over the paths and content of included files. An explicit
+  `metadata.khai-files` list restricts both the returned files and the fingerprint. It is the `skill_load`
   binding's `implementation_version`, so changing any skill changes the fingerprint of every agent
   that can load skills.
 
-The factory registers the `skill_load` bindings and gives each agent its skills. **Intake and the CV agent**
-can load the master skills only (`Skills.only(names, "planning")`): there they read what KHAI can do, for
-whom it is, and what to ask the user. Which answers are right is checked in code, not by them. **The plan
-supervisor** can load every skill. The plan supervisor
-(`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
-every wake-up. It writes [workflow](workflow-plans.md) files, and has these skills (`PROCEDURES` and
-`Skills.of_gears()`):
+The factory registers `skill_load`. Each agent's definition specifies `allowed_skills`, and the
+tool checks that grant for individual reads, bulk reads and files. A failed bulk read unlocks
+no guides. The tool loop restores successful reads from the current invocation's saved exchange.
+`Skills.only(names, purpose)` can also narrow a bundle before registering it.
+
+Intake and the CV agent receive the site's master skills for planning. On a gateway with named
+targets, Intake also receives `model-catalog` and the appropriate execution guides.
+Only Intake can submit predefined commands with `run_skill_workflow` on registered targets.
+The supervisor writes [managed workflow files](workflow-plans.md) using its procedures
+(`PROCEDURES`) and the site's master and step skills (`Skills.of_gears()`).
 
 | Skill | Loaded when |
 | --- | --- |
@@ -81,11 +96,10 @@ and each master skill. So a new gear or step is in the supervisor's index as soo
 folder is in `khai/skills`. The four or five skills that a DEFT file needs fit into one
 `skill_load` call.
 
-With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
-`exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
-standard library, bash tools, no network, the datasets read-only, a working folder kept between scripts),
-its limits and how to work in it. A long script result is summarized like any other long result
-(below), so the skill tells the agent to keep long output in a file and print only what it needs.
+In the default CV sandbox, Intake, the CV agent and the plan supervisor can also receive
+`exec_bash`, `exec_python` and the `run-code` guide. In the unified OpenShell mode, only Intake
+receives the user's private execution tools and session grants. See
+[code execution](code-execution.md) for roles, sandbox limits and approvals.
 
 The bundle also holds the DEFT skill set: `data-gear` and the op skills in its folder. It has two uses:
 
@@ -98,8 +112,8 @@ The bundle also holds the DEFT skill set: `data-gear` and the op skills in its f
 `data-gear/review` is the one skill whose step is done by an agent of its own. Its whole `SKILL.md` is what that agent
 follows ([agent steps](agent-steps.md)). The plan supervisor reads it too, to write the step into a file.
 
-Two more gears have a skill set of their own, for KHAI alone: `hpo-gear` with one op skill (a search for better
-training settings), and `model-gear` with five (small copies of the best model). `khai/tests/checks/test_gear_skills.py` checks that they match their step cards and ready
+Two more gears have plan steps of their own. `hpo-gear` proposes training settings and
+`model-gear` has five plan skills for building and measuring smaller models. `khai/tests/checks/test_gear_skills.py` checks that they match their step cards and ready
 files.
 
 The plan supervisor has all of them in its index. `khai/tests/checks/test_deft_skills.py` checks that

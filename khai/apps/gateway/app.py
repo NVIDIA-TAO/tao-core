@@ -7,7 +7,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Literal
 
 from khai import __version__
@@ -23,6 +23,7 @@ from khai.apps.gateway.workers import worker_views
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from khai.integrations.compute.connections import HostWorkerListener
+    from khai.integrations.sandbox.targets import TargetExecution
     from khai.integrations.storage.s3_endpoints import S3Endpoint, S3EndpointRegistry
 
     from khai.integrations.compute.backends.registered import WorkerComputes
@@ -113,6 +114,7 @@ def create_app(
     *,
     close_resources: Callable[[], Awaitable[None]] | None = None,
     worker_listener: "HostWorkerListener | None" = None,
+    targets: "TargetExecution | None" = None,
     gpu_smoke: "GpuSmokeRunner | None" = None,
     storage_endpoints: "S3EndpointRegistry | None" = None,
     cv_compute: "WorkerComputes | None" = None,
@@ -134,7 +136,7 @@ def create_app(
     from fastapi import Body, FastAPI, Query, Request
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
-    from pydantic import BaseModel
+    from pydantic import BaseModel, StrictBool, StrictStr
     from starlette.exceptions import HTTPException as StarletteHTTPException
 
     from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS, GpuSmokeRequest
@@ -142,8 +144,17 @@ def create_app(
     def respond(envelope: dict[str, Any]) -> JSONResponse:
         return JSONResponse(status_code=envelope["status"], content=envelope["body"])
 
+    class NewSessionBody(BaseModel, extra="forbid"):
+        input_grant: StrictStr | None = None
+
+    class AttachInputBody(BaseModel, extra="forbid"):
+        input_grant: StrictStr
+
     class ChatBody(BaseModel):
         text: str
+
+    class ChatStreamBody(ChatBody):
+        show_commands: StrictBool = False
 
     class S3Body(BaseModel):
         endpoint_url: str
@@ -169,10 +180,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: Any) -> AsyncIterator[None]:
         # Register cleanup before starting: startup failures must also release RAG/model resources.
-        # Exit callbacks run in reverse: plans, smoke jobs, listener, chat, then RAG.
+        # Stop active GPU scripts before closing the listener that confirms their termination.
         async with AsyncExitStack() as cleanup:
             if close_resources is not None:
                 cleanup.push_async_callback(close_resources)
+            # Keep the dedicated worker channel alive until active Intake commands have settled.
+            enrolled = getattr(worker_listener, "open_enrollment", True) is False
+            if enrolled:
+                cleanup.push_async_callback(worker_listener.close)
             async def close_chat():
                 current = configuration.chat if configuration else chat
                 if current:
@@ -183,7 +198,8 @@ def create_app(
                 cleanup.push_async_callback(health.close)
             if worker_listener is not None:
                 await worker_listener.start()
-                cleanup.push_async_callback(worker_listener.close)
+                if not enrolled:
+                    cleanup.push_async_callback(worker_listener.close)
                 _LOGGER.info(
                     "Worker listener on %s:%s",
                     worker_listener.bind_host,
@@ -191,6 +207,8 @@ def create_app(
                 )
             if gpu_smoke is not None:
                 cleanup.push_async_callback(gpu_smoke.close)
+            if isinstance(service, SessionService) and service.gpu is not None:
+                cleanup.push_async_callback(service.gpu.close)
             if cv_compute is not None:
                 cv_compute.start(asyncio.get_running_loop())
             async def stop_plans():
@@ -301,9 +319,47 @@ def create_app(
     async def get_user() -> Any:
         return service.current_user()
 
+    @app.get("/v1/execution/environments")
+    async def execution_environments() -> Any:
+        return service.environments()
+
+    if targets is not None and targets.registered:
+        class TargetProbeBody(BaseModel, extra="forbid"):
+            inventory_sha256: StrictStr
+            target: StrictStr | None = None
+            environment: StrictStr | None = None
+
+        @app.post("/v1/execution/targets/probe")
+        async def probe_targets(body: TargetProbeBody) -> dict[str, Any]:
+            """Run only the built-in capability probe against the active registered inventory."""
+            if body.inventory_sha256 != targets.inventory_sha256:
+                raise CapabilityError("inventory_mismatch", "Gateway and operator target inventories differ")
+            result = await targets.describe("operator", target=body.target, environment=body.environment, refresh=True)
+            return {"api_version": API_VERSION, "targets": result}
+
+    @app.get("/v1/sessions/{session_id}/artifacts")
+    async def script_artifacts(session_id: str) -> Any:
+        return await service.artifacts(session_id)
+
+    @app.get("/v1/sessions/{session_id}/provenance")
+    async def script_provenance(session_id: str, limit: int = Query(50), before: str | None = None) -> Any:
+        return await service.provenance(session_id, limit, before)
+
+    @app.get("/v1/sessions/{session_id}/provenance/{record_id}/diff")
+    async def workspace_diff(session_id: str, record_id: str) -> JSONResponse:
+        data = await service.workspace_diff(session_id, record_id)
+        return JSONResponse(content=data, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/v1/sessions/{session_id}/gpu-command", status_code=204)
+    async def cancel_script(session_id: str) -> Response:
+        await service.cancel_script(session_id)
+        return Response(status_code=204)
+
     @app.post("/v1/sessions", status_code=201)
-    async def create_session() -> Any:
-        return await service.create()
+    async def create_session(body: NewSessionBody | None = None) -> Any:
+        if body is None:
+            return await service.create()
+        return await service.create(body.input_grant)
 
     @app.get("/v1/sessions")
     async def list_sessions(limit: int = Query(50), cursor: str | None = None) -> Any:
@@ -318,6 +374,18 @@ def create_app(
         await service.delete(session_id)
         return Response(status_code=204)
 
+    @app.post("/v1/sessions/{session_id}/inputs")
+    async def attach_input(session_id: str, body: AttachInputBody) -> Any:
+        """A live conversation must be between turns before additional data becomes visible."""
+        current = configuration.chat if configuration else chat
+        async with current.between_turns(session_id) if current is not None else nullcontext():
+            return await service.attach_input(session_id, body.input_grant)
+
+    @app.delete("/v1/sessions/{session_id}/inputs", status_code=204)
+    async def detach_inputs(session_id: str) -> Response:
+        await service.detach_inputs(session_id)
+        return Response(status_code=204)
+
     @app.get("/v1/sessions/{session_id}/messages")
     async def list_messages(session_id: str) -> Any:
         return await service.messages(session_id)
@@ -328,9 +396,9 @@ def create_app(
         return await handle.result()
 
     @app.post("/v1/sessions/{session_id}/chat/stream", response_class=StreamingResponse, responses=_SSE_RESPONSES)
-    async def chat_turn_stream(session_id: str, body: ChatBody) -> StreamingResponse:
+    async def chat_turn_stream(session_id: str, body: ChatStreamBody) -> StreamingResponse:
         # Validation errors surface here as normal HTTP errors, before the stream opens.
-        handle = await require_chat().start_turn(session_id, body.text)
+        handle = await require_chat().start_turn(session_id, body.text, show_commands=body.show_commands)
 
         async def events() -> AsyncIterator[str]:
             # A turn can think for minutes (the CV agent drafting a plan); keepalives keep the client's

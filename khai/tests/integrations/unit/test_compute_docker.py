@@ -181,6 +181,53 @@ def test_no_implicit_gpu_or_resource_limits():
     assert "nano_cpus" not in host and "mem_limit" not in host
 
 
+def script_profile(**options):
+    return replace(profile(), docker_options={
+        "isolated_script": True, "user": "1000:1000", "read_only": True,
+        "network_mode": "none", "ipc_mode": "private", **options,
+    })
+
+
+def test_isolated_script_restricts_resources_and_privileges():
+    engine = Engine()
+    runtime(engine).create_container(script_profile(), "gpu-script", {})
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert host["cap_drop"] == ["ALL"] and host["security_opt"] == ["no-new-privileges:true"]
+    assert host["pids_limit"] == 256 and host["read_only"] and host["network_mode"] == "none"
+    assert host["tmpfs"] == {"/tmp": "rw,nosuid,nodev,size=512m,mode=1777"}
+    assert "extra_hosts" not in host and "isolated_script" not in host
+    launch = next(kwargs for method, _, kwargs in engine.calls if method == "create_container")
+    assert launch["user"] == "1000:1000" and launch["healthcheck"] == {"Test": ["NONE"]}
+
+
+@pytest.mark.parametrize("options", [
+    {"isolated_script": 1}, {"isolated_script": False}, {"user": "root"}, {"user": "1000:0"},
+    {"network_mode": "bridge"}, {"ipc_mode": "shareable"}, {"read_only": False},
+])
+def test_script_profiles_refuse_weaker_settings(options):
+    engine = Engine()
+    with pytest.raises(ValidationError):
+        runtime(engine).create_container(script_profile(**options), "gpu-script", {})
+    assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+def test_isolated_scripts_cannot_consult_registry_or_add_writable_volumes():
+    engine = Engine()
+    adapter = runtime(engine)
+    engine.failures["inspect_image"] = FakeAPIError(404)
+    spec = replace(script_profile(), resources=ResourceRequirements())
+    for operation in (adapter.check_ready, adapter.check_pull_access, adapter.pull_image):
+        with pytest.raises(CapabilityError) as error:
+            operation(spec)
+        assert error.value.code == "script_image_missing"
+    engine.failures.clear()
+    engine.image["Config"] = {"Volumes": {"/another": {}}}
+    with pytest.raises(CapabilityError) as error:
+        adapter.create_container(spec, "gpu-script", {})
+    assert error.value.code == "script_image_volumes"
+    assert {name for name, _, _ in engine.calls} == {"info", "inspect_image"}
+
+
 def test_all_gpus_is_an_explicit_request():
     engine = Engine()
     runtime(engine).create_container(

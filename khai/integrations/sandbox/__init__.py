@@ -3,7 +3,9 @@
 
 """Sandboxes for agents' scripts (``khai.core.interfaces.sandbox.CodeSandbox``): OpenShell sandboxes for
 a gateway on the host (``openshell``, with the optional extra ``khai[sandbox]``), in place for a gateway in
-an OpenShell sandbox (``local``). In both, ``confine`` narrows each script before it starts."""
+an OpenShell sandbox (``local``). Workflow scripts use ``confine`` to honor the closed test set.
+Explicitly provisioned execution sessions (``session`` and ``local_session``) use ``session_confine``
+for pinned grants, fixed process groups and verified termination."""
 
 from khai.integrations.sandbox.local import LocalSandbox as LocalSandbox
 from khai.integrations.sandbox.local import LocalSandboxSettings as LocalSandboxSettings

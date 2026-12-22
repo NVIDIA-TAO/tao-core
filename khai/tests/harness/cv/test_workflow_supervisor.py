@@ -296,7 +296,8 @@ def test_the_supervisor_makes_the_change_that_the_user_wants(cv_gateway):
 def test_the_skills_for_one_decision_fit_into_one_answer():
     loaded = asyncio.run(
         SKILLS.binding().handler(
-            {"names": [*PROCEDURES, "data-gear", "data-gear/train"]}, ToolContext(owner=ANNA)
+            {"names": [*PROCEDURES, "data-gear", "data-gear/train"]},
+            ToolContext(owner=ANNA, allowed_skills=(*PROCEDURES, *SKILLS.of_gears())),
         )
     )
     assert len(loaded["skills"]) == 5

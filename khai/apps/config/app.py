@@ -9,6 +9,7 @@ The gateway has no authentication yet. Every request acts as one placeholder use
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.scope import AccessScope
@@ -23,10 +24,12 @@ from khai.apps.config.cv import (
     plan_runtime_settings,
 )
 from khai.apps.config.database import DatabaseConfig
+from khai.apps.config.execution import ExecutionSettings
 from khai.apps.config.knowledge import KnowledgeSettings
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.logs import LogSettings
 from khai.apps.config.server import ServerConfig
+from khai.apps.config.skills import site_skill_roots
 from khai.apps.config.telemetry import TelemetrySettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 
@@ -70,10 +73,68 @@ class AppConfig:
     # The image of the OpenShell sandboxes agents run their scripts in, for a gateway on the host with the
     # OpenShell SDK (the extra ``sandbox``); None: no such sandbox.
     exec_image: str | None = None
-    # Agents run their scripts in place, narrowed, in the gateway's own OpenShell sandbox.
+    # The gateway runs in OpenShell. Its scratch provider may run confined scripts in place.
     exec_in_place: bool = False
+    execution: ExecutionSettings = field(default_factory=ExecutionSettings)
+    skill_roots: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
+        if (
+            not isinstance(self.skill_roots, tuple)
+            or any(
+                not isinstance(path, Path) or path.anchor != "/" or path == Path("/")
+                or ".." in path.parts or not str(path).isprintable()
+                for path in self.skill_roots
+            )
+            or len(set(self.skill_roots)) != len(self.skill_roots)
+        ):
+            raise ValidationError("invalid_config", "Expected distinct, absolute skills.extra directories")
+        if not isinstance(self.execution, ExecutionSettings):
+            raise ValidationError("invalid_config", "execution must be typed settings")
+        if self.worker_listener is not None and not isinstance(
+            self.worker_listener, WorkerListenerConfig
+        ):
+            raise ValidationError(
+                "invalid_config", "worker_listener must be a typed configuration"
+            )
+        if self.worker_listener and self.worker_listener.certificate and (
+            self.execution.unified or self.execution.gpu or self.execution.cpu or self.execution.targets
+        ):
+            raise ValidationError(
+                "invalid_config", "Use only the enrolled worker transport settings for OpenShell workers"
+            )
+        if self.execution.gpu and self.cv is not None:
+            raise ValidationError(
+                "invalid_config", "Use openshell with a workflow worker for CV or set KHAI_CV_ENABLED=false"
+            )
+        if self.execution.unified is not None and (
+            self.exec_in_place is not True or self.exec_image is not None or self.worker_listener is None
+        ):
+            raise ValidationError(
+                "invalid_config", "Unified execution requires an OpenShell gateway and enabled worker listener"
+            )
+        if (self.execution.cpu is not None or self.execution.targets is not None) and (
+            self.exec_in_place is not True or self.exec_image is not None
+            or self.worker_listener is None or self.cv is not None
+        ):
+            raise ValidationError(
+                "invalid_config", f"{self.execution.mode} requires an OpenShell gateway, enabled worker listener "
+                "and KHAI_CV_ENABLED=false"
+            )
+        if self.execution.gpu is not None and (
+            self.exec_in_place is not True or self.exec_image is not None or self.worker_listener is None
+            or (self.execution.gpu_root is None and self.cv is None)
+        ):
+            raise ValidationError(
+                "invalid_config", "openshell-gpu requires an OpenShell gateway, worker listener and CV or GPU scripts"
+            )
+        if self.execution.gpu is None and self.execution.unified is None and self.execution.gpu_root and (
+            self.exec_in_place or self.exec_image is None or self.worker_listener is None
+            or self.worker_listener.host not in ("127.0.0.1", "::1")
+        ):
+            raise ValidationError(
+                "invalid_config", "GPU scripts require a host gateway and a loopback worker listener",
+            )
         if not isinstance(self.scope, AccessScope) or not isinstance(
             self.gateway_agent, AgentRef
         ):
@@ -105,17 +166,12 @@ class AppConfig:
                 other_paths.append(self.knowledge.path)
             if any(telemetry_path == path.resolve() for path in other_paths):
                 raise ValidationError("invalid_config", "Telemetry must have a separate database")
-        if self.worker_listener is not None and not isinstance(
-            self.worker_listener, WorkerListenerConfig
-        ):
-            raise ValidationError(
-                "invalid_config", "worker_listener must be a typed configuration"
-            )
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "AppConfig":
         """Build configuration from KHAI_* variables; the gateway agent is Intake (``INTAKE_AGENT``)."""
         _refuse_retired_settings(environment)
+        cv = cv_tool_settings(environment)
         return cls(
             scope=AccessScope(
                 user_id=DUMMY_USER_ID,
@@ -126,7 +182,7 @@ class AppConfig:
             database=DatabaseConfig.from_environment(environment),
             llm=LLMSettings.from_environment(environment),
             worker_listener=WorkerListenerConfig.from_environment(environment),
-            cv=cv_tool_settings(environment),
+            cv=cv,
             cv_knowledge=cv_knowledge_enabled(environment),
             plans=plan_runtime_settings(environment),
             logging=LogSettings.from_environment(environment),
@@ -134,6 +190,8 @@ class AppConfig:
             telemetry=TelemetrySettings.from_environment(environment),
             exec_image=exec_image(environment),
             exec_in_place=exec_in_place(environment),
+            execution=ExecutionSettings.from_environment(environment),
+            skill_roots=site_skill_roots(environment) if cv is None else (),
         )
 
 

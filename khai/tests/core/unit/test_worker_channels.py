@@ -261,3 +261,44 @@ def test_who_has_no_name_cannot_be_remembered(data):
 )
 def test_versions_are_compared_as_numbers(version, than, newer):
     assert is_newer(version, than) is newer
+
+
+_FIRST_IMAGE = "registry/cpu@sha256:" + "a" * 64
+_SECOND_IMAGE = "registry/deploy@sha256:" + "b" * 64
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_target_grant_versions_only_the_enabled_worker(gpu):
+    runtime = "openshell-gpu" if gpu else "openshell"
+    devices = (GpuInfo(index=2, name="A100", uuid="GPU-11111111-2222-3333-4444-555555555555"),) if gpu else ()
+    original = registration(runtime=runtime, gpus=devices)
+    assert not original.supports_targets and "target_images" not in original.to_dict()
+    assert original.to_dict()["schema_version"] == (9 if gpu else 8)
+    shared = registration(runtime=runtime, gpus=devices, target_images=(_FIRST_IMAGE, _SECOND_IMAGE))
+    wire = shared.to_dict()
+    assert outdated_worker(original.to_dict(), 0.0) is None
+    assert outdated_worker(wire, 0.0) is None
+    assert shared.supports_targets and wire["schema_version"] == 11
+    assert wire["target_images"] == [_FIRST_IMAGE, _SECOND_IMAGE]
+    assert WorkerRegistration.from_dict(wire) == shared
+    for version in range(3, 11):
+        with pytest.raises(SchemaVersionError):
+            WorkerRegistration.from_dict({**wire, "schema_version": version})
+    with pytest.raises(SchemaVersionError):
+        WorkerRegistration.from_dict({**original.to_dict(), "schema_version": 11})
+
+
+@pytest.mark.parametrize("images", [
+    [], None, ["latest"], ["untrusted:latest"], [1], [_FIRST_IMAGE, _FIRST_IMAGE],
+    [_SECOND_IMAGE, _FIRST_IMAGE], [f"registry/{i:02}@sha256:" + "f" * 64 for i in range(65)],
+])
+def test_reject_noncanonical_target_grants(images):
+    wire = registration(runtime="openshell").to_dict()
+    with pytest.raises((SchemaVersionError, ValidationError)):
+        WorkerRegistration.from_dict({**wire, "schema_version": 11, "target_images": images})
+
+
+@pytest.mark.parametrize("runtime", ["openshell-target", "docker"])
+def test_other_worker_types_cannot_claim_shared_target_images(runtime):
+    with pytest.raises(ValidationError):
+        registration(runtime=runtime, target_images=(_FIRST_IMAGE,))

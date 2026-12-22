@@ -18,7 +18,7 @@ from khai.core.llm.retry import RetryPolicy, with_retries
 from khai.core.telemetry import observe
 from khai.harness.context.checkpoints import CheckpointPersistenceError, LoopCheckpoint
 from khai.harness.context.compaction import ContextCompactor
-from khai.harness.context.tool_results import long_result, summarize_result, summary_key
+from khai.harness.context.tool_results import loaded_skills, long_result, summarize_result, summary_key
 from khai.harness.logs import elapsed_ms, log_event, notice_logger
 from khai.harness.tools.dispatcher import DispatchContext
 from khai.harness.tools.registry import ToolContext
@@ -120,6 +120,8 @@ async def _run(
     definition = context.definition
     limits = definition.limits
     tool_context.max_handoffs = limits.max_handoffs
+    tool_context.allowed_skills = definition.allowed_skills
+    tool_context.loaded_skills = set(loaded_skills(context.exchange))
     dispatch = DispatchContext(
         allowed_tools=definition.allowed_tools,
         tool_timeout_seconds=limits.tool_timeout_seconds,

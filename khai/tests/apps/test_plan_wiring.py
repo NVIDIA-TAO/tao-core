@@ -152,11 +152,20 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
     assert not {"exec_bash", "exec_python"} & (tools(CV_AGENT) | tools(PLAN_SUPERVISOR) | tools(settings.gateway))
     assert "`run-code`" not in built[CV_AGENT].instructions + built[PLAN_SUPERVISOR].instructions
 
-    built[settings.gateway] = _build_agents(replace(settings, sandbox=SimpleNamespace(writable=())), RetrievalPorts()).intake.definition
+    workflow = replace(settings, sandbox=SimpleNamespace(writable=(), private=mock.Mock()))
+    built[settings.gateway] = _build_agents(workflow, RetrievalPorts()).intake.definition
     for agent in (settings.gateway, CV_AGENT, PLAN_SUPERVISOR):
         assert {"exec_bash", "exec_python", "skill_load"} <= tools(agent)
         assert "- `run-code`:" in built[agent].instructions
     assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)
+
+    # An explicit session grant is private to Intake. A supervisor cannot inherit it on restart.
+    private = replace(settings, sandbox=SimpleNamespace(writable=(), inputs=mock.Mock()))
+    built[settings.gateway] = _build_agents(private, RetrievalPorts()).intake.definition
+    assert {"exec_bash", "exec_python", "skill_load"} <= tools(settings.gateway)
+    for agent in (CV_AGENT, PLAN_SUPERVISOR, FEEDBACK_AGENT):
+        assert not {"exec_bash", "exec_python"} & tools(agent)
+        assert "run-code" not in built[agent].allowed_skills
 
 
 class CodeSandboxTests(unittest.TestCase):
