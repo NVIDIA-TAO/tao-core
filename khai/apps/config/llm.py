@@ -27,6 +27,50 @@ DEFAULT_HISTORY_MESSAGES = 40
 DEFAULT_CONTEXT_RESERVE_TOKENS = 4096
 DEFAULT_TURN_TIMEOUT_SECONDS = 1200.0
 DEFAULT_LLM_MAX_RETRIES = 5  # khai.core.llm.retry DEFAULT_MAX_RETRIES
+# KHAI_NEMO_RELAY=true: the gateway runs NeMo Relay in front of the harness endpoint (NemoRelaySettings).
+DEFAULT_NEMO_RELAY_BINARY = "nemo-relay"
+DEFAULT_NEMO_RELAY_SERVICE_NAME = "khai"
+
+
+@dataclass(frozen=True, kw_only=True)
+class NemoRelaySettings:
+    """``KHAI_NEMO_RELAY=true``: the gateway starts a NeMo Relay gateway on a loopback port, with the
+    harness endpoint (``KHAI_LLM_BASE_URL``) as its upstream, and sends the harness's model calls
+    through it with their correlation headers (``khai.integrations.llm.relay``).
+
+    ``binary`` (``KHAI_NEMO_RELAY_BIN``) is the Relay CLI. ``otlp_endpoint``
+    (``KHAI_NEMO_RELAY_OTLP_ENDPOINT``), when set, makes Relay also export OpenInference spans there,
+    named ``service_name`` (``KHAI_NEMO_RELAY_SERVICE_NAME``), with the ``Authorization`` value Relay
+    reads from ``AURA_OTLP_AUTHORIZATION``. All are read at each start and never saved to config.yaml.
+    """
+
+    binary: str = DEFAULT_NEMO_RELAY_BINARY
+    otlp_endpoint: str | None = None
+    service_name: str = DEFAULT_NEMO_RELAY_SERVICE_NAME
+
+    def __post_init__(self) -> None:
+        if type(self.binary) is not str or not self.binary.strip():
+            raise ValidationError("invalid_llm_setting", "KHAI_NEMO_RELAY_BIN must be non-empty")
+        if self.otlp_endpoint is not None and not _is_endpoint(self.otlp_endpoint):
+            raise ValidationError(
+                "invalid_llm_setting",
+                "KHAI_NEMO_RELAY_OTLP_ENDPOINT must be an http(s) URL without credentials, query or fragment",
+            )
+        if type(self.service_name) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", self.service_name):
+            raise ValidationError(
+                "invalid_llm_setting", "KHAI_NEMO_RELAY_SERVICE_NAME must be letters, digits, '.', '_' or '-'"
+            )
+
+    @classmethod
+    def from_environment(cls, environment: Mapping[str, str]) -> "NemoRelaySettings | None":
+        """None unless ``KHAI_NEMO_RELAY`` is true."""
+        if not _optional_flag(environment, "KHAI_NEMO_RELAY"):
+            return None
+        return cls(
+            binary=environment.get("KHAI_NEMO_RELAY_BIN", "").strip() or DEFAULT_NEMO_RELAY_BINARY,
+            otlp_endpoint=environment.get("KHAI_NEMO_RELAY_OTLP_ENDPOINT", "").strip() or None,
+            service_name=environment.get("KHAI_NEMO_RELAY_SERVICE_NAME", "").strip() or DEFAULT_NEMO_RELAY_SERVICE_NAME,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -201,6 +245,11 @@ class LLMSettings:
     ``khai.integrations.llm.openai.trace_headers``), for a tracing gateway such as NeMo Relay set as
     the base URL. Read at each start, never saved to config.yaml.
 
+    ``nemo_relay`` (``KHAI_NEMO_RELAY=true``, off by default): the gateway runs NeMo Relay in front of
+    ``base_url`` and sends the harness's model calls through it with their correlation headers, so
+    ``base_url`` stays the real endpoint (``NemoRelaySettings``). The DEFT and SDG profiles call their
+    endpoints directly.
+
     The optional DEFT profile owns inference for plan execution; the optional SDG profile (``sdg``)
     names the services a DEFT round generates synthetic data with.
     """
@@ -222,6 +271,7 @@ class LLMSettings:
     turn_timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SECONDS
     max_retries: int = DEFAULT_LLM_MAX_RETRIES
     trace_headers: bool = False
+    nemo_relay: NemoRelaySettings | None = None
     compaction: CompactionSettings | None = None
     deft: DeftModelSettings | None = None
     effort: str = DEFAULT_LLM_EFFORT
@@ -272,6 +322,8 @@ class LLMSettings:
             raise ValidationError("invalid_llm_setting", "allow_http must be a boolean")
         if type(self.trace_headers) is not bool:
             raise ValidationError("invalid_llm_setting", "trace_headers must be a boolean")
+        if self.nemo_relay is not None and not isinstance(self.nemo_relay, NemoRelaySettings):
+            raise ValidationError("invalid_llm_setting", "nemo_relay must be NemoRelaySettings")
         plain_http = urlsplit(self.base_url).scheme == "http"
         if plain_http and self.allow_http is False:
             raise ValidationError(
@@ -330,6 +382,7 @@ class LLMSettings:
             ),
             max_retries=_int_from(environment, "KHAI_LLM_MAX_RETRIES", DEFAULT_LLM_MAX_RETRIES),
             trace_headers=_optional_flag(environment, "KHAI_LLM_TRACE_HEADERS") or False,
+            nemo_relay=NemoRelaySettings.from_environment(environment),
             compaction=compaction,
             deft=deft,
             effort=(environment.get("KHAI_LLM_EFFORT") or DEFAULT_LLM_EFFORT).strip().lower(),

@@ -7,7 +7,9 @@ telemetry (`llm.call` in `telemetry.sqlite`) keeps counts and durations only, ne
 The Relay gateway can record content and export it (ATOF, ATIF, OTLP) to a backend such as AURA.
 
 This is the basic integration. KHAI has no Relay client, SDK or hook: the gateway is a proxy
-on the model path, and KHAI only adds correlation headers when you turn them on.
+on the model path, and KHAI only adds correlation headers when you turn them on. With
+`KHAI_NEMO_RELAY=true` the KHAI gateway starts that proxy itself for the harness endpoint; otherwise
+you run it and point the base URLs at it ([Setup](#setup)).
 
 ## Data flow
 
@@ -38,7 +40,46 @@ x-khai-purpose: agent
 {"model": "…", "messages": […], …}
 ```
 
+## Let the gateway run Relay
+
+Set the flag and keep the real endpoint in `/model` → `khai llm` (`KHAI_LLM_BASE_URL`). These settings
+are read at each start from the environment or `.env` and never saved to `config.yaml`:
+
+```sh
+KHAI_NEMO_RELAY=true                               # off when unset
+KHAI_NEMO_RELAY_BIN=/path/to/nemo-relay            # optional: the Relay CLI when it is not on PATH
+KHAI_NEMO_RELAY_OTLP_ENDPOINT=<OTLP traces URL>    # optional: also export spans, e.g. to AURA
+KHAI_NEMO_RELAY_SERVICE_NAME=khai                  # optional: the spans' service.name
+AURA_OTLP_AUTHORIZATION="Basic …"                  # the backend's credential, with the OTLP endpoint
+```
+
+```
+khai gateway serve
+  ├─ nemo-relay --bind 127.0.0.1:<free port> --openai-base-url <KHAI_LLM_BASE_URL> gateway start
+  │     ├─► events.jsonl, and OTLP spans when an endpoint is set
+  │     └─► KHAI_LLM_BASE_URL (the real endpoint)
+  └─ Intake, CV agent, Feedback ──► http://127.0.0.1:<free port>/v1, with the trace headers
+```
+
+- The gateway starts Relay at startup, and once more for each new endpoint set with `/model`. It stops
+  them when it stops. The harness calls go through Relay with the trace headers on.
+- Relay's files are in `nemo-relay/` beside the chat database (`~/.khai/nemo-relay/` by default),
+  readable by their owner only: `plugins.toml` (written by the gateway; it names the credential's
+  variable, not its value), `relay.log`, and `logs/events.jsonl`, which
+  [`relay_calls.py`](#reading-the-recorded-calls) reads.
+- With an OTLP endpoint, the gateway posts an empty span batch at startup and logs a warning when the
+  backend refuses the credential (401 or 403); without `AURA_OTLP_AUTHORIZATION` it records locally
+  only and says so.
+- When Relay cannot serve the endpoint, the gateway logs a warning and calls the endpoint directly
+  (trace headers only with `KHAI_LLM_TRACE_HEADERS=true`): the CLI is missing or does not start, or
+  the endpoint is plain `http://` on another machine (Relay forwards to `https://` or loopback
+  endpoints only).
+- Only the harness profile goes through this Relay. The plan supervisor, the gap-analysis VLM and the
+  SDG services call their endpoints directly; to record them, run Relay yourself as below.
+
 ## Setup
+
+Run Relay yourself to record the DEFT and SDG endpoints too, or to share one Relay between gateways.
 
 1. Start the Relay gateway (the `nemo-relay` CLI from the NeMo Relay release) with the real endpoint
    as its upstream, and an exporter in the `plugins.toml` beside its `config.toml`. Checked with
@@ -155,7 +196,9 @@ usage). The folder is readable by its owner only, since it holds prompts and res
 ## Sending the calls to AURA
 
 AURA analyses agent traces it receives as OTLP spans in the OpenInference convention. Relay sends
-them next to the local event file: add an OpenTelemetry endpoint to the same `plugins.toml`.
+them next to the local event file. When the gateway runs Relay, set `KHAI_NEMO_RELAY_OTLP_ENDPOINT`
+and `AURA_OTLP_AUTHORIZATION` ([Let the gateway run Relay](#let-the-gateway-run-relay)); when you run
+it yourself, add an OpenTelemetry endpoint to the same `plugins.toml`.
 
 ```
 khai gateway ──► Relay gateway ──► upstream model endpoint
@@ -220,5 +263,8 @@ variable. With `enable_full_payloads = true` the spans carry the prompts and res
   Relay gateway bound only to `127.0.0.1` does not accept: bind it to an address the containers
   reach, or run a Relay gateway on the worker machine. A remote worker needs an address it can
   reach. In an OpenShell deployment the gateway's address also needs an egress rule.
+- **`KHAI_NEMO_RELAY` covers the harness endpoint only**, and its Relay listens on `127.0.0.1`.
+  Leave `KHAI_LLM_BASE_URL` at the real endpoint: pointed at another Relay, the calls pass through
+  two.
 - KHAI does not check that the base URL is a Relay gateway, and adds no Relay hooks (Relay has
   hooks for Claude Code, Codex and Pi only); turns and tool calls are not Relay scopes.

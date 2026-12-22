@@ -54,14 +54,21 @@ def test_migration_keeps_empty_yaml_values_and_redacts_custom_credentials(tmp_pa
 
 
 def test_environment_only_settings_are_never_saved(tmp_path):
-    """KHAI_LLM_ALLOW_HTTP and KHAI_LLM_TRACE_HEADERS are read from the environment at each start;
-    config.yaml never keeps them, so removing them from .env turns them off at the next start."""
+    """KHAI_LLM_ALLOW_HTTP, KHAI_LLM_TRACE_HEADERS and the KHAI_NEMO_RELAY settings are read from the
+    environment at each start; config.yaml never keeps them, so removing them from .env turns them off at
+    the next start. Nor does it keep the trace backend's credential, AURA_OTLP_AUTHORIZATION."""
     store = WorkspaceConfig(tmp_path)
-    startup = {"KHAI_LLM_ALLOW_HTTP": "false", "KHAI_LLM_TRACE_HEADERS": "true"}
+    startup = {
+        "KHAI_LLM_ALLOW_HTTP": "false", "KHAI_LLM_TRACE_HEADERS": "true", "KHAI_NEMO_RELAY": "true",
+        "KHAI_NEMO_RELAY_BIN": "/opt/relay/nemo-relay", "KHAI_NEMO_RELAY_OTLP_ENDPOINT": "https://traces.example/v1",
+        "KHAI_NEMO_RELAY_SERVICE_NAME": "khai", "AURA_OTLP_AUTHORIZATION": "Basic c2VjcmV0",
+    }
     settings = store.migrate(startup, startup)
     assert not settings.keys() & startup.keys()
-    assert "KHAI_LLM_TRACE_HEADERS" not in store.path.read_text()
-    assert "KHAI_LLM_ALLOW_HTTP" not in store.path.read_text()
+    text = store.path.read_text()
+    for name in startup:
+        assert name not in text
+    assert "c2VjcmV0" not in text
 
 
 def test_launcher_settings_stay_out_of_the_gateway_configuration(tmp_path):

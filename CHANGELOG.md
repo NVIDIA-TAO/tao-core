@@ -91,7 +91,8 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
   `KHAI_LLM_TRACE_HEADERS=true` (off by default) adds the session, turn, plan and agent of each
   call as request headers; the VLM's calls carry none. `khai/scripts/relay_calls.py` lists, shows
   and exports the recorded calls by session, turn and time, for long sessions too. The Relay guide
-  shows how to send the calls to AURA as OpenInference spans.
+  shows how to send the calls to AURA as OpenInference spans. `KHAI_NEMO_RELAY=true` (off by default)
+  makes the gateway start Relay in front of the harness endpoint itself, with an optional OTLP export.
 
 #### Compute and storage
 
