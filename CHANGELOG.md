@@ -90,7 +90,7 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
   a NeMo Relay gateway to record the agents' and the gap-analysis VLM's model calls.
   `KHAI_LLM_TRACE_HEADERS=true` (off by default) adds the session, turn, plan and agent of each
   call as request headers; the VLM's calls carry none. `khai/scripts/relay_calls.py` lists, shows
-  and exports the recorded calls by session and turn.
+  and exports the recorded calls by session, turn and time, for long sessions too.
 
 #### Compute and storage
 

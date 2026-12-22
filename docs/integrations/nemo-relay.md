@@ -131,9 +131,23 @@ time                 agent         turn      session     tokens in->out  reply
 without them (trace headers off, the VLM, the `/model` check). `--full` shows every call, `--raw`
 prints the request and response JSON as recorded.
 
+Every request repeats the conversation so far, so a call shows only the messages that differ from
+the same agent's previous call in the session (`--all-messages` shows them all); after compaction
+the whole new request is shown. For a long session:
+
+```sh
+python3 khai/scripts/relay_calls.py events.jsonl --session 6f1c --turns           # one line per turn
+python3 khai/scripts/relay_calls.py events.jsonl --session 6f1c --tail 5 --full   # the last 5 turns
+python3 khai/scripts/relay_calls.py events.jsonl --from "2026-12-22 09:00" --to "2026-12-22 10:00" --turns
+```
+
+The file is read line by line and only the chosen calls are read whole: a 1000-turn, 3,000-call,
+200 MB file lists in about 0.3 s with about 20 MB of memory. Relay's file sink keeps growing; start a
+new file (stop Relay, move `events.jsonl` away) between test runs.
+
 `--export [FOLDER]` writes the chosen calls (or all) to a folder, by default
-`./relay-export-<id>-<time>`: `README.md` (a summary table and each call's messages) and one
-`calls/NN-<time>-<agent>-<turn>.request.json` / `.response.json` pair per call (headers, body,
+`./relay-export-<id>-<time>`: `README.md` (a summary table and what each call changed) and one
+`calls/NN-<time>-<agent>-<turn>.request.json` / `.response.json` pair per call (headers, whole body,
 usage). The folder is readable by its owner only, since it holds prompts and responses.
 
 ## Limitations
