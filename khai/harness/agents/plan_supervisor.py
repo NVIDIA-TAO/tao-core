@@ -36,6 +36,7 @@ from khai.core.interfaces.llm import LLMPort
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.khai_cv_tool import (
+    CV_SCRIPT_RULES,
     PLAN_SUPERVISOR_ROLE,
     REPORTS_SCHEMA,
     TEXT_SCHEMA,
@@ -127,10 +128,11 @@ def plan_supervisor_definition(
     khai.cv tools and ``skill_load``. ``skills`` must hold every one of ``SKILLS``. With
     ``sandbox`` (the gateway has a code sandbox), also ``exec_bash``, ``exec_python`` and the
     ``run-code`` skill."""
+    instructions = f"{PLAN_SUPERVISOR_RULES}\n{khai_cv_instructions(PLAN_SUPERVISOR_ROLE)}"
     definition = AgentDefinition(
         ref=PLAN_SUPERVISOR,
         task_name=SUPERVISE_TASK_NAME,
-        instructions=f"{PLAN_SUPERVISOR_RULES}\n{khai_cv_instructions(PLAN_SUPERVISOR_ROLE)}",
+        instructions=instructions + (CV_SCRIPT_RULES if sandbox else ""),
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,

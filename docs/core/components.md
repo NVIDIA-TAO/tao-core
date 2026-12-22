@@ -17,6 +17,8 @@ Paths are relative to `khai/core/`. The agent-facing and compute contracts marke
 | `contracts/artifacts.py` | Implemented: provider-neutral ArtifactRef with logical ID, storage binding, object version, size/checksum and producer. |
 | `contracts/control.py` | StopPolicy, StopDecision, StopRequest, CommandAck and preflight reports. Acceptance is not terminal confirmation. |
 | `contracts/llm.py` | Implemented: model configuration/capabilities, messages/image references, LLMRequest, LLMTurn and token usage; effort names are provider-defined; system/developer instruction roles are preserved and checked against supported_roles. |
+| `contracts/project_patch.py` | `FileChange` binds each [reviewed edit](../integrations/code-sandbox.md#apply-a-reviewed-patch-to-the-original) to its exact preimage, postimage and executable flags. `contracts/script_provenance.py` defines the review policy version and path-free directory identity digest. |
+| `contracts/script_provenance.py` | Versioned `ScriptRecord` for a session script attempt, including the immutable request, state and terminal metadata. |
 | `contracts/tools.py` | Implemented: versioned tool definitions/calls/results and typed failures; handlers belong in consumers. |
 | `contracts/memory.py` | User/session MemoryRecord, MemoryRef, MemoryQuery and MemoryItem. Conversation memory contracts. |
 | `contracts/knowledge.py` | KnowledgeRecord, KnowledgeRef, KnowledgeQuery and EvidenceChunk; source and access-scope provenance. |
@@ -41,7 +43,10 @@ Paths are relative to `khai/core/`. The agent-facing and compute contracts marke
 | `interfaces/embeddings.py` | EmbeddingPort: async configured document/query embedding; no model download, inference or provider client in core. |
 | `interfaces/knowledge_collections.py` | KnowledgeCollectionPort: staged builds, atomic publication and retirement using expected generations and idempotent receipts. |
 | `interfaces/evidence.py` | EvidenceStore: preserve final outcomes and provenance; contract to be finalized. |
-| `interfaces/sandbox.py` | `CodeSandbox`: `run(owner, interpreter, script, timeout_seconds)` runs an agent's script (`INTERPRETERS`: bash, python) in the owner's sandbox and returns its exit code, `stopped`, the start and end of stdout and stderr and `truncated`; `close`. Implemented by khai.integrations `OpenShellSandbox`. |
+| `interfaces/sandbox.py` | `ScriptProvenanceStore` reserves scoped process requests and starts, finalizes and pages [script records](../integrations/code-sandbox.md#script-provenance). A verified workspace diff can finalize atomically with its UTF-8 patch. `get` and `load_patch` use the full session key and record ID. Sandbox descriptions supply runtime and grant metadata. |
+| `interfaces/sandbox.py` | Optional `ProcessSandbox.run_process` streams stdout and stderr bytes to a nonblocking, thread-safe observer. A stop event requests termination. The provider reports the final cleanup status and any workspace reset. |
+| `interfaces/sandbox.py` | `CodeSandbox.run(owner, interpreter, script, timeout_seconds)` returns bounded streams, exit status and stop reason. [Providers](../integrations/code-sandbox.md) also report elapsed time, stream sizes and cleanup status. `close` shuts down owned resources. |
+| `interfaces/sandbox.py` | `GpuSandbox` lets Intake inspect an approved GPU environment, run or stop a process with optional progress and file exports, and release the grant. |
 | `interfaces/credentials.py` | CredentialResolver: resolve references at the use boundary without logging secrets. |
 | `interfaces/telemetry.py` | TelemetrySink: emit diagnostics; never substitute for durable execution state. ModelUsageReader: a collector that totals the `llm.call` events tagged with one plan (the run record's planning-model cost). |
 | `llm/diagnostics.py` | Allowlisted provider error codes, types and parameter names; sanitized fallback reasons without messages, bodies, credentials or arbitrary provider strings. |
@@ -50,7 +55,7 @@ Paths are relative to `khai/core/`. The agent-facing and compute contracts marke
 | `llm/structured_output.py` | Shared structured-output helpers; shared CV schema validation belongs in cv/, scientific decisions in khai.cv. |
 | `errors.py` | Implemented: typed errors and versioned ErrorInfo; callers supply sanitized messages/details. |
 | `ids.py` | Common identifier primitives; preserve Plan / Project / Run / Job distinctions. |
-| `validation.py` | Implemented: required text/UTC checks and local Draft 2020-12 schema validation; no network schema lookup. |
+| `validation.py` | Required text and UTC checks, local Draft 2020-12 schema validation and `digest` for canonical JSON. `schema_issues` enforces nested schemas on frozen tool definitions, lists path-ordered problems for the caller and may include rejected values. Use `validate_json` for sanitized diagnostics. No network schema lookup. |
 
 Additional implemented modules:
 

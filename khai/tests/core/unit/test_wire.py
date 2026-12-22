@@ -20,6 +20,7 @@ from khai.core.contracts.llm import (
 )
 from khai.core.contracts.requests import UserRequest
 from khai.core.contracts.scope import AccessScope, SessionKey
+from khai.core.contracts.script_provenance import ScriptRecord
 from khai.core.contracts.sessions import SessionPage, SessionQuery, SessionSummary
 from khai.core.contracts.tools import ToolCall, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import ErrorCategory, ErrorInfo, SchemaVersionError, ValidationError
@@ -43,6 +44,10 @@ def test_every_shared_carrier_round_trips(session_state, harness_values, artifac
         call,
         failure,
         ToolResult.succeeded("call-1", {"names": ["a", "b"]}),
+        ScriptRecord(
+            record_id="1" * 20 + "-" + "a" * 32, state="succeeded",
+            request={"inputs_at_grant": [{"index": 0, "status": "limit"}]}, result={"exit_code": 0},
+        ),
         ToolResult.failed("call-1", failure),
         ModelCapabilities(
             max_context_tokens=2048, max_output_tokens=128, reasoning_efforts={"vendor_effort"}
@@ -177,3 +182,10 @@ def test_cyclic_metadata_is_a_validation_error():
     cycle["self"] = cycle
     with pytest.raises(ValidationError):
         ToolCall(call_id="call", name="tool", arguments=cycle)
+
+
+def test_script_records_reject_invalid_id_state_and_premature_outcome():
+    record = ScriptRecord(record_id="1" * 20 + "-" + "a" * 32, state="pending", request={})
+    for change in ({"record_id": "invalid"}, {"state": "unrecognized"}, {"result": {"exit_code": 0}}):
+        with pytest.raises(ValidationError):
+            replace(record, **change)

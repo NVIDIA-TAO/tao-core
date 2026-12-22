@@ -377,6 +377,31 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.calls("curl")[0][-1], "http://127.0.0.1:18650/v1/user")
         self.assertIn("KHAI_HOST_PORT=12333", result.stdout)
 
+    def test_host_scratch_workspace_waits_for_the_probe_and_requires_only_the_chat_port(self):
+        self.host_stubs()
+        self.python_stub()
+        self.stub("sleep")
+        self.stub("ss", STUB + """
+if [ "$(grep -c '^ss' "$STUB_LOG")" -gt 60 ]; then
+    echo 'LISTEN 0 128 127.0.0.1:18650 users:(("khai",pid=123,fd=4))'
+fi
+""")
+        self.work.mkdir(parents=True)
+        (self.work / "config.yaml").write_text(
+            "systemconfig: {KHAI_WORKER_LISTENER_ENABLED: false, KHAI_EXECUTION_MODE: scratch}\n"
+        )
+        (self.root / ".env").write_text(
+            f"KHAI_WORK_DIR={self.work}\nKHAI_GATEWAY_PORT=18650\n"
+            "KHAI_WORKER_LISTENER_PORT=12333\nKHAI_WORKER_LISTENER_ENABLED=true\n"
+        )
+        runtime = self.root / ".venv/bin"
+        runtime.mkdir(parents=True)
+        (runtime / "khai").symlink_to(self.cli)
+        result = self.script("host.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls("ss")), 61)
+        self.assertTrue(all("18650" in call[-1] for call in self.calls("ss")))
+
     def test_host_gateway_starts_before_its_local_worker_registers(self):
         self.network_defaults(KHAI_WORKER_LISTENER_ADDRESS="::")
         self.host_stubs()

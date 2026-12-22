@@ -355,12 +355,18 @@ def test_a_long_line_is_cut_and_a_chatty_job_is_capped_per_minute():
     assert lines[-1] == ("5 lines left out of this log (more than 1200 a minute); the Job's logs keep them")
 
 
-def test_a_worker_set_not_to_forward_keeps_job_output_out_of_its_log(tmp_path, project, caplog):
+@pytest.mark.parametrize("isolated", [False, True])
+def test_private_jobs_keep_output_out_of_worker_log(tmp_path, project, caplog, isolated):
     caplog.set_level(logging.INFO, logger="khai.integrations")
     runtime = FakeRuntime()
+    if isolated:
+        project = replace(project, container=replace(project.container, docker_options={
+            "isolated_script": True, "user": "1000:1000", "read_only": True,
+            "network_mode": "none", "ipc_mode": "private",
+        }))
 
     async def scenario():
-        executor = worker(tmp_path, project, runtime, forward_output=False)
+        executor = worker(tmp_path, project, runtime, forward_output=isolated)
         await executor.start()
         try:
             await executor.prepare_project(project)
@@ -374,6 +380,7 @@ def test_a_worker_set_not_to_forward_keeps_job_output_out_of_its_log(tmp_path, p
 
     kept = asyncio.run(scenario())
     assert "secret-looking output" in kept  # still kept with the Job
+    assert "secret-looking output" not in caplog.text
     assert "output:" not in caplog.text
 
 

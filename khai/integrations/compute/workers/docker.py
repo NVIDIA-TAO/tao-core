@@ -261,6 +261,11 @@ class DockerRuntime:
             image = self._call("inspect_image", profile.image)
         except ProviderError as error:
             if error.code == "docker_api_rejected" and error.info.details.get("status_code") == 404:
+                if profile.docker_options.get("isolated_script"):
+                    # The normal missing-image code authorizes a registry check and automatic pull.
+                    raise CapabilityError(
+                        "script_image_missing", "The approved script image must be cached on the worker"
+                    ) from None
                 raise CapabilityError(
                     "container_image_missing",
                     "The pinned container image must be pulled before creation",
@@ -280,6 +285,12 @@ class DockerRuntime:
             )
         if image.get("Os") != "linux":
             raise CapabilityError("unsupported_image_os", "The operation image must use Linux")
+        if profile.docker_options.get("isolated_script"):
+            configuration = image.get("Config", {})
+            if not isinstance(configuration, Mapping):
+                raise _invalid_response()
+            if configuration.get("Volumes"):
+                raise CapabilityError("script_image_volumes", "Script images cannot declare volumes")
         _identifier(image.get("Id"))
 
     def _connect(self, endpoint: str, timeout_seconds: int) -> None:
@@ -652,6 +663,7 @@ def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, An
     """Validate supported additional SDK options, preserving framework-owned settings."""
     host, container = {}, {}
     allowed = {
+        "isolated_script",
         "shm_size",
         "ipc_mode",
         "ulimits",
@@ -667,6 +679,23 @@ def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, An
         )
     for key, value in profile.docker_options.items():
         valid = False
+        if key == "isolated_script":
+            # One restrictive profile. No additional user-controlled Docker options or mount targets.
+            options = profile.docker_options
+            if (
+                value is not True or options.get("network_mode") != "none"
+                or options.get("read_only") is not True or options.get("ipc_mode") != "private"
+                or not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", str(options.get("user")))
+                or profile.credentials or profile.data_dir_mount is not None
+                or any(not mount.read_only and mount.target != "/sandbox" for mount in profile.mounts)
+            ):
+                raise ValidationError("invalid_docker_option", "Unsafe isolated script profile")
+            host.update(
+                cap_drop=["ALL"], security_opt=["no-new-privileges:true"], pids_limit=256,
+                tmpfs={"/tmp": "rw,nosuid,nodev,size=512m,mode=1777"},
+            )
+            container["healthcheck"] = {"Test": ["NONE"]}
+            continue
         if key == "shm_size":
             valid = type(value) is int and 0 < value <= 2**63 - 1
             if type(value) is str:

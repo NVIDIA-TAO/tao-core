@@ -96,6 +96,7 @@ async def _run(
     definition = context.definition
     limits = definition.limits
     tool_context.max_handoffs = limits.max_handoffs
+    tool_context.allowed_skills = definition.allowed_skills
     dispatch = DispatchContext(
         allowed_tools=definition.allowed_tools,
         tool_timeout_seconds=limits.tool_timeout_seconds,

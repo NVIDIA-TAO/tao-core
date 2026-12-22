@@ -189,7 +189,7 @@ class VlmSettingsTests(unittest.TestCase):
             ({"KHAI_VLM_BASE_URL": "https://vlm.example/v1"}, "missing_llm_setting"),
             ({"KHAI_VLM_MODEL": "qwen3-vl"}, "missing_llm_setting"),
             ({**VLM, "KHAI_VLM_BASE_URL": "ftp://vlm.example/v1"}, "invalid_llm_setting"),
-            ({**VLM, "KHAI_VLM_BASE_URL": "https://user:pass@vlm.example/v1"}, "invalid_llm_setting"),
+            ({**VLM, "KHAI_VLM_BASE_URL": "https://reader@vlm.example/v1"}, "invalid_llm_setting"),
             ({**VLM, "KHAI_VLM_BASE_URL": "https://vlm.example/v1?key=1"}, "invalid_llm_setting"),
             ({**VLM, "KHAI_VLM_BASE_URL": "vlm.example/v1"}, "invalid_llm_setting"),
             ({**VLM, "KHAI_LLM_API_KEY_ENV": "KHAI_VLM_API_KEY"}, "invalid_llm_setting"),

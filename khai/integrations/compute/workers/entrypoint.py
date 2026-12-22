@@ -1650,7 +1650,9 @@ class ExecutionWorker:
             stream = await _settle(self._launch(handle, owner, secrets))
             if stream is None:
                 return
-            await _settle(asyncio.to_thread(self._consume, handle, stream, secrets))
+            # A script result is private to its caller. Keep the bounded Job log for retrieval only.
+            forward = self.forward_output and not container.docker_options.get("isolated_script")
+            await _settle(asyncio.to_thread(self._consume, handle, stream, secrets, forward=forward))
             async with self._lock:
                 await self._get_job(handle)
                 await self._get_project(owner)
@@ -1788,11 +1790,12 @@ class ExecutionWorker:
             await self._get_project(owner)
 
     def _consume(
-        self, handle: JobHandle, stream: Iterator[bytes], secrets: Mapping[str, str] | None = None
+        self, handle: JobHandle, stream: Iterator[bytes], secrets: Mapping[str, str] | None,
+        *, forward: bool,
     ) -> None:
         """Keep the operation's output with its Job, and with ``forward_output`` write it to this
         service's log too, ``secrets``' values masked (``_forwarded``)."""
-        if self.forward_output:
+        if forward:
             stream = _forwarded(handle, stream, (secrets or {}).values())
         for chunk in stream:
             self.journal.append_logs(handle, chunk)

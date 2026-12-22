@@ -87,13 +87,22 @@ def registered_controller(
     registration: WorkerRegistration,
     journals: Path,
     telemetry: TelemetryRecorder | None = None,
+    *,
+    pin_registration: bool = False,
 ) -> ComputeController:
     """A ComputeController for one worker registered with ``listener``: its plugin, and the Job and
     Project journals in ``journals`` (``jobs.sqlite``, ``projects.sqlite``; the folder is created).
+    ``pin_registration`` prevents dispatch after that worker's identity or advertised devices change.
     Blocking file I/O: call it off the event loop."""
-    plugin = RegisteredComputePlugin(
-        registration.scope, registration.target_id, listener=listener, worker_id=registration.worker_id
-    )
+    if pin_registration:
+        plugin = RegisteredComputePlugin(
+            registration.scope, registration.target_id,
+            transport=listener.transport(registration.worker_id, expected=registration),
+        )
+    else:
+        plugin = RegisteredComputePlugin(
+            registration.scope, registration.target_id, listener=listener, worker_id=registration.worker_id
+        )
     journals.mkdir(parents=True, exist_ok=True)
     return ComputeController(
         scope=registration.scope,

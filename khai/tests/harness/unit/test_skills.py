@@ -5,17 +5,19 @@
 and loads a skill's instructions or files through ``skill_load``."""
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from khai.core.contracts.agents import AgentRef
-from khai.core.contracts.llm import AgentModelConfig, ModelRef, Role
+from khai.core.contracts.llm import AgentModelConfig, FinishReason, LLMTurn, ModelCapabilities, ModelRef, Role
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
 from khai.core.errors import ValidationError
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.instructions import agent_instructions
 from khai.harness.agents.plan_supervisor import SKILLS, plan_supervisor_definition
+from khai.harness.context.builder import ContextBuilder, ContextInput
 from khai.harness.skills import (
     MAX_FILE_BYTES,
     SKILL_LOAD,
@@ -24,6 +26,7 @@ from khai.harness.skills import (
     load_skills,
 )
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
+from khai.harness.tools.loop import run_tool_loop
 from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
 
 PACKAGE = Path(__file__).resolve().parents[3]
@@ -52,11 +55,15 @@ def write_skill(root: Path, name: str, description: str = "Use it when testing."
     return folder
 
 
-def load(skills, **arguments):
+def load(skills, *, allowed=None, **arguments):
     """Call ``skill_load`` through the dispatcher, as an agent's tool call does."""
     dispatcher = ToolDispatcher(ToolRegistry((skills.binding(),)))
     context = DispatchContext(
-        allowed_tools=(SKILL_LOAD_REF,), tool_timeout_seconds=5, tool_context=ToolContext(owner="owner")
+        allowed_tools=(SKILL_LOAD_REF,),
+        tool_timeout_seconds=5,
+        tool_context=ToolContext(
+            owner="owner", allowed_skills=tuple(skills.skills) if allowed is None else allowed
+        ),
     )
     call = ToolCall(call_id="c1", name=SKILL_LOAD, arguments=arguments)
     return asyncio.run(dispatcher.invoke(call, context))
@@ -94,6 +101,20 @@ def test_the_index_lists_the_named_skills_names_and_descriptions_but_no_instruct
     assert "export" not in index
 
 
+def test_scratch_bundle_checks_and_fingerprints_only_its_selected_skill(tmp_path):
+    write_skill(tmp_path, "run-code")
+    initial = load_skills(tmp_path)
+    write_skill(tmp_path, "supervisor", body="")
+
+    scratch = load_skills(tmp_path, names=("run-code",))
+
+    assert scratch.digest == initial.digest and list(scratch.skills) == ["run-code"]
+    with pytest.raises(ValidationError, match="instructions are empty"):
+        load_skills(tmp_path)
+    with pytest.raises(ValidationError, match="do not exist"):
+        load_skills(tmp_path, names=("missing",))
+
+
 def test_add_to_appends_the_index_and_the_skill_load_tool(tmp_path):
     write_skill(tmp_path, "mining", body="SECRET PROCEDURE")
     skills = load_skills(tmp_path)
@@ -109,11 +130,68 @@ def test_add_to_appends_the_index_and_the_skill_load_tool(tmp_path):
 
     assert added.instructions == "Supervise.\n\n" + skills.index(["mining"])
     assert added.allowed_tools == (SKILL_LOAD_REF,)
+    assert added.allowed_skills == ("mining",)
+    dispatcher = ToolDispatcher(ToolRegistry((skills.binding(),)))
+    # The original definition with no skill grants retains its pre-refactor fingerprint.
+    assert definition.fingerprint(dispatcher) == (
+        "374a5812b4a49cecb3ff8f522f40892e379cf45b83d3895ec145c35e89d23383"
+    )
+    assert added.fingerprint(dispatcher) != replace(added, allowed_skills=()).fingerprint(dispatcher)
     assert "SECRET PROCEDURE" not in added.instructions
     with pytest.raises(ValidationError) as error:
         skills.add_to(definition, ["mining", "export"])
     assert error.value.code == "invalid_skill"
     assert list(error.value.detail["skills"]) == ["export"]
+
+
+def test_one_loader_enforces_each_agents_index_for_instructions_files_and_errors(tmp_path):
+    write_skill(tmp_path, "run-code")
+    write_skill(tmp_path, "supervisor", body="PRIVATE", files={"notes.md": "PRIVATE"})
+    skills = load_skills(tmp_path)
+
+    assert load(skills, allowed=("run-code",), name="run-code").ok
+    assert load(skills, allowed=("supervisor",), name="supervisor", file="notes.md").ok
+    for arguments in ({"name": "supervisor"}, {"name": "supervisor", "file": "notes.md"}):
+        result = load(skills, allowed=("run-code",), **arguments)
+        assert result.failure.kind is ToolFailureKind.INVALID_ARGUMENTS
+        assert "PRIVATE" not in str(result.to_dict())
+    unknown = load(skills, allowed=("run-code",), name="missing")
+    assert "supervisor" not in unknown.failure.message
+    assert not load(skills, allowed=(), name="run-code").ok
+
+
+def test_each_invocation_uses_the_definition_grants_even_if_the_context_had_others(tmp_path):
+    write_skill(tmp_path, "run-code")
+    write_skill(tmp_path, "supervisor")
+    skills = load_skills(tmp_path)
+    definition = AgentDefinition(
+        ref=AgentRef(name="agent", version="1"),
+        instructions="Calculate.",
+        instruction_role=Role.SYSTEM,
+        model=MODEL,
+        limits=LIMITS,
+    )
+    builder = ContextBuilder(
+        ToolDispatcher(ToolRegistry((skills.binding(),))),
+        ModelCapabilities(max_context_tokens=8192, max_output_tokens=512, supports_tools=True),
+    )
+    inputs = ContextInput(definition=skills.add_to(definition, ["run-code"]), task={"instruction": "go"})
+    turn = ToolContext(owner="s", allowed_skills=("supervisor",))
+    calls = tuple(
+        ToolCall(call_id=name, name=SKILL_LOAD, arguments={"name": name})
+        for name in ("supervisor", "run-code")
+    )
+
+    class Model:
+        async def generate(self, request):
+            if request.messages[-1].role is Role.TOOL:
+                return LLMTurn(text="done", finish_reason=FinishReason.END_TURN)
+            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE, tool_calls=calls)
+
+    result = asyncio.run(run_tool_loop(Model(), builder, inputs, turn))
+    _, refused, granted = result.exchange
+    assert not refused.tool_result.ok
+    assert granted.tool_result.output["skill"] == "run-code"
 
 
 def test_skill_load_returns_the_instructions_and_file_names_or_one_file(tmp_path):
@@ -241,6 +319,20 @@ def test_the_plan_supervisor_sees_its_skills_index_and_summarizes_long_tool_resu
     assert definition.instructions.endswith(skills.index(SKILLS))
     for skill in skills.skills.values():
         assert skill.instructions not in definition.instructions
+
+
+def test_only_the_supervisor_with_script_permissions_gets_dataset_staging_rules():
+    skills = load_skills()
+    ordinary = plan_supervisor_definition(MODEL, LIMITS, skills)
+    scripted = plan_supervisor_definition(MODEL, LIMITS, skills, sandbox=True)
+
+    assert ordinary.allowed_skills == SKILLS
+    assert scripted.allowed_skills == (*SKILLS, "run-code")
+    assert "derived/<name>" in scripted.instructions
+    assert "derived/<name>" not in ordinary.instructions
+    generic = skills.skills["run-code"]
+    assert "KHAI_INPUTS_JSON" in generic.instructions
+    assert "dataset" not in generic.instructions + generic.description
 
 
 def test_the_plan_supervisor_refuses_a_bundle_without_its_skills(tmp_path):

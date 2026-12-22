@@ -123,6 +123,37 @@ def test_worker_presence_is_not_a_container_start(binding):
     asyncio.run(scenario())
 
 
+def test_pinned_transport_rejects_changed_registration_before_dispatch(binding):
+    async def scenario():
+        calls = []
+
+        async def dispatch(command):
+            calls.append(command.request_id)
+            return reply(command)
+
+        host = listener(binding)
+        await host.start()
+        stop = asyncio.Event()
+        connection = worker(binding, host, dispatch)
+        task = asyncio.create_task(connection.run(stop))
+        try:
+            current = await host.wait_for_worker(binding.worker_id)
+            prior = replace(current, instance_id="old-worker")
+            transport = host.transport(binding.worker_id, expected=prior)
+            with pytest.raises(RequestNotSentError) as error:
+                await transport.call(request(binding))
+            assert error.value.code == "worker_changed"
+            await host.transport(binding.worker_id, expected=current).call(request(binding, "current"))
+            assert calls == ["current"]
+        finally:
+            stop.set()
+            await task
+            await connection.drain()
+            await host.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("field,value", [("worker_id", "other"), ("target_id", "other")])
 def test_unconfigured_registration_is_rejected(binding, field, value):
     async def scenario():

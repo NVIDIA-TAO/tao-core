@@ -20,9 +20,9 @@ from khai.core.contracts.invocations import AgentPhase
 from khai.core.contracts.llm import FinishReason, LLMTurn, Role
 from khai.core.contracts.scope import ExchangeKey, InvocationKey
 from khai.core.contracts.sessions import ConversationMessage
-from khai.core.contracts.tools import ProviderToolInput, ToolCall, ToolInputStatus
+from khai.core.contracts.tools import ProviderToolInput, ToolCall, ToolDefinition, ToolInputStatus
 from khai.core.errors import ProviderError, ValidationError
-from khai.core.validation import validate_json
+from khai.core.validation import schema_issues, validate_json
 
 TIME = "2026-10-15T00:00:00Z"
 
@@ -229,6 +229,14 @@ def test_session_references_reject_duplicates_and_foreign_sessions(session_state
     for keys in ((key, key), (replace(key, session=replace(key.session, session_id="other")),)):
         with pytest.raises(ValidationError):
             replace(session_state, invocations=keys)
+
+
+def test_frozen_tool_schemas_enforce_types_for_dynamic_keys():
+    schema = {"type": "object", "additionalProperties": {"type": "number"}}
+    tool = ToolDefinition(name="measure", version="1", description="Measure", input_schema=schema)
+    assert not schema_issues(tool.input_schema, {"value": 1.5})
+    issues = schema_issues(tool.input_schema, {"value": True})
+    assert issues and issues == schema_issues(schema, {"value": True})
 
 
 def test_completed_empty_normalization_still_requires_tool_schema_validation():

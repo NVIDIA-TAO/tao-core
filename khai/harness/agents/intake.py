@@ -166,4 +166,14 @@ class IntakeAgent:
             invocation_id=context.invocation_id,
             history_summary=summary,
         )
-        return await run_tool_loop(self._llm, self._builder, turn, context)
+        try:
+            return await run_tool_loop(self._llm, self._builder, turn, context)
+        finally:
+            if context.processes is not None:
+                active = context.processes.active
+                await context.processes.close()
+                if active:
+                    context.reply_notices["process_teardown"] = (
+                        "The turn ended with an active process. KHAI requested a stop. "
+                        "Check session provenance for its final status and any workspace reset."
+                    )

@@ -310,9 +310,11 @@ class _HostConnection:
 
 class _RegisteredTransport:
     def __init__(
-        self, listener: "HostWorkerListener", worker_id: str, binding: WorkerBinding | None
+        self, listener: "HostWorkerListener", worker_id: str, binding: WorkerBinding | None,
+        expected: WorkerRegistration | None,
     ) -> None:
         self.listener, self.worker_id, self.binding = listener, worker_id, binding
+        self.expected = expected
 
     async def call(self, request: WorkerRequest) -> WorkerReply:
         if self.binding is not None:
@@ -320,7 +322,7 @@ class _RegisteredTransport:
                 _require_request_binding(request, self.binding.scope, self.binding.target_id)
             except ValidationError as error:
                 raise RequestNotSentError(error.code, error.info.message) from None
-        return await self.listener._call(self.worker_id, request)
+        return await self.listener._call(self.worker_id, request, self.expected)
 
 
 class HostWorkerListener:
@@ -445,9 +447,12 @@ class HostWorkerListener:
         changed, self._registration_changed = self._registration_changed, asyncio.Event()
         changed.set()
 
-    def transport(self, worker_id: str) -> _RegisteredTransport:
+    def transport(
+        self, worker_id: str, *, expected: WorkerRegistration | None = None,
+    ) -> _RegisteredTransport:
+        """Optionally require the exact worker instance and inventory approved for this transport."""
         self._require_worker(worker_id)
-        return _RegisteredTransport(self, worker_id, self._bindings.get(worker_id))
+        return _RegisteredTransport(self, worker_id, self._bindings.get(worker_id), expected)
 
     def workers(self) -> tuple[WorkerRegistration, ...]:
         """The registrations of the workers connected now, each with the GPUs it reported, in the order
@@ -912,12 +917,14 @@ class HostWorkerListener:
         )
         return reply
 
-    async def _call(self, worker_id: str, request: WorkerRequest) -> WorkerReply:
+    async def _call(
+        self, worker_id: str, request: WorkerRequest, expected: WorkerRegistration | None = None,
+    ) -> WorkerReply:
         # Log each worker command that took long or failed, as the gateway saw it.
         started = time.monotonic()
         outcome = "cancelled"
         try:
-            reply = await self._call_once(worker_id, request)
+            reply = await self._call_once(worker_id, request, expected)
             outcome = f"failed ({reply.error.code})" if reply.error is not None else "answered"
             return reply
         except KhaiError as error:
@@ -935,7 +942,9 @@ class HostWorkerListener:
                     elapsed,
                 )
 
-    async def _call_once(self, worker_id: str, request: WorkerRequest) -> WorkerReply:
+    async def _call_once(
+        self, worker_id: str, request: WorkerRequest, expected: WorkerRegistration | None = None,
+    ) -> WorkerReply:
         message = rpc_request("worker." + request.action.value, request.to_dict(), request.request_id)
         try:
             encode_message(message)
@@ -946,6 +955,8 @@ class HostWorkerListener:
             raise RequestNotSentError(
                 "worker_connection_unavailable", "Worker is not connected", retryable=True
             )
+        if expected is not None and connection.registration != expected:
+            raise RequestNotSentError("worker_changed", "The approved worker registration changed")
         if request.request_id in connection.pending or request.request_id in connection.abandoned:
             raise ConflictError("duplicate_worker_request", "Request identity is already pending")
         busy = connection.busy()

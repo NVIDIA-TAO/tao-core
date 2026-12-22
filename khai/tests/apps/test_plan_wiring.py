@@ -136,13 +136,27 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
         return {ref.name for ref in built[agent].allowed_tools}
 
     built[settings.gateway] = _build_agents(settings, RetrievalPorts()).intake.definition
-    assert not {"exec_bash", "exec_python"} & (tools(CV_AGENT) | tools(PLAN_SUPERVISOR) | tools(settings.gateway))
+    intake_only = {
+        "inspect_reference", "compare_results", "start_process", "read_process", "stop_process", "list_processes",
+        "list_files", "search_files", "copy_project", "apply_patch", "workspace_diff",
+    }
+    disabled = tools(CV_AGENT) | tools(PLAN_SUPERVISOR) | tools(settings.gateway) | tools(FEEDBACK_AGENT)
+    assert not {"exec_bash", "exec_python", *intake_only} & disabled
     assert "`run-code`" not in built[CV_AGENT].instructions + built[PLAN_SUPERVISOR].instructions
 
-    built[settings.gateway] = _build_agents(replace(settings, sandbox=SimpleNamespace(writable=())), RetrievalPorts()).intake.definition
+    enabled = replace(settings, sandbox=SimpleNamespace(writable=(), run_process=mock.AsyncMock()), provenance=mock.Mock())
+    built[settings.gateway] = _build_agents(enabled, RetrievalPorts()).intake.definition
     for agent in (settings.gateway, CV_AGENT, PLAN_SUPERVISOR):
         assert {"exec_bash", "exec_python", "skill_load"} <= tools(agent)
         assert "- `run-code`:" in built[agent].instructions
+    for agent in (CV_AGENT, PLAN_SUPERVISOR):
+        versions = {ref.name: ref.version for ref in built[agent].allowed_tools}
+        assert versions["exec_python"] == versions["exec_bash"] == "1"
+    # The Feedback agent already has its own, unrelated evidence reader.
+    for agent, version in ((settings.gateway, "scratch-1"), (FEEDBACK_AGENT, "1")):
+        assert [ref.version for ref in built[agent].allowed_tools if ref.name == "read_file"] == [version]
+    assert intake_only <= tools(settings.gateway)
+    assert intake_only.isdisjoint(tools(CV_AGENT) | tools(PLAN_SUPERVISOR) | tools(FEEDBACK_AGENT))
     assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)
 
 
@@ -157,37 +171,40 @@ class CodeSandboxTests(unittest.TestCase):
         cv = KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=work, log_dir=work / "logs" / "gateway")
         return replace(make_config(root), cv=cv, **changes), work
 
-    def test_in_an_openshell_sandbox_scripts_run_in_place_reading_the_datasets_and_the_plans(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading") as threads:
+    def test_cv_does_not_implicitly_grant_site_paths_or_create_a_shared_derived_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
             config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
-            with mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
-                sandbox = factory._code_sandbox(config)
-        self.assertIsInstance(sandbox, LocalSandbox)
-        self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
-        threads.Thread.assert_called_once()  # what an earlier gateway left is cleared in the background
-
-    def test_scripts_may_change_the_derived_folder_of_the_working_folder_and_it_is_made_when_missing(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
-            config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
-            self.assertFalse((work / "derived").exists())
-            with mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
-                sandbox = factory._code_sandbox(config)
-            self.assertEqual(sandbox.writable, (str((work / "derived").resolve()),))
-            self.assertTrue((work / "derived").is_dir())
-            # the datasets and the plans stay read-only, whatever is in the derived folder
-            self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
-
-    def test_a_derived_folder_that_cannot_be_made_is_a_warning_and_scripts_change_nothing_else(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
-            config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
-            (work / "derived").write_text("a file, not a folder")
             with (
                 mock.patch("khai.integrations.sandbox.confine.supported", return_value=True),
-                self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs,
+                mock.patch("khai.integrations.sandbox.confine.check_launcher"),
+                mock.patch.object(LocalSandbox, "reap", return_value=0) as reap,
             ):
                 sandbox = factory._code_sandbox(config)
-        self.assertEqual(sandbox.writable, ())
-        self.assertIn("cannot change", logs.output[0])
+            self.assertIsInstance(sandbox, LocalSandbox)
+            self.assertEqual(sandbox._settings.read_only, ())
+            self.assertEqual(sandbox.writable, ())
+            self.assertIsNone(sandbox._settings.inputs)
+            self.assertFalse((work / "derived").exists())
+            reap.assert_called_once()
+            asyncio.run(sandbox.close())
+
+    def test_scratch_never_loads_a_cv_grant_even_if_the_site_file_is_invalid(self):
+        with tempfile.TemporaryDirectory() as folder:
+            from khai.apps.config.execution import ExecutionSettings
+
+            config, work = self.config(
+                Path(folder), exec_image=None, exec_in_place=True, execution=ExecutionSettings(mode="scratch")
+            )
+            (work / "script-inputs.json").write_text("invalid")
+            with (
+                mock.patch("khai.integrations.sandbox.confine.supported", return_value=True),
+                mock.patch("khai.integrations.sandbox.confine.check_launcher"),
+                mock.patch.object(LocalSandbox, "reap", return_value=0),
+            ):
+                sandbox = factory._code_sandbox(config)
+            self.assertIsNone(sandbox._settings.inputs)
+            self.assertEqual((sandbox.writable, sandbox._settings.read_only), ((), ()))
+            asyncio.run(sandbox.close())
 
     def test_without_landlock_a_gateway_in_a_sandbox_runs_no_scripts(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -204,13 +221,11 @@ class CodeSandboxTests(unittest.TestCase):
             config, _ = self.config(Path(folder), exec_image=None, exec_in_place=False)
             self.assertIsNone(factory._code_sandbox(config))
 
-    def test_a_gateway_on_the_host_runs_no_scripts_while_its_openshell_sandboxes_are_disabled(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading") as threads:
+    def test_a_gateway_on_the_host_does_not_contact_openshell_by_default(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch("khai.integrations.sandbox.openshell.OpenShellSandbox") as host:
             config, _ = self.config(Path(folder), exec_image="python:3.12-slim-bookworm", exec_in_place=False)
-            with self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs:
-                self.assertIsNone(factory._code_sandbox(config))
-        self.assertIn("disabled until the openshell SDK is an approved dependency", logs.output[0])
-        threads.Thread.assert_not_called()  # and no OpenShell gateway is asked for sandboxes to delete
+            self.assertIsNone(factory._code_sandbox(config))
+        host.assert_not_called()
 
 
 class GatewayPathsTests(unittest.TestCase):

@@ -13,7 +13,21 @@ from khai.core.contracts.requests import UserRequest
 from khai.core.contracts.sessions import SessionPage, SessionQuery, SessionState, SessionSummary
 from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import ErrorCategory, ErrorInfo, ValidationError
-from khai.core.validation import validate_json, validate_schema
+from khai.core.validation import digest, schema_issues, validate_json, validate_schema
+
+
+def test_canonical_digest_and_ordered_schema_issues():
+    assert digest({"b": 2, "a": 1}) == (
+        "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+    )
+    with pytest.raises(ValueError):
+        digest({"a": float("nan")})
+    schema = {"type": "object", "properties": {"z": {"type": "string"}, "a": {"minimum": 1}}}
+    assert schema_issues(schema, {"z": 2, "a": 0}) == [
+        "a: 0 is less than the minimum of 1",
+        "z: 2 is not of type 'string'",
+    ]
+    assert schema_issues(schema, {"z": "ok", "a": 1}) == []
 
 
 def test_tool_result_requires_exactly_one_outcome():

@@ -11,7 +11,7 @@ from unittest import mock
 
 from khai.apps.cli.client import GatewayError
 from khai.apps.cli.main import ChatView, _send
-from khai.apps.cli.render import Renderer, _pending_input, live_lines, use_color
+from khai.apps.cli.render import Renderer, Waiting, _pending_input, live_lines, use_color
 
 
 class Terminal(io.StringIO):
@@ -377,14 +377,53 @@ class QueuedLineTests(unittest.TestCase):
 
 
 class ToolLinesTests(unittest.TestCase):
-    def test_a_tool_call_is_one_dim_line_and_the_reply_still_follows(self):
+    def test_command_previews_escape_terminal_controls_and_report_failures(self):
+        renderer, out, _ = plain()
+        renderer.command("printf '\x1b[2J'\nexit 7")
+        renderer.command_result({"exit_code": 7, "stderr": "oops\rkhai> forged\n\u202e"})
+        renderer.command_result({"stopped": "timeout", "workspace_reset": True, "provenance_error": True})
+        renderer.command_result({"failure": "tool_error", "unknown": True, "cleanup": "uncertain"})
+        text = out.getvalue()
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\r", text)
+        self.assertNotIn("\u202e", text)
+        self.assertIn("    | exit 7", text)
+        self.assertIn("stderr\n    | oops", text)
+        self.assertIn("stopped (timeout)", text)
+        self.assertIn("workspace reset", text)
+        self.assertIn("cleanup uncertain", text)
+        self.assertIn("history update failed", text)
+        self.assertIn("outcome unknown", text)
+
+    def test_old_gateway_and_unsolicited_previews_cannot_appear_as_execution(self):
+        for requested in (False, True):
+            renderer, out, _ = plain()
+            client = mock.Mock()
+            client.chat_stream.return_value = iter([
+                ("accepted", {}), ("command", {"script": "PRIVATE"}), ("command_result", {"stdout": "PRIVATE"}),
+                ("message", {"content": "2"}), ("done", {}),
+            ])
+            client.list_messages.return_value = {"messages": []}
+            _send(ChatView(client, "s", renderer, [], show_commands=requested), renderer, "go")
+            self.assertNotIn("PRIVATE", out.getvalue())
+            self.assertEqual("does not support command previews" in out.getvalue(), requested)
+            self.assertNotIn("did not call", out.getvalue())
+
+    def test_plain_chat_shows_only_activity_changes_and_the_reply(self):
         renderer, out, _ = plain()
         client = mock.Mock()
         client.chat_stream.return_value = iter(
             [
                 ("accepted", {"message_id": "m1"}),
+                ("tool", {"tool": "skill_load", "summary": "explore-cv"}),
+                ("tool", {"tool": "skill_load", "summary": "run-code"}),
                 ("tool", {"tool": "exec_bash", "summary": "ls -la /data"}),
+                ("tool", {"tool": "read_process", "summary": "private arguments"}),
+                ("command_progress", {"output": "PRIVATE"}),
+                ("tool", {"tool": "read_process", "summary": "private arguments"}),
+                ("command_result", {"stdout": "PRIVATE", "stderr": "PRIVATE"}),
                 ("tool", {"tool": "plan_propose", "summary": '{"task":{"workflow":"deft"}}'}),
+                ("tool", {"tool": "unknown\nPRIVATE", "summary": "PRIVATE"}),
                 ("message", {"content": "Done.", "message_id": "m2"}),
                 ("done", {"status": "completed"}),
             ]
@@ -394,10 +433,47 @@ class ToolLinesTests(unittest.TestCase):
 
         self.assertIsNone(_send(view, renderer, "go"))
 
+        client.chat_stream.assert_called_once_with("s1", "go", show_commands=False)
         self.assertEqual(
             out.getvalue().splitlines(),
-            ["  > exec_bash  ls -la /data", '  > plan_propose  {"task":{"workflow":"deft"}}', "khai> Done."],
+            ["  - Preparing tools", "  - Running Bash", "  - Monitoring a background task",
+             "  - Preparing a plan", "  - KHAI is working", "khai> Done."],
         )
+
+    def test_terminal_updates_one_line_and_clears_it_before_the_answer(self):
+        out = Terminal()
+        renderer = Renderer.for_streams(out, io.StringIO(), {})
+        client = mock.Mock()
+        client.chat_stream.return_value = iter([
+            ("accepted", {}),
+            ("tool", {"tool": "exec_python", "summary": "PRIVATE"}),
+            ("tool", {"tool": "read_process", "summary": "PRIVATE"}),
+            ("tool", {"tool": "read_process", "summary": "PRIVATE"}),
+            ("message", {"content": "Done."}),
+        ])
+        client.list_messages.return_value = {"messages": []}
+        with mock.patch("khai.apps.cli.render.SPINNER_SECONDS", 60):
+            _send(ChatView(client, "s", renderer, []), renderer, "go")
+        text = out.getvalue()
+        self.assertIn("Running Python", text)
+        self.assertEqual(text.count("Monitoring a background task"), 1)
+        self.assertNotIn("PRIVATE", text)
+        self.assertEqual(text.count("\n"), 1)
+        self.assertIn("khai>", text.split("\r\033[2K")[-1])
+
+    def test_activity_uses_total_elapsed_time_and_fits_a_narrow_terminal(self):
+        out = Terminal()
+        renderer = Renderer(out, io.StringIO(), color=True, width=50)
+        with mock.patch("khai.apps.cli.render.time.monotonic", side_effect=[10, 12, 72, 73]):
+            waiting = Waiting(renderer)
+            waiting.activity("exec_command")
+            waiting.activity("exec_python")
+            renderer.width = 12
+            waiting.activity("read_process")
+        self.assertIn("Running a command (2s elapsed)", out.getvalue())
+        self.assertIn("Running Python (1m 02s elapsed)", out.getvalue())
+        last = out.getvalue().split("\r\033[2K")[-1].removeprefix("\033[2m").removesuffix("\033[0m")
+        self.assertLess(len(last), renderer.width)
 
     def test_on_a_terminal_the_line_is_dimmed_and_the_waiting_line_is_cleared_first(self):
         out = Terminal()

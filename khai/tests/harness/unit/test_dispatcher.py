@@ -10,12 +10,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from khai.core.contracts.scope import AccessScope
+from khai.core.contracts.scope import AccessScope, SessionKey
 from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import NotFoundError, ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.tools.dispatcher import SUMMARY_CHARS, DispatchContext, ToolDispatcher, call_summary
-from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect, ToolRef, ToolRegistry
+from khai.harness.tools.registry import (
+    BoundTool,
+    ToolContext,
+    ToolEffect,
+    ToolRef,
+    ToolRegistry,
+    execution_owner,
+)
 
 
 def context():
@@ -410,9 +417,70 @@ def test_a_call_about_to_run_is_announced_with_a_snippet_of_its_arguments():
 
 
 def test_the_snippet_is_the_most_telling_argument_on_one_short_line():
-    assert call_summary({"script": "ls -la\n  /data", "timeout_seconds": 5}) == "ls -la /data"
+    assert call_summary({"script": "ls -la\n  /data", "timeout_seconds": 5}) == "script (14 characters)"
     assert call_summary({"instruction": "propose", "intent": "Train a model"}) == "Train a model"
     assert call_summary({"plan_id": "plan-1", "idempotency_key": "k"}) == "plan-1"
     assert call_summary({"limit": 3, "kind": {"a": 1}}) == '{"limit":3,"kind":{"a":1}}'
-    long = call_summary({"script": "x" * 500})
+    long = call_summary({"intent": "x" * 500})
     assert len(long) == SUMMARY_CHARS and long.endswith("…")
+
+
+def test_progress_never_previews_commands_or_inputs():
+    assert call_summary({"argv": ["echo", "PRIVATE"], "name": "PRIVATE"}) == "private arguments"
+    assert call_summary({"stdin": "PRIVATE"}) == "private arguments"
+    assert call_summary({"command": "PRIVATE"}) == "private arguments"
+
+
+def test_an_unexpected_provider_error_does_not_log_command_output(caplog):
+    async def failed(args, ctx):
+        raise RuntimeError("PRIVATE_OUTPUT")
+
+    result = invoke(dispatcher(failed))
+    assert result.failure.kind is ToolFailureKind.INTERNAL
+    assert "RuntimeError" in caplog.text and "PRIVATE_OUTPUT" not in caplog.text
+
+
+def test_session_scratch_is_shared_across_invocations_only_within_the_same_full_session_key():
+    key = SessionKey(session_id="s", scope=AccessScope(user_id="user", workspace_id="workspace"))
+    first = ToolContext(owner="s", session=key)
+    second = ToolContext(owner="s", session=key)
+    assert first.invocation_id != second.invocation_id
+    assert first.execution_owner == second.execution_owner == execution_owner(key)
+    for other in (
+        replace(key, session_id="another"),
+        replace(key, scope=replace(key.scope, user_id="another")),
+        replace(key, scope=replace(key.scope, workspace_id="another")),
+    ):
+        assert execution_owner(other) != first.execution_owner
+    assert ToolContext(owner=first.execution_owner).execution_owner != first.execution_owner
+
+
+def test_script_progress_logs_and_telemetry_exclude_script_and_output(caplog):
+    events, progress = [], []
+    recorder = TelemetryRecorder(
+        SimpleNamespace(emit=events.append), AccessScope(user_id="u", workspace_id="w")
+    )
+    caplog.set_level("INFO", logger="khai.harness.tools.dispatcher")
+
+    async def script(args, ctx):
+        assert args["script"] == "PRIVATE_INPUT"
+        return {"stdout": "PRIVATE_OUTPUT"}
+
+    binding = BoundTool(
+        definition=ToolDefinition(
+            name="echo", version="1", description="Run a script", input_schema={"type": "object"}
+        ),
+        handler=script,
+    )
+    tool = ToolDispatcher(ToolRegistry((binding,)), telemetry=recorder)
+    turn = context()
+    turn.tool_context.on_tool = lambda name, summary: progress.append((name, summary))
+    call = ToolCall(call_id="c", name="echo", arguments={"script": "PRIVATE_INPUT"})
+    result = asyncio.run(tool.invoke(call, turn))
+
+    assert result.output["stdout"] == "PRIVATE_OUTPUT"
+    assert progress == [("echo", "script (13 characters)")]
+    assert len(events) == 1
+    assert "PRIVATE" not in json.dumps([event.to_dict() for event in events])
+    assert "PRIVATE" not in caplog.text
+    assert "PRIVATE" not in json.dumps([r.khai_event_fields for r in caplog.records])

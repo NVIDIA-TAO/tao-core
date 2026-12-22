@@ -5,6 +5,8 @@
 
 import ast
 import importlib
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -39,6 +41,20 @@ def khai_package(name):
 
 
 class ScaffoldTests(unittest.TestCase):
+    def test_generic_execution_imports_without_loading_cv(self):
+        # Check transitive imports in a fresh interpreter, independent of test collection order.
+        source = """
+import sys
+from khai.harness.agents import definitions
+from khai.harness.context import builder
+from khai.harness import skills
+from khai.harness.tools import dispatcher, loop, registry, sandbox
+loaded = [name for name in sys.modules if name.startswith(("khai.core.cv", "khai.harness.cv"))]
+if loaded:
+    raise AssertionError(loaded)
+"""
+        subprocess.run([sys.executable, "-B", "-c", source], cwd=ROOT.parent, check=True)
+
     def test_import_boundaries(self):
         for path in PACKAGE.rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

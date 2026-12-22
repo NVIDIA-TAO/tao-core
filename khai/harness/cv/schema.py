@@ -2,25 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """JSON-schema helpers shared by task and gears validation."""
 
-import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator
-
 from khai.core.errors import ValidationError
+from khai.core.validation import digest as digest
+from khai.core.validation import schema_issues
 
 TEXT_SCHEMA = {"type": "string", "minLength": 1}
-
-
-def schema_issues(schema: Mapping[str, Any], value: Any) -> list[str]:
-    """Every violation of ``schema`` as ``"<path>: <message>"``, in path order."""
-    errors = sorted(Draft202012Validator(schema).iter_errors(value), key=lambda error: list(error.path))
-    return [
-        f"{'/'.join(str(part) for part in error.path) or '<root>'}: {error.message}" for error in errors
-    ]
 
 
 def read_json(path: Path, name: str) -> Any:
@@ -42,12 +33,6 @@ def require_schema(schema: Mapping[str, Any], value: Any, code: str, message: st
     issues = schema_issues(schema, value)
     if issues:
         raise ValidationError(code, message, {"issues": issues})
-
-
-def digest(value: Any) -> str:
-    """Stable SHA-256 of a JSON value, independent of key order."""
-    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def merged(defaults: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
