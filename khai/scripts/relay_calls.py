@@ -5,6 +5,7 @@
 """Show or export the model calls a NeMo Relay gateway recorded in an ATOF events file.
 
   relay_calls.py EVENTS                       one line per call
+  relay_calls.py EVENTS --sessions            one line per session
   relay_calls.py EVENTS --turns               one line per KHAI chat turn
   relay_calls.py EVENTS --session ID          every call of a KHAI session, request and response
   relay_calls.py EVENTS --turn ID             every call of a KHAI chat turn
@@ -231,7 +232,34 @@ def table(calls: list[dict], path: Path) -> str:
         )
     lines.append(f"\n{len(calls)} calls in {path}  (i: = no KHAI headers, Relay's own session)")
     if len(calls) > BUSY:
-        lines.append("Long list: --turns shows one line per turn, --tail N keeps the last N turns.")
+        lines.append("Long list: --sessions or --turns shows one line each, --tail N keeps the last N turns.")
+    return "\n".join(lines)
+
+
+def spent(calls: list[dict]) -> str:
+    """The calls' input and output tokens, summed."""
+    used = (sum(c["usage"].get("prompt_tokens") or 0 for c in calls),
+            sum(c["usage"].get("completion_tokens") or 0 for c in calls))
+    return f"{used[0]} -> {used[1]}"
+
+
+def sessions_table(calls: list[dict], path: Path) -> str:
+    """One line per session, in the order each started: when, how many turns and calls, which agents."""
+    groups: dict = {}
+    for call in calls:
+        groups.setdefault(call["session"], []).append(call)
+    lines = [f"{'started':19}  {'last':8}  {'session':10}  {'turns':>5}  {'calls':>5}  {'agents':16}  "
+             f"{'tokens in->out':16}  first message"]
+    for session, group in groups.items():
+        agents = ",".join(dict.fromkeys(c["agent"] for c in group))
+        turns = len(dict.fromkeys(turn_key(c) for c in group))
+        lines.append(
+            f"{group[0]['time']:19}  {group[-1]['time'][11:]:8}  {short(session):10}  {turns:>5}  "
+            f"{len(group):>5}  {agents[:16]:16}  {spent(group):16}  {group[0]['asked'][:40]}"
+        )
+    count = f"{len(groups)} session" + ("" if len(groups) == 1 else "s")
+    lines.append(f"\n{count}, {len(calls)} calls in {path}  (i: = no KHAI headers, Relay's own session)")
+    lines.append("Pick one with --session ID (the 8 characters shown are enough).")
     return "\n".join(lines)
 
 
@@ -244,11 +272,9 @@ def turns_table(calls: list[dict], path: Path) -> str:
     for group in groups.values():
         first = group[0]
         agents = ",".join(dict.fromkeys(c["agent"] for c in group))
-        spent = (sum(c["usage"].get("prompt_tokens") or 0 for c in group),
-                 sum(c["usage"].get("completion_tokens") or 0 for c in group))
         lines.append(
             f"{first['time']:19}  {first['turn'][:8]:8}  {short(first['session']):10}  {len(group):>5}  "
-            f"{agents[:16]:16}  {f'{spent[0]} -> {spent[1]}':16}  {first['asked'][:50]}"
+            f"{agents[:16]:16}  {spent(group):16}  {first['asked'][:50]}"
         )
     lines.append(f"\n{len(groups)} turns, {len(calls)} calls in {path}")
     return "\n".join(lines)
@@ -385,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from", dest="since", metavar="TIME",
                         help='calls from TIME, local ("HH:MM" or "YYYY-MM-DD HH:MM")')
     parser.add_argument("--to", dest="until", metavar="TIME", help="calls up to TIME, same forms")
+    parser.add_argument("--sessions", action="store_true", help="one line per session")
     parser.add_argument("--turns", action="store_true", help="one line per turn")
     parser.add_argument("--table", action="store_true", help="one line per chosen call")
     parser.add_argument("--raw", action="store_true", help="the request and response JSON as recorded")
@@ -417,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
             folder = Path(args.export).expanduser() if args.export else Path(f"relay-export-{name}-{stamp}")
             readme = export(chosen, folder, label, args.events, handle, args.all_messages)
             print(f"Exported {len(chosen)} call(s) to {folder}\n  {readme}\n  {folder / 'calls'}")
+            return 0
+        if args.sessions:
+            print(sessions_table(chosen, args.events))
             return 0
         if args.turns:
             print(turns_table(chosen, args.events))

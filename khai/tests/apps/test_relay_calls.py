@@ -107,6 +107,15 @@ def test_list_turns_and_filters(relay_calls, events, capsys):
     assert "i:99887766" in capsys.readouterr().out
 
 
+def test_sessions(relay_calls, events, capsys):
+    relay_calls.main([str(events), "--sessions"])
+    sessions = capsys.readouterr().out.splitlines()
+
+    assert sessions[1].split()[3:] == ["sess-123", "3", "3", "intake", "36", "->", "9", "Hello", "[image]"]
+    assert sessions[2].split()[3:] == ["i:99887766", "1", "1", "-", "12", "->", "3", "Reply", "with", "OK."]
+    assert sessions[4].startswith("2 sessions, 4 calls in")
+
+
 def test_time_window(relay_calls, events):
     calls = relay_calls.index_calls(events)
     times = [c["time"] for c in calls]
