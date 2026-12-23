@@ -92,6 +92,7 @@ class ArtifactSchema(Name):
     TRT_ENGINE = "model-trt-engine"  # compile: a serialized TensorRT engine
     ENGINE_METADATA = "model-engine-metadata"  # compile: engine.json (``schema.deploy``)
     TIMING_CACHE = "trt-timing-cache"  # compile: a TensorRT timing cache a later build reuses
+    TRT_PLUGIN_LIBRARY = "trt-plugin-library"  # compile: a TensorRT plugin library (.so) an engine needs
 
 
 # ---- workflows ---------------------------------------------------------------------------------------------

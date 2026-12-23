@@ -5,6 +5,8 @@ defaults.py
 ``methods.compile``).
 """
 
+from typing import Optional
+
 from pydantic import Field, model_validator
 
 from khai.core.cv.schema.common import Document, Positive
@@ -34,8 +36,9 @@ class BatchRange(Document):
 class TensorRT(Document):
     """TensorRT engine build, always strongly typed (the graph's types decide each layer's precision): the
     builder workspace and optimization level, the batch range of the dynamic batch axis (the only dynamic
-    axis an engine takes), where else the engine may run, whether a timing cache is kept, and whether a
-    deployment precision other than the export's fails the build.
+    axis an engine takes), where else the engine may run, whether a timing cache is kept, whether a
+    deployment precision other than the export's fails the build, and how many auxiliary streams the
+    engine may run layers on (0: every layer on the main stream; unset: TensorRT decides).
     """
 
     workspace_mb: Positive  # builder workspace
@@ -44,6 +47,7 @@ class TensorRT(Document):
     hardware_compatibility: HardwareCompatibility
     timing_cache: bool  # keep the build's timing cache (and reuse the request's)
     strict_precision: bool  # true: Deployment.precision unlike the export's precision fails the build
+    max_aux_streams: Optional[int] = Field(default=None, ge=0)  # auxiliary streams; None: TensorRT's choice
 
 
 PARAMS = {Method.TENSORRT: TensorRT}

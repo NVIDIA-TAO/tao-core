@@ -7,9 +7,9 @@ deployment check reports (``Measurement``, ``MeasureTarget``).
 A TensorRT engine runs only where it was built: the same GPU architecture (compute capability) and TensorRT
 version, unless it was built hardware compatible. ``engine.json`` records both, the export it was built from
 (by digest: ``export.json``, the graph's ONNX file and the checkpoint behind the export), how it was built
-(always strongly typed: the precision is the graph's, decided when it was exported) and its typed inputs and
-outputs with the optimization profile of each dynamic input. ``parse_engine_metadata`` rejects any other
-schema.
+(always strongly typed: the precision is the graph's, decided when it was exported), the TensorRT plugin
+libraries it needs loaded and the plugins each registers, and its typed inputs and outputs with the
+optimization profile of each dynamic input. ``parse_engine_metadata`` rejects any other schema.
 """
 
 from typing import Annotated, Any, Literal, Optional, Union
@@ -139,29 +139,51 @@ class EngineSource(Document):
 
 class BuildSettings(Document):
     """How the engine was built: strongly typed (the graph's types decide every layer's precision), the
-    builder optimization level, the hardware compatibility and the builder workspace.
+    builder optimization level, the hardware compatibility, the builder workspace and, when the build set
+    it, the auxiliary streams the engine may use (0: every layer on the main stream).
     """
 
     strongly_typed: Literal[True]
     optimization_level: int = Field(ge=0, le=5)
     hardware_compatibility: HardwareCompatibility
     workspace_mb: Positive
+    max_aux_streams: Optional[int] = Field(default=None, ge=0)  # None: TensorRT's choice
 
 
 class LayerCounts(Document):
     """The engine's layers in total and by the precision of their output (e.g. ``int8``, ``fp16``,
-    ``fp32``, ``int64``, ``other``).
+    ``fp32``, ``int64``, ``other``), and its plugin layers by plugin type.
     """
 
     total: Count
     by_precision: dict[Text, Count] = {}
+    plugins: dict[Text, Count] = {}  # plugin type -> its layers
 
     @model_validator(mode="after")
     def _sums(self) -> "LayerCounts":
-        """The counts by precision add up to the total."""
+        """The counts by precision add up to the total, and the plugin layers are some of them."""
         if self.by_precision and sum(self.by_precision.values()) != self.total:
             raise ValueError("the layers by precision add up to the total")
+        if sum(self.plugins.values()) > self.total:
+            raise ValueError("the plugin layers are some of the engine's layers")
         return self
+
+
+class PluginName(Document):
+    """A plugin a library registers with TensorRT: its type name, version and namespace (empty: the
+    default namespace)."""
+
+    name: Text
+    version: Text
+    namespace: str = ""
+
+
+class PluginLibrary(Document):
+    """A TensorRT plugin library the engine needs loaded (``.so``, by digest) and the plugins it
+    registered."""
+
+    sha256: Sha256
+    plugins: list[PluginName] = Field(min_length=1)
 
 
 class TimingCacheUse(Document):
@@ -186,6 +208,7 @@ class EngineMetadata(Document):
     io: list[EngineTensor] = Field(min_length=2)
     layers: LayerCounts
     timing_cache: Optional[TimingCacheUse] = None
+    plugins: list[PluginLibrary] = []  # loaded in this order before the engine
     build_seconds: NonNegativeFloat
     producer: Producer
 
@@ -202,6 +225,14 @@ class EngineMetadata(Document):
         jetson = self.hardware.platform == GpuPlatform.JETSON.value
         if jetson and self.build.hardware_compatibility != HardwareCompatibility.NONE.value:
             raise ValueError("a Jetson engine is built for its own GPU only (hardware_compatibility none)")
+        libraries = [library.sha256 for library in self.plugins]
+        if len(libraries) != len(set(libraries)):
+            raise ValueError("a plugin library is listed once")
+        plugins = [
+            (item.name, item.version, item.namespace) for library in self.plugins for item in library.plugins
+        ]
+        if len(plugins) != len(set(plugins)):
+            raise ValueError("a plugin (name, version, namespace) is registered by one library only")
         return self
 
 

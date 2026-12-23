@@ -347,3 +347,77 @@ def test_a_deployment_is_measured_on_its_engine_unless_local_gpu_is_chosen():
         "name": "local_gpu",
         "params": {"warmup_runs": 10, "timed_runs": 100},
     }
+
+
+PLUGIN_LIBRARY = _ref("trt-plugin-library", "2")
+FFS_PLUGINS = {"sha256": "2" * 64, "plugins": [{"name": "FFSSpatialMeanMax", "version": "1"}]}
+
+
+def test_an_engine_json_records_its_aux_streams_plugin_libraries_and_plugin_layers():
+    document = _with(ENGINE, ("build", "max_aux_streams"), 0)
+    document = _with(document, ("layers", "plugins"), {"FFSSpatialMeanMax": 1})
+    document = {**document, "plugins": [FFS_PLUGINS]}
+    parsed = parse_engine_metadata(document)
+    assert parsed.build.max_aux_streams == 0
+    assert parsed.plugins[0].plugins[0].namespace == ""
+    assert parsed.layers.plugins == {"FFSSpatialMeanMax": 1}
+    validate_json(document, EngineMetadata.model_json_schema(by_alias=True))
+    # an engine.json written before these fields reads the same
+    assert parse_engine_metadata(ENGINE).plugins == [] and parse_engine_metadata(ENGINE).build.max_aux_streams is None
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        (lambda doc: _with(doc, ("build", "max_aux_streams"), -1), "max_aux_streams"),
+        (lambda doc: _with(doc, ("layers", "plugins"), {"FFSSpatialMeanMax": 425}), "some of the engine's layers"),
+        (lambda doc: {**doc, "plugins": [FFS_PLUGINS, FFS_PLUGINS]}, "listed once"),
+        (
+            lambda doc: {**doc, "plugins": [FFS_PLUGINS, {**FFS_PLUGINS, "sha256": "3" * 64}]},
+            "registered by one library only",
+        ),
+        (lambda doc: {**doc, "plugins": [{"sha256": "2" * 64, "plugins": []}]}, "plugins"),
+    ],
+)
+def test_engine_json_rejects_inconsistent_plugin_records(change, match):
+    with pytest.raises(ValueError, match=match):
+        parse_engine_metadata(change(ENGINE))
+
+
+def test_a_plugin_of_another_namespace_or_version_is_another_plugin():
+    other_version = {"sha256": "3" * 64, "plugins": [{"name": "FFSSpatialMeanMax", "version": "2"}]}
+    other_namespace = {
+        "sha256": "4" * 64,
+        "plugins": [{"name": "FFSSpatialMeanMax", "version": "1", "namespace": "ffs"}],
+    }
+    parse_engine_metadata({**ENGINE, "plugins": [FFS_PLUGINS, other_version, other_namespace]})
+
+
+def test_the_compiler_loads_the_plugin_libraries_it_is_given_and_its_result_names_them():
+    request = {
+        "schema_version": 1,
+        "model": "ffs",
+        "exported": EXPORTED,
+        "deployment": DEPLOYMENT,
+        "plugins": [PLUGIN_LIBRARY, _ref("trt-plugin-library", "3")],
+    }
+    CompileRequest.check(request)
+    request_schema, result_schema = kind_schemas("compiler")
+    validate_json(request, request_schema)
+    compiled = {**COMPILED, "plugins": [PLUGIN_LIBRARY]}
+    Compiled.check(compiled)
+    validate_json(compiled, result_schema)
+    for document, model in ((request, CompileRequest), (compiled, Compiled)):
+        with pytest.raises(ValueError, match="given once"):
+            model.check({**document, "plugins": [PLUGIN_LIBRARY, PLUGIN_LIBRARY]})
+        with pytest.raises(ValueError, match="trt-plugin-library object, not model-onnx"):
+            model.check({**document, "plugins": [_ref("model-onnx", "2")]})
+
+
+def test_tensorrt_params_take_the_aux_streams_or_leave_them_to_tensorrt():
+    model = params_model(Module.COMPILE, "tensorrt")
+    params = load()["methods"]["compile"]["tensorrt"]
+    assert model.parse(params).max_aux_streams is None
+    assert model.parse({**params, "max_aux_streams": 0}).max_aux_streams == 0
+    with pytest.raises(ValueError, match="max_aux_streams"):
+        model.check({**params, "max_aux_streams": -1})
