@@ -31,7 +31,7 @@ def test_model_port_supports_controlled_provider(model, user_message):
     result = asyncio.run(provider.generate(request))
     assert result.text == "Complete"
     assert result.effective_model is None
-    assert result.usage.total_tokens is None
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (None, None)
 
 
 def test_provider_cancellation_is_not_a_completed_turn(model, user_message):

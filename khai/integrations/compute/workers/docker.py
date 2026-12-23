@@ -284,8 +284,8 @@ class DockerRuntime:
 
     def _connect(self, endpoint: str, timeout_seconds: int) -> None:
         try:
-            import docker
-            from requests.exceptions import RequestException
+            import docker  # optional: compute
+            from requests.exceptions import RequestException  # optional: compute
         except ImportError:
             raise CapabilityError(
                 "docker_dependency_missing", "Install the Docker provider extra on the execution target"
@@ -634,7 +634,7 @@ def _pull_access_error(error: Exception, image: str, registry: str) -> KhaiError
     if status == 404 or any(phrase in wording for phrase in _NOT_IN_REGISTRY):
         return CapabilityError(
             "image_not_in_registry",
-            f"{registry} has no image {image}: check the image reference in data_gear.execution.images",
+            f"{registry} has no image {image}: check the image reference in gears.data.execution.images",
             details,
         )
     return ProviderError(

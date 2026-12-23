@@ -10,10 +10,10 @@ import yaml
 from jsonschema import Draft202012Validator
 
 import khai.core.cv
-from khai.core.cv.catalog import reader
-from khai.core.cv.config.models.siglip2_pas.default_config import ExperimentConfig as PasExperimentConfig
-from khai.core.cv.defaults import default_method, load, method_params
+from khai.core.cv.defaults import load
+from khai.core.cv.kinds import TASK_CONTRACT
 from khai.core.cv.request import normalize
+from khai.core.cv.resolved import default_method, method_choice, methods_table
 from khai.core.cv.schema import (
     KINDS,
     SCHEMAS,
@@ -29,20 +29,20 @@ from khai.core.cv.schema import (
     kind_schemas,
     run_digest,
 )
-from khai.core.cv.schema.components import TrainRequest, TrialProposal, TrialProposalRequest
-from khai.core.cv.schema.methods import PARAMS
-from khai.core.cv.schema.request import Requirements
-from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import ComponentKind, Gear, TaskCategory
+from khai.core.cv.schema.metrics import MetricDefinition, definition_digest
+from khai.core.cv.schema.tasks import Metric, TaskContractRef, TaskProfile
+from khai.core.cv.vocab import ComponentKind
+from khai.core.cv.workflows.declarations import declarations
 from khai.core.cv.workflows.definitions import (
     check_workflow,
     predefined_workflows,
     settings_schema,
-    workflow_gear,
     workflow_names,
 )
 from khai.core.cv.workflows.steps import step_gives, step_needs, step_roles, steps
 
+# the gears of the describe fixtures the suite installs: text, as their documents declare them
+DATA_GEAR, MODEL_GEAR, HPO_GEAR = "data_gear", "model_gear", "hpo_gear"
 LOOP = {
     "id": "mine_only",
     "version": 1,
@@ -64,36 +64,20 @@ REQUEST = {
 }
 
 
-def test_every_task_profile_is_valid_and_filed_by_category(catalog_tasks):
-    assert catalog_tasks
-    assert len({profile.id for profile in catalog_tasks.values()}) == len(catalog_tasks)
-    for name, profile in catalog_tasks.items():
-        assert profile.category == Path(name).parent.name
-        assert profile.category in TaskCategory.values()
-        Draft202012Validator.check_schema(profile.annotation.row_schema)
-        Draft202012Validator.check_schema(profile.options_schema)
-        assert len({metric.id for metric in profile.metrics}) == len(profile.metrics)
-        assert all("." in kind for kind in profile.gap_analysis.failure_kinds)
-
-
-def test_the_retrieval_task_declares_the_attribute_gap_analysis_failures(catalog_tasks):
-    # The DEFT loop routes the task's failure kinds to mining; Astra reports attribute violations and
-    # deterministic_v2 attribute confusions.
-    kinds = catalog_tasks["embedding/retrieval.yaml"].gap_analysis.failure_kinds
-    expected = {"retrieval.miss_at_1", "retrieval.low_ap", "attribute.violation", "attribute.confusion"}
-    assert set(kinds) == expected
-
-
-def test_steps_name_known_kinds_and_valid_option_schemas():
+def test_steps_have_a_kind_text_and_valid_option_schemas():
+    """A step type's ``kind`` is its gear's own text: nothing branches on it, and its
+    components carry their own schemas."""
     for name, step in steps().items():
-        assert step.kind in {kind.value for kind in KINDS}
+        assert isinstance(step.kind, str) and step.kind
         Draft202012Validator.check_schema(step.describe(name)["options"] or {})
 
 
-def test_predefined_workflows_are_the_gear_workflows_at_version_1():
+def test_predefined_workflows_report_their_declared_versions():
     workflows = predefined_workflows()
     assert sorted(workflows) == ["compress", "deft", "deft_mining", "evaluate", "hpo", "quantize", "train"]
-    assert {workflow["version"] for workflow in workflows.values()} == {1}
+    assert {name: workflow["version"] for name, workflow in workflows.items()} == {
+        name: 2 if name in {"deft", "deft_mining"} else 1 for name in workflows
+    }
     assert all("stages" not in workflow for workflow in workflows.values())
     assert workflow_names()["evaluation"] == "evaluate"
     schema = settings_schema(workflows["compress"])
@@ -101,15 +85,13 @@ def test_predefined_workflows_are_the_gear_workflows_at_version_1():
     assert schema["properties"]["deployment"]["properties"]["runtime"]["enum"] == ["trt", "ort"]
 
 
-def test_mining_is_a_requests_method_and_knn_names_no_embedding_space():
-    assert "selection_policy" not in settings_schema(predefined_workflows()["deft_mining"])["properties"]
-    chosen = {"mining": {"name": "knn_embedding", "params": {"top_k": 5}}}
-    request = Requirements.check({"methods": chosen}, "request")
-    assert request["methods"]["mining"]["params"] == {"top_k": 5}
-    knn = method_params("mining", "knn_embedding", {"max_samples": 500})
-    assert (knn["max_samples"], knn["top_k"], "embedding_space" in knn) == (500, 25, False)
-    with pytest.raises(ValueError):  # the model mines in its own space
-        method_params("mining", "knn_embedding", {"embedding_space": "s"})
+def test_mining_workflow_keeps_only_artifact_context_not_method_parameters():
+    schema = settings_schema(predefined_workflows()["deft_mining"])
+    assert "selection_policy" not in schema["properties"]
+    validator = Draft202012Validator(schema["properties"]["embedding_space"])
+    assert validator.is_valid("siglip2.image.v1")
+    assert not validator.is_valid(None)
+    assert not validator.is_valid("")
 
 
 def test_deft_mining_is_deft_with_mining_as_the_only_fix():
@@ -121,8 +103,6 @@ def test_deft_mining_is_deft_with_mining_as_the_only_fix():
     shape = ("baseline", "rounds", "stops")
     assert [mining[key] for key in shape] == [deft[key] for key in shape]
     assert set(deft["settings"]) <= set(mining["settings"])
-    # the default data-gear workflow until generation is built
-    assert load()["planner"]["workflows"]["data_gear"] == "deft_mining"
 
 
 def test_deft_is_the_data_gear_loop_ending_with_the_checker():
@@ -142,7 +122,7 @@ def test_deft_is_the_data_gear_loop_ending_with_the_checker():
         "check",
     ]
     assert deft["baseline"][-1]["step"] == "check"
-    assert workflow_gear(deft) == Gear.DATA_GEAR
+    assert "deft" in declarations().gears[DATA_GEAR].workflows
 
 
 def test_compress_is_one_model_gear_loop():
@@ -152,33 +132,43 @@ def test_compress_is_one_model_gear_loop():
     assert [step["step"] for step in compress["final"]][-1] == "student_eval"
 
 
-def test_a_steps_gear_is_the_file_it_is_declared_in():
-    assert {steps()[name].gear for name in ("evaluate", "predict", "train", "keep_best")} == {None}
-    assert {steps()[name].gear for name in ("mine", "check", "auto_label")} == {Gear.DATA_GEAR}
-    assert {steps()[name].gear for name in ("distill", "compile", "fit")} == {Gear.MODEL_GEAR}
+def test_a_steps_gear_is_its_declaration():
+    # the model's base operations are part of no gear (``gear: null`` in the model image's
+    # declaration); every other step type is filed under its gear
+    gearless = ("evaluate", "predict", "infer", "export", "train", "keep_best")
+    assert {steps()[name].gear for name in gearless} == {None}
+    assert {steps()[name].gear for name in ("mine", "check", "auto_label")} == {DATA_GEAR}
+    assert {steps()[name].gear for name in ("distill", "fit")} == {MODEL_GEAR}
+    # the deploy image is the model gear's second image: its steps are filed ``model_gear``
+    assert {steps()[name].gear for name in ("compile", "check_deployment")} == {MODEL_GEAR}
 
 
-def test_a_workflow_uses_the_steps_of_one_gear_plus_the_common_ones():
-    assert workflow_gear(LOOP) is None
+def test_a_workflow_may_use_the_steps_of_several_gears():
+    """The catalog no longer limits a workflow to one gear's steps: which images offer them is the
+    host's ``Offers.missing`` question (a workflow with a missing step is not listed)."""
+    assert check_workflow(LOOP) is LOOP
     mined = {**LOOP, "round": [{"step": "train", "data": "training"}, {"step": "check_pool"}]}
-    assert workflow_gear(mined) == Gear.DATA_GEAR
-    for extra in ("search_student", "compile", "keep_pareto"):
-        with pytest.raises(ValueError, match="mix"):
-            check_workflow({**LOOP, "round": [{"step": "check_pool"}, {"step": extra}]})
+    assert check_workflow(mined) is mined
+    mixed = {**LOOP, "round": [{"step": "check_pool"}, {"step": "propose_trial"}]}
+    assert check_workflow(mixed) is mixed
 
 
-def test_a_predefined_workflows_gear_is_its_folder():
-    assert workflow_gear(predefined_workflows()["deft"]) == Gear.DATA_GEAR
-    assert workflow_gear(predefined_workflows()["compress"]) == Gear.MODEL_GEAR
-    assert workflow_gear(predefined_workflows()["hpo"]) == Gear.HPO_GEAR
-    assert {workflow_gear(predefined_workflows()[name]) for name in ("train", "evaluate")} == {None}
+def test_a_predefined_workflows_gear_is_its_declaration():
+    gears = {
+        workflow: name for name, entry in declarations().gears.items() for workflow in entry.workflows
+    }
+    assert gears["deft"] == DATA_GEAR
+    assert gears["compress"] == MODEL_GEAR
+    assert gears["hpo"] == HPO_GEAR
+    assert {gears[name] for name in ("train", "evaluate")} == {MODEL_GEAR}
 
 
-def test_defaults_name_a_workflow_of_each_gear():
-    with pytest.raises(ValueError, match="model_gear"):
-        load({"planner": {"workflows": {"model_gear": "deft"}}})
-    with pytest.raises(ValueError, match="data_gear"):
-        load({"planner": {"workflows": {"data_gear": "train"}}})
+def test_the_defaults_name_no_workflow_per_gear():
+    """A stage's workflow is its own, else its gear's ``gear.yaml`` ``workflow``: the defaults have
+    no branch-to-workflow table."""
+    assert "workflows" not in load()["planner"]
+    with pytest.raises(ValueError):
+        load({"planner": {"workflows": {"model_gear": "compress"}}})
 
 
 def test_a_config_is_checked_against_the_catalog():
@@ -255,9 +245,11 @@ def test_optional_and_named_slots_resolve_against_the_options():
     assert "selection" not in step_needs({"step": "train", "data": "training"})
     assert step_gives({"step": "evaluate"}) == ["evaluation"]
     assert "training" in step_roles({"step": "train", "data": "training"})
-    # A deployment check times its checkpoint on samples of a role (the proxy set unless the workflow says).
-    assert step_roles({"step": "check_deployment"}) == {"proxy"}
-    assert step_roles({"step": "check_deployment", "role": "benchmark"}) == {"benchmark"}
+    # Compiled-engine latency requires the compile result, not dataset samples.
+    assert step_roles({"step": "check_deployment"}) == set()
+    assert step_needs({"step": "check_deployment"}) == ["engine"]
+    assert step_roles({"step": "checkpoint_measure"}) == {"proxy"}
+    assert step_needs({"step": "checkpoint_measure"}) == ["checkpoint"]
 
 
 def test_every_published_schema_exports_as_valid_json_schema(tmp_path):
@@ -283,7 +275,13 @@ def test_run_digest_covers_only_the_identifying_fields():
         "binding": "segformer",
     }
     assert run_digest(spec) == run_digest(
-        {**spec, "plan_id": "p1", "revision": 2, "budget": {}, "skipped_datasets": {"benchmark": "s3://r/benchmark"}}
+        {
+            **spec,
+            "plan_id": "p1",
+            "revision": 2,
+            "budget": {},
+            "skipped_datasets": {"benchmark": "s3://r/benchmark"},
+        }
     )
     assert run_digest(spec) != run_digest({**spec, "settings": {"iterations": 3}})
 
@@ -325,11 +323,21 @@ def test_plan_revisions_are_the_base_then_decision_and_changes():
             PlanRevision.check(bad)
 
 
-def test_every_component_kind_has_a_request_and_result():
-    assert set(KINDS) == set(ComponentKind)
-    request, result = kind_schemas("analyzer")
+def test_every_kind_tao_khai_registers_has_a_request_and_result():
+    # a ``decision`` is a gear's: its request and result are the schemas its image describes;
+    # the bound model's ``score`` (``enhancer``) carries its own contract
+    assert set(KINDS) == {ComponentKind.CHECKPOINT_SELECTOR, ComponentKind.KPI_CHECKER}
+    request, result = kind_schemas("checkpoint-selector")
     Draft202012Validator.check_schema(request)
-    assert "failures" in result["properties"]
+    assert "accepted" in result["properties"]
+
+
+def test_a_gears_kind_has_no_contract_in_tao_khai():
+    """A gear's component carries its own schemas (``components.yaml``): its kind is the gear's
+    text, and asking tao-khai for its contract is refused naming the kind."""
+    for kind in ("toy-counter", "enhancer", "decision"):
+        with pytest.raises(ValueError, match=f"No contract for component kind '{kind}'"):
+            kind_schemas(kind)
 
 
 def test_normalize_canonicalizes_roles_settings_and_kpi():
@@ -425,32 +433,25 @@ def test_request_blocks_roles_and_limits_are_enforced():
             normalize(request)
 
 
-def test_defaults_name_a_workflow_per_gear_and_split_budgets_per_gear():
+def test_defaults_hold_no_value_a_gear_declares_itself():
+    """A gear's own defaults are its ``gear.yaml``'s: the document holds no budget split and
+    ships no override of a gear's default.
+    """
     defaults = load()
-    assert defaults["planner"]["workflows"] == {
-        "data_gear": "deft_mining",
-        "model_gear": "compress",
-        "hpo_gear": "hpo",
-    }
-    assert set(defaults["planner"]["deployment"]["budget_splits"]) == {
-        "data_gear",
-        "model_gear",
-        "hpo_gear",
-    }
+    assert "deployment" not in defaults["planner"]
+    assert defaults["gears"] == {}
+    assert "student_id_chars" not in defaults["limits"]
+    assert "embedding_roles" not in defaults["planner"]["datasets"]
     assert "workflow_stages" not in defaults["limits"]
     defaults["planner"]["selection"]["k"] = 99
     assert load()["planner"]["selection"]["k"] == 3
 
 
-def test_overrides_merge_by_key_and_replace_a_split_whole():
+def test_overrides_merge_by_key_and_replace_a_list_whole():
     tuned = load({"planner": {"selection": {"k": 5}}, "runner": {"operations": {"timeout_s": 3600}}})
     assert (tuned["planner"]["selection"]["k"], tuned["limits"]["candidates"]) == (5, 10)
-    split = {"search": 0.25, "distill": 0.75}
-    tuned = load({"planner": {"deployment": {"budget_splits": {"model_gear": split}}}})
-    assert tuned["planner"]["deployment"]["budget_splits"]["model_gear"] == split
-    assert tuned["planner"]["deployment"]["budget_splits"]["data_gear"] == {"teacher": 0.9, "reserve": 0.1}
-    rounded = {"teacher": 0.7, "search": 0.2, "reserve": 0.1}
-    load({"planner": {"deployment": {"budget_splits": {"data_gear": rounded}}}})
+    tuned = load({"planner": {"datasets": {"image_extensions": [".png"]}}})
+    assert tuned["planner"]["datasets"]["image_extensions"] == [".png"]
     assert load({"planner": {"selection": {"k": 10}}})["planner"]["selection"]["k"] == 10
 
 
@@ -458,9 +459,10 @@ def test_overrides_merge_by_key_and_replace_a_split_whole():
     "bad",
     [
         {"planner": {"selection": {"orientation": "speed"}}},
-        {"planner": {"deployment": {"budget_splits": {"data_gear": {"teacher": 0.5, "search": 0.499}}}}},
-        {"planner": {"deployment": {"budget_splits": {"stop": {"reserve": 1.0}}}}},
-        {"planner": {"deployment": {"budget_splits": {"deploy": {"reserve": 1.0}}}}},
+        {"planner": {"deployment": {"budget_splits": {"toy_gear": {"toy_work": 0.9, "reserve": 0.1}}}}},
+        {"planner": {"deployment": {}}},
+        {"gears": {"toy_gear": 3}},
+        {"gears": ["toy_gear"]},
         {"planner": {"workflows": {"model_gear": "deploy"}}},
         {"planner": {"selection": {"k": 11}}},
         {"limits": {"workflow_stages": 4}},
@@ -472,18 +474,46 @@ def test_invalid_overrides_are_rejected(bad):
         load(bad)
 
 
+METHODS_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "methods"
+
+
+def _method_contracts() -> dict:
+    """Every method's described contract (``{"<module>.<method>": {"schema", "defaults"}}``): the
+    fixtures the gear repos verify their declarations against."""
+    return {path.stem: json.loads(path.read_text()) for path in METHODS_FIXTURES.glob("*.json")}
+
+
 def test_every_method_has_defaults_and_request_params_are_validated():
-    for module, methods in PARAMS.items():
-        assert default_method(module) in methods
-        for name in methods:
-            method_params(module, name)
-    assert method_params("distill", "logit_kd", {"kd_weight": 0})["kd_weight"] == 0
+    contracts = _method_contracts()
+    by_module: dict[str, set[str]] = {}
+    for key in contracts:
+        module, name = key.split(".")
+        by_module.setdefault(module, set()).add(name)
+    for module, names in by_module.items():
+        # the module's resolved default (the table's, else a ``module_default`` mark) is described
+        assert (
+            (methods_table(load()).get(module) or {}).get("default")
+            or default_method(module, {}, contracts)[0]
+        ) in names
+        for name in names:
+            method_choice(load(), module, {"method": {"name": name}}, methods=contracts)
+    choice = method_choice(
+        load(), "distill", {"method": {"name": "logit_kd", "params": {"kd_weight": 0}}},
+        methods=contracts,
+    )
+    assert choice["params"]["kd_weight"] == 0
     for module, name, params in (
         ("distill", "logit_kd", {"kd_weight": 2}),
         ("distill", "no_such_method", None),
     ):
         with pytest.raises(ValueError):
-            method_params(module, name, params)
+            method_choice(
+                load(), module, {"method": {"name": name, "params": params or {}}}, methods=contracts
+            )
+    for shapeless in ({"default": ""}, {"default": "m", "m": 3}):
+        with pytest.raises(ValueError, match="methods.toy_scale"):
+            load({"methods": {"toy_scale": shapeless}})
+    assert load({"methods": {"toy_scale": {"default": "m"}}})["methods"]["toy_scale"] == {"default": "m"}
     assert MethodSpec.check({"name": "knn_embedding"}) == {"name": "knn_embedding"}
     MethodInfo.check(
         {"module": "mining", "name": "knn_embedding", "params_schema": {}, "requires": ["embed_one"]}
@@ -507,7 +537,7 @@ def test_coco_area_ranges_grow_and_only_the_last_is_unbounded():
 # ---- HPO gear -----------------------------------------------------------------------------------------
 def test_hpo_is_the_hpo_gear_workflow():
     hpo = predefined_workflows()["hpo"]
-    assert workflow_gear(hpo) == Gear.HPO_GEAR
+    assert "hpo" in declarations().gears[HPO_GEAR].workflows
     assert [step["step"] for step in hpo["round"]] == [
         "propose_trial",
         "train",
@@ -552,32 +582,6 @@ def test_round_failures_max_is_an_integer_or_a_declared_integer_setting():
             )
 
 
-def test_the_trial_proposer_contract():
-    assert KINDS[ComponentKind.TRIAL_PROPOSER] == (TrialProposalRequest, TrialProposal)
-    request = {
-        "schema_version": 1,
-        "model": "siglip2",
-        "space": {"params": {"train.lr": {"low": 1e-6, "high": 1e-3, "type": "number"}}},
-        "method": "random",
-        "seed": 0,
-        "trial": 1,
-        "trials": 8,
-        "default_first": True,
-        "base_config": {},
-        "grid_points": 3,
-        "sample_attempts": 20,
-        "history": [{"hyperparameters": {"train.lr": 1e-4}, "evaluation": {"metrics": {}}}],
-    }
-    TrialProposalRequest.check(request)
-    TrialProposal.check(
-        {"schema_version": 1, "trial": 1, "hyperparameters": {}, "default": True, "attempts": 1}
-    )
-    Draft202012Validator.check_schema(json_schema(TrialProposalRequest))
-    Draft202012Validator.check_schema(json_schema(TrialProposal))
-    with pytest.raises(ValueError):
-        TrialProposalRequest.check({**request, "method": "anneal"})
-
-
 def test_a_train_request_and_run_result_may_carry_tuned_values():
     train = {
         "schema_version": 1,
@@ -586,7 +590,7 @@ def test_a_train_request_and_run_result_may_carry_tuned_values():
         "training": {"uri": "/t", "sha256": "c" * 64, "schema": "dataset"},
         "hyperparameters": {"train.lr": 0.001},
     }
-    TrainRequest.check(train)
+    Draft202012Validator(declarations().components()["model.train"]["request"]).validate(train)
     result = {
         "schema_version": 1,
         "run_id": "run_1",
@@ -610,7 +614,47 @@ def test_a_run_models_config_carries_tuned_values_into_a_revision():
     Agreement.check(agreement)
 
 
-def test_siglip2_pas_names_astra_as_its_gap_analysis_and_saves_the_ranking_it_reads():
-    entries = {entry["id"]: entry for entry in reader.model_metadata().values()}
-    assert entries["siglip2-pas"]["methods"] == {"gap_analysis": "astra_attribute"}
-    assert PasExperimentConfig().task_options == {"trace_depth": 5}
+def test_metric_is_the_metric_definition_alias():
+    """``schema.tasks.Metric`` is the core ``MetricDefinition`` the task profile's ``metrics`` hold."""
+    assert Metric is MetricDefinition
+    assert TaskProfile.model_fields["metrics"].annotation == list[MetricDefinition]
+
+
+def test_a_metric_definitions_concern_defaults_to_task_and_normalizes_null():
+    """``concern`` is ``"task"`` when the document leaves it out or stores v1's ``null``."""
+    fields = {"id": "m", "description": "d", "direction": "maximize",
+              "unit": "fraction", "aggregation": "mean"}
+    assert MetricDefinition.parse(fields).concern == "task"
+    assert MetricDefinition.parse({**fields, "concern": None}).concern == "task"
+    assert MetricDefinition.parse({**fields, "concern": "data_quality"}).concern == "data_quality"
+
+
+def test_a_task_concern_serializes_without_a_concern_key():
+    """The default concern writes no ``concern`` key — absent, not ``null``, means "task" — so a
+    stored document keeps v1's shape; a declared concern keeps its key."""
+    fields = {"id": "m", "description": "d", "direction": "maximize",
+              "unit": "fraction", "aggregation": "mean"}
+    data = MetricDefinition.parse(fields).model_dump(mode="json")
+    assert "concern" not in data
+    declared = MetricDefinition.parse({**fields, "concern": "data_quality"}).model_dump(mode="json")
+    assert declared["concern"] == "data_quality"
+
+
+def test_definition_digest_is_stable_and_field_sensitive():
+    """``definition_digest`` is the sha256 of the definition's canonical dump: identical for an
+    equal copy, different when a field changes."""
+    fields = {"id": "m", "description": "d", "direction": "maximize",
+              "unit": "fraction", "aggregation": "mean"}
+    definition = MetricDefinition.parse(fields)
+    assert definition_digest(definition) == definition_digest(definition.model_copy(deep=True))
+    changed = definition_digest(definition.model_copy(update={"unit": "pixels"}))
+    assert changed != definition_digest(definition)
+
+
+def test_the_task_contract_kind_is_registered():
+    """``khai/task-contract@1`` is an exchange kind in the kinds table: the task profile is the
+    staged document (the model stack produces it, the host stages it, the data gear reads it)."""
+    assert TASK_CONTRACT == "khai/task-contract@1"
+    assert set(TaskContractRef.model_fields) == {"sha256", "path"}
+    # the kind's schema is the task profile's (the exchange document a Job's task_contract stages)
+    assert TaskProfile.model_json_schema()["title"] is not None

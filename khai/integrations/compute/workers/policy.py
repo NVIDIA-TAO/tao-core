@@ -9,6 +9,7 @@ from pathlib import Path
 
 from khai.core.contracts.jobs import BindMount, ContainerSpec
 from khai.core.errors import CapabilityError, ValidationError
+from khai.integrations.compute.workers.docker import docker_options
 
 
 def _valid_path(path: Path) -> bool:
@@ -87,8 +88,6 @@ class LaunchPolicy:
         """
         if not isinstance(container, ContainerSpec):
             raise ValidationError("invalid_container_request", "Expected a ContainerSpec")
-        from khai.integrations.compute.workers.docker import docker_options
-
         container = self.mounted(container)
         docker_options(container)
         if not container.mounts:

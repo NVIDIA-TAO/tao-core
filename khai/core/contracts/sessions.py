@@ -23,7 +23,11 @@ DEFAULT_SESSION_PAGE_SIZE = 50
 
 @dataclass(frozen=True, kw_only=True)
 class ConversationMessage(WireRecord):
-    """Public user/gateway content; no tool transcript or provider replay fields."""
+    """Public user/gateway content; no tool transcript or provider replay fields.
+
+    ``kind`` is ``message`` for dialogue (the default; records written before the field existed
+    read as messages) or ``notice`` for a notice the plan runtime appended without a model call
+    (``SessionLifecycle.append_notice``), which names the ``plan_id`` it is about."""
 
     message_id: str
     request_id: str
@@ -33,11 +37,17 @@ class ConversationMessage(WireRecord):
     attachments: tuple[ArtifactRef, ...] = ()
     source_agent: AgentRef | None = None
     source_invocation: InvocationKey | None = None
+    kind: str = "message"
+    plan_id: str | None = None
 
     def _validate(self) -> None:
         require_non_empty("message_id", self.message_id)
         require_non_empty("request_id", self.request_id)
         require_non_empty("task_id", self.task_id)
+        if self.kind not in ("message", "notice"):
+            raise ValidationError("invalid_transcript", f"Unknown message kind {self.kind!r}")
+        if self.kind == "notice" and self.plan_id is None:
+            raise ValidationError("invalid_transcript", "A notice names the plan it is about")
         if self.role not in (Role.USER, Role.ASSISTANT):
             raise ValidationError(
                 "invalid_transcript", "Only user and gateway messages belong in a transcript"
@@ -193,18 +203,6 @@ class SessionState(WireRecord):
             raise CapabilityError("internal_event_kind", "Internal diagnostics are not user messages")
         if source.completion is not None:
             source.require_completion_outcome(event)
-
-    def require_next_publication(self, event: HarnessEvent | StatusCallback) -> None:
-        """Validate a new append to the session delivery stream, not a replay.
-
-        Providers allocate one counter across HarnessEvent and StatusCallback.
-        Identical retries reuse their persisted ID/sequence; deduplicate before
-        this guard. Sequence allocation, outbox and counter commit are atomic.
-        """
-        if event.session != self.key or event.sequence != self.next_event_sequence:
-            raise ValidationError(
-                "invalid_publication_sequence", "Expected the next session delivery sequence"
-            )
 
     def require_status_callback(self, callback: StatusCallback) -> None:
         """Allow scoped deterministic callbacks without routing them through an agent.

@@ -153,7 +153,7 @@ COLUMNS = (
         f" or {SINGLE_WORKFLOW} (one workflow run once, e.g. mining, an evaluation or a gap analysis on"
         " its own); compare results within one kind",
     ),
-    Column("teacher", "TEXT", "the teacher model it started from, e.g. siglip2-pas"),
+    Column("teacher", "TEXT", "the teacher model it started from (the request's bound model)"),
     Column("delivered_model", "TEXT", "the model it delivered (its model card's); null before it ends"),
     Column("gpu_type", "TEXT", "the GPU type it ran on"),
     Column("gap_analysis_method", "TEXT", "its gap analysis method, e.g. astra_attribute or task_metrics"),
@@ -263,7 +263,7 @@ CONFIG_COLUMNS = (
     Column(
         "model_variant",
         "TEXT",
-        "the teacher's architecture variant, e.g. siglip2-so400m-patch16-256",
+        "the teacher's architecture variant (its manifest's), as the model config names it",
         ("$.config.model.variant", '$.summary.model_config."model.variant"'),
     ),
     Column(
@@ -727,11 +727,11 @@ def _workflow(task: Mapping[str, Any]) -> dict[str, Any]:
     except (KeyError, TypeError, ValueError):
         identity = None
     try:
-        workflow = resolve_workflow(task["workflow"])
+        workflow = resolve_workflow(task["workflow"], given=task.get("inputs") or {})
     except (KhaiError, KeyError, TypeError):
         return {"id": identity, "title": None, "steps": None, "kind": None, "scope": None}
     steps = list(dict.fromkeys(step["step"] for step in workflow.steps()))
-    if "propose" in workflow.profile().actions:
+    if workflow.round:  # a workflow with rounds is the DEFT loop (upstream: profile's `propose` action)
         kind = DEFT_LOOP
         scope = (
             "A full DEFT loop: rounds of gap analysis, mining and training, each round's model judged"

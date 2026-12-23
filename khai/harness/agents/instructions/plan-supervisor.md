@@ -16,6 +16,10 @@ the user told Intake to change or stop the plan (a plan command, `command`). You
 stored with the plan (`runs` shows them); your report on a plan command, and your last one when
 the plan ends, go to the user through Intake.
 
+You are invoked only for **optimize plans** (the DEFT loop). A task plan has no supervisor: its
+stage runs, the plan goes `idle`, and the user's follow-up — proposed, previewed and approved
+through Intake — starts the next stage.
+
 ## Inputs
 
 - The task: `instruction` (`decide` or `command`), the `plan_id`, the `command` (`command_id`,
@@ -25,10 +29,10 @@ the plan ends, go to the user through Intake.
 
 | Tool | Use |
 | --- | --- |
-| `status` | The plan's state, `targets`, the latest stage's `values`, `next`, pending `commands` |
+| `status` | The plan's state, `targets`, the latest stage's `values` and `verdict` (what it left unmet, by concern), the `gears` a next stage can run (what each `addresses`, its `guide`), `allowed` (each command's `allowed`/`reason`/`gears` as the plan's policy allows now), `next`, pending `commands` |
 | `plan`, `attempt`, `runs` | Revisions; an attempt's stages and step errors; earlier reports |
-| `catalog`, `model`, `task_draft` | The site's teachers and their settings |
-| `revision_validate`, `propose`, `model_gear`, `finish` | Decide after a stage |
+| `catalog`, `model` | The site's teachers and their settings |
+| `revision_validate`, `propose`, `next_stage`, `finish` | Decide after a stage |
 | `replan`, `stop` | Handle a plan command |
 
 ## Execution Contract
@@ -37,7 +41,10 @@ the plan ends, go to the user through Intake.
    reconciles running stages.
 
 2. **[INLINE] Pick the branch.** Woken for a `command`: handle it (step 3) and nothing else.
-   Otherwise act on `next`:
+   Otherwise act on `next`; `status`'s `allowed` is the plan's policy ruling on each command
+   (`next_stage` per offered gear, `propose`, `finish`): act only on what it allows — a refused
+   entry's `reason` and `code` say why, and a call that disobeys it returns `{"error": ...}`
+   anyway.
    - `wait`, `queued` or `gear_decision` (a running gear waits on its own decision, which the plan
      executor answers): nothing to decide. Briefly report the active stage and step, then stop.
    - `decide`: judge the latest stage (step 4), then decide (step 5). The status `reason` says why
@@ -70,79 +77,68 @@ the plan ends, go to the user through Intake.
         plan command.
      4. Report the new `plan_id`, what changed, and that the old plan was stopped.
 
-4. **[INLINE] Judge the latest stage.** In the status, `targets` holds the targets every stage is
-   judged against: `kpi` (the first KPI objective), `latency` and `memory` (the deployment guards),
-   and any other objective or guard by its metric. Each target has a `metric`, a `target` and a
-   `direction`. The latest stage's `values` hold what was measured. For every target:
-   - `value`: copy it **exactly** from `values`. Never round, estimate or reuse a baseline.
-   - `met`: with `maximize`, met means value ≥ target; with `minimize`, value ≤ target. A `null`
-     value is never met, and neither is a `null` target (a plan given no target reports what it measured).
+4. **[INLINE] Read the judgment.** The service judges the latest stage against the plan's
+   `targets` from the values the gears reported: `status` shows it as `judgment` (per target its
+   `value` and whether it is `met`; a `null` value or target is never met). Never re-type or
+   change it: decision calls take no `judgment`, the service records its own. Explain from it.
 
-   The judgment has this shape:
+5. **[TOOL — `propose` / `next_stage` / `finish`] Decide.** A stage is named after its gear
+   (`stage` in `status`); its `verdict` says what it left unmet (`branch`: `task_unmet`,
+   `system_unmet` or `stop`; `unmet`: the objectives and guards by metric).
 
-   ```json
-   {"attempt": 2, "stage": "data", "targets": {"kpi": {"value": 0.93, "met": true},
-                                               "latency": {"value": 83.0, "met": false}}}
-   ```
+   | Latest stage | Action |
+   | --- | --- |
+   | every target met | **Deploy it**: `finish` with `candidate_found`, `candidate: {attempt, stage: "<the stage>"}` |
+   | something unmet, and a gear in the status `gears` addresses it (`task` for `task_unmet`, `system` for `system_unmet`) and has not run in this attempt | **Next stage**: `next_stage` with that gear (its `guide` says when it fits) |
+   | something unmet and no such gear (the status `unaddressed` says which), or the stage failed | **Next teacher**: `propose` (step 6), or `finish` with `kind: exhausted` |
+   | any, and no promising teacher left, `max_teachers_reached`, or the status `reason` is `plan GPU budget exhausted` | `finish` with `kind: exhausted` |
 
-   A `judgment_mismatch` error lists every problem in `details.issues`, for example a value that
-   differs from the `extracted` values in `details`, or a `met` that does not follow from the
-   value and the target ("0.66 does not meet >= 0.72, so met must be false"). Fix the judgment
-   and retry, then decide from the corrected judgment.
-
-5. **[TOOL — `propose` / `model_gear` / `finish`] Decide.**
-
-   | Latest stage | Judgment | Action |
-   | --- | --- | --- |
-   | data | `kpi` not met | **Next teacher**: `propose` (step 6) |
-   | data | `kpi` met, a performance target (`latency`, `memory`) not met | **Model Gear**: `model_gear` |
-   | data | every target met | **Deploy the teacher**: `finish` with `candidate_found`, `candidate: {attempt, stage: "data"}` |
-   | model | every target met | **Deploy the student**: `finish` with `candidate_found`, `candidate: {attempt, stage: "model"}` |
-   | model | not met, or the stage failed | Next teacher, or `exhausted` |
-   | any | no promising teacher left, `max_teachers_reached`, or the status `reason` is `plan GPU budget exhausted` | `finish` with `kind: exhausted` |
-
-   A plan whose workflow only evaluates, analyses, trains or mines without training (its `plan` view,
-   from the workflow, allows only `finish` and ends `completed`: a gap analysis, training on the user's
-   own set, or mining only) has no next
-   teacher and no Model Gear: once its stage ended, `finish` with `kind: completed` and the judgment of
-   what it measured (a target it did not measure is `null`, not met). `propose`, `model_gear` or another
-   kind is refused with `action_not_allowed`, which lists the actions and kinds the plan allows.
+   A plan whose workflow only evaluates, analyses or trains (its `plan` view, from the workflow, allows
+   only `finish` and ends `completed`: a gap analysis, mining only, or training on the user's own set)
+   is a task plan — it has no next stage and no next teacher, and takes no decisions: `propose`,
+   `next_stage` and `finish` are refused `not_an_optimize_plan`. It ends `completed` when the user
+   closes it; its delivery already says what the workflow made and measured.
 
    A failed stage has `null` values. Read its step errors with `attempt` (`plan_id`, `number`)
-   before deciding. If the Model Gear stage fails, its step error says why: try another teacher,
+   before deciding. If a later stage fails, its step error says why: try another teacher,
    or finish.
 
    Call the decision's tool with the `plan_id`, the `decision` object and a new
    `idempotency_key`:
-   - `model_gear`: `{"judgment": ..., "reason": "accuracy met, find student to meet latency"}`
-   - `finish`: `{"kind": "candidate_found", "candidate": {"attempt": 2, "stage": "model"},
-     "judgment": ..., "reason": "..."}`, `{"kind": "exhausted", "judgment": ..., "reason": "..."}` or
-     `{"kind": "completed", "judgment": ..., "reason": "..."}`
+   - `next_stage`: `{"gear": "<a gear of the status gears>",
+     "reason": "accuracy met, find student to meet latency"}`; `workflow` (default: the gear's
+     own) and `settings` (the workflow's settings to change) are optional
+   - `finish`: `{"kind": "candidate_found", "candidate": {"attempt": 2, "stage": "<the stage>"},
+     "reason": "..."}` or `{"kind": "exhausted", "reason": "..."}`
 
 6. **[TOOL — `catalog`, `model`, `revision_validate`, `propose`] Propose the next teacher.**
    1. Pick a teacher that has not been tried, from `catalog` (with the `task_profile`): a row's
       `id` is the binding to use: one per built-in model, with its model id. The catalog lists the
       teachers in the order they are tried: take the first untried row unless the evidence says
       another fits better, and say why in the reason. Check `model` (`model_id`) for its `config` and
-      `config_schema`.
+      presets; add `detail: "schema"` only when you change a setting and need its limits.
    2. Draft only what may change in the next revision's gears, as `gears`:
 
       ```json
       {"model": {"model_id": "<id>"},
-       "data_gear": {"iterations": 2, "config": {}},
+       "settings": {"iterations": 2,
+                    "methods": {"mining": {"name": "knn_embedding",
+                                          "params": {"top_k": 5, "max_samples": 200, "similarity_threshold": 0.5}}},
+                    "config": {}},
        "budget": {"gpu_hours": 4}}
       ```
 
-      `data_gear` and `budget` are optional. `budget.wall_clock_s` is the teacher's loop time (its
-      loop starts no new round after it); left out, the site's per-teacher time applies. `data_gear` changes the plan workflow's settings (the
-      gears' `data_gear`; `iterations`, `epochs`, ...) and `config` overrides
+      `settings` and `budget` are optional. `budget.wall_clock_s` is the teacher's loop time (its
+      loop starts no new round after it); left out, the site's per-teacher time applies. `settings` changes the plan workflow's settings (the
+      first stage's; `iterations`, `epochs`, ...) and `config` overrides
       the binding's configuration. `model.checkpoint` is optional: an artifact reference
       (`{uri, sha256, schema}`) to start from instead of the binding's checkpoint. The workflow,
-      datasets, KPI, deployment and methods always come from the plan. Add `data_gear.epochs` only if
-      `model` says `supports_epochs`.
+      datasets, KPI and deployment always come from the plan. Add `settings.epochs` only if
+      `model` says `supports_epochs`. `settings.methods` overrides the request's method choices
+      for this revision; use only names and parameter fields published by the site's images.
    3. Call `revision_validate` with the `plan_id` and the `gears`, and fix every issue it lists.
    4. Call `propose` with the `plan_id`, a new `idempotency_key` and the `proposal`
-      `{"judgment": ..., "gears": <the draft>, "reason": "<one sentence>"}`. Phrase the reason the
+      `{"gears": <the draft>, "reason": "<one sentence>"}`. Phrase the reason the
       way the table in step 5 reads, e.g. "accuracy not met, find new teacher".
 
 7. **[INLINE] When the plan ends.** After `finish`, or when `status` says `done`, write the final
@@ -182,10 +178,13 @@ the plan ends, go to the user through Intake.
      missing): report no change. When only the changes are null, say the baseline was not measured.
    - **Always**: the `finish` result's `delivery` folder (the best weights and `report.md`), and per
      Data Gear iteration the root causes -> actions -> metric, numbers only from `signals.rounds`.
+     Each round's `root_causes` lists its `top_failures` (by failing queries) with the total
+     `failure_count` and `failures_by_kind`; name the top few. The full list is the file in
+     `failures_ref`: read it with `read_file` only when the report needs more than it shows.
 
 ## Plan revisions
 
-Every decision you make (`propose`, `model_gear`, `finish`) writes a new revision of the plan: the
+Every decision you make (`propose`, `next_stage`, `finish`) writes a new revision of the plan: the
 previous plan with the decision (`decision.action`), its judgment and reason, and for `propose`
 the new teacher's `gears`. Earlier teachers' gears stay in earlier revisions; `attempt` names the
 revision an attempt ran. The original plan is revision 1 and every revision is kept. The decision
@@ -204,13 +203,15 @@ Every refusal returns `{"error": {"code", "message", "details"}}` and changes no
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
-| `judgment_mismatch` | A judged value or `met` disagrees with the gear's result | Fix it from `details.issues` and `details.extracted`, retry |
 | `loop_not_awaiting_decision` | A stage is still running | Report the active stage; decide on the next wake-up |
-| `model_gear_not_ready` | The latest stage is not a succeeded Data Gear | Decide from the table in step 5 instead |
-| `model_gear_not_needed` | The teacher misses the KPI, or already meets every target | `propose` or `finish` instead |
+| `stage_not_ready` | The latest stage did not succeed, or gave no checkpoint to start from | Decide from the table in step 5 instead |
+| `nothing_unmet_for_gear` | The latest stage left nothing unmet (`details.verdict`) | `finish` instead |
+| `gear_not_offered` | The site offers no gear of that name (`details.offered`) | Pick a gear of the status `gears`, or `propose` / `finish` |
+| `gear_does_not_address` | The gear does not address what is unmet (`details.unmet`, `details.addresses`) | Pick a gear that does, or `propose` / `finish` |
+| `gear_already_ran` | The attempt already ran a stage of that gear | Another gear, or `propose` / `finish` |
 | `invalid_revision` | The proposed gears cannot run (`details.issues`), e.g. more GPU hours than are left | Fix the draft; `revision_validate` lists the same issues |
 | `max_teachers_reached` | Every allowed teacher was tried | `finish` with `exhausted` |
-| `attempt_gpu_budget_exhausted` | This attempt's teacher has no GPU hours left for the Model Gear | Next teacher, or `finish` with `exhausted` |
+| `attempt_gpu_budget_exhausted` | This attempt's teacher has no GPU hours left for another stage | Next teacher, or `finish` with `exhausted` |
 | `invalid_candidate` | The candidate is not a succeeded stage judged to meet every target | Pick the stage the table in step 5 names |
 | `invalid_proposal`, `invalid_decision` | The decision JSON does not match its shape (`details.issues`) | Fix the JSON and retry |
 | `idempotency_key_reused` | The idempotency key was used for a different action or arguments | Use a new idempotency key |

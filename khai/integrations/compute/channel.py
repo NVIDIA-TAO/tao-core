@@ -158,7 +158,7 @@ class WorkerChannel:
         self._write_lock = asyncio.Lock()
 
     async def read(self) -> RpcMessage:
-        from websockets.exceptions import ConnectionClosed
+        from websockets.exceptions import ConnectionClosed  # optional: compute
 
         try:
             payload = await self.websocket.recv()
@@ -180,7 +180,7 @@ class WorkerChannel:
             # ambiguous. It never authorizes replay of the operation.
             if queued is not None:
                 queued.set()
-            from websockets.exceptions import ConnectionClosed
+            from websockets.exceptions import ConnectionClosed  # optional: compute
 
             try:
                 await self.websocket.send(payload)

@@ -5,6 +5,4 @@
 from khai.op.components.base import Component, ScoringContext, UnsupportedOperation
 from khai.op.components.data import child, read_rows
 
-__all__ = [
-    "Component", "ScoringContext", "UnsupportedOperation", "child", "read_rows",
-]
+__all__ = ["Component", "ScoringContext", "UnsupportedOperation", "child", "read_rows"]

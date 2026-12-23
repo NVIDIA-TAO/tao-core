@@ -1,0 +1,297 @@
+{
+ "capabilities": {
+  "catalog": {
+   "toy.model": {
+    "data_format": "detection.boxes",
+    "description": "A toy model.",
+    "entry": "toy_model",
+    "family": "toy",
+    "id": "toy.model",
+    "license": "toy",
+    "operations": [
+     "train",
+     "predict"
+    ],
+    "parameter_count": 1,
+    "roles": {},
+    "tasks": [
+     "toy.detection.v1"
+    ],
+    "title": "Toy Model"
+   }
+  },
+  "configurations": {
+   "toy.model": {
+    "defaults": {},
+    "legacy": [],
+    "schema": {
+     "type": "object"
+    },
+    "tunable": {}
+   }
+  },
+  "exit_codes": {},
+  "gears": {
+   "model_gear": {
+    "components": {},
+    "decisions": {},
+    "gear": {
+     "addresses": [
+      "task"
+     ],
+     "name": "model_gear",
+     "title": "Toy Model Gear"
+    },
+    "slots": {
+     "candidate": "toy/candidate@1"
+    },
+    "steps": {
+     "evaluate": {
+      "gives": [
+       "evaluation"
+      ],
+      "kind": "evaluator",
+      "needs": [
+       "{of}"
+      ],
+      "operation": "predict",
+      "options": {
+       "of": {
+        "choices": [
+         "checkpoint",
+         "candidate"
+        ],
+        "default": "checkpoint",
+        "type": "slot"
+       },
+       "role": {
+        "default": "proxy",
+        "type": "role"
+       },
+       "stop_at_kpi": {
+        "default": true,
+        "type": "boolean"
+       }
+      },
+      "roles": [
+       "role"
+      ],
+      "summary": "Toy evaluate step"
+     },
+     "train": {
+      "gives": [
+       "candidate"
+      ],
+      "kind": "trainer",
+      "needs": [
+       "{of}"
+      ],
+      "operation": "train",
+      "options": {
+       "data": {
+        "choices": [
+         "training"
+        ],
+        "default": "training",
+        "type": "text"
+       },
+       "of": {
+        "choices": [
+         "start",
+         "checkpoint"
+        ],
+        "default": "start",
+        "type": "slot"
+       },
+       "validate_on": {
+        "default": "proxy",
+        "type": "role"
+       }
+      },
+      "roles": [
+       "validate_on",
+       "data:training"
+      ],
+      "summary": "Toy train step"
+     }
+    },
+    "workflows": {
+     "fit": {
+      "baseline": [
+       {
+        "id": "baseline",
+        "role": "proxy",
+        "step": "evaluate",
+        "stop_at_kpi": false
+       }
+      ],
+      "description": "Train then evaluate.",
+      "id": "fit",
+      "optional_roles": [
+       "benchmark"
+      ],
+      "round": [
+       {
+        "data": "training",
+        "step": "train",
+        "validate_on": "proxy"
+       },
+       {
+        "of": "candidate",
+        "role": "proxy",
+        "step": "evaluate"
+       }
+      ],
+      "rounds": 1,
+      "settings": {},
+      "stops": [
+       "target_met",
+       "max_rounds"
+      ],
+      "title": "Toy fit",
+      "version": 1
+     }
+    }
+   }
+  },
+  "job_states": {},
+  "methods": {},
+  "metrics": {
+   "toy_ap": {
+    "definition": {
+     "aggregation": "mean over images",
+     "bounds": [
+      0,
+      1
+     ],
+     "description": "Toy average precision.",
+     "direction": "maximize",
+     "id": "toy_ap",
+     "unit": "fraction"
+    },
+    "sha256": "19d1a611b55e802266de1a0045eaf8dc7b202f30acedbb8237d3204e951e077e"
+   }
+  },
+  "models": [
+   "toy.model"
+  ],
+  "payload_type": "khai.cv.op.v1",
+  "plugins": {
+   "model": {
+    "khai_api": {
+     "core": 1,
+     "op": 1
+    }
+   }
+  },
+  "provides": {},
+  "scorer_bundles": {
+   "e565b9e424d82a2b9d1c8abf8e28492a1f4874f354c84696765186a89713f69d": {
+    "api": 1,
+    "entries": {
+     "toy.detection.v1": "scorer:ToyScorer"
+    },
+    "files": {
+     "scorer.py": "class ToyScorer:\n    def score(self, a, b):\n        return {}\n"
+    },
+    "requires": {
+     "api": 1,
+     "numpy": ">=2,<3",
+     "python": "3.12"
+    },
+    "schema": "khai.scorer-bundle.v1"
+   }
+  },
+  "scorer_runtime": {
+   "api": 1,
+   "numpy": "2.5.1",
+   "python": "3.12.9"
+  },
+  "scoring": {
+   "toy.detection.v1": {
+    "bundle": "e565b9e424d82a2b9d1c8abf8e28492a1f4874f354c84696765186a89713f69d",
+    "requires": {
+     "api": 1,
+     "numpy": ">=2,<3",
+     "python": "3.12"
+    },
+    "scorer": "toy_scorers.detection:ToyScorer"
+   }
+  },
+  "slots": {},
+  "stacks": {
+   "model": {
+    "predict": [],
+    "train": []
+   }
+  },
+  "task_analyzers": {},
+  "tasks": {
+   "toy.detection.v1": {
+    "contract": {
+     "annotation": {
+      "data_format": "detection.boxes",
+      "description": "Toy ground-truth boxes.",
+      "prediction": "{\"boxes\": \"list of {x1, y1, x2, y2, score, class_id}\"}",
+      "row_schema": {
+       "properties": {
+        "file_name": {
+         "type": "string"
+        },
+        "target": {
+         "type": "array"
+        }
+       },
+       "required": [
+        "file_name",
+        "target"
+       ],
+       "type": "object"
+      }
+     },
+     "category": "detection",
+     "description": "Predict toy boxes on a single image.",
+     "id": "toy.detection.v1",
+     "metrics": [
+      {
+       "aggregation": "mean over images",
+       "bounds": [
+        0,
+        1
+       ],
+       "description": "Toy average precision.",
+       "direction": "maximize",
+       "id": "toy_ap",
+       "unit": "fraction"
+      }
+     ],
+     "protocol": "khai-toy-detection.v1",
+     "title": "Toy detection"
+    },
+    "sha256": "83bf21d890cdbbca284dc8f05781219cbc55ab7a33c6438be51fc435d447db40"
+   }
+  },
+  "versions": {
+   "cv_contract": 1,
+   "khai.core": "0.0.0"
+  }
+ },
+ "container_contract": 1,
+ "domain": "cv",
+ "entrypoint": "khai-op",
+ "operations": {
+  "check_disjoint": 1,
+  "evaluate_predictions": 2,
+  "predict": 2,
+  "probe": 1,
+  "snapshot": 1,
+  "train": 2
+ },
+ "verbs": {
+  "check": "khai-op check -> JSON array of CheckResult; exit 0 ready, 40 not ready",
+  "describe": "khai-op describe -> the Describe document",
+  "idle": "khai-op idle [--heartbeat FILE] -> the Project container's startup command",
+  "run": "khai-op run --job <dir>/job.json --inputs <dir>/inputs --outputs <dir>/outputs"
+ },
+ "version": "0.0.0"
+}

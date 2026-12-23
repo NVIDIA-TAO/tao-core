@@ -111,6 +111,35 @@ def test_probe_bounds_and_redacts_actual_subprocess(monkeypatch, script, code):
     assert children[0].stdout.closed
 
 
+def test_gpu_inventory_parses_the_probe_rows():
+    """Each ``index,name,memory.total`` row of the inventory query becomes one GPU entry."""
+    probe = Probe("0, NVIDIA L40S, 46068\n1, NVIDIA L40S, 46068\n")
+    gpus, error = probes.gpu_inventory(probe=probe, read=lambda path: None)
+    assert error is None
+    assert gpus == [
+        {"index": 0, "model": "NVIDIA L40S", "memory_mb": 46068},
+        {"index": 1, "model": "NVIDIA L40S", "memory_mb": 46068},
+    ]
+    assert probe.calls == [
+        ("nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits")
+    ]
+
+
+def test_gpu_inventory_without_a_driver_reports_why():
+    """No driver or no GPU is ``([], reason)`` — the reply's ``gpu_probe_error`` — never a raise."""
+    def no_files(path):
+        return None
+
+    def failing(argv):
+        raise CapabilityError("nvidia_driver_missing", "Install the NVIDIA driver")
+
+    gpus, error = probes.gpu_inventory(probe=failing, read=no_files)
+    assert gpus == [] and error == "nvidia_driver_missing: Install the NVIDIA driver"
+
+    gpus, error = probes.gpu_inventory(probe=Probe(""), read=no_files)
+    assert gpus == [] and error == "nvidia_gpu_unavailable: No accessible NVIDIA GPU was reported"
+
+
 class Machine:
     """What ``gpu_inventory`` reads besides nvidia-smi: the system files a path names (None: absent)."""
 
@@ -141,34 +170,43 @@ SYSTEM_MIB = 125513272 // 1024  # MemTotal above, in MiB
 
 def test_a_data_center_machine_lists_each_gpu_with_its_own_memory():
     output = "1, NVIDIA H100 80GB HBM3, 81559\n0, NVIDIA H100 80GB HBM3, 81559\n"
-    gpus = probes.gpu_inventory(smi(output), Machine())
-    assert [(gpu.index, gpu.name, gpu.memory_mib, gpu.shared_memory) for gpu in gpus] == [
-        (0, "NVIDIA H100 80GB HBM3", 81559, False),
-        (1, "NVIDIA H100 80GB HBM3", 81559, False),
+    gpus, error = probes.gpu_inventory(smi(output), Machine())
+    assert error is None
+    assert gpus == [
+        {"index": 0, "model": "NVIDIA H100 80GB HBM3", "memory_mb": 81559},
+        {"index": 1, "model": "NVIDIA H100 80GB HBM3", "memory_mb": 81559},
     ]
-    grace = probes.gpu_inventory(smi("0, NVIDIA GB200, 189471\n"), Machine())  # Grace Blackwell
-    assert (grace[0].name, grace[0].memory_mib, grace[0].shared_memory) == ("NVIDIA GB200", 189471, False)
+    grace, error = probes.gpu_inventory(smi("0, NVIDIA GB200, 189471\n"), Machine())
+    assert error is None and grace == [{"index": 0, "model": "NVIDIA GB200", "memory_mb": 189471}]
 
 
 @pytest.mark.parametrize("memory", ["[N/A]", "[Not Supported]", "N/A"])
 def test_a_gpu_without_memory_of_its_own_reports_the_system_memory_it_shares(memory):
-    """DGX Spark's GB10 and Jetson Thor: nvidia-smi lists the GPU but not its memory."""
-    gpus = probes.gpu_inventory(smi(f"0, NVIDIA GB10, {memory}\n"), Machine())
-    assert [(gpu.name, gpu.memory_mib, gpu.shared_memory) for gpu in gpus] == [
-        ("NVIDIA GB10", SYSTEM_MIB, True)
+    """DGX Spark's GB10 and Jetson Thor: nvidia-smi lists the GPU but not its memory (the system's;
+    0 when it cannot be read — the reply keeps the GPU's index and model either way)."""
+    gpus, error = probes.gpu_inventory(smi(f"0, NVIDIA GB10, {memory}\n"), Machine())
+    assert error is None
+    assert gpus == [
+        {"index": 0, "model": "NVIDIA GB10", "memory_mb": SYSTEM_MIB, "shared_memory": True}
     ]
-    unknown = probes.gpu_inventory(smi(f"0, NVIDIA GB10, {memory}\n"), lambda path: None)
-    assert (unknown[0].memory_mib, unknown[0].shared_memory) == (None, True)  # no /proc/meminfo
+    unknown, error = probes.gpu_inventory(smi(f"0, NVIDIA GB10, {memory}\n"), lambda path: None)
+    assert error is None and unknown[0]["memory_mb"] == 0  # no /proc/meminfo
 
 
 def test_a_jetson_names_its_gpu_after_the_board_when_nvidia_smi_does_not():
     board = Machine(BOARD_MODEL="NVIDIA Jetson AGX Orin Developer Kit\x00", TEGRA_RELEASE="# R36")
-    gpus = probes.gpu_inventory(smi("[N/A], [N/A], [N/A]\n"), board)
-    assert [(gpu.index, gpu.name, gpu.memory_mib, gpu.shared_memory) for gpu in gpus] == [
-        (0, "NVIDIA Jetson AGX Orin Developer Kit", SYSTEM_MIB, True)
+    gpus, error = probes.gpu_inventory(smi("[N/A], [N/A], [N/A]\n"), board)
+    assert error is None
+    assert gpus == [
+        {
+            "index": 0,
+            "model": "NVIDIA Jetson AGX Orin Developer Kit",
+            "memory_mb": SYSTEM_MIB,
+            "shared_memory": True,
+        }
     ]
-    named = probes.gpu_inventory(smi("0, Orin (nvgpu), [N/A]\n"), board)
-    assert named[0].name == "Orin (nvgpu)"
+    named, error = probes.gpu_inventory(smi("0, Orin (nvgpu), [N/A]\n"), board)
+    assert error is None and named[0]["model"] == "Orin (nvgpu)"
 
 
 @pytest.mark.parametrize(
@@ -179,27 +217,34 @@ def test_a_jetson_names_its_gpu_after_the_board_when_nvidia_smi_does_not():
     ],
 )
 def test_a_jetson_without_a_working_nvidia_smi_lists_its_integrated_gpu(error):
-    board = Machine(BOARD_MODEL="NVIDIA Jetson Xavier NX Developer Kit\x00")
-    gpus = probes.gpu_inventory(smi(error=error), board)
-    assert [(gpu.index, gpu.name, gpu.memory_mib, gpu.shared_memory) for gpu in gpus] == [
-        (0, "NVIDIA Jetson Xavier NX Developer Kit", SYSTEM_MIB, True)
+    board = Machine(BOARD_MODEL="NVIDIA Jetson AGX Orin Developer Kit\x00", TEGRA_RELEASE="# R36")
+    gpus, probe_error = probes.gpu_inventory(smi(error=error), board)
+    assert probe_error is None
+    assert gpus == [
+        {
+            "index": 0,
+            "model": "NVIDIA Jetson AGX Orin Developer Kit",
+            "memory_mb": SYSTEM_MIB,
+            "shared_memory": True,
+        }
     ]
-    empty = probes.gpu_inventory(smi(""), Machine(TEGRA_RELEASE="# R35"))  # a Jetson without a board name
-    assert [(gpu.name, gpu.shared_memory) for gpu in empty] == [("NVIDIA Jetson", True)]
+    empty, probe_error = probes.gpu_inventory(smi(""), Machine(TEGRA_RELEASE="# R35"))
+    assert probe_error is None and empty == [
+        {"index": 0, "model": "NVIDIA Jetson", "memory_mb": SYSTEM_MIB, "shared_memory": True}
+    ]
 
 
 @pytest.mark.parametrize(
-    "output, error, code",
+    "output,error,code",
     [
-        (None, CapabilityError("nvidia_driver_missing", "no nvidia-smi"), "nvidia_driver_missing"),
-        ("", None, "nvidia_gpu_unavailable"),
         ("0, NVIDIA A100\n", None, "gpu_inventory_invalid"),
         ("0, NVIDIA A100, 81920\n0, NVIDIA A100, 81920\n", None, "gpu_inventory_invalid"),
         ("0, NVIDIA A1\x0700, 81920\n", None, "gpu_inventory_invalid"),
         ("".join(f"{index}, GPU, 1\n" for index in range(65)), None, "gpu_inventory_invalid"),
+        ("", CapabilityError("nvidia_driver_unavailable", "x"), "nvidia_driver_unavailable"),
     ],
 )
-def test_a_machine_that_is_no_jetson_and_lists_no_readable_gpu_is_refused(output, error, code):
-    with pytest.raises((CapabilityError, ProviderError)) as refused:
-        probes.gpu_inventory(smi(output, error), Machine())
-    assert refused.value.code == code
+def test_a_machine_that_is_no_jetson_and_lists_no_readable_gpu_reports_why(output, error, code):
+    """A listing that cannot be read, or a failed probe, is ``([], code: ...)`` — never a raise."""
+    gpus, probe_error = probes.gpu_inventory(smi(output, error), Machine())
+    assert gpus == [] and probe_error.startswith(code + ":")

@@ -21,8 +21,8 @@ from khai.core.contracts.knowledge_collections import (
 from khai.core.errors import CapabilityError, ConflictError, NotFoundError, ValidationError
 from khai.core.telemetry import observe
 from khai.core.validation import require_non_empty
+from khai.integrations.knowledge.canonical import canonical
 from khai.integrations.knowledge.index import decode_vector
-from khai.integrations.knowledge.store import canonical
 
 if TYPE_CHECKING:
     from khai.integrations.knowledge.store import SQLiteRAGStore

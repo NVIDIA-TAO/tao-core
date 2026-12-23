@@ -2,15 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """segmentation.referring.v1: the mask of the object(s) a sentence refers to, or "no target".
 
-- ``evaluation.py``    the shared evaluation every model of this task is scored with
-"""
-from khai.op.tasks.segmentation.referring.evaluation import (
-    METRIC,
-    TASK,
-    TASK_PROFILE,
-    ReferringSegmentationTask,
-    ground_truth,
-    identity,
-)
+- ``codec.py``         the task's row and prediction codec overrides
 
-__all__ = ['METRIC', 'ReferringSegmentationTask', 'TASK', 'TASK_PROFILE', 'ground_truth', 'identity']
+A task package holds the task's codec override; the contract, the ``Task`` façade and the scorer
+are built/resolved by ``khai.op.tasks`` (the profile is declared or Job-installed data).
+"""
+
+from khai.op.tasks.segmentation.referring.codec import ReferringCodec, ground_truth, identity
+
+__all__ = ["ReferringCodec", "ground_truth", "identity"]

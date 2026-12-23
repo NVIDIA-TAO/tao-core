@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from khai.core.cv.schema.facets import envelope_of
 from khai.harness.cv.recipes import Step, StepOutput
 
 
@@ -31,17 +32,20 @@ def extract(
     limits: Mapping[str, Any],
 ) -> dict[str, Any]:
     """The stage outcome: target values, per-step status (capped by ``limits``, the CV defaults'
-    ``limits``), Data Gear signals and artifacts."""
+    ``limits``), and what each finished step gives as signals and as artifacts (``Step.signals``,
+    ``Step.artifacts``; of a gear session: its result's ``details`` and its result header)."""
     finished = [report for report in reports if report.output is not None]
+    signals: dict[str, Any] = {}
     artifacts: dict[str, Any] = {}
     for report in finished:
+        signals.update(report.step.signals(report.output))
         artifacts.update(report.step.artifacts(report.output))
     return {
         "targets": {
             name: {**target, **_value(reports, target["metric"])} for name, target in targets.items()
         },
         "steps": [_step_summary(report, limits) for report in reports],
-        "signals": _signals({report.step.name: report.output for report in finished}),
+        "signals": signals,
         "artifacts": artifacts,
     }
 
@@ -49,9 +53,9 @@ def extract(
 def _value(reports: Sequence[StepReport], metric: str) -> dict[str, Any]:
     for report in reversed(reports):
         if report.step.reports_targets and report.output is not None:
-            metrics = report.output.result.get("metrics", {})
+            metrics = envelope_of(report.output).metrics
             if metric in metrics:
-                return {"value": metrics[metric], "step": report.step.name}
+                return {"value": metrics[metric].value, "step": report.step.name}
     return {"value": None, "step": None}
 
 
@@ -63,20 +67,8 @@ def _step_summary(report: StepReport, limits: Mapping[str, Any]) -> dict[str, An
     }
     if report.error:
         summary["error"] = report.error[: limits["report_error_chars"]]
-    if report.output is not None and report.output.result.get("metrics"):
-        metrics = sorted(report.output.result["metrics"].items())
-        summary["metrics"] = dict(metrics[: limits["report_metrics"]])
+    envelope = envelope_of(report.output) if report.output is not None else None
+    if envelope is not None and envelope.metrics:
+        metrics = sorted(envelope.metrics.items())
+        summary["metrics"] = {name: entry.value for name, entry in metrics[: limits["report_metrics"]]}
     return summary
-
-
-def _signals(finished: Mapping[str, StepOutput]) -> dict[str, Any]:
-    signals: dict[str, Any] = {}
-    if "baseline" in finished:
-        signals["baseline_metrics"] = dict(finished["baseline"].result.get("metrics", {}))
-    if "mine" in finished and "count" in finished["mine"].result:
-        signals["mined_samples"] = finished["mine"].result["count"]
-    if "data_gear" in finished and "rounds" in finished["data_gear"].result:
-        signals["rounds"] = finished["data_gear"].result["rounds"]
-    if "data_gear" in finished and finished["data_gear"].result.get("skipped_datasets"):
-        signals["skipped_datasets"] = dict(finished["data_gear"].result["skipped_datasets"])
-    return signals

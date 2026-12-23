@@ -5,12 +5,8 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
 from khai.core.errors import ValidationError
-
-if TYPE_CHECKING:
-    from khai.harness.context.summaries import CompactionPolicy
+from khai.harness.context.summaries import CompactionPolicy
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -27,10 +23,8 @@ class CompactionSettings:
     def __post_init__(self) -> None:
         self.policy()  # The harness owns policy validation; do not duplicate it in the application.
 
-    def policy(self) -> "CompactionPolicy":
+    def policy(self) -> CompactionPolicy:
         """Build the immutable harness policy without loading a model."""
-        from khai.harness.context.summaries import CompactionPolicy
-
         return CompactionPolicy(
             trigger_ratio=self.trigger_ratio,
             target_ratio=self.target_ratio,

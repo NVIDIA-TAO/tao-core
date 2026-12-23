@@ -8,12 +8,17 @@ import asyncio
 import os
 import sys
 import threading
+import uuid
+from functools import partial
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from khai.core.errors import KhaiError
+from khai.core.errors import KhaiError, ValidationError
 
+from khai.apps.bootstrap.factory import ApplicationFactory
+from khai.apps.bootstrap.logs import configure_logging
+from khai.apps.bootstrap.providers import load
 from khai.apps.cli import knowledge as knowledge_cli
 from khai.apps.cli import telemetry as telemetry_cli
 from khai.apps.cli.client import GatewayClient, GatewayError
@@ -21,8 +26,12 @@ from khai.apps.cli.render import Renderer, Waiting, live_lines
 from khai.apps.config.app import AppConfig
 from khai.apps.config.dotenv import load_dotenv_file
 from khai.apps.config.server import ServerConfig
-from khai.apps.config.storage import OPTIONAL_S3_FIELDS, REQUIRED_S3_FIELDS
+from khai.apps.config.storage import OPTIONAL_S3_FIELDS, REQUIRED_S3_FIELDS, s3_config
+from khai.apps.gateway import app as gateway_app
+from khai.apps.gateway.service import SessionService
+from khai.apps.host.storage_check import run_storage_check
 from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS
+from khai.harness.agents.khai_cv_tool import run_action_async
 
 ClientFactory = Callable[[ServerConfig], GatewayClient]
 _LIST_PAGE_SIZE = 200
@@ -31,8 +40,6 @@ _FATAL_CHAT_ERRORS = frozenset(
 )
 _CLIENT_ENV_FILE_NAMES = frozenset({"KHAI_GATEWAY_HOST", "KHAI_GATEWAY_PORT"})
 _RUNTIME_MODULES = frozenset({"httpx", "fastapi", "uvicorn", "starlette"})
-# The model key's name before KHAI_LLM_API_KEY; only used to point at the rename.
-_PREVIOUS_API_KEY_VARIABLE = "OPENAI_API_KEY"
 _EXIT_USAGE = 2
 _EXIT_INTERRUPTED = 130
 # How a passed GPU smoke test says the worker got the gear's files, by its mode.
@@ -157,20 +164,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_s3_arguments(gpu, required=False)
 
-    plan = groups.add_parser("plan", help="query plans of a session").add_subparsers(
+    plan = groups.add_parser("plan", help="query and command a session's plans").add_subparsers(
         dest="command", required=True
     )
-    plan.add_parser(
-        "list", help="list a session's plans (not implemented yet)"
-    ).add_argument("session_id", help="ID or unique prefix")
-    show = plan.add_parser("show", help="show one plan (not implemented yet)")
-    show.add_argument("session_id", help="ID or unique prefix")
-    show.add_argument("plan_id")
+    plan.add_parser("list", help="list a session's plans").add_argument(
+        "session_id", help="ID or unique prefix"
+    )
     plan.add_parser(
         "queue",
         help="show a session's running and queued plans, with each queued plan's place in the queue "
         "and estimated wait",
     ).add_argument("session_id", help="ID or unique prefix")
+    show = plan.add_parser("show", help="show one plan's status")
+    show.add_argument("session_id", help="ID or unique prefix")
+    show.add_argument("plan_id")
+    report = plan.add_parser("report", help="print a plan's delivery report")
+    report.add_argument("session_id", help="ID or unique prefix")
+    report.add_argument("plan_id")
+    stop = plan.add_parser("stop", help="post a stop command for a plan")
+    stop.add_argument("session_id", help="ID or unique prefix")
+    stop.add_argument("plan_id")
+    stop.add_argument("--reason", required=True, help="why the plan is stopped")
+    stop.add_argument(
+        "--request-id",
+        default=None,
+        help="idempotency key for the stop request (default: a fresh one)",
+    )
     knowledge_cli.add_commands(groups)
     telemetry_cli.add_commands(groups)
     return parser
@@ -293,18 +312,20 @@ def _default_client(settings: ServerConfig) -> GatewayClient:
 
 
 def _serve(environment: Mapping[str, str], err: TextIO) -> int:
-    import uvicorn
+    import uvicorn  # optional: apps
 
-    from khai.apps.bootstrap.factory import ApplicationFactory
-    from khai.apps.bootstrap.logs import configure_logging
-    from khai.apps.gateway.app import create_app
-    from khai.apps.gateway.service import SessionService
-
-    from khai.apps.config.workspace import RETIRED, WorkspaceConfig
-    from khai.apps.gateway.configuration import GatewayConfiguration
+    from khai.apps.config.app import RETIRED_SETTINGS  # optional: serve
+    from khai.apps.config.workspace import RETIRED, WorkspaceConfig  # optional: serve
+    from khai.apps.gateway.configuration import GatewayConfiguration  # optional: serve
 
     env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
     dotenv = load_dotenv_file(env_file) if env_file.is_file() else {}
+    # A launcher .env is the retired channel: names in RETIRED_SETTINGS (the model key and the
+    # VLM profile/HTTP settings) are refused there, while the credentials file, the process
+    # environment and the stored config.yaml still supply or hold them.
+    for name, replacement in RETIRED_SETTINGS.items():
+        if dotenv.get(name):
+            raise ValidationError("retired_setting", f"{name} is no longer read: {replacement}")
     startup = {**dotenv, **environment}
     directory = startup.get("KHAI_WORK_DIR") or str(Path(startup.get("HOME", Path.home())) / ".khai" / "working_directory")
     store = WorkspaceConfig(directory)
@@ -353,11 +374,23 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
         )
     application = asyncio.run(ApplicationFactory(config, live).open())
     try:
-        app = create_app(
-            SessionService(application.sessions),
+        service = SessionService(
+            application.sessions,
+            plan_actions=(
+                partial(run_action_async, application.config.cv)
+                if application.config.cv is not None
+                else None
+            ),
+            on_plans_changed=(
+                application.plans.wake if application.plans is not None else None
+            ),
+        )
+        app = gateway_app.create_app(
+            service,
             application.chat,
             application.plans,
             close_resources=application.close_resources,
+            health=application.health,
             worker_listener=application.worker_listener,
             gpu_smoke=application.gpu_smoke,
             storage_endpoints=application.storage_endpoints,
@@ -365,7 +398,6 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
             telemetry=application.telemetry_store,
             telemetry_scope=config.scope,
             configuration=live,
-            health=getattr(application, "health", None),
         )
         # uvicorn uses the application logging handlers.
         uvicorn.run(
@@ -381,15 +413,10 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
 
 
 def _storage_controller():
-    from khai.integrations.storage.s3 import S3StorageController
-
-    return S3StorageController()
+    return load("storage", "s3")()
 
 
 def _storage_check(arguments: argparse.Namespace, out: TextIO, err: TextIO) -> int:
-    from khai.apps.config.storage import s3_config
-    from khai.apps.host.storage_check import run_storage_check
-
     config = s3_config(_s3_values(arguments))
     print(f"info: checking storage {config.describe()}", file=err)
     result = asyncio.run(run_storage_check(_storage_controller(), config))
@@ -553,7 +580,7 @@ def _chat_loop(
     watch_seconds = _watch_seconds(arguments.environment)
     view = ChatView(client, session_id, renderer, shown)
     renderer.banner(session_id, arguments.gateway)
-    from khai.apps.cli.configuration import show_registry_status
+    from khai.apps.cli.configuration import show_registry_status  # optional: the chat setup
 
     show_registry_status(client, renderer)
     stop = threading.Event()
@@ -582,7 +609,7 @@ def _read_and_send(view: ChatView, renderer: Renderer) -> int:
         if text == "/help":
             renderer.info(_HELP)
         elif text.split(" ", 1)[0] == "/effort":
-            from khai.apps.cli.configuration import configure_effort
+            from khai.apps.cli.configuration import configure_effort  # optional: the command
 
             try:
                 configure_effort(text.split(" ", 1)[1].strip() if " " in text else "", view.client, renderer)
@@ -591,7 +618,7 @@ def _read_and_send(view: ChatView, renderer: Renderer) -> int:
             except (EOFError, KeyboardInterrupt):
                 renderer.info("Configuration cancelled.")
         elif text.split(" ", 1)[0] in ("/model", "/hugging_face", "/ngc_api", "/system"):
-            from khai.apps.cli.configuration import configure
+            from khai.apps.cli.configuration import configure  # optional: the command
 
             if " " in text:
                 renderer.info("Enter the command alone, then use the prompts.")
@@ -760,7 +787,9 @@ _ENDPOINT_COMMANDS = {
 def _plan_list(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
-    client.list_plans(_resolve_session_id(client, arguments.session_id))
+    body = client.list_plans(_resolve_session_id(client, arguments.session_id))
+    for plan in body["plans"]:
+        print(f"{plan['plan_id']}  {plan['status']}  next: {plan['next']}", file=out)
     return 0
 
 
@@ -780,9 +809,40 @@ def _plan_queue(
 def _plan_show(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
-    client.get_plan(
+    body = client.get_plan(
         _resolve_session_id(client, arguments.session_id), arguments.plan_id
     )
+    plan = body["plan"]
+    print(
+        f"plan {plan['plan_id']}  {plan['status']}  revision {plan['revision']}",
+        file=out,
+    )
+    if plan.get("reason"):
+        print(f"reason: {plan['reason']}", file=out)
+    print(f"next: {plan['next']}", file=out)
+    return 0
+
+
+def _plan_report(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    body = client.get_plan_report(
+        _resolve_session_id(client, arguments.session_id), arguments.plan_id
+    )
+    print(body["markdown"], end="", file=out)
+    return 0
+
+
+def _plan_stop(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    body = client.stop_plan(
+        _resolve_session_id(client, arguments.session_id),
+        arguments.plan_id,
+        reason=arguments.reason,
+        request_id=arguments.request_id or str(uuid.uuid4()),
+    )
+    print(f"command {body['command_id']}  {body['status']}", file=out)
     return 0
 
 
@@ -795,8 +855,10 @@ _COMMANDS: dict[
     ("session", "resume"): _session_resume,
     ("session", "delete"): _session_delete,
     ("plan", "list"): _plan_list,
-    ("plan", "show"): _plan_show,
     ("plan", "queue"): _plan_queue,
+    ("plan", "show"): _plan_show,
+    ("plan", "report"): _plan_report,
+    ("plan", "stop"): _plan_stop,
     ("smoke-test", "gpu"): _smoke_test_gpu,
     ("storage", "endpoint"): _storage_endpoint,
 }

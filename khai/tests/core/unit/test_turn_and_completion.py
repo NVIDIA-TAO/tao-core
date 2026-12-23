@@ -9,7 +9,6 @@ from dataclasses import replace
 import pytest
 
 from khai.core.contracts.agents import AgentRef
-from khai.core.contracts.callbacks import CallbackKind, ExecutionRef, StatusCallback
 from khai.core.contracts.events import EventAudience, HarnessEvent, HarnessEventKind
 from khai.core.contracts.exchanges import (
     AgentExchange,
@@ -211,31 +210,6 @@ def test_gateway_completion_preserves_its_exact_public_outcome(session_state, an
                 completed,
                 checkpoint=replace(completed.checkpoint, active_agent=AgentRef(name="cv", version="1")),
             )
-        )
-
-
-def test_events_and_callbacks_share_one_session_publication_sequence(session_state, public_event):
-    session_state.require_next_publication(public_event)
-    callback = StatusCallback(
-        event_id="progress",
-        request_id=public_event.request_id,
-        task_id=public_event.task_id,
-        session=session_state.key,
-        execution=ExecutionRef(plan_id="plan"),
-        source_component="bridge",
-        sequence=2,
-        time=TIME,
-        kind=CallbackKind.STATUS,
-        status="running",
-    )
-    next_state = replace(session_state, next_event_sequence=2)
-    next_state.require_next_publication(callback)
-    assert type(callback).from_dict(callback.to_dict()).event_id == callback.event_id
-    with pytest.raises(ValidationError):
-        next_state.require_next_publication(public_event)
-    with pytest.raises(ValidationError):
-        next_state.require_next_publication(
-            replace(callback, session=replace(callback.session, session_id="other"))
         )
 
 

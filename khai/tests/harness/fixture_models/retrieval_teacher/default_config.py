@@ -19,6 +19,7 @@ class RetrievalTeacherTrainConfig(Document):
     """The fixture training section."""
 
     num_gpus: int = 1
+    epochs: int = 10
     gpu_ids: list[int] = Field(default_factory=lambda: [0])
 
 

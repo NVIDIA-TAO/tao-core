@@ -666,6 +666,98 @@ def test_a_plan_supervisor_run_stopped_with_a_call_pending_still_needs_reconcili
         with pytest.raises(ConflictError) as refused:
             await service.supervise_agent("session", supervisor, "plan-1", None, [])
         kept = await store.invocations.load(stopped.key)
-        assert (refused.value.code, supervisor.runs, kept.is_terminal) == ("agent_reconciliation_required", 0, False)
+        assert (refused.value.code, supervisor.runs, kept.is_terminal) == (
+            "agent_reconciliation_required",
+            0,
+            False,
+        )
+
+    asyncio.run(scenario())
+
+
+def test_post_notice_appends_it_without_a_model_call_and_dedups_a_retry(tmp_path):
+    """A plan-runtime notice lands in the transcript as a user-role ``notice`` naming its plan —
+    no invocation, no model call; the same request id is delivered once."""
+    from khai.core.errors import NotFoundError
+
+    async def scenario():
+        model = Model()
+        store, sessions, chat = await _open(tmp_path / "agent.db", model)
+        text = "[automatic] Plan plan-1 was submitted for execution."
+
+        await chat.post_notice("session", text, "plan-1", "plan-notice-plan-1-submitted-plan")
+
+        (message,) = (await sessions.restore("session")).transcript
+        assert (message.role, message.content, message.kind, message.plan_id) == (
+            Role.USER,
+            text,
+            "notice",
+            "plan-1",
+        )
+        assert model.requests == []
+        await chat.post_notice("session", text, "plan-1", "plan-notice-plan-1-submitted-plan")
+        assert len((await sessions.restore("session")).transcript) == 1
+        with pytest.raises(NotFoundError):
+            await chat.post_notice("missing", text, "plan-1", "notice-0")
+        await chat.close()
+
+    asyncio.run(scenario())
+
+
+def test_post_notice_is_refused_while_a_turn_runs(tmp_path):
+    from khai.core.errors import ConflictError
+
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def wait(request):
+            started.set()
+            await release.wait()
+            return LLMTurn(text="done", finish_reason=FinishReason.END_TURN)
+
+        store, sessions, chat = await _open(tmp_path / "agent.db", Model(wait))
+
+        handle = await chat.start_turn("session", "hi")
+        await started.wait()
+        with pytest.raises(ConflictError) as busy:
+            await chat.post_notice("session", "[automatic] Plan plan-1 ended.", "plan-1", "notice-2")
+        assert busy.value.info.code == "turn_in_progress"
+
+        release.set()
+        await handle.result()
+        await chat.post_notice("session", "[automatic] Plan plan-1 ended.", "plan-1", "notice-2")
+        assert (await sessions.restore("session")).transcript[-1].content == (
+            "[automatic] Plan plan-1 ended."
+        )
+        await chat.close()
+
+    asyncio.run(scenario())
+
+
+def test_the_request_view_keeps_only_the_latest_notice_per_plan(tmp_path):
+    """The agent's history shows notices as ``[automatic]`` user text: only the latest notice of
+    each plan, and none once the user has spoken past it; the transcript keeps them all."""
+
+    async def scenario():
+        model = Model()
+        store, sessions, chat = await _open(tmp_path / "agent.db", model)
+        await chat.post_notice("session", "[automatic] Plan plan-1 submitted.", "plan-1", "n-1")
+        await chat.post_notice("session", "[automatic] Plan plan-1 stage ended.", "plan-1", "n-2")
+        await chat.post_notice("session", "[automatic] Plan plan-2 submitted.", "plan-2", "n-3")
+
+        await _turn(chat, "hi")
+
+        contents = [m.content for m in model.requests[-1].messages]
+        assert "[automatic] Plan plan-1 submitted." not in contents  # superseded by its plan's next
+        assert "[automatic] Plan plan-1 stage ended." in contents
+        assert "[automatic] Plan plan-2 submitted." in contents
+
+        await _turn(chat, "and now?")
+
+        contents = [m.content for m in model.requests[-1].messages]
+        assert "[automatic] Plan plan-1 stage ended." not in contents  # older than the user's reply
+        assert "[automatic] Plan plan-2 submitted." not in contents
+        assert len((await sessions.restore("session")).transcript) == 7  # storage keeps them all
+        await chat.close()
 
     asyncio.run(scenario())

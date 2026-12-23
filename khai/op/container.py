@@ -9,8 +9,11 @@ directory of ``job.json`` is the Job's, so ``progress.jsonl`` and ``cancel`` sit
 ``JobRequest``; its payload is a ``PackJob`` (``payload_type`` ``khai.core.cv.payloads.OPERATION_TYPE``) whose
 relative paths resolve against ``--inputs`` (inputs staged by sha256) and ``--outputs``; every data path must sit
 under a mounted root (``packs.container.roots``; ``sealed`` only for a final benchmark Job) or the Job's own
-directories. One of three things runs:
+directories. One of four things runs:
 
+* a gear's decision (operation ``decide``): the Job's ``options`` are the decide request (``decisions``); the result
+  document (the decision, or the pending question) is written as an object and named by ``result.json``'s ``report``.
+  It needs no model pack and no GPU;
 * a runner component (``options.component``): its request goes to the component (``runtime.jobs``), its result
   document is written as an object and named by ``result.json``'s ``report``;
 * a dataset service (a plug-in's, ``plugins.registries().services``: probe, profile, snapshot, check_disjoint,
@@ -47,8 +50,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+import yaml
+
 import khai.core
 import khai.op
+from khai.core.cv.catalog.reader import task_digest, task_profiles
+from khai.core.cv.config.tuning import tunable_map
 from khai.core.cv.container import (
     CONTRACT_VERSION,
     DOMAIN,
@@ -72,30 +79,40 @@ from khai.core.cv.container import (
 )
 from khai.core.cv.defaults import load as load_defaults
 from khai.core.cv.loading import optional_module
-from khai.core.cv.payloads import OPERATION_TYPE
+from khai.core.cv.payloads import OPERATION_TYPE, SERVICE_TYPE
 from khai.core.cv.schema import CONTRACT_VERSION as PACK_CONTRACT_VERSION
+from khai.core.cv.schema.metrics import MetricDefinition, definition_digest
 from khai.core.cv.schema.packs import WORKER_MODULE, OutputFile, PackJob, PackResult, WorkerVerb
+from khai.core.cv.schema.service_job import ServiceJob
 from khai.core.cv.validation import PENDING_PREFIX, READ_CHUNK_BYTES, atomic_json
-from khai.core.cv.vocab import OPERATION_MODULE, ArtifactSchema, Device, ErrorCode, Operation, OpStatus
+from khai.core.cv.vocab import (
+    ArtifactSchema,
+    Device,
+    ErrorCode,
+    Operation,
+    OpStatus,
+)
+from khai.core.cv.workflows.declarations import Declarations, load_components
 from khai.core.errors import KhaiError, ValidationError
-from khai.op import flows, plugins, registry
+from khai.op import code, decisions, flows, plugins, registry, scorer_bundle, source
 from khai.op.environment import nvidia_gpus
 from khai.op.jobs import JobArtifacts, JobContext, invoke
 from khai.op.jobs.jobs import OBJECTS_DIR, pack_directory
-from khai.op.loader import discover
+from khai.op.loader import discover, model_manifests
 from khai.op.progress import Cancelled, Pace, Progress, active
 from khai.op.resolved import Resolved
 
 COMPONENT_OPTION = "component"                 # PackJob.options: the runner component a Job runs
 DATA_FIELDS = ("dataset", "training", "validation", "pool")   # PackJob fields holding {manifest, images} paths
-COMPONENT_OPERATIONS = (Operation.ANALYZE, Operation.MINE, Operation.PROFILE, Operation.MEASURE, Operation.DISTILL,
-                        Operation.QUANTIZE, Operation.COMPILE)  # the operations runner components run as
 KINDS = {ArtifactSchema.CHECKPOINT: "checkpoint", ArtifactSchema.TRAINING_STATE: "checkpoint", ArtifactSchema.ONNX_MODEL: "model",
          ArtifactSchema.ONNX_DATA: "model", ArtifactSchema.DATASET: "dataset", ArtifactSchema.DATASET_FILE: "dataset",
          ArtifactSchema.PREDICTIONS: "predictions", ArtifactSchema.OPERATION_LOG: "log",
          ArtifactSchema.TRACKING: "log"}   # schema -> ArtifactRef.kind
 NAMED_SCHEMAS = {LOG_FILE: ArtifactSchema.OPERATION_LOG, OutputFile.CHECKPOINT.value: ArtifactSchema.CHECKPOINT,
-                 OutputFile.TRAINING_STATE.value: ArtifactSchema.TRAINING_STATE}   # output file name -> schema
+                 OutputFile.TRAINING_STATE.value: ArtifactSchema.TRAINING_STATE,
+                 OutputFile.MINING_SCORES.value: ArtifactSchema.MINING_SCORES,
+                 OutputFile.CANDIDATE_EMBEDDINGS.value: ArtifactSchema.MINING_EMBEDDINGS,
+                 OutputFile.QUERY_EMBEDDINGS.value: ArtifactSchema.MINING_EMBEDDINGS}   # output file name -> schema
 SUFFIX_SCHEMAS = ((".onnx", ArtifactSchema.ONNX_MODEL), (".onnx.data", ArtifactSchema.ONNX_DATA),
                   (".json", ArtifactSchema.JSON), (".jsonl", ArtifactSchema.JSON))   # else a dataset file
 REQUEST_VERSION = 1                            # the JobRequest version this image reads
@@ -158,7 +175,7 @@ def native_job(job: Mapping[str, Any], paths: JobPaths) -> dict[str, Any]:
     output against the outputs.
     """
     resolved = {**job, "pack": str(pack_directory(job)), "checkpoint": _resolve(job["checkpoint"], paths.inputs),
-                "output": _resolve(job["output"], paths.outputs)}
+                "output": _resolve(job["output"], paths.outputs), "inputs_dir": str(paths.inputs)}
     for field in DATA_FIELDS:
         if field in job:
             resolved[field] = {key: _resolve(value, paths.inputs) for key, value in job[field].items()}
@@ -169,7 +186,7 @@ def _answer(job: Mapping[str, Any], artifacts: JobArtifacts, document: Any) -> d
     """Write a component's or a service's result document as an object; ``result.json`` names it (``report``)."""
     reference = artifacts.put_json(document, ArtifactSchema.RESULT)
     profiles = (job.get("options") or {}).get("task_profiles") or [""]
-    return {"contract_version": PACK_CONTRACT_VERSION, "operation": job["operation"], "model": job["model"],
+    return {"contract_version": PACK_CONTRACT_VERSION, "operation": job["operation"], "model": job.get("model", ""),
             "task_profile": profiles[0], "status": OpStatus.SUCCEEDED.value, "report": f"{OBJECTS_DIR}/{reference['sha256']}"}
 
 
@@ -179,30 +196,74 @@ def execute(job: Mapping[str, Any], paths: JobPaths, allowed: Sequence[Path]) ->
     """
     options = job.get("options") or {}
     artifacts = JobArtifacts(paths.inputs, paths.outputs)
-    active_operations = {operation for plugin in plugins.active() for operation in plugin.operations}
-    if Operation(job["operation"]) not in active_operations:
-        stacks = ", ".join(plugin.name for plugin in plugins.active())
-        raise ValidationError(ErrorCode.UNSUPPORTED_OPERATION.value,
-                              f"Operation {job['operation']} is not offered by the active stacks ({stacks})")
-    if COMPONENT_OPTION in options:
+    _require_offered(job["operation"])
+    operation = job["operation"]
+    flows.install_task_contract({**job, "inputs_dir": str(paths.inputs)})  # any Job may stage its task's contract
+    services = plugins.registries().services
+    if operation == Operation.DECIDE:
+        result = _answer(
+            job, artifacts, decisions.decide(options, plugins.registries().decisions, paths.inputs)
+        )
+    elif operation == Operation.RUN_CODE:
+        if job.get("sealed_grant"):
+            raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, "A code bundle never reads the sealed benchmark")
+        result = _answer(job, artifacts, code.run_code(options, artifacts, paths.inputs, paths.outputs / "files"))
+    elif operation == Operation.READ_SOURCE:
+        result = _answer(job, artifacts, source.read_source(options))
+    elif operation == Operation.EVALUATE_PREDICTIONS:
+        result = _answer(
+            job, artifacts,
+            scorer_bundle.evaluate_predictions(job, options, artifacts, paths.inputs, paths.outputs))
+    elif COMPONENT_OPTION in options:
         with tempfile.TemporaryDirectory() as workspace:
             context = JobContext(artifacts, Path(workspace), resolved=Resolved.of(job))
             result = _answer(job, artifacts, invoke(job, context))
-    elif job["operation"] in plugins.registries().services:
-        result = _answer(job, artifacts, plugins.registries().services[Operation(job["operation"])](options, artifacts))
+    elif operation in services:
+        result = _answer(job, artifacts, services[operation](options, artifacts))
     else:
-        resolved = native_job(job, paths)
-        require_inside(resolved, allowed)
-        if Path(resolved["output"]) != paths.outputs.resolve():
-            raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, "A native Job writes into --outputs (output: \".\")")
-        result = flows.run(resolved)
+        result = _execute_pack(job, paths, allowed)
     return result, artifacts.schemas
+
+
+def _require_offered(operation: str) -> None:
+    active_operations = {operation for plugin in plugins.active() for operation in plugin.operations}
+    if active_operations:
+        active_operations.add(Operation.RUN_CODE.value)
+        active_operations.add(Operation.READ_SOURCE.value)
+        active_operations.add(Operation.EVALUATE_PREDICTIONS.value)
+    if operation not in active_operations:
+        stacks = ", ".join(plugin.name for plugin in plugins.active())
+        raise ValidationError(ErrorCode.UNSUPPORTED_OPERATION.value,
+                              f"Operation {operation} is not offered by the active stacks ({stacks})")
+
+
+def _execute_service(job: Mapping[str, Any], paths: JobPaths) -> tuple[dict[str, Any], dict[str, str]]:
+    operation = job["operation"]
+    _require_offered(operation)
+    tables = plugins.registries()
+    artifacts = JobArtifacts(paths.inputs, paths.outputs)
+    if operation == Operation.DECIDE:
+        document = decisions.decide(job["options"], tables.decisions, paths.inputs)
+    elif operation in tables.services:
+        document = tables.services[operation](job["options"], artifacts)
+    else:
+        raise ValidationError(ErrorCode.UNSUPPORTED_OPERATION.value, f"No registered service for {operation}")
+    return _answer(job, artifacts, document), artifacts.schemas
+
+
+def _execute_pack(job: Mapping[str, Any], paths: JobPaths, allowed: Sequence[Path]) -> dict[str, Any]:
+    """Adapt a native model operation to the pack runtime after checking its mounted paths."""
+    resolved = native_job(job, paths)
+    require_inside(resolved, allowed)
+    if Path(resolved["output"]) != paths.outputs.resolve():
+        raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, 'A native Job writes into --outputs (output: ".")')
+    return flows.run(resolved)
 
 
 def _schema(relative: str, objects: Mapping[str, str]) -> str:
     """The ``ArtifactSchema`` of one output file: an object's recorded schema, else the operation log, the experiment
-    tracker's files, the checkpoint, the training state, an ONNX graph or its external data, JSON (``.json`` /
-    ``.jsonl``) or a dataset file.
+    tracker's files, the checkpoint, the training state, the mining scores and their embedding matrices, an ONNX
+    graph or its external data, JSON (``.json`` / ``.jsonl``) or a dataset file.
     """
     name = Path(relative).name
     if relative.startswith(f"{OBJECTS_DIR}/") and name in objects:
@@ -271,7 +332,7 @@ def visible_gpus() -> int:
             return torch.cuda.device_count()
         except ImportError:   # no torch here: ask the driver
             return len(nvidia_gpus()[0])
-        except Exception:   # no driver: nothing to count on
+        except OSError:   # the driver could not be asked: nothing to count on
             return 0
     return len([device for device in devices.split(",") if device.strip()])
 
@@ -340,12 +401,22 @@ def run(paths: JobPaths, values: Mapping[str, Any]) -> Exit:
     objects, code = {}, Exit.SUCCEEDED
     try:
         LOG.info("operation %s (%s), key %s", request.operation, request.stage, request.idempotency_key)
-        if request.payload_type != OPERATION_TYPE or request.version != REQUEST_VERSION:
+        reader = {OPERATION_TYPE: PackJob, SERVICE_TYPE: ServiceJob}.get(request.payload_type)
+        if reader is None or request.version != REQUEST_VERSION:
             raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, f"Unsupported payload {request.payload_type} v{request.version}")
-        job = PackJob.check(request.payload, "operation payload")
         with active(progress):
             progress.check()
-            result, objects = execute(job, paths, places(paths, request, values["roots"]))
+            if reader is ServiceJob:
+                try:
+                    job = ServiceJob.check(request.payload, "service payload")
+                except ValueError as error:
+                    raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, str(error)) from None
+                if job["operation"] != request.operation:
+                    raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, "Job and payload operations differ")
+                result, objects = _execute_service(job, paths)
+            else:
+                job = PackJob.check(request.payload, "operation payload")
+                result, objects = execute(job, paths, places(paths, request, values["roots"]))
         atomic_json(paths.outputs / RESULT_FILE, PackResult.check(_stamp(result, started), "result"))
     except KhaiError as error:
         code = _failure(error)
@@ -397,24 +468,32 @@ def idle(heartbeat: Path | None, values: Mapping[str, Any]) -> Exit:
 
 
 def operations() -> dict[str, int]:
-    """The operations this image runs (native flows, dataset services, component operations), each at the CV
-    contract version (``khai.core.cv.schema.CONTRACT_VERSION``).
+    """The operations this image runs (native flows, dataset services, component operations — the base ones of
+    ``vocab.Operation`` and the names a stack offers of its own), each at the CV contract version
+    (``khai.core.cv.schema.CONTRACT_VERSION``).
     """
-    names = {operation for plugin in plugins.active() for operation in plugin.operations}
-    return {name.value: PACK_CONTRACT_VERSION for name in sorted(names)}
+    names = {str(operation) for plugin in plugins.active() for operation in plugin.operations}
+    if names:  # every image with a stack runs code and scorer bundles (``khai.op.code``, ``khai.op.scorer_bundle``)
+        names.add(Operation.RUN_CODE.value)
+        names.add(Operation.READ_SOURCE.value)
+        names.add(Operation.EVALUATE_PREDICTIONS.value)
+    return {name: PACK_CONTRACT_VERSION for name in sorted(names)}
+
+
+def _plugin_methods(plugin: Any) -> list[Any]:
+    """The registry methods the plug-in's package declares."""
+    package = plugin.register.__module__.rpartition(".")[0]
+    return [method for method in registry.methods()
+            if method.__module__ == package or method.__module__.startswith(package + ".")]
 
 
 def stacks() -> dict[str, Any]:
-    """The active plug-ins: ``{stack name: {operation: [method names]}}`` — the methods registered for each
-    operation's module (``vocab.OPERATION_MODULE``; operations without a module list ``[]``).
+    """The active plug-ins: ``{stack name: {operation: [method names]}}`` — the stack's registered methods that
+    serve each operation (``registry.Method.operations``; operations no method serves list ``[]``).
     """
-    def stack_methods(plugin):
-        package = plugin.register.__module__.rpartition(".")[0]
-        return {(method.module, method.name) for method in registry.methods()
-                if method.__module__ == package or method.__module__.startswith(package + ".")}
-    return {plugin.name: {operation.value: sorted(name for module, name in stack_methods(plugin)
-                                                if module == OPERATION_MODULE.get(operation))
-                          for operation in sorted(plugin.operations, key=lambda op: op.value)}
+    return {plugin.name: {operation: sorted(method.name for method in _plugin_methods(plugin)
+                                          if operation in map(str, method.operations))
+                          for operation in sorted(str(offered) for offered in plugin.operations)}
             for plugin in plugins.active()}
 
 
@@ -426,17 +505,290 @@ def versions() -> dict[str, Any]:
     return {**versions, **plugins.active_distributions()}
 
 
+def _catalog() -> dict[str, Any]:
+    """``capabilities.catalog``: the active plug-ins' pack manifests by model id (the reader behind
+    ``khai-op list``), sorted for a deterministic document.
+    """
+    manifests = sorted(model_manifests().values(), key=lambda manifest: manifest["id"])
+    return {manifest["id"]: manifest for manifest in manifests}
+
+
+def _declaring_tasks() -> dict[str, Any]:
+    """``capabilities.tasks``: the task contracts this image's declared ``tasks`` packages hold,
+    each with its ``task_digest`` (``sha256``): the host joins them over the site's documents,
+    refuses one id under two digests, and stages the contract into a Job whose image does not
+    publish it.
+    """
+    return {
+        profile.id: {"sha256": task_digest(profile), "contract": profile.model_dump(mode="json")}
+        for profile in sorted(task_profiles().values(), key=lambda profile: profile.id)
+    }
+
+
+def _declaring_metrics(gears: Mapping[str, Any]) -> dict[str, Any]:
+    """``capabilities.metrics``: every metric definition this image publishes — the metrics of its
+    declared task contracts and the gear-declared metrics (``gear.yaml`` ``metrics:`` /
+    ``metrics.yaml``, already checked into ``capabilities.gears``) — keyed by metric id with the
+    definition's digest. One id under two different definitions is a ``schema`` error.
+    """
+    published: dict[str, dict[str, Any]] = {}
+    for profile in task_profiles().values():
+        for metric in profile.metrics:
+            published[metric.id] = metric
+    for entry in gears.values():
+        for declaration in (entry or {}).get("metrics") or []:
+            metric = MetricDefinition.parse(declaration, "gear metric declaration")
+            known = published.get(metric.id)
+            if known is not None and definition_digest(known) != definition_digest(metric):
+                raise ValidationError(
+                    ErrorCode.SCHEMA.value,
+                    f"metric {metric.id} is published by both a task contract and a gear "
+                    "with different definitions",
+                )
+            published[metric.id] = metric
+    return {
+        metric.id: {"sha256": definition_digest(metric), "definition": metric.model_dump(mode="json")}
+        for metric in sorted(published.values(), key=lambda metric: metric.id)
+    }
+
+
+def _scoring() -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(capabilities.scoring, capabilities.scorer_bundles)``: the task profiles this image's
+    declaring plug-ins register a scorer for, each ``{scorer, bundle, requires}`` naming the class
+    and the bundle that carries it (the declaring ``scoring_package``'s bundle, sha256-keyed:
+    ``scorer_bundle.build_bundle``) — the host refuses a plan whose KPI needs a task's metrics no
+    described image can score, and stages the bundle into an ``evaluate_predictions`` Job.
+    """
+    return scorer_bundle.published_scoring()
+
+
+def _task_analyzers() -> dict[str, Any]:
+    """The analyzer vocabulary and defaults this image owns, keyed by shared task-profile id."""
+    packages = tuple(plugin.register.__module__.rpartition(".")[0] for plugin in plugins.declaring())
+    return {
+        profile: {
+            "failure_kinds": list(analyzer.failure_kinds),
+            "default_options": dict(analyzer.default_options),
+        }
+        for profile, analyzer in sorted(plugins.registries().analyzers.items())
+        if any(analyzer.__module__ == package or analyzer.__module__.startswith(package + ".")
+               for package in packages)
+    }
+
+
+def _key_sorted(value: Any) -> Any:
+    """``value`` with every mapping's keys sorted (lists keep their order): the describe document's
+    byte order must not follow ``entry_points()`` or plug-in iteration order.
+    """
+    if isinstance(value, dict):
+        return {key: _key_sorted(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_key_sorted(item) for item in value]
+    return value
+
+
+def _methods() -> dict[str, Any]:
+    """``capabilities.methods``: ``{"<module>.<method>": {"operation", "schema", "defaults", "built", …}}`` —
+    the params contract each method the active plug-ins registered declares (its ``params_model`` and
+    ``defaults``), whether it is built (``built: false``: a registered skeleton, which the host routes no Job
+    to) and its ``experimental`` mark when it declares one, sorted
+    for a deterministic document. The host validates a Job's ``options.methods`` against it.
+    """
+    methods = {}
+    for plugin in plugins.active():
+        for method in _plugin_methods(plugin):
+            methods[f"{method.module}.{method.name}"] = method.contract()
+    return dict(sorted(methods.items()))
+
+
+def _configurations() -> dict[str, Any]:
+    """``capabilities.configurations``: each catalog model's ``{"schema", "defaults", "tunable",
+    "legacy"}`` — the worker-side resolution (``config.loader`` through the manifests, the
+    ``automl`` marks collected by ``config.tuning.tunable_map``, and the config's declared legacy
+    drop list), sorted by model id for a deterministic document. The host reads schema, defaults
+    and tunable ranges from it instead of importing the model configurations.
+    """
+    configurations = {}
+    for manifest in model_manifests().values():
+        schema = manifest["config_schema"]
+        configurations[manifest["id"]] = {
+            "schema": schema,
+            "defaults": manifest["defaults"],
+            "tunable": tunable_map(schema),
+            "legacy": list(manifest.get("legacy") or []),
+        }
+    return dict(sorted(configurations.items()))
+
+
+def _yaml_file(path: Path) -> dict[str, Any]:
+    """A YAML file's mapping (``{}`` when absent)."""
+    return yaml.safe_load(path.read_text()) if path.is_file() else {}
+
+
+def _components(root: Path) -> dict[str, Any]:
+    """The checked ``components.yaml`` of a gear folder (``declarations.load_components``); a file the
+    check refuses is a ``schema`` error naming it — an image must not describe a component the host
+    would refuse.
+    """
+    try:
+        return load_components(root)
+    except ValueError as error:
+        raise ValidationError(ErrorCode.SCHEMA.value, str(error)) from None
+
+
+def _gear_decisions(gear: Mapping[str, Any]) -> dict[str, Any]:
+    """``capabilities.gears.<name>.decisions``: per decision point ``gear.yaml`` names, its
+    component and the component's input and output schemas, taken from the registered decisions
+    (``Registries.decisions``) and sorted by point. ``ValidationError`` (``unknown_id``) for a
+    component no active plug-in registers.
+    """
+    registered = plugins.registries().decisions
+    listed = {}
+    for point, declared in sorted((gear.get("decisions") or {}).items()):
+        component = declared["component"]
+        if component not in registered:
+            raise ValidationError(
+                ErrorCode.UNKNOWN_ID.value,
+                f"gear.yaml of {gear.get('name')} names the decision component {component} for the point "
+                f"{point}, which no active plug-in registers (registered: {', '.join(sorted(registered)) or 'none'})")
+        listed[point] = {"component": component,
+                         "input_schema": dict(registered[component].input_schema),
+                         "output_schema": dict(registered[component].output_schema)}
+    return listed
+
+
+def _gears() -> dict[str, Any]:
+    """``capabilities.gears.<name>``: the gear declarations of each plug-in this image declares
+    (``plugins.declaring()``: the ``KHAI_DECLARES`` stack, every active one when unset) —
+    ``gear.yaml``, ``steps.yaml``, ``components.yaml`` and ``workflows/*.yaml`` under its
+    ``gear_root`` — as data, and the gear's ``decisions`` (``_gear_decisions``); the host installs
+    the joined documents as its step-type, component and workflow catalog
+    (``core.cv.workflows.declarations``). ``gear.yaml`` travels whole under ``gear``:
+    ``addresses``, ``state``, ``workflow``, ``defaults``, ``result``, ``guide`` and each decision
+    point's ``answer`` and ``guide`` beside its component; a step type's ``layout`` travels in its
+    ``steps.yaml`` entry. ``<name>`` is the gear's name; a repo that is only an image of a gear
+    (no ``gear.yaml``) is filed under its stack's name with ``gear: null``, and its step types
+    name their gear themselves.
+    """
+    gears = {}
+    for plugin in plugins.declaring():
+        root = plugin.gear_root
+        if root is None:
+            continue
+        gear = _yaml_file(root / "gear.yaml")
+        workflows = {}
+        folder = root / "workflows"
+        if folder.is_dir():
+            for path in sorted(folder.glob("*.yaml")):
+                config = _yaml_file(path)
+                workflows[config.get("id") or path.stem] = config
+        steps_doc = _yaml_file(root / "steps.yaml") or {}
+        slots = steps_doc.pop("slots", None)
+        entry = {
+            "gear": gear or None,  # a second image of a gear ships no gear.yaml
+            "steps": steps_doc,
+            "components": _components(root),
+            "workflows": workflows,
+            "decisions": _gear_decisions(gear),
+        }
+        if slots:
+            entry["slots"] = slots
+        preparations = _yaml_file(root / "preparations.yaml")
+        if preparations:
+            tables = plugins.registries()
+            missing = {
+                name for name in preparations
+                if name not in plugin.operations or tables.service_owners.get(name) != plugin.name
+            }
+            if missing:
+                raise ValidationError(ErrorCode.SCHEMA.value, f"Unregistered preparation services: {sorted(missing)}")
+            entry["preparations"] = preparations
+        schemas = _yaml_file(root / "schemas.yaml")
+        if schemas:
+            entry["schemas"] = schemas
+        metrics = _metrics_file(root, gear)
+        if metrics:
+            entry["metrics"] = metrics
+        gears[gear.get("name") or plugin.name] = entry
+    return dict(sorted(gears.items()))
+
+
+def _metrics_file(root: Path, gear: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The gear entry's metric declarations: the ``metrics:`` list of its ``gear.yaml`` and the
+    ``metrics.yaml`` file a repo without a ``gear.yaml`` may ship instead, each checked as a
+    ``khai.cv.metric-definition.v1`` document (``GearEntry.metrics``). The same id twice — in
+    either source — is a ``schema`` error unless the definitions are identical.
+    """
+    declared = [*(gear.get("metrics") or []), *(_yaml_file(root / "metrics.yaml") or [])]
+    seen: dict[str, Any] = {}
+    for entry in declared:
+        metric = MetricDefinition.parse(entry, f"metric declaration of {root.name}")
+        dump = metric.model_dump(mode="json")
+        if metric.id in seen and seen[metric.id] != dump:
+            raise ValidationError(
+                ErrorCode.SCHEMA.value,
+                f"metric {metric.id} is declared twice with different definitions in {root.name}",
+            )
+        seen[metric.id] = dump
+    return list(seen.values())
+
+
+def _provides() -> dict[str, Any]:
+    """``capabilities.provides.<name>``: the capabilities this image offers a bound model — each
+    ``{operation, bound, request, gives}`` entry the declaring plug-ins publish (``StackPlugin.
+    provides``). A ``{capability: name, of: bound_model}`` build entry resolves to the
+    ``operation.<model>`` component of the entry named ``name``. ``ValidationError`` for a name
+    two plug-ins give or an operation the declaring plug-in does not offer.
+    """
+    provides = {}
+    for plugin in plugins.declaring():
+        for name, entry in (plugin.provides or {}).items():
+            if name in provides:
+                raise ValidationError(
+                    ErrorCode.SCHEMA.value,
+                    f"capability {name} provided by both {provides[name]['_plugin']} and {plugin.name}")
+            operation = (entry or {}).get("operation")
+            if operation not in plugin.operations:
+                raise ValidationError(
+                    ErrorCode.SCHEMA.value,
+                    f"capability {name} of {plugin.name} names operation {operation}, "
+                    "which it does not offer")
+            provides[name] = {**dict(entry), "_plugin": plugin.name}
+    return {name: {key: value for key, value in entry.items() if key != "_plugin"}
+            for name, entry in sorted(provides.items())}
+
+
+def gear_declarations() -> Declarations:
+    """The gear declarations this image describes (``capabilities.gears``) as a ``Declarations``:
+    what a process of this image installs to resolve a module's default method the way the host
+    does (``khai.core.cv.resolved.methods_table``)."""
+    return Declarations.model_validate({"gears": _gears()})
+
+
 def describe() -> dict[str, Any]:
     """``khai-op describe``: the ``Describe`` document of this image (its exit codes and versions under
-    ``capabilities``).
+    ``capabilities``), with every mapping's keys sorted so the same image gives the same bytes.
     """
+    gears = _gears()
+    scoring, scorer_bundles = _scoring()
     document = {"container_contract": CONTRACT_VERSION, "domain": DOMAIN, "entrypoint": ENTRYPOINT,
                 "version": khai.op.__version__, "verbs": dict(VERBS), "operations": operations(),
                 "capabilities": {"payload_type": OPERATION_TYPE, "models": sorted(discover()),
-                                 "stacks": stacks(), VERSIONS: versions(),
+                                 "stacks": stacks(), "catalog": _catalog(), "methods": _methods(),
+                                 "configurations": _configurations(), "gears": gears,
+                                 "plugins": {plugin.name: {"khai_api": dict(plugin.khai_api or {})}
+                                             for plugin in plugins.declaring()},
+                                 "provides": _provides(),
+                                 "slots": {plugin.name: dict(plugin.pack_slots)
+                                           for plugin in plugins.active() if plugin.pack_slots},
+                                 "tasks": _declaring_tasks(), "metrics": _declaring_metrics(gears),
+                                 "scoring": scoring, "scorer_bundles": scorer_bundles,
+                                 "scorer_runtime": scorer_bundle.scorer_runtime(),
+                                 "task_analyzers": _task_analyzers(),
+                                 VERSIONS: versions(),
                                  "exit_codes": {str(int(code)): meaning for code, meaning in EXIT_CODES.items()},
                                  "job_states": dict(JOB_STATES)}}
-    return dict(Describe.check(document, "describe"))
+    return _key_sorted(dict(Describe.check(document, "describe")))
 
 
 def _worker(verb: WorkerVerb, options: Mapping[str, str], timeout: float) -> tuple[dict[str, Any] | None, str]:
@@ -480,5 +832,6 @@ def check() -> tuple[CheckResult, ...]:
     return tuple(checks)
 
 
-__all__ = ["COMPONENT_OPERATIONS", "VERSIONS", "JobOutcome", "JobPaths", "check", "describe", "execute", "idle", "native_job",
+__all__ = ["VERSIONS", "JobOutcome", "JobPaths", "check", "describe", "execute", "gear_declarations", "idle",
+           "native_job",
            "operations", "places", "require_inside", "run", "settings", "versions", "visible_gpus", "write_manifest"]

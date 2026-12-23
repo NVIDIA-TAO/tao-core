@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The VLM check of a Data Gear session's preflight: the gap analysis' VLM endpoint, asked from inside the
-gear container that runs the gap analysis (``GearSite.check_vlm``), before the gear's long work starts.
+gear container that runs the gap analysis (``ExecutionSite.check_vlm``), before the gear's long work starts.
 
 The check is one Responses request with a tiny image, as the gap analysis (Astra) sends: from the same
 image, network, GPUs and credential as its Jobs, so an endpoint only the gateway's host reaches (a

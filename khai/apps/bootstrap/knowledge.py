@@ -4,7 +4,7 @@
 """Compose optional local RAG providers and role-specific retrieval policies."""
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from khai.core.contracts.scope import AccessScope
 from khai.core.telemetry import TelemetryRecorder
@@ -15,10 +15,10 @@ from khai.harness.agents.retrieval import (
     RetrievalQuery,
 )
 
-from khai.apps.config.knowledge import KnowledgeSettings
+from khai.integrations.knowledge.store import SQLiteRAGConfig, SQLiteRAGStore
 
-if TYPE_CHECKING:
-    from khai.integrations.knowledge.store import SQLiteRAGStore
+from khai.apps.bootstrap.providers import provider_module
+from khai.apps.config.knowledge import KnowledgeSettings
 
 
 @dataclass(frozen=True)
@@ -37,17 +37,10 @@ async def open_knowledge(
     settings: KnowledgeSettings, scope: AccessScope, *, telemetry: TelemetryRecorder | None = None
 ) -> KnowledgeResources:
     """Initialize the configured provider only when the application explicitly enables RAG."""
-    from khai.integrations.knowledge.embeddings import (
-        EndpointEmbeddingConfig,
-        EndpointEmbeddingProvider,
-        LocalCPUEmbeddingConfig,
-        LocalCPUEmbeddingProvider,
-    )
-    from khai.integrations.knowledge.store import SQLiteRAGConfig, SQLiteRAGStore
-
+    embeddings = provider_module("embedding", settings.backend)
     if settings.backend == "local":
-        embedder = await LocalCPUEmbeddingProvider.open(
-            LocalCPUEmbeddingConfig(
+        embedder = await embeddings.LocalCPUEmbeddingProvider.open(
+            embeddings.LocalCPUEmbeddingConfig(
                 model_directory=settings.model_directory,
                 model=settings.model,
                 document_prefix=settings.document_prefix,
@@ -57,8 +50,8 @@ async def open_knowledge(
             telemetry=telemetry,
         )
     else:
-        embedder = EndpointEmbeddingProvider(
-            EndpointEmbeddingConfig(
+        embedder = embeddings.EndpointEmbeddingProvider(
+            embeddings.EndpointEmbeddingConfig(
                 base_url=settings.base_url,
                 model=settings.model,
                 revision=settings.revision,

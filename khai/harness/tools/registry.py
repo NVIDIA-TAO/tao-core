@@ -20,6 +20,7 @@ from khai.core.validation import require_non_empty
 from khai.harness.agents.definitions import ToolRef
 
 if TYPE_CHECKING:
+    from khai.harness.agents.guides import AgentGuides
     from khai.harness.agents.task_agent import AgentRun
     from khai.harness.context.checkpoints import CheckpointSink, LoopCheckpoint
 
@@ -46,13 +47,16 @@ class ToolContext:
     ``plan-command`` action posted a plan command. ``invocation_id`` is local runtime identity;
     ``checkpoint`` persists original private progress before external effects, and
     ``last_checkpoint`` lets failure handling preserve pending calls without inventing results.
-    ``user_prompts`` are the conversation's user prompts up to this turn's, oldest first
-    (``{"message_id", "text"}``; a sub-agent's run sees its turn's): a plan the turn creates keeps those
-    since the conversation's plan before it in its record (``plan.json``), and a proposal or plan
-    command the turn makes names the last, this turn's, as the request it came from. ``handoff`` is the
-    task a sub-agent's run was handed (its ``to_input()``: the CV agent's ``instruction`` and
-    ``intent``), None in the gateway agent's own turn.
-    """
+    ``user_texts`` are the session's user message texts, for actions the service itself checks
+    against what the user stated (never model arguments). ``user_prompts`` are the conversation's
+    user prompts up to this turn's, oldest first (``{"message_id", "text"}``; a sub-agent's run
+    sees its turn's): a plan the turn creates keeps those since the conversation's plan before it
+    in its record (``plan.json``), and a proposal or plan command the turn makes names the last,
+    this turn's, as the request it came from. ``handoff`` is the task a sub-agent's run was handed
+    (its ``to_input()``: the CV agent's ``instruction`` and ``intent``), None in the gateway
+    agent's own turn. ``guides`` is the calling agent's loaded guide set (``agents/guides.py``,
+    None for an agent without guides); ``shown`` is the guide topics a refusal already attached
+    this invocation, so a guide's text rides one refusal per topic."""
 
     owner: str
     session: SessionKey | None = None
@@ -60,14 +64,22 @@ class ToolContext:
     max_handoffs: int = 0
     created_plan_id: str | None = None
     posted_command: bool = False
-    invocation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    parent_invocation_id: str | None = None
-    checkpoint: "CheckpointSink | None" = field(default=None, repr=False)
-    last_checkpoint: "LoopCheckpoint | None" = field(default=None, repr=False)
+    request_message: Mapping[str, Any] | None = None
+    user_texts: tuple[str, ...] = ()
     # Tool-supplied facts for the public reply, shared across handoffs within this turn.
     reply_notices: dict[str, str] = field(default_factory=dict)
     user_prompts: tuple[Mapping[str, str], ...] = ()
     handoff: Mapping[str, Any] | None = None
+    guides: "AgentGuides | None" = field(default=None, repr=False)
+    shown: set[str] = field(default_factory=set)
+    # Attachments a tool of this context adds to its run's result next to the report: the
+    # ``plan-propose`` action leaves the proposal's agent view here for the ``cv_agent`` tool's
+    # caller to see (``AgentRun.attachments``).
+    attachments: dict[str, Any] = field(default_factory=dict)
+    invocation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    parent_invocation_id: str | None = None
+    checkpoint: "CheckpointSink | None" = field(default=None, repr=False)
+    last_checkpoint: "LoopCheckpoint | None" = field(default=None, repr=False)
 
 
 class ToolHandler(Protocol):

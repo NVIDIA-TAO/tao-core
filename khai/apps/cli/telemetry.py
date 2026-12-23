@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from khai.apps.cli.client import GatewayClient, GatewayError
+from khai.apps.telemetry import html
+from khai.apps.telemetry.snapshot import ReportSnapshot
 
 FILTER_FIELDS = (
     "component",
@@ -221,9 +223,6 @@ def _export_report(
     client: GatewayClient, args: argparse.Namespace, selection: dict[str, Any], out: TextIO
 ) -> None:
     """Capture once, render locally, and publish only complete report files."""
-    from khai.apps.telemetry.html import write_html
-    from khai.apps.telemetry.snapshot import ReportSnapshot
-
     destination = args.output.expanduser()
     bundle = args.format == "report"
     # Never replace a directory: it may contain unrelated files or a previous report being read.
@@ -243,7 +242,7 @@ def _export_report(
                 staging = Path(tempfile.mkdtemp(prefix=".khai-report-", dir=destination.parent))
                 for name, render in (
                     ("report.json", snapshot.write_json),
-                    ("report.html", lambda handle: write_html(snapshot, handle, json_link=True)),
+                    ("report.html", lambda handle: html.write_html(snapshot, handle, json_link=True)),
                 ):
                     path = staging / name
                     # Match the private export-file permissions used by NamedTemporaryFile.
@@ -278,7 +277,7 @@ def _export_report(
                     if args.format == "json":
                         snapshot.write_json(handle)
                     else:
-                        write_html(snapshot, handle)
+                        html.write_html(snapshot, handle)
                     handle.flush()
                     os.fsync(handle.fileno())
                 if args.force:

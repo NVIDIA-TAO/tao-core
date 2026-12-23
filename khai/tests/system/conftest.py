@@ -1,42 +1,57 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The system tier needs every gear package installed: the gear repositories' operation plug-ins
-(``khai.stacks``). The gear rules are khai's own (``khai.harness.cv.runner.gears``), so no
+(``khai.stacks``). The gear rules are the gears' own (each stack's ``gear/`` folder and decisions), so no
 ``khai.gears`` entry point is needed or read.
 
 Asked for by path (``pytest tests/system``), a missing gear package stops the run and names the
 missing entry points. In a run of the whole suite (``pytest``), the tier is left out and one line
 of the summary says why, so the other suites run in an environment without the gear packages.
 
-khai reads only its built-in model configuration (``siglip2-pas``). The tier also runs tao-pytorch's
-other models, whose configurations have not moved to khai yet, so it declares them itself: when
-this conftest is configured (module-level calls at collection need them) until collection ends, and
-again around each system test, like the harness suites' fixture models.
+The model configurations the tier's modules read at collection are the plug-ins' own: the model
+plug-in's ``config_package`` declares them, and ``khai.op.plugins.active`` pushes that declaration
+when the plug-ins load, the way production does. The conftest loads them that way — ``reset`` then
+``active``, so a ``plugin_specs`` an earlier suite left does not keep them out — rather than
+installing a second declaration itself (two declarations of one model is a duplicate id). The
+declarations are in place from configure time (collection imports the models) until collection
+ends, and again around each system test; each time they are dropped again (``reset``), so the
+other suites of a whole run see no plug-in declaration this tier loaded.
 """
 import contextlib
-import importlib
 import importlib.metadata
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from compute_jobs import close_all, close_since, open_count
+from describe_fixtures import declarations as fixture_declarations
 
-from khai.core.cv.config import installed
+from khai.core.cv.workflows.declarations import installed as install_declarations
+from khai.op import plugins
 
 REQUIRED = {
     "khai.stacks": ("data", "model", "deploy"),
 }
-GEAR_CONFIG = "khai_pytorch.config"  # the module whose ``CONFIG`` declares tao-pytorch's models
 SYSTEM_DIR = Path(__file__).resolve().parent
 _COLLECTION_MODELS = contextlib.ExitStack()
 
 sys.path.insert(0, str(SYSTEM_DIR))  # cv_support importable as a plain module
 
 
-def gear_models() -> contextlib.AbstractContextManager:
-    """Declare tao-pytorch's model configurations (``khai_pytorch.config.CONFIG``) for a block."""
-    return installed(importlib.import_module(GEAR_CONFIG).CONFIG)
+@contextlib.contextmanager
+def loaded_plugins() -> Iterator[None]:
+    """Load the stack plug-ins as production does for a block: ``plugins.active`` pushes each
+    plug-in's ``config_package`` as a configuration declaration. ``reset`` first drops the caches
+    and the ``plugin_specs`` an earlier suite may have left (``plugin_specs(())`` empties them
+    without touching ``active``'s cache, so ``active`` alone would not push them again); ``reset``
+    after the block drops what it loaded."""
+    plugins.reset()
+    plugins.active()
+    try:
+        yield
+    finally:
+        plugins.reset()
 
 
 def missing_entry_points() -> list[str]:
@@ -66,7 +81,8 @@ def pytest_configure(config: pytest.Config) -> None:
             returncode=1,
         )
     if not missing:
-        _COLLECTION_MODELS.enter_context(gear_models())
+        _COLLECTION_MODELS.enter_context(loaded_plugins())
+        _COLLECTION_MODELS.enter_context(install_declarations(fixture_declarations()))
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
@@ -77,7 +93,8 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
     stack = contextlib.ExitStack()
-    stack.enter_context(gear_models())
+    stack.enter_context(loaded_plugins())
+    stack.enter_context(install_declarations(fixture_declarations()))
     item._gear_models = stack
 
 

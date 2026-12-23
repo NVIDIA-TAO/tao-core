@@ -127,7 +127,7 @@ def parse_source(source: SourceInput) -> ParsedSource:
 def _parse_pdf(data: bytes) -> tuple[tuple[TextPage, ...], str]:
     failure = None
     try:
-        from pypdf import PdfReader
+        from pypdf import PdfReader  # optional: rag-pdf
     except ImportError:
         failure = ProviderError(
             "knowledge_parser_unavailable", "Install the rag-pdf extra for PDF sources"

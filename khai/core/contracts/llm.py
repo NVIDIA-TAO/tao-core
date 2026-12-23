@@ -249,6 +249,7 @@ class LLMRequest(WireRecord):
     messages: tuple[Message, ...]
     tools: tuple[ToolDefinition, ...] = ()
     response_schema: Mapping[str, Any] | None = None
+    tool_choice: Mapping[str, Any] | None = None
 
     def _validate(self) -> None:
         require_non_empty("request_id", self.request_id)
@@ -311,13 +312,6 @@ class TokenUsage(WireRecord):
         if self.reasoning_output_tokens is not None and self.output_tokens is not None:
             if self.reasoning_output_tokens > self.output_tokens:
                 raise ValidationError("invalid_usage", "Reasoning tokens exceed output tokens")
-
-    @property
-    def total_tokens(self) -> int | None:
-        if self.input_tokens is None or self.output_tokens is None:
-            return None
-        return self.input_tokens + self.output_tokens
-
 
 @dataclass(frozen=True, kw_only=True)
 class LLMTurn(WireRecord):

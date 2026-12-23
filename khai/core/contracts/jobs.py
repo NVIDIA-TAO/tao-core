@@ -16,7 +16,7 @@ Job and Project identities unchanged.
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from pathlib import PurePosixPath
 from typing import Any, Mapping
@@ -156,6 +156,10 @@ HOST_GATEWAY_ALIAS = "host.docker.internal"
 class ContainerSpec(WireRecord):
     """Pinned image and explicit entrypoint/arguments for a container operation.
 
+    Every container the worker creates with a network resolves ``HOST_GATEWAY_ALIAS`` to the
+    worker's own machine (Docker's ``host-gateway``), so an operation reaches a server on that
+    machine that listens on its network interfaces.
+
     ``argv[0]`` is the per-Job operation entrypoint; remaining values are literal
     arguments, never an implicit shell command. For a persistent container, the
     provider configures its separate startup command and checks compatibility
@@ -179,10 +183,6 @@ class ContainerSpec(WireRecord):
     operation and puts it only in that operation's environment, so no value is
     part of this record, its request digest or a journal. A Project's startup
     container declares none.
-
-    Every container the worker creates with a network resolves ``HOST_GATEWAY_ALIAS`` to the
-    worker's own machine (Docker's ``host-gateway``), so an operation reaches a server on that
-    machine that listens on its network interfaces.
     """
 
     image: str
@@ -435,11 +435,42 @@ class JobSnapshot(WireRecord):
 
 
 @dataclass(frozen=True, kw_only=True)
+class JobTiming(WireRecord):
+    """How long each phase of a Job took and the sizes of its request and result.
+
+    Every duration is wall milliseconds of that phase alone: ``queued`` is
+    admission to the start of staging, ``staged`` the input staging, ``started``
+    the container operation's start, ``ran`` the operation itself and
+    ``published`` the publish of its results and artifacts. A phase the worker
+    never reached (an earlier one failed, or the marks were lost to a restart)
+    reports None. ``request_bytes`` is the canonical JSON size of the Job's
+    request and ``result_bytes`` that of the result that reports these sizes.
+    """
+
+    queued_ms: int | None = None
+    staged_ms: int | None = None
+    started_ms: int | None = None
+    ran_ms: int | None = None
+    published_ms: int | None = None
+    request_bytes: int | None = None
+    result_bytes: int | None = None
+
+    def _validate(self) -> None:
+        for item in fields(self):
+            value = getattr(self, item.name)
+            if value is not None and value < 0:
+                raise ValidationError(
+                    "invalid_job_timing", "Job timings cannot be negative", {"field": item.name}
+                )
+
+
+@dataclass(frozen=True, kw_only=True)
 class JobResult(WireRecord):
     """Confirmed terminal operation outcome; success does not imply CV quality.
 
     ArtifactRefs must refer to actually published immutable objects. Failed or
     cancelled operations may retain published diagnostic artifacts as evidence.
+    ``timing`` is the worker's measure of the Job's phases, when it kept it.
     """
 
     handle: JobHandle
@@ -447,6 +478,7 @@ class JobResult(WireRecord):
     exit_code: int | None = None
     error: ErrorInfo | None = None
     artifacts: tuple[ArtifactRef, ...] = ()
+    timing: JobTiming | None = None
 
     def _validate(self) -> None:
         if not self.state.terminal:

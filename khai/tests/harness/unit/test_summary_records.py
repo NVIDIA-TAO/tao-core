@@ -18,7 +18,6 @@ from khai.harness.context.summaries import (
     ContextSummary,
     SummaryKind,
     completed_history_boundaries,
-    digest_history,
     digest_messages,
 )
 
@@ -45,7 +44,7 @@ def summary(**changes):
     return ContextSummary(
         **{
             "session": SESSION, "agent": AGENT, "model": MODEL, "config_fingerprint": "fp",
-            "source_count": 2, "source_digest": digest_history(HISTORY),
+            "source_count": 2, "source_digest": digest_messages(HISTORY),
             "source_message_ids": ("m1", "m2"), "text": "Keep the dataset private; local storage.",
             **changes,
         }
@@ -136,17 +135,15 @@ def test_restore_rejects_unknown_missing_and_malformed_fields():
 
 
 def test_digest_covers_text_ids_and_source_provenance():
-    digest = digest_history(HISTORY)
+    digest = digest_messages(HISTORY)
     assert digest == digest_messages(HISTORY)
-    assert digest == digest_history(list(HISTORY))
+    assert digest == digest_messages(list(HISTORY))
     for changed in (
         replace(HISTORY[1], content="changed"),
         replace(HISTORY[1], message_id="other"),
         replace(HISTORY[1], source_invocation=replace(INVOCATION, invocation_id="other")),
     ):
-        assert digest_history((HISTORY[0], changed)) != digest
-    with pytest.raises(ValidationError):
-        digest_history(EXCHANGE)
+        assert digest_messages((HISTORY[0], changed)) != digest
     with pytest.raises(ValidationError):
         digest_messages([{"content": "untyped"}])
 
@@ -185,7 +182,7 @@ def test_public_summary_cannot_end_on_pending_user_turn_or_start_with_reply():
         record = summary(
             source_count=1,
             source_message_ids=(prefix[0].message_id,),
-            source_digest=digest_history(prefix),
+            source_digest=digest_messages(prefix),
         )
         with pytest.raises(ValidationError):
             record.validate_source(prefix, SESSION, AGENT, "fp")
@@ -211,7 +208,7 @@ def test_history_boundaries_keep_whole_correlated_exchanges_and_pending_tail():
 def test_mismatched_reply_is_a_barrier_and_invalidates_saved_summary(correlation):
     mismatched = (HISTORY[0], replace(HISTORY[1], **correlation))
     assert completed_history_boundaries(mismatched) == ()
-    record = summary(source_digest=digest_history(mismatched))
+    record = summary(source_digest=digest_messages(mismatched))
     with pytest.raises(ValidationError):
         record.validate_source(mismatched, SESSION, AGENT, "fp")
 
@@ -226,7 +223,7 @@ def test_later_answer_never_absorbs_an_earlier_unanswered_user():
     assert completed_history_boundaries(history) == (2,)
     assert completed_history_boundaries((pending, *later)) == ()
     invalid = summary(
-        source_count=len(history), source_digest=digest_history(history),
+        source_count=len(history), source_digest=digest_messages(history),
         source_message_ids=tuple(message.message_id for message in history),
     )
     with pytest.raises(ValidationError):
@@ -242,7 +239,7 @@ def test_public_summary_rejects_foreign_source_even_with_a_matching_digest():
             source_invocation=replace(INVOCATION, session=replace(SESSION, session_id="other")),
         ),
     )
-    record = summary(source_digest=digest_history(prefix))
+    record = summary(source_digest=digest_messages(prefix))
     with pytest.raises(ValidationError):
         record.validate_source(prefix, SESSION, AGENT, "fp")
 

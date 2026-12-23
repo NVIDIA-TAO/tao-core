@@ -6,31 +6,35 @@ without questions.
 The defaults come from a JSON file named in the khai.op config; each section is a partial CV request
 (``khai.core.cv.schema.Requirements``)::
 
-    {"request": {"workflow": "deft_mining",
-                 "deft_mining": {"iterations": 2},
+    {"request": {"workflow": "<workflow id>",
+                 "<workflow id>": {"iterations": 2},
+                 "methods": {"mining": {"name": "knn_embedding",
+                                        "params": {"top_k": 5, "max_samples": 200,
+                                                   "similarity_threshold": 0.5}}},
                  "budget": {"gpu_hours": 10},
                  "deployment": {"device": "jetson-agx-orin", "runtime": "trt", "precision": "fp16"}},
      "profiles": {"<task profile>": {"kpi": {"objectives": [{"metric": "...", "target": 0.7}],
                                              "guards": [{"task": "system", "metric": "latency_ms",
                                                          "max": 33}]}}}}
 
-``teacher`` (optional) holds what each teacher's attempt gets: ``wall_clock_s``, the time its Data Gear
-loop may run (after it the loop starts no new iteration, the running one finishes, and the plan
-supervisor may propose the next teacher); a proposal may give a teacher its own.
+``teacher`` (optional) holds what each model's attempt gets: ``wall_clock_s``, the time its first
+stage's loop may run (after it the loop starts no new iteration, the running one finishes, and the
+plan supervisor may propose the next model); a proposal may give a model its own.
 
-``model_gear`` (optional) holds the Model Gear workflow's settings (``compress``: the search space,
-search rounds, candidates per round, ...) every plan's gears use; the deployment comes from the
-TaskSpec.
+``gears`` (optional) holds, by gear name, the settings a later stage of that gear runs with (its
+workflow's settings: a search space, search rounds, candidates per round, ...) in every plan; a
+``next-stage`` decision may change them, and the deployment comes from the TaskSpec.
 
 Completion only adds what the partial TaskSpec leaves out, the task profile's section first, then
-``request``, then the CV defaults' ``planner.budget`` (a plan's GPU hours, 200 when nothing else gives
-them); a value the user gave is never replaced (a mapping is filled key by key, except the
-``data``, ``model``, ``task`` and ``workflow`` blocks, which are filled only when left out; any other
-value is kept whole). Each filled value is reported, so the agent can tell the user what it assumed. A
-partial TaskSpec may also give ``data_root``, which expands into one dataset per role the workflow reads at
-``<data_root>/<role>``, and may leave ``task`` out when ``model.id`` names a site binding. A partial
-TaskSpec may give its workflow as an intent (``workflow: {intent: {...}}``): it is replaced by the config
-``planner.compose`` composes from it before anything else is filled.
+``request``, then the CV defaults' ``planner.budget`` (a plan's GPU hours, 200 when nothing else
+gives them); a value the user gave is never
+replaced (a mapping is filled key by key, except the ``data``, ``model``, ``task`` and ``workflow``
+blocks, which are filled only when left out; any other value is kept whole). Each filled value is
+reported, so the agent can tell the user what it assumed. A partial TaskSpec may also give
+``data_root``, which expands into one dataset per role the task's workflow reads at
+``<data_root>/<role>``, may leave ``task`` out when ``model.id`` names a site binding, and may give
+its workflow as an intent (``workflow: {intent: {...}}``): the config ``planner.compose`` composes
+from it replaces it before anything else reads it.
 """
 
 import copy
@@ -40,10 +44,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from khai.core.cv.vocab import Gear
+from khai.core.cv.schema import workflow_id
+from khai.core.cv.schema.workflow import is_single_step
 from khai.core.cv.workflows.definitions import workflow_names
 from khai.core.errors import KhaiError, ValidationError
+from khai.harness.cv import request_checks
 from khai.harness.cv.context import CvContext
+from khai.harness.cv.gears import offered_gears
 from khai.harness.cv.planner.compose import INTENT_FIELD, INTENT_SCHEMA, compose, is_intent
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.schema import read_json, require_schema
@@ -59,7 +66,8 @@ DEFAULTS_SCHEMA = {
     "properties": {
         "request": PARTIAL_REQUEST_SCHEMA,
         "profiles": {"type": "object", "additionalProperties": PARTIAL_REQUEST_SCHEMA},
-        "model_gear": {"type": "object"},  # the Model Gear workflow's settings (``compress``)
+        # by gear name: the settings a later stage of that gear runs with
+        "gears": {"type": "object", "additionalProperties": {"type": "object"}},
         "teacher": {
             "type": "object",
             "additionalProperties": False,
@@ -84,13 +92,13 @@ class SiteDefaults:
     values: Mapping[str, Any] = field(default_factory=dict)
 
     @property
-    def model_gear(self) -> dict[str, Any]:
-        """The Model Gear workflow's settings (without the deployment)."""
-        return dict(self.values.get("model_gear", {}))
+    def gears(self) -> dict[str, dict[str, Any]]:
+        """The settings a later stage of each gear runs with, by gear name."""
+        return {name: dict(settings) for name, settings in self.values.get("gears", {}).items()}
 
     @property
     def teacher_wall_clock_s(self) -> float | None:
-        """Each teacher's Data Gear loop time in seconds (``None``: only the plan's budget)."""
+        """Each model's first-stage loop time in seconds (``None``: only the plan's budget)."""
         return self.values.get("teacher", {}).get("wall_clock_s")
 
     @classmethod
@@ -113,23 +121,65 @@ class SiteDefaults:
         request = self.values.get("request", {})
         # Resolve the selected workflow before filtering its settings; retain the same
         # explicit > profile > site > context precedence for both identity and settings.
+        declared = next(
+            (
+                gear.get("workflow")
+                for gear in offered_gears(context).values()
+                if "task" in (gear.get("addresses") or ())
+            ),
+            None,
+        )
         for source, why in (
             (profile, f"default for {_primary_task(task)}"),
             (request, "default"),
-            (
-                {"workflow": context.defaults["planner"]["workflows"][Gear.DATA_GEAR.value]},
-                "planner.workflows.data_gear",
-            ),
+            ({"workflow": declared} if declared else {}, "the data gear's declared workflow"),
         ):
             if "workflow" in source:
                 _fill(task, {"workflow": source["workflow"]}, why, applied)
         _expand_data_root(task, root, context, applied)
         _fill(task, profile, f"default for {_primary_task(task)}", applied)
         _fill(task, request, "default", applied)
-        _fill(task, {"budget": context.defaults["planner"]["budget"]}, "planner.budget", applied)
+        planner = context.defaults.get("planner") if isinstance(context.defaults, Mapping) else None
+        if isinstance(planner, Mapping) and isinstance(planner.get("budget"), Mapping):
+            _fill(task, {"budget": dict(planner["budget"])}, "planner.budget", applied)
         _fill(task, {"schema_version": 1}, "request schema", applied)
         _measured_kpi(task, context, applied)
         return Completion(task, applied)
+
+    def defaults_table(self, task: Mapping[str, Any], context: CvContext) -> dict[str, Any]:
+        """The configured default value of each field of the completed ``task``, flattened to
+        field paths: this site's profile and request defaults (the other workflows' settings
+        excluded, as ``complete`` fills them) plus the planner's ``budget.gpu_hours`` and the
+        loop's rounds (``planner.defaults``, or the planner's own constants). A field whose value
+        equals its entry is a default the requester restated, not an inference."""
+        values: dict[str, Any] = {}
+        for source in (
+            self.values.get("profiles", {}).get(_primary_task(task), {}),
+            self.values.get("request", {}),
+        ):
+            if isinstance(source, Mapping):
+                values.update(_flatten(_other_workflows(task, source)))
+        planner = context.defaults.get("planner", {}) if isinstance(context.defaults, Mapping) else {}
+        defaults = planner.get("defaults", {}) if isinstance(planner, Mapping) else {}
+        hours = request_checks.planner_gpu_hours(context)
+        if hours is not None:
+            values["budget.gpu_hours"] = hours
+        rounds = defaults.get("rounds", request_checks.PLANNER_DEFAULT_ROUNDS)
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 0:
+            key = workflow_id(task)
+            for name in ("iterations", "rounds"):
+                values[f"{key}.{name}"] = rounds
+        return values
+
+
+def _flatten(value: Any, path: str = "") -> dict[str, Any]:
+    """``{dotted path: leaf}`` of every leaf in ``value`` (a list leaf stays whole)."""
+    if isinstance(value, Mapping):
+        found: dict[str, Any] = {}
+        for key, item in value.items():
+            found.update(_flatten(item, f"{path}.{key}" if path else str(key)))
+        return found
+    return {path: value} if path else {}
 
 
 def _other_workflows(task: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
@@ -149,18 +199,23 @@ def _compose_workflow(task: dict[str, Any], applied: list[str]) -> None:
         raise ValidationError("invalid_intent", "The workflow cannot be read", {"issues": [issue]})
     if not is_intent(task.get("workflow")):
         return
-    config = compose(task["workflow"][INTENT_FIELD])
+    config = compose(task["workflow"][INTENT_FIELD], inputs=task.get("inputs") or {})
     task["workflow"] = config
-    _note(applied, "workflow", {"id": config["id"], "description": config["description"]},
-          "composed from the intent")
+    _note(
+        applied,
+        "workflow",
+        {"id": config["id"], "description": config["description"]},
+        "composed from the intent",
+    )
 
 
 def _misshapen_workflow(workflow: Any) -> str | None:
     """What is wrong with a ``workflow`` object an agent wrote, or None: it is ``{"intent": {...}}``
     alone, or a workflow config with its text ``id``; a text workflow (a predefined id) is not checked
     here. The issue names the shape it meant: an intent with other fields beside it, intent fields not
-    wrapped in ``intent``, or a settings block put inside the workflow."""
-    if not isinstance(workflow, Mapping) or is_intent(workflow):
+    wrapped in ``intent``, or a settings block put inside the workflow. A single-step request
+    (``{"step": ..., "options": ...}``) is a workflow of its own."""
+    if not isinstance(workflow, Mapping) or is_intent(workflow) or is_single_step(workflow):
         return None
     if isinstance(workflow.get("id"), str) and workflow["id"].strip():
         return None
@@ -191,11 +246,14 @@ def _misshapen_workflow(workflow: Any) -> str | None:
     )
 
 
-def _expand_data_root(task: dict[str, Any], root: Any, context: CvContext, applied: list[str]) -> None:
-    """``<root>/<role>`` for each dataset role the task's workflow reads that ``data`` leaves out: required
-    roles are filled plainly; an optional role is filled ``if_present`` (its folder is used when the plan's
-    staging finds it, otherwise the role is left out). A role no step reads is not filled, so its folder
-    need not exist. An unknown workflow fills nothing; the planner reports it."""
+def _expand_data_root(
+    task: dict[str, Any], root: Any, context: CvContext, applied: list[str]
+) -> None:
+    """``<root>/<role>`` for each dataset role the task's workflow reads that ``data`` leaves out:
+    required roles are filled plainly; an optional role is filled ``if_present`` (its folder is used
+    when the plan's staging finds it, otherwise the role is left out). A role no step reads is not
+    filled, so its folder need not exist. A workflow the site cannot resolve fills nothing; the
+    planner reports it."""
     if not isinstance(root, str):
         return
     try:
@@ -246,20 +304,21 @@ def _infer_metrics(task: dict[str, Any], context: CvContext, applied: list[str])
         _note(applied, f"{path}.metric", objective["metric"], f"the primary metric of {owner}")
 
 
-def _measured_kpi(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:
-    """A KPI of the task's primary metric with no target, when neither the TaskSpec nor a default gives one:
-    the plan reports what it measures (the planner asks for a target only when its workflow judges)."""
-    owner = _primary_task(task)
-    if task.get("kpi") is not None or not isinstance(owner, str) or owner not in context.tasks.ids():
-        return
-    task["kpi"] = {"objectives": [{"metric": context.tasks.describe(owner)["primary_metric"]}]}
-    _note(applied, "kpi.objectives[0].metric", task["kpi"]["objectives"][0]["metric"],
-          f"the primary metric of {owner}, no target given")
-
-
 def _primary_task(task: Mapping[str, Any]) -> Any:
     value = task.get("task")
     return value[0] if isinstance(value, list) and value else value
+
+
+def _measured_kpi(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:
+    """A KPI of the task's primary metric with no target, when neither the TaskSpec nor a default
+    gives one: the plan reports what it measures (a target is asked for only when the workflow
+    judges a candidate)."""
+    owner = _primary_task(task)
+    if task.get("kpi") is not None or not isinstance(owner, str) or owner not in context.tasks.ids():
+        return
+    metric = context.tasks.describe(owner)["primary_metric"]
+    task["kpi"] = {"objectives": [{"metric": metric}]}
+    _note(applied, "kpi.objectives[0].metric", metric, f"the primary metric of {owner}, no target given")
 
 
 def _fill(task: dict[str, Any], defaults: Mapping[str, Any], why: str, applied: list[str]) -> None:
@@ -284,6 +343,15 @@ def _missing(target: dict[str, Any], defaults: Mapping[str, Any], path: str = ""
 
 def _merge_missing(given: Any, default: Any, path: str) -> list[tuple[str, Any]]:
     if isinstance(given, dict) and isinstance(default, Mapping):
+        if path == "methods":
+            default = {
+                module: spec for module, spec in default.items()
+                if module not in given
+                or not isinstance(spec, Mapping)
+                or not isinstance(given[module], Mapping)
+                or not given[module].get("name")
+                or given[module].get("name") == spec.get("name")
+            }
         return _missing(given, default, path)
     return []
 

@@ -8,8 +8,18 @@ every referenced file. Tasks that share a format name (metric and relative depth
 
 This is the reading half: indexing, materializing and embedding rows. The dataset services (``probe``,
 ``profile``, ``snapshot``, the disjointness and embedding checks) are the data stack's.
+
+A dataset keeps its vectors in the columnar ``khai/embeddings@1`` form at its root (``embeddings.npy``,
+``sample_ids.json``, ``embeddings.json``: ``khai.op.embeddings``), its manifest holding ids and labels
+only. ``load_embeddings`` also reads the earlier per-row forms (an inline ``embedding`` list, or
+``{"embedding": {"path": ...}}``); ``to_columnar`` (``python -m khai.op.datasets to-columnar DIR``)
+moves a dataset's inline vectors into the columnar form.
 """
+import argparse
+import json
+import os
 import shutil
+import sys
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -23,6 +33,15 @@ from khai.core.cv.schema.packs import DATASET_MANIFEST_FILE, IMAGES_DIR
 from khai.core.cv.vocab import ArtifactSchema
 from khai.op import tasks
 from khai.op.components.data import read_jsonl
+from khai.op.embeddings import (
+    EMBEDDING_DTYPE,
+    EMBEDDING_FILE_NAMES,
+    EmbeddingFiles,
+    EmbeddingMetadata,
+    EmbeddingSource,
+    read_embedding_set,
+    write_embeddings,
+)
 
 Row = Mapping[str, Any]
 Snapshot = tuple[dict[str, Any], dict[str, dict[str, Any]], set[str]]   # (bundle, {sample_id: row}, image groups): dataset_index
@@ -78,16 +97,42 @@ class DatasetFormat:
                 errors.append(error)
         raise errors[0]
 
+    def unlabeled_identity(self, row: Row) -> tuple[str, str]:
+        """``(sample_id, image)`` of a row of an ``unlabeled`` snapshot (the host's strip for an
+        inference Job): the identities a prediction needs — no annotation is required, so a row
+        is checked only for the join key and the image it names."""
+        key = row.get("sample_id") or row.get("image_id")
+        file_name = row.get("file_name")
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"{self.name}: an unlabeled row requires a sample_id")
+        if not isinstance(file_name, str) or not file_name:
+            raise ValueError(f"{self.name}: an unlabeled row requires a file_name")
+        return key, f"{IMAGES_DIR}/{file_name}"
+
 
 def _formats() -> dict[str, DatasetFormat]:
-    """Every task's data format by name, each with the tasks that declare it."""
+    """Every known task's data format by name, each with the tasks that declare it — rebuilt per
+    read so declared and installed profiles join when they land."""
     members = {}
     for task in tasks.TASKS.values():
         members.setdefault(task.profile.annotation.data_format, []).append(task)
     return {name: DatasetFormat(name, group) for name, group in sorted(members.items())}
 
 
-FORMATS = _formats()
+class _FormatTable(Mapping):
+    """``FORMATS``: the live format table of the known task profiles, resolved on every read."""
+
+    def __getitem__(self, name: str) -> DatasetFormat:
+        return _formats()[name]
+
+    def __iter__(self):
+        return iter(_formats())
+
+    def __len__(self) -> int:
+        return len(_formats())
+
+
+FORMATS = _FormatTable()
 
 
 def get_format(name: str) -> DatasetFormat:
@@ -172,9 +217,10 @@ def dataset_index(artifacts: Artifacts, reference: Mapping[str, Any], role: str 
     rows = read_jsonl(artifacts.path(bundle["files"][bundle["manifest"]]))
     if not rows:
         raise ValueError("Dataset cannot be empty")
+    unlabeled = bundle.get("unlabeled") is True
     indexed, groups = {}, set()
     for row in rows:
-        key, image = layout.identity(row)
+        key, image = layout.unlabeled_identity(row) if unlabeled else layout.identity(row)
         if not isinstance(key, str) or not key or key in indexed:
             raise ValueError("Dataset requires unique sample IDs")
         if image not in bundle["files"]:
@@ -249,16 +295,111 @@ def require_disjoint(
     )
 
 
+def columnar_files(names: Iterable[str]) -> tuple[str, ...]:
+    """The columnar embedding files among ``names``: none or all three (``ValueError`` for some of them)."""
+    names = set(names)
+    present = tuple(name for name in EMBEDDING_FILE_NAMES if name in names)
+    if present and present != EMBEDDING_FILE_NAMES:
+        raise ValueError(f"A dataset's columnar embeddings need all of {', '.join(EMBEDDING_FILE_NAMES)}")
+    return present
+
+
+def embedding_metadata(artifacts: Artifacts, bundle: Mapping[str, Any]) -> EmbeddingMetadata | None:
+    """The metadata of a snapshot's columnar embeddings, read alone (no matrix), or None without them."""
+    if not columnar_files(bundle["files"]):
+        return None
+    reference = bundle["files"][EMBEDDING_FILE_NAMES[2]]
+    return EmbeddingMetadata.from_json(json.loads(artifacts.path(reference).read_text()))
+
+
+def _columnar(artifacts: Artifacts, bundle: Mapping[str, Any]) -> tuple[EmbeddingMetadata, dict[str, np.ndarray]] | None:
+    """A snapshot's checked columnar embeddings (metadata, ``{sample_id: unit vector}``), or None without them."""
+    if not columnar_files(bundle["files"]):
+        return None
+    metadata, vectors = read_embedding_set(EmbeddingFiles(*(artifacts.path(bundle["files"][name])
+                                                            for name in EMBEDDING_FILE_NAMES)))
+    assert metadata is not None   # the metadata file is one of the three
+    return metadata, vectors
+
+
 def load_embeddings(artifacts: Artifacts, bundle: Mapping[str, Any], rows: Mapping[str, Row]) -> dict[str, dict[str, Any]]:
-    """Return copies of rows with file-backed embeddings loaded as lists."""
+    """Return copies of rows with their vectors loaded: from the snapshot's columnar embeddings (with the
+    metadata's ``embedding_space``), or a row's file-backed or inline one. ``ValueError`` when the columnar
+    ids name a sample the manifest lacks, or a row has a columnar vector and a per-row one or another space.
+    """
+    columnar = _columnar(artifacts, bundle)
+    metadata, vectors = columnar if columnar else (None, {})
+    if unknown := sorted(set(vectors) - set(rows)):
+        raise ValueError(f"Dataset embeddings name {len(unknown)} samples the manifest lacks, e.g. {unknown[0]}")
     result = {}
     for key, row in rows.items():
         row = deepcopy(row)
-        path = _embedding_file(row)
-        if path is not None:
+        if key in vectors:
+            if "embedding" in row:
+                raise ValueError(f"Sample {key} has both a columnar and a per-row embedding")
+            if row.get("embedding_space", metadata.source.space) != metadata.source.space:
+                raise ValueError(f"Sample {key} names another embedding space than its dataset's embeddings")
+            row["embedding"], row["embedding_space"] = vectors[key], metadata.source.space
+        elif (path := _embedding_file(row)) is not None:
             reference = bundle["files"].get(path)
             if reference is None:
                 raise ValueError("Embedding missing from dataset snapshot")
             row["embedding"] = np.load(artifacts.path(reference), allow_pickle=False).tolist()
         result[key] = row
     return result
+
+
+def to_columnar(root: str | Path, data_format: str, model: str | None = None,
+                checkpoint_sha256: str | None = None) -> EmbeddingMetadata:
+    """Move the inline ``embedding`` lists of the prepared ``data_format`` dataset at ``root`` (its rows' sample ids
+    are the format's identities) into its columnar embeddings and
+    rewrite its manifest without them (``embedding``, ``embedding_space``); returns the written metadata.
+    ``model`` and ``checkpoint_sha256`` name what produced the vectors, when known. ``ValueError``
+    unless every row has an inline vector in one space and the dataset has no columnar embeddings yet.
+    """
+    root = Path(root)
+    manifest = root / DATASET_MANIFEST_FILE
+    files = EmbeddingFiles.inside(root)
+    if any(path.exists() for path in (files.vectors, files.sample_ids, files.metadata)):
+        raise ValueError(f"{root} already has columnar embeddings")
+    rows = read_jsonl(manifest)
+    if not rows or any(not isinstance(row.get("embedding"), list) for row in rows):
+        raise ValueError("Every row needs an inline embedding list to move")
+    spaces = {row.get("embedding_space") for row in rows}
+    if len(spaces) != 1 or not isinstance(space := next(iter(spaces)), str) or not space:
+        raise ValueError("The rows' embeddings must share one named embedding_space")
+    layout = get_format(data_format)
+    ids = [layout.identity(row)[0] for row in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Dataset requires unique sample IDs")
+    write_embeddings({key: np.asarray(row["embedding"], dtype=EMBEDDING_DTYPE) for key, row in zip(ids, rows)},
+                     files, EmbeddingSource(space, model, checkpoint_sha256))
+    staged = manifest.with_name(manifest.name + ".tmp")
+    staged.write_text("".join(json.dumps({key: value for key, value in row.items()
+                                          if key not in {"embedding", "embedding_space"}}) + "\n" for row in rows))
+    os.chmod(staged, manifest.stat().st_mode & 0o777)
+    staged.replace(manifest)
+    return EmbeddingMetadata.from_json(json.loads(files.metadata.read_text()))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m khai.op.datasets to-columnar DIR --format NAME [--model ID] [--checkpoint-sha256 HEX]``."""
+    parser = argparse.ArgumentParser(prog="python -m khai.op.datasets")
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("to-columnar", help="Move a dataset's inline embeddings into embeddings.npy")
+    command.add_argument("root", type=Path, help="The prepared dataset folder (annotations.jsonl)")
+    command.add_argument("--format", required=True, choices=sorted(FORMATS), help="The dataset's prepared format")
+    command.add_argument("--model", help="The model id that produced the vectors")
+    command.add_argument("--checkpoint-sha256", help="The checkpoint that produced the vectors")
+    args = parser.parse_args(argv)
+    print(json.dumps(to_columnar(args.root, args.format, args.model, args.checkpoint_sha256).to_json(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+# public names of the helpers the dataset services share (``khai.op.api``)
+canonical_path = _canonical
+embedding_file = _embedding_file

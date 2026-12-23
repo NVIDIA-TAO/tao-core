@@ -1,0 +1,17 @@
+id: toy_story_flow
+version: 1
+title: Toy story flow
+description: >-
+  Ask the toy gear's decision, count the pool with the toy gear's own component and run the step
+  the toy gear lays out; the toy gear's result decision gives the stage result.
+settings:
+  minimum: {type: integer, default: 1, description: "The fewest rows the count accepts"}
+baseline: []
+round: []
+rounds: 0
+final:
+  - step: toy_decide
+  - step: toy_count
+    minimum: {$setting: minimum}
+  - step: toy_layout
+result: toy.result

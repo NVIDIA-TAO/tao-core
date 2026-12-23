@@ -13,16 +13,15 @@ counted (they are the contract the report audits); ``khai.op`` files count as ``
 
 Besides the per-module table it prints two lists:
 
-- "move out": modules named by exactly one gear repo's *source* and by no tao-core
+- "move out": modules named by exactly one gear repo's *source* and by no tao-khai
   source (``khai.harness/src`` or ``khai.op/src``). Tests never count: a module
   named only by test files is not "named" for this purpose. ``EXTENSION_POINTS``
   (today: ``config.spec``) are excluded — gear repos name them on purpose.
-- "not allowed": gear-repo source files that import another gear repo's package,
-  except ``tao-pytorch``'s ops importing ``khai_data_services.ops``.
+- "not allowed": gear-repo source files that import another gear repo's package
+  (gears exchange files, not imports).
 
-``test_ownership.py`` consumes :func:`build_report` and fails when a gear-to-gear import
-appears. ``ownership_pending.txt`` lists the move-out modules by hand, with their reasons; no test
-compares it with the computed list.
+``test_ownership.py`` consumes :func:`build_report` and fails when the computed
+move-out set differs from ``ownership_pending.txt`` or a gear-to-gear import appears.
 """
 
 import argparse
@@ -33,6 +32,14 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import khai.core.cv.api as core_api
+import khai.op.api as op_api
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 (pytest installs tomli)
+    import tomli as tomllib
+
 ROOT = Path(__file__).resolve().parents[3]
 # The shared packages the report tracks, as tao-khai-relative source dirs -> import prefixes.
 PACKAGES = {
@@ -42,18 +49,12 @@ PACKAGES = {
 }
 PREFIX = "khai.core.cv"
 GEAR_REPOS = ("tao-data-services", "tao-pytorch", "tao-deploy", "tao-automl")
-GEAR_PACKAGES = {
-    "tao-data-services": "khai_data_services",
-    "tao-pytorch": "khai_pytorch",
-    "tao-deploy": "khai_deploy",
-    "tao-automl": "khai_automl",
-}
 ORDER = ("host", "opsvc", "data", "pytorch", "deploy", "automl")
 
 # Modules every gear repo is meant to name: extension points, not move-out candidates.
 EXTENSION_POINTS = {
-    "config.spec": "the ``ConfigSpec`` declaration contract: tao-pytorch's not-yet-moved model "
-    "configurations name it, and its suites install their declaration with it",
+    "config.spec": "the ``ConfigSpec`` declaration contract: the model plug-in's "
+    "``config_package`` becomes one, and its suites install their declaration with it",
     "config.tuning": "the hyperparameter-search contract (``Tunable`` marks, trial configs) the "
     "model gear's marks and the hpo gear name",
 }
@@ -110,10 +111,8 @@ def group(module: str) -> str:
         return module
     name = module.removeprefix(PREFIX + ".")
     parts = name.split(".")
-    if name == "config.models.loader" or name == "config":
-        return "config.models.loader (load_model)"
-    if parts[:2] == ["config", "models"]:
-        return "config.models." + parts[2] if len(parts) > 2 else "config.models"
+    if name == "config.loader" or name == "config":
+        return "config.loader (load_model)"
     if parts[0] == "catalog":
         return "catalog"
     return name
@@ -182,13 +181,16 @@ def _exports(module: str, prefix: str, files: dict[str, Path], seen: tuple = ())
         base = _absolute(node, module, path.name == "__init__.py")
         if not (base == prefix or base.startswith(prefix + ".")):
             continue
+        inherited = None
         for alias in node.names:
             name = alias.asname or alias.name
             candidate = f"{base}.{alias.name}"
             if candidate in modules:
                 table[name] = candidate
             else:
-                table[name] = _exports(base, prefix, files, (*seen, module)).get(alias.name, base)
+                if inherited is None:
+                    inherited = _exports(base, prefix, files, (*seen, module))
+                table[name] = inherited.get(alias.name, base)
     return table
 
 
@@ -200,6 +202,34 @@ def _defining(base: str, name: str, files: dict[str, Path], exports: dict[str, d
     while base not in modules and "." in base:
         base = base.rsplit(".", 1)[0]
     return exports.get(base, {}).get(name, base)
+
+
+def _schema_fields(module, name, files, exports, seen):
+    """Defining modules of imported types reached through this schema's field annotations."""
+    if not module.startswith(PREFIX + ".schema.") or (module, name) in seen or module not in files:
+        return set()
+    seen.add((module, name))
+    tree = _tree(files[module])
+    cls = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name), None)
+    if cls is None:
+        return set()
+    imports = {
+        alias.asname or alias.name: (node.module, alias.name)
+        for node in tree.body if isinstance(node, ast.ImportFrom) and node.module in files
+        for alias in node.names
+    }
+    found = set()
+    for item in cls.body:
+        if not isinstance(item, ast.AnnAssign):
+            continue
+        for token in ast.walk(item.annotation):
+            if isinstance(token, ast.Name):
+                base, field = imports.get(token.id, (module, token.id))
+                target = _defining(base, field, files, exports)
+                if target in files:
+                    found.add(target)
+                    found.update(_schema_fields(target, field, files, exports, seen))
+    return found
 
 
 def _named(path: Path, packages: dict[str, dict[str, Path]],
@@ -227,22 +257,31 @@ def _named(path: Path, packages: dict[str, dict[str, Path]],
             if prefix is None:
                 continue
             for alias in node.names:
-                found.add(_defining(base, alias.name, packages[prefix], exports[prefix]))
+                if base in _API_TABLES and alias.name in _API_TABLES[base]:
+                    module, name = _API_TABLES[base][alias.name]  # read through the declared API
+                    prefix_ = _package_of_module(module)
+                    if prefix_ is None:
+                        continue
+                    if name == "*module*" or module + "." + name in packages[prefix_]:
+                        found.add(module + "." + name if name != "*module*" else module)
+                        continue
+                    defining = _defining(module, name, packages[prefix_], exports[prefix_])
+                    found.add(defining)
+                    found.update(_schema_fields(defining, name, packages[prefix_], exports[prefix_], set()))
+                    continue
+                defining = _defining(base, alias.name, packages[prefix], exports[prefix])
+                found.add(defining)
+                found.update(_schema_fields(defining, alias.name, packages[prefix], exports[prefix], set()))
     return found
 
 
-def _gear_imports(repo: str, rel: str, name: str) -> bool:
+def _gear_imports(repo: str, name: str) -> bool:
     """Whether ``name`` is another gear repo's package imported by ``repo``'s source."""
-    for other_repo, package in GEAR_PACKAGES.items():
+    for other_repo, package in GEAR_FOLDERS.items():
         if other_repo == repo or package is None:
             continue
-        if name != package and not name.startswith(package + "."):
-            continue
-        if repo == "tao-pytorch" and rel.startswith("khai_pytorch/ops/") and (
-            name == "khai_data_services" or name.startswith("khai_data_services.ops")
-        ):
-            continue
-        return True
+        if name == package or name.startswith(package + "."):
+            return True
     return False
 
 
@@ -255,9 +294,16 @@ def _imported_modules(path: Path) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module in _API_TABLES:
+            # a gear imports through the declared API: each name reads the module defining it
+            table = _API_TABLES[node.module]
+            names.extend(table[alias.name][0] for alias in node.names if alias.name in table)
         elif isinstance(node, ast.ImportFrom) and node.module:
             names.append(node.module)
     return names
+
+
+_API_TABLES = {"khai.op.api": op_api._NAMES, "khai.core.cv.api": core_api._NAMES}
 
 
 def build_report(repos: dict[str, Path]) -> OwnershipReport:
@@ -308,8 +354,18 @@ def build_report(repos: dict[str, Path]) -> OwnershipReport:
             if folder is not None and (rel == folder or rel.startswith(folder + "/")) \
                     and not rel.startswith(folder + "/tests/"):
                 for name in _imported_modules(path):
-                    if _gear_imports(repo, rel, name):
+                    if _gear_imports(repo, name):
                         report.cross_gear.append(f"{repo}:{rel}: {name}")
+
+    if khan_root is not None:
+        project = khan_root / "khai" / "pyproject.toml"
+        if project.exists():
+            scripts = tomllib.loads(project.read_text()).get("project", {}).get("scripts", {})
+            for command, target in scripts.items():
+                module = target.partition(":")[0]
+                if module in report.modules:
+                    where = "opsvc" if module.startswith("khai.op.") else "host"
+                    report.readers[group(module)][where].add(f"khai/pyproject.toml [{command}]")
 
     for module, counts in report.readers.items():
         if module in PACKAGES.values() or module in EXTENSION_POINTS:
@@ -352,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     silent = sorted({group(m) for m in report.modules} - set(report.readers))
     print("\ntracked modules not named by any file (source or tests):", ", ".join(silent))
 
-    print("\n== move out (named by exactly one gear repo, no tao-core source) ==")
+    print("\n== move out (named by exactly one gear repo, no tao-khai source) ==")
     for module in sorted(report.move_out):
         print(f"{module:44s} -> {report.move_out[module]}")
     if not report.move_out:

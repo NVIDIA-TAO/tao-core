@@ -1,0 +1,227 @@
+{
+ "capabilities": {
+  "gears": {
+   "toy_system_gear": {
+    "components": {
+     "toy.fitted": {
+      "operation": null,
+      "request": {
+       "required": [
+        "schema_version",
+        "run",
+        "results"
+       ],
+       "type": "object"
+      },
+      "result": {
+       "oneOf": [
+        {
+         "additionalProperties": false,
+         "properties": {
+          "result": {
+           "additionalProperties": false,
+           "properties": {
+            "checkpoint": {},
+            "details": {
+             "type": "object"
+            },
+            "metrics": {
+             "type": "object"
+            },
+            "model_id": {
+             "type": "string"
+            },
+            "report": {
+             "type": "string"
+            }
+           },
+           "type": "object"
+          },
+          "schema_version": {
+           "const": 1
+          }
+         },
+         "required": [
+          "schema_version",
+          "result"
+         ],
+         "type": "object"
+        },
+        {
+         "additionalProperties": false,
+         "properties": {
+          "no_result": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "schema_version": {
+           "const": 1
+          }
+         },
+         "required": [
+          "schema_version",
+          "no_result"
+         ],
+         "type": "object"
+        }
+       ],
+       "type": "object"
+      },
+      "summary": "Give the toy system stage result of an ended run.",
+      "uses": {
+       "methods": [],
+       "values": []
+      }
+     },
+     "toy.measure": {
+      "operation": "toy_measure",
+      "request": {
+       "additionalProperties": false,
+       "properties": {
+        "checkpoint": {
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "pool": {
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "schema_version",
+        "pool",
+        "checkpoint"
+       ],
+       "type": "object"
+      },
+      "result": {
+       "additionalProperties": false,
+       "properties": {
+        "latency_ms": {
+         "minimum": 0,
+         "type": "number"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "schema_version",
+        "latency_ms"
+       ],
+       "type": "object"
+      },
+      "summary": "Measure a checkpoint on a dataset role.",
+      "uses": {
+       "methods": [],
+       "values": []
+      }
+     }
+    },
+    "decisions": {},
+    "gear": {
+     "addresses": [
+      "system"
+     ],
+     "guide": "A second toy gear: choose it when the task's KPI is met and a deployment limit is not.",
+     "name": "toy_system_gear",
+     "result": {
+      "additionalProperties": false,
+      "properties": {
+       "fitted": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "fitted"
+      ],
+      "type": "object"
+     },
+     "title": "Toy system gear",
+     "workflow": "toy_system_flow"
+    },
+    "steps": {
+     "toy_measure": {
+      "build": [
+       {
+        "component": "toy.measure",
+        "request": {
+         "checkpoint": {
+          "$slot": "checkpoint"
+         },
+         "pool": {
+          "$dataset": {
+           "$option": "pool"
+          }
+         },
+         "schema_version": 1
+        }
+       }
+      ],
+      "kind": "measurement",
+      "operation": null,
+      "options": {
+       "pool": {
+        "default": "proxy",
+        "type": "role"
+       }
+      },
+      "roles": [
+       "pool"
+      ],
+      "summary": "A toy step: one Job of the toy system gear's own declared component."
+     }
+    },
+    "workflows": {
+     "toy_system_flow": {
+      "baseline": [],
+      "description": "Measure the checkpoint the stage starts from; the toy system gear's result decision gives the stage result.",
+      "final": [
+       {
+        "step": "toy_measure"
+       }
+      ],
+      "id": "toy_system_flow",
+      "result": "toy.fitted",
+      "round": [],
+      "rounds": 0,
+      "title": "Toy system flow",
+      "version": 1
+     }
+    }
+   }
+  },
+  "plugins": {
+   "toy_gear_system": {
+    "khai_api": {
+     "core": 1,
+     "op": 1
+    }
+   }
+  },
+  "versions": {
+   "cv_contract": 1,
+   "khai_toy_system_gear": "0.1.0"
+  }
+ },
+ "container_contract": 1,
+ "operation": "khai-op describe",
+ "operations": {
+  "decide": 1,
+  "toy_measure": 1
+ },
+ "schema_version": 1
+}

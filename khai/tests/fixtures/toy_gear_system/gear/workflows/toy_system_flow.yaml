@@ -1,0 +1,12 @@
+id: toy_system_flow
+version: 1
+title: Toy system flow
+description: >-
+  Measure the checkpoint the stage starts from; the toy system gear's result decision gives the
+  stage result.
+baseline: []
+round: []
+rounds: 0
+final:
+  - step: toy_measure
+result: toy.fitted

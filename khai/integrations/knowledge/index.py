@@ -16,7 +16,7 @@ from khai.core.contracts.knowledge_collections import SnapshotKey
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import CapabilityError, ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
-from khai.integrations.knowledge.store import canonical
+from khai.integrations.knowledge.canonical import canonical
 
 
 def unit_vector(values: Sequence[float]) -> tuple[float, ...]:

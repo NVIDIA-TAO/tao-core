@@ -12,16 +12,16 @@ operations:
 - predict
 - evaluate
 - train
-- analyze
 - embed
-- mine
 - infer
+- export
 entry: pack:SegFormerPack
 requirements:
   device: cpu
   modules:
   - numpy
 supports_epochs: true
+epochs_path: train.epochs
 shown_config:
 - model.variant
 - train.num_gpus

@@ -15,6 +15,8 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from jsonschema import Draft202012Validator
+
 from khai.core.contracts.llm import (
     FinishReason,
     LLMRequest,
@@ -25,7 +27,15 @@ from khai.core.contracts.llm import (
     Role,
     TokenUsage,
 )
-from khai.core.contracts.tools import ProviderToolInput, ToolCall, ToolInputStatus
+from khai.core.contracts.tools import (
+    ProviderToolInput,
+    ToolCall,
+    ToolDefinition,
+    ToolFailure,
+    ToolFailureKind,
+    ToolInputStatus,
+    ToolResult,
+)
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
 from khai.core.llm.diagnostics import PROVIDER_CODES, safe_failure_details
 from khai.core.llm.retry import parse_retry_after
@@ -33,7 +43,7 @@ from khai.core.telemetry import TelemetryRecorder, observe
 from khai.core.validation import require_non_empty
 
 if TYPE_CHECKING:
-    import httpx
+    import httpx  # optional: openai
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 429})
 _SERVER_ERROR_STATUS = 500
@@ -69,6 +79,10 @@ class OpenAICompatibleConfig:
     output_token_parameter: OutputTokenParameter
     allow_http: bool = False
     use_responses: bool = False  # DEFT supervisor and gear decisions
+    # When set, a response carrying provider reasoning or a history holding a provider continuation
+    # is refused (`unsupported_reasoning_payload`/`unsupported_continuation`); unset, reasoning is
+    # dropped and history is sent without it.
+    requires_reasoning_replay: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, ModelRef) or not isinstance(self.capabilities, ModelCapabilities):
@@ -80,8 +94,12 @@ class OpenAICompatibleConfig:
                 raise ValidationError(
                     "invalid_provider_config", "Credential reference must be an environment name"
                 )
-        if type(self.allow_http) is not bool:
+        if type(self.allow_http) is not bool or type(self.use_responses) is not bool:
             raise ValidationError("invalid_provider_config", "HTTP opt-in must be a boolean")
+        if type(self.requires_reasoning_replay) is not bool:
+            raise ValidationError(
+                "invalid_provider_config", "Reasoning-replay opt-in must be a boolean"
+            )
         self._validate_url()
         if (
             type(self.timeout_seconds) not in (int, float)
@@ -195,7 +213,7 @@ class OpenAICompatibleProvider:
         try:
             request.require_supported_by(self.capabilities(request.model.model))
             for message in request.messages:
-                if message.continuation is not None:
+                if message.continuation is not None and self._config.requires_reasoning_replay:
                     raise CapabilityError(
                         "unsupported_continuation",
                         "This adapter cannot replay provider reasoning payloads",
@@ -227,12 +245,33 @@ class OpenAICompatibleProvider:
                 "Configured provider credential is unavailable",
                 {"phase": "before_dispatch", "outcome": "not_started"},
             )
-        return await self._send(payload, credential)
+        turn = await self._send(payload, credential, request)
+        invalid = _invalid_calls(turn.tool_calls, request.tools)
+        if not invalid:
+            return turn
+        # One corrective turn: return the calls as sent with a failure result per invalid call;
+        # a model may correct its arguments once. Afterwards the turn is refused.
+        turn = await self._send(
+            _correction_payload(payload, turn, invalid), credential, request
+        )
+        invalid = _invalid_calls(turn.tool_calls, request.tools)
+        if not invalid:
+            return turn
+        call, issue = invalid[0]
+        raise ProviderError(
+            "llm_tool_call_invalid",
+            f"Model tool call '{call.name}' returned invalid arguments",
+            {"phase": "response_decode", "outcome": "response_received",
+             "tool": call.name, "error": issue},
+            retryable=False,
+        )
 
-    async def _send(self, payload: dict[str, Any], credential: str | None) -> LLMTurn:
+    async def _send(
+        self, payload: dict[str, Any], credential: str | None, request: LLMRequest
+    ) -> LLMTurn:
         dependency_failure = None
         try:
-            import httpx
+            import httpx  # optional: openai
         except ImportError:
             dependency_failure = ProviderError(
                 "provider_dependency_unavailable",
@@ -244,9 +283,9 @@ class OpenAICompatibleProvider:
         failure = None
         try:
             if self._client is not None:
-                return await self._post(self._client, (payload, credential))
+                return await self._post(self._client, (payload, credential), request)
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
-                return await self._post(client, (payload, credential))
+                return await self._post(client, (payload, credential), request)
         except (httpx.TimeoutException, asyncio.TimeoutError):
             failure = ProviderError(
                 "provider_timeout",
@@ -265,12 +304,21 @@ class OpenAICompatibleProvider:
         raise failure
 
     async def _post(
-        self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None]
+        self,
+        client: httpx.AsyncClient,
+        submission: tuple[dict[str, Any], str | None],
+        request: LLMRequest,
     ) -> LLMTurn:
         content = await asyncio.wait_for(
             self._read_response(client, submission), timeout=self._config.timeout_seconds
         )
-        return _decode_turn(content, self._config.model, responses=self._config.use_responses)
+        return _decode_turn(
+            content,
+            self._config.model,
+            request.tools,
+            self._config.requires_reasoning_replay,
+            responses=self._config.use_responses,
+        )
 
     async def _read_response(
         self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None]
@@ -384,6 +432,8 @@ def _request_payload(request: LLMRequest, token_parameter: OutputTokenParameter)
             }
             for tool in request.tools
         ]
+    if request.tool_choice is not None:
+        payload["tool_choice"] = request.to_dict()["tool_choice"]
     if request.response_schema is not None:
         payload["response_format"] = {
             "type": "json_schema",
@@ -480,13 +530,24 @@ def _reject_nonfinite(value: str) -> None:
     raise ValueError("Non-finite JSON value")
 
 
-def _decode_turn(content: bytearray, binding: ModelRef, *, responses: bool = False) -> LLMTurn:
+def _decode_turn(
+    content: bytearray,
+    binding: ModelRef,
+    tools: tuple[ToolDefinition, ...] = (),
+    requires_reasoning_replay: bool = False,
+    *,
+    responses: bool = False,
+) -> LLMTurn:
     failure = None
     try:
         document = json.loads(
             content, object_pairs_hook=_unique_json_object, parse_constant=_reject_nonfinite
         )
-        return _parse_response(document, binding) if responses else _parse_turn(document, binding)
+        return (
+            _parse_response(document, binding)
+            if responses
+            else _parse_turn(document, binding, tools, requires_reasoning_replay)
+        )
     except CapabilityError as error:
         failure = CapabilityError(
             error.code, error.message, {"phase": "response_decode", "outcome": "response_received"}
@@ -541,13 +602,20 @@ def _parse_response(document: Any, binding: ModelRef) -> LLMTurn:
         text=text,
         finish_reason=FinishReason.TOOL_USE if calls else FinishReason.END_TURN,
         tool_calls=tuple(calls),
-        effective_model=ModelRef(provider=binding.provider, name=reported) if reported is not None else None,
+        effective_model=(
+            ModelRef(provider=binding.provider, name=reported) if reported is not None else None
+        ),
         usage=_parse_usage(document.get("usage"), responses=True),
         provider_finish_reason=document.get("status"),
     )
 
 
-def _parse_turn(document: dict[str, Any], binding: ModelRef) -> LLMTurn:
+def _parse_turn(
+    document: dict[str, Any],
+    binding: ModelRef,
+    tools: tuple[ToolDefinition, ...] = (),
+    requires_reasoning_replay: bool = False,
+) -> LLMTurn:
     if type(document) is not dict:
         raise ValueError("Expected response object")
     choices = document["choices"]
@@ -561,8 +629,13 @@ def _parse_turn(document: dict[str, Any], binding: ModelRef) -> LLMTurn:
         raise ValueError("Expected message object")
     if message.get("role") != "assistant":
         raise ValueError("Expected assistant role")
-    # The model's reasoning (``reasoning_content``, ``reasoning``, ``thinking``, e.g. Qwen3 on vLLM) is
-    # dropped: it is never kept, logged or sent back on a later turn, as for Responses reasoning items.
+    if (
+        requires_reasoning_replay
+        and any(
+            message.get(field) is not None for field in ("reasoning_content", "reasoning", "thinking")
+        )
+    ):
+        raise CapabilityError("unsupported_reasoning_payload", "Provider reasoning replay is not implemented")
     if message.get("function_call") is not None:
         raise CapabilityError(
             "unsupported_legacy_function", "Legacy function-call translation is not implemented"
@@ -576,8 +649,15 @@ def _parse_turn(document: dict[str, Any], binding: ModelRef) -> LLMTurn:
         text = ""
     if type(text) is not str or (refusal is not None and type(refusal) is not str):
         raise ValueError("Expected textual content")
+    # Reasoning a model wrote into its content never reaches the reply or the stored message.
+    text = _strip_reasoning(text)
     if calls and refusal:
         raise ValueError("Refusal and tool execution are incompatible")
+    if not calls and text.strip() and tools:
+        # A model may spell its calls out in text instead of the tool_calls field.
+        written = _written_calls(text, tools)
+        if written is not None:
+            calls, text = written, ""
     if calls:
         reason = FinishReason.TOOL_USE
     elif provider_reason == "tool_calls":
@@ -611,25 +691,185 @@ def _parse_calls(records: list[dict[str, Any]] | None, finish_reason: str) -> tu
         raise ValueError("Expected tool call array")
     status = ToolInputStatus.COMPLETE if finish_reason == "tool_calls" else ToolInputStatus.INTERRUPTED
     calls = []
-    for record in records:
+    for index, record in enumerate(records):
         if type(record) is not dict:
             raise ValueError("Expected tool call object")
-        if record["type"] != "function":
+        if record.get("type") != "function":
             raise ValueError("Unsupported tool call")
-        function = record["function"]
-        if type(function) is not dict:
-            raise ValueError("Expected function object")
+        function = record.get("function")
+        name = function.get("name") if type(function) is dict else None
+        raw_arguments = function.get("arguments") if type(function) is dict else None
+        call_id = record.get("id")
+        if (
+            type(call_id) is not str
+            or not call_id
+            or type(name) is not str
+            or not name
+            or type(raw_arguments) is not str
+        ):
+            # A call that cannot be represented is never executed; it is retained for the
+            # corrective turn (which then fails llm_tool_call_invalid).
+            calls.append(
+                _malformed_call(
+                    call_id if type(call_id) is str and call_id else f"call_{index}",
+                    "malformed_tool_call_record",
+                    name=name if type(name) is str and name else "unknown",
+                    raw_arguments=raw_arguments if type(raw_arguments) is str else "",
+                )
+            )
+            continue
         calls.append(
             ToolCall.from_provider_input(
                 ProviderToolInput(
                     call_id=record["id"],
-                    name=function["name"],
-                    raw_arguments=function["arguments"],
+                    name=name,
+                    raw_arguments=raw_arguments,
                     status=status,
                 )
             )
         )
     return tuple(calls)
+
+
+def _malformed_call(
+    call_id: str, parse_error: str, name: str = "unknown", raw_arguments: str = ""
+) -> ToolCall:
+    return ToolCall(
+        call_id=call_id, name=name, arguments=None, raw_arguments=raw_arguments,
+        parse_error=parse_error,
+    )
+
+
+def _invalid_calls(
+    calls: tuple[ToolCall, ...], tools: tuple[ToolDefinition, ...]
+) -> list[tuple[ToolCall, str]]:
+    """Calls whose arguments cannot run (unparsed or schema-violating), with a model-safe reason."""
+    declared = {tool.name: tool for tool in tools}
+    invalid: list[tuple[ToolCall, str]] = []
+    for call in calls:
+        if call.arguments is None:
+            invalid.append((call, f"arguments are not a JSON object ({call.parse_error})"))
+            continue
+        tool = declared.get(call.name)
+        if tool is None:
+            continue  # an undeclared name is the dispatcher's refusal, not malformed input
+        issues = [
+            f"{'/'.join(str(part) for part in error.path) or '<root>'}: {error.message}"
+            for error in Draft202012Validator(tool.input_schema).iter_errors(
+                call.to_dict()["arguments"]
+            )
+        ]
+        if issues:
+            invalid.append((call, "schema violation: " + "; ".join(issues)))
+    return invalid
+
+
+def _correction_payload(
+    payload: dict[str, Any], turn: LLMTurn, invalid: list[tuple[ToolCall, str]]
+) -> dict[str, Any]:
+    if "input" in payload:  # a responses-API payload: items, not chat messages
+        items = list(payload["input"])
+        encoded = _encode_message(turn.as_message())
+        for call in encoded.get("tool_calls", ()):
+            items.append({"type": "function_call", "call_id": call["id"], **call["function"]})
+        for call, issue in invalid:
+            result = ToolResult.failed(
+                call.call_id,
+                ToolFailure(kind=ToolFailureKind.INVALID_ARGUMENTS, message=issue),
+            )
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": _encode_message(Message.from_tool_result(result))["content"],
+                }
+            )
+        return {**payload, "input": items}
+    messages = list(payload["messages"])
+    messages.append(_encode_message(turn.as_message()))
+    for call, issue in invalid:
+        result = ToolResult.failed(
+            call.call_id,
+            ToolFailure(kind=ToolFailureKind.INVALID_ARGUMENTS, message=issue),
+        )
+        messages.append(_encode_message(Message.from_tool_result(result)))
+    return {**payload, "messages": messages}
+
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
+_TOOL_CALL_BLOCK = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+
+def _strip_reasoning(text: str) -> str:
+    """Remove `<think>…</think>` sections (and a trailing unclosed one) from assistant content."""
+    cleaned = _THINK_BLOCK.sub("", text)
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0]
+    return cleaned
+
+
+def _written_calls(text: str, tools: tuple[ToolDefinition, ...]) -> tuple[ToolCall, ...] | None:
+    """The calls `text` spells verbatim in a recognised form, or None when it is ordinary text:
+    a JSON `{"name","arguments"}` object or a list of them, or `<tool_call>…</tool_call>` blocks
+    covering the whole reply; every entry must name a declared tool and validate against its
+    input schema (otherwise the reply is text, not an executable call)."""
+    body = text.strip()
+    records = _tool_call_blocks(body)
+    if records is None:
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            return None
+        records = parsed if type(parsed) is list else [parsed]
+    declared = {tool.name: tool for tool in tools}
+    calls: list[ToolCall] = []
+    for index, record in enumerate(records):
+        call = _written_call(record, f"text_call_{index}", declared)
+        if call is None:
+            return None
+        calls.append(call)
+    return tuple(calls) if calls else None
+
+
+def _tool_call_blocks(body: str) -> list[Any] | None:
+    """The JSON contents of `<tool_call>` blocks covering the whole reply, or None."""
+    if "<tool_call>" not in body:
+        return None
+    inner = _TOOL_CALL_BLOCK.findall(body)
+    if not inner or _TOOL_CALL_BLOCK.sub("", body).strip():
+        return None
+    records = []
+    for block in inner:
+        try:
+            records.append(json.loads(block))
+        except ValueError:
+            return None
+    return records
+
+
+def _written_call(
+    record: Any, call_id: str, declared: dict[str, ToolDefinition]
+) -> ToolCall | None:
+    if type(record) is not dict:
+        return None
+    name = record.get("name")
+    tool = declared.get(name) if type(name) is str else None
+    if tool is None:
+        return None
+    arguments = record.get("arguments", {})
+    if type(arguments) is str:
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return None
+    if type(arguments) is not dict:
+        return None
+    if [
+        error.message
+        for error in Draft202012Validator(tool.input_schema).iter_errors(arguments)
+    ]:
+        return None
+    return ToolCall.from_raw_arguments(call_id, name, json.dumps(arguments))
 
 
 def _token_count(value: Any) -> int | None:

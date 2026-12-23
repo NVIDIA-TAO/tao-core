@@ -5,7 +5,7 @@
 
 ``ComputeJobs(root)`` starts a worker (Docker) that registers with a worker listener, both in this
 process on a background event loop, and the gateway's compute (``RegisteredCompute``) on them, whose
-``site`` (a ``GearSite``, ``cv/gear_session.py``) runs the Jobs: every Job runs ``khai-op run`` in a
+``site`` (an ``ExecutionSite``, ``cv/site/site.py``) runs the Jobs: every Job runs ``khai-op run`` in a
 compute Project of ``KHAI_TEST_CV_IMAGE``, with ``root`` mounted as the data store. Nothing starts a process
 for a Job. Each instance has its own worker and its own state folder (beside ``root``, so it outlives a
 test's own cleanup), so two tests never share a Job; ``close`` cancels its Projects, stops the worker
@@ -32,8 +32,8 @@ from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.container import JOB_FILE
 from khai.core.cv.defaults import load as load_defaults
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.gear_session import GearSite
 from khai.harness.cv.loop.session import GearExecution
+from khai.harness.cv.site.site import ExecutionSite
 from khai.harness.cv.stores import ContainerPaths, Stores
 from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
@@ -112,7 +112,7 @@ class ComputeJobs:
                 return jobs
         return cls(root, packs)
 
-    def new_site(self, context: CvContext | None = None, root: Path | None = None) -> GearSite:
+    def new_site(self, context: CvContext | None = None, root: Path | None = None) -> ExecutionSite:
         """A new gear site over this instance's controller and folders (as after a restart);
         ``context`` and ``root``: the site's (default: an empty context and the state folder)."""
         images = GearExecution(  # no free-disk floor: the fixtures' Jobs write a few files
@@ -122,16 +122,20 @@ class ComputeJobs:
         site = {"compute": self.compute, "execution": images, "paths": self.paths}
         if self._argv is not None:
             return _Command(context or CvContext(None), root or self.state, argv=self._argv, **site)
-        return GearSite(context or CvContext(None), root or self.state, **site)
+        return ExecutionSite(context or CvContext(None), root or self.state, **site)
 
     def open_projects(self, plan_id: str) -> list:
         """The plan's compute Projects that have not ended."""
         return self.compute.call(lambda controller: controller._open_plan_projects(plan_id))
 
     def job_folders(self) -> list[Path]:
-        """This instance's Job folders (each with its ``job.json``; not the worker's mount check), sorted."""
+        """This instance's Job folders, sorted."""
         folder = self.state / JOBS_FOLDER
-        return sorted(path for path in folder.iterdir() if (path / JOB_FILE).is_file()) if folder.is_dir() else []
+        return (
+            sorted(path for path in folder.iterdir() if (path / JOB_FILE).is_file())
+            if folder.is_dir()
+            else []
+        )
 
     def close(self) -> None:
         """Cancel every Project this instance prepared and stop its worker."""
@@ -203,18 +207,27 @@ class ComputeJobs:
 
 
 @dataclass(frozen=True)
-class _Command(GearSite):
+class _Command(ExecutionSite):
     """A site's Jobs with each Job's command replaced (still a Job on the worker): ``argv(command,
     container Job folder)``."""
 
     argv: Callable[[tuple[str, ...], str], Sequence[str]] | None = None
 
-    def command(self, inside):
-        return tuple(self.argv(super().command(inside), str(inside)))
+    def files_for(self, request):
+        return _CommandFiles(super().files_for(request), self.argv)
 
-    def _log_submitted(self, request, argv, folder, unconfirmed):
-        """Logged as the ``khai-op run`` it replaces."""
-        super()._log_submitted(request, GearSite.command(self, self.jobs_root / folder.name), folder, unconfirmed)
+
+class _CommandFiles:
+    """The files a Job is submitted with (a ``SiteFiles``), its command replaced by ``argv``."""
+
+    def __init__(self, files, argv) -> None:
+        self._files, self._argv = files, argv
+
+    def __getattr__(self, name):
+        return getattr(self._files, name)
+
+    def command(self, inside):
+        return tuple(self._argv(self._files.command(inside), str(inside)))
 
 
 def sleeping(started: str = "started", seconds: int = 60):
@@ -229,7 +242,7 @@ def sleeping(started: str = "started", seconds: int = 60):
 
 
 class _OnFirstUse:
-    """The ``GearSite`` of ``ComputeJobs.shared(root)``, started by the first call (a runner that
+    """The ``ExecutionSite`` of ``ComputeJobs.shared(root)``, started by the first call (a runner that
     runs no Job needs no worker)."""
 
     def __init__(self, root) -> None:
@@ -260,8 +273,7 @@ def in_worker(root, code: str, seconds: float = 600.0) -> tuple[str, Path]:
 
     jobs = ComputeJobs(root, argv=argv)
     key = uuid.uuid4().hex * 2
-    request = {"operation": "probe", "plan_id": "probe", "project_id": "probe", "run_id": "probe",
-               "step_id": "probe", "stage": "planning", "payload": {}}
+    request = {"operation": "probe", "plan_id": "probe", "project_id": "probe", "run_id": "probe"}
     request["idempotency_key"] = key
     try:
         jobs.site.submit(request)

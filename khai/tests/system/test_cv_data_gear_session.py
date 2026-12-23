@@ -1,16 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The Data Gear session (``khai.harness.cv.data_gear``) on the workflow runner, with real Jobs
-through ComputeController (``compute_jobs``): the scripted flow (the policy answers every decision) and
-the agent flow (the run parks, the decision is answered, the session resumes). The tests bind the fake
-Mask Grounding DINO pack, whose trained checkpoint predicts every annotation exactly."""
+"""A gear session (``khai.harness.cv.sessions.sessions.GearSessions``) of the DEFT workflow on the
+workflow runner, with real Jobs through ComputeController (``compute_jobs``): the scripted flow (the
+policy answers every decision) and the agent flow (the run parks, the decision is answered, the
+session resumes). The tests bind the fake Mask Grounding DINO pack, whose trained checkpoint
+predicts every annotation exactly."""
 
 import json
-import os
 import tempfile
 import time
 import unittest
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -22,29 +23,28 @@ from cv_support import (
     mgd_fixture_pack,
     write_mgd_roles,
 )
+from describe_fixtures import documents
 
 from khai.apps.config.cv import BUILTIN_CV_CONFIG
 from khai.core.cv.container import JobState
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.data_gear import DataGearSessions
-from khai.harness.cv.gear_session import RUNNER_DIR, SESSIONS_DIR
 from khai.harness.cv.loop import session
 from khai.harness.cv.loop.actions import run_action
+from khai.harness.cv.offers import ImageRouting, Offers
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.runner import default_models
 from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.cv.sessions.records import SESSIONS_DIR
+from khai.harness.cv.sessions.sessions import GearSessions
+from khai.harness.cv.site.site import RUNNER_DIR
 
 TASK = "segmentation.referring.v1"
 BINDING = "pas-cpu"
 WAIT_SECONDS = 300
 POLL_SECONDS = 0.2
+GEAR = "data_gear"
 JOB_ID = "plan-dg.1.data.data_gear"
-EXECUTION = {  # the Jobs run as this user, in the test's private folders; no free-disk floor
-    "images": {"khai_cv": CV_IMAGE},
-    "default_image": "khai_cv",
-    "container_user": f"{os.getuid()}:{os.getgid()}",
-    "min_free_gb": 0,
-}
+EXECUTION = {"images": {"khai_cv": CV_IMAGE}, "default_image": "khai_cv"}
 
 
 @unittest.skipUnless(CV_IMAGE, NO_CV_IMAGE)
@@ -69,49 +69,40 @@ class DataGearSessionTests(unittest.TestCase):
             "checkpoint": self.checkpoint,
         }
         context = CvContext(BindingCatalog(default_models(), [binding], defaults=defaults), defaults=defaults)
-        self.sessions = DataGearSessions(ComputeJobs(root).new_site(context, site_root))
+        self.sessions = GearSessions(ComputeJobs(root).new_site(context, site_root), GEAR)
 
     def tearDown(self):
         self.directory.cleanup()
 
     def request(self, answerer, revision=1):
-        """The loop's envelope around khai.core's ``DataGearRequest``."""
+        """The session request (khai.core's ``GearRequest``) of the DEFT workflow."""
         roles = {role: {"uri": str(path)} for role, path in self.data.items()}
-        params = dict(PAS_POLICY)  # the knn params with the fixture's embedding space
+        objective = {
+            "task": TASK,
+            "metric": "mean_expression_iou",
+            "target": 0.99,
+            "direction": "maximize",
+        }
         return {
-            "request": {
-                "schema_version": 1,
-                "teacher": {"model_id": BINDING, "pack": BINDING, "checkpoint": self.checkpoint["uri"]},
-                "datasets": {role: data for role, data in roles.items() if role != "benchmark"},
-                "kpi": {
-                    "objectives": [
-                        {
-                            "task": TASK,
-                            "metric": "mean_expression_iou",
-                            "target": 0.99,
-                            "direction": "maximize",
-                        }
-                    ]
-                },
-                "deployment": {"device": "cpu", "runtime": "ort"},
-                "data_gear": {
-                    "methods": {
-                        "mining": {
-                            "name": "knn_embedding",
-                            "params": {**params, "chunk_size": 512},
-                        }
-                    },
-                    "config": {},
-                },
-                "budget": {"gpu_hours": 4},
-                "output": "plan-dg/revision-1/data_gear",
-            },
+            "schema_version": 1,
             "plan_id": "plan-dg",
             "revision": revision,
+            "gear": GEAR,
+            "workflow": "deft_mining",
+            "settings": {"iterations": 2, "embedding_space": PAS_POLICY["embedding_space"]},
+            "methods": {"mining": {"name": "knn_embedding", "params": {
+                key: value for key, value in PAS_POLICY.items() if key != "embedding_space"
+            }}},
+            "binding": BINDING,
             "checkpoint": self.checkpoint,
-            "decisions": {"answerer": answerer},
-            "settings": {"iterations": 2},
+            "config": {},
+            "datasets": {role: data for role, data in roles.items() if role != "benchmark"},
             "heldout": {"benchmark": roles["benchmark"]},
+            "kpi": {"objectives": [objective]},
+            "deployment": {"device": "cpu", "runtime": "ort"},
+            "budget": {"gpu_hours": 4},
+            "decisions": {"answerer": answerer},
+            "output": "plan-dg/revision-1/data_gear",
         }
 
     def wait(self, job_id, answer=False):
@@ -139,7 +130,7 @@ class DataGearSessionTests(unittest.TestCase):
         result = self.sessions.result("plan-dg.1.data.data_gear")
         self.assertEqual(result["metrics"]["mean_expression_iou"], 1)
         self.assertTrue(Path(result["checkpoint"].removeprefix("file://")).is_file())
-        rounds = result["rounds"]  # one record per DEFT iteration, no gear decisions in this flow
+        rounds = result["details"]["rounds"]  # one record per DEFT iteration, no gear decisions in this flow
         self.assertEqual([r["iteration"] for r in rounds], [1])
         self.assertEqual(rounds[0]["decisions"], [])
         self.assertEqual(rounds[0]["effect"]["metric_after"]["mean_expression_iou"], 1)
@@ -162,7 +153,7 @@ class DataGearSessionTests(unittest.TestCase):
         self.assertEqual(status.state, JobState.SUCCEEDED, status.error)
         self.assertTrue(answered)
         result = self.sessions.result("plan-dg.1.data.data_gear")
-        decisions = [d for record in result["rounds"] for d in record["decisions"]]
+        decisions = [d for record in result["details"]["rounds"] for d in record["decisions"]]
         self.assertEqual([entry["point"] for entry in decisions], answered)
         self.assertEqual({entry["answered_by"] for entry in decisions}, {"default"})
 
@@ -249,8 +240,9 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         patcher = mock.patch.object(session, "load_site", self.load_site)
         patcher.start()
         self.addCleanup(patcher.stop)
+        overrides = {"execution": {"poll_s": 0.02}, "runner": {"engine": {"process_poll_s": 0.02}}}
         stores = {"data": {"backend": "local", "root": "."}, "models": {"backend": "local", "root": "models"}}
-        (root / "site.json").write_text(json.dumps({"stores": stores}))
+        (root / "site.json").write_text(json.dumps({"cv_defaults": overrides, "stores": stores}))
         (root / "scenario.json").write_text("{}")
         self.config = root / "khai.op.json"
         self.config.write_text(
@@ -260,7 +252,7 @@ class PlanOnTheRunnerTests(unittest.TestCase):
                     "workspace": "state/work",
                     "site": "site.json",
                     "domain": "production",
-                    "data_gear": {"root": "gears", "execution": EXECUTION, "gpus": 1},
+                    "gears": {"data": {"root": "gears", "execution": EXECUTION, "gpus": 1}},
                     "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "jobs"},
                 }
             )
@@ -268,8 +260,10 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         self.task = {
             "schema_version": 1,
             "workflow": "deft_mining",
-            "deft_mining": {"iterations": 2},
-            "methods": {"mining": {"name": "knn_embedding", "params": dict(PAS_POLICY)}},
+            "deft_mining": {"iterations": 2, "embedding_space": PAS_POLICY["embedding_space"]},
+            "methods": {"mining": {"name": "knn_embedding", "params": {
+                key: value for key, value in PAS_POLICY.items() if key != "embedding_space"
+            }}},
             "task": TASK,
             "model": {"id": BINDING},
             "data": {role: str(path) for role, path in data.items()},
@@ -331,17 +325,19 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         self.assertEqual((stage["status"], stage["values"]), ("succeeded", {"kpi": 1}))
 
     def test_deft_uses_the_configured_gear_images(self):
-        production = json.loads(BUILTIN_CV_CONFIG.read_text())["data_gear"]["execution"]
+        """The plan's containers and Jobs run in the images ``cv-site.json`` pins, each Job routed to
+        the image its describe document declares (``Offers.image_for``)."""
+        production = json.loads(BUILTIN_CV_CONFIG.read_text())["gears"]["data"]["execution"]
         images = production["images"]
         if CV_IMAGE != images[production["default_image"]]:
-            self.skipTest("Set KHAI_TEST_CV_IMAGE to the default image pinned in khai-cv.json")
+            self.skipTest("Set KHAI_TEST_CV_IMAGE to the default image pinned in cv-site.json")
         config = json.loads(self.config.read_text())
-        config["data_gear"]["execution"].update(
-            {key: production[key] for key in ("images", "default_image", "operation_images", "shm_size")}
+        config["gears"]["data"]["execution"].update(
+            {key: production[key] for key in ("images", "default_image", "shm_size")}
         )
         self.config.write_text(json.dumps(config))
 
-        with self.assertLogs("khai.harness.cv.gear_session", level="INFO") as logs:
+        with self.assertLogs("khai.harness.cv.site", level="INFO") as logs:
             plan_id = self.started("agent")
             status, answered = self.until_decide(plan_id)
         self.assertEqual(status["next"], "decide", status)
@@ -349,12 +345,25 @@ class PlanOnTheRunnerTests(unittest.TestCase):
         self.assertEqual(set(answered), {"iteration_settings", "routing", "next_branch"})
 
         opened = [r.khai_event_fields["images"] for r in logs.records if r.msg == "gear.containers_opened"]
-        self.assertIn(images, opened)
+        self.assertTrue(opened)
+        for record in opened:
+            for key in record:
+                self.assertEqual(record[key], images[key])
         jobs = [r.khai_event_fields for r in logs.records if r.msg == "job.submitted"]
         self.assertTrue({"analyze", "mine", "train", "evaluate"} <= {job["operation"] for job in jobs})
+        routing = ImageRouting(
+            production["default_image"], tuple(images), production.get("operation_images") or {}
+        )
+        declared = Offers.from_documents(
+            {key: documents()[key] for key in images}, routing
+        )
         for job in jobs:
-            key = production["operation_images"].get(job["operation"], production["default_image"])
-            self.assertEqual(job["image"], images[key], job["operation"])
+            # ``arguments`` is the payload bounded for the log; a truncated ``options`` is rebuilt empty.
+            payload = job["arguments"] if isinstance(job.get("arguments"), Mapping) else {}
+            if not isinstance(payload.get("options"), Mapping):
+                payload = {**payload, "options": {}}
+            request = {"operation": job["operation"], "payload": payload}
+            self.assertEqual(job["image"], images[declared.image_for(request)], job["operation"])
 
     def test_the_agent_flow_reports_each_decision_and_continues_once_answered(self):
         plan_id = self.started("agent")

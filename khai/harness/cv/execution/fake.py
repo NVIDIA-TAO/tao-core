@@ -5,15 +5,17 @@
 A scenario says what each job reports::
 
     {"polls_to_finish": 1, "gpu_seconds_per_job": 600,
-     "models": {"segformer": {"evaluate": {"metrics": {"miou": 0.93}},
-                              "latency": {"metrics": {"latency_ms": 80}},
-                              "train": {"error": "out of memory"}}},
-     "model_gear": {"segformer-b2": {"student": "student-s",
-                                     "metrics": {"miou": 0.91, "latency_ms": 24}}}}
+     "models": {"example-model": {"evaluate": {"metrics": {"miou": 0.93}},
+                                  "latency": {"metrics": {"latency_ms": 80}},
+                                  "train": {"error": "out of memory"}}},
+     "sessions": {"example-model-b2": {"student": "student-s",
+                                       "metrics": {"miou": 0.91, "latency_ms": 24}}}}
 
 Operation Jobs are keyed by model id (the binding's architecture) and recipe step name (the last
-part of the job id); Model Gear runs by teacher (the site binding id). Jobs without an entry
-succeed with no metrics. With a ``state_file`` the jobs survive between processes; without one they
+part of the job id); gear sessions (every stage of an attempt after its first) by the model the
+session runs on (the site binding id). Jobs without an entry succeed with no metrics; a scenario
+without a ``sessions`` section scripts no session, and every session request then fails with
+``UNSCRIPTED_REASON``. With a ``state_file`` the jobs survive between processes; without one they
 live only in memory.
 """
 
@@ -24,10 +26,17 @@ from pathlib import Path
 from typing import Any
 
 from khai.core.cv.container import JobState, JobStatus
+from khai.core.cv.schema import workflow_id
 from khai.core.cv.schema.packs import CONTRACT_VERSION
 from khai.core.errors import NotFoundError
+from khai.harness.cv.documents import SCHEMA_VERSION
 
 DEFAULT_COUNT = 10
+SESSIONS = "sessions"  # the scenario's section of the gear sessions, by site binding id
+UNSCRIPTED_REASON = (
+    "The scenario scripts no gear session: no stage after an attempt's first can run on the"
+    " scripted backends without its sessions section."
+)
 _FILES = {
     "evaluate": {"measurements": "measurements.json"},
     "train": {"checkpoint": "model.ckpt"},
@@ -81,6 +90,19 @@ class _ScriptedBackend(ABC):
             self.cancelled.append(job_id)
             record["state"] = JobState.CANCELLED
             self._save()
+
+    def job_timings(self, job_id: str) -> dict[str, dict[str, Any]]:
+        """The scenario's Job timing totals scripted for this job's step (``job_timings``)."""
+        step = job_id.rsplit(".", 1)[-1]
+        scripted = self._scenario.get("job_timings", {}).get(step)
+        return {step: dict(scripted)} if scripted else {}
+
+    def placement(self, job_id: str) -> dict[str, Any] | None:
+        """The scenario's placement scripted for this job's step (``placement``: the worker it ran
+        on and the image it ran in); None for a step the scenario scripts none for."""
+        step = job_id.rsplit(".", 1)[-1]
+        scripted = self._scenario.get("placement", {}).get(step)
+        return dict(scripted) if scripted else None
 
     def _state_after_poll(self, job_id: str, record: Mapping[str, Any]) -> JobState:
         if record["polls"] < self._polls_to_finish:
@@ -145,16 +167,31 @@ class ScriptedExecution(_ScriptedBackend):
         return result
 
 
-class ScriptedModelGear(_ScriptedBackend):
-    """A stand-in for the Model Gear: reports the scripted student for each teacher."""
+class ScriptedSessions(_ScriptedBackend):
+    """A stand-in for the gear sessions of every stage after an attempt's first, whatever the
+    stage's gear: each request reports what the scenario scripts for its model binding (a
+    delivered ``student`` and the final ``metrics``). Without the scenario's ``sessions`` section
+    every request fails with ``UNSCRIPTED_REASON``, so the loop returns the decision to the plan
+    supervisor instead of pretending a stage ran.
+    """
 
     def _script(self, job_id: str) -> Mapping[str, Any]:
-        teacher = self._jobs[job_id]["job"]["teacher"]["model_id"]
-        return self._scenario.get("model_gear", {}).get(teacher, {})
+        if SESSIONS not in self._scenario:
+            return {"error": UNSCRIPTED_REASON}
+        return self._scenario[SESSIONS].get(self._jobs[job_id]["job"]["binding"], {})
 
     def _result(self, job: Mapping[str, Any], script: Mapping[str, Any]) -> dict[str, Any]:
-        result: dict[str, Any] = {"status": "succeeded", "metrics": dict(script.get("metrics", {}))}
+        """The session's result (``khai.core.cv.schema.gears.GearResult``) for the request ``job``."""
+        result: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "status": "succeeded",
+            "gear": job["gear"],
+            # ``GearResult.workflow`` is the id; the request's may be a config (a ``{step: ...}``
+            # or custom workflow expands to one)
+            "workflow": workflow_id(job),
+            "metrics": dict(script.get("metrics", {})),
+        }
         if "student" in script:
-            result["student"] = {"model_id": script["student"]}
+            result["model_id"] = script["student"]
             result["checkpoint"] = f"{job['output']}/{script['student']}.ckpt"
         return result

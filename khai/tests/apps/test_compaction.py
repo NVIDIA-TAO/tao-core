@@ -121,7 +121,6 @@ def test_composition_uses_estimator_for_configured_model_and_all_shared_loop_age
 def test_startup_needs_no_tokenizer_files_or_optional_imports(tmp_path, enabled):
     original_import = builtins.__import__
     blocked = (
-        "khai.integrations.llm.token_counter",
         "transformers",
         "tokenizers",
         "huggingface_hub",

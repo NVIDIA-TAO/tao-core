@@ -4,13 +4,15 @@
 self-contained JSON Schema of a pydantic model (references inlined, or kept local for agent / tool contracts).
 
 Every CV package computes identities (plan digests, operation keys, request digests) with these, so the same
-value always has the same digest. Pure Python; only ``atomic_json`` and ``file_sha256`` touch files.
+value always has the same digest. ``check_json`` checks a value, as the JSON it travels as, against a JSON
+Schema. Pure Python; only ``atomic_json`` and ``file_sha256`` touch files.
 """
 
 import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -18,8 +20,27 @@ from typing import Any
 
 from pydantic import BaseModel, TypeAdapter
 
+from khai.core.errors import ValidationError
+from khai.core.validation import validate_json, validate_schema
+
 PENDING_PREFIX = ".pending-"  # temporary files an atomic write replaces
 READ_CHUNK_BYTES = 1024 * 1024  # file hashing reads 1 MiB at a time
+
+
+def schema_documents(documents: Mapping[str, Any], origin: str) -> dict[str, dict[str, Any]]:
+    """Validate named, local JSON Schemas before publishing them or using names as filenames."""
+    checked = {}
+    for name, schema in documents.items():
+        if not isinstance(name, str) or re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name) is None:
+            raise ValueError(f"{origin}: invalid schema name {name!r}")
+        if not isinstance(schema, dict):
+            raise ValueError(f"{origin}: schema {name!r} must be an object")
+        try:
+            validate_schema(schema)
+        except ValidationError as error:
+            raise ValueError(f"{origin}: schema {name!r}: {error}") from None
+        checked[name] = schema
+    return checked
 
 
 def canonical_json(value: Any) -> str:
@@ -33,6 +54,16 @@ def digest(value: Any) -> str:
     """
     _require_json(value)
     return hashlib.sha256(canonical_json(value).encode()).hexdigest()
+
+
+def check_json(value: Any, schema: Mapping[str, Any], name: str) -> None:
+    """``value`` (as the JSON it travels as) against ``schema``; a ``ValidationError`` naming ``name``
+    otherwise.
+    """
+    try:
+        validate_json(json.loads(canonical_json(value)), schema)
+    except ValidationError as error:
+        raise ValidationError(error.code, f"Invalid {name}: {error.message}", error.detail) from error
 
 
 def content_id(prefix: str, value: Any) -> str:
@@ -93,6 +124,16 @@ def inline_refs(schema: Any, definitions: Mapping[str, Any] | None = None) -> An
     if isinstance(schema, list):
         return [inline_refs(item, definitions) for item in schema]
     return schema
+
+
+def schema_at(schema: Mapping[str, Any], path: str) -> dict[str, Any] | None:
+    """The subschema at a dot path through ``properties``, ``#/$defs/`` references inlined."""
+    node = inline_refs(schema)
+    for part in path.split("."):
+        if not isinstance(node, Mapping):
+            return None
+        node = (node.get("properties") or {}).get(part)
+    return node if isinstance(node, dict) else None
 
 
 def json_schema(model: Any) -> dict[str, Any]:

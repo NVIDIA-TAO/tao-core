@@ -37,18 +37,21 @@ read_container_settings() {
   load_settings
   CONTAINER_NAME=$(setting KHAI_CONTAINER_NAME)
   GATEWAY_PORT=$(setting KHAI_GATEWAY_PORT)
-  WORK_DIR=${SETTINGS[KHAI_WORK_DIR]:-}
+  WORK_DIR=$(env_of SETTING_ KHAI_WORK_DIR)
   LOG_DIR=""
   [ -z "$WORK_DIR" ] || LOG_DIR=$(gateway_log_dir "$WORK_DIR")
   STARTED=""
-  STATE_VOLUME=${SETTINGS[KHAI_CONTAINER_STATE_VOLUME]:-${CONTAINER_NAME}-state}
+  STATE_VOLUME=$(env_of SETTING_ KHAI_CONTAINER_STATE_VOLUME)
+  STATE_VOLUME=${STATE_VOLUME:-${CONTAINER_NAME}-state}
   [[ "$STATE_VOLUME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail "invalid KHAI_CONTAINER_STATE_VOLUME"
   # Keep the gateway and knowledge CLI on the same persisted database locations.
-  SETTINGS[KHAI_DATABASE_PATH]=${SETTINGS[KHAI_DATABASE_PATH]:-/var/lib/khai/khai.db}
-  SETTINGS[KHAI_RAG_DATABASE_PATH]=${SETTINGS[KHAI_RAG_DATABASE_PATH]:-/var/lib/khai/knowledge.db}
+  [ -n "$(env_of SETTING_ KHAI_DATABASE_PATH)" ] ||
+    env_put SETTING_ KHAI_DATABASE_PATH /var/lib/khai/khai.db
+  [ -n "$(env_of SETTING_ KHAI_RAG_DATABASE_PATH)" ] ||
+    env_put SETTING_ KHAI_RAG_DATABASE_PATH /var/lib/khai/knowledge.db
   local key path
   for key in KHAI_DATABASE_PATH KHAI_RAG_DATABASE_PATH; do
-    path=${SETTINGS[$key]}
+    path=$(env_of SETTING_ "$key")
     case "$path" in
       /var/lib/khai/*) ;;
       *) fail "$key must be inside /var/lib/khai for container state persistence" ;;
@@ -103,7 +106,8 @@ cmd_run() {
     image_arguments=(--entrypoint bash "$IMAGE_TAG" -c "$(gateway_script)" khai-gateway "$LOG_DIR")
   fi
   prepare_gateway_credentials
-  local keys=${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]:-}
+  local keys
+  keys=$(env_of SETTING_ KHAI_MODEL_CREDENTIALS_FILE)
   if [ -n "$keys" ] && [ -z "$WORK_DIR" ]; then
     [ -r "$keys" ] || fail "inference credentials unavailable; supply them again before starting"
     work_arguments+=(--mount "type=bind,src=$keys,dst=$keys,readonly")
@@ -133,7 +137,7 @@ cmd_run() {
   STARTED=$(utc_now)
   docker run --detach --name "$CONTAINER_NAME" --network host \
     --mount "type=volume,src=$STATE_VOLUME,dst=/var/lib/khai" \
-    "${work_arguments[@]}" \
+    ${work_arguments[@]+"${work_arguments[@]}"} \
     --env-file "$GATEWAY_ENV_FILE" "${image_arguments[@]}"
   rm -f "$GATEWAY_ENV_FILE"
   wait_for_gateway "$GATEWAY_PORT" gateway_exited report_gateway

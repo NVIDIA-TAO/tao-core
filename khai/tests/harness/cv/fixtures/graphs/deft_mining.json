@@ -1,0 +1,1006 @@
+{
+ "context": {
+  "schema": "khai.cv.run-context.v1",
+  "sha256": "217b13ab2934b60a4fbda06408c875ca8e5a85ccdb68877efc38410b6b32bdfe",
+  "uri": "file:///khai-fixtures/context/run-context.json"
+ },
+ "schema_version": 1,
+ "steps": [
+  {
+   "component": "evaluate.siglip2-pas",
+   "id": "baseline",
+   "input": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+     "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "dataset_role": "proxy",
+    "round": 0,
+    "schema_version": 1
+   },
+   "part": "baseline",
+   "version": "1.0.0"
+  },
+  {
+   "component": "decide.branch.kpi-config",
+   "id": "baseline_check",
+   "input": {
+    "ask": false,
+    "evaluation": {
+     "$from": "baseline",
+     "path": []
+    },
+    "kpi": {
+     "objectives": [
+      {
+       "direction": "maximize",
+       "metric": "retrieval_map",
+       "target": 0.9,
+       "task": "embedding.retrieval.v1"
+      }
+     ]
+    },
+    "progress": {
+     "kept": [],
+     "patience": 1,
+     "round": 0,
+     "rounds": 2
+    },
+    "schema_version": 1
+   },
+   "part": "baseline",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "kpi_target_reached",
+     "value": "kpi_target_reached"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "budget_exhausted",
+     "value": "budget_exhausted"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "graph_completed",
+     "value": "graph_completed"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "annotated_pool_exhausted",
+     "value": "annotated_pool_exhausted"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "no_improvement",
+     "value": "no_improvement"
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "inspect.pool.remaining",
+   "id": "i1_reuse",
+   "input": {
+    "exclude": [],
+    "pool": {
+     "schema": "dataset",
+     "sha256": "fdaea5f70dfc18629753eb1b5839e693e69aae6e5a3fa246cf407fc95d30d411",
+     "uri": "file:///khai-fixtures/data/mining_pool"
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "count"
+     ],
+     "reason": "annotated_pool_exhausted",
+     "value": 0
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "predict.siglip2-pas",
+   "id": "i1_predict",
+   "input": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+     "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "analyze.siglip2-pas.retrieval",
+   "id": "i1_gap",
+   "input": {
+    "$from": "i1_predict",
+    "path": [
+     "analysis_request"
+    ]
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "decide.iteration.settings",
+   "id": "i1_route_settings",
+   "input": {
+    "ask": false,
+    "configuration": {
+     "embedding_space": "fixture-v1",
+     "max_samples": 1,
+     "similarity_threshold": 0.9,
+     "top_k": 2
+    },
+    "evidence": {
+     "accepted": {
+      "$from": "baseline",
+      "path": []
+     },
+     "evaluation": {
+      "$from": "baseline",
+      "path": []
+     },
+     "kept": [],
+     "report": {
+      "$from": "i1_gap",
+      "path": []
+     }
+    },
+    "method": "knn_embedding",
+    "previous": null,
+    "round": 1,
+    "rounds": 2,
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "route.failures",
+   "id": "i1_route",
+   "input": {
+    "ask": false,
+    "paths": {
+     "mine": {
+      "component_id": "select.annotated.embedding-neighbors",
+      "configuration": {
+       "$from": "i1_route_settings",
+       "path": [
+        "configuration"
+       ]
+      },
+      "version": "1.0.0"
+     }
+    },
+    "report": {
+     "$from": "i1_gap",
+     "path": []
+    },
+    "rules": {
+     "attribute.violation": {
+      "component_id": "select.annotated.embedding-neighbors",
+      "configuration": {
+       "$from": "i1_route_settings",
+       "path": [
+        "configuration"
+       ]
+      },
+      "version": "1.0.0"
+     },
+     "retrieval.low_ap": {
+      "component_id": "select.annotated.embedding-neighbors",
+      "configuration": {
+       "$from": "i1_route_settings",
+       "path": [
+        "configuration"
+       ]
+      },
+      "version": "1.0.0"
+     },
+     "retrieval.miss_at_1": {
+      "component_id": "select.annotated.embedding-neighbors",
+      "configuration": {
+       "$from": "i1_route_settings",
+       "path": [
+        "configuration"
+       ]
+      },
+      "version": "1.0.0"
+     }
+    }
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "status"
+     ],
+     "reason": "routing_requires_review",
+     "value": "needs_review"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "status"
+     ],
+     "reason": "no_proxy_failures",
+     "value": "no_action"
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "select.annotated.embedding-neighbors",
+   "id": "i1_select",
+   "input": {
+    "configuration": {
+     "$from": "i1_route_settings",
+     "path": [
+      "configuration"
+     ]
+    },
+    "exclude": [],
+    "heldout": [
+     {
+      "schema": "dataset",
+      "sha256": "ee6d0368ab7578836626ac93d231b5fd3e0bcd345cf3fcfe635d6a2de41001e5",
+      "uri": "file:///khai-fixtures/data/benchmark"
+     }
+    ],
+    "pool": {
+     "schema": "dataset",
+     "sha256": "fdaea5f70dfc18629753eb1b5839e693e69aae6e5a3fa246cf407fc95d30d411",
+     "uri": "file:///khai-fixtures/data/mining_pool"
+    },
+    "proxy": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "report": {
+     "$from": "i1_gap",
+     "path": []
+    },
+    "routing": {
+     "$from": "i1_route",
+     "path": []
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "count"
+     ],
+     "reason": "no_unused_training_candidates",
+     "value": 0
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "select.accumulated",
+   "id": "i1_train_accumulate",
+   "input": {
+    "previous": null,
+    "schema_version": 1,
+    "selection": {
+     "$from": "i1_select",
+     "path": []
+    }
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "train.siglip2-pas",
+   "id": "i1_train",
+   "input": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+     "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+    },
+    "pool": {
+     "schema": "dataset",
+     "sha256": "fdaea5f70dfc18629753eb1b5839e693e69aae6e5a3fa246cf407fc95d30d411",
+     "uri": "file:///khai-fixtures/data/mining_pool"
+    },
+    "schema_version": 1,
+    "selection": {
+     "$from": "i1_train_accumulate",
+     "path": []
+    },
+    "validation": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    }
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "evaluate.siglip2-pas",
+   "id": "i1_evaluate",
+   "input": {
+    "checkpoint": {
+     "$from": "i1_train",
+     "path": [
+      "checkpoint"
+     ]
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "dataset_role": "proxy",
+    "round": 1,
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "select.checkpoint.best",
+   "id": "i1_best",
+   "input": {
+    "candidate": {
+     "$from": "i1_evaluate",
+     "else": {
+      "$from": "baseline",
+      "path": []
+     },
+     "path": []
+    },
+    "kpi": {
+     "objectives": [
+      {
+       "direction": "maximize",
+       "metric": "retrieval_map",
+       "target": 0.9,
+       "task": "embedding.retrieval.v1"
+      }
+     ]
+    },
+    "previous": {
+     "$from": "baseline",
+     "path": []
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "decide.branch.kpi-config",
+   "id": "i1_check",
+   "input": {
+    "ask": false,
+    "evaluation": {
+     "$from": "i1_evaluate",
+     "else": {
+      "$from": "baseline",
+      "path": []
+     },
+     "path": []
+    },
+    "kpi": {
+     "objectives": [
+      {
+       "direction": "maximize",
+       "metric": "retrieval_map",
+       "target": 0.9,
+       "task": "embedding.retrieval.v1"
+      }
+     ]
+    },
+    "progress": {
+     "kept": [
+      {
+       "$from": "i1_best",
+       "path": [
+        "accepted"
+       ]
+      }
+     ],
+     "patience": 1,
+     "round": 1,
+     "rounds": 2,
+     "selected": {
+      "$from": "i1_select",
+      "path": [
+       "count"
+      ]
+     }
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "kpi_target_reached",
+     "value": "kpi_target_reached"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "budget_exhausted",
+     "value": "budget_exhausted"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "graph_completed",
+     "value": "graph_completed"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "annotated_pool_exhausted",
+     "value": "annotated_pool_exhausted"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "no_improvement",
+     "value": "no_improvement"
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "inspect.pool.remaining",
+   "id": "i2_reuse",
+   "input": {
+    "exclude": [
+     {
+      "$from": "i1_select",
+      "path": [
+       "sample_ids"
+      ]
+     }
+    ],
+    "pool": {
+     "schema": "dataset",
+     "sha256": "fdaea5f70dfc18629753eb1b5839e693e69aae6e5a3fa246cf407fc95d30d411",
+     "uri": "file:///khai-fixtures/data/mining_pool"
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "count"
+     ],
+     "reason": "annotated_pool_exhausted",
+     "value": 0
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "predict.siglip2-pas",
+   "id": "i2_predict",
+   "input": {
+    "checkpoint": {
+     "$from": "i1_best",
+     "else": {
+      "schema": "model-checkpoint",
+      "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+      "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+     },
+     "path": [
+      "checkpoint"
+     ]
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "analyze.siglip2-pas.retrieval",
+   "id": "i2_gap",
+   "input": {
+    "$from": "i2_predict",
+    "else": {
+     "$from": "i1_predict",
+     "path": [
+      "analysis_request"
+     ]
+    },
+    "path": [
+     "analysis_request"
+    ]
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "decide.iteration.settings",
+   "id": "i2_route_settings",
+   "input": {
+    "ask": false,
+    "configuration": {
+     "embedding_space": "fixture-v1",
+     "max_samples": 1,
+     "similarity_threshold": 0.9,
+     "top_k": 2
+    },
+    "evidence": {
+     "accepted": {
+      "$from": "i1_best",
+      "else": {
+       "$from": "baseline",
+       "path": []
+      },
+      "path": [
+       "evaluation"
+      ]
+     },
+     "evaluation": {
+      "$from": "i1_evaluate",
+      "else": {
+       "$from": "baseline",
+       "path": []
+      },
+      "path": []
+     },
+     "kept": [
+      {
+       "$from": "i1_best",
+       "path": [
+        "accepted"
+       ]
+      }
+     ],
+     "report": {
+      "$from": "i2_gap",
+      "else": {
+       "$from": "i1_gap",
+       "path": []
+      },
+      "path": []
+     },
+     "selected": {
+      "$from": "i1_select",
+      "path": [
+       "count"
+      ]
+     }
+    },
+    "method": "knn_embedding",
+    "previous": {
+     "$from": "i1_route_settings",
+     "path": []
+    },
+    "round": 2,
+    "rounds": 2,
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "route.failures",
+   "id": "i2_route",
+   "input": {
+    "ask": false,
+    "paths": {
+     "mine": {
+      "component_id": "select.annotated.embedding-neighbors",
+      "configuration": {
+       "$from": "i2_route_settings",
+       "path": [
+        "configuration"
+       ]
+      },
+      "version": "1.0.0"
+     }
+    },
+    "report": {
+     "$from": "i2_gap",
+     "else": {
+      "$from": "i1_gap",
+      "path": []
+     },
+     "path": []
+    },
+    "rules": {
+     "attribute.violation": {
+      "component_id": "select.annotated.embedding-neighbors",
+      "configuration": {
+       "$from": "i2_route_settings",
+       "path": [
+        "configuration"
+       ]
+      },
+      "version": "1.0.0"
+     },
+     "retrieval.low_ap": {
+      "component_id": "select.annotated.embedding-neighbors",
+      "configuration": {
+       "$from": "i2_route_settings",
+       "path": [
+        "configuration"
+       ]
+      },
+      "version": "1.0.0"
+     },
+     "retrieval.miss_at_1": {
+      "component_id": "select.annotated.embedding-neighbors",
+      "configuration": {
+       "$from": "i2_route_settings",
+       "path": [
+        "configuration"
+       ]
+      },
+      "version": "1.0.0"
+     }
+    }
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "status"
+     ],
+     "reason": "routing_requires_review",
+     "value": "needs_review"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "status"
+     ],
+     "reason": "no_proxy_failures",
+     "value": "no_action"
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "select.annotated.embedding-neighbors",
+   "id": "i2_select",
+   "input": {
+    "configuration": {
+     "$from": "i2_route_settings",
+     "path": [
+      "configuration"
+     ]
+    },
+    "exclude": [
+     {
+      "$from": "i1_select",
+      "path": [
+       "sample_ids"
+      ]
+     }
+    ],
+    "heldout": [
+     {
+      "schema": "dataset",
+      "sha256": "ee6d0368ab7578836626ac93d231b5fd3e0bcd345cf3fcfe635d6a2de41001e5",
+      "uri": "file:///khai-fixtures/data/benchmark"
+     }
+    ],
+    "pool": {
+     "schema": "dataset",
+     "sha256": "fdaea5f70dfc18629753eb1b5839e693e69aae6e5a3fa246cf407fc95d30d411",
+     "uri": "file:///khai-fixtures/data/mining_pool"
+    },
+    "proxy": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "report": {
+     "$from": "i2_gap",
+     "else": {
+      "$from": "i1_gap",
+      "path": []
+     },
+     "path": []
+    },
+    "routing": {
+     "$from": "i2_route",
+     "else": {
+      "$from": "i1_route",
+      "path": []
+     },
+     "path": []
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "count"
+     ],
+     "reason": "no_unused_training_candidates",
+     "value": 0
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "select.accumulated",
+   "id": "i2_train_accumulate",
+   "input": {
+    "previous": {
+     "$from": "i1_train_accumulate",
+     "path": []
+    },
+    "schema_version": 1,
+    "selection": {
+     "$from": "i2_select",
+     "else": {
+      "$from": "i1_select",
+      "path": []
+     },
+     "path": []
+    }
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "train.siglip2-pas",
+   "id": "i2_train",
+   "input": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+     "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+    },
+    "pool": {
+     "schema": "dataset",
+     "sha256": "fdaea5f70dfc18629753eb1b5839e693e69aae6e5a3fa246cf407fc95d30d411",
+     "uri": "file:///khai-fixtures/data/mining_pool"
+    },
+    "schema_version": 1,
+    "selection": {
+     "$from": "i2_train_accumulate",
+     "path": []
+    },
+    "validation": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    }
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "evaluate.siglip2-pas",
+   "id": "i2_evaluate",
+   "input": {
+    "checkpoint": {
+     "$from": "i2_train",
+     "else": {
+      "$from": "i1_train",
+      "path": [
+       "checkpoint"
+      ]
+     },
+     "path": [
+      "checkpoint"
+     ]
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "dataset_role": "proxy",
+    "round": 2,
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "select.checkpoint.best",
+   "id": "i2_best",
+   "input": {
+    "candidate": {
+     "$from": "i2_evaluate",
+     "else": {
+      "$from": "i1_evaluate",
+      "else": {
+       "$from": "baseline",
+       "path": []
+      },
+      "path": []
+     },
+     "path": []
+    },
+    "kpi": {
+     "objectives": [
+      {
+       "direction": "maximize",
+       "metric": "retrieval_map",
+       "target": 0.9,
+       "task": "embedding.retrieval.v1"
+      }
+     ]
+    },
+    "previous": {
+     "$from": "i1_best",
+     "else": {
+      "$from": "baseline",
+      "path": []
+     },
+     "path": [
+      "evaluation"
+     ]
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "decide.branch.kpi-config",
+   "id": "i2_check",
+   "input": {
+    "ask": false,
+    "evaluation": {
+     "$from": "i2_evaluate",
+     "else": {
+      "$from": "i1_evaluate",
+      "else": {
+       "$from": "baseline",
+       "path": []
+      },
+      "path": []
+     },
+     "path": []
+    },
+    "kpi": {
+     "objectives": [
+      {
+       "direction": "maximize",
+       "metric": "retrieval_map",
+       "target": 0.9,
+       "task": "embedding.retrieval.v1"
+      }
+     ]
+    },
+    "progress": {
+     "kept": [
+      {
+       "$from": "i1_best",
+       "path": [
+        "accepted"
+       ]
+      },
+      {
+       "$from": "i2_best",
+       "path": [
+        "accepted"
+       ]
+      }
+     ],
+     "patience": 1,
+     "round": 2,
+     "rounds": 2,
+     "selected": {
+      "$from": "i2_select",
+      "path": [
+       "count"
+      ]
+     }
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "kpi_target_reached",
+     "value": "kpi_target_reached"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "budget_exhausted",
+     "value": "budget_exhausted"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "graph_completed",
+     "value": "graph_completed"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "annotated_pool_exhausted",
+     "value": "annotated_pool_exhausted"
+    },
+    {
+     "op": "eq",
+     "path": [
+      "cause"
+     ],
+     "reason": "no_improvement",
+     "value": "no_improvement"
+    }
+   ],
+   "version": "1.0.0"
+  }
+ ]
+}

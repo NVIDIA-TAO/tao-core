@@ -3,31 +3,24 @@
 """Task profiles (``khai.cv.task.v1``): what one CV task is, shared by the planner and every model of the
 task.
 
-Shapes here; values are data, one file per task in ``khai.core/cv/catalog/tasks/<category>/<name>.yaml``.
-Consumers load and validate these documents. The scoring and gap-analysis code is khai.op's
-(``khai.op/tasks/<category>/<name>/``); it reads its numbers from the profile and holds none.
+Shapes here; values are data — the task profiles a gear's ``tasks`` package declares (the model
+stack's ``config/tasks/<category>/<name>.yaml``), exchanged as kind ``khai/task-contract@1``.
+Consumers load and validate these documents. The scorers live in the model stack's scoring
+package; analyzer settings live beside their implementations in the data repository.
 """
 
-from typing import Optional
+from collections.abc import Mapping
+from typing import Any
 
 from pydantic import Field
 
-from khai.core.cv.kpi import Direction
-from khai.core.cv.schema.common import Document, Object, Text
+from khai.core.cv.schema.common import Document, Object, Sha256, Text
+from khai.core.cv.schema.metrics import MetricDefinition
 from khai.core.cv.vocab import COMPONENT_VERSION, TaskCategory
 
 _NO_OPTIONS = {"type": "object", "properties": {}, "additionalProperties": False}
 
-
-class Metric(Document):
-    """One metric of a task: its direction, unit, aggregation and bounds."""
-
-    id: Text
-    description: Text
-    direction: Direction
-    unit: Text  # "fraction", "meters", "pixels", ...
-    aggregation: Text  # how per-sample measurements become the dataset value
-    bounds: tuple[Optional[float], Optional[float]] = (None, None)
+Metric = MetricDefinition  # the name the task profile's ``metrics`` list grew up with
 
 
 class AnnotationContract(Document):
@@ -39,26 +32,26 @@ class AnnotationContract(Document):
     row_schema: Object  # JSON Schema of one annotated row
 
 
-class GapAnalysis(Document):
-    """The task's failure vocabulary and the gap analyzer's defaults."""
+class AnalyzerDeclaration(Document):
+    """The analyzer metadata an image publishes for the host's task registry."""
 
     failure_kinds: list[Text] = Field(min_length=1)
-    # Default gap options; a binding configuration's ``gap_options`` override them
-    options: Object = Field(default_factory=dict)
-    slices: Object = Field(default_factory=dict)  # slice bin edges (e.g. near / far depth)
-    version: Text = COMPONENT_VERSION  # the analyzer's version, recorded in every gap report
+    default_options: Object = Field(default_factory=dict)
 
 
-class ReferenceModel(Document):
-    """A model known to implement the task, and where that implementation is."""
+class TaskContractRef(Document):
+    """A task-contract document staged into a Job's inputs (kind ``khai/task-contract@1``):
+    ``sha256`` is the profile's ``task_digest``, ``path`` the staged file (relative to the Job's
+    inputs). The worker installs it (``khai.op.tasks.install``) before resolving the task.
+    """
 
-    name: Text
-    source: Text  # where an implementation exists (not an installation claim)
+    sha256: Sha256
+    path: Text
 
 
 class TaskProfile(Document):
     """What one CV task is (``khai.cv.task.v1``): its annotation, metrics (the first is the primary KPI),
-    scoring protocol and options, and gap-analysis vocabulary.
+    scoring protocol and options.
     """
 
     id: Text  # stable identity used by models, plans and components
@@ -66,19 +59,27 @@ class TaskProfile(Document):
     title: Text
     description: Text
     annotation: AnnotationContract
-    metrics: list[Metric] = Field(min_length=1)  # the first is the primary KPI
+    metrics: list[MetricDefinition] = Field(min_length=1)  # the first is the primary KPI
     protocol: Text  # versioned scoring protocol recorded with every result
     protocol_params: Object = Field(default_factory=dict)  # the protocol's fixed constants (not options)
     # Scoring options a plan may set
     options_schema: Object = Field(default_factory=lambda: dict(_NO_OPTIONS))
-    gap_analysis: GapAnalysis
-    reference_models: list[ReferenceModel] = Field(default_factory=list)
     version: Text = COMPONENT_VERSION
 
+    @classmethod
+    def parse(cls, value: Any, name: str | None = None) -> "TaskProfile":
+        """Adapt old v1 profiles before strict JSON validation, dropping only the retired fields."""
+        if isinstance(value, Mapping):
+            value = {
+                key: item for key, item in value.items() if key not in ("gap_analysis", "reference_models")
+            }
+        return super().parse(value, name)
+
     @property
-    def primary_metric(self) -> Metric:
+    def primary_metric(self) -> MetricDefinition:
         """The task's primary KPI metric (the first)."""
         return self.metrics[0]
 
 
-__all__ = ["AnnotationContract", "GapAnalysis", "Metric", "ReferenceModel", "TaskProfile"]
+__all__ = ["AnalyzerDeclaration", "AnnotationContract", "Metric", "MetricDefinition",
+           "TaskContractRef", "TaskProfile"]

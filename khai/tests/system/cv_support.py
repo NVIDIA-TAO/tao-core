@@ -22,7 +22,6 @@ from compute_jobs import compute_site, require_compute
 
 from khai.core.cv.container import Stage
 from khai.core.cv.defaults import load as load_defaults
-from khai.core.cv.defaults import with_methods
 from khai.core.cv.payloads import REQUEST_TYPE
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.registries.packaged import model_manifests
@@ -47,7 +46,7 @@ SIMPLE = {
     "required": ["schema_version", "value"],
     "properties": {"schema_version": {"const": 1}, "value": {"type": "integer"}},
 }
-POLICY = {"top_k": 2, "max_samples": 1, "similarity_threshold": 0.9}
+POLICY = {"embedding_space": "fixture-v1", "top_k": 2, "max_samples": 1, "similarity_threshold": 0.9}
 # A 2x2 annotation whose uncompressed RLE (column-major) excludes pixel (0, 0).
 REGION = {"mask": {"size": [2, 2], "counts": [1, 3]}}
 TEST_PLAN, TEST_REVISION = "plan_test", 1
@@ -58,20 +57,19 @@ PLANNER_PLAN, PLANNER_REVISION = "planner", 1  # planning Jobs made before a pla
 LOCAL_OVERRIDES = {
     "execution": {"poll_s": 0.02},
     "runner": {"engine": {"process_poll_s": 0.02}},
-    "methods": {"measure": {"default": "local_gpu"}},
 }
 # The predefined deft loop without the routing paths not built yet (augment, generate, auto_label,
-# verify): the mining path only, as ``deft_mining`` lays it out (a round analyzes the kept checkpoint's
-# evaluation: no predict step). A custom workflow, so it runs through the same compile / checksum path
+# verify): the mining path only. A custom workflow, so it runs through the same compile / checksum path
 # as any user's own.
 MINING_DEFT = {
     "id": "mining_deft_fixture",
-    "version": 1,
+    "version": 2,
     "title": "DEFT loop, mining path (test fixture)",
     "description": "deft without the unbuilt paths",
     "settings": {
         "iterations": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1},
         "epochs": {"type": "integer", "minimum": 1, "maximum": 100},
+        "embedding_space": {"type": "text"},
         "deployment": {"$type": "deployment"},
         "routed_kinds": {"$type": "texts"},
     },
@@ -81,6 +79,7 @@ MINING_DEFT = {
     ],
     "round": [
         {"step": "check_pool", "id": "reuse", "pool": "mining_pool"},
+        {"step": "predict", "role": "proxy"},
         {"step": "analyze", "id": "gap"},
         {
             "step": "route",
@@ -107,8 +106,8 @@ MINING_DEFT = {
     ],
     "rounds": {"$setting": "iterations"},
 }
-# Evaluate a checkpoint, then measure it where it deploys (``check_deployment``: the worker's
-# measure.local_gpu, the local default: LOCAL_OVERRIDES).
+# Evaluate a checkpoint, then measure it where it deploys (``checkpoint_measure``: the worker's
+# explicit measure.local_gpu).
 MEASURED_EVAL = {
     "id": "measured_eval",
     "version": 1,
@@ -119,28 +118,15 @@ MEASURED_EVAL = {
     "baseline": [{"step": "evaluate", "id": "baseline", "role": "proxy", "stop_at_kpi": False}],
     "round": [],
     "rounds": 0,
-    "final": [{"step": "check_deployment", "id": "latency", "deployment": {"$setting": "deployment"}}],
-}
-
-
-# ``MINING_DEFT`` as runs compiled before a round stopped predicting lay it out (a ``predict`` step
-# before the analysis): such a run still completes
-PREDICT_DEFT = {
-    **MINING_DEFT,
-    "id": "mining_deft_predict_fixture",
-    "round": [MINING_DEFT["round"][0], {"step": "predict", "role": "proxy"}, *MINING_DEFT["round"][1:]],
+    "final": [{"step": "checkpoint_measure", "id": "latency", "deployment": {"$setting": "deployment"}}],
 }
 
 
 def mining_workflows():
-    """The predefined workflows plus ``MINING_DEFT`` and ``PREDICT_DEFT``."""
+    """The predefined workflows plus ``MINING_DEFT``."""
     predefined = default_workflows()
     return WorkflowRegistry(
-        [
-            *(predefined.get(key) for key in predefined.ids()),
-            load_workflow(MINING_DEFT),
-            load_workflow(PREDICT_DEFT),
-        ]
+        [*(predefined.get(key) for key in predefined.ids()), load_workflow(MINING_DEFT)]
     )
 
 
@@ -172,10 +158,7 @@ def deft_runner(registry, root):
     return Runner(
         registry,
         providers,
-        RunnerOptions(
-            defaults=with_methods(load_defaults(), {"mining": {"name": "knn_embedding", "params": POLICY}}),
-            operations=revision_operations(providers, compute, (TEST_PLAN, TEST_REVISION)),
-        ),
+        RunnerOptions(operations=revision_operations(providers, compute, (TEST_PLAN, TEST_REVISION))),
     )
 
 
@@ -189,21 +172,12 @@ def datasets_of(providers):
 FAKE_MGD_PACK = """import json
 from pathlib import Path
 import numpy as np
-from khai_data_services.ops.components.data_enhancer import DataEnhancer
 from khai_pytorch.ops.pack import ModelPack
-
-
-class FixtureEnhancer(DataEnhancer):
-    \"\"\"The model's own embedding of a row: the fixture row's inline vector.\"\"\"
-    def embed_one(self, row, image_root):
-        return row["embedding"]
 
 
 class FakeMgdPack(ModelPack):
     \"\"\"CPU stand-in for the network: untrained predicts pixel (0, 0); trained predicts the fixture
-    annotation; it mines on the rows' inline vectors.\"\"\"
-    data_enhancer_class = FixtureEnhancer
-
+    annotation.\"\"\"
     def load(self, checkpoint):
         self.weights = json.loads(Path(checkpoint).read_text())
 
@@ -301,11 +275,10 @@ def _mgd_fixture(root, initial):
     return (
         runner,
         binding,
-        {
-            "checkpoint": checkpoint,
-            "datasets": roles,
-            "methods": {"mining": {"name": "knn_embedding", "params": dict(POLICY)}},
-        },
+        {"checkpoint": checkpoint, "datasets": roles, "embedding_space": POLICY["embedding_space"],
+         "methods": {"mining": {"name": "knn_embedding", "params": {
+             key: value for key, value in POLICY.items() if key != "embedding_space"
+         }}}},
     )
 
 
@@ -326,8 +299,11 @@ def pas_request(root, settings=None):
         "payload": {
             "schema_version": 1,
             "workflow": "deft_mining",
-            "deft_mining": {"iterations": 3, **(settings or {})},
-            "methods": {"mining": {"name": "knn_embedding", "params": dict(PAS_POLICY)}},
+            "deft_mining": {"iterations": 3, "embedding_space": PAS_POLICY["embedding_space"],
+                            **(settings or {})},
+            "methods": {"mining": {"name": "knn_embedding", "params": {
+                key: value for key, value in PAS_POLICY.items() if key != "embedding_space"
+            }}},
             "task": "segmentation.referring.v1",
             "model": {"candidates": [MODEL]},
             "data": {

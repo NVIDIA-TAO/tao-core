@@ -4,18 +4,25 @@
 import asyncio
 import json
 import logging
+import re
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
 import harness_support
 import pytest
-from harness_support import MODEL_A, SCENARIO, task, write_site
+from harness_cv_support import described_offers
+from harness_support import MODEL_A, MODEL_B, PROFILE, SCENARIO, task, write_site
 
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
-from khai.core.cv.defaults import load as load_cv_defaults
-from khai.core.cv.defaults import with_methods
-from khai.core.errors import CapabilityError, ConflictError, KhaiError, NotFoundError, ValidationError
+from khai.core.errors import (
+    CapabilityError,
+    ConflictError,
+    KhaiError,
+    NotFoundError,
+    ValidationError,
+)
+from khai.harness.agents import khai_cv_tool
 from khai.harness.agents.cv_agent import CV_AGENT as CV_AGENT_REF
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
 from khai.harness.agents.instructions import (
@@ -36,8 +43,10 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_instructions,
     khai_cv_tool_refs,
 )
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.loop import actions
 from khai.harness.cv.loop.actions import run_action
-from khai.harness.cv.loop.session import endpoint_defaults, load_site
+from khai.harness.cv.loop.session import load_site
 from khai.harness.cv.loop.store import LoopStore, Proposal
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.logs import CorrelationFilter, TextFormatter
@@ -55,6 +64,7 @@ def config(tmp_path, monkeypatch):
     # The requests' datasets sit in the site's data store, as a real site's do.
     data = {role: str(tmp_path / "data" / role) for role in harness_support.TASK["data"]}
     monkeypatch.setitem(harness_support.TASK, "data", data)
+    monkeypatch.setattr(CvContext, "planning_offers", lambda self: described_offers())
     write_site(tmp_path / "site.json")
     (tmp_path / "scenario.json").write_text(json.dumps(SCENARIO))
     (tmp_path / "task.json").write_text(json.dumps(task()))
@@ -74,7 +84,7 @@ def config(tmp_path, monkeypatch):
 
 def test_actions_return_json_and_advance_the_loop(config):
     models = run_action(config, "s1", "catalog", {})
-    draft = run_action(config, "s1", "task-draft", {"task": task()})
+    draft = run_action(config, "s1", "task-draft", {"task": task(), "provided": []})
     created = run_action(
         config,
         "s1",
@@ -100,7 +110,7 @@ def test_actions_return_json_and_advance_the_loop(config):
 def test_the_config_sets_how_long_a_decision_may_wait(config):
     raw = json.loads(config.read_text())
     config.write_text(json.dumps({**raw, "decision_overdue_seconds": 0.001}))
-    draft = run_action(config, "s1", "task-draft", {"task": task()})
+    draft = run_action(config, "s1", "task-draft", {"task": task(), "provided": []})
     created = run_action(
         config, "s1", "plan-create", {"task": task(), "digest": draft["digest"], "idempotency_key": "c1"}
     )
@@ -110,8 +120,8 @@ def test_the_config_sets_how_long_a_decision_may_wait(config):
 
     told = run_action(config, "s1", "queue", {})["to_report"]
     events = [(item["event"], item.get("ref")) for item in told]
-    assert events == [("submitted", None), ("progress", "1/data"), ("decision_overdue", "1/data")]
-    run_action(config, "s1", "reported", {"plan_id": plan_id, "event": "progress", "ref": "1/data"})
+    assert events == [("submitted", None), ("progress", "1/data_gear"), ("decision_overdue", "1/data_gear")]
+    run_action(config, "s1", "reported", {"plan_id": plan_id, "event": "progress", "ref": "1/data_gear"})
     assert [item["event"] for item in run_action(config, "s1", "queue", {})["to_report"]] == [
         "submitted",
         "decision_overdue",
@@ -180,16 +190,30 @@ def test_each_action_of_a_role_is_its_own_tool(config):
     assert sorted(tools) == [
         "attempt",
         "catalog",
+        "code_compare",
+        "code_diff",
+        "code_edit",
+        "code_propose",
+        "code_read",
+        "code_session",
         "model",
         "plan",
         "plan_propose",
         "runs",
         "status",
+        "study_propose",
+        "study_status",
         "task_draft",
     ]
+    assert bindings["code_read"].effect is ToolEffect.READ_ONLY
+    assert bindings["code_diff"].effect is ToolEffect.READ_ONLY
+    assert bindings["code_compare"].effect is ToolEffect.READ_ONLY
+    assert bindings["code_edit"].effect is ToolEffect.SIDE_EFFECTING
     schema = tools["plan_propose"].input_schema
-    assert list(schema["required"]) == ["task", "idempotency_key"]
+    # the draft handle and the full task are each optional — exactly one is enforced service-side
+    assert list(schema["required"]) == ["idempotency_key"]
     assert schema["properties"]["task"]["type"] == "object"
+    assert schema["properties"]["draft"]["type"] == "object"
     assert "lease" not in tools["status"].input_schema["properties"]
     assert bindings["status"].effect is ToolEffect.READ_ONLY
     assert bindings["catalog"].effect is ToolEffect.READ_ONLY  # a failure is never an unknown outcome
@@ -212,6 +236,25 @@ def test_the_feedback_agent_and_the_plan_supervisor_read_the_evidence_of_a_failu
     assert "# Agent: Feedback agent" in khai_cv_instructions(FEEDBACK_ROLE)
     for role in (INTAKE_ROLE, CV_AGENT_ROLE):
         assert not diagnosis & {ref.name for ref in khai_cv_tool_refs(role)}
+
+
+def test_code_edit_is_the_writing_agents_and_code_diff_is_read_only(config):
+    """Only the roles that write bundles edit them (CV agent, plan supervisor); every role that
+    reads a bundle diffs two read-only (Intake included); Feedback, which reads no code, gets
+    neither."""
+    registry = ToolRegistry(khai_cv_bindings(_settings(config)))
+    for role, editing in (
+        (CV_AGENT_ROLE, True), (PLAN_SUPERVISOR_ROLE, True), (INTAKE_ROLE, False),
+        (FEEDBACK_ROLE, False),
+    ):
+        names = [ref.name for ref in khai_cv_tool_refs(role)]
+        assert ("code_edit" in names) is editing, role
+    for role in (CV_AGENT_ROLE, PLAN_SUPERVISOR_ROLE, INTAKE_ROLE):
+        bindings = {binding.ref.name: binding for binding in registry.select(khai_cv_tool_refs(role))}
+        assert bindings["code_diff"].effect is ToolEffect.READ_ONLY
+        assert bindings["code_compare"].effect is ToolEffect.READ_ONLY
+    feedback = [ref.name for ref in khai_cv_tool_refs(FEEDBACK_ROLE)]
+    assert "code_diff" not in feedback and "code_compare" not in feedback
 
 
 def test_the_diagnosis_actions_read_only_their_owners_plans(config, tmp_path):
@@ -269,6 +312,17 @@ def test_a_role_without_instructions_gets_only_the_tool_rules():
     assert "# Agent:" not in khai_cv_instructions(INTAKE_ROLE)
 
 
+def test_the_ask_user_contract_is_pinned_in_the_agents_instructions():
+    cv_agent = agent_instructions(CV_AGENT)
+    assert re.search(r"send the\s+`ask_user` message", cv_agent)
+    assert "keep every item it lists and ask for nothing else" in cv_agent
+    intake = agent_instructions(INTAKE)
+    assert "`ask_user`, send that message" in intake
+    assert "keep every item, ask nothing else" in intake
+    # Runtime, teachers and the model are defaulted, not asked (QAA-073 run3 regression).
+    assert "Never ask about the model, deployment, budget, runtime, teachers or GPU type" in intake
+
+
 def test_intake_lists_every_model_of_the_site_with_the_catalog_tool(config):
     """Intake answers which and how many models the site has from `catalog`, which lists them all
     (it retrieves no catalog records: apps test_knowledge)."""
@@ -281,23 +335,43 @@ def test_intake_lists_every_model_of_the_site_with_the_catalog_tool(config):
     assert "answer from its result only" in rules
 
 
+def test_the_catalog_output_is_cached_per_site_and_never_poisoned(config):
+    """``service.catalog``'s output is cached under (profile, describe digests, site digest): a
+    caller that mutates the returned body never poisons the next call's."""
+    first = run_action(config, "s1", "catalog", {})
+    first["steps"].clear()
+    first["planning"].clear()
+
+    second = run_action(config, "s2", "catalog", {})
+
+    assert second["steps"] and second["planning"]["workflow_intent"]
+    assert {row["id"] for row in second["models"]} == set(catalog_models())
+
+
 def test_a_tool_runs_its_action_in_process_and_records_the_created_plan(config):
     settings = _settings(config)
     context = ToolContext(owner="s1")
     arguments = {"task": task(), "idempotency_key": "p1"}
     proposed = _dispatch(settings, CV_AGENT_ROLE, _call("plan_propose", arguments), context)
     assert proposed.ok and proposed.output["result"]["proposed"] and context.created_plan_id is None
+    # The run hands the proposal's agent view back next to the report (``AgentRun.attachments``):
+    # the ``cv_agent`` tool's result shows it without a second tool result.
+    attachment = context.attachments["proposal"]
+    assert attachment["digest"] == proposed.output["result"]["digest"]
+    assert "task" not in attachment and "summary" in attachment
 
     created = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), context)
+    # The proposal's notices are gone; the gateway names the created plan itself.
+    plan_id = created.output["result"]["plan_id"]
+    assert context.reply_notices == {
+        "plan_created": f"Plan {plan_id} was created: queued for execution."
+    }
     refused = _dispatch(settings, CV_AGENT_ROLE, _call("status", {"plan_id": "nope"}), context)
     other_role = _dispatch(
         settings, CV_AGENT_ROLE, _call("stop", {"plan_id": "nope", "idempotency_key": "s"}), context
     )
 
     assert created.ok and context.created_plan_id == created.output["result"]["plan_id"]
-    # The proposal's notices are gone; the gateway names the created plan itself.
-    plan_id = created.output["result"]["plan_id"]
-    assert context.reply_notices == {"plan_created": f"Plan {plan_id} was created: queued for execution."}
     assert refused.failure.kind is ToolFailureKind.TOOL_ERROR
     assert refused.failure.details["error"]["code"] == "unknown_plan"
     assert "outcome" not in refused.failure.details
@@ -308,7 +382,10 @@ def test_the_cv_agent_can_draft_a_target_without_a_metric_and_sees_it_filled(con
     partial = task(kpi={"objectives": [{"target": 0.9}]})
 
     drafted = _dispatch(
-        _settings(config), CV_AGENT_ROLE, _call("task_draft", {"task": partial}), ToolContext(owner="s1")
+        _settings(config),
+        CV_AGENT_ROLE,
+        _call("task_draft", {"task": partial, "provided": []}),
+        ToolContext(owner="s1"),
     )
 
     assert drafted.ok, drafted.failure
@@ -318,14 +395,19 @@ def test_the_cv_agent_can_draft_a_target_without_a_metric_and_sees_it_filled(con
 
 def test_an_approved_plan_keeps_the_turns_user_prompts_which_the_model_cannot_supply(config):
     settings = _settings(config)
-    prompts = ({"message_id": "m1", "text": "Improve my detector"}, {"message_id": "m2", "text": "yes"})
+    prompts = (
+        {"message_id": "m1", "text": "Improve my detector"},
+        {"message_id": "m2", "text": "yes"},
+    )
     context = ToolContext(owner="s1", user_prompts=prompts)
     proposal = _call("plan_propose", {"task": task(), "idempotency_key": "p1"})
     _dispatch(settings, CV_AGENT_ROLE, proposal, context)
     forged = {"idempotency_key": "a1", "user_prompts": [{"message_id": "x", "text": "not said"}]}
 
     refused = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", forged), context)
-    created = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), context)
+    created = _dispatch(
+        settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), context
+    )
 
     assert not refused.ok  # not a tool argument
     plan_id = created.output["result"]["plan_id"]
@@ -396,15 +478,21 @@ def test_a_proposal_with_a_short_maximum_runtime_is_shown_with_its_warning(confi
     read = _dispatch(settings, INTAKE_ROLE, _call("plan_proposal", {}), reading)
 
     assert proposed.ok and read.ok, proposed.failure
-    assert proposing.reply_notices["proposal_warnings"] == warning
-    assert reading.reply_notices["proposal_warnings"] == warning
-    assert [item["code"] for item in proposed.output["result"]["summary"]["warnings"]] == ["short_runtime"]
+    # Ours also warns `time_limit_below_estimate` (limit under the plan's estimate) and
+    # `gpu_facts_unknown` (the scripted site's resource facts name no GPU).
+    assert warning in proposing.reply_notices["proposal_warnings"]
+    assert warning in reading.reply_notices["proposal_warnings"]
+    assert "short_runtime" in [
+        item["code"] for item in proposed.output["result"]["summary"]["warnings"]
+    ]
     approved = _dispatch(settings, INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), reading)
     assert approved.ok and "proposal_warnings" not in reading.reply_notices
     plain = ToolContext(owner="s1")
     again = {"task": task(), "idempotency_key": "p2"}
     _dispatch(settings, CV_AGENT_ROLE, _call("plan_propose", again), plain)
-    assert set(plain.reply_notices) == {"proposal"}  # a 100-hour default warns of nothing
+    # a 100-hour default warns of no short runtime (the scripted site still warns gpu_facts_unknown)
+    assert "proposal" in plain.reply_notices
+    assert "may be too short" not in plain.reply_notices.get("proposal_warnings", "")
 
 
 def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(config):
@@ -503,7 +591,7 @@ UNKNOWN_METRIC = {"kpi": {"objectives": [{"metric": "no_such_metric", "target": 
 def test_a_drafted_task_is_logged_at_info_as_given_and_as_completed(config, caplog):
     given = task()
     with caplog.at_level(logging.INFO, logger="khai.harness.cv.loop.service"):
-        draft = run_action(config, "s1", "task-draft", {"task": given})
+        draft = run_action(config, "s1", "task-draft", {"task": given, "provided": []})
 
     ((level, logged),) = _logged(caplog, "task.drafted")
     assert level == logging.INFO
@@ -517,13 +605,13 @@ def test_a_refused_draft_or_proposal_is_logged_with_why_and_its_task(config, cap
     invalid = task(**UNKNOWN_METRIC)
     # The same refusal with secret-looking text in the task, which the log masks.
     secret = task(kpi={"objectives": [{"metric": "no_such_metric_token=abc12345", "target": 0.5}]})
-    digest = run_action(config, "s1", "task-draft", {"task": task()})["digest"]
+    digest = run_action(config, "s1", "task-draft", {"task": task(), "provided": []})["digest"]
     # That draft's task.drafted line is captured too when INFO is already on (pytest's --log-level, or
     # another test's logging setup): only the refused calls' lines are checked.
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="khai.harness.cv.loop.service"):
         with pytest.raises(ValidationError):
-            run_action(config, "s1", "task-draft", {"task": secret})
+            run_action(config, "s1", "task-draft", {"task": secret, "provided": []})
         with pytest.raises(ValidationError):
             run_action(config, "s1", "plan-propose", {"task": invalid, "idempotency_key": "p1"})
         with pytest.raises(ValidationError):
@@ -537,9 +625,10 @@ def test_a_refused_draft_or_proposal_is_logged_with_why_and_its_task(config, cap
     assert drafted["task"]["kpi"]["objectives"][0]["metric"] == "no_such_metric_token=[redacted]"
     assert "abc12345" not in json.dumps(drafted)
     for refused in (drafted, unplannable):
-        assert (refused["error_code"], refused["reason"]) == ("invalid_task", "The task cannot be planned")
-        assert any("no_such_metric" in issue for issue in refused["issues"])
-        assert "details" not in refused  # its defaults_applied is not why it was refused
+        assert refused["error_code"] == "unknown_metric"
+        assert any("no_such_metric" in issue["message"] for issue in refused["issues"])
+        # its defaults_applied is not why it was refused (the fields still open are its details)
+        assert "defaults_applied" not in (refused.get("details") or {})
     assert (unplannable["idempotency_key"], unplannable["task"]) == ("p1", invalid)
     assert unconfirmed["error_code"] == "unconfirmed_task"
     assert unconfirmed["reason"] == "The task differs from the draft with that digest"
@@ -560,7 +649,7 @@ def test_a_conversations_diagnosis_reads_back_the_refusals_the_service_logged(co
     service.setLevel(logging.INFO)
     service.addHandler(handler)
     try:
-        draft = run_action(config, "s1", "task-draft", {"task": task()})
+        draft = run_action(config, "s1", "task-draft", {"task": task(), "provided": []})
         with pytest.raises(ValidationError):
             unconfirmed = {"task": draft["task"], "digest": "0" * 64, "idempotency_key": "p1"}
             run_action(config, "s1", "plan-propose", unconfirmed)
@@ -584,9 +673,8 @@ def test_a_conversations_diagnosis_reads_back_the_refusals_the_service_logged(co
     )
     profile = task()["task"]
     assert {"path": "task", "given": profile, "completed": [profile]} in refusal["from_draft"]["changed"]
-    assert (
-        run_action(config, "s2", "diagnose", {}, log_dir=logs)["refusals"][0]["error_code"] == "invalid_task"
-    )
+    refused = run_action(config, "s2", "diagnose", {}, log_dir=logs)["refusals"][0]
+    assert refused["error_code"] == "unknown_metric"
 
 
 def test_a_refused_plan_approval_replan_or_revision_is_logged_with_why(config, caplog):
@@ -612,7 +700,7 @@ def test_a_refused_plan_approval_replan_or_revision_is_logged_with_why(config, c
     approval, creation, replan, revision, proposal = (fields for ((_, fields),) in lines)
     assert (approval["error_code"], approval["idempotency_key"]) == ("no_proposal", "a1")
     assert approval["reason"] == "There is no plan proposal to approve"
-    assert any("no_such_metric" in issue for issue in creation["issues"])
+    assert any("no_such_metric" in issue["message"] for issue in creation["issues"])
     assert (replan["plan_id"], replan["change"]) == (plan_id, UNKNOWN_METRIC)
     assert replan["error_code"] and replan["reason"]
     assert (revision["plan_id"], revision["issues"]) == (plan_id, checked["issues"])
@@ -623,7 +711,10 @@ def test_a_refused_plan_approval_replan_or_revision_is_logged_with_why(config, c
 
 def test_a_draft_that_changes_the_model_settings_is_proposed_and_approved_as_drafted(config):
     change = {"model": {"variant": "fixture-v2"}}
-    draft = run_action(config, "s1", "task-draft", {"task": task(model={"id": MODEL_A, "config": change})})
+    draft = run_action(
+        config, "s1", "task-draft",
+        {"task": task(model={"id": MODEL_A, "config": change}), "provided": []},
+    )
     # The agent proposes the draft's completed task, whose model is the id's canonical form.
     proposal = {"task": draft["task"], "digest": draft["digest"], "idempotency_key": "p1"}
     proposed = run_action(config, "s1", "plan-propose", proposal)
@@ -638,7 +729,8 @@ def test_a_draft_that_changes_the_model_settings_is_proposed_and_approved_as_dra
     }
     assert proposed["digest"] == plan["task_digest"] == draft["digest"]
     assert plan["gears"]["model"]["model_id"] == MODEL_A
-    assert plan["gears"]["data_gear"]["config"] == {**change, "train": {"num_gpus": 1}}
+    stages = plan["gears"]["gears"]
+    assert stages[plan["gears"]["gear"]]["config"] == {**change, "train": {"num_gpus": 1}}
 
 
 def test_a_plan_that_changes_the_model_settings_can_be_replanned(config):
@@ -651,7 +743,8 @@ def test_a_plan_that_changes_the_model_settings_can_be_replanned(config):
     plan = run_action(config, "s1", "plan", {"plan_id": new["plan_id"]})["spec"]
 
     assert (plan["parent_plan_id"], plan["budget"]["gpu_hours"]) == (old["plan_id"], 20)
-    assert plan["gears"]["data_gear"]["config"] == {**change, "train": {"num_gpus": 1}}
+    stages = plan["gears"]["gears"]
+    assert stages[plan["gears"]["gear"]]["config"] == {**change, "train": {"num_gpus": 1}}
 
 
 def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(config):
@@ -663,7 +756,7 @@ def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(con
     plan_id = approved["plan_id"]
     record = json.loads((config.parent / "state" / "work" / plan_id / "plan.json").read_text())
     spec = run_action(config, "s1", "plan", {"plan_id": plan_id})["spec"]
-    assert (record["plan_id"], record["origin"], record["plan"]) == (plan_id, "approved", spec)
+    assert (record["plan_id"], record["origin"]["kind"], record["plan"]) == (plan_id, "approved", spec)
     # What the user was shown and approved.
     assert record["approved"]["summary"] == proposed["summary"]
     assert approved["execution_constraints"] == proposed["summary"]["execution_constraints"]
@@ -677,12 +770,14 @@ def test_an_approved_plan_is_kept_as_its_record_with_everything_it_runs_with(con
     assert gap_analysis["name"] == "astra_attribute"
     assert gap_analysis["vlm"] == {"model": "gpt-vision", "base_url": LLM_URL, "source": "gateway"}
     assert {name: gap_analysis["params"][name] for name in ENDPOINT} == ENDPOINT
-    shipped = load_cv_defaults()["methods"]["gap_analysis"]["astra_attribute"]
+    shipped = described_offers().methods()["gap_analysis.astra_attribute"]["defaults"]
     assert gap_analysis["params"]["max_calls"] == shipped["max_calls"]  # complete: every param
     requested = task()["methods"]["mining"]["params"]
     assert (mining["source"], mining["params"]["max_samples"]) == ("request", requested["max_samples"])
     assert (resolved["llm_endpoint"], resolved["vlm_endpoint"]) == (ENDPOINT, None)
-    assert resolved["cv_defaults"]["methods"]["gap_analysis"]["astra_attribute"]["model"] == "gpt-vision"
+    # The site's defaults document as loaded: the gateway's endpoint is layered under every
+    # endpoint-calling method when params resolve (`CvContext.method_defaults`), not stored.
+    assert resolved["cv_defaults"] is not None
     assert resolved["config"]  # the teacher's whole configuration
 
 
@@ -705,74 +800,6 @@ def test_a_plan_records_only_the_deft_model_endpoint_and_key_reference(config, m
     assert {name: params[name] for name in VLM_ENDPOINT} == VLM_ENDPOINT
     assert resolved["llm_endpoint"] is None
     assert resolved["vlm_endpoint"] == VLM_ENDPOINT
-
-
-def test_approval_requires_a_new_proposal_when_the_deft_endpoint_changes(config):
-    proposal = {"task": task(), "idempotency_key": "p1"}
-    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
-    changed = {**VLM_ENDPOINT, "base_url": "https://new.example/v1"}
-    with pytest.raises(ConflictError) as refused:
-        run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, vlm_endpoint=changed)
-    assert refused.value.code == "deft_profile_changed"
-    updated = run_action(
-        config, "s1", "plan-propose", {**proposal, "idempotency_key": "p2"}, vlm_endpoint=changed
-    )
-    assert updated["summary"]["deft_base_url"] == changed["base_url"]
-    approved = run_action(config, "s1", "plan-approve", {"idempotency_key": "a2"}, vlm_endpoint=changed)
-    assert approved["plan_id"]
-
-
-def test_approval_refused_for_a_changed_deft_vlm_names_the_proposed_and_the_current_one(config):
-    proposal = {"task": task(), "idempotency_key": "p1"}
-    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
-    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
-
-    with pytest.raises(ConflictError) as refused:
-        run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, vlm_endpoint=changed)
-
-    assert refused.value.info.to_dict()["details"] == {
-        "proposed": {"model": VLM_ENDPOINT["model"], "base_url": VLM_ENDPOINT["base_url"]},
-        "current": {"model": changed["model"], "base_url": changed["base_url"]},
-    }
-    assert f"proposed with qwen3-vl at {VLM_URL}" in refused.value.info.message
-    assert "/model deft is now qwen3-vl at http://10.63.177.208:8000/v1" in refused.value.info.message
-    # Still waiting to be proposed again: nothing was created.
-    assert run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=changed)["proposal"]
-
-
-def test_a_shown_proposal_made_with_another_deft_vlm_says_to_propose_again(config):
-    proposal = {"task": task(), "idempotency_key": "p1"}
-    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
-    same = {**VLM_ENDPOINT, "base_url": VLM_URL + "/"}  # a trailing slash is the same endpoint
-    shown = run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=same)["proposal"]
-    assert "deft_profile_changed" not in [item["code"] for item in shown["summary"].get("warnings") or ()]
-
-    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
-    shown = run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=changed)["proposal"]
-
-    (stale,) = [item for item in shown["summary"]["warnings"] if item["code"] == "deft_profile_changed"]
-    assert stale["details"]["current"]["base_url"] == changed["base_url"]
-    assert "Propose the plan again" in stale["message"]
-
-
-def test_intake_reads_the_proposal_against_the_deft_vlm_set_with_model_now(config):
-    """The tool reads a stored proposal with the gateway's current settings (``current_settings``), not
-    those its agent was built with, and the gateway shows the stale warning and the proposed URL."""
-    proposal = {"task": task(), "idempotency_key": "p1"}
-    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
-    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
-    current = KhaiCvToolSettings(config_path=config, vlm_endpoint=changed)
-    built = KhaiCvToolSettings(
-        config_path=config, vlm_endpoint=VLM_ENDPOINT, current_settings=lambda: current
-    )
-    turn = ToolContext(owner="s1")
-
-    result = _dispatch(built, INTAKE_ROLE, _call("plan_proposal", {}), turn)
-
-    assert result.ok, result.failure
-    assert turn.reply_notices["proposal"].endswith(f"configured to use qwen3-vl at {VLM_URL}.")
-    warnings = turn.reply_notices["proposal_warnings"]
-    assert "/model deft is now qwen3-vl at http://10.63.177.208:8000/v1" in warnings
 
 
 def test_only_actions_with_the_plans_own_deft_profile_move_it(config):
@@ -830,6 +857,63 @@ def test_a_new_proposal_replaces_the_one_before(config):
     assert spec["task_digest"] == second["digest"] and spec["budget"]["gpu_hours"] == 3
 
 
+def test_approval_refused_for_a_changed_deft_vlm_names_the_proposed_and_the_current_one(config):
+    proposal = {"task": task(), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
+    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
+
+    with pytest.raises(ConflictError) as refused:
+        run_action(config, "s1", "plan-approve", {"idempotency_key": "a1"}, vlm_endpoint=changed)
+
+    assert refused.value.info.to_dict()["details"] == {
+        "proposed": {"model": VLM_ENDPOINT["model"], "base_url": VLM_ENDPOINT["base_url"]},
+        "current": {"model": changed["model"], "base_url": changed["base_url"]},
+    }
+    assert f"proposed with qwen3-vl at {VLM_URL}" in refused.value.info.message
+    assert "/model deft is now qwen3-vl at http://10.63.177.208:8000/v1" in refused.value.info.message
+    # Still waiting to be proposed again: nothing was created.
+    assert run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=changed)["proposal"]
+
+
+def test_a_shown_proposal_made_with_another_deft_vlm_says_to_propose_again(config):
+    proposal = {"task": task(), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
+    same = {**VLM_ENDPOINT, "base_url": VLM_URL + "/"}  # a trailing slash is the same endpoint
+    shown = run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=same)["proposal"]
+    assert "deft_profile_changed" not in [
+        item["code"] for item in shown["summary"].get("warnings") or ()
+    ]
+
+    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
+    shown = run_action(config, "s1", "plan-proposal", {}, vlm_endpoint=changed)["proposal"]
+
+    (stale,) = [
+        item for item in shown["summary"]["warnings"] if item["code"] == "deft_profile_changed"
+    ]
+    assert stale["details"]["current"]["base_url"] == changed["base_url"]
+    assert "Propose the plan again" in stale["message"]
+
+
+def test_intake_reads_the_proposal_against_the_deft_vlm_set_with_model_now(config):
+    """The tool reads a stored proposal with the gateway's current settings (``current_settings``), not
+    those its agent was built with, and the gateway shows the stale warning and the proposed URL."""
+    proposal = {"task": task(), "idempotency_key": "p1"}
+    run_action(config, "s1", "plan-propose", proposal, vlm_endpoint=VLM_ENDPOINT)
+    changed = {**VLM_ENDPOINT, "base_url": "http://10.63.177.208:8000/v1"}
+    current = KhaiCvToolSettings(config_path=config, vlm_endpoint=changed)
+    built = KhaiCvToolSettings(
+        config_path=config, vlm_endpoint=VLM_ENDPOINT, current_settings=lambda: current
+    )
+    turn = ToolContext(owner="s1")
+
+    result = _dispatch(built, INTAKE_ROLE, _call("plan_proposal", {}), turn)
+
+    assert result.ok, result.failure
+    assert turn.reply_notices["proposal"].endswith(f"configured to use qwen3-vl at {VLM_URL}.")
+    warnings = turn.reply_notices["proposal_warnings"]
+    assert "/model deft is now qwen3-vl at http://10.63.177.208:8000/v1" in warnings
+
+
 def test_a_proposal_shows_the_loop_the_user_approves(config):
     proposed = run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"})
 
@@ -857,7 +941,13 @@ def test_the_model_tool_inlines_config_schema_references(config):
     catalog = _dispatch(settings, CV_AGENT_ROLE, _call("catalog", {}), context).output["result"]
 
     for row in catalog["models"]:
-        model = _dispatch(settings, CV_AGENT_ROLE, _call("model", {"model_id": row["id"]}), context)
+        model = _dispatch(
+            settings,
+            CV_AGENT_ROLE,
+            # the agent's view drops the schema until it asks for it (``agents/views.py``)
+            _call("model", {"model_id": row["id"], "detail": "schema"}),
+            context,
+        )
         text = repr(model.output["result"]["config_schema"])
         assert "$ref" not in text and "$defs" not in text, row["id"]
 
@@ -877,7 +967,7 @@ def test_the_model_tool_lists_the_models_presets(config):
 
 
 def test_the_completed_task_of_a_draft_can_be_created_as_it_is(config):
-    draft = run_action(config, "s1", "task-draft", {"task": task()})
+    draft = run_action(config, "s1", "task-draft", {"task": task(), "provided": []})
     completed = draft["task"]
 
     plan = run_action(
@@ -896,7 +986,7 @@ def test_a_given_direction_must_match_the_metric(config):
     wrong["kpi"]["objectives"][0]["direction"] = "minimize"
 
     with pytest.raises(KhaiError) as refused:
-        run_action(config, "s1", "task-draft", {"task": wrong})
+        run_action(config, "s1", "task-draft", {"task": wrong, "provided": []})
 
     assert refused.value.info.code == "invalid_task"
     assert any("direction" in issue for issue in refused.value.info.details["issues"])
@@ -912,13 +1002,30 @@ def test_the_intake_plan_command_tool_posts_a_plan_command(config):
     assert [ref.name for ref in khai_cv_tool_refs(INTAKE_ROLE)] == [
         "attempt",
         "catalog",
+        "close",
+        "code_approve",
+        "code_compare",
+        "code_diff",
+        "code_next",
+        "code_promote",
+        "code_read",
+        "code_run",
+        "code_session",
+        "follow_up_approve",
+        "follow_up_propose",
+        "guide",
         "plan",
         "plan_approve",
         "plan_command",
         "plan_proposal",
         "plan_resume",
+        "plan_retry",
         "runs",
         "status",
+        "study_approve",
+        "study_propose",
+        "study_status",
+        "study_stop",
     ]
     assert posted.ok and context.posted_command
     assert run_action(config, "s1", "status", {"plan_id": plan_id})["next"] == "command"
@@ -940,6 +1047,95 @@ def test_the_intake_plan_resume_tool_resumes_only_a_failed_plan(config):
         assert "plan_resume" not in [ref.name for ref in khai_cv_tool_refs(role)]
 
 
+def test_the_plan_retry_tool_is_the_users_the_supervisor_cannot_issue_it(config):
+    """QAA-142: retry is a user command — Intake has the tool, the plan supervisor and the CV
+    agent do not."""
+    assert "plan_retry" in [ref.name for ref in khai_cv_tool_refs(INTAKE_ROLE)]
+    for role in (CV_AGENT_ROLE, PLAN_SUPERVISOR_ROLE):
+        assert "plan_retry" not in [ref.name for ref in khai_cv_tool_refs(role)]
+    plan_id = run_action(config, "s1", "plan-create", {"task": task(), "idempotency_key": "c1"})["plan_id"]
+    context = ToolContext(owner="s1")
+    refused = _dispatch(
+        _settings(config),
+        INTAKE_ROLE,
+        _call("plan_retry", {"plan_id": plan_id, "idempotency_key": "r1"}),
+        context,
+    )
+    assert not refused.ok and refused.failure.kind is ToolFailureKind.TOOL_ERROR
+    assert refused.failure.details["error"]["code"] == "plan_not_ended"
+
+
+TASK_REQUEST = {  # a direct task: one evaluate stage and no KPI, so the plan idles
+    "schema_version": 1,
+    "workflow": {"step": "evaluate"},
+    "task": PROFILE,
+    "model": {"id": MODEL_B},
+    "budget": {"gpu_hours": 2},
+    "loop": "task",
+}
+
+
+def test_the_intake_follow_up_and_close_tools_drive_an_idle_task_plan(config):
+    """A scripted Intake reply on an idle task plan: `follow_up_propose` previews the change,
+    `follow_up_approve` runs its stage, `close` ends the plan; the other roles have no such
+    tools."""
+    settings = _settings(config)
+    context = ToolContext(owner="s1")
+    created = run_action(
+        config,
+        "s1",
+        "plan-create",
+        {
+            "task": {**TASK_REQUEST, "data": task()["data"]},
+            "idempotency_key": "c1",
+        },
+    )
+    plan_id = created["plan_id"]
+    run_action(
+        config, "s1", "start", {"plan_id": plan_id, "executor": "e1", "idempotency_key": "s1"}
+    )
+    assert run_action(config, "s1", "status", {"plan_id": plan_id})["status"] == "idle"
+
+    preview = _dispatch(
+        settings,
+        INTAKE_ROLE,
+        _call(
+            "follow_up_propose",
+            {
+                "plan_id": plan_id,
+                "change": {"workflow": {"step": "check_pool"}},
+                "reason": "check the pool too",
+                "idempotency_key": "f1",
+            },
+        ),
+        context,
+    )
+    assert preview.ok
+    follow_up = preview.output["result"]["follow_up"]
+    assert tuple(follow_up["steps"]) == ("check_pool",)
+
+    approved = _dispatch(
+        settings,
+        INTAKE_ROLE,
+        _call("follow_up_approve", {"plan_id": plan_id, "idempotency_key": "f2"}),
+        context,
+    )
+    assert approved.ok and approved.output["result"]["status"] in ("queued", "running")
+    # the follow-up's stage ends: the plan idles again, and `close` completes it
+    assert run_action(config, "s1", "status", {"plan_id": plan_id})["status"] == "idle"
+
+    closed = _dispatch(
+        settings,
+        INTAKE_ROLE,
+        _call("close", {"plan_id": plan_id, "reason": "done", "idempotency_key": "f3"}),
+        context,
+    )
+    assert closed.ok and closed.output["result"]["status"] == "completed"
+    for role in (CV_AGENT_ROLE, PLAN_SUPERVISOR_ROLE):
+        names = [ref.name for ref in khai_cv_tool_refs(role)]
+        assert not {"follow_up_propose", "follow_up_approve", "close"} & set(names)
+
+
 @pytest.mark.parametrize("site", [{}, {"bindings": []}])
 def test_the_model_catalog_is_the_built_in_model_configurations_not_the_sites(tmp_path, site):
     (tmp_path / "site.json").write_text(json.dumps(site))
@@ -958,7 +1154,7 @@ def test_a_site_that_still_lists_bindings_is_refused(tmp_path):
         load_site(tmp_path / "site.json")
 
     assert refused.value.code == "invalid_config"
-    assert "khai/core/cv/config/models" in refused.value.info.message
+    assert "the gear images publish" in refused.value.info.message
 
 
 ENDPOINT = {"model": "gpt-vision", "base_url": "https://llm.example/v1", "api_key_env": "KHAI_LLM_API_KEY"}
@@ -970,21 +1166,22 @@ VLM_ENDPOINT = {"model": "qwen3-vl", "base_url": VLM_URL, "api_key_env": "KHAI_V
 
 def test_the_gateways_llm_endpoint_is_what_the_methods_calling_an_llm_default_to(tmp_path):
     (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
-    context = load_site(tmp_path / "site.json", ENDPOINT)
+    context = load_site(tmp_path / "site.json", described_offers(), llm_endpoint=ENDPOINT)
     astra = context.defaults["methods"]["gap_analysis"]["astra_attribute"]
-    assert {name: astra[name] for name in ENDPOINT} == ENDPOINT
-    assert astra["selection"] == "budget"  # Its other params keep their defaults.
-    assert context.llm_endpoint == ENDPOINT  # what a proposal names as the gateway's VLM
+    assert astra == ENDPOINT  # the override the method's own defaults merge over
     assert context.endpoints == (ENDPOINT,)
-    shipped = load_site(tmp_path / "site.json")
-    assert shipped.defaults["methods"]["gap_analysis"]["astra_attribute"]["api_key_env"] == "NVIDIA_API_KEY"
-    assert shipped.llm_endpoint is None  # Without an endpoint, the CV defaults' own.
-    assert shipped.endpoints == ()
+    shipped = described_offers().methods()["gap_analysis.astra_attribute"]["defaults"]
+    assert shipped["api_key_env"] == "NVIDIA_API_KEY"  # Without an endpoint, the method's own.
 
 
 def test_only_the_configured_deft_endpoint_is_available_to_astra(tmp_path):
     (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
-    context = load_site(tmp_path / "site.json", ENDPOINT, VLM_ENDPOINT)
+    context = load_site(
+        tmp_path / "site.json",
+        described_offers(),
+        llm_endpoint=ENDPOINT,
+        vlm_endpoint=VLM_ENDPOINT,
+    )
     astra = context.defaults["methods"]["gap_analysis"]["astra_attribute"]
     assert {name: astra[name] for name in VLM_ENDPOINT} == VLM_ENDPOINT
     assert (context.llm_endpoint, context.vlm_endpoint) == (ENDPOINT, VLM_ENDPOINT)
@@ -994,26 +1191,53 @@ def test_only_the_configured_deft_endpoint_is_available_to_astra(tmp_path):
     assert context.endpoint("http://other.local:8000/v1") is None
 
 
-def test_a_site_file_with_cv_defaults_is_refused_the_cv_defaults_are_khais(tmp_path):
-    chosen = {"methods": {"gap_analysis": {"default": "astra_attribute"}}}
-    (tmp_path / "site.json").write_text(json.dumps({"cv_defaults": chosen}))
-    with pytest.raises(ValidationError) as refused:
-        load_site(tmp_path / "site.json", ENDPOINT)
-    assert refused.value.code == "invalid_config"
-    assert "cv_defaults" in refused.value.info.message
-
-
-def test_a_requests_method_params_choose_over_the_gateways_endpoint():
-    defaults = with_methods(
-        load_cv_defaults(endpoint_defaults(ENDPOINT)),
-        {"gap_analysis": {"name": "astra_attribute", "params": {"model": "user-vlm"}}},
-    )
-    astra = defaults["methods"]["gap_analysis"]
-    assert astra["default"] == "astra_attribute"
-    assert (astra["astra_attribute"]["model"], astra["astra_attribute"]["base_url"]) == (
-        "user-vlm",
+def test_a_sites_cv_defaults_still_choose_over_the_gateways_endpoint(tmp_path):
+    chosen = {"methods": {"gap_analysis": {"astra_attribute": {"model": "site-vlm"}}}}
+    (tmp_path / "site.json").write_text(json.dumps({"bindings": [], "cv_defaults": chosen}))
+    context = load_site(tmp_path / "site.json", described_offers(), llm_endpoint=ENDPOINT)
+    astra = context.defaults["methods"]["gap_analysis"]["astra_attribute"]
+    assert (astra["model"], astra["base_url"], astra["api_key_env"]) == (
+        "site-vlm",
         ENDPOINT["base_url"],
+        ENDPOINT["api_key_env"],
     )
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        {**ENDPOINT, "model": " "},
+        {"model": "m", "base_url": "https://llm.example/v1"},
+        {**ENDPOINT, "extra": "x"},
+    ],
+)
+def test_an_llm_endpoint_is_exactly_its_three_params(tmp_path, endpoint):
+    (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
+    # the LLM's, or the gap analysis VLM's
+    for endpoints in (
+        {"llm_endpoint": endpoint},
+        {"llm_endpoint": ENDPOINT, "vlm_endpoint": endpoint},
+    ):
+        with pytest.raises(ValidationError) as error:
+            load_site(tmp_path / "site.json", described_offers(), **endpoints)
+        assert error.value.code == "invalid_llm_endpoint"
+
+
+def test_actions_pass_the_gateways_endpoints_and_keys_into_the_session(config, monkeypatch):
+    seen = []
+    opened = actions.service_session
+
+    def recording(*arguments, **providers):
+        seen.append(
+            {name: providers.get(name) for name in ("llm_endpoint", "vlm_endpoint", "credentials")}
+        )
+        return opened(*arguments, **providers)
+
+    monkeypatch.setattr(actions, "service_session", recording)
+    credentials = {"KHAI_LLM_API_KEY": LLM_URL}
+    endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT, "credentials": credentials}
+    assert run_action(config, "owner", "status", {}, **endpoints)["plans"] == []
+    assert seen == [endpoints]
 
 
 def test_the_proposal_names_the_gateways_vlm_and_the_user_can_choose_another(config):
@@ -1030,7 +1254,7 @@ def test_the_proposal_names_the_gateways_vlm_and_the_user_can_choose_another(con
     waiting = run_action(config, "s1", "plan-proposal", {}, llm_endpoint=ENDPOINT)["proposal"]
     shown = waiting["summary"]["methods"]["gap_analysis"]["vlm"]
     assert shown == {"model": "user-vlm", "base_url": LLM_URL, "source": "request"}
-    assert waiting["task"]["methods"]["gap_analysis"]["params"] == {"model": "user-vlm"}
+    assert waiting["task"]["methods"]["gap_analysis"]["params"]["model"] == "user-vlm"
 
 
 def test_a_chat_proposal_cannot_redirect_astra(config):
@@ -1060,12 +1284,19 @@ def test_a_vlm_model_the_user_chooses_is_checked_before_the_plan_is_proposed(con
         asked.append(model)
         assert base_url == LLM_URL  # at the gateway's endpoint the default asks
         if model == "missing-vlm":
-            raise CapabilityError("vlm_model_not_found", f"https://llm.example/v1 serves no model {model!r}")
+            raise CapabilityError(
+                "vlm_model_not_found", f"https://llm.example/v1 serves no model {model!r}"
+            )
 
     def propose(model, key):
-        astra = {**task()["methods"], "gap_analysis": {"name": "astra_attribute", "params": {"model": model}}}
+        astra = {
+            **task()["methods"],
+            "gap_analysis": {"name": "astra_attribute", "params": {"model": model}},
+        }
         arguments = {"task": task(methods=astra), "idempotency_key": key}
-        return run_action(config, "s1", "plan-propose", arguments, llm_endpoint=ENDPOINT, vlm_check=check)
+        return run_action(
+            config, "s1", "plan-propose", arguments, llm_endpoint=ENDPOINT, vlm_check=check
+        )
 
     propose("user-vlm", "p1")
     with pytest.raises(ValidationError) as refused:
@@ -1081,8 +1312,6 @@ def test_a_vlm_model_the_user_chooses_is_checked_before_the_plan_is_proposed(con
 
 
 def test_the_tools_pass_the_gateways_vlm_check_to_the_actions(config, monkeypatch):
-    from khai.harness.agents import khai_cv_tool
-
     seen = []
     monkeypatch.setattr(khai_cv_tool, "run_action", lambda *arguments, **providers: seen.append(providers))
     check = object()
@@ -1094,39 +1323,6 @@ def test_the_tools_pass_the_gateways_vlm_check_to_the_actions(config, monkeypatc
         credentials=credentials,
         vlm_check=check,
     )
-    asyncio.run(khai_cv_tool.run_action_async(settings, "s1", "task-draft", {"task": task()}))
+    asyncio.run(khai_cv_tool.run_action_async(settings, "s1", "task-draft", {"task": task(), "provided": []}))
     assert seen[0]["vlm_check"] is check
     assert (seen[0]["vlm_endpoint"], seen[0]["credentials"]) == (VLM_ENDPOINT, credentials)
-
-
-@pytest.mark.parametrize(
-    "endpoint",
-    [
-        {**ENDPOINT, "model": " "},
-        {"model": "m", "base_url": "https://llm.example/v1"},
-        {**ENDPOINT, "extra": "x"},
-    ],
-)
-def test_an_llm_endpoint_is_exactly_its_three_params(tmp_path, endpoint):
-    (tmp_path / "site.json").write_text(json.dumps({"bindings": []}))
-    for endpoints in ((endpoint,), (ENDPOINT, endpoint)):  # the LLM's, or the gap analysis VLM's
-        with pytest.raises(ValidationError) as error:
-            load_site(tmp_path / "site.json", *endpoints)
-        assert error.value.code == "invalid_llm_endpoint"
-
-
-def test_actions_pass_the_gateways_endpoints_and_keys_into_the_session(config, monkeypatch):
-    from khai.harness.cv.loop import actions
-
-    seen = []
-    opened = actions.service_session
-
-    def recording(*arguments, **providers):
-        seen.append({name: providers.get(name) for name in ("llm_endpoint", "vlm_endpoint", "credentials")})
-        return opened(*arguments, **providers)
-
-    monkeypatch.setattr(actions, "service_session", recording)
-    credentials = {"KHAI_LLM_API_KEY": LLM_URL}
-    endpoints = {"llm_endpoint": ENDPOINT, "vlm_endpoint": VLM_ENDPOINT, "credentials": credentials}
-    assert run_action(config, "owner", "status", {}, **endpoints)["plans"] == []
-    assert seen == [endpoints]

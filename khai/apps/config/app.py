@@ -44,9 +44,18 @@ RETIRED_SETTINGS = {
     "KHAI_GATEWAY_AGENT_VERSION": "the gateway agent is Intake (khai.harness agents/intake.py, INTAKE_AGENT)",
     "KHAI_CHAT_SYSTEM_PROMPT": "Intake's base prompt is in its code (khai.harness agents/intake.py, INTAKE_BASE_PROMPT)",
     "KHAI_CV_CONFIG": (
-        "the khai-cv config is built in (apps/config/khai-cv.json); set KHAI_WORK_DIR to the folder its"
+        "the khai-cv config is built in (apps/config/cv-site.json); set KHAI_WORK_DIR to the folder its"
         " paths are relative to, and this machine's gear values in that folder's site.json"
     ),
+    "KHAI_LLM_API_KEY": (
+        "the model key lives in the workspace's config.yaml: import it once with"
+        " KHAI_MODEL_CREDENTIALS_FILE or set it with the CLI's /model command"
+    ),
+    "KHAI_LLM_ALLOW_HTTP": "plain HTTP is allowed by an endpoint's http:// scheme",
+    "KHAI_VLM_BASE_URL": "the DEFT endpoint is KHAI_DEFT_BASE_URL in config.yaml (the CLI's /model, deft vlm)",
+    "KHAI_VLM_MODEL": "the DEFT model is KHAI_DEFT_MODEL in config.yaml (the CLI's /model, deft vlm)",
+    "KHAI_VLM_API_KEY": "the DEFT credential is KHAI_DEFT_API_KEY in config.yaml (the CLI's /model, deft vlm)",
+    "KHAI_VLM_ALLOW_HTTP": "plain HTTP is allowed by an endpoint's http:// scheme",
 }
 
 
@@ -137,7 +146,10 @@ class AppConfig:
 
 def _refuse_retired_settings(environment: Mapping[str, str]) -> None:
     for name, replacement in RETIRED_SETTINGS.items():
-        if name in environment:
+        # KHAI_LLM_API_KEY is retired as a launcher setting but stays the live userconfig slot
+        # the migration stores the imported key under; a stored or environment value is a
+        # credential, not a leftover, so the launcher .env boundary (cli/main _serve) refuses it.
+        if name != "KHAI_LLM_API_KEY" and name in environment:
             raise ValidationError(
                 "retired_setting", f"{name} is no longer read: {replacement}"
             )

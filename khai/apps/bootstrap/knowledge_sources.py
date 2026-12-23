@@ -11,6 +11,11 @@ from urllib.parse import urlsplit
 
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
+from khai.integrations.knowledge import sources, workflow
+from khai.integrations.knowledge.storage_sources import StorageSourceReader
+
+from khai.apps.bootstrap.providers import load
+from khai.apps.config.storage import REQUIRED_S3_FIELDS, s3_config
 
 if TYPE_CHECKING:
     from khai.integrations.knowledge.sources import SourceInput
@@ -19,40 +24,34 @@ if TYPE_CHECKING:
 
 def validate_source_count(count: int) -> None:
     """Reject an oversized input list before downloading or loading any source."""
-    from khai.integrations.knowledge.workflow import MAX_BUILD_SOURCES
-
-    if not 1 <= count <= MAX_BUILD_SOURCES:
+    if not 1 <= count <= workflow.MAX_BUILD_SOURCES:
         raise CapabilityError(
             "knowledge_build_limit", "Build exceeds the supported source count"
         )
 
 
-def _add_source(sources: list["SourceInput"], source: "SourceInput", total: int) -> int:
-    from khai.integrations.knowledge.workflow import MAX_BUILD_SOURCE_BYTES
-
+def _add_source(loaded: list["SourceInput"], source: "SourceInput", total: int) -> int:
     total += len(source.data)
-    if total > MAX_BUILD_SOURCE_BYTES:
+    if total > workflow.MAX_BUILD_SOURCE_BYTES:
         raise CapabilityError(
             "knowledge_build_limit", "Build exceeds the supported source byte total"
         )
-    sources.append(source)
+    loaded.append(source)
     return total
 
 
 async def read_local_sources(paths: tuple[Path, ...], *, telemetry: TelemetryRecorder | None = None) -> tuple["SourceInput", ...]:
     """Read explicit local files, bounding retained bytes incrementally."""
-    from khai.integrations.knowledge.sources import read_local_source
-
     validate_source_count(len(paths))
-    sources, total = [], 0
+    loaded, total = [], 0
     for value in paths:
         path = value.expanduser().resolve()
         with observe(telemetry, "knowledge.source_read", component="source_reader", category="knowledge",
                      attributes={"backend": "local"}) as observed:
-            source = await read_local_source(path, source_id=path.as_uri())
+            source = await sources.read_local_source(path, source_id=path.as_uri())
             observed.measurements["bytes"] = len(source.data)
-        total = _add_source(sources, source, total)
-    return tuple(sources)
+        total = _add_source(loaded, source, total)
+    return tuple(loaded)
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -71,10 +70,6 @@ def _storage_configuration(
     ca_bundle: Path | None,
 ) -> tuple["S3StorageConfig", str]:
     """Use complete per-call settings or the existing environment convention, never mix them."""
-    from khai.integrations.knowledge.sources import MAX_SOURCE_BYTES
-
-    from khai.apps.config.storage import REQUIRED_S3_FIELDS, s3_config
-
     if values is None:
         if source_namespace is not None or allow_http or ca_bundle is not None:
             raise ValidationError(
@@ -111,7 +106,7 @@ def _storage_configuration(
         )
     config = replace(
         config,
-        max_object_bytes=MAX_SOURCE_BYTES,
+        max_object_bytes=sources.MAX_SOURCE_BYTES,
         ca_bundle=ca_bundle.expanduser() if ca_bundle else None,
     )
     return config, namespace
@@ -134,9 +129,6 @@ async def read_storage_sources(
     the gateway's in-memory credential registry. Source namespace is a stable logical identity,
     independent of credentials. The controller may provision a missing bucket at startup.
     """
-    from khai.integrations.knowledge.storage_sources import StorageSourceReader
-    from khai.integrations.storage.s3 import S3StorageController
-
     validate_source_count(len(keys))
     config, namespace = _storage_configuration(
         environment,
@@ -145,7 +137,7 @@ async def read_storage_sources(
         allow_http=allow_http,
         ca_bundle=ca_bundle,
     )
-    controller = S3StorageController(telemetry=telemetry)
+    controller = load("storage", "s3")(telemetry=telemetry)
     try:
         storage = await controller.create_storage(config)
         if storage is None:
@@ -154,12 +146,12 @@ async def read_storage_sources(
                 "Storage Controller did not provide a ready storage location",
             )
         reader = StorageSourceReader(storage)
-        sources, total = [], 0
+        loaded, total = [], 0
         for key in keys:
             source = await reader.read(
                 key, source_id=f"{namespace}/{key}", expected_sha256=expected_sha256
             )
-            total = _add_source(sources, source, total)
-        return tuple(sources)
+            total = _add_source(loaded, source, total)
+        return tuple(loaded)
     finally:
         await controller.close()

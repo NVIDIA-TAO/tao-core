@@ -285,15 +285,46 @@ async def test_model_usage_totals_the_llm_calls_tagged_with_one_plan(tmp_path):
     try:
         call = dict(event_name="llm.call", category="llm", component="model_provider", job_id=None)
         store.emit(
-            event("a", plan_id="plan-1", measurements={"input_tokens": 100, "output_tokens": 10}, **call)
+            event(
+                "a",
+                plan_id="plan-1",
+                measurements={
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "cached_input_tokens": 80,
+                    "reasoning_output_tokens": 4,
+                },
+                attributes={"agent_name": "intake"},
+                **call,
+            )
         )
         store.emit(
-            event("b", plan_id="plan-1", measurements={"input_tokens": 50, "output_tokens": 5}, **call)
+            event(
+                "b",
+                plan_id="plan-1",
+                measurements={"input_tokens": 50, "output_tokens": 5, "cached_input_tokens": 20},
+                attributes={"agent_name": "cv_agent"},
+                **call,
+            )
         )
         store.emit(
-            event("c", plan_id="plan-2", measurements={"input_tokens": 999, "output_tokens": 9}, **call)
+            event(
+                "c",
+                plan_id="plan-2",
+                measurements={"input_tokens": 999, "output_tokens": 9},
+                attributes={"agent_name": "cv_agent"},
+                **call,
+            )
         )
         store.emit(event("d", plan_id="plan-1"))  # not a model call
+        store.emit(
+            event(
+                "e",
+                plan_id="plan-1",
+                measurements={"input_tokens": 10, "output_tokens": 1},
+                **call,
+            )
+        )  # a model call outside an agent run: no agent_name
         await store.flush()
 
         totals = await asyncio.to_thread(store.model_usage, SCOPE, "plan-1")
@@ -303,5 +334,41 @@ async def test_model_usage_totals_the_llm_calls_tagged_with_one_plan(tmp_path):
     finally:
         await store.close()
 
-    assert totals == {"calls": 2, "input_tokens": 150, "output_tokens": 15}
-    assert other == {"calls": 0, "input_tokens": 0, "output_tokens": 0}  # another user's partition
+    assert totals == {
+        "calls": 3,
+        "input_tokens": 160,
+        "output_tokens": 16,
+        "cached_tokens": 100,
+        "reasoning_tokens": 4,
+        "by_agent": {
+            "intake": {
+                "calls": 1,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "cached_tokens": 80,
+                "reasoning_tokens": 4,
+            },
+            "cv_agent": {
+                "calls": 1,
+                "input_tokens": 50,
+                "output_tokens": 5,
+                "cached_tokens": 20,
+                "reasoning_tokens": 0,
+            },
+            "unknown": {
+                "calls": 1,
+                "input_tokens": 10,
+                "output_tokens": 1,
+                "cached_tokens": 0,
+                "reasoning_tokens": 0,
+            },
+        },
+    }
+    assert other == {
+        "calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_tokens": 0,
+        "reasoning_tokens": 0,
+        "by_agent": {},
+    }  # another user's partition

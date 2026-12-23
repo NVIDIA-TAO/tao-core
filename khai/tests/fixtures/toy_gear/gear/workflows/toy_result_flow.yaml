@@ -1,0 +1,10 @@
+id: toy_result_flow
+version: 1
+title: Toy result flow
+description: Run the toy step alone; the toy gear's result decision gives the stage result.
+baseline: []
+round: []
+rounds: 0
+final:
+  - step: toy_check
+result: toy.result

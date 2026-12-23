@@ -10,10 +10,10 @@ host and the worker cannot disagree, and changing a value needs no image rebuild
 
 | PackJob key                  | value                                                   | read by                                |
 |------------------------------|---------------------------------------------------------|----------------------------------------|
-| ``options.methods.<module>`` | ``{name, params}``: a gear module's method, full params | method registry, gap analysis, mining, |
-|                              | (checked against ``khai.core.cv.schema.methods``)       | pseudo-labels, model-gear components   |
-| ``options.embedding_space``  | ``{name, version}``: a model's own embedding space      | ``DataEnhancer`` (embed, mine)         |
-| ``options.pool``             | ``{identity_policy}``                                   | ``check_pool``                         |
+| ``options.methods.<module>`` | ``{name, params}``: a module's method, full params      | method registry, gap analysis, mining, |
+|                              | (checked against the method's declared contract)       | pseudo-labels, model-gear components   |
+| ``options.embedding_space``  | ``{name, version}``: a model's own embedding space      | the model stack's ``Embedder``         |
+| ``options.pool``             | ``{identity_policy}``                                   | the pool check (``profile``)           |
 | ``options.datasets``         | ``{image_extensions}``                                  | ``probe``                              |
 | ``scoring.tolerance``        | ``{relative, absolute}``                                | re-verified metrics                    |
 | ``scoring.coco``             | ``{iou_thresholds, recall_points, area_ranges}``        | COCO matching and AP (``tasks``)       |
@@ -33,8 +33,7 @@ from khai.core.cv.defaults import Coco as CocoValues  # schema models only
 from khai.core.cv.defaults import EmbeddingSpace
 from khai.core.cv.defaults import RetrievalScoring as RetrievalValues
 from khai.core.cv.defaults import Tolerance as ToleranceValues
-from khai.core.cv.schema.methods import params_model
-from khai.core.cv.vocab import ErrorCode, Module
+from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import ValidationError
 
 METHODS, EMBEDDING_SPACE, POOL, DATASETS = "methods", "embedding_space", "pool", "datasets"   # PackJob.options keys
@@ -58,21 +57,26 @@ def _checked(model: Any, value: Any, path: str) -> Any:
         raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, str(error), {"path": path.split(".")}) from error
 
 
-def checked_params(module: Module | str, name: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Method ``name``'s complete params, validated against its khai.core model (nothing is filled in)."""
-    module = Module(module)
-    path = f"options.{METHODS}.{module.value}.params"
+def checked_params(module: str, name: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Method ``name``'s complete params, validated against its params model (nothing is filled in)."""
+    module = str(module)
+    path = f"options.{METHODS}.{module}.params"
     if params is None:
         raise missing(path)
-    model = params_model(module, name)
+    model = _DECLARED_PARAMS.get((module, name))
     if model is None:
-        raise ValidationError(ErrorCode.UNKNOWN_METHOD.value, f"No params contract for method {name!r} of module {module.value}")
+        raise ValidationError(ErrorCode.UNKNOWN_METHOD.value, f"No params contract for method {name!r} of module {module}")
     return dict(_checked(model, dict(params), path))
+
+
+# The params models registered methods declare (``registry.register`` fills it): each method's own
+# contract, reported by ``describe()`` under ``capabilities.methods``.
+_DECLARED_PARAMS: dict[tuple[str, str], Any] = {}
 
 
 @dataclass(frozen=True)
 class MethodChoice:
-    """The method a gear module uses in this Job and its complete params."""
+    """The method a module uses in this Job and its complete params."""
 
     name: str
     params: Mapping[str, Any]
@@ -141,13 +145,24 @@ class Resolved:
             raise missing(f"scoring.{key}")
         return self.scoring[key]
 
-    def method(self, module: Module | str) -> MethodChoice:
+    def method(self, module: str) -> MethodChoice:
         """The method ``module`` uses in this Job and its params (``options.methods.<module>``)."""
-        module = Module(module)
-        choice = (self.options.get(METHODS) or {}).get(module.value)
+        module = str(module)
+        choice = (self.options.get(METHODS) or {}).get(module)
         if not isinstance(choice, Mapping) or "name" not in choice:
-            raise missing(f"options.{METHODS}.{module.value}")
+            raise missing(f"options.{METHODS}.{module}")
         return MethodChoice(choice["name"], checked_params(module, choice["name"], choice.get("params")))
+
+    def carried_method(self, module: str) -> MethodChoice:
+        """The method ``module`` uses in this Job and its params as the Job carries them. A stack that reads the
+        choice of a method another stack registers (a model's ``score`` reads the mining method the data stack
+        selects with) has no contract to check them against here: it validates the params it reads itself.
+        """
+        module = str(module)
+        choice = (self.options.get(METHODS) or {}).get(module)
+        if not isinstance(choice, Mapping) or "name" not in choice or not isinstance(choice.get("params"), Mapping):
+            raise missing(f"options.{METHODS}.{module}")
+        return MethodChoice(choice["name"], dict(choice["params"]))
 
     def embedding_space(self) -> dict[str, Any]:
         """``{name, version}`` of a model's own embedding space."""

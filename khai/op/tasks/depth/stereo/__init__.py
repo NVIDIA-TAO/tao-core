@@ -1,15 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """depth.stereo.v1: disparity in pixels from a rectified stereo pair.
-
-- ``evaluation.py``    the shared evaluation every model of this task is scored with
+A task package holds the task's codec override; the contract, the ``Task`` façade and the scorer
+are built/resolved by ``khai.op.tasks`` (the profile is declared or Job-installed data).
 """
-from khai.op.tasks.depth.stereo.evaluation import (
-    D1_ERROR_PIXELS,
-    D1_RELATIVE_ERROR,
-    TASK,
-    TASK_PROFILE,
-    StereoDepthTask,
-)
-
-__all__ = ['D1_ERROR_PIXELS', 'D1_RELATIVE_ERROR', 'StereoDepthTask', 'TASK', 'TASK_PROFILE']

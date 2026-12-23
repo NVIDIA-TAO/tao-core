@@ -1,0 +1,46 @@
+{
+ "context": {
+  "schema": "khai.cv.run-context.v1",
+  "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e",
+  "uri": "file:///khai-fixtures/context/run-context.json"
+ },
+ "schema_version": 1,
+ "steps": [
+  {
+   "component": "evaluate.siglip2-pas",
+   "id": "baseline",
+   "input": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+     "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "dataset_role": "proxy",
+    "round": 0,
+    "schema_version": 1
+   },
+   "part": "baseline",
+   "stop_if": [
+    {
+     "all": [
+      {
+       "op": "gte",
+       "path": [
+        "metrics",
+        "retrieval_map"
+       ],
+       "value": 0.9
+      }
+     ],
+     "reason": "kpi_target_reached"
+    }
+   ],
+   "version": "1.0.0"
+  }
+ ]
+}

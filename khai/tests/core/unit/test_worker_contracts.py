@@ -3,6 +3,7 @@
 
 """Worker envelopes reject ambiguous actions and distinguish null results from failures."""
 
+import hashlib
 from dataclasses import replace
 
 import pytest
@@ -35,8 +36,11 @@ from khai.core.contracts.workers import (
     READINESS_GPU,
     READINESS_IMAGE,
     WorkerAction,
+    WorkerGpu,
     WorkerReply,
     WorkerRequest,
+    machine_identity,
+    same_machine,
 )
 from khai.core.errors import ErrorCategory, ErrorInfo, SchemaVersionError, ValidationError
 
@@ -359,6 +363,71 @@ def test_a_readiness_reply_with_every_check_passed_has_no_reasons_but_the_free_b
 def test_a_readiness_reply_answers_known_checks_with_bounded_reasons_and_the_free_space(spec, answers):
     with pytest.raises(ValidationError):
         replace(_reply(spec, WorkerAction.CHECK_READINESS), **answers)
+
+
+def test_a_readiness_reply_may_carry_the_workers_gpus_and_machine(spec):
+    """The readiness reply's additive fields: the GPU inventory the worker probed (or why it could
+    list none) and the digest naming its machine; absent reads as unknown."""
+    gpus = (
+        WorkerGpu(index=0, model="NVIDIA A100 80GB PCIe", memory_mb=81920),
+        WorkerGpu(index=1, model="NVIDIA GB10", memory_mb=122571, shared_memory=True),
+    )
+    reply = replace(
+        _reply(spec, WorkerAction.CHECK_READINESS),
+        gpus=gpus,
+        gpu_probe_error="nvidia_driver_missing",
+        machine_id="a" * 64,
+    )
+    assert WorkerReply.from_dict(reply.to_dict()) == reply
+    bare = _reply(spec, WorkerAction.CHECK_READINESS)
+    assert WorkerReply.from_dict(bare.to_dict()) == bare  # an older worker names none
+
+
+@pytest.mark.parametrize(
+    "gpu",
+    [
+        {"index": -1},
+        {"model": "  "},
+        {"model": "a\x00b"},
+        {"memory_mb": -1},
+    ],
+    ids=["bad-index", "blank-model", "nul-model", "bad-memory"],
+)
+def test_a_reported_gpu_needs_an_index_a_model_and_a_memory(gpu):
+    fields = {"index": 0, "model": "NVIDIA A100", "memory_mb": 81920, **gpu}
+    with pytest.raises(ValidationError) as refused:
+        WorkerGpu(**fields)
+    assert refused.value.code == "invalid_worker_reply"
+
+
+@pytest.mark.parametrize(
+    "machine_id", ["", "A" * 64, "a" * 63, "0123456789abcdef0123456789abcdef"]
+)
+def test_a_readiness_reply_refuses_a_machine_id_that_is_not_a_digest(spec, machine_id):
+    with pytest.raises(ValidationError) as refused:
+        replace(_reply(spec, WorkerAction.CHECK_READINESS), machine_id=machine_id)
+    assert refused.value.code == "invalid_worker_reply"
+
+
+def test_a_worker_names_its_machine_by_a_digest_of_its_machine_id(tmp_path):
+    """The worker's machine, as the SHA-256 of KHAI's prefix and systemd's machine ID (the ID itself
+    is not sent), by which the host tells a worker on its own machine."""
+    machine = tmp_path / "machine-id"
+    machine.write_text("0123456789abcdef0123456789abcdef\n")
+    here = machine_identity(machine)
+    assert here == hashlib.sha256(b"khai-machine:0123456789abcdef0123456789abcdef").hexdigest()
+    assert "0123456789abcdef" not in here
+    worker = {"machine_id": here}
+    assert same_machine(worker, here)
+    assert not same_machine(worker, "b" * 64)
+    assert not same_machine({}, here)  # a worker that named no machine
+    assert not same_machine(worker, None)  # a host that cannot read its own
+
+
+def test_an_unreadable_or_empty_machine_id_names_no_machine(tmp_path):
+    assert machine_identity(tmp_path / "missing") is None
+    (tmp_path / "empty").write_text("\n")
+    assert machine_identity(tmp_path / "empty") is None
 
 
 def test_storage_payloads_are_gone_from_worker_commands(spec):

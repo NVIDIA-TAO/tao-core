@@ -1,0 +1,9 @@
+id: toy_flow
+version: 1
+title: Toy flow
+description: Run the toy step alone.
+baseline: []
+round: []
+rounds: 0
+final:
+  - step: toy_check

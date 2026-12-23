@@ -6,7 +6,7 @@
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -84,6 +84,7 @@ class JobEntry:
     submission_state: SubmissionState | None = None
     submission_attempt: str | None = None
     artifacts: tuple[ArtifactRef, ...] = ()
+    marks: Mapping[str, float] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.handle, JobHandle) or not isinstance(self.snapshot, JobSnapshot):
@@ -142,6 +143,15 @@ class JobEntry:
         # or cancellation still reports the objects already published.
         if any(not isinstance(item, ArtifactRef) for item in self.artifacts):
             raise ValidationError("invalid_job_entry", "Job artifacts must be ArtifactRefs")
+        # Phase marks: named wall-clock times the worker measured a Job's phases at.
+        if self.marks is not None and (
+            not isinstance(self.marks, Mapping)
+            or any(
+                type(name) is not str or not name.strip() or type(at) not in (int, float)
+                for name, at in self.marks.items()
+            )
+        ):
+            raise ValidationError("invalid_job_entry", "Job phase marks must be named times")
 
 
 class JobJournal:
@@ -249,6 +259,7 @@ class JobJournal:
                 "submission_state": entry.submission_state.value if entry.submission_state else None,
                 "submission_attempt": entry.submission_attempt,
                 "artifacts": [artifact.to_dict() for artifact in entry.artifacts],
+                "marks": dict(entry.marks) if entry.marks is not None else None,
             }
         )
 
@@ -266,7 +277,7 @@ class JobJournal:
                 "start_requested",
                 "start_acknowledged",
             }
-            optional = {"submission_state", "submission_attempt", "artifacts"}
+            optional = {"submission_state", "submission_attempt", "artifacts", "marks"}
             if type(data) is not dict or not fields <= set(data) or set(data) - fields - optional:
                 raise ValueError("Invalid stored record shape")
             if type(data["schema_version"]) is not int or data["schema_version"] != _RECORD_VERSION:
@@ -288,6 +299,7 @@ class JobJournal:
                 ),
                 submission_attempt=data.get("submission_attempt"),
                 artifacts=tuple(ArtifactRef.from_dict(item) for item in data.get("artifacts", ())),
+                marks=data.get("marks"),
             )
         except SchemaVersionError:
             raise

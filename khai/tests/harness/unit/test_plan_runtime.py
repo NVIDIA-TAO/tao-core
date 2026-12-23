@@ -9,7 +9,7 @@ import threading
 import pytest
 
 from khai.core.errors import ConflictError
-from khai.harness.agents.agent_tasks import AgentTaskResult, AnsweredBy
+from khai.harness.agents.agent_tasks import AgentTaskResult, AnsweredBy, DefaultAnswers
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR, PlanSupervisor
 from khai.harness.cv.loop.backend import CvPlanBackend
 from khai.harness.planning.manager import (
@@ -96,6 +96,39 @@ def test_the_executor_only_advances_a_plan_that_has_nothing_to_decide(tmp_path, 
         asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "p", "owner": OWNER})) is False
     )
     assert supervisor.tasks == []
+
+
+def test_an_idle_plan_ends_its_execution(tmp_path):
+    """A task plan waiting idle for a follow-up drives nothing and holds no slot: its step
+    ends the execution (the plan re-enters through the queue when a follow-up starts it)."""
+    actions = Actions({"status": {"next": "follow_up", "commands": []}})
+    supervisor = FakeSupervisor()
+
+    assert (
+        asyncio.run(
+            _executor(tmp_path, actions, supervisor).step({"plan_id": "p", "owner": OWNER})
+        )
+        is True
+    )
+    assert supervisor.tasks == []
+
+
+def test_an_idle_plans_pending_command_is_supervised_before_its_execution_ends(tmp_path):
+    """A plan command on an idle plan still wakes the plan supervisor: the execution ends on
+    the next round, when the handled command left nothing pending."""
+    actions = StatusSequence(
+        [{"commands": [COMMAND], "next": "follow_up"}, {"commands": [], "next": "follow_up"}],
+        {"runs": {"runs": []}, "record-run": {}},
+    )
+    supervisor = FakeSupervisor()
+    executor = _executor(tmp_path, actions, supervisor)
+    plan = {"plan_id": "plan-1", "owner": OWNER}
+
+    assert asyncio.run(executor.step(plan)) is False
+    assert supervisor.inputs[0]["command"] == {
+        key: value for key, value in COMMAND.items() if key != "created_at"
+    }
+    assert asyncio.run(executor.step(plan)) is True
 
 
 ROUTING = {
@@ -210,13 +243,18 @@ def test_the_execution_is_over_when_the_plan_ended_or_another_executor_drives_it
 
 class FakeHost:
     def __init__(self, busy=False):
-        self.busy, self.turns = busy, []
+        self.busy, self.turns, self.notices = busy, [], []
 
     async def start_turn(self, session_id, text):
         if self.busy:
             raise ConflictError("turn_in_progress", "busy")
         self.turns.append((session_id, text))
         return None
+
+    async def post_notice(self, session_id, text, plan_id, request_id):
+        if self.busy:
+            raise ConflictError("turn_in_progress", "busy")
+        self.notices.append((session_id, text, plan_id, request_id))
 
 
 class FakeExecutor:
@@ -345,6 +383,36 @@ def test_the_user_is_told_once_and_a_busy_session_is_tried_again(tmp_path, chat_
     assert session_id == OWNER
     assert text == "[automatic] Plan p1 has ended (candidate_found). Its report: deploy student-s"
     assert actions.calls[-1][1:] == ("reported", {"plan_id": "p1", "event": "ended"})
+
+
+def test_start_stage_end_and_overdue_items_are_direct_notices_not_turns(tmp_path, chat_loop):
+    items = [
+        {"plan_id": "p1", "owner": OWNER, "event": "submitted",
+         "status": "running", "text": "Plan p1 was submitted for execution."},
+        {"plan_id": "p1", "owner": OWNER, "event": "progress", "ref": "1/data_gear",
+         "status": "running", "text": "Plan p1: attempt 1 data_gear stage (model-a) succeeded."},
+        {"plan_id": "p1", "owner": OWNER, "event": "decision_overdue", "ref": "1/data_gear",
+         "status": "awaiting_decision", "text": "Plan p1 is still running: waited 45 s."},
+    ]
+    actions = Actions({"queue": _queue(to_report=items), "reported": {}})
+    host = FakeHost()
+
+    _scheduler(tmp_path, actions, FakeExecutor(), host, chat_loop).step()
+
+    assert host.turns == []  # no Intake turn ran for any of them
+    assert host.notices == [
+        (OWNER, "[automatic] Plan p1 was submitted for execution.",
+         "p1", "plan-notice-p1-submitted-plan"),
+        (OWNER, "[automatic] Plan p1: attempt 1 data_gear stage (model-a) succeeded.",
+         "p1", "plan-notice-p1-progress-1/data_gear"),
+        (OWNER, "[automatic] Plan p1 is still running: waited 45 s.",
+         "p1", "plan-notice-p1-decision_overdue-1/data_gear"),
+    ]
+    assert [call[1:] for call in actions.calls if call[1] == "reported"] == [
+        ("reported", {"plan_id": "p1", "event": "submitted"}),
+        ("reported", {"plan_id": "p1", "event": "progress", "ref": "1/data_gear"}),
+        ("reported", {"plan_id": "p1", "event": "decision_overdue", "ref": "1/data_gear"}),
+    ]
 
 
 RAW = "Worker gpu-1 failed the preflight check (1 check failed):\n- GPU: nvidia_toolkit_missing: Install it"
@@ -491,8 +559,6 @@ def test_the_user_is_told_what_the_plan_supervisor_did_about_a_plan_command(tmp_
 
 
 def test_executor_forwards_safe_fallback_provenance_to_the_plan_backend(tmp_path):
-    from khai.harness.agents.agent_tasks import DefaultAnswers
-
     actions = Actions({"status": GEAR_DECISION, "decision-answer": {}})
     executor = PlanExecutor(_backend(tmp_path, actions), FakeSupervisor(), 0.0, 1, DefaultAnswers())
     asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER}))

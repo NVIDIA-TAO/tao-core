@@ -17,8 +17,9 @@ the ``feedback_agent`` tool, which explains it from its evidence. Its definition
 instructions (``instructions/intake.md``) and its tools' rules.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from typing import Any
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, Role
@@ -27,12 +28,14 @@ from khai.core.interfaces.llm import LLMPort
 from khai.harness.agents.cv_agent import CV_AGENT, DELEGATE_RULES, DELEGATE_TOOL
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_DELEGATE_RULES, FEEDBACK_TOOL
+from khai.harness.agents.guide_tool import GUIDE_TOOL
 from khai.harness.agents.instructions import INTAKE, agent_instructions
 from khai.harness.agents.khai_cv_tool import (
     INTAKE_ROLE,
     KhaiCvToolSettings,
     khai_cv_instructions,
     khai_cv_tool_refs,
+    role_guides,
 )
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.context.builder import ContextBuilder, ContextInput
@@ -60,8 +63,8 @@ def intake_tool_rules() -> str:
     return f"{DELEGATE_RULES}\n\n{FEEDBACK_DELEGATE_RULES}\n\n{khai_cv_instructions(INTAKE_ROLE)}"
 
 
-# Intake's reasoning effort (the CLI's /effort): ``high`` leaves the server's default (a thinking model
-# such as Qwen3 on vLLM reasons before it answers); ``low`` asks it to answer without reasoning first
+# Intake's reasoning effort: ``high`` leaves the server's default (a thinking model such as Qwen3 on
+# vLLM reasons before it answers); ``low`` asks it to answer without reasoning first
 # (``AgentModelConfig.thinking`` False), for faster turns. The other agents always keep the default.
 EFFORTS = ("high", "low")
 DEFAULT_EFFORT = "high"
@@ -98,8 +101,8 @@ def intake_definition(
         task_name=CHAT_TASK_NAME,
         instructions=instructions,
         instruction_role=Role.SYSTEM,
-        # high keeps the server's default (thinking on for a thinking model): without thinking, Qwen once
-        # answered an approval without calling plan_approve and said the plan was queued.
+        # high keeps the server's default (thinking on for a thinking model): without thinking, Qwen
+        # once answered an approval without calling plan_approve and said the plan was queued.
         model=model if effort == "high" else replace(model, thinking=False),
         limits=limits,
         allowed_tools=tools,
@@ -148,15 +151,21 @@ class IntakeAgent:
         window: int | None = None,
         *,
         summary: ContextSummary | None = None,
+        tool_choice: Mapping[str, Any] | None = None,
     ) -> ToolLoopResult:
         """Return the model's final reply and tool exchange; provider failures propagate unchanged.
 
         Tools act in ``context``: they see only its owner's plans, and CV agent runs are collected
         in ``context.agent_runs``. ``window`` is how many recent messages of ``history`` to keep
-        (default: the definition's). A run past its limits fails the turn
+        (default: the definition's). ``tool_choice`` is the provider's tool-choice form for the
+        run's first model call (None: the model's own), used to force one named tool. A run past
+        its limits fails the turn
         (``tool_rounds_exhausted``, ``tool_calls_exhausted``, ``context_budget_exceeded``,
         ``run_timeout``).
         """
+        if GUIDE_TOOL in self._definition.allowed_tools:
+            # An agent with guides: its refusals whose code a guide claims carry the guide's text.
+            context.guides = role_guides(INTAKE_ROLE)
         turn = ContextInput(
             definition=self._definition,
             task={"text": user_text},
@@ -166,4 +175,6 @@ class IntakeAgent:
             invocation_id=context.invocation_id,
             history_summary=summary,
         )
-        return await run_tool_loop(self._llm, self._builder, turn, context)
+        return await run_tool_loop(
+            self._llm, self._builder, turn, context, tool_choice=tool_choice
+        )

@@ -19,25 +19,25 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-declare -A TEMPLATE=() CURRENT=() ANSWERS=() WORKSPACE_KEYS=()
-
 usage() {
   info "Usage: $0 openshell|docker|host [WORK_DIR]"
 }
 
 # The value offered for KEY: the current setting, else the template's.
 default_for() {
-  if [[ -v CURRENT[$1] ]]; then
-    printf '%s' "${CURRENT[$1]}"
+  if env_has CURRENT_ "$1"; then
+    env_of CURRENT_ "$1"
   else
-    printf '%s' "${TEMPLATE[$1]:-}"
+    env_of TEMPLATE_ "$1"
   fi
 }
 
 # Only public values and credential presence flags cross from config.yaml into the launcher.
 load_workspace_defaults() {
   local config=$1/config.yaml fields field key value previous credential
-  local harness_key=${CURRENT[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}
+  local harness_key
+  harness_key=$(env_of CURRENT_ KHAI_LLM_API_KEY_ENV)
+  harness_key=${harness_key:-KHAI_LLM_API_KEY}
   [ -f "$config" ] || return 0
   fields=$(workspace_settings userconfig <"$config") || fail "cannot read onboarding settings from $config"
   while IFS= read -r field; do
@@ -45,18 +45,18 @@ load_workspace_defaults() {
     value=${field#*=}
     case "$key" in
       KHAI_LLM_API_KEY|NGC_API_KEY|HF_TOKEN)
-        WORKSPACE_KEYS[$key]=$value
+        env_put WORKSPACE_ "$key" "$value"
         credential=$key
         if [ "$key" = KHAI_LLM_API_KEY ]; then credential=$harness_key; fi
-        unset 'CURRENT[$credential]'
+        unset "CURRENT_$credential"
         ;;
       KHAI_LLM_BASE_URL)
         # A bootstrap key for an old endpoint must never be offered for the new one.
-        previous=${CURRENT[$key]:-}
-        if [ "${previous%/}" != "${value%/}" ]; then unset 'CURRENT[$harness_key]'; fi
-        CURRENT[$key]=$value
+        previous=$(env_of CURRENT_ "$key")
+        if [ "${previous%/}" != "${value%/}" ]; then unset "CURRENT_$harness_key"; fi
+        env_put CURRENT_ "$key" "$value"
         ;;
-      KHAI_LLM_MODEL) CURRENT[$key]=$value ;;
+      KHAI_LLM_MODEL) env_put CURRENT_ "$key" "$value" ;;
     esac
   done <<<"$fields"
 }
@@ -74,11 +74,11 @@ is_ip_address() {
 ask_setting() {
   local key=$1 question=$2 check=${3:-} description=${4:-} answer default
   default=$(default_for "$key")
-  if [ -n "$check" ] && ! "$check" "$default"; then default=${TEMPLATE[$key]:-}; fi
+  if [ -n "$check" ] && ! "$check" "$default"; then default=$(env_of TEMPLATE_ "$key"); fi
   while true; do
-    ask answer "$question" "$default" "${CURRENT[$key]:-}"
+    ask answer "$question" "$default" "$(env_of CURRENT_ "$key")"
     if [ -z "$check" ] || "$check" "$answer"; then
-      ANSWERS[$key]=$answer
+      env_put ANSWERS_ "$key" "$answer"
       return 0
     fi
     warn "Enter $description"
@@ -89,20 +89,22 @@ ask_model_settings() {
   ask_setting KHAI_LLM_BASE_URL "Harness OpenAI-compatible endpoint" is_endpoint "an http(s) URL without credentials, query or fragment"
   ask_setting KHAI_LLM_MODEL "Harness model (Intake and CV agent)" is_nonempty "a model name"
 
-  local key= keep= harness_key previous=${CURRENT[KHAI_LLM_BASE_URL]:-}
+  local key= keep= harness_key previous given
   harness_key=$(default_for KHAI_LLM_API_KEY_ENV)
   harness_key=${harness_key:-KHAI_LLM_API_KEY}
   [[ $harness_key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "invalid harness credential variable"
-  if [[ -v TEMPLATE[$harness_key] || $harness_key == KHAI_DEFT_API_KEY || $harness_key == KHAI_VLM_API_KEY ]]; then
+  if env_has TEMPLATE_ "$harness_key" || [ "$harness_key" = KHAI_DEFT_API_KEY ] || [ "$harness_key" = KHAI_VLM_API_KEY ]; then
     fail "use a separate environment variable for the harness API key"
   fi
-  if [ "${ANSWERS[KHAI_LLM_BASE_URL]%/}" = "${previous%/}" ]; then
+  previous=$(env_of CURRENT_ KHAI_LLM_BASE_URL)
+  given=$(env_of ANSWERS_ KHAI_LLM_BASE_URL)
+  if [ "${given%/}" = "${previous%/}" ]; then
     keep=keep
     key=$(default_for "$harness_key")
   fi
   ask_secret key "Harness LLM API key" "$key" "$keep"
-  ANSWERS[$harness_key]=$key
-  ANSWERS[KHAI_LLM_API_KEY_ENV]=$harness_key
+  env_put ANSWERS_ "$harness_key" "$key"
+  env_put ANSWERS_ KHAI_LLM_API_KEY_ENV "$harness_key"
   use_harness_for_deft
   info "The plan supervisor, gear agents and Astra use this model too."
   info "You can change either inference profile any time using /model in the KHAI CLI."
@@ -120,9 +122,9 @@ is_nonempty() {
 # The plan supervisor, gears and Astra (the DEFT profile) start on the harness endpoint, model and
 # key; /model (deft vlm) gives them their own later.
 use_harness_for_deft() {
-  ANSWERS[KHAI_DEFT_BASE_URL]=${ANSWERS[KHAI_LLM_BASE_URL]}
-  ANSWERS[KHAI_DEFT_MODEL]=${ANSWERS[KHAI_LLM_MODEL]}
-  ANSWERS[KHAI_DEFT_API_KEY]=${ANSWERS[${ANSWERS[KHAI_LLM_API_KEY_ENV]}]}
+  env_put ANSWERS_ KHAI_DEFT_BASE_URL "$(env_of ANSWERS_ KHAI_LLM_BASE_URL)"
+  env_put ANSWERS_ KHAI_DEFT_MODEL "$(env_of ANSWERS_ KHAI_LLM_MODEL)"
+  env_put ANSWERS_ KHAI_DEFT_API_KEY "$(env_of ANSWERS_ "$(env_of ANSWERS_ KHAI_LLM_API_KEY_ENV)")"
 }
 
 # The model sources' keys, both optional (README, Model sources), are not asked: /ngc_api and
@@ -134,9 +136,9 @@ keep_model_source_keys() {
   local name value
   for name in NGC_API_KEY HF_TOKEN; do
     value=$(default_for "$name")
-    if [ -n "$value" ]; then ANSWERS[$name]=$value; fi
+    if [ -n "$value" ]; then env_put ANSWERS_ "$name" "$value"; fi
   done
-  if [ -z "${ANSWERS[NGC_API_KEY]:-}" ] && [ "${WORKSPACE_KEYS[NGC_API_KEY]:-}" != True ]; then
+  if [ -z "$(env_of ANSWERS_ NGC_API_KEY)" ] && [ "$(env_of WORKSPACE_ NGC_API_KEY)" != True ]; then
     info "No NGC API key yet: the GPU smoke test and other ngc:// model downloads need one; set it with" \
       "/ngc_api in the KHAI CLI."
   fi
@@ -149,11 +151,11 @@ ask_work_dir() {
   default=$(default_for KHAI_WORK_DIR)
   [ -n "$default" ] || default=$(default_work_dir)
   while true; do
-    ask answer "Gateway working folder on this machine, shared with the gateway and a local worker (KHAI_WORK_DIR)" "$default" "${CURRENT[KHAI_WORK_DIR]:-}"
+    ask answer "Gateway working folder on this machine, shared with the gateway and a local worker (KHAI_WORK_DIR)" "$default" "$(env_of CURRENT_ KHAI_WORK_DIR)"
     [ "$answer" = / ] || answer=${answer%/}
     problem=$(work_dir_problem "$answer")
     if [ -z "$problem" ]; then
-      ANSWERS[KHAI_WORK_DIR]=$answer
+      env_put ANSWERS_ KHAI_WORK_DIR "$answer"
       return 0
     fi
     warn "$answer is $problem"
@@ -164,7 +166,7 @@ ask_sandbox_settings() {
   ask_setting KHAI_SANDBOX_NAME "OpenShell sandbox name (KHAI_SANDBOX_NAME)"
   ask_setting KHAI_SANDBOX_POLICY_FILE "OpenShell policy file (KHAI_SANDBOX_POLICY_FILE)"
   local policy
-  policy=$(repository_path "${ANSWERS[KHAI_SANDBOX_POLICY_FILE]}")
+  policy=$(repository_path "$(env_of ANSWERS_ KHAI_SANDBOX_POLICY_FILE)")
   [ -f "$policy" ] || fail "policy file $policy not found"
 }
 
@@ -182,8 +184,8 @@ filled_line() {
   local key=${1%%=*} value
   if [[ $key == HF_TOKEN || $key == NGC_API_KEY ]]; then
     value=
-  elif [[ -v ANSWERS[$key] ]]; then
-    value=${ANSWERS[$key]}
+  elif env_has ANSWERS_ "$key"; then
+    value=$(env_of ANSWERS_ "$key")
   else
     value=$(default_for "$key")
   fi
@@ -194,7 +196,9 @@ backup_current_env() {
   local backup
   [ -f "$ENV_FILE" ] || return 0
   backup="$ENV_FILE.backup-$(date +%Y%m%d-%H%M%S)"
-  local line name harness_key=${CURRENT[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}
+  local line name harness_key
+  harness_key=$(env_of CURRENT_ KHAI_LLM_API_KEY_ENV)
+  harness_key=${harness_key:-KHAI_LLM_API_KEY}
   (umask 077
    while IFS= read -r line || [ -n "$line" ]; do
      name=
@@ -231,26 +235,31 @@ main() {
     exit 2
   fi
   [ -f "$ENV_TEMPLATE" ] || fail "$ENV_TEMPLATE not found"
-  read_env_file "$ENV_TEMPLATE" TEMPLATE
+  read_env_file "$ENV_TEMPLATE" TEMPLATE_
   if [ -f "$ENV_FILE" ]; then
-    read_env_file "$ENV_FILE" CURRENT
+    read_env_file "$ENV_FILE" CURRENT_
+    info "Defaults come from your current $ENV_FILE."
   fi
-  local keys=${CURRENT[KHAI_MODEL_CREDENTIALS_FILE]:-} name
+  local keys name
+  keys=$(env_of CURRENT_ KHAI_MODEL_CREDENTIALS_FILE)
   if [ -n "$keys" ] && [ -r "$keys" ]; then
-    local -A injected=()
-    read_env_file "$keys" injected
-    for name in "${!injected[@]}"; do
-      if is_model_key "$name" "${CURRENT[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}"; then CURRENT[$name]=${injected[$name]}; fi
+    local harness_key
+    harness_key=$(env_of CURRENT_ KHAI_LLM_API_KEY_ENV)
+    read_env_file "$keys" INJECTED_
+    for name in $(env_keys INJECTED_); do
+      if is_model_key "$name" "${harness_key:-KHAI_LLM_API_KEY}"; then env_put CURRENT_ "$name" "$(env_of INJECTED_ "$name")"; fi
     done
   fi
-  ANSWERS[KHAI_DEPLOY_MODE]=$1
-  load_workspace_defaults "${2:-${CURRENT[KHAI_WORK_DIR]:-$(default_work_dir)}}"
+  env_put ANSWERS_ KHAI_DEPLOY_MODE "$1"
+  local work_dir_default
+  work_dir_default=${2:-$(env_of CURRENT_ KHAI_WORK_DIR)}
+  load_workspace_defaults "${work_dir_default:-$(default_work_dir)}"
 
   ask_model_settings
   keep_model_source_keys
   if [ $# -eq 2 ]; then
     check_work_dir "$2"
-    ANSWERS[KHAI_WORK_DIR]=$2
+    env_put ANSWERS_ KHAI_WORK_DIR "$2"
     info "Gateway working folder (KHAI_WORK_DIR): $2, the data folder of the GPU worker on this machine."
   else
     ask_work_dir
@@ -258,9 +267,9 @@ main() {
   if [ "$1" = openshell ]; then
     ask_sandbox_settings
   fi
-  ANSWERS[KHAI_MODEL_CREDENTIALS_FILE]=
-  stage_model_credentials ANSWERS
-  if [ -f "${ANSWERS[KHAI_WORK_DIR]}/config.yaml" ]; then
+  env_put ANSWERS_ KHAI_MODEL_CREDENTIALS_FILE ""
+  stage_model_credentials ANSWERS_
+  if [ -f "$(env_of ANSWERS_ KHAI_WORK_DIR)/config.yaml" ]; then
     info "Existing config.yaml settings take precedence. Use /model, /hugging_face, /ngc_api and /system in the CLI to update them."
   fi
   write_env

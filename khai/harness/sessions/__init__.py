@@ -6,7 +6,6 @@
 from khai.harness.sessions.lifecycle import (
     SessionBinding,
     SessionLifecycle,
-    SessionReferences,
     SessionStores,
     require_gateway_message,
 )
@@ -14,7 +13,6 @@ from khai.harness.sessions.lifecycle import (
 __all__ = [
     "SessionBinding",
     "SessionLifecycle",
-    "SessionReferences",
     "SessionStores",
     "require_gateway_message",
 ]

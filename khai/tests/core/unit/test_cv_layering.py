@@ -12,7 +12,8 @@ CV_ONLY = {"pydantic", "yaml"}
 # Every generic khai.core name khai.core.cv may import; each exists on khai.core main (76acf05). Adding a name
 # here requires that name on main first.
 CV_GENERIC_IMPORTS = {
-    "khai.core.errors": {"ValidationError"},
+    "khai.core.errors": {"KhaiError", "ValidationError"},
+    "khai.core.lazy": {"lazy_exports"},
     "khai.core.validation": {"validate_json", "validate_schema"},
 }
 

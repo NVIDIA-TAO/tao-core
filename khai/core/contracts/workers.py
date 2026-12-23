@@ -19,10 +19,13 @@ serialized, so peers of different versions reject each other's messages; upgrade
 workers together.
 """
 
-from collections.abc import Mapping
+import hashlib
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import ClassVar
+from pathlib import Path
+from typing import Any, ClassVar
 
 from khai.core.contracts._wire import WireRecord
 from khai.core.contracts.compute_projects import ProjectHandle, ProjectKey, ProjectSnapshot, ProjectSpec
@@ -52,6 +55,29 @@ READINESS_IMAGE = "image"
 READINESS_GPU = "gpu"
 READINESS_CHECKS = (READINESS_IMAGE, READINESS_GPU)
 MAX_READINESS_ERROR_CHARS = 2048
+# A readiness reply may also carry the worker's GPU inventory (``gpus``, ``gpu_probe_error``) and
+# its machine (``machine_id``): optional, so a reply without them (a worker older than the field)
+# reads as "GPU facts unknown" / "machine unknown".
+READINESS_GPU_FIELDS = ("gpus", "gpu_probe_error", "machine_id")
+
+
+@dataclass(frozen=True, kw_only=True)
+class WorkerGpu(WireRecord):
+    """One GPU of a worker's inventory (``CHECK_READINESS``'s ``gpus``): its index, model name and
+    total memory in MB, as ``nvidia-smi --query-gpu=index,name,memory.total`` reports them.
+    ``shared_memory``: the GPU has no memory of its own (a DGX Spark, a Jetson) and ``memory_mb``
+    is the system's, which the CPU shares."""
+
+    index: int
+    model: str
+    memory_mb: int
+    shared_memory: bool = False
+
+    def _validate(self) -> None:
+        if self.index < 0 or self.memory_mb < 0 or not self.model.strip() or "\x00" in self.model:
+            raise ValidationError(
+                "invalid_worker_reply", "A reported GPU needs an index, a model name and a memory size"
+            )
 
 
 def require_request_id(value: str, code: str) -> None:
@@ -189,6 +215,13 @@ class WorkerReply(WireRecord):
     mount_errors: Mapping[str, str] | None = None
     readiness_errors: Mapping[str, str] | None = None
     free_bytes: int | None = None
+    # ``gpus``: the worker's GPU inventory, when the worker reports one; absent (``None``) reads as
+    # "GPU facts unknown", ``()`` with ``gpu_probe_error`` as "probed, none found". ``machine_id``:
+    # the worker's machine (``machine_identity``), which the host compares with its own to know a
+    # worker on its own machine; absent: not known.
+    gpus: tuple[WorkerGpu, ...] | None = None
+    gpu_probe_error: str | None = None
+    machine_id: str | None = None
 
     def _validate(self) -> None:
         require_request_id(self.request_id, "invalid_worker_reply")
@@ -206,6 +239,8 @@ class WorkerReply(WireRecord):
                 "mount_errors",
                 "readiness_errors",
                 "free_bytes",
+                "gpus",
+                "gpu_probe_error",
             )
             if getattr(self, name) is not None
         }
@@ -231,11 +266,14 @@ class WorkerReply(WireRecord):
             WorkerAction.CHECK_MOUNTS: {"mount_tokens", "mount_errors"},
             WorkerAction.CHECK_READINESS: {"readiness_errors", "free_bytes"},
         }[self.action]
-        if supplied == expected:
+        if self.action is WorkerAction.CHECK_READINESS:
+            # ``gpus``/``gpu_probe_error`` are additive: a reply without them reads as unknown.
+            if expected <= supplied <= expected | set(READINESS_GPU_FIELDS):
+                self._validate_readiness_check()
+                return
+        elif supplied == expected:
             if self.action is WorkerAction.CHECK_MOUNTS:
                 self._validate_mount_check()
-            elif self.action is WorkerAction.CHECK_READINESS:
-                self._validate_readiness_check()
             return
         if not supplied and self.action in (
             WorkerAction.LOOKUP,
@@ -265,8 +303,77 @@ class WorkerReply(WireRecord):
                 for text in self.readiness_errors.values()
             )
             or self.free_bytes < 0
+            or (
+                self.gpu_probe_error is not None
+                and (
+                    not self.gpu_probe_error.strip()
+                    or len(self.gpu_probe_error) > MAX_READINESS_ERROR_CHARS
+                    or "\x00" in self.gpu_probe_error
+                )
+            )
+            or (self.machine_id is not None and _MACHINE_DIGEST.fullmatch(self.machine_id) is None)
         ):
             raise ValidationError(
                 "invalid_worker_reply",
                 "A readiness check answers known checks with bounded reasons and the free bytes",
             )
+
+
+# systemd's machine ID: the same for every process of one machine (and its system services), another on
+# another machine. Only its digest (``machine_identity``) leaves the machine.
+MACHINE_ID_FILE = Path("/etc/machine-id")
+_MACHINE_DIGEST = re.compile(r"[0-9a-f]{64}")
+_WORDS = re.compile(r"[a-z0-9]+")
+
+
+def machine_identity(path: Path = MACHINE_ID_FILE) -> str | None:
+    """This machine, as a worker's readiness reply names it (``machine_id``): the SHA-256 of KHAI's
+    prefix and systemd's machine ID (``path``), so the ID itself is not sent; None when it cannot be
+    read or is empty. Read on each call."""
+    try:
+        machine = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not machine:
+        return None
+    return hashlib.sha256(f"khai-machine:{machine}".encode()).hexdigest()
+
+
+def same_machine(worker: Mapping[str, Any], machine_id: str | None) -> bool:
+    """Whether the worker runs on the machine ``machine_id`` names (``machine_identity`` of the host):
+    ``worker``'s recorded ``machine_id`` is it; False when either is unknown."""
+    return machine_id is not None and worker.get("machine_id") == machine_id
+
+
+def gpu_matches(name: str, gpu_type: str) -> bool:
+    """Whether the GPU named ``name`` is of ``gpu_type``: each word of the type (letters and digits) is a
+    whole word of the name, in the same order, ignoring case. ``A100`` matches ``NVIDIA A100 80GB PCIe``
+    and ``NVIDIA A100-SXM4-40GB`` but not ``NVIDIA A10``; ``Jetson Orin`` matches ``NVIDIA Jetson AGX Orin
+    Developer Kit``; ``H100 PCIe`` matches ``NVIDIA H100 80GB PCIe``."""
+    words = _WORDS.findall(gpu_type.lower())
+    named = iter(_WORDS.findall(name.lower()))
+    return bool(words) and all(word in named for word in words)
+
+
+def gpu_types(gpus: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
+    """The models of a worker's GPU inventory (its recorded ``gpus``, each ``{index, model, ...}``),
+    each once, in index order."""
+    ordered = sorted(gpus, key=lambda gpu: gpu.get("index", 0))
+    return tuple(dict.fromkeys(gpu["model"] for gpu in ordered if gpu.get("model")))
+
+
+def has_gpu_type(gpus: Iterable[Mapping[str, Any]], gpu_type: str) -> bool:
+    """Whether one of the inventory's GPUs is of ``gpu_type`` (``gpu_matches``)."""
+    return any(gpu_matches(gpu.get("model") or "", gpu_type) for gpu in gpus)
+
+
+def has_gpu_devices(
+    gpus: Iterable[Mapping[str, Any]], devices: Iterable[int], gpu_type: str | None = None
+) -> bool:
+    """Whether the inventory lists a GPU at each index of ``devices`` (host indexes, ``nvidia-smi``'s),
+    each of ``gpu_type`` when one is given (``gpu_matches``)."""
+    listed = {gpu.get("index"): gpu for gpu in gpus}
+    return all(
+        index in listed and (gpu_type is None or gpu_matches(listed[index].get("model") or "", gpu_type))
+        for index in devices
+    )

@@ -6,6 +6,7 @@
 from dataclasses import replace
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from khai.core.contracts.artifacts import ArtifactRef
 from khai.core.contracts.events import HarnessEvent, HarnessEventKind
@@ -70,6 +71,40 @@ def test_schema_errors_and_rejected_data_are_not_copied_into_diagnostics():
         validate_json(float("nan"), {})
     with pytest.raises(ValidationError):
         validate_schema({"type": 42})
+
+
+def test_each_schema_is_checked_once_and_equal_schemas_share_the_entry(monkeypatch):
+    """``check_schema`` runs once per canonical schema: a repeat, or the same schema with its
+    keys in another order, hits the memoized check."""
+    calls = []
+    real = Draft202012Validator.check_schema.__func__
+    monkeypatch.setattr(
+        Draft202012Validator,
+        "check_schema",
+        classmethod(
+            lambda cls, document: calls.append(document) or real(cls, document)
+        ),
+    )
+    schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+    validate_schema(schema)
+    validate_schema(dict(schema))
+    validate_schema({"properties": {"n": {"type": "integer"}}, "type": "object"})
+    assert len(calls) == 1
+
+
+def test_an_invalid_schema_raises_identically_on_every_call():
+    """Errors are not cached: each call runs the checks and raises ``invalid_schema`` again."""
+    for _ in range(2):
+        with pytest.raises(ValidationError) as captured:
+            validate_schema({"type": 42, "properties": {"p": {"type": "string"}}})
+        assert captured.value.code == "invalid_schema"
+
+
+def test_an_unsupported_dialect_raises_identically_on_every_call():
+    for _ in range(2):
+        with pytest.raises(ValidationError) as captured:
+            validate_schema({"$schema": "http://json-schema.org/draft-07/schema#", "type": "array"})
+        assert captured.value.code == "unsupported_schema_dialect"
 
 
 def test_request_allows_attachment_only_and_rejects_empty_input(session_key, artifact):

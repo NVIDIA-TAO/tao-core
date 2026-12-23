@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Runs one gear stage's recipe, a step at a time, through that gear's execution backend.
+"""Runs one stage's recipe, a step at a time, through that stage's execution backend.
 
 Each step's job is saved as SUBMITTING before it is submitted. A step left in SUBMITTING
-(the process died, or the submit call failed) is reconciled by looking its deterministic job
-id up: a job the backend never received is submitted again, a known one is not. A failed submit
+(the process died, or the submit call failed) is reconciled by looking up the job id stored with
+it (``StepRecord.job_id``): a job the backend never received is submitted again, a known one is
+not. A failed submit
 keeps the step SUBMITTING with the error recorded on it (the outcome is uncertain); it is
 reconciled on the next advance, never retried in a loop, so the plan's wall-time and GPU budgets
 bound the retries. The GPU time a
@@ -27,16 +28,15 @@ from khai.core.cv.container import ExecutionPort, JobState, JobStatus
 from khai.core.errors import ConflictError, KhaiError
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.cv.extract import StepReport
-from khai.harness.cv.loop.records import Stage, StageStatus, StepRecord, StepStatus
+from khai.harness.cv.loop.records import Stage, StagePorts, StageStatus, StepRecord, StepStatus
 from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput
 from khai.harness.cv.schema import schema_issues
-from khai.harness.cv.targets import Gear
 
 
 @runtime_checkable
 class DecidingPort(Protocol):
-    """A gear backend whose session can park on a decision (``cv/data_gear.py``)."""
+    """A gear backend whose session can park on a decision (``cv/sessions/sessions.py``)."""
 
     def pending_decision(self, job_id: str) -> Mapping[str, Any] | None:
         """The decision the job is parked on (with the session's ``step``), or None."""
@@ -63,7 +63,7 @@ class DecisionProvenancePort(Protocol):
 @runtime_checkable
 class ProgressPort(Protocol):
     """A gear backend that reports where its session's run is and what it saved about it
-    (``cv/gear_session.py``)."""
+    (``cv/sessions/sessions.py``)."""
 
     def progress(self, job_id: str) -> Mapping[str, Any] | None:
         """The session's live progress (state, run steps, round, evaluations), or None."""
@@ -74,8 +74,16 @@ class ProgressPort(Protocol):
 
 
 @runtime_checkable
+class TimingPort(Protocol):
+    """A gear backend that sums its session's Job phase timings (``cv/sessions/sessions.py``)."""
+
+    def job_timings(self, job_id: str) -> Mapping[str, Mapping[str, Any]]:
+        """The session's Job timing totals by run step (jobs, phases, request/result bytes)."""
+
+
+@runtime_checkable
 class RuntimeConfigPort(Protocol):
-    """A gear backend whose saved session can take new runtime settings (``cv/gear_session.py``)."""
+    """A gear backend whose saved session can take new runtime settings (``cv/sessions/sessions.py``)."""
 
     def change_runtime_config(self, job_id: str, config: Mapping[str, Any]) -> None:
         """Merge ``config`` (settings that change only how the work runs) into the session's model
@@ -90,18 +98,17 @@ _FINAL_STEP_STATUS = {
 
 
 class StageRunner:
-    """Advances gear stages; never decides what to run next across stages."""
+    """Advances stages, each with the recipe of its place in its attempt and the backend of its
+    name there (``StagePorts``); never decides what to run next across stages."""
 
     def __init__(
         self,
         store: LoopStore,
-        backends: Mapping[Gear, ExecutionPort],
-        stages: Mapping[Gear, tuple[Step, ...]],
+        stages: StagePorts,
         telemetry: TelemetryRecorder | None = None,
     ) -> None:
         self._telemetry = telemetry
         self._store = store
-        self._backends = backends
         self._stages = stages
 
     def advance(
@@ -137,7 +144,7 @@ class StageRunner:
             component="run_control_bridge",
             category="deft",
             plan_id=stage.plan_id,
-            attributes={"gear": stage.gear.value, "attempt": stage.attempt},
+            attributes={"gear": stage.gear, "attempt": stage.attempt},
         ):
             in_flight = False
             for record, step in self._pairs(stage):
@@ -179,6 +186,23 @@ class StageRunner:
             if evidence is not None:
                 found.append({"step": record.name, "job_id": record.job_id, **evidence})
         return found
+
+    def timings(self, stage: Stage) -> dict[str, Any]:
+        """The stage's Job phase totals (``TimingPort``): how many ended Jobs reported a
+        ``JobResult.timing``, each phase summed over them, and their request/result bytes;
+        empty when none did."""
+        totals: dict[str, Any] = {"jobs": 0, "phases": {}, "request_bytes": 0, "result_bytes": 0}
+        for record, _ in self._pairs(stage):
+            backend = self._backend(record)
+            if record.job is None or not isinstance(backend, TimingPort):
+                continue
+            for step in backend.job_timings(record.job_id).values():
+                totals["jobs"] += step["jobs"]
+                for phase, value in step["phases"].items():
+                    totals["phases"][phase] = totals["phases"].get(phase, 0) + value
+                totals["request_bytes"] += step["request_bytes"]
+                totals["result_bytes"] += step["result_bytes"]
+        return totals if totals["jobs"] else {}
 
     def decision_history(self, stage: Stage) -> list[dict[str, Any]]:
         """Read the saved answers from every provenance-capable job of a stage."""
@@ -237,10 +261,10 @@ class StageRunner:
         ]
 
     def _pairs(self, stage: Stage) -> list[tuple[StepRecord, Step]]:
-        return list(zip(self._store.steps(stage), self._stages[stage.gear]))
+        return list(zip(self._store.steps(stage), self._stages.at(stage.position).steps))
 
     def _backend(self, record: StepRecord) -> ExecutionPort:
-        return self._backends[record.gear]
+        return self._stages.at(record.position).backends(record.gear)
 
     def _submit(self, record: StepRecord, job: Mapping[str, Any]) -> StepRecord:
         record = self._save(replace(record, status=StepStatus.SUBMITTING, job=job))
@@ -279,8 +303,22 @@ class StageRunner:
                 )
             )
         return self._save(
-            replace(record, status=StepStatus.SUCCEEDED, result=result, gpu_seconds=record.gpu_seconds)
+            replace(
+                record,
+                job=self._placed(record),
+                status=StepStatus.SUCCEEDED,
+                result=result,
+                gpu_seconds=record.gpu_seconds,
+            )
         )
+
+    def _placed(self, record: StepRecord) -> Mapping[str, Any]:
+        """The step's recorded ``job`` with where it ran (``worker``, ``image``) when the backend
+        answers placement (``Sessions.placement``: its run Jobs' recorded placements); unchanged
+        for a backend that keeps none."""
+        placed = getattr(self._backend(record), "placement", None)
+        found = placed(record.job_id) if placed is not None else None
+        return {**record.job, **found} if found and record.job is not None else record.job
 
     def _cancel(self, record: StepRecord, step: Step) -> bool:
         """Request cancellation of an in-flight job; True while it has not stopped yet."""
@@ -299,6 +337,7 @@ class StageRunner:
         return self._save(
             replace(
                 record,
+                job=self._placed(record),
                 status=_FINAL_STEP_STATUS[status.state],
                 error=status.error,
                 error_code=status.error_code,
@@ -318,7 +357,7 @@ class StageRunner:
                 outcome=record.status.value,
                 plan_id=record.plan_id,
                 job_id=record.job_id,
-                attributes={"gear": record.gear.value, "attempt": record.attempt, "step_id": record.name},
+                attributes={"gear": record.gear, "attempt": record.attempt, "step_id": record.name},
                 measurements={"execution_seconds": record.gpu_seconds},
             )
         return record

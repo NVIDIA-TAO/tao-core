@@ -33,7 +33,6 @@ from khai.core.errors import (
 from khai.harness.sessions import (
     SessionBinding,
     SessionLifecycle,
-    SessionReferences,
     SessionStores,
     require_gateway_message,
 )
@@ -219,7 +218,12 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def attach(self, source: InvocationState) -> SessionState:
         self.invocations.rows[source.key] = source
-        return await self.lifecycle.attach_invocation(source.key)
+        session = self.sessions.rows[self.key]
+        attached = replace(
+            session, invocations=tuple(dict.fromkeys((*session.invocations, source.key)))
+        )
+        self.sessions.rows[self.key] = attached
+        return attached
 
     async def test_create_and_restore_do_not_rewrite_or_copy_private_history(self) -> None:
         restored = await self.lifecycle.create("conversation")
@@ -229,7 +233,7 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         attached = await self.attach(source)
         self.assertEqual(attached.invocations, (source.key,))
         self.assertEqual(attached.transcript, ())
-        again = await self.lifecycle.attach_invocation(source.key)
+        again = await self.attach(source)
         self.assertEqual(again, attached)
 
     async def test_restore_by_id_selects_only_the_configured_scope(self) -> None:
@@ -249,11 +253,9 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(value=value), self.assertRaises(ValidationError):
                 await self.lifecycle.restore(value)
 
-    async def test_missing_session_and_invocation_fail(self) -> None:
+    async def test_missing_session_fails(self) -> None:
         with self.assertRaises(NotFoundError):
             await self.lifecycle.restore("missing")
-        with self.assertRaises(NotFoundError):
-            await self.lifecycle.attach_invocation(self.invocation().key)
 
     async def test_scope_isolation_for_accept_list_delete(self) -> None:
         other_scope = AccessScope(user_id="another", workspace_id="workspace")
@@ -320,16 +322,6 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sessions.save_calls, before)
         self.assertEqual(self.requests.put_calls, 1)
 
-    async def test_reference_collections_reject_strings_lists_and_invalid_elements(self) -> None:
-        for values in ("plan-42", ["plan"], {"plan"}, None, ("",), (" ",), (1,)):
-            for field in ("plan_ids", "project_ids"):
-                with self.assertRaises(ValidationError):
-                    SessionReferences(**{field: values})
-        before = self.sessions.save_calls
-        with self.assertRaises(ValidationError):
-            await self.lifecycle.add_references(self.key, {"plan_ids": ("plan",)})
-        self.assertEqual(self.sessions.save_calls, before)
-
     async def test_store_conflict_propagates_without_automatic_retry(self) -> None:
         self.sessions.save_error = ConflictError("conflict", "Concurrent update")
         before = self.sessions.save_calls
@@ -357,7 +349,7 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.sessions.rows[self.key] = self.session
             self.sessions.saved_transform = transform
             with self.assertRaises(ProviderError):
-                await self.lifecycle.add_references(self.key, SessionReferences(plan_ids=("plan",)))
+                await self.lifecycle.accept(self.request())
 
     async def test_provider_timestamps_preserve_creation_and_monotonic_update(self) -> None:
         stamped = replace(
@@ -371,19 +363,16 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.sessions.rows[self.key] = stamped
             self.sessions.saved_transform = transform
             with self.assertRaises(ProviderError):
-                await self.lifecycle.add_references(self.key, SessionReferences(plan_ids=("plan",)))
+                await self.lifecycle.accept(self.request())
         self.sessions.rows[self.key] = stamped
         self.sessions.saved_transform = lambda state: replace(
             state, updated_at="2026-10-16T01:00:01+00:00"
         )
-        saved = await self.lifecycle.add_references(self.key, SessionReferences(plan_ids=("plan",)))
+        saved = await self.lifecycle.accept(self.request())
         self.assertEqual(saved.updated_at, "2026-10-16T01:00:01+00:00")
 
-    async def test_references_are_deduplicated_and_delete_is_versioned(self) -> None:
-        references = SessionReferences(plan_ids=("plan", "plan"), project_ids=("project",))
-        saved = await self.lifecycle.add_references(self.key, references)
-        self.assertEqual(saved.plan_ids, ("plan",))
-        self.assertEqual(await self.lifecycle.add_references(self.key, references), saved)
+    async def test_delete_is_versioned(self) -> None:
+        saved = await self.lifecycle.accept(self.request())
         with self.assertRaises(ConflictError):
             await self.lifecycle.delete(self.key, self.session.version)
         await self.lifecycle.delete(self.key, saved.version)
@@ -405,77 +394,11 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProviderError):
             await self.lifecycle.list(SessionQuery(scope=self.scope, limit=1))
 
-    async def test_gateway_output_uses_loaded_provenance_and_explicit_public_text(self) -> None:
-        await self.lifecycle.accept(self.request())
-        source = self.invocation()
-        attached = await self.attach(source)
-        event = self.event(source)
-        message = require_gateway_message(
-            attached, event, UserTurnContext(invocation=source, request=self.request())
-        )
-        committed = replace(attached, next_event_sequence=2, transcript=(*attached.transcript, message))
-        self.sessions.rows[self.key] = committed
-        self.publications.rows[event.event_id] = Publication(event=event)
-        before = self.sessions.save_calls
-        saved = await self.lifecycle.append_gateway(event)
-        self.assertEqual(saved.transcript[-1].content, "Done")
-        self.assertEqual(saved.next_event_sequence, 2)
-        self.assertEqual(len(saved.transcript), 2)
-        self.assertEqual(await self.lifecycle.append_gateway(event), saved)
-        self.assertEqual(self.sessions.save_calls, before)
-        with self.assertRaises(ConflictError):
-            await self.lifecycle.append_gateway(replace(event, payload={"text": "Changed"}))
-
-    async def test_missing_source_user_turn_unpublished_and_internal_output_fail(self) -> None:
-        source = self.invocation()
-        event = self.event(source)
-        with self.assertRaises(NotFoundError):
-            await self.lifecycle.append_gateway(event)
-        self.publications.rows[event.event_id] = Publication(event=event)
-        self.sessions.rows[self.key] = replace(self.session, next_event_sequence=2)
-        with self.assertRaises(NotFoundError):
-            await self.lifecycle.append_gateway(event)
-        await self.attach(source)
-        with self.assertRaises(NotFoundError):
-            await self.lifecycle.append_gateway(event)
-        await self.lifecycle.accept(self.request())
-        with self.assertRaises(ConflictError):
-            await self.lifecycle.append_gateway(event)
-        self.sessions.rows[self.key] = replace(self.sessions.rows[self.key], next_event_sequence=1)
-        with self.assertRaises(ValidationError):
-            await self.lifecycle.append_gateway(event)
-        self.sessions.rows[self.key] = replace(self.sessions.rows[self.key], next_event_sequence=2)
-        internal = self.invocation("cv")
-        await self.attach(internal)
-        self.publications.rows[event.event_id] = Publication(event=self.event(internal))
-        with self.assertRaises(CapabilityError):
-            await self.lifecycle.append_gateway(self.event(internal))
-
-    async def test_gateway_verification_needs_explicit_coordinator_and_atomic_transcript(self) -> None:
-        lifecycle = SessionLifecycle(
-            replace(self.lifecycle.stores, coordinator=None), self.lifecycle.binding
-        )
-        with self.assertRaises(CapabilityError) as error:
-            await lifecycle.append_gateway(self.event(self.invocation()))
-        self.assertEqual(error.exception.code, "publication_store_required")
+    async def test_session_stores_validate_the_coordinator_type(self) -> None:
         with self.assertRaises(ValidationError):
             replace(self.lifecycle.stores, coordinator=object())
         self.assertIs(self.lifecycle.stores.sessions, self.sessions)
         self.assertIs(self.lifecycle.binding.gateway, self.gateway)
-
-    async def test_missing_or_changed_transcript_pair_cannot_be_late_appended(self) -> None:
-        await self.lifecycle.accept(self.request())
-        source = self.invocation()
-        attached = await self.attach(source)
-        event = self.event(source)
-        self.publications.rows[event.event_id] = Publication(event=event)
-        self.sessions.rows[self.key] = replace(attached, next_event_sequence=2)
-        before = self.sessions.save_calls
-        with self.assertRaises(ConflictError) as error:
-            await self.lifecycle.append_gateway(event)
-        self.assertEqual(error.exception.code, "atomic_transcript_required")
-        self.assertEqual(self.sessions.save_calls, before)
-        self.assertEqual(self.sessions.rows[self.key].transcript, attached.transcript)
 
     async def test_rebind_preserves_historical_dialogue_but_not_new_output_authority(self) -> None:
         await self.lifecycle.accept(self.request())
@@ -498,7 +421,6 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             project_ids=("project",),
         )
         self.sessions.rows[self.key] = original
-        self.publications.rows[event.event_id] = Publication(event=event)
         destination = replace(self.gateway, version="2")
         self.sessions.rebind_target = destination
         lifecycle = SessionLifecycle(
@@ -516,7 +438,6 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             (original.plan_ids, original.project_ids, original.next_event_sequence),
         )
         self.assertEqual(self.invocations.rows[source.key], source)
-        self.assertEqual(await lifecycle.append_gateway(event), rebound)
         with self.assertRaises(CapabilityError):
             rebound.require_user_output(source)
         self.assertEqual(await lifecycle.rebind_gateway(self.key, rebound.version), rebound)
@@ -574,13 +495,17 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 require_gateway_message(session, event, context)
 
     async def test_loaded_invocation_key_and_persisted_version_checked(self) -> None:
-        source = self.invocation()
+        question = await self.setup_question()
+        answer = replace(self.request("r2"), reply_to=question.key, text="Use dataset A")
+        source = self.invocations.rows[question.sender]
         self.invocations.override = replace(source, version=0)
         with self.assertRaises(ProviderError):
-            await self.lifecycle.attach_invocation(source.key)
-        self.invocations.override = replace(source, key=replace(source.key, invocation_id="different"))
+            await self.lifecycle.accept(answer)
+        self.invocations.override = replace(
+            source, key=replace(source.key, invocation_id="different")
+        )
         with self.assertRaises(ProviderError):
-            await self.lifecycle.attach_invocation(source.key)
+            await self.lifecycle.accept(answer)
 
     async def setup_question(self) -> AgentExchange:
         gateway = self.invocation()

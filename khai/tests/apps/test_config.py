@@ -19,7 +19,7 @@ except ModuleNotFoundError:  # Python 3.10
 
 from khai.core.errors import ValidationError
 from khai.harness.agents.intake import INTAKE_AGENT
-from khai.harness.cv.loop.session import SessionConfig
+from khai.harness.cv.loop.session import SessionConfig, service_session
 
 from khai.apps.bootstrap.logs import ACCESS_LOGGER, PollAccessFilter, configure_logging
 from khai.apps.config.app import DUMMY_USER_ID, AppConfig
@@ -322,33 +322,113 @@ class AgentLimitSettingsTests(unittest.TestCase):
 
 
 class BuiltInCvConfigTests(unittest.TestCase):
-    """apps/config/khai-cv.json: the gear images and their routing; its files are in the working folder."""
+    """apps/config/cv-site.json: the gear images and their routing; its files are in the working folder."""
 
-    def test_every_path_is_in_the_working_folder_and_each_operation_has_its_image(self):
+    def test_every_path_is_in_the_working_folder_and_no_operation_is_routed_by_hand(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
             config = SessionConfig.load(BUILTIN_CV_CONFIG, work)
         self.assertEqual(config.domain, "production")
-        for path in (config.db, config.workspace, config.site, config.scenario, config.data_gear_root):
+        self.assertIsNone(config.scenario)  # the real docker backend plays no scenario
+        self.assertIsNone(config.backend_state)
+        for path in (config.db, config.workspace, config.site, config.gear_root):
             self.assertTrue(path.is_relative_to(work), path)
         execution = config.gear_execution
         self.assertEqual(set(execution.images), {"pytorch", "deploy", "data_services"})
-        routes = {operation: execution.key_for(operation) for operation in ("compile", "probe", "analyze", "train", "measure")}
-        # measure runs where its default method is: the deploy stack's trt_latency (local_gpu only when chosen)
-        self.assertEqual(
-            routes,
-            {"compile": "deploy", "probe": "data_services", "analyze": "data_services", "train": "pytorch", "measure": "deploy"},
-        )
+        # no operation table: each Job routes by the images' describe documents (Offers.image_for)
+        self.assertEqual(dict(execution.operation_images), {})
         self.assertIsNone(execution.container_user)  # per machine: the working folder's site.json sets it
 
     def test_the_working_folders_site_file_sets_this_machines_values(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            site = {"bindings": [], "data_gear": {"gpus": 2, "execution": {"container_user": "1000:1001"}}}
+            site = {
+                "bindings": [],
+                "gears": {"data": {"gpus": 2, "execution": {"container_user": "1000:1001"}}},
+            }
             (work / "site.json").write_text(json.dumps(site), encoding="utf-8")
             config = SessionConfig.load(BUILTIN_CV_CONFIG, work)
         self.assertEqual((config.gpus, config.gear_execution.container_user), (2, "1000:1001"))
         self.assertEqual(config.gear_execution.shm_size, "8g")  # the built-in value stays
+
+    def test_an_old_data_gear_site_section_still_reads(self):
+        """An old site file's ``data_gear`` section is ``gears.data`` under its deprecated previous name."""
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            site = {"bindings": [],
+                    "data_gear": {"gpus": 2, "execution": {"container_user": "1000:1001"}}}
+            (work / "site.json").write_text(json.dumps(site), encoding="utf-8")
+            config = SessionConfig.load(BUILTIN_CV_CONFIG, work)
+        self.assertEqual((config.gpus, config.gear_execution.container_user), (2, "1000:1001"))
+
+    def test_old_and_new_site_sections_with_different_values_are_refused(self):
+        """``data_gear`` and ``gears.data`` in one site file must agree, else ``invalid_config``."""
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            site = {"bindings": [],
+                    "data_gear": {"gpus": 2}, "gears": {"data": {"gpus": 3}}}
+            (work / "site.json").write_text(json.dumps(site), encoding="utf-8")
+            with self.assertRaises(ValidationError) as raised:
+                SessionConfig.load(BUILTIN_CV_CONFIG, work)
+        self.assertEqual(raised.exception.code, "invalid_config")
+        self.assertIn("data_gear", str(raised.exception))
+
+    def test_an_old_data_gear_config_section_still_reads(self):
+        """An old config's ``data_gear`` section is ``gears.data`` under its deprecated previous name."""
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            raw = json.loads(BUILTIN_CV_CONFIG.read_text(encoding="utf-8"))
+            raw["data_gear"] = raw.pop("gears")["data"]
+            (work / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+            config = SessionConfig.load(work / "config.json", work)
+        self.assertEqual(set(config.gear_execution.images),
+                         {"pytorch", "deploy", "data_services"})
+
+    def test_old_and_new_config_sections_with_different_values_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            raw = json.loads(BUILTIN_CV_CONFIG.read_text(encoding="utf-8"))
+            raw["data_gear"] = {**raw["gears"]["data"], "gpus": 4}
+            (work / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaises(ValidationError) as raised:
+                SessionConfig.load(work / "config.json", work)
+        self.assertEqual(raised.exception.code, "invalid_config")
+
+    def test_the_real_default_needs_the_production_domain(self):
+        """``backend: docker`` on another domain is refused: it would silently run scripted."""
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            raw = json.loads(BUILTIN_CV_CONFIG.read_text(encoding="utf-8"))
+            raw["domain"] = "scripted"
+            (work / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaises(ValidationError) as raised:
+                SessionConfig.load(work / "config.json", work)
+        self.assertEqual(raised.exception.code, "invalid_config")
+        self.assertIn("production", str(raised.exception))
+
+    def test_the_scripted_backend_still_needs_its_scenario_and_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            raw = json.loads(BUILTIN_CV_CONFIG.read_text(encoding="utf-8"))
+            raw["execution"] = {"backend": "scripted"}
+            (work / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaises(ValidationError) as raised:
+                SessionConfig.load(work / "config.json", work)
+        self.assertEqual(raised.exception.code, "invalid_config")
+        self.assertIn("scenario", str(raised.exception))
+
+    def test_the_real_default_without_a_worker_fails_startup_with_the_remediation(self):
+        """No worker listener: opening the service refuses ``compute_backend_unavailable`` with
+        what to enable, rather than falling back to a scripted run."""
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            (work / "site.json").write_text('{"bindings": []}', encoding="utf-8")
+            config = SessionConfig.load(BUILTIN_CV_CONFIG, work)
+            with self.assertRaises(ValidationError) as raised:
+                with service_session(config, "owner", compute=None):
+                    pass
+        self.assertEqual(raised.exception.code, "compute_backend_unavailable")
+        self.assertIn("worker listener", str(raised.exception))
 
     @unittest.skipIf(tomllib is None, "reading pyproject.toml needs Python 3.11")
     def test_the_package_ships_it(self):

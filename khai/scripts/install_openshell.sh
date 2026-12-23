@@ -45,7 +45,7 @@ installed_version() {
   command -v openshell >/dev/null 2>&1 || return 0
   read -r -a words < <(openshell --version 2>/dev/null) || return 0
   [ "${#words[@]}" -gt 0 ] || return 0
-  printf '%s' "${words[-1]#v}"
+  printf '%s' "${words[$((${#words[@]} - 1))]#v}"
 }
 
 # Pin the Docker compute driver in the file the gateway's user service reads, unless a driver

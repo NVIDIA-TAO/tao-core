@@ -6,17 +6,24 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
+from describe_fixtures import declarations as fixture_declarations
 
-from khai.core.cv import catalog
 from khai.core.cv.catalog.reader import model_manifests, model_metadata
 from khai.core.cv.config import ConfigSpec, installed
-from khai.core.cv.schema.tasks import TaskProfile
+from khai.core.cv.workflows.declarations import installed as install_declarations
 
-CATALOG_ROOT = Path(catalog.__file__).parent
 FIXTURES_ROOT = Path(__file__).resolve().parents[1] / "fixtures"
 if str(FIXTURES_ROOT) not in sys.path:
     sys.path.insert(0, str(FIXTURES_ROOT))
+
+
+@pytest.fixture(autouse=True)
+def _fixture_declarations():
+    """The described images' gear declarations for the block: the step catalog and predefined
+    workflows the CV contract tests read are the gears' declarations (as the host installs them
+    from ``Offers``), not a gear package's."""
+    with install_declarations(fixture_declarations()):
+        yield
 
 
 @pytest.fixture
@@ -30,16 +37,6 @@ def declared_test_models():
 def catalog_models(declared_test_models):
     """The declared model entries by pack folder name, through the catalog reader."""
     return model_metadata()
-
-
-@pytest.fixture
-def catalog_tasks():
-    """Parse task documents by relative file name, retaining their category folders."""
-    root = CATALOG_ROOT / "tasks"
-    return {
-        str(path.relative_to(root)): TaskProfile.parse(yaml.safe_load(path.read_text()))
-        for path in sorted(root.glob("*/*.yaml"))
-    }
 
 
 @pytest.fixture

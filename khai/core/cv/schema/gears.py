@@ -1,30 +1,29 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Gear sessions: what the fine-tune loop (khai.harness) sends a Data Gear or a Model Gear session, and what
-it reads back when the session succeeded.
+"""Gear sessions: what the fine-tune loop (khai.harness) sends a gear session, and what it reads back when
+the session succeeded. One request and one result for every gear: the gear's name is a value of the
+request, and what only one gear reports travels in the result's ``details``.
 
-A session runs a whole gear for one teacher as one Job: the Data Gear's DEFT rounds (evaluate, mine, train,
-measure until the KPI is met, the rounds stop improving or the budget runs out), or the Model Gear's student
-search, distillation and quantization. The loop only starts it, polls it and reads its result; the session
-keeps its own state. A request carries every value the session decides with: method params are sent complete
-(their defaults are ``defaults.py`` ``methods:``). Datasets are the unsealed roles
-only; the sealed benchmark is read by the final benchmark Job alone.
+A session runs a whole stage for one model as one Job: the workflow its request names, on the site's model
+binding, from a starting checkpoint. The loop only starts it, polls it and reads its result; the session
+keeps its own state. Datasets are the unsealed roles only; the sealed roles travel beside them
+(``heldout``) so a step can exclude their samples, and are read by the final benchmark Job alone.
 
-Published as ``data-gear-request.v1``, ``data-gear-result.v1``, ``model-gear-request.v1`` and
-``model-gear-result.v1`` (``SCHEMAS``).
+Published as ``gear-request.v1`` and ``gear-result.v1`` (``SCHEMAS``).
 """
 
-from typing import Annotated, Literal, Optional, Union
+from typing import Annotated, Any, Literal, Optional, Union
 
-from pydantic import AfterValidator, Field
+from pydantic import AfterValidator
 
 from khai.core.cv.document import Versioned
 from khai.core.cv.kpi import Kpi
-from khai.core.cv.schema.common import Budget, Document, Identifier, Object, Positive, Text
+from khai.core.cv.schema.common import Budget, Object, Positive, Ref, Text
 from khai.core.cv.schema.methods import MethodSpec
-from khai.core.cv.schema.request import Dataset, GpuDevices, GpuType
-from khai.core.cv.schema.workflow import Deployment, SearchSpace
-from khai.core.cv.vocab import Module, Role, RunResultStatus
+from khai.core.cv.schema.packs import CheckpointSource
+from khai.core.cv.schema.request import Dataset, Decisions, GpuDevices, GpuType, InputArtifact
+from khai.core.cv.schema.workflow import Deployment
+from khai.core.cv.vocab import Role, RunResultStatus
 
 
 def unsealed(datasets: dict[Role, Dataset]) -> dict[Role, Dataset]:
@@ -35,102 +34,79 @@ def unsealed(datasets: dict[Role, Dataset]) -> dict[Role, Dataset]:
     return datasets
 
 
-# A session's datasets by role: at least one, none sealed.
-Datasets = Annotated[dict[Role, Dataset], Field(min_length=1), AfterValidator(unsealed)]
+# A session's datasets by role (none sealed); empty for a workflow that reads no data.
+Datasets = Annotated[dict[Role, Dataset], AfterValidator(unsealed)]
 
 
-class Teacher(Document):
-    """The model a session starts from: its catalog id, its pack location and the checkpoint it loads."""
+class GearRequest(Versioned):
+    """Start one gear session (``gear-request.v1``): ``workflow`` (a predefined id, a workflow config or one
+    step, as a CV request names it) of ``gear`` on the site's model ``binding``, from ``checkpoint`` (a
+    file URI, an artifact reference or a catalog source), for revision ``revision`` of plan ``plan_id``.
+    ``binding`` and ``checkpoint`` are left out for a model-free session; ``inputs`` are the request's
+    staged run inputs by slot name.
 
-    model_id: Text
-    pack: Text
-    checkpoint: Text
-
-
-class DataGearSettings(Document):
-    """The plan revision's Data Gear choices: the workflow it runs (the plan's: a predefined id or a
-    workflow config; ``deft_mining`` when left out), one method per module (``mining``, ``gap_analysis``,
-    ``measure``, ...), the pack's training epochs when it accepts them, and the pack's own configuration
-    (checked against its manifest's ``config_schema``).
+    ``settings`` are the workflow's own: its ``settings`` schema checks them and refuses a name it does not
+    declare. ``config`` overrides the binding's configuration. ``deployment`` is where the deployable model
+    runs: the session fills every workflow setting of the deployment type from it. ``heldout`` are the
+    sealed roles: never read by the session's steps, only excluded by them. ``decisions`` says who answers
+    the decision points the run parks on; ``budget`` is the whole session's.
     """
 
-    workflow: Optional[Union[Identifier, Object]] = None
-    methods: dict[Module, MethodSpec] = {}
-    epochs: Optional[Positive] = None
+    plan_id: Text
+    revision: Positive
+    gear: Text
+    workflow: Union[Text, Object]
+    workflow_version: Optional[Positive] = None
+    settings: Object
+    # ``binding`` and ``checkpoint``: the site's model binding and the checkpoint to start from;
+    # ``None`` for a model-free session (a workflow that binds no model, e.g. compile a run input).
+    binding: Optional[Text] = None
+    checkpoint: Optional[Union[Text, Ref, CheckpointSource]] = None
     config: Object = {}
-
-
-class DataGearRequest(Versioned):
-    """Start one Data Gear session (``data-gear-request.v1``): the workflow's steps on ``teacher`` with the
-    unsealed ``datasets`` (for DEFT: rounds until ``kpi`` is met, the rounds stop improving or ``budget`` runs
-    out).
-    """
-
-    teacher: Teacher
+    methods: Optional[dict[Text, MethodSpec]] = None
     datasets: Datasets
-    kpi: Kpi  # normalized (``kpi.normalize``): objectives with their direction, and the guards
-    deployment: Optional[Deployment] = None  # needed by a workflow that checks the deployment
-    data_gear: DataGearSettings
-    budget: Budget  # the whole session's
+    heldout: dict[Role, Dataset] = {}
+    # ``kpi``: normalized (``kpi.normalize``): objectives with their direction, and the guards;
+    # ``None`` for a task plan's session, which runs no optimize loop and judges nothing
+    kpi: Optional[Kpi] = None
+    deployment: Optional[Deployment] = None
+    # ``inputs``: the request's staged run inputs, by slot name (``Request.inputs``).
+    inputs: dict[Text, InputArtifact] = {}
+    # ``evidence``: the plan's earlier analysis-bundle results (each ``{stage, kind, role,
+    # artifacts}``, ``role`` ``evidence_only``): the run's decide requests carry them as
+    # evidence, by reference — never a plan input the session stages.
+    evidence: Optional[list[Object]] = None
+    budget: Budget
+    decisions: Decisions
+    # ``gpu_type``: the plan's — the session runs on a worker with a GPU of the type; ``gpu_devices``:
+    # the plan's — the worker GPUs (host indexes) its containers get (all when None).
+    gpu_type: Optional[GpuType] = None
+    gpu_devices: Optional[GpuDevices] = None
     output: Text
-    gpu_type: Optional[GpuType] = None  # the plan's: the session runs on a worker with a GPU of the type
-    gpu_devices: Optional[GpuDevices] = None  # the plan's: the worker GPUs its containers get (all when None)
 
 
-class DataGearResult(Document):
-    """A succeeded Data Gear session (``data-gear-result.v1``): the trained teacher and its final measurements
-    (the KPI metrics, and the deployment measurements such as ``latency_ms`` and ``memory_mb``). A failed or
-    cancelled session reports through the Job's status instead.
+class GearResult(Versioned):
+    """A succeeded gear session (``gear-result.v1``); a failed or cancelled one reports through the Job's
+    status instead. ``gear`` and ``workflow`` (its id) are the request's. ``metrics`` are the final
+    measurements, flat (the KPI metrics and the deployment measurements such as ``latency_ms``; none when
+    the workflow evaluates nothing). ``checkpoint``: the model the session delivers (the starting one when
+    the workflow trains none). ``model_id``: the catalog id of the model that checkpoint holds when it is
+    not the request's binding; left out when the bound model is delivered. ``verdict``: the KPI & Config
+    checker's last verdict of the run, as the checker gave it. ``artifacts``: what else the run gave, as
+    artifact references by slot name (what each of the workflow's ``final`` steps gave, and the kept
+    trial's ``hyperparameters`` of a search). ``details``: what only this gear reports, checked against
+    the ``result`` schema of the gear's ``gear.yaml`` when it declares one.
     """
 
     status: Literal[RunResultStatus.SUCCEEDED.value]
+    gear: Text
+    workflow: Text
     metrics: dict[str, float]
-    checkpoint: Text
-    rounds: list[Object] = []  # the session's history, one entry per round
+    checkpoint: Optional[Text] = None
+    model_id: Optional[Text] = None
+    report: Optional[Text] = None
+    verdict: Optional[dict[str, Any]] = None
+    artifacts: dict[Text, list[Ref]] = {}
     # the ``if_present`` roles the session left out because their location was not there
     skipped_datasets: dict[Text, Text] = {}
-    report: Optional[Text] = None
-    # what the session made besides the checkpoint, by name -> location: the last training's files
-    # (``training/<file>``: its log and state), the gap report (``gap_report``) and, for a workflow that
-    # mines without training, what it mined (``mined_selection``) and the mined pool rows (``mined_samples``)
-    artifacts: dict[Text, Text] = {}
-
-
-class ModelGearSettings(Document):
-    """The plan revision's Model Gear choices: where the student runs, how candidates are searched and the KPI
-    the student must reach.
-    """
-
-    deployment: Deployment
-    search: list[SearchSpace] = Field(min_length=1)
-    student_kpi: Kpi
-
-
-class ModelGearRequest(Versioned):
-    """Start one Model Gear session from the trained teacher (``model-gear-request.v1``)."""
-
-    teacher: Teacher
-    datasets: Datasets
-    model_gear: ModelGearSettings
-    budget: Budget
-    output: Text
-    gpu_type: Optional[GpuType] = None  # the plan's: the session runs on a worker with a GPU of the type
-    gpu_devices: Optional[GpuDevices] = None  # the plan's: the worker GPUs its containers get (all when None)
-
-
-class Student(Document):
-    """The student a Model Gear session chose, by its ``model_id``."""
-
-    model_id: Text
-
-
-class ModelGearResult(Document):
-    """A succeeded Model Gear session (``model-gear-result.v1``): the chosen student with its measurements and
-    checkpoint; no student when none was found within the budget.
-    """
-
-    status: Literal[RunResultStatus.SUCCEEDED.value]
-    metrics: dict[str, float]
-    student: Optional[Student] = None
-    checkpoint: Optional[Text] = None
-    report: Optional[Text] = None
+    details: Object = {}

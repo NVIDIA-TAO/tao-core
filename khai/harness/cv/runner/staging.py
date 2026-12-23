@@ -7,7 +7,9 @@
 * ``check_datasets``, ``check_experiment``: the checks on staged data before the first Job. The role
   snapshots index and share no sample (one ``check_disjoint`` Job); one binding fits the ``objective``
   (the request's KPI with the task's metric identity), the data format, the checkpoint, the workflow's
-  operations, settings and dataset roles.
+  model operations, settings and dataset roles.
+  What a step needs beyond that (embeddings in that space, a model operation of its method) is
+  its gear's layout to check when the graph is built.
 
 Every read of data is a Job through the dataset services (``DatasetReader``, implemented by
 ``runner.operations.DatasetOperations``); staging never opens data itself. Failures raise ``KhaiError``
@@ -20,13 +22,13 @@ from typing import Any, Protocol
 
 from khai.core.cv.schema.packs import DATASET_MANIFEST_FILE
 from khai.core.cv.schema.plan import MetricIdentity
-from khai.core.cv.vocab import ArtifactSchema, ErrorCode, Module, Operation, PoolSource, Role
+from khai.core.cv.vocab import ArtifactSchema, ErrorCode, PoolSource, Role
+from khai.core.cv.workflows.declarations import declarations
 from khai.core.errors import ErrorCategory, KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import fail
-from khai.harness.cv.registries.bindings import HostBinding
+from khai.harness.cv.registries.bindings import HostBinding, refused_operations
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
-from khai.harness.cv.runner.mining import mining_method
 
 Issue = dict[str, Any]
 
@@ -39,17 +41,28 @@ class DatasetReader(Protocol):
     def probe(self, uri: str) -> dict[str, Any]:
         """A location's profile: reachability, layout, counts, size, transfer mode."""
 
-    def profile(self, reference: Mapping[str, Any]) -> dict[str, Any]:
+    def profile(
+        self, reference: Mapping[str, Any], task_profiles: Sequence[str] = ()
+    ) -> dict[str, Any]:
         """A snapshot's counts, classes and embedding coverage."""
 
-    def snapshot(self, location: str, kind: Mapping[str, Any]) -> dict[str, Any]:
+    def snapshot(
+        self, location: str, kind: Mapping[str, Any], task_profiles: Sequence[str] = ()
+    ) -> dict[str, Any]:
         """``{dataset, profile}``: the location as a content-addressed snapshot."""
 
     def check_disjoint(
-        self, datasets: Mapping[str, Any], data_format: str | None = None
+        self,
+        datasets: Mapping[str, Any],
+        data_format: str | None = None,
+        task_profiles: Sequence[str] = (),
     ) -> dict[str, Any]:
         """The role snapshots' profiles; fails when two roles share a sample or an image."""
 
+    def check_embeddings(
+        self, datasets: tuple, space: str, task_profiles: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        """Fails unless every row of the snapshots carries a vector in ``space``."""
 
 
 @dataclass(frozen=True)
@@ -88,11 +101,14 @@ def pin_gpus(config: Mapping[str, Any], count: int) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class Staging:
-    """One role's data to stage: where it is and the format the bindings read."""
+    """One role's data to stage: where it is, the format the bindings read and the bound task
+    profile (its contract is staged with the Job when the image does not publish it).
+    """
 
     role: str
     location: str
-    data_format: str
+    data_format: str | None
+    task_profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -120,7 +136,8 @@ def stage(context: StagingContext, staging: Staging) -> dict[str, Any]:
     if not probed["reachable"]:
         raise ValueError(f"{staging.location} is not reachable on the site")
     kind = {"role": staging.role, "format": staging.data_format, "listing": probed["listing"]}
-    return context.datasets.snapshot(staging.location, kind)["dataset"]
+    task_profiles = (staging.task_profile,) if staging.task_profile else ()
+    return context.datasets.snapshot(staging.location, kind, task_profiles)["dataset"]
 
 
 def _location(role: str, entry: Any) -> tuple[str | None, list[Issue]]:
@@ -147,12 +164,16 @@ def _location(role: str, entry: Any) -> tuple[str | None, list[Issue]]:
 
 
 def stage_datasets(
-    context: StagingContext, data: Mapping[str, Any], data_format: str
+    context: StagingContext,
+    data: Mapping[str, Any],
+    data_format: str | None,
+    task_profile: str | None = None,
 ) -> tuple[dict[str, Any], list[Issue], dict[str, str]]:
     """Every role's snapshot reference, an issue per role that cannot be staged, and the ``if_present``
     roles skipped because their location was not there (``data``: a normalized request's ``data``
-    block). An ``if_present`` location that probes unreachable is left out without an issue; any other
-    staging failure of it is an issue like any role's.
+    block; ``task_profile``: the bound task, whose contract the staging Jobs carry for an image that
+    does not publish it). An ``if_present`` location that probes unreachable is left out without an
+    issue; any other staging failure of it is an issue like any role's.
     """
     datasets, issues, skipped = {}, [], {}
     for role, entry in data.items():
@@ -168,12 +189,14 @@ def stage_datasets(
             ):
                 skipped[role] = location
                 continue
-            datasets[role] = stage(context, Staging(role, location, data_format))
+            datasets[role] = stage(context, Staging(role, location, data_format, task_profile))
         except (KhaiError, ValueError, OSError) as error:
             message = f"{location} could not be staged as a {data_format} dataset: {error}"
             if not _job_failure(error):  # a failed Job's error says the cause; the data may be fine
                 message += f". Prepare it in the task's layout ({DATASET_MANIFEST_FILE} and images/)"
-            issues.append({"code": ErrorCode.DATASET, "path": ["data", role], "message": message})
+            issues.append(
+                {"code": ErrorCode.SITE_INPUT_INVALID, "path": ["data", role], "message": message}
+            )
     return datasets, issues, skipped
 
 
@@ -209,8 +232,11 @@ def objective(
         "objectives": goals,
         **({"guards": request["kpi"]["guards"]} if (request.get("kpi") or {}).get("guards") else {}),
     }
+    scorer = context.tasks.scorer_digest(task)
     return {
         "task_profile": task,
+        "task_contract": context.tasks.contract_digest(task),
+        **({"scorer": scorer} if scorer else {}),
         "simulation": any(host.simulation for host in hosts),
         "metric": {key: declared[key] for key in ("id", "direction", "unit")}
         | {"protocol": profile["protocol"]},
@@ -220,16 +246,20 @@ def objective(
 
 
 def check_datasets(
-    context: StagingContext, datasets: Mapping[str, Mapping[str, Any]]
+    context: StagingContext,
+    datasets: Mapping[str, Mapping[str, Any]],
+    task_profile: str | None = None,
 ) -> tuple[dict[str, Any], list[Issue]]:
     """(snapshot profiles by role, issues): every role snapshot indexes and no two roles share samples
     or images by content digest (``dataset`` names the role that failed to read; ``role_overlap`` the
-    leak).
+    leak; ``task_profile``: the bound task, whose contract the Job carries for an image that does not
+    publish it).
     """
     if not datasets:
         return {}, []
+    task_profiles = (task_profile,) if task_profile else ()
     try:
-        return context.datasets.check_disjoint(datasets), []
+        return context.datasets.check_disjoint(datasets, task_profiles=task_profiles), []
     except KhaiError as error:
         issue = {
             "path": list(error.detail.get("path") or ["datasets"]),
@@ -299,18 +329,25 @@ def _check_settings(workflow: Workflow, settings: Mapping[str, Any]) -> None:
 
 def check_experiment(
     context: StagingContext, experiment: Mapping[str, Any], inputs: CheckInputs
-) -> tuple[HostBinding, Workflow, dict[str, Any]]:
+) -> tuple[HostBinding | None, Workflow, dict[str, Any]]:
     """(host binding, workflow, settings) for one feasible experiment (``{binding, checkpoint,
-    workflow, settings?}``) on staged data; raises ``KhaiError``/``ValueError`` otherwise. The run's
-    methods are staged by ``stage_methods``.
+    workflow, settings?}``) on staged data; raises ``KhaiError``/``ValueError`` otherwise. The
+    returned settings are checked without applying gear-specific scientific policy. An experiment
+    without a ``binding`` (a model-free workflow) skips the binding, GPU and checkpoint checks and
+    returns ``None`` as the host.
     """
-    host = context.cv.host(experiment["binding"])
-    context.cv.check_fresh(host)
-    _check_binding(host, inputs.objective, inputs.snapshots)
-    _check_gpus(host, context.gpus, context.pinned)
-    _check_checkpoint(context, experiment["checkpoint"])
-    workflow = resolve_workflow(experiment["workflow"], context.cv.workflows)
-    if not set(workflow.operations) <= set(host.operations):
+    host = context.cv.host(experiment["binding"]) if experiment.get("binding") else None
+    if host is not None:
+        context.cv.check_fresh(host)
+        _check_binding(host, inputs.objective, inputs.snapshots)
+        _check_gpus(host, context.gpus, context.pinned)
+        _check_checkpoint(context, experiment["checkpoint"])
+    workflow = resolve_workflow(
+        experiment["workflow"], context.cv.workflows, given=experiment.get("given") or ()
+    )
+    if host is not None and refused_operations(
+        host, workflow.operations, declarations().bound_operations()
+    ):
         fail(
             ErrorCode.UNSUPPORTED_OPERATION, "Binding does not permit all operations this workflow needs"
         )
@@ -323,19 +360,3 @@ def check_experiment(
             f"Workflow {workflow.id} requires dataset roles {sorted(missing)}",
         )
     return host, workflow, settings
-
-
-def stage_methods(
-    context: StagingContext, host: HostBinding, methods: Mapping[str, Any], inputs: CheckInputs
-) -> dict[str, Any]:
-    """The run's methods (``{module: {name, params}}``) for ``host``: every mining method runs the
-    binding's model's own ``mine``, which encodes the data itself, so the model must mine.
-    """
-    staged = {module: dict(spec) for module, spec in methods.items()}
-    mining = staged.get(Module.MINING.value) or {"name": mining_method(context.cv.defaults)}
-    if Operation.MINE not in host.binding.spec.manifest["operations"]:
-        fail(
-            ErrorCode.UNSUPPORTED_OPERATION,
-            f"Binding {host.id} cannot mine with {mining['name']}: its model has no mine operation",
-        )
-    return staged

@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -27,8 +28,13 @@ from khai.core.errors import (
 )
 from khai.core.interfaces.embeddings import EmbeddingPort
 from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.knowledge.canonical import canonical
+from khai.integrations.knowledge.collections import CollectionManager
+from khai.integrations.knowledge.index import SQLiteHybridIndex
+from khai.integrations.knowledge.provider import KnowledgeProvider
 
 _Result = TypeVar("_Result")
+_LOG = logging.getLogger(__name__)
 _APPLICATION_ID = 1263026503
 _SCHEMA_VERSION = 1
 _SCHEMA = (
@@ -49,10 +55,6 @@ _SCHEMA = (
 )
 
 
-def canonical(record: object) -> str:
-    """Serialize an owned wire record or finite JSON value deterministically."""
-    value = record.to_dict() if hasattr(record, "to_dict") else record
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -116,10 +118,6 @@ class SQLiteRAGStore:
         embedding_port: EmbeddingPort,
         telemetry: TelemetryRecorder | None = None,
     ) -> None:
-        from khai.integrations.knowledge.collections import CollectionManager
-        from khai.integrations.knowledge.index import SQLiteHybridIndex
-        from khai.integrations.knowledge.provider import KnowledgeProvider
-
         self.telemetry = telemetry
         self.config = config
         self.embedding_port = embedding_port
@@ -229,6 +227,7 @@ class SQLiteRAGStore:
                 except asyncio.CancelledError:
                     continue
                 except Exception:
+                    _LOG.debug("Drained a failed task while its waiter was cancelled", exc_info=True)
                     break
             if task.done() and not task.cancelled():
                 task.exception()

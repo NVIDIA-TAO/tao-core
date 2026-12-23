@@ -4,17 +4,16 @@
 """Project container lifetime and recoverable operation execution with a controlled engine."""
 
 import asyncio
+import json
 import logging
 import os
 import queue
 import shutil
 import sqlite3
 import stat
-import tempfile
 import threading
 import time
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -181,22 +180,6 @@ class FakeRuntime:
 
     def close(self):
         self.calls.append(("close", None))
-
-
-@pytest.fixture(name="tmp_path")
-def worker_tmp_path(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
-    """Give each fake worker a private directory for its SQLite journals."""
-    if request.config.getoption("basetemp") is not None:
-        return tmp_path
-    try:
-        # A worker needs only a few small databases, even across restarts.
-        if shutil.disk_usage("/dev/shm").free < 8 * 1024**2:
-            return tmp_path
-        scratch = tempfile.TemporaryDirectory(prefix="khai-worker-", dir="/dev/shm")
-    except OSError:
-        return tmp_path
-    request.addfinalizer(scratch.cleanup)
-    return Path(scratch.name)
 
 
 @pytest.fixture
@@ -2961,6 +2944,66 @@ def test_a_job_transfers_before_and_after_its_container_operation(tmp_path, proj
     assert not [line for line in caplog.messages if "-> starting" in line]
 
 
+def test_a_result_reports_every_phase_timing_and_the_request_and_result_sizes(tmp_path, project):
+    runtime = FakeRuntime()
+    transfers = PhasedTransfers(runtime)
+    spec = staged_job(project)
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime, transfers=transfers)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            _, final = await run_staged(executor, runtime, spec)
+            return await executor.result(final.handle)
+        finally:
+            await executor.shutdown()
+
+    result = asyncio.run(scenario())
+    timing = result.timing
+    assert timing is not None
+    phases = (
+        timing.queued_ms,
+        timing.staged_ms,
+        timing.started_ms,
+        timing.ran_ms,
+        timing.published_ms,
+    )
+    assert all(type(value) is int and value >= 0 for value in phases)
+    def canonical(record) -> bytes:
+        return json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":")).encode()
+
+    assert timing.request_bytes == len(canonical(spec))
+    assert timing.result_bytes == len(canonical(result))
+
+
+def test_a_journaled_job_without_phase_marks_reports_no_timing(tmp_path, project):
+    runtime = FakeRuntime()
+    spec = job(project)
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            handle = await executor.submit(spec)
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            runtime.finish("exec-1")
+            await terminal(executor, handle)
+            entry = await asyncio.to_thread(executor.journal.load, handle)
+            assert entry.marks["admitted"] <= entry.marks["ran_end"]
+            # A record journaled before phase marks existed reports no timing.
+            return executor._job_timing(replace(entry, marks=None)), await executor.result(handle)
+        finally:
+            await executor.shutdown()
+
+    bare, result = asyncio.run(scenario())
+    assert bare is None
+    assert result.timing is not None
+    assert result.timing.staged_ms is None  # the Job ran no transfers
+    assert result.timing.published_ms is None
+
+
 def test_a_failed_container_operation_skips_post_transfers(tmp_path, project):
     runtime = FakeRuntime()
     transfers = PhasedTransfers(runtime)
@@ -3196,7 +3239,7 @@ def test_readiness_check_reports_each_failed_check_and_the_free_space_and_change
         return SimpleNamespace(total=10**12, used=9 * 10**11, free=150 * 10**9)
 
     monkeypatch.setattr(shutil, "disk_usage", disk_usage)
-    ((errors, free_bytes),) = _checked(executor, _gpu_project(project))
+    ((errors, free_bytes, gpus, gpu_probe_error),) = _checked(executor, _gpu_project(project))
     assert errors == {
         "image": "registry_login_required: nvcr.io refuses the login",
         "gpu": "nvidia_toolkit_missing: Install the toolkit",
@@ -3224,7 +3267,7 @@ def test_readiness_check_passes_with_no_reasons_and_checks_again_each_time(tmp_p
 def test_a_readiness_reason_is_bounded(tmp_path, project):
     runtime = FakeRuntime()
     runtime.readiness_failures = {"check_pull_access": ProviderError("registry_unreachable", "x" * 5000)}
-    ((errors, _),) = _checked(worker(tmp_path, project, runtime), project)
+    ((errors, *_),) = _checked(worker(tmp_path, project, runtime), project)
     assert len(errors["image"]) == MAX_READINESS_ERROR_CHARS
     assert errors["image"].startswith("registry_unreachable: xxx")
 

@@ -20,6 +20,7 @@ binds its model from the khai.core catalog.
 
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -30,25 +31,41 @@ from khai.core.cv.vocab import (
     FINAL_BENCHMARK_STEP,
     ErrorCode,
     FinalCheckpoint,
-    Operation,
     Role,
     operation_component,
 )
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.errors import fail
-from khai.harness.cv.registries.models import BindingRequest, ModelBinding
+from khai.harness.cv.registries.models import EVALUATE_OPERATION, BindingRequest, ModelBinding
 from khai.harness.cv.runner.cache import is_reference
 from khai.harness.cv.runner.compose import register_model
 from khai.harness.cv.runner.engine import RunLimits
-from khai.harness.cv.runner.gears import (
-    BoundRunner,
-    Evaluation,
-    RunInputs,
-    evaluation_request,
-)
+from khai.harness.cv.runner.steps import BoundRunner, RunInputs
 from khai.harness.cv.runner.workflows import WorkflowSources, build, for_spec
 
 NO_GAIN_PATIENCE = "no_gain_patience"  # the run's decisions field
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """What one sealed evaluation scores: a checkpoint on a dataset, with the plan's task scoring
+    options (identical for every candidate).
+    """
+
+    checkpoint: Any
+    dataset: Any
+    scoring: Any = None
+
+
+def evaluation_request(evaluation: Evaluation, role: str) -> dict[str, Any]:
+    """The request of one evaluate step on the dataset of ``role``."""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "checkpoint": evaluation.checkpoint,
+        "dataset": evaluation.dataset,
+        "dataset_role": role,
+        **({"scoring": evaluation.scoring} if evaluation.scoring is not None else {}),
+    }
 
 
 def localize(value: Any, objects: str | Path) -> Any:
@@ -90,13 +107,19 @@ def run_graph(
         fail(ErrorCode.INVALID_RUN_SPEC, str(error))
     inputs = RunInputs(
         spec["workflow"],
-        spec["checkpoint"],
-        spec["datasets"],
+        spec.get("checkpoint"),
+        spec.get("datasets") or {},
         Decisions.parse(spec.get("decisions") or {}).answerer,
         spec.get("kpi"),
-        (spec.get("scoring") or {}).get(bound.binding.profile),
+        (spec.get("scoring") or {}).get(
+            bound.binding.profile if bound.binding is not None else None
+        ),
         deepcopy(spec.get("settings", {})),
         no_gain_patience(spec.get("decisions") or {}),
+        spec.get("methods"),
+        spec.get("config"),
+        spec.get("inputs") or {},
+        spec.get("evidence") or (),
     )
     return build(
         bound, inputs, for_spec(spec, bound.runner.defaults, sources.workflows, sources.configs)
@@ -109,7 +132,7 @@ def benchmark_graph(bound: BoundRunner, evaluations: Mapping[str, Evaluation]) -
     winner's step is ``final_benchmark``, another's ``final_benchmark_<label>``). Not a workflow: whoever
     owns the plan runs it once per plan.
     """
-    component = operation_component(Operation.EVALUATE, bound.binding.model)
+    component = operation_component(EVALUATE_OPERATION, bound.binding.model)
     steps = [
         {
             "id": FINAL_BENCHMARK_STEP
@@ -151,7 +174,8 @@ def run_revision(
     """Create the one run of the revision's ``spec``, or find it when it exists (keyed by plan and
     revision), and advance it in the foreground. Returns the run record. The spec's
     ``budget.wall_clock_s`` (the teacher's wall time) bounds the run's loop: after it, no new round
-    starts. ``sources``: where a custom workflow's config comes from (``run_graph``).
+    starts. ``sources``: where the spec's workflow comes from (``run_graph``); a custom workflow's
+    config, which the spec pins by ``workflow_ref``.
     """
     if spec.get("plan_id") is None or spec.get("revision") is None:
         fail(
@@ -170,9 +194,10 @@ def revision_run_id(
 
 
 __all__ = [
-    "WorkflowSources",
+    "Evaluation",
     "benchmark_graph",
     "bind_model",
+    "evaluation_request",
     "localize",
     "revision_run_id",
     "run_graph",

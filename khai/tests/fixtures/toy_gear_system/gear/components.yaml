@@ -1,0 +1,56 @@
+# The components of the toy system gear: the operation whose Job measures a checkpoint, and the
+# decision that gives the stage result of an ended run. The operation's name is the gear's own:
+# tao-khai lists no toy_measure, the gear's image offers it (describe.json: operations).
+toy.measure:
+  operation: toy_measure
+  uses: {methods: [], values: []}
+  summary: Measure a checkpoint on a dataset role.
+  request:
+    type: object
+    additionalProperties: false
+    required: [schema_version, pool, checkpoint]
+    properties:
+      schema_version: {type: integer, const: 1}
+      pool:
+        type: object
+        required: [uri, sha256, schema]
+      checkpoint:
+        type: object
+        required: [uri, sha256, schema]
+  result:
+    type: object
+    additionalProperties: false
+    required: [schema_version, latency_ms]
+    properties:
+      schema_version: {type: integer, const: 1}
+      latency_ms: {type: number, minimum: 0}
+toy.fitted:
+  operation: null
+  uses: {methods: [], values: []}
+  summary: Give the toy system stage result of an ended run.
+  request:
+    type: object
+    required: [schema_version, run, results]
+  result:
+    type: object
+    oneOf:
+      - type: object
+        additionalProperties: false
+        required: [schema_version, result]
+        properties:
+          schema_version: {const: 1}
+          result:
+            type: object
+            additionalProperties: false
+            properties:
+              metrics: {type: object}
+              checkpoint: {}
+              model_id: {type: string}
+              report: {type: string}
+              details: {type: object}
+      - type: object
+        additionalProperties: false
+        required: [schema_version, no_result]
+        properties:
+          schema_version: {const: 1}
+          no_result: {type: string, minLength: 1}

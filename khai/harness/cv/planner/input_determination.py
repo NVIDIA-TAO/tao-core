@@ -38,12 +38,20 @@ class RequestInputDetermination:
             fail(
                 ErrorCode.INVALID_ARGUMENTS,
                 "The request cannot be planned",
-                details={"issues": plain(checked["issues"])},
+                details={
+                    "issues": [
+                        {
+                            **issue,
+                            "code": getattr(issue.get("code"), "value", issue.get("code")),
+                        }
+                        for issue in checked["issues"]
+                    ],
+                    "issues_text": plain(checked["issues"]),
+                },
             )
         request = checked["request"]
-        return Completion(
-            request, [f"{path} = {value} (default)" for path, value in _filled(partial, request)]
-        )
+        applied = [f"{path} = {value} (default)" for path, value in _filled(partial, request)]
+        return Completion(request, applied + checked.get("notes", []))
 
 
 def _filled(given: Any, completed: Any, path: str = "") -> list[tuple[str, Any]]:
@@ -66,7 +74,8 @@ def _filled(given: Any, completed: Any, path: str = "") -> list[tuple[str, Any]]
         return []
     given = given or {}
     filled = []
-    for key, value in completed.items():
+    # Store round-trips sort JSON keys; the approved default report must keep the same order.
+    for key, value in sorted(completed.items()):
         where = f"{path}.{key}" if path else str(key)
         if key not in given:
             if value != {}:

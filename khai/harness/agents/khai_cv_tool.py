@@ -29,9 +29,21 @@ from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKi
 from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.definitions import ExecutionLimits, ToolRef
+from khai.harness.agents.guide_tool import GUIDE_TOOL, guide_binding
+from khai.harness.agents.guides import AgentGuides
 from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
+from khai.harness.agents.views import apply_view
 from khai.harness.cv.approval import CREATED_NOTICE, PROPOSAL_NOTICES, created_notice, proposal_notices
-from khai.harness.cv.loop.actions import ACTIONS, ORIGIN, USER_PROMPTS, Action, Kind, Param, run_action
+from khai.harness.cv.loop.actions import (
+    ACTIONS,
+    ORIGIN,
+    USER_MESSAGES,
+    USER_PROMPTS,
+    Action,
+    Kind,
+    Param,
+    run_action,
+)
 from khai.harness.cv.loop.plan_index import MAX_ROWS, columns_help
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 
@@ -70,20 +82,33 @@ are JSON objects.
 @dataclass(frozen=True)
 class KhaiCvRole:
     """What one agent may do with khai.cv: its actions, the agent instructions that teach it (if
-    any, ``agents/instructions``), extra rules."""
+    any, ``agents/instructions``), extra rules and its guides folder
+    (``instructions/playbooks/<guides>``, ``agents/guides.py``: the ``guide`` tool and a refusal's
+    attached guide, when it has one)."""
 
     actions: frozenset[str]
     instructions: str | None = None
     rules: str = ""
+    guides: str | None = None
 
 
 # The actions that create a plan; their output names it.
 PLAN_CREATING_ACTIONS = frozenset({"plan-create", "plan-approve", "replan"})
 PLAN_COMMAND_ACTION = "plan-command"
 APPROVE_ACTION = "plan-approve"
-RESUME_ACTION = "plan-resume"
 PROPOSE_ACTION = "plan-propose"
-EXECUTABLE_PLAN_ACTIONS = PLAN_CREATING_ACTIONS | {RESUME_ACTION, PROPOSE_ACTION}
+RESUME_ACTION = "plan-resume"
+RETRY_ACTION = "plan-retry"
+FOLLOW_UP_PROPOSE_ACTION = "follow-up-propose"
+FOLLOW_UP_APPROVE_ACTION = "follow-up-approve"
+CLOSE_ACTION = "close"
+# The actions that run a plan: refused ``deft_not_configured`` without a DEFT profile.
+EXECUTABLE_PLAN_ACTIONS = (
+    PLAN_CREATING_ACTIONS
+    | {RESUME_ACTION, RETRY_ACTION, PROPOSE_ACTION, FOLLOW_UP_PROPOSE_ACTION, FOLLOW_UP_APPROVE_ACTION}
+    # a study's stop needs no execution provider: it only revokes the study's decisions
+    | {"study-propose", "study-approve"}
+)
 PROPOSAL_ACTION = "plan-proposal"
 CATALOG_ACTION = "catalog"
 READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
@@ -94,7 +119,29 @@ DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-
 HISTORY_ACTIONS = frozenset({"plan-search"})
 # The actions that change nothing, bound as read-only tools: a failed call is never an unknown
 # outcome to reconcile.
-READ_ONLY_ACTIONS = READ_ACTIONS | DIAGNOSIS_ACTIONS | HISTORY_ACTIONS | {PROPOSAL_ACTION, CATALOG_ACTION}
+# Agent-written code (``schema.code``): reading, diffing and proposing bundles, editing them into
+# children (a parent's approval is never inherited); approving, running and promoting them are
+# Intake's, after the user saw the preview (the service enforces each bundle's level).
+CODE_READ_ACTION, CODE_PROPOSE_ACTION = "code-read", "code-propose"
+CODE_DIFF_ACTION, CODE_EDIT_ACTION = "code-diff", "code-edit"
+CODE_COMPARE_ACTION, CODE_SESSION_ACTION = "code-compare", "code-session"
+CODE_USER_ACTIONS = frozenset({"code-approve", "code-run", "code-next", "code-promote"})
+# The bounded experiment studies of an idle task plan: proposing is the CV agent's and Intake's,
+# approving the exact scope and stopping it are Intake's (the user confirmed the shown scope);
+# its status is read-only like a run's evidence.
+STUDY_STATUS_ACTION = "study-status"
+STUDY_PROPOSE_ACTION, STUDY_APPROVE_ACTION, STUDY_STOP_ACTION = (
+    "study-propose", "study-approve", "study-stop",
+)
+READ_ONLY_ACTIONS = (
+    READ_ACTIONS
+    | DIAGNOSIS_ACTIONS
+    | HISTORY_ACTIONS
+    | {
+        PROPOSAL_ACTION, CATALOG_ACTION, CODE_READ_ACTION, CODE_DIFF_ACTION,
+        CODE_COMPARE_ACTION, CODE_SESSION_ACTION, STUDY_STATUS_ACTION,
+    }
+)
 APPROVAL_PENDING = "approval_pending"
 # The CV agent's name (``cv_agent.CV_AGENT``): only its run in a turn proposed the plan of that turn.
 CV_AGENT_NAME = "khai-cv-agent"
@@ -141,18 +188,35 @@ HISTORY_RULES = (
 )
 
 # The CV agent proposes plans; it never creates one (only the user's approval does).
+CODE_RULES = (
+    "- When a task needs code no step offers (an unsupported dataset format, a statistic or a"
+    " hypothesis test over a run's evidence, a chart, a model part to replace, a code bug), write a"
+    " code bundle and `code_propose` it: an `analysis` or `chart` bundle may run on its own within the"
+    " plan's budget; a `converter`, `override` or `fix` changes what a plan uses and runs only after"
+    " the user approved its preview. A bundle has no network and no credentials, reads its inputs"
+    " only and writes only its outputs.\n"
+)
 CV_AGENT_ROLE = KhaiCvRole(
-    actions=READ_ACTIONS | {"catalog", "model", "task-draft", PROPOSE_ACTION},
+    actions=READ_ACTIONS
+    | {
+        "catalog", "model", "task-draft", PROPOSE_ACTION, CODE_READ_ACTION, CODE_PROPOSE_ACTION,
+        CODE_DIFF_ACTION, CODE_EDIT_ACTION, CODE_COMPARE_ACTION, CODE_SESSION_ACTION,
+        STUDY_PROPOSE_ACTION, STUDY_STATUS_ACTION,
+    },
     instructions=CV_AGENT,
-    rules="- Give `plan_propose` the same `task` that `task_draft` accepted, with its `digest`.\n",
+    rules="- Give `plan_propose` the same `task` that `task_draft` accepted, with its `digest`.\n"
+    + CODE_RULES,
 )
 PLAN_SUPERVISOR_ROLE = KhaiCvRole(
     actions=READ_ACTIONS
     | DIAGNOSIS_ACTIONS
-    | {"catalog", "model", "task-draft", "revision-validate", "propose", "model-gear", "finish"}
-    | {"replan", "stop"},
+    | {"catalog", "model", "revision-validate", "propose", "next-stage", "finish"}
+    | {
+        "replan", "stop", CODE_READ_ACTION, CODE_PROPOSE_ACTION, CODE_DIFF_ACTION,
+        CODE_EDIT_ACTION, CODE_COMPARE_ACTION, CODE_SESSION_ACTION, STUDY_STATUS_ACTION,
+    },
     instructions=PLAN_SUPERVISOR,
-    rules=DIAGNOSIS_RULES,
+    rules=DIAGNOSIS_RULES + CODE_RULES,
 )
 # The Feedback agent explains a failure or a plan's history from its evidence, for Intake: it reads
 # the conversation's plans, proposal and refused calls, and changes nothing.
@@ -162,13 +226,22 @@ FEEDBACK_ROLE = KhaiCvRole(
     rules=DIAGNOSIS_RULES + HISTORY_RULES,
 )
 # Intake: creates the proposed plan the user approved, resumes a plan that failed its worker's
-# preflight check once the user fixed the worker, reads a plan's state, posts the user's commands
-# about a plan and lists the site's models for the user's questions about them; never changes a plan.
+# preflight check once the user fixed the worker, previews and runs a follow-up for an idle task
+# plan or closes one, reads a plan's state, posts the user's commands about a plan and lists the
+# site's models for the user's questions about them; it never changes an optimize plan itself.
 # It hands the explanation of a failure or of a plan's history to the Feedback agent.
 INTAKE_ROLE = KhaiCvRole(
     actions=READ_ACTIONS
-    | {CATALOG_ACTION, PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION, RESUME_ACTION},
+    | {CATALOG_ACTION, PLAN_COMMAND_ACTION, PROPOSAL_ACTION, APPROVE_ACTION, RESUME_ACTION, RETRY_ACTION}
+    | {FOLLOW_UP_PROPOSE_ACTION, FOLLOW_UP_APPROVE_ACTION, CLOSE_ACTION, CODE_READ_ACTION}
+    | {CODE_DIFF_ACTION, CODE_COMPARE_ACTION, CODE_SESSION_ACTION}
+    | {STUDY_PROPOSE_ACTION, STUDY_APPROVE_ACTION, STUDY_STATUS_ACTION, STUDY_STOP_ACTION}
+    | CODE_USER_ACTIONS,
     rules=(
+        "- A code bundle (`code_read`) whose level is `user` runs or reaches a plan only after the"
+        " user saw its preview (its files, what it reads and gives, why) and said yes: only then call"
+        " `code_approve`. `code_run` runs a bundle on an idle task plan; `code_promote` records the"
+        " merge request that brings an approved bundle into its gear.\n"
         "- `plan_proposal` shows the plan proposal waiting for the user's approval. Only when the"
         " user approved it, call `plan_approve` with a new `idempotency_key`: it creates exactly"
         " that plan. It is refused in the turn the proposal was made (`approval_pending`): the"
@@ -177,24 +250,43 @@ INTAKE_ROLE = KhaiCvRole(
         " `active.progress` says where its run is: the DEFT `round`, the `running` step, the"
         " `next` one, `steps_done` of `steps_total`, when the teacher's loop time ends and each"
         " finished evaluation's `metrics`), `plan` for its revisions, `runs` for the plan"
-        " supervisor's reports. Each of its `attempts` has the `methods` its Data Gear runs with"
+        " supervisor's reports. Each of its `attempts` has the `methods` its first stage runs with"
         " (`gap_analysis`, `mining`: each one's `name` and, for one that asks a VLM, its `vlm`: the"
-        " configured `model`, `base_url` and `source`). Use these fields for Astra configuration.\n"
-        "- When the user changes a training goal or asks to stop a plan, post the request to the"
-        " plan supervisor with `plan_command`: the `plan_id`, `kind` (`change` or `stop`),"
-        " the `text` in your words and a new `idempotency_key`.\n"
-        "- A plan whose status is `failed` (its worker did not pass the preflight check) resumes,"
-        " unchanged: only when the user says the worker is fixed and asks to run it again, call"
+        " configured `model`, `base_url` and `source`). Use these fields for Astra configuration"
+        " (empty: its first stage has not started).\n"
+        "- You never change an optimize plan yourself. When the user wants to change or stop"
+        " one, post it for the plan supervisor with `plan_command`: the `plan_id`, `kind`"
+        " (`change` or `stop`), the `text` in your words and a new `idempotency_key`. A task plan"
+        " (its status is `idle` when its stage ends) has no supervisor: a follow-up the user"
+        " asks for goes through `follow_up_propose` (the `plan_id`, the `change` — `workflow`,"
+        " any `inputs` ({from_stage, slot} names the artifact a stage gave), `settings`,"
+        " `budget` — and the `reason`), which returns the preview to show the user; only when"
+        " the user approves it, call `follow_up_approve`. `close` ends an idle task plan.\n"
+        "- A plan whose status is `failed` (its worker did not pass the preflight check, the"
+        " gateway could not read one of its input files or its data could not be staged) resumes,"
+        " unchanged: only when the user says the problem is fixed and asks to run it again, call"
         " `plan_resume` with the `plan_id` and a new `idempotency_key`. The same plan continues"
         " where it stopped, its worker checked again first. A failed plan with a `resume_at` (its"
         " gap analysis' VLM endpoint rate-limited it, or its worker stopped its Jobs when the worker's"
         " accounting database was unavailable) resumes by itself then; call `plan_resume`"
         " only when the user asks to run it now, and post a `stop` plan command when they want it"
         " stopped instead.\n"
+        "- A plan that ended `failed` or `exhausted` retries from where it stopped: only when the"
+        " user asks to retry, call `plan_retry` with the `plan_id` and a new `idempotency_key` —"
+        " an `exhausted` plan needs the user's raised budget in `retry`"
+        " (`{budget: {gpu_hours: <new plan total>}}`); without one it is refused"
+        " `budget_exhausted`, so name the current budget and ask for the raised total first. The"
+        " failed stage's succeeded steps keep their results; its failed and not-run steps run"
+        " again. When you review a failure and `plan` shows `failed`, offer retry (say the worker"
+        " is checked again); when it shows `exhausted`, offer retry with a raised GPU budget and"
+        " say how much the plan had. Other endings (`stopped`, `candidate_found`, `completed`)"
+        " refuse `loop_finished`; one that has not ended refuses `plan_not_ended` — say so.\n"
         "- `catalog` lists every CV teacher available for training (`models`: each one's `id`, `name`,"
-        " `model`, `task_profiles` and `metrics`). When the user asks which teachers there are, how many, or"
+        " `model`, `task_profiles` and `metrics`). When the user asks which teachers there are, how"
+        " many, or"
         " whether one is supported, call it and answer from its result only.\n"
     ),
+    guides="intake",
 )
 
 
@@ -210,8 +302,11 @@ class KhaiCvToolSettings:
     supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
     ``model_store`` are the composition root's injected providers. The gateway supplies its DEFT
     profile in ``vlm_endpoint`` and only that profile's key reference and base URL in ``credentials``.
-    Standalone callers may use the older ``llm_endpoint``. ``vlm_check`` is an optional probe, and
-    ``log_dir`` (absolute) is the gateway's log folder, which
+    Standalone callers may use the older ``llm_endpoint``. ``plans_enabled`` is False without a DEFT
+    profile: the plan-executing tools then refuse ``deft_not_configured``.
+    ``vlm_check`` is the composition root's check of a VLM model a request chooses at one of those
+    endpoints (``model, base_url`` -> None, raising the failure), which a draft runs
+    (``PlanCompiler``); None: no check. ``log_dir`` (absolute) is the gateway's log folder, which
     ``diagnose`` and ``search_logs`` read; None: no log.
     """
 
@@ -278,12 +373,21 @@ def tool_name(action: str) -> str:
     return action.replace("-", "_")
 
 
+def role_guides(role: KhaiCvRole) -> AgentGuides | None:
+    """The role's loaded guides (``agents/guides.py``): the packaged playbooks of
+    ``instructions/playbooks/<role.guides>``; None when the role has none."""
+    if role.guides is None:
+        return None
+    return AgentGuides.load("khai.harness.agents.instructions", role.guides)
+
+
 def khai_cv_bindings(settings: KhaiCvToolSettings) -> tuple[BoundTool, ...]:
-    """One registry binding per action an agent role may use: read actions are read-only."""
+    """One registry binding per action an agent role may use, and the ``guide`` tool of each role
+    that has guides: read actions are read-only."""
     agent_actions = (
         CV_AGENT_ROLE.actions | PLAN_SUPERVISOR_ROLE.actions | FEEDBACK_ROLE.actions | INTAKE_ROLE.actions
     )
-    return tuple(
+    action_bindings = tuple(
         BoundTool(
             definition=_definition(action),
             handler=KhaiCvActionHandler(settings, action),
@@ -292,19 +396,33 @@ def khai_cv_bindings(settings: KhaiCvToolSettings) -> tuple[BoundTool, ...]:
         )
         for action in sorted(agent_actions)
     )
+    guide_bindings = tuple(
+        guide_binding(guides)
+        for role in (INTAKE_ROLE, CV_AGENT_ROLE, PLAN_SUPERVISOR_ROLE, FEEDBACK_ROLE)
+        if (guides := role_guides(role)) is not None
+    )
+    return action_bindings + guide_bindings
 
 
 def khai_cv_tool_refs(role: KhaiCvRole) -> tuple[ToolRef, ...]:
-    """The role's allowlist: its actions' tools, sorted by name."""
-    return tuple(ToolRef(name=tool_name(action), version=TOOL_VERSION) for action in sorted(role.actions))
+    """The role's allowlist: its actions' tools and its ``guide`` tool (if it has guides), sorted
+    by name."""
+    refs = [ToolRef(name=tool_name(action), version=TOOL_VERSION) for action in sorted(role.actions)]
+    if role.guides is not None:
+        refs.append(GUIDE_TOOL)
+        refs.sort(key=lambda ref: ref.name)
+    return tuple(refs)
 
 
 def khai_cv_instructions(role: KhaiCvRole) -> str:
-    """The tool rules, the role's rules and the role's agent instructions, if it has them."""
+    """The tool rules, the role's rules, the role's agent instructions (if it has them) and the
+    table of its guide topics (if it has guides)."""
     rules = TOOL_RULES + role.rules
-    if role.instructions is None:
-        return rules
-    return f"{rules}\n{agent_instructions(role.instructions)}"
+    instructions = rules if role.instructions is None else f"{rules}\n{agent_instructions(role.instructions)}"
+    guides = role_guides(role)
+    if guides is not None:
+        instructions = f"{instructions}\n\n{guides.table()}"
+    return instructions
 
 
 class KhaiCvActionHandler:
@@ -315,12 +433,11 @@ class KhaiCvActionHandler:
     conversation sees only its own plans and idempotency keys). An action's refusal is returned as
     a definite failure carrying the error, so the model can correct itself. A plan the action
     creates is recorded as ``context.created_plan_id``, and an action that keeps the user's prompts
-    (``USER_PROMPTS``: ``plan-create``, ``plan-approve``) gets ``context.user_prompts``; one that keeps
-    what it came from (``ORIGIN``: ``plan-propose``, ``plan-command``) gets ``_origin``: the turn's user
-    request and the CV agent's intent. A posted plan command or a resumed plan sets
-    ``context.posted_command`` (both wake the plan scheduler).
-    ``plan-approve`` is refused (``approval_pending``) in a turn that ran the CV agent: the proposal
-    it made has not been shown to the user yet.
+    (``USER_PROMPTS``: ``plan-create``, ``plan-approve``) gets ``context.user_prompts``; a posted
+    plan command or a resumed plan sets
+    ``context.posted_command`` (both wake the plan scheduler). ``plan-approve`` is refused
+    (``approval_pending``) in a turn that ran the CV agent: the proposal it made has not been shown
+    to the user yet.
     """
 
     def __init__(self, settings: KhaiCvToolSettings, action: str) -> None:
@@ -330,41 +447,46 @@ class KhaiCvActionHandler:
     async def __call__(
         self, arguments: Mapping[str, Any], context: ToolContext
     ) -> Mapping[str, Any] | ToolFailure:
+        if self._action == APPROVE_ACTION and any(
+            run.agent.name == CV_AGENT_NAME for run in context.agent_runs
+        ):
+            return _refused(
+                {"code": APPROVAL_PENDING},
+                "The plan was proposed in this turn: show it to the user and wait for their approval",
+                context,
+            )
         settings = self._settings
         if settings.current_settings and self._action in (
             PLAN_CREATING_ACTIONS | {"task-draft", PROPOSE_ACTION, PROPOSAL_ACTION}
         ):
             settings = settings.current_settings()
         if not settings.plans_enabled and self._action in EXECUTABLE_PLAN_ACTIONS:
-            return ToolFailure(
-                kind=ToolFailureKind.TOOL_ERROR,
-                message="Use /model (deft vlm) to set KHAI_DEFT_MODEL and KHAI_DEFT_BASE_URL.",
-                details={"error": {"code": "deft_not_configured"}},
+            return _refused(
+                {"code": "deft_not_configured"},
+                "Use /model (deft vlm) to set KHAI_DEFT_MODEL and KHAI_DEFT_BASE_URL.",
+                context,
             )
-        if self._action == APPROVE_ACTION and any(
-            run.agent.name == CV_AGENT_NAME for run in context.agent_runs
-        ):
-            return ToolFailure(
-                kind=ToolFailureKind.TOOL_ERROR,
-                message=(
-                    "The plan was proposed in this turn: show it to the user and wait for their approval"
-                ),
-                details={"error": {"code": APPROVAL_PENDING}},
-            )
-        if USER_PROMPTS in ACTIONS[self._action].params:
+        spec = ACTIONS[self._action]
+        call = dict(arguments)
+        # an agent-only parameter chooses an ``agent_view`` detail; it never reaches the action
+        agent_params = {param.name for param in spec.params if param.agent_only}
+        if agent_params:
+            arguments = {key: value for key, value in arguments.items() if key not in agent_params}
+        origin = _request_origin(context)
+        if origin is not None and ORIGIN in spec.params:
+            arguments = {**arguments, "origin": origin}
+        if context.user_texts and USER_MESSAGES in spec.params:
+            arguments = {**arguments, "user_messages": list(context.user_texts)}
+        if USER_PROMPTS in spec.params:
             arguments = {**arguments, USER_PROMPTS.name: list(context.user_prompts)}
-        if ORIGIN in ACTIONS[self._action].params:
-            arguments = {**arguments, ORIGIN.name: _origin(context)}
         try:
             output = await run_action_async(settings, context.owner, self._action, arguments)
         except KhaiError as error:
             info = error.info
-            return ToolFailure(
-                kind=ToolFailureKind.TOOL_ERROR, message=info.message, details={"error": info.to_dict()}
-            )
+            return _refused(info.to_dict(), info.message, context)
         if self._action in PLAN_CREATING_ACTIONS:
             context.created_plan_id = output["plan_id"]
-        if self._action in (PLAN_COMMAND_ACTION, RESUME_ACTION):
+        if self._action in (PLAN_COMMAND_ACTION, RESUME_ACTION, RETRY_ACTION):
             context.posted_command = True
         if self._action == PROPOSE_ACTION:
             _show_proposal(context, output)
@@ -374,21 +496,46 @@ class KhaiCvActionHandler:
         elif self._action == APPROVE_ACTION:
             _show_proposal(context, None)
             context.reply_notices[CREATED_NOTICE] = created_notice(output)
+        if spec.agent_view is not None:
+            output = apply_view(spec.agent_view, output, call)
+        if self._action == PROPOSE_ACTION:
+            # The run hands the proposal's agent view back next to the report: the ``cv_agent``
+            # tool's caller reads it without a second tool result (``AgentRun.attachments``).
+            context.attachments["proposal"] = output
         return {"result": output}
 
 
-def _origin(context: ToolContext) -> dict[str, Any]:
-    """What an action of this turn comes from (``ORIGIN``): the user's request of the turn (``request``:
-    the last of ``context.user_prompts``, ``{message_id, text}``) and, in a sub-agent's run, the intent
-    it was handed (``intent``: the request Intake wrote for the CV agent); each only when known."""
+def _refused(error: Mapping[str, Any], message: str, context: ToolContext) -> ToolFailure:
+    """A definite refusal carrying the error. When the calling agent has guides
+    (``context.guides``, ``agents/guides.py``) and a guide claims the error's code, the guide's
+    text rides the refusal as ``error.details.guide`` — once per topic per invocation
+    (``context.shown``)."""
+    error = dict(error)
+    guide = context.guides.for_code(error.get("code")) if context.guides is not None else None
+    if guide is not None and guide.topic not in context.shown:
+        context.shown.add(guide.topic)
+        error["details"] = {**dict(error.get("details") or {}), "guide": guide.text}
+    return ToolFailure(
+        kind=ToolFailureKind.TOOL_ERROR, message=message, details={"error": error}
+    )
+
+
+def _request_origin(context: ToolContext) -> Mapping[str, Any] | None:
+    """What an action of this turn comes from (``ORIGIN``): the user's request of the turn
+    (``request``: the last of ``context.user_prompts``, else ``context.request_message``,
+    ``{message_id, text}``) and, in a sub-agent's run, the intent it was handed (``intent``: the
+    request Intake wrote for the CV agent); each only when known. None outside a chat turn (the
+    plan threads' calls)."""
     origin: dict[str, Any] = {}
-    if context.user_prompts:
-        prompt = context.user_prompts[-1]
-        origin["request"] = {"message_id": str(prompt["message_id"]), "text": str(prompt["text"])}
+    message = (
+        context.user_prompts[-1] if context.user_prompts else context.request_message
+    )
+    if isinstance(message, Mapping) and message.get("message_id"):
+        origin["request"] = {"message_id": str(message["message_id"]), "text": str(message.get("text", ""))}
     intent = (context.handoff or {}).get("intent")
     if isinstance(intent, str):
         origin["intent"] = intent
-    return origin
+    return origin or None
 
 
 def _show_proposal(context: ToolContext, proposal: Mapping[str, Any] | None) -> None:

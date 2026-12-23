@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cooperative run control; no arbitrary PID adoption or implicit retries."""
 
+import logging
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -11,6 +12,8 @@ from typing import Any
 from khai.core.cv.runs import ControlRequest
 from khai.core.cv.vocab import StopCause
 from khai.harness.cv.errors import RunCancelled
+
+_LOG = logging.getLogger(__name__)
 
 
 class RunControl:
@@ -54,6 +57,7 @@ class RunControl:
                     self.runs.heartbeat(self.run_id)
                 except Exception:
                     # Heartbeats are advisory; the next mandatory state write fails visibly.
+                    _LOG.debug("Run heartbeat write failed; the heartbeat stops", exc_info=True)
                     return
 
         self.runs.heartbeat(self.run_id)

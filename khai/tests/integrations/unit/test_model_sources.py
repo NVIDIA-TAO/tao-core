@@ -121,12 +121,19 @@ def test_a_download_refused_at_its_redirect_target_names_that_host(tmp_path):
         if request.url.host == "cdn.example.hf.co":
             raise httpx.ConnectError("refused by the sandbox", request=request)
         if request.url.path.endswith(f"/resolve/{COMMIT}/config.json"):
-            return httpx.Response(302, headers={"location": "https://cdn.example.hf.co/blob?Signature=s3cret"})
+            return httpx.Response(
+                302,
+                headers={"location": "https://cdn.example.hf.co/blob?Signature=s3cret"},
+            )
         return hub(request)
 
     source = HuggingFaceSource(client=client(hub_then_blocked_cdn))
     release = source.resolve("hf://google/siglip@main")
-    failed = error(lambda: source.fetch(release, release.files[0], tmp_path / "config.json", lambda _: None))
+    failed = error(
+        lambda: source.fetch(
+            release, release.files[0], tmp_path / "config.json", lambda _: None
+        )
+    )
     assert failed.code == "source_unavailable"
     assert failed.detail["host"] == "cdn.example.hf.co"
     assert "cdn.example.hf.co" in failed.detail["remediation"]

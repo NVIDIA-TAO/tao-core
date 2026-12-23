@@ -1,0 +1,120 @@
+# Component map
+
+Own shared contracts, ports, pure validation/config/error primitives and reusable LLM helpers. No harness, CV, provider SDK, SQLite connection, controller or orchestration implementation.
+
+Paths are relative to `khai/core/`. The agent-facing and compute contracts below are available. See [agent contracts](agent-contracts.md), [compute contracts](compute-contracts.md) and [storage contracts](storage-contracts.md) for exact supported types.
+
+| Module | Responsibility |
+| --- | --- |
+| `contracts/requests.py` | Implemented: scoped UserRequest. Shared CV schemas such as TaskSpec, CatalogQuery and Candidate are reserved in cv/; implementation stays in khai.cv. |
+| `contracts/compute_projects.py` | Implemented: Project container identity, startup profile, lifecycle observations and canonical digest helpers. |
+| `contracts/jobs.py` | Implemented: scoped JobKey, pinned ContainerSpec, JobSpec, JobHandle, lifecycle observations/results and bounded log evidence; canonical request digest and handle helpers. A JobSpec runs up to three phases in order, each optional but at least one: `pre_transfers`, a container operation, `post_transfers`. A phase starts only after the previous one succeeded. A Job carries up to 256 `ObjectTransfer` items (download/upload of one object, or of every object under a prefix; a single-object download may carry an expected SHA-256/size), and no two move the same URL in the same direction. A transfer names only its object URL: the worker saves and reads its files in its own data directory, at a path its storage provider derives from the URL. Core checks only the provider-neutral shape of an object URL (scheme, authority and path; no query, fragment or user information; at most 2048 characters; a trailing "/" names a prefix); the storage provider parses the rest. `ContainerSpec.data_dir_mount` asks the worker to mount its data directory at that container path. `ContainerSpec.credentials` names the environment variables holding an operation's secrets, never their values (`invalid_job_credentials`; a Project's startup container declares none, `invalid_project_credentials`). Job and Project digests leave out empty transfer lists, an unset `data_dir_mount` and empty `credentials` (`canonical_container`), so earlier identities stay valid. |
+| `contracts/workers.py` | Implemented: WorkerRequest/WorkerReply (schema version 5: version 3 added the mount check, version 4 the readiness check `CHECK_READINESS`, answered with `readiness_errors` by `READINESS_CHECKS` and `free_bytes` — its reply may also carry the worker's GPU inventory (`WorkerGpu`: `index`, `model`, `memory_mb`, `shared_memory`), `gpu_probe_error` and `machine_id` (`machine_identity`: the SHA-256 of a KHAI prefix and the machine's `/etc/machine-id`, so the ID itself is not sent) — version 5 a Job's credentials, `ContainerSpec.credentials`) with action-specific payloads and typed errors, and `require_request_id` for RPC correlation identities. Messages a worker sends its host on its own initiative (presigned object URL and credential requests) are defined by the transport provider in integrations. Version 1 and 2 peers reject each other, so a host and its workers upgrade together. No transport or container runtime. |
+| `contracts/worker_channels.py` | Implemented: WorkerRegistration identifies a configured worker/process. JSON-RPC envelopes, heartbeat and connection policy remain in providers. |
+| `contracts/events.py` | Implemented: correlated, session/invocation-scoped HarnessEvent with INTERNAL default audience and gated public output. RunEvent remains reserved. |
+| `contracts/artifacts.py` | Implemented: provider-neutral ArtifactRef with logical ID, storage binding, object version, size/checksum and producer. |
+| `contracts/llm.py` | Implemented: model configuration/capabilities, messages/image references, LLMRequest, LLMTurn and token usage; effort names are provider-defined; system/developer instruction roles are preserved and checked against supported_roles. |
+| `contracts/tools.py` | Implemented: versioned tool definitions/calls/results and typed failures; handlers belong in consumers. |
+| `contracts/memory.py` | User/session MemoryRecord, MemoryRef, MemoryQuery and MemoryItem. Conversation memory contracts. |
+| `contracts/knowledge.py` | KnowledgeRecord, KnowledgeRef, KnowledgeQuery and EvidenceChunk; source and access-scope provenance. |
+| `contracts/retrieval.py` | Implemented source provenance, checksum, optional page/heading/character citation locations and bounded exact-filter validation shared by MemoryPort and KnowledgePort. |
+| `contracts/embeddings.py` | Implemented: immutable embedding-space identity, explicit document/query requests and ordered finite-vector results. |
+| `contracts/knowledge_collections.py` | Implemented: scoped collection/snapshot identities, expected complete-record manifests, publication generations and durable receipts. |
+| `contracts/storage_objects.py` | Implemented: object-key and directory-prefix validation, StorageObject, StorageListQuery and StorageListing; schema-one records with no provider client. See [storage contracts](storage-contracts.md). |
+| `contracts/telemetry.py` | TelemetryEvent; safe correlation, timings and evidence references without secret values. |
+| `interfaces/compute.py` | Implemented async ComputePort: prepare/lookup/get/close/cancel Project containers; submit/lookup/get/result/cancel Jobs and bounded logs. Reconcile uncertain work before retrying. |
+| `interfaces/storage.py` | Implemented: async Storage (upload, download, list) and StorageController (create_storage, close) protocols plus the StorageConfig base; stable error codes. Providers live in khai.integrations. |
+| `interfaces/llm.py` | Implemented: LLMPort capabilities and async generate; token streaming remains an extension, with no SDK clients here. |
+| `interfaces/session.py` | Implemented: chat/conversation SessionStore load/save/list/delete/rebind_gateway with scoped keys and optimistic versions. Stores public transcript and references; DEFT state belongs in RunStore and private model/tool history in InvocationStore. No database implementation. |
+| `interfaces/memory.py` | MemoryPort: remember and recall user/session context; separate from curated RAG. |
+| `interfaces/knowledge.py` | KnowledgePort: ingest validated records and retrieve bounded, scoped evidence. |
+| `interfaces/embeddings.py` | EmbeddingPort: async configured document/query embedding; no model download, inference or provider client in core. |
+| `interfaces/knowledge_collections.py` | KnowledgeCollectionPort: staged builds, atomic publication and retirement using expected generations and idempotent receipts. |
+| `interfaces/telemetry.py` | TelemetrySink: emit diagnostics; never substitute for durable execution state. ModelUsageReader: a collector that totals the `llm.call` events tagged with one plan (the run record's planning-model cost). |
+| `llm/diagnostics.py` | Allowlisted provider error codes, types and parameter names; sanitized fallback reasons without messages, bodies, credentials or arbitrary provider strings. |
+| `llm/context.py` | Implemented shared TokenCounter protocol for complete LLMRequest input counting; provider tokenizer/template configuration stays outside core. |
+| `llm/retry.py` | Implemented: bounded retries of a model call. `with_retries(call, policy, on_retry=...)` awaits the call and, while it fails with a `ProviderError` flagged retryable whose HTTP status is in `RETRYABLE_STATUS` (429, 502, 503, 504), waits and calls it again, at most `RetryPolicy.max_retries` (default 5) times: the endpoint's `Retry-After` (`retry_after_seconds`, read by `parse_retry_after` as seconds or an HTTP date) when it sent one, else the exponential backoff `backoff_seconds` (`base_seconds` 2 doubled per retry, at most `max_backoff_seconds` 60, half of it jitter); a `Retry-After` above `max_retry_after_seconds` (300) ends the retries at once. Each wait and the failure that ends the retries are reported to `on_retry` as a `RetryNotice` (`llm.retry` at WARNING, `llm.retries_exhausted` at ERROR), and that failure is raised unchanged. Timeouts and refused requests are not retried; cancellation interrupts a wait. |
+| `errors.py` | Implemented: typed errors and versioned ErrorInfo; callers supply sanitized messages/details. |
+| `validation.py` | Implemented: required text/UTC checks and local Draft 2020-12 schema validation; no network schema lookup. |
+
+Additional implemented modules:
+
+- `contracts/scope.py`: AccessScope, SessionKey, InvocationKey and ExchangeKey; scope values never grant permission by themselves.
+- `contracts/agents.py`: versioned AgentRef identity; executable definitions belong in the harness.
+- `contracts/sessions.py`: schema-one SessionState with public ConversationMessage transcript, gateway guards and scoped invocation references; summaries/query/page.
+- `contracts/invocations.py`: private InvocationState history/model/task, mandatory AgentCheckpoint, terminal clarification/CompletionRef/previous-invocation references and loaded ExchangeParticipants/UserTurnContext.
+- `contracts/exchanges.py`: scoped tasks, results, clarification outcomes and errors; replies and new linked follow-up tasks are validated separately. ClarificationResponse is embedded in the new task.
+- `contracts/runtime.py`: implemented RuntimeCommit/RuntimeReceipt, Publication/PublicationQuery for atomic harness state and delivery coordination; distinct from scientific RunStore.
+- `interfaces/runtime.py`: implemented RuntimeStore commit/recovery/replay/acknowledgement protocol; all sibling reads observe complete committed batches.
+- `contracts/callbacks.py`: deterministic StatusCallback and Plan → Project → Run → Job correlation; separate from dialogue.
+- `cv/`: shared CV contracts, vocabulary, catalogs and defaults; no planner or execution.
+- `cv/catalog/models/*.yaml`: model-selection metadata and worker registration (tasks,
+  operations, variants, parameter counts and published metrics where verified).
+- `cv/catalog/`: `reader.py`, the one catalog reader (declared model manifests and task
+  profiles); `__init__.py` is a docstring-only package marker. The task contracts are the
+  declaring gear's data — the model stack's `config/tasks/<category>/<name>.yaml` packages,
+  kind `khai/task-contract@1` — core keeps the `TaskProfile` schema, not the documents.
+  Host discovery/loading belongs in khai.harness; standalone workers read the data in khai.cv.
+  The data stack's `embedding/retrieval` analyzer settings list `attribute.violation` among their
+  failure kinds: the `gap_analysis.astra_attribute` method reports it, and `attribute.confusion`
+  (the `gap_analysis.deterministic_v2` method's); the DEFT loop routes the task's kinds to mining.
+- `cv/schema/components.py` analysis (data gear): `AnalysisRequest` (the task profile, the per-sample
+  records with their measurements, the analysis `options` and the proxy `AnalysisContext`) and
+  `GapAnalysis`, the analyzer's ranked failures. `AnalysisContext.snapshot` (optional) is the proxy set's
+  snapshot bundle, so the analysis Job is staged with its images: the Astra gap analysis shows them to its VLM.
+- `cv/schema/mining.py`: portable identities, exclusions, evidence and versioned staged-image
+  request/result, plus the shared `HybridMiningParams` / `UncertaintyPolicy` contracts (the host's
+  iteration decisions and the data stack's `mining.hybrid_mining` method both validate against them;
+  each method's own params model lives in the stack that runs it).
+  Algorithms and array buffers stay in khai.cv; transport uses existing component envelopes.
+- `cv/schema/decisions.py`: the decision points' answers, and the decide call a gear's image
+  answers (`vocab.Operation.DECIDE`): `DecideRequest` (`component`, `input`, `answer`, `ask`,
+  `point`; a decide Job's `options`) and `DecideResult` (`{"decision", "reason"}` or
+  `{"pending": PendingDecision}`), published as `decide-request.v1` / `decide-result.v1`.
+- `cv/errors.py` (`fail`), `cv/document.py` (`SCHEMA_VERSION`) and `cv/validation.py`
+  (`check_json`): helpers the host's rules and a gear's decisions both use; the
+  harness re-exports them from their former places.
+- `cv/schema/export.py`: `export.json` (`khai.export.v1`): typed graph inputs/outputs, file digests,
+  external data and sidecars, preprocessing (uint8 images normalized in the graph, tokenized text),
+  the postprocess vocabulary each decoded prediction declares (`{output, carries: <task id>,
+  decode: "in_graph" | [steps]}` — `POSTPROCESS_STEPS`, `khai.op.postprocess` applies them without
+  model code; an export without `postprocess` is `postprocess_missing` to engine accuracy), embedding
+  space, quantization and producer. The long-lived contract between the PyTorch stack's `export`
+  operation (tao-pytorch) and whatever runs the ONNX graphs later.
+- `cv/schema/deploy.py`: the deploy worker's contracts: `HardwareProfile` (GPU, compute capability,
+  driver, CUDA, TensorRT, x86_64 / aarch64, discrete / Jetson), `engine.json` (`khai.engine.v1`: the export
+  an engine was built from by digest, how it was built (strongly typed or not), typed I/O with each dynamic input's
+  optimization profile, layers by precision, timing cache) and the `Measurement` / `MeasureTarget` a
+  deployment check reports.
+- `cv/schema/components.py` exporter: typed `ExportRequest`/`Exported`, a base operation of the bound
+  model. The quantizer's, the compiler's and the engine measurements' request and result classes are
+  their stacks' own (each gear repository's `contracts.py`); the deployment checker's and student
+  evaluator's components take the open `GearRequest`, which stays here because two images and the KPI
+  checker read it. The default measure method is `trt_latency`: a
+  deployment is measured on its engine; `local_gpu` runs only when chosen. `DeploymentCheck` (the result of
+  a `measure` Job, which the methods of two images return) types its `measured`, `target`, `method` and
+  `checkpoint`. The methods' params models live in the stacks that run them (tao-pytorch's
+  `quantize`/`distill`/`nas`/`measure.local_gpu`, tao-deploy's `compile`/`measure.trt_*`), declared
+  on each method class and reported by `describe()` under `capabilities.methods`, each entry with whether
+  the method is built (`built: false` for a registered skeleton: `Offers.image_for` routes no Job to it and
+  names it when no other image offers the Job).
+- `cv/workflows/`: the installed gear declarations (`declarations.py`), step types and workflow
+  validation; no orchestration or model-selection metadata. The step types and predefined workflows
+  are the gears' `gear/` declarations, carried in describe documents — this package ships none.
+- `cv/config/`: `common/` holds shared Python settings, `models/` holds model sections
+  and YAML recipes plus their configuration loader, and `tasks/` is a placeholder.
+  See [configuration layout](cv-configuration.md).
+  Runtime tensor operations and checkpoint formats stay in khai.cv.
+- `interfaces/user_requests.py`: immutable scoped UserRequestStore for user-submitted prompts, clarification answers and follow-ups; stores UserRequest, not LLMRequest.
+- `interfaces/invocations.py`: async scoped InvocationStore and immutable ExchangeStore protocols.
+- `_exceptions.py` and `contracts/error_info.py`: basic failures separate from wire diagnostics; public errors.py exports stay available.
+- `contracts/_wire.py` and `_json.py`: shared per-record versioned serialization, defensive copies and finite immutable JSON. These are internal helpers; `contracts/wire.py` exposes `WireRecord` publicly for versioned records that providers define.
+
+
+## Diagnostic telemetry
+
+`contracts/telemetry.py` declares versioned `TelemetryEvent`, `TelemetryRecord` and `TelemetryPage`.
+`interfaces/telemetry.py` declares the injected sink. `core/telemetry.py` binds correlation IDs and
+measures operations without owning storage. Diagnostics never replace authoritative state or
+execution events. Concrete collection and export behavior is described in
+[telemetry](../apps/telemetry.md).

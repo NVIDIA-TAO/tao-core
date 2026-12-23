@@ -80,7 +80,10 @@ class Stores:
                     f" {LOCAL_BACKEND!r}",
                     {"store": name, "backend": store["backend"]},
                 )
-            roots[name] = (base / store["root"]).resolve()
+            # The configured spelling is kept (no symlink resolution): the mounts, Job requests and
+            # messages built from the roots read as the site file's; the comparisons that follow a
+            # link resolve there (holds_dataset, hashed_files), as the worker's policy does.
+            roots[name] = Path(os.path.normpath(base / store["root"]))
         sources = dict(raw.get("sources") or {})
         for source, (setting, variable) in RETIRED_KEY_SETTINGS.items():
             named = (sources.pop(source, None) or {}).get(setting, variable)
@@ -115,7 +118,8 @@ class Stores:
     def holds_dataset(self, location: str) -> bool:
         """Whether a dataset location (a path or ``file://`` URI) sits under the data store."""
         path = Path(location.removeprefix("file://"))
-        return path.is_absolute() and path.resolve().is_relative_to(self.data)
+        # Both sides resolved: a location under a link the store's configured root spells is held.
+        return path.is_absolute() and path.resolve().is_relative_to(self.data.resolve())
 
 
 @dataclass(frozen=True)

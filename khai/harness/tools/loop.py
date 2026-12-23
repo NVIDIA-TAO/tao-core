@@ -6,6 +6,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -43,9 +44,11 @@ async def run_tool_loop(
     builder: "ContextBuilder",
     context: "ContextInput",
     tool_context: ToolContext,
+    tool_choice: Mapping[str, Any] | None = None,
 ) -> ToolLoopResult:
     """Run one agent run of ``context.definition``: call the model until it answers without tool
-    calls, within the definition's limits.
+    calls, within the definition's limits. ``tool_choice`` is the provider's tool-choice form for
+    the run's first model call (None: the model's own), used to force one named tool.
 
     Each request is built by ``builder`` (instructions, evidence retrieved once for the run,
     history, task, the exchange so far). Tool calls run one after another through the dispatcher,
@@ -74,7 +77,8 @@ async def run_tool_loop(
         limits = context.definition.limits
         try:
             return await asyncio.wait_for(
-                _run(llm, builder, context, tool_context), limits.invocation_timeout_seconds
+                _run(llm, builder, context, tool_context, tool_choice),
+                limits.invocation_timeout_seconds,
             )
         except asyncio.TimeoutError:
             raise BudgetExceeded(
@@ -85,7 +89,11 @@ async def run_tool_loop(
 
 
 async def _run(
-    llm: LLMPort, builder: "ContextBuilder", context: "ContextInput", tool_context: ToolContext
+    llm: LLMPort,
+    builder: "ContextBuilder",
+    context: "ContextInput",
+    tool_context: ToolContext,
+    tool_choice: Mapping[str, Any] | None = None,
 ) -> ToolLoopResult:
     definition = context.definition
     limits = definition.limits
@@ -152,6 +160,8 @@ async def _run(
             request = await asyncio.to_thread(builder.build, context, evidence)
         else:
             request = prepared.request
+            if tool_choice is not None:
+                request = replace(request, tool_choice=tool_choice)
         model_turns += 1
         await save(context)
         turn = await _generate(llm, request, limits.model_timeout_seconds, builder.retries)

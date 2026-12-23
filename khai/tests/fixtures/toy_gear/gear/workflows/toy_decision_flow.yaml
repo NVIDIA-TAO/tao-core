@@ -1,0 +1,10 @@
+id: toy_decision_flow
+version: 1
+title: Toy decision flow
+description: Ask the toy gear's decision, then run the toy step.
+baseline: []
+round: []
+rounds: 0
+final:
+  - step: toy_decide
+  - step: toy_check

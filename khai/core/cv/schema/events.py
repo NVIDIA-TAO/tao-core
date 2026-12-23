@@ -15,8 +15,6 @@ from khai.core.cv.schema.common import Object, OpenDocument, Text
 from khai.core.cv.vocab import EventType
 
 # What each event's payload carries (for readers; payloads stay open so producers can add fields).
-ENGINE_ROW_FIELDS = frozenset({"event", "sequence", "time"})  # what the engine adds to an event's payload row
-
 EVENT_PAYLOADS = {
     EventType.RUN_CREATED: "graph_digest, workflow, revision",
     EventType.RUN_STARTED: "revision, workflow, pins",

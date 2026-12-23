@@ -32,7 +32,11 @@ def prepare_models(
     """The job with its model files prepared in the site's models ``store`` (khai.integrations
     ``ModelFiles``: ``ensure(uri, report)``) and a summary for the session record (empty when it needs
     none); ``model_source_missing`` when it needs files but the site has no stores or providers."""
-    weights = weight_source(context.host(job["binding"]), job.get("config")) if context.stores else None
+    weights = (
+        weight_source(context.host(job["binding"]), job.get("config"))
+        if context.stores and job.get("binding")
+        else None
+    )
     checkpoint = job.get("checkpoint")
     from_source = isinstance(checkpoint, Mapping) and "source" in checkpoint
     if weights is None and not from_source:
@@ -40,7 +44,7 @@ def prepare_models(
     if context.stores is None or store is None:
         fail(
             ErrorCode.MODEL_SOURCE_MISSING,
-            "The teacher needs model files from its catalog sources, but the site declares no stores"
+            "The candidate needs model files from its catalog sources, but the site declares no stores"
             " or this process has no model-source providers",
         )
     job, models = dict(job), {}

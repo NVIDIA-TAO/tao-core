@@ -1,0 +1,4003 @@
+{
+  "capabilities": {
+    "catalog": {},
+    "configurations": {},
+    "exit_codes": {
+      "0": "succeeded: result.json and manifest.json are valid (a missed KPI is still 0)",
+      "10": "cancelled at a safe point (the cancel file or the deadline); result.json says why",
+      "2": "usage or contract error (bad arguments, a path outside the roots, unsupported request)",
+      "20": "failed (typed error in result.json)",
+      "3": "the operation is contracted but not built yet",
+      "30": "needs recovery (an uncertain step needs an explicit retry decision)",
+      "40": "not ready (see the check results)"
+    },
+    "gears": {
+      "deploy": {
+        "components": {
+          "student.check-deployment": {
+            "operation": "measure",
+            "request": {
+              "additionalProperties": false,
+              "description": "A ``deployment-checker`` request on engines: time the ``compiled`` engines (every one, or those\n``graphs`` names) on the deployment target and judge the KPI's ``system`` ``guards``; feed samples of\n``dataset`` (role ``dataset_role``) when given, else inputs of the engines' shapes and types.",
+              "properties": {
+                "compiled": {
+                  "additionalProperties": false,
+                  "description": "The ``compiler`` result: one engine per graph, the checkpoint the export came from (what measurements\nand scores of the engines name), their precision, the hardware they were built on (and run on only) and\nthe timing cache after the build, for the next build to reuse.",
+                  "properties": {
+                    "checkpoint": {
+                      "additionalProperties": false,
+                      "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                      "properties": {
+                        "schema": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "uri": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "uri",
+                        "sha256",
+                        "schema"
+                      ],
+                      "type": "object"
+                    },
+                    "engines": {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One graph's engine (``ArtifactSchema.TRT_ENGINE``) and its ``engine.json``\n(``ArtifactSchema.ENGINE_METADATA``).",
+                        "properties": {
+                          "engine": {
+                            "additionalProperties": false,
+                            "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                            "properties": {
+                              "schema": {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "sha256": {
+                                "pattern": "^[a-f0-9]{64}$",
+                                "type": "string"
+                              },
+                              "uri": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "uri",
+                              "sha256",
+                              "schema"
+                            ],
+                            "type": "object"
+                          },
+                          "graph": {
+                            "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                            "type": "string"
+                          },
+                          "metadata": {
+                            "additionalProperties": false,
+                            "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                            "properties": {
+                              "schema": {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "sha256": {
+                                "pattern": "^[a-f0-9]{64}$",
+                                "type": "string"
+                              },
+                              "uri": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "uri",
+                              "sha256",
+                              "schema"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "graph",
+                          "engine",
+                          "metadata"
+                        ],
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "hardware": {
+                      "additionalProperties": false,
+                      "description": "The GPU and software a deploy worker builds or measures on: an engine runs only on the compute\ncapability and TensorRT version it was built for.",
+                      "properties": {
+                        "arch": {
+                          "description": "The CPU architecture of a deploy worker.",
+                          "enum": [
+                            "x86_64",
+                            "aarch64"
+                          ],
+                          "type": "string"
+                        },
+                        "compute_capability": {
+                          "pattern": "^[0-9]+\\.[0-9]+$",
+                          "type": "string"
+                        },
+                        "cuda": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "driver": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "gpu": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "memory_mb": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "mig": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "platform": {
+                          "description": "What kind of GPU a deploy worker has: a discrete (or SBSA) GPU, or a Jetson's integrated one (L4T).",
+                          "enum": [
+                            "discrete",
+                            "jetson"
+                          ],
+                          "type": "string"
+                        },
+                        "tensorrt": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "gpu",
+                        "compute_capability",
+                        "memory_mb",
+                        "driver",
+                        "cuda",
+                        "tensorrt",
+                        "arch",
+                        "platform"
+                      ],
+                      "type": "object"
+                    },
+                    "precision": {
+                      "description": "The precision a deployable model runs at (``Deployment.precision``).",
+                      "enum": [
+                        "int8",
+                        "fp8",
+                        "fp16",
+                        "fp32"
+                      ],
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "schema_version": {
+                      "const": 1,
+                      "type": "integer"
+                    },
+                    "timing_cache": {
+                      "additionalProperties": false,
+                      "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                      "properties": {
+                        "schema": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "uri": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "uri",
+                        "sha256",
+                        "schema"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "schema_version",
+                    "engines",
+                    "checkpoint",
+                    "precision",
+                    "hardware",
+                    "provenance"
+                  ],
+                  "type": "object"
+                },
+                "dataset": {
+                  "additionalProperties": false,
+                  "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                  "properties": {
+                    "schema": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "uri": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "uri",
+                    "sha256",
+                    "schema"
+                  ],
+                  "type": "object"
+                },
+                "dataset_role": {
+                  "description": "Dataset roles (the keys of a request's ``data`` block and of a run spec's ``datasets``).",
+                  "enum": [
+                    "proxy",
+                    "mining_pool",
+                    "benchmark",
+                    "training",
+                    "calibration"
+                  ],
+                  "type": "string"
+                },
+                "deployment": {
+                  "additionalProperties": false,
+                  "description": "Where the deployable model runs (a request's ``deployment`` block); latency / memory limits are KPI\nguards.",
+                  "properties": {
+                    "batch": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "device": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "precision": {
+                      "description": "The precision a deployable model runs at (``Deployment.precision``).",
+                      "enum": [
+                        "int8",
+                        "fp8",
+                        "fp16",
+                        "fp32"
+                      ],
+                      "type": "string"
+                    },
+                    "runtime": {
+                      "description": "The runtime a deployable model runs in (``Deployment.runtime``).",
+                      "enum": [
+                        "trt",
+                        "ort"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "device",
+                    "runtime"
+                  ],
+                  "type": "object"
+                },
+                "graphs": {
+                  "default": [],
+                  "items": {
+                    "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "guards": {
+                  "default": [],
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "A hard limit on a task's metric: ``max`` and / or ``min``; a missing value fails it.",
+                    "properties": {
+                      "max": {
+                        "type": "number"
+                      },
+                      "metric": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "min": {
+                        "type": "number"
+                      },
+                      "task": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "metric"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "method": {
+                  "additionalProperties": false,
+                  "description": "The requested method and params, overriding the deployment's ``defaults.py`` values.\n\nParameters are validated by the method's declared contract (``capabilities.methods``).",
+                  "properties": {
+                    "name": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "params": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                "model": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "schema_version",
+                "compiled",
+                "deployment"
+              ],
+              "type": "object"
+            },
+            "result": {
+              "additionalProperties": true,
+              "description": "The ``deployment-checker`` result: whether the model meets the deployment guards, with its\nmeasurements, where they were taken, the method that took them and the checkpoint they belong to (for an\nengine, the checkpoint it was exported from): a run reports them as its ``system`` metrics only for its\nbest checkpoint, measured on the deployment's device.",
+              "properties": {
+                "checkpoint": {
+                  "additionalProperties": false,
+                  "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                  "properties": {
+                    "schema": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "uri": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "uri",
+                    "sha256",
+                    "schema"
+                  ],
+                  "type": "object"
+                },
+                "holds": {
+                  "type": "boolean"
+                },
+                "measured": {
+                  "additionalProperties": true,
+                  "description": "What a deployment check measured: the ``system`` metrics the KPI's guards read. ``latency_ms`` is the\ntypical time of one run at the target's batch (``trt_latency``: the median; ``local_gpu``: the mean);\n``memory_mb`` the device memory the model holds while it runs (engine, activations and I/O buffers);\n``engine_mb`` the size of the engine files.",
+                  "properties": {
+                    "engine_mb": {
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "latency_ms": {
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "latency_p95_ms": {
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "memory_mb": {
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "throughput_per_s": {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "latency_ms"
+                  ],
+                  "type": "object"
+                },
+                "method": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "target": {
+                  "additionalProperties": true,
+                  "description": "Where a measurement was taken: the deployment's ``device``, the device it ran on (``measured_on``),\nwhether the deployment's numbers are estimated from another device, the timed runs, the batch and the\nhardware (an engine measurement).",
+                  "properties": {
+                    "batch": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "device": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "estimated": {
+                      "type": "boolean"
+                    },
+                    "hardware": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "measured_on": {
+                      "type": "string"
+                    },
+                    "runs": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "device",
+                    "measured_on",
+                    "estimated",
+                    "runs"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "holds"
+              ],
+              "type": "object"
+            },
+            "summary": "Measure compiled TensorRT engines on the deployment worker and judge system guards.",
+            "uses": {
+              "methods": [
+                "measure"
+              ],
+              "values": []
+            }
+          },
+          "student.compile": {
+            "operation": "compile",
+            "request": {
+              "additionalProperties": false,
+              "description": "The ``compiler`` request: build an engine for ``deployment`` from each graph of the export (every\ngraph, or those ``graphs`` names), reusing ``timing_cache`` when given.",
+              "properties": {
+                "deployment": {
+                  "additionalProperties": false,
+                  "description": "Where the deployable model runs (a request's ``deployment`` block); latency / memory limits are KPI\nguards.",
+                  "properties": {
+                    "batch": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "device": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "precision": {
+                      "description": "The precision a deployable model runs at (``Deployment.precision``).",
+                      "enum": [
+                        "int8",
+                        "fp8",
+                        "fp16",
+                        "fp32"
+                      ],
+                      "type": "string"
+                    },
+                    "runtime": {
+                      "description": "The runtime a deployable model runs in (``Deployment.runtime``).",
+                      "enum": [
+                        "trt",
+                        "ort"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "device",
+                    "runtime"
+                  ],
+                  "type": "object"
+                },
+                "exported": {
+                  "additionalProperties": false,
+                  "description": "The ``exporter`` result: ``export.json`` (``ArtifactSchema.EXPORT_METADATA``) and every file it lists\n(graphs, external data, sidecars).",
+                  "properties": {
+                    "files": {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                        "properties": {
+                          "schema": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "sha256": {
+                            "pattern": "^[a-f0-9]{64}$",
+                            "type": "string"
+                          },
+                          "uri": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "uri",
+                          "sha256",
+                          "schema"
+                        ],
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "metadata": {
+                      "additionalProperties": false,
+                      "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                      "properties": {
+                        "schema": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "uri": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "uri",
+                        "sha256",
+                        "schema"
+                      ],
+                      "type": "object"
+                    },
+                    "provenance": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "schema_version": {
+                      "const": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "schema_version",
+                    "metadata",
+                    "files",
+                    "provenance"
+                  ],
+                  "type": "object"
+                },
+                "graphs": {
+                  "default": [],
+                  "items": {
+                    "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "model": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "timing_cache": {
+                  "additionalProperties": false,
+                  "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                  "properties": {
+                    "schema": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "uri": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "uri",
+                    "sha256",
+                    "schema"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "schema_version",
+                "exported",
+                "deployment"
+              ],
+              "type": "object"
+            },
+            "result": {
+              "additionalProperties": false,
+              "description": "The ``compiler`` result: one engine per graph, the checkpoint the export came from (what measurements\nand scores of the engines name), their precision, the hardware they were built on (and run on only) and\nthe timing cache after the build, for the next build to reuse.",
+              "properties": {
+                "checkpoint": {
+                  "additionalProperties": false,
+                  "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                  "properties": {
+                    "schema": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "uri": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "uri",
+                    "sha256",
+                    "schema"
+                  ],
+                  "type": "object"
+                },
+                "engines": {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "One graph's engine (``ArtifactSchema.TRT_ENGINE``) and its ``engine.json``\n(``ArtifactSchema.ENGINE_METADATA``).",
+                    "properties": {
+                      "engine": {
+                        "additionalProperties": false,
+                        "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                        "properties": {
+                          "schema": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "sha256": {
+                            "pattern": "^[a-f0-9]{64}$",
+                            "type": "string"
+                          },
+                          "uri": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "uri",
+                          "sha256",
+                          "schema"
+                        ],
+                        "type": "object"
+                      },
+                      "graph": {
+                        "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                        "type": "string"
+                      },
+                      "metadata": {
+                        "additionalProperties": false,
+                        "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                        "properties": {
+                          "schema": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "sha256": {
+                            "pattern": "^[a-f0-9]{64}$",
+                            "type": "string"
+                          },
+                          "uri": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "uri",
+                          "sha256",
+                          "schema"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "graph",
+                      "engine",
+                      "metadata"
+                    ],
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "hardware": {
+                  "additionalProperties": false,
+                  "description": "The GPU and software a deploy worker builds or measures on: an engine runs only on the compute\ncapability and TensorRT version it was built for.",
+                  "properties": {
+                    "arch": {
+                      "description": "The CPU architecture of a deploy worker.",
+                      "enum": [
+                        "x86_64",
+                        "aarch64"
+                      ],
+                      "type": "string"
+                    },
+                    "compute_capability": {
+                      "pattern": "^[0-9]+\\.[0-9]+$",
+                      "type": "string"
+                    },
+                    "cuda": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "driver": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "gpu": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "memory_mb": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "mig": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "platform": {
+                      "description": "What kind of GPU a deploy worker has: a discrete (or SBSA) GPU, or a Jetson's integrated one (L4T).",
+                      "enum": [
+                        "discrete",
+                        "jetson"
+                      ],
+                      "type": "string"
+                    },
+                    "tensorrt": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "gpu",
+                    "compute_capability",
+                    "memory_mb",
+                    "driver",
+                    "cuda",
+                    "tensorrt",
+                    "arch",
+                    "platform"
+                  ],
+                  "type": "object"
+                },
+                "precision": {
+                  "description": "The precision a deployable model runs at (``Deployment.precision``).",
+                  "enum": [
+                    "int8",
+                    "fp8",
+                    "fp16",
+                    "fp32"
+                  ],
+                  "type": "string"
+                },
+                "provenance": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "timing_cache": {
+                  "additionalProperties": false,
+                  "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                  "properties": {
+                    "schema": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "uri": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "uri",
+                    "sha256",
+                    "schema"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "schema_version",
+                "engines",
+                "checkpoint",
+                "precision",
+                "hardware",
+                "provenance"
+              ],
+              "type": "object"
+            },
+            "summary": "Build an engine for the deployment target from each graph of an export.",
+            "uses": {
+              "methods": [
+                "compile"
+              ],
+              "values": []
+            }
+          },
+          "student.engine-eval": {
+            "operation": "measure",
+            "request": {
+              "additionalProperties": false,
+              "description": "A ``student-evaluator`` request on engines: run the ``compiled`` engines on ``unlabeled_dataset``\n(role ``dataset_role`` \u2014 the host stages it without annotations), fed as ``exported``'s\n``export.json`` says (preprocessing, postprocess steps, tokenizer sidecars), and write the\npredictions ``task`` serializes for the engine's ``evaluate_predictions`` step to score\n(``method``: ``measure.trt_accuracy``).",
+              "properties": {
+                "compiled": {
+                  "additionalProperties": false,
+                  "description": "The ``compiler`` result: one engine per graph, the checkpoint the export came from (what measurements\nand scores of the engines name), their precision, the hardware they were built on (and run on only) and\nthe timing cache after the build, for the next build to reuse.",
+                  "properties": {
+                    "checkpoint": {
+                      "additionalProperties": false,
+                      "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                      "properties": {
+                        "schema": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "uri": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "uri",
+                        "sha256",
+                        "schema"
+                      ],
+                      "type": "object"
+                    },
+                    "engines": {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One graph's engine (``ArtifactSchema.TRT_ENGINE``) and its ``engine.json``\n(``ArtifactSchema.ENGINE_METADATA``).",
+                        "properties": {
+                          "engine": {
+                            "additionalProperties": false,
+                            "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                            "properties": {
+                              "schema": {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "sha256": {
+                                "pattern": "^[a-f0-9]{64}$",
+                                "type": "string"
+                              },
+                              "uri": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "uri",
+                              "sha256",
+                              "schema"
+                            ],
+                            "type": "object"
+                          },
+                          "graph": {
+                            "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                            "type": "string"
+                          },
+                          "metadata": {
+                            "additionalProperties": false,
+                            "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                            "properties": {
+                              "schema": {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "sha256": {
+                                "pattern": "^[a-f0-9]{64}$",
+                                "type": "string"
+                              },
+                              "uri": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "uri",
+                              "sha256",
+                              "schema"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "graph",
+                          "engine",
+                          "metadata"
+                        ],
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "hardware": {
+                      "additionalProperties": false,
+                      "description": "The GPU and software a deploy worker builds or measures on: an engine runs only on the compute\ncapability and TensorRT version it was built for.",
+                      "properties": {
+                        "arch": {
+                          "description": "The CPU architecture of a deploy worker.",
+                          "enum": [
+                            "x86_64",
+                            "aarch64"
+                          ],
+                          "type": "string"
+                        },
+                        "compute_capability": {
+                          "pattern": "^[0-9]+\\.[0-9]+$",
+                          "type": "string"
+                        },
+                        "cuda": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "driver": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "gpu": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "memory_mb": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "mig": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "platform": {
+                          "description": "What kind of GPU a deploy worker has: a discrete (or SBSA) GPU, or a Jetson's integrated one (L4T).",
+                          "enum": [
+                            "discrete",
+                            "jetson"
+                          ],
+                          "type": "string"
+                        },
+                        "tensorrt": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "gpu",
+                        "compute_capability",
+                        "memory_mb",
+                        "driver",
+                        "cuda",
+                        "tensorrt",
+                        "arch",
+                        "platform"
+                      ],
+                      "type": "object"
+                    },
+                    "precision": {
+                      "description": "The precision a deployable model runs at (``Deployment.precision``).",
+                      "enum": [
+                        "int8",
+                        "fp8",
+                        "fp16",
+                        "fp32"
+                      ],
+                      "type": "string"
+                    },
+                    "provenance": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "schema_version": {
+                      "const": 1,
+                      "type": "integer"
+                    },
+                    "timing_cache": {
+                      "additionalProperties": false,
+                      "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                      "properties": {
+                        "schema": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "uri": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "uri",
+                        "sha256",
+                        "schema"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "schema_version",
+                    "engines",
+                    "checkpoint",
+                    "precision",
+                    "hardware",
+                    "provenance"
+                  ],
+                  "type": "object"
+                },
+                "dataset_role": {
+                  "description": "Dataset roles (the keys of a request's ``data`` block and of a run spec's ``datasets``).",
+                  "enum": [
+                    "proxy",
+                    "mining_pool",
+                    "benchmark",
+                    "training",
+                    "calibration"
+                  ],
+                  "type": "string"
+                },
+                "exported": {
+                  "additionalProperties": false,
+                  "description": "The ``exporter`` result: ``export.json`` (``ArtifactSchema.EXPORT_METADATA``) and every file it lists\n(graphs, external data, sidecars).",
+                  "properties": {
+                    "files": {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                        "properties": {
+                          "schema": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "sha256": {
+                            "pattern": "^[a-f0-9]{64}$",
+                            "type": "string"
+                          },
+                          "uri": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "uri",
+                          "sha256",
+                          "schema"
+                        ],
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "metadata": {
+                      "additionalProperties": false,
+                      "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                      "properties": {
+                        "schema": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "uri": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "uri",
+                        "sha256",
+                        "schema"
+                      ],
+                      "type": "object"
+                    },
+                    "provenance": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "schema_version": {
+                      "const": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "schema_version",
+                    "metadata",
+                    "files",
+                    "provenance"
+                  ],
+                  "type": "object"
+                },
+                "kpi": {
+                  "additionalProperties": false,
+                  "description": "A KPI: one or more objectives (the first ranks) plus optional guards.",
+                  "properties": {
+                    "guards": {
+                      "default": [],
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "A hard limit on a task's metric: ``max`` and / or ``min``; a missing value fails it.",
+                        "properties": {
+                          "max": {
+                            "type": "number"
+                          },
+                          "metric": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "min": {
+                            "type": "number"
+                          },
+                          "task": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "metric"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "objectives": {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One KPI objective: a task's metric, with an optional target and direction (without a target it only\nranks).",
+                        "properties": {
+                          "direction": {
+                            "description": "Which way an objective's metric improves (a missing or ``null`` direction means maximize).",
+                            "enum": [
+                              "maximize",
+                              "minimize"
+                            ],
+                            "type": "string"
+                          },
+                          "metric": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "target": {
+                            "type": "number"
+                          },
+                          "task": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "metric"
+                        ],
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "objectives"
+                  ],
+                  "type": "object"
+                },
+                "method": {
+                  "additionalProperties": false,
+                  "description": "The requested method and params, overriding the deployment's ``defaults.py`` values.\n\nParameters are validated by the method's declared contract (``capabilities.methods``).",
+                  "properties": {
+                    "name": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "params": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                "model": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "task": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "unlabeled_dataset": {
+                  "additionalProperties": false,
+                  "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                  "properties": {
+                    "schema": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "uri": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "uri",
+                    "sha256",
+                    "schema"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "schema_version",
+                "model",
+                "task",
+                "compiled",
+                "exported",
+                "unlabeled_dataset",
+                "dataset_role"
+              ],
+              "type": "object"
+            },
+            "result": {
+              "additionalProperties": false,
+              "description": "An engine evaluation: the task's metrics (empty until ``evaluate_predictions`` scores), the\ncheckpoint the engines came from, the predictions (``ArtifactSchema.PREDICTIONS``) and the\nhardware the engines ran on.",
+              "properties": {
+                "checkpoint": {
+                  "additionalProperties": false,
+                  "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                  "properties": {
+                    "schema": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "uri": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "uri",
+                    "sha256",
+                    "schema"
+                  ],
+                  "type": "object"
+                },
+                "hardware": {
+                  "additionalProperties": false,
+                  "description": "The GPU and software a deploy worker builds or measures on: an engine runs only on the compute\ncapability and TensorRT version it was built for.",
+                  "properties": {
+                    "arch": {
+                      "description": "The CPU architecture of a deploy worker.",
+                      "enum": [
+                        "x86_64",
+                        "aarch64"
+                      ],
+                      "type": "string"
+                    },
+                    "compute_capability": {
+                      "pattern": "^[0-9]+\\.[0-9]+$",
+                      "type": "string"
+                    },
+                    "cuda": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "driver": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "gpu": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "memory_mb": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "mig": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "platform": {
+                      "description": "What kind of GPU a deploy worker has: a discrete (or SBSA) GPU, or a Jetson's integrated one (L4T).",
+                      "enum": [
+                        "discrete",
+                        "jetson"
+                      ],
+                      "type": "string"
+                    },
+                    "tensorrt": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "gpu",
+                    "compute_capability",
+                    "memory_mb",
+                    "driver",
+                    "cuda",
+                    "tensorrt",
+                    "arch",
+                    "platform"
+                  ],
+                  "type": "object"
+                },
+                "metrics": {
+                  "additionalProperties": {
+                    "type": "number"
+                  },
+                  "default": {},
+                  "type": "object"
+                },
+                "predictions": {
+                  "additionalProperties": false,
+                  "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+                  "properties": {
+                    "schema": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "pattern": "^[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "uri": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "uri",
+                    "sha256",
+                    "schema"
+                  ],
+                  "type": "object"
+                },
+                "provenance": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "schema_version",
+                "checkpoint",
+                "hardware",
+                "provenance"
+              ],
+              "type": "object"
+            },
+            "summary": "Run compiled TensorRT engines on a dataset role's images and write khai/predictions@1 for the engine's evaluate_predictions step to score.",
+            "uses": {
+              "methods": [
+                "measure"
+              ],
+              "values": []
+            }
+          }
+        },
+        "decisions": {},
+        "gear": null,
+        "metrics": [
+          {
+            "aggregation": "median of the timed runs' batch latencies; summed over a multi-graph engine's graphs",
+            "bounds": [
+              0.0,
+              null
+            ],
+            "concern": "system",
+            "description": "Median engine latency over the timed runs, on the deployment target.",
+            "direction": "minimize",
+            "id": "latency_ms",
+            "unit": "ms"
+          },
+          {
+            "aggregation": "p95 of the timed runs' batch latencies",
+            "bounds": [
+              0.0,
+              null
+            ],
+            "concern": "system",
+            "description": "95th-percentile engine latency over the timed runs, on the deployment target.",
+            "direction": "minimize",
+            "id": "latency_p95_ms",
+            "unit": "ms"
+          },
+          {
+            "aggregation": "batch size over the median batch latency",
+            "bounds": [
+              0.0,
+              null
+            ],
+            "concern": "system",
+            "description": "Samples per second one engine serves at the timed batch size.",
+            "direction": "maximize",
+            "id": "throughput_per_s",
+            "unit": "samples/s"
+          },
+          {
+            "aggregation": "maximum free-memory drop while all engines stay resident",
+            "bounds": [
+              0.0,
+              null
+            ],
+            "concern": "system",
+            "description": "Device memory an engine's timed run allocates, in MiB.",
+            "direction": "minimize",
+            "id": "memory_mb",
+            "unit": "MiB"
+          },
+          {
+            "aggregation": "engine file size",
+            "bounds": [
+              0.0,
+              null
+            ],
+            "concern": "system",
+            "description": "Serialized engine size on disk, in MiB.",
+            "direction": "minimize",
+            "id": "engine_mb",
+            "unit": "MiB"
+          }
+        ],
+        "schemas": {
+          "engine-metadata.v1": {
+            "$id": "khai.cv.engine-metadata.v1",
+            "additionalProperties": false,
+            "description": "``engine.json`` (``khai.engine.v1``): one TensorRT engine, what it was built from and on, how, its\ninputs and outputs, its layers by precision and what wrote it.",
+            "properties": {
+              "build": {
+                "additionalProperties": false,
+                "description": "How the engine was built: whether strongly typed (the graph's types decide every layer's precision: a\nquantized export; an unquantized one is built in the builder's FP32, or lowered by it to FP16), the\nbuilder optimization level, the hardware compatibility and the builder workspace.",
+                "properties": {
+                  "hardware_compatibility": {
+                    "description": "Where an engine may run besides the GPU architecture it was built on (TensorRT's hardware\ncompatibility level).",
+                    "enum": [
+                      "none",
+                      "ampere_plus"
+                    ],
+                    "type": "string"
+                  },
+                  "optimization_level": {
+                    "maximum": 5,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "strongly_typed": {
+                    "type": "boolean"
+                  },
+                  "workspace_mb": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "strongly_typed",
+                  "optimization_level",
+                  "hardware_compatibility",
+                  "workspace_mb"
+                ],
+                "type": "object"
+              },
+              "build_seconds": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "engine": {
+                "additionalProperties": false,
+                "description": "One exported file: its relative path, sha256 and size.",
+                "properties": {
+                  "path": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "size_bytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "path",
+                  "sha256",
+                  "size_bytes"
+                ],
+                "type": "object"
+              },
+              "hardware": {
+                "additionalProperties": false,
+                "description": "The GPU and software a deploy worker builds or measures on: an engine runs only on the compute\ncapability and TensorRT version it was built for.",
+                "properties": {
+                  "arch": {
+                    "description": "The CPU architecture of a deploy worker.",
+                    "enum": [
+                      "x86_64",
+                      "aarch64"
+                    ],
+                    "type": "string"
+                  },
+                  "compute_capability": {
+                    "pattern": "^[0-9]+\\.[0-9]+$",
+                    "type": "string"
+                  },
+                  "cuda": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "driver": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "gpu": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "memory_mb": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "mig": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "platform": {
+                    "description": "What kind of GPU a deploy worker has: a discrete (or SBSA) GPU, or a Jetson's integrated one (L4T).",
+                    "enum": [
+                      "discrete",
+                      "jetson"
+                    ],
+                    "type": "string"
+                  },
+                  "tensorrt": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "gpu",
+                  "compute_capability",
+                  "memory_mb",
+                  "driver",
+                  "cuda",
+                  "tensorrt",
+                  "arch",
+                  "platform"
+                ],
+                "type": "object"
+              },
+              "io": {
+                "items": {
+                  "additionalProperties": false,
+                  "description": "An engine input or output: its name, element type, shape (an int per static dimension, a name per\ndynamic one, as in ``export.json``) and, for a dynamic input, the shapes the engine was built for.",
+                  "properties": {
+                    "dtype": {
+                      "description": "An ONNX tensor element type, by its NumPy name.",
+                      "enum": [
+                        "uint8",
+                        "int32",
+                        "int64",
+                        "bool",
+                        "float16",
+                        "bfloat16",
+                        "float32"
+                      ],
+                      "type": "string"
+                    },
+                    "mode": {
+                      "enum": [
+                        "input",
+                        "output"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "profile": {
+                      "additionalProperties": false,
+                      "description": "The optimization profile of a dynamic input: its smallest, tuned-for and largest shapes.",
+                      "properties": {
+                        "max": {
+                          "items": {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        },
+                        "min": {
+                          "items": {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        },
+                        "opt": {
+                          "items": {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "min",
+                        "opt",
+                        "max"
+                      ],
+                      "type": "object"
+                    },
+                    "shape": {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "dtype",
+                    "shape",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 2,
+                "type": "array"
+              },
+              "layers": {
+                "additionalProperties": false,
+                "description": "The engine's layers in total and by the precision of their output (e.g. ``int8``, ``fp16``,\n``fp32``, ``int64``, ``other``).",
+                "properties": {
+                  "by_precision": {
+                    "additionalProperties": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "default": {},
+                    "propertyNames": {
+                      "minLength": 1
+                    },
+                    "type": "object"
+                  },
+                  "total": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "total"
+                ],
+                "type": "object"
+              },
+              "model": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "precision": {
+                "description": "The precision a deployable model runs at (``Deployment.precision``).",
+                "enum": [
+                  "int8",
+                  "fp8",
+                  "fp16",
+                  "fp32"
+                ],
+                "type": "string"
+              },
+              "producer": {
+                "additionalProperties": false,
+                "description": "What wrote the export: the package and its version, and the versions of the libraries that shaped the\ngraphs (e.g. ``torch``, ``onnx``, ``modelopt``).",
+                "properties": {
+                  "libraries": {
+                    "additionalProperties": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
+                  "package": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "version": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "package",
+                  "version"
+                ],
+                "type": "object"
+              },
+              "schema": {
+                "const": "khai.engine.v1",
+                "type": "string"
+              },
+              "source": {
+                "additionalProperties": false,
+                "description": "What an engine was built from, by digest: ``export.json``, the graph (its name and ONNX file) and the\ncheckpoint the export came from (``export.json``'s ``source``).",
+                "properties": {
+                  "checkpoint": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "export": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "graph": {
+                    "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                    "type": "string"
+                  },
+                  "onnx": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "export",
+                  "graph",
+                  "onnx",
+                  "checkpoint"
+                ],
+                "type": "object"
+              },
+              "timing_cache": {
+                "additionalProperties": false,
+                "description": "The timing cache the build used: its digest after the build, and whether an earlier one was reused.",
+                "properties": {
+                  "reused": {
+                    "type": "boolean"
+                  },
+                  "sha256": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "sha256",
+                  "reused"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "schema",
+              "model",
+              "engine",
+              "source",
+              "precision",
+              "hardware",
+              "build",
+              "io",
+              "layers",
+              "build_seconds",
+              "producer"
+            ],
+            "type": "object"
+          },
+          "hardware-profile.v1": {
+            "$id": "khai.cv.hardware-profile.v1",
+            "additionalProperties": false,
+            "description": "The GPU and software a deploy worker builds or measures on: an engine runs only on the compute\ncapability and TensorRT version it was built for.",
+            "properties": {
+              "arch": {
+                "description": "The CPU architecture of a deploy worker.",
+                "enum": [
+                  "x86_64",
+                  "aarch64"
+                ],
+                "type": "string"
+              },
+              "compute_capability": {
+                "pattern": "^[0-9]+\\.[0-9]+$",
+                "type": "string"
+              },
+              "cuda": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "driver": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "gpu": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "memory_mb": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "mig": {
+                "default": false,
+                "type": "boolean"
+              },
+              "platform": {
+                "description": "What kind of GPU a deploy worker has: a discrete (or SBSA) GPU, or a Jetson's integrated one (L4T).",
+                "enum": [
+                  "discrete",
+                  "jetson"
+                ],
+                "type": "string"
+              },
+              "tensorrt": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "gpu",
+              "compute_capability",
+              "memory_mb",
+              "driver",
+              "cuda",
+              "tensorrt",
+              "arch",
+              "platform"
+            ],
+            "type": "object"
+          }
+        },
+        "slots": {
+          "engine": "tao-deploy/engine@1"
+        },
+        "steps": {
+          "check_deployment": {
+            "build": [
+              {
+                "component": "student.check-deployment",
+                "request": {
+                  "compiled": {
+                    "$slot": "engine"
+                  },
+                  "deployment": {
+                    "$option": "deployment"
+                  },
+                  "guards": {
+                    "$state": "kpi",
+                    "path": [
+                      "guards"
+                    ]
+                  },
+                  "model": {
+                    "$binding": "model"
+                  },
+                  "schema_version": 1
+                },
+                "stop_if": [
+                  {
+                    "cause": "deployment_met",
+                    "equals": true,
+                    "path": [
+                      "holds"
+                    ]
+                  }
+                ],
+                "when": {
+                  "$state": "kpi",
+                  "path": [
+                    "guards"
+                  ]
+                }
+              },
+              {
+                "component": "student.check-deployment",
+                "request": {
+                  "compiled": {
+                    "$slot": "engine"
+                  },
+                  "deployment": {
+                    "$option": "deployment"
+                  },
+                  "guards": [],
+                  "model": {
+                    "$binding": "model"
+                  },
+                  "schema_version": 1
+                },
+                "stop_if": [
+                  {
+                    "cause": "deployment_met",
+                    "equals": true,
+                    "path": [
+                      "holds"
+                    ]
+                  }
+                ],
+                "when": {
+                  "$not": {
+                    "$state": "kpi",
+                    "path": [
+                      "guards"
+                    ]
+                  }
+                }
+              }
+            ],
+            "gear": "model_gear",
+            "kind": "deployment-checker",
+            "needs": [
+              "engine"
+            ],
+            "operation": "measure",
+            "options": {
+              "deployment": {
+                "configurable": true,
+                "required": true,
+                "type": "deployment"
+              }
+            },
+            "summary": "Measure compiled engines on the deployment worker with synthetic inputs; ends the run when the system guards hold."
+          },
+          "compile": {
+            "build": [
+              {
+                "component": "student.compile",
+                "give": {
+                  "engine": []
+                },
+                "request": {
+                  "deployment": {
+                    "$option": "deployment"
+                  },
+                  "exported": {
+                    "$slot": "exported"
+                  },
+                  "model": {
+                    "$binding": "model"
+                  },
+                  "schema_version": 1
+                }
+              }
+            ],
+            "gear": "model_gear",
+            "gives": [
+              "engine"
+            ],
+            "kind": "compiler",
+            "needs": [
+              "exported"
+            ],
+            "operation": "compile",
+            "options": {
+              "deployment": {
+                "configurable": true,
+                "required": true,
+                "type": "deployment"
+              }
+            },
+            "summary": "Build an engine per exported graph for the deployment target (TensorRT, strongly typed: the export's precision), on the target's GPU; writes engine.json (khai.engine.v1) beside each engine."
+          },
+          "engine_eval": {
+            "build": [
+              {
+                "component": "student.engine-eval",
+                "give": {
+                  "predictions": [
+                    "predictions"
+                  ]
+                },
+                "id": "infer",
+                "request": {
+                  "compiled": {
+                    "$slot": "engine"
+                  },
+                  "dataset_role": {
+                    "$option": "role"
+                  },
+                  "exported": {
+                    "$slot": "exported"
+                  },
+                  "kpi": {
+                    "$state": "kpi"
+                  },
+                  "method": {
+                    "name": "trt_accuracy"
+                  },
+                  "model": {
+                    "$binding": "model"
+                  },
+                  "schema_version": 1,
+                  "task": {
+                    "$binding": "spec.task_profile"
+                  },
+                  "unlabeled_dataset": {
+                    "$dataset": {
+                      "$option": "role"
+                    }
+                  }
+                }
+              },
+              {
+                "capability": "evaluate_predictions",
+                "give": {
+                  "evaluation": []
+                },
+                "of": "task",
+                "request": {
+                  "binding_digest": {
+                    "$binding": "fingerprint"
+                  },
+                  "checkpoint": {
+                    "$slot": "engine",
+                    "path": [
+                      "checkpoint"
+                    ]
+                  },
+                  "dataset": {
+                    "$dataset": {
+                      "$option": "role"
+                    }
+                  },
+                  "dataset_role": {
+                    "$option": "role"
+                  },
+                  "predictions": {
+                    "$slot": "predictions"
+                  },
+                  "schema_version": 1,
+                  "task": {
+                    "$binding": "spec.task_profile"
+                  },
+                  "task_options": {
+                    "$state": "scoring"
+                  }
+                }
+              }
+            ],
+            "gear": "model_gear",
+            "gives": [
+              "evaluation",
+              "predictions"
+            ],
+            "kind": "engine-evaluator",
+            "needs": [
+              "engine",
+              "exported"
+            ],
+            "operation": "evaluate",
+            "options": {
+              "deployment": {
+                "configurable": true,
+                "required": true,
+                "type": "deployment"
+              },
+              "role": {
+                "default": "proxy",
+                "type": "role"
+              }
+            },
+            "roles": [
+              "role"
+            ],
+            "summary": "Infer a compiled engine on a dataset role's images (labels never leave the sealed snapshot's staging) and score the predictions with the task's staged scorer bundle \u2014 the engine-side counterpart of student_eval."
+          },
+          "measure_students": {
+            "gear": "model_gear",
+            "gives": [
+              "students"
+            ],
+            "kind": "deployment-checker",
+            "needs": [
+              "students"
+            ],
+            "operation": "measure",
+            "options": {
+              "deployment": {
+                "configurable": true,
+                "required": true,
+                "type": "deployment"
+              }
+            },
+            "summary": "Profile every candidate on the deployment target before any training; drops those that cannot meet the limits."
+          },
+          "student_eval": {
+            "gear": "model_gear",
+            "gives": [
+              "scores"
+            ],
+            "kind": "student-evaluator",
+            "layout": "model.student_eval.layout",
+            "needs": [
+              "{of}"
+            ],
+            "operation": "evaluate",
+            "options": {
+              "deployment": {
+                "configurable": true,
+                "required": true,
+                "type": "deployment"
+              },
+              "of": {
+                "choices": [
+                  "students",
+                  "student"
+                ],
+                "default": "students",
+                "type": "slot"
+              },
+              "role": {
+                "default": "proxy",
+                "type": "role"
+              }
+            },
+            "roles": [
+              "role"
+            ],
+            "summary": "Score students with the task's shared evaluation and measure them on the deployment target (Pareto inputs)."
+          }
+        },
+        "workflows": {}
+      }
+    },
+    "job_states": {
+      "failed": "read result.json (JobFailure) if present, else the logs",
+      "succeeded": "read result.json (PackResult)",
+      "unknown": "read the status of result.json if present"
+    },
+    "methods": {
+      "compile.tensorrt": {
+        "accepts": {
+          "formats": [
+            "onnx"
+          ],
+          "kind": "khai/model-export@1"
+        },
+        "built": true,
+        "converts": [
+          {
+            "from": "fp32",
+            "params": {
+              "strict_precision": false
+            },
+            "to": "fp16"
+          }
+        ],
+        "defaults": {
+          "batch": {
+            "max": 32,
+            "min": 1,
+            "opt": 8
+          },
+          "hardware_compatibility": "none",
+          "optimization_level": 3,
+          "strict_precision": true,
+          "timing_cache": true,
+          "workspace_mb": 8192
+        },
+        "module_default": true,
+        "operation": "compile",
+        "schema": {
+          "$defs": {
+            "BatchRange": {
+              "additionalProperties": false,
+              "description": "The batch sizes an engine is built for: the smallest, the one it is tuned for and the largest.",
+              "properties": {
+                "max": {
+                  "minimum": 1,
+                  "title": "Max",
+                  "type": "integer"
+                },
+                "min": {
+                  "minimum": 1,
+                  "title": "Min",
+                  "type": "integer"
+                },
+                "opt": {
+                  "minimum": 1,
+                  "title": "Opt",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "min",
+                "opt",
+                "max"
+              ],
+              "title": "BatchRange",
+              "type": "object"
+            },
+            "HardwareCompatibility": {
+              "description": "Where an engine may run besides the GPU architecture it was built on (TensorRT's hardware\ncompatibility level).",
+              "enum": [
+                "none",
+                "ampere_plus"
+              ],
+              "title": "HardwareCompatibility",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "description": "TensorRT engine build: the builder workspace and optimization level, the batch range of the dynamic\nbatch axis (the only dynamic axis an engine takes), where else the engine may run, whether a timing\ncache is kept, and whether a deployment precision other than the export's fails the build. A quantized\nexport is built strongly typed (the graph's types decide each layer's precision); an unquantized one in\nFP32, or lowered to FP16 by the builder when the deployment asks for FP16 and ``strict_precision`` is\nfalse.",
+          "properties": {
+            "batch": {
+              "$ref": "#/$defs/BatchRange"
+            },
+            "hardware_compatibility": {
+              "$ref": "#/$defs/HardwareCompatibility"
+            },
+            "optimization_level": {
+              "maximum": 5,
+              "minimum": 0,
+              "title": "Optimization Level",
+              "type": "integer"
+            },
+            "strict_precision": {
+              "title": "Strict Precision",
+              "type": "boolean"
+            },
+            "timing_cache": {
+              "title": "Timing Cache",
+              "type": "boolean"
+            },
+            "workspace_mb": {
+              "minimum": 1,
+              "title": "Workspace Mb",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "workspace_mb",
+            "optimization_level",
+            "batch",
+            "hardware_compatibility",
+            "timing_cache",
+            "strict_precision"
+          ],
+          "title": "TensorRT",
+          "type": "object"
+        }
+      },
+      "measure.trt_accuracy": {
+        "built": true,
+        "defaults": {
+          "batch": 32
+        },
+        "operation": "measure",
+        "schema": {
+          "additionalProperties": false,
+          "description": "Scoring a TensorRT engine: run it on the request's dataset, ``batch`` samples at a time, and score\nthe predictions with the task's shared evaluation.",
+          "properties": {
+            "batch": {
+              "minimum": 1,
+              "title": "Batch",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "batch"
+          ],
+          "title": "TrtAccuracy",
+          "type": "object"
+        }
+      },
+      "measure.trt_latency": {
+        "built": true,
+        "defaults": {
+          "batch": 1,
+          "combine": "sum",
+          "timed_runs": 100,
+          "use_samples": false,
+          "warmup_runs": 10
+        },
+        "module_default": true,
+        "operation": "measure",
+        "schema": {
+          "additionalProperties": false,
+          "description": "Timing a TensorRT engine on the deploy worker's GPU: untimed warm-up runs, then timed runs (CUDA\nevents) at ``batch``; ``use_samples`` feeds samples of the request's dataset instead of inputs of the\nengine's shapes and types.",
+          "properties": {
+            "batch": {
+              "minimum": 1,
+              "title": "Batch",
+              "type": "integer"
+            },
+            "combine": {
+              "minLength": 1,
+              "title": "Combine",
+              "type": "string"
+            },
+            "timed_runs": {
+              "minimum": 1,
+              "title": "Timed Runs",
+              "type": "integer"
+            },
+            "use_samples": {
+              "title": "Use Samples",
+              "type": "boolean"
+            },
+            "warmup_runs": {
+              "minimum": 1,
+              "title": "Warmup Runs",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "warmup_runs",
+            "timed_runs",
+            "batch",
+            "use_samples",
+            "combine"
+          ],
+          "title": "TrtLatency",
+          "type": "object"
+        }
+      }
+    },
+    "metrics": {
+      "abs_rel": {
+        "definition": {
+          "aggregation": "mean over images",
+          "bounds": [
+            null,
+            null
+          ],
+          "description": "Mean |pred - gt| / gt over valid pixels.",
+          "direction": "minimize",
+          "id": "abs_rel",
+          "unit": "fraction"
+        },
+        "sha256": "dac3a0de93557bb32329416f0cbb9f138a80f65bb69f2fe5f2f6f2e17da0906c"
+      },
+      "accuracy_50": {
+        "definition": {
+          "aggregation": "mean over expressions",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Expressions whose top-scoring box hits a referred region at IoU >= 0.5, or whose no-target decision is correct.",
+          "direction": "maximize",
+          "id": "accuracy_50",
+          "unit": "fraction"
+        },
+        "sha256": "644d6ff4115736f2890a174de3dd20a7d4d94ec05e4d63215aff7364a32ad805"
+      },
+      "aligned_abs_rel": {
+        "definition": {
+          "aggregation": "mean over images",
+          "bounds": [
+            null,
+            null
+          ],
+          "description": "AbsRel after per-image inverse-depth scale/shift alignment.",
+          "direction": "minimize",
+          "id": "aligned_abs_rel",
+          "unit": "fraction"
+        },
+        "sha256": "8f0939b83fffa590e70ec5b74f68a0fab7ae248fdd5f1ad113051087b711486b"
+      },
+      "aligned_delta1": {
+        "definition": {
+          "aggregation": "mean over images",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "delta < 1.25 after alignment.",
+          "direction": "maximize",
+          "id": "aligned_delta1",
+          "unit": "fraction"
+        },
+        "sha256": "c487b200e4552ec254d33be364ef0128d39eeac494ad94dabd2e9b8f2def14ce"
+      },
+      "bad_1px": {
+        "definition": {
+          "aggregation": "valid pixels over the dataset",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Pixels with error > 1 px.",
+          "direction": "minimize",
+          "id": "bad_1px",
+          "unit": "fraction"
+        },
+        "sha256": "1f3d68db44906c065dd806a79d3987b1b1e4ceee640e986d94ed68fdf1786d4c"
+      },
+      "bad_3px": {
+        "definition": {
+          "aggregation": "valid pixels over the dataset",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Pixels with error > 3 px.",
+          "direction": "minimize",
+          "id": "bad_3px",
+          "unit": "fraction"
+        },
+        "sha256": "fd03cd32dde8b5844aa8ac7d57e9c7b5b7f0f9a843247a6652e8d9c050254e67"
+      },
+      "bbox_map": {
+        "definition": {
+          "aggregation": "dataset precision-recall per class and threshold",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "COCO AP averaged over IoU 0.50:0.95 and classes with ground truth (101-point interpolation).",
+          "direction": "maximize",
+          "id": "bbox_map",
+          "unit": "fraction"
+        },
+        "sha256": "3701af9a498c10fb579dd1d672e3c819148070538e82c2e93fe56000a4837185"
+      },
+      "bbox_map_50": {
+        "definition": {
+          "aggregation": "dataset precision-recall per class",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "COCO AP at IoU 0.50, averaged over classes with ground truth.",
+          "direction": "maximize",
+          "id": "bbox_map_50",
+          "unit": "fraction"
+        },
+        "sha256": "7b5b69a65e7a7a48e16eed3891d1f7a48edc9f691f8850318a3e0105a53a6aa5"
+      },
+      "d1": {
+        "definition": {
+          "aggregation": "valid pixels over the dataset",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Outlier pixels: error > 3 px and > 5% of the true disparity.",
+          "direction": "minimize",
+          "id": "d1",
+          "unit": "fraction"
+        },
+        "sha256": "ebc6cfa8c260d2e529f304fb19c2c6aca719dab495d4ff4a3db4c16d143029bf"
+      },
+      "delta1": {
+        "definition": {
+          "aggregation": "mean over images",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Pixels with max(pred/gt, gt/pred) < 1.25.",
+          "direction": "maximize",
+          "id": "delta1",
+          "unit": "fraction"
+        },
+        "sha256": "a51f6f48b09e685e6d117f7390bfcd32d84222e73b448c105909c60850e96fe2"
+      },
+      "engine_mb": {
+        "definition": {
+          "aggregation": "engine file size",
+          "bounds": [
+            0.0,
+            null
+          ],
+          "concern": "system",
+          "description": "Serialized engine size on disk, in MiB.",
+          "direction": "minimize",
+          "id": "engine_mb",
+          "unit": "MiB"
+        },
+        "sha256": "a9435fc2f687d8d0ee2d9c796608085afa0969203fbac3bb2f52f4b5787a50a6"
+      },
+      "epe": {
+        "definition": {
+          "aggregation": "valid pixels over the dataset",
+          "bounds": [
+            null,
+            null
+          ],
+          "description": "Mean absolute disparity error (end-point error) in pixels.",
+          "direction": "minimize",
+          "id": "epe",
+          "unit": "pixels"
+        },
+        "sha256": "7965bdab4f9f89581126f396ebbe52a83db8adb77ff52fe47ed0f6fa692b75df"
+      },
+      "grounding_map_50": {
+        "definition": {
+          "aggregation": "dataset precision-recall",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Class-agnostic COCO AP at IoU 0.50 over all predicted boxes.",
+          "direction": "maximize",
+          "id": "grounding_map_50",
+          "unit": "fraction"
+        },
+        "sha256": "3b54c1d545db082247771b17d5738a60e3e2a48d34f54d8f0b49be60e2266e32"
+      },
+      "latency_ms": {
+        "definition": {
+          "aggregation": "median of the timed runs' batch latencies; summed over a multi-graph engine's graphs",
+          "bounds": [
+            0.0,
+            null
+          ],
+          "concern": "system",
+          "description": "Median engine latency over the timed runs, on the deployment target.",
+          "direction": "minimize",
+          "id": "latency_ms",
+          "unit": "ms"
+        },
+        "sha256": "47005c16e870ca99ae5bccbad67ce3003b1522d29086e40a47a7eac514b12250"
+      },
+      "latency_p95_ms": {
+        "definition": {
+          "aggregation": "p95 of the timed runs' batch latencies",
+          "bounds": [
+            0.0,
+            null
+          ],
+          "concern": "system",
+          "description": "95th-percentile engine latency over the timed runs, on the deployment target.",
+          "direction": "minimize",
+          "id": "latency_p95_ms",
+          "unit": "ms"
+        },
+        "sha256": "dfdca1351bfc9ded8ffbc91b193ce77847924d19b8c90390b099fa4e25a01d0f"
+      },
+      "mask_map": {
+        "definition": {
+          "aggregation": "dataset precision-recall per class and threshold",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "COCO mask AP averaged over IoU 0.50:0.95 and classes with ground truth.",
+          "direction": "maximize",
+          "id": "mask_map",
+          "unit": "fraction"
+        },
+        "sha256": "1a8fee34640d1ed980f00f5779d2181b75068c7186d934ec8737284c879c65b0"
+      },
+      "mask_map_50": {
+        "definition": {
+          "aggregation": "dataset precision-recall per class",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "COCO mask AP at IoU 0.50.",
+          "direction": "maximize",
+          "id": "mask_map_50",
+          "unit": "fraction"
+        },
+        "sha256": "1527c974e4a83d2b75cb419000ca3ee41a260e8fc95eed57bef023c7a24bb254"
+      },
+      "mean_expression_iou": {
+        "definition": {
+          "aggregation": "mean over expressions",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Mean over expressions of mask IoU; a correct no-target decision scores 1, a wrong one 0.",
+          "direction": "maximize",
+          "id": "mean_expression_iou",
+          "unit": "fraction"
+        },
+        "sha256": "63b0bc28fdb5859eb4d4e564c0f95567bfbc5a95a804f2a661211f371c0e892a"
+      },
+      "memory_mb": {
+        "definition": {
+          "aggregation": "maximum free-memory drop while all engines stay resident",
+          "bounds": [
+            0.0,
+            null
+          ],
+          "concern": "system",
+          "description": "Device memory an engine's timed run allocates, in MiB.",
+          "direction": "minimize",
+          "id": "memory_mb",
+          "unit": "MiB"
+        },
+        "sha256": "99f273146c311a173d35678f6966a82237b6fa35ed0f237c71444812637dc702"
+      },
+      "miou": {
+        "definition": {
+          "aggregation": "dataset per-class IoU, then unweighted class mean",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Mean over evaluated classes of dataset IoU (sum of intersections / sum of unions); classes absent from both target and prediction are excluded.",
+          "direction": "maximize",
+          "id": "miou",
+          "unit": "fraction"
+        },
+        "sha256": "e79041c3738e4b45c36e049b4abe7f80f4015fdb2205b549c2943bc4c780883d"
+      },
+      "no_target_accuracy": {
+        "definition": {
+          "aggregation": "mean over expressions without targets",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Expressions without a target that are predicted to have none.",
+          "direction": "maximize",
+          "id": "no_target_accuracy",
+          "unit": "fraction"
+        },
+        "sha256": "56bed6bca48220fd7464b0b988ac2b2d513f7d10b42380c01f7f1a09ad4d7700"
+      },
+      "pixel_accuracy": {
+        "definition": {
+          "aggregation": "dataset pixel counts",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Correct non-ignored pixels / non-ignored pixels.",
+          "direction": "maximize",
+          "id": "pixel_accuracy",
+          "unit": "fraction"
+        },
+        "sha256": "4896713e0a33347cacb727e41fd48acd711454d273b03929bf80be028c181b6f"
+      },
+      "pq": {
+        "definition": {
+          "aggregation": "dataset per-class counts, then class mean",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Panoptic quality: per class, summed matched IoU / (TP + FP/2 + FN/2); mean over classes with any segment.",
+          "direction": "maximize",
+          "id": "pq",
+          "unit": "fraction"
+        },
+        "sha256": "0340b34b176835cd0b8fa0a55562b6aa4d39a189a48da87e0bbaacf3f0b6d517"
+      },
+      "recall_at_1": {
+        "definition": {
+          "aggregation": "mean over evaluable queries",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Queries whose nearest gallery item is relevant.",
+          "direction": "maximize",
+          "id": "recall_at_1",
+          "unit": "fraction"
+        },
+        "sha256": "45945778423bda7c904909e622f9ebe15d8f8bf8fa22e813f35539b767139b6c"
+      },
+      "recall_at_5": {
+        "definition": {
+          "aggregation": "mean over evaluable queries",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Queries with a relevant item in the top 5.",
+          "direction": "maximize",
+          "id": "recall_at_5",
+          "unit": "fraction"
+        },
+        "sha256": "94620375aa2bf93c16b9faee2edf60a2d1e4b372bc981d515a4ff144f62902e2"
+      },
+      "retrieval_map": {
+        "definition": {
+          "aggregation": "mean over evaluable queries",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Mean over queries of average precision of the cosine ranking.",
+          "direction": "maximize",
+          "id": "retrieval_map",
+          "unit": "fraction"
+        },
+        "sha256": "cdb24c90e9310d0753f9f8dd7259fc2a825a2302e9b98c0a87834212d7e080ec"
+      },
+      "rmse": {
+        "definition": {
+          "aggregation": "mean over images",
+          "bounds": [
+            null,
+            null
+          ],
+          "description": "Root mean squared error in meters.",
+          "direction": "minimize",
+          "id": "rmse",
+          "unit": "meters"
+        },
+        "sha256": "87de2af277de3c345b2e38319f8626ac3e2e16b081a1de4682189c6231c9c551"
+      },
+      "rq": {
+        "definition": {
+          "aggregation": "dataset per-class counts, then class mean",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Recognition quality: TP / (TP + FP/2 + FN/2) per class; class mean.",
+          "direction": "maximize",
+          "id": "rq",
+          "unit": "fraction"
+        },
+        "sha256": "86b25570e09f795876eb5cbf8fc0bfb44a1c630fd9e47aca461628da622924cd"
+      },
+      "sq": {
+        "definition": {
+          "aggregation": "dataset per-class counts, then class mean",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Segmentation quality: mean matched IoU per class (0 when a class has no match); class mean.",
+          "direction": "maximize",
+          "id": "sq",
+          "unit": "fraction"
+        },
+        "sha256": "ec0d1b25eb3517a3d5652024714a27bf33c6428c145cbf7e0742188cb50d1b4b"
+      },
+      "target_accuracy": {
+        "definition": {
+          "aggregation": "mean over expressions with targets",
+          "bounds": [
+            0.0,
+            1.0
+          ],
+          "description": "Expressions with a target that are predicted to have one.",
+          "direction": "maximize",
+          "id": "target_accuracy",
+          "unit": "fraction"
+        },
+        "sha256": "2593ba2d3c8113710c3c31d9248e52187032f5696a2eebd7bcdade31439d73e1"
+      },
+      "throughput_per_s": {
+        "definition": {
+          "aggregation": "batch size over the median batch latency",
+          "bounds": [
+            0.0,
+            null
+          ],
+          "concern": "system",
+          "description": "Samples per second one engine serves at the timed batch size.",
+          "direction": "maximize",
+          "id": "throughput_per_s",
+          "unit": "samples/s"
+        },
+        "sha256": "43f6502366e8fbe467645d24dc9bc17b8518d5d99d5f79707c60d00531794e74"
+      }
+    },
+    "models": [],
+    "payload_type": "khai.cv.op.v1",
+    "plugins": {
+      "deploy": {
+        "khai_api": {
+          "core": 1,
+          "op": 1
+        }
+      }
+    },
+    "provides": {},
+    "scorer_bundles": {},
+    "scorer_runtime": {
+      "api": 1,
+      "numpy": "2.5.5",
+      "python": "3.12.13"
+    },
+    "scoring": {},
+    "slots": {
+      "model": {
+        "data_module": "khai_pytorch.ops.components.data_module:DataModule",
+        "embedder": "khai_pytorch.ops.components.embedder:Embedder",
+        "evaluator": "khai_pytorch.ops.components.evaluator:Evaluator",
+        "exporter": "khai_pytorch.ops.components.exporter:Exporter",
+        "inferencer": "khai_pytorch.ops.components.inferencer:Inferencer",
+        "trainer": "khai_pytorch.ops.components.trainer:Trainer"
+      }
+    },
+    "stacks": {
+      "deploy": {
+        "compile": [
+          "tensorrt"
+        ],
+        "measure": [
+          "trt_accuracy",
+          "trt_latency"
+        ]
+      }
+    },
+    "task_analyzers": {},
+    "tasks": {
+      "depth.metric.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "depth.raster",
+            "description": "Depth in meters aligned with the image (.npy or 16-bit image raster); optional binary valid_mask; pixels outside (min_value, max_value] are not evaluated.",
+            "prediction": "{\"depth\": float array (H, W) in meters}",
+            "row_schema": {
+              "description": "depth target in meters",
+              "properties": {
+                "file_name": {
+                  "type": "string"
+                },
+                "scene": {
+                  "type": "string"
+                },
+                "target": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "path"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "valid_mask": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "path"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "file_name",
+                "target"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "depth",
+          "description": "Predict the distance in meters of the surface seen at every pixel of a single image.",
+          "id": "depth.metric.v1",
+          "metrics": [
+            {
+              "aggregation": "mean over images",
+              "bounds": [
+                null,
+                null
+              ],
+              "description": "Mean |pred - gt| / gt over valid pixels.",
+              "direction": "minimize",
+              "id": "abs_rel",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "mean over images",
+              "bounds": [
+                null,
+                null
+              ],
+              "description": "Root mean squared error in meters.",
+              "direction": "minimize",
+              "id": "rmse",
+              "unit": "meters"
+            },
+            {
+              "aggregation": "mean over images",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Pixels with max(pred/gt, gt/pred) < 1.25.",
+              "direction": "maximize",
+              "id": "delta1",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "max_value": {
+                "default": null,
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "min_value": {
+                "default": 0.0,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "protocol": "khai-depth-metric.v1",
+          "protocol_params": {
+            "delta1_ratio": 1.25,
+            "epsilon": 1e-12
+          },
+          "title": "Metric depth estimation",
+          "version": "1.0.0"
+        },
+        "sha256": "84748382f14b2e5c6bdbf00ede52bc19b124b4cec5d2725f79fb457eede6355b"
+      },
+      "depth.relative.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "depth.raster",
+            "description": "Ground-truth depth aligned with the image; the prediction is aligned to it per image by least-squares scale and shift in inverse depth before scoring.",
+            "prediction": "{\"depth\": float array (H, W), relative depth (larger = farther)}",
+            "row_schema": {
+              "description": "depth target (any consistent unit)",
+              "properties": {
+                "file_name": {
+                  "type": "string"
+                },
+                "scene": {
+                  "type": "string"
+                },
+                "target": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "path"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "valid_mask": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "path"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "file_name",
+                "target"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "depth",
+          "description": "Predict the depth ordering and proportions of a single image, up to an unknown scale and shift.",
+          "id": "depth.relative.v1",
+          "metrics": [
+            {
+              "aggregation": "mean over images",
+              "bounds": [
+                null,
+                null
+              ],
+              "description": "AbsRel after per-image inverse-depth scale/shift alignment.",
+              "direction": "minimize",
+              "id": "aligned_abs_rel",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "mean over images",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "delta < 1.25 after alignment.",
+              "direction": "maximize",
+              "id": "aligned_delta1",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "max_value": {
+                "default": null,
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "min_value": {
+                "default": 0.0,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "protocol": "khai-depth-relative-ssi.v1",
+          "protocol_params": {
+            "delta1_ratio": 1.25
+          },
+          "title": "Relative depth estimation",
+          "version": "1.0.0"
+        },
+        "sha256": "bd6277a32750ce56a38113cb8d2e8fa0a26cdd5a6891fa757e6abade9051e274"
+      },
+      "depth.stereo.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "stereo.disparity",
+            "description": "file_name is the left image and right_file_name the right image; target is ground-truth disparity in pixels with an optional binary valid_mask.",
+            "prediction": "{\"disparity\": float array (H, W) in pixels}",
+            "row_schema": {
+              "description": "disparity target in pixels",
+              "properties": {
+                "file_name": {
+                  "type": "string"
+                },
+                "scene": {
+                  "type": "string"
+                },
+                "target": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "path"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "valid_mask": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "path"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "file_name",
+                "right_file_name",
+                "target"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "depth",
+          "description": "Predict per-pixel disparity between a rectified left/right image pair (left image reference).",
+          "id": "depth.stereo.v1",
+          "metrics": [
+            {
+              "aggregation": "valid pixels over the dataset",
+              "bounds": [
+                null,
+                null
+              ],
+              "description": "Mean absolute disparity error (end-point error) in pixels.",
+              "direction": "minimize",
+              "id": "epe",
+              "unit": "pixels"
+            },
+            {
+              "aggregation": "valid pixels over the dataset",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Outlier pixels: error > 3 px and > 5% of the true disparity.",
+              "direction": "minimize",
+              "id": "d1",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "valid pixels over the dataset",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Pixels with error > 1 px.",
+              "direction": "minimize",
+              "id": "bad_1px",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "valid pixels over the dataset",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Pixels with error > 3 px.",
+              "direction": "minimize",
+              "id": "bad_3px",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "invalid_error": {
+                "default": 1000.0,
+                "exclusiveMinimum": 3,
+                "type": "number"
+              },
+              "max_value": {
+                "default": null,
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "min_value": {
+                "default": 0.0,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "protocol": "khai-stereo-epe-d1.v1",
+          "protocol_params": {
+            "bad_pixel_errors": {
+              "bad_1px": 1,
+              "bad_3px": 3
+            },
+            "d1_error_pixels": 3,
+            "d1_relative_error": 0.05
+          },
+          "title": "Stereo depth estimation",
+          "version": "1.0.0"
+        },
+        "sha256": "87fd8d36f3d3efde71004f18bdf22477600f8ce4063af53d8114b9aec24935be"
+      },
+      "detection.boxes.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "detection.coco-boxes",
+            "description": "Per image: objects with class_id and an xyxy box in original pixels; iscrowd objects are matched but never counted as missed.",
+            "prediction": "{\"boxes\": [{\"class_id\", \"box\": [x0, y0, x1, y1], \"score\": 0..1}]}",
+            "row_schema": {
+              "properties": {
+                "annotations": {
+                  "items": {
+                    "properties": {
+                      "box": {
+                        "items": {
+                          "type": "number"
+                        },
+                        "maxItems": 4,
+                        "minItems": 4,
+                        "type": "array"
+                      },
+                      "class_id": {
+                        "type": [
+                          "integer",
+                          "string"
+                        ]
+                      },
+                      "iscrowd": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "class_id",
+                      "box"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "file_name": {
+                  "type": "string"
+                },
+                "image_id": {
+                  "type": [
+                    "integer",
+                    "string"
+                  ]
+                },
+                "sample_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_name",
+                "annotations"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "detection",
+          "description": "Locate every object of a fixed class vocabulary with a class-labelled box.",
+          "id": "detection.boxes.v1",
+          "metrics": [
+            {
+              "aggregation": "dataset precision-recall per class and threshold",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "COCO AP averaged over IoU 0.50:0.95 and classes with ground truth (101-point interpolation).",
+              "direction": "maximize",
+              "id": "bbox_map",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "dataset precision-recall per class",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "COCO AP at IoU 0.50, averaged over classes with ground truth.",
+              "direction": "maximize",
+              "id": "bbox_map_50",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          },
+          "protocol": "khai-coco-bbox-map.v1",
+          "protocol_params": {},
+          "title": "Object detection",
+          "version": "1.0.0"
+        },
+        "sha256": "9502585ef56b751ba37d37be50011b45a7282b0610282e7c228a7be54aaf0d7d"
+      },
+      "detection.grounding.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "grounding.boxes",
+            "description": "One row per expression: the expression and its referred regions as xyxy boxes (grounding.regions[].bbox); an empty region list means no target.",
+            "prediction": "{\"boxes\": [{\"box\": [x0, y0, x1, y1], \"score\": 0..1}], \"no_target\": bool}",
+            "row_schema": {
+              "properties": {
+                "file_name": {
+                  "type": "string"
+                },
+                "grounding": {
+                  "properties": {
+                    "expression": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "regions": {
+                      "items": {
+                        "properties": {
+                          "bbox": {
+                            "items": {
+                              "type": "number"
+                            },
+                            "maxItems": 4,
+                            "minItems": 4,
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "bbox"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "expression",
+                    "regions"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "file_name",
+                "grounding"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "detection",
+          "description": "Box the object(s) a natural-language expression refers to, or decide that nothing matches.",
+          "id": "detection.grounding.v1",
+          "metrics": [
+            {
+              "aggregation": "mean over expressions",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Expressions whose top-scoring box hits a referred region at IoU >= 0.5, or whose no-target decision is correct.",
+              "direction": "maximize",
+              "id": "accuracy_50",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "dataset precision-recall",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Class-agnostic COCO AP at IoU 0.50 over all predicted boxes.",
+              "direction": "maximize",
+              "id": "grounding_map_50",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "mean over expressions with targets",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Expressions with a target that are predicted to have one.",
+              "direction": "maximize",
+              "id": "target_accuracy",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "mean over expressions without targets",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Expressions without a target that are predicted to have none.",
+              "direction": "maximize",
+              "id": "no_target_accuracy",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          },
+          "protocol": "khai-grounding-acc50.v1",
+          "protocol_params": {
+            "accuracy_iou": 0.5
+          },
+          "title": "Phrase-grounded box detection",
+          "version": "1.0.0"
+        },
+        "sha256": "2c2f5ddd40a2e74ade91406eca59fc096868367a0f6c6cc1648957a73c2f4285"
+      },
+      "embedding.retrieval.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "retrieval.identities",
+            "description": "One row per image with a stable sample_id, an identity label (relevance = same identity) and an optional role: query, gallery or both (default). Self matches are excluded.",
+            "prediction": "{\"embedding\": float vector (same dimension for every image)}",
+            "row_schema": {
+              "properties": {
+                "file_name": {
+                  "type": "string"
+                },
+                "identity": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                },
+                "role": {
+                  "enum": [
+                    "query",
+                    "gallery",
+                    "both"
+                  ]
+                },
+                "sample_id": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sample_id",
+                "file_name",
+                "identity"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "embedding",
+          "description": "Embed images so that images of the same identity are nearest neighbours.",
+          "id": "embedding.retrieval.v1",
+          "metrics": [
+            {
+              "aggregation": "mean over evaluable queries",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Mean over queries of average precision of the cosine ranking.",
+              "direction": "maximize",
+              "id": "retrieval_map",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "mean over evaluable queries",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Queries whose nearest gallery item is relevant.",
+              "direction": "maximize",
+              "id": "recall_at_1",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "mean over evaluable queries",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Queries with a relevant item in the top 5.",
+              "direction": "maximize",
+              "id": "recall_at_5",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "trace_depth": {
+                "default": 0,
+                "description": "Per evaluable query, also report top_ids (the nearest gallery items) and gt_ids (the relevant items), both in ranking order and at most this many each. 0: report neither; the measurement is unchanged.",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "protocol": "khai-retrieval-cosine-map.v2",
+          "protocol_params": {
+            "default_role": "both",
+            "gallery_roles": [
+              "gallery",
+              "both"
+            ],
+            "recall_depth": 5
+          },
+          "title": "Vision encoder evaluated by retrieval",
+          "version": "1.0.0"
+        },
+        "sha256": "8615de65bc6539df4705b9a5ad8dd92f7aed4539055f392269591b4cdbdac769"
+      },
+      "segmentation.instance.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "instance.coco-masks",
+            "description": "Per image: objects with class_id and a COCO RLE mask at original resolution; iscrowd objects are matched but never counted as missed.",
+            "prediction": "{\"instances\": [{\"class_id\", \"score\": 0..1, \"mask\": bool array (H, W) or COCO RLE}]}",
+            "row_schema": {
+              "properties": {
+                "annotations": {
+                  "items": {
+                    "properties": {
+                      "class_id": {
+                        "type": [
+                          "integer",
+                          "string"
+                        ]
+                      },
+                      "iscrowd": {
+                        "type": "boolean"
+                      },
+                      "mask": {
+                        "required": [
+                          "size",
+                          "counts"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "class_id",
+                      "mask"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "file_name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_name",
+                "annotations"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "segmentation",
+          "description": "Segment every object of a fixed class vocabulary with its own class-labelled mask.",
+          "id": "segmentation.instance.v1",
+          "metrics": [
+            {
+              "aggregation": "dataset precision-recall per class and threshold",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "COCO mask AP averaged over IoU 0.50:0.95 and classes with ground truth.",
+              "direction": "maximize",
+              "id": "mask_map",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "dataset precision-recall per class",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "COCO mask AP at IoU 0.50.",
+              "direction": "maximize",
+              "id": "mask_map_50",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          },
+          "protocol": "khai-coco-mask-map.v1",
+          "protocol_params": {},
+          "title": "Instance segmentation",
+          "version": "1.0.0"
+        },
+        "sha256": "a384f16d2bd64d560ece488a363f928a96cbaf4383ee5db543142594abb232ca"
+      },
+      "segmentation.panoptic.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "panoptic.segments",
+            "description": "A segment-id raster plus per-segment class_id, isthing and optional iscrowd; options.void_id marks unlabeled pixels. Segment ids must uniquely cover every non-void pixel.",
+            "prediction": "{\"map\": int array (H, W) of segment ids, \"segments\": [{\"id\", \"class_id\", \"isthing\"}]}",
+            "row_schema": {
+              "properties": {
+                "file_name": {
+                  "type": "string"
+                },
+                "target": {
+                  "properties": {
+                    "map": {},
+                    "segments": {
+                      "items": {
+                        "properties": {
+                          "class_id": {
+                            "type": [
+                              "integer",
+                              "string"
+                            ]
+                          },
+                          "id": {
+                            "type": "integer"
+                          },
+                          "iscrowd": {
+                            "type": "boolean"
+                          },
+                          "isthing": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "class_id",
+                          "isthing"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "map",
+                    "segments"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "file_name",
+                "target"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "segmentation",
+          "description": "Assign every pixel a class; separate countable things into instances while stuff stays one region per class.",
+          "id": "segmentation.panoptic.v1",
+          "metrics": [
+            {
+              "aggregation": "dataset per-class counts, then class mean",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Panoptic quality: per class, summed matched IoU / (TP + FP/2 + FN/2); mean over classes with any segment.",
+              "direction": "maximize",
+              "id": "pq",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "dataset per-class counts, then class mean",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Segmentation quality: mean matched IoU per class (0 when a class has no match); class mean.",
+              "direction": "maximize",
+              "id": "sq",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "dataset per-class counts, then class mean",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Recognition quality: TP / (TP + FP/2 + FN/2) per class; class mean.",
+              "direction": "maximize",
+              "id": "rq",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "void_id": {
+                "default": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "protocol": "khai-panoptic-pq.v1",
+          "protocol_params": {
+            "match_iou": 0.5,
+            "max_ignored_share": 0.5
+          },
+          "title": "Panoptic segmentation",
+          "version": "1.0.0"
+        },
+        "sha256": "494c7dcc8f6a0266bc25f18453ee1ebaf794d58386e3134209536887f4b55ddd"
+      },
+      "segmentation.referring.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "mgd.referring",
+            "description": "One row per expression: image, integer image/expression/sentence ids, the expression, and the referred regions as COCO RLE masks at original resolution; an empty region list means no target.",
+            "prediction": "{\"mask\": bool array (H, W) at original resolution, or None, \"no_target\": bool}",
+            "row_schema": {
+              "properties": {
+                "file_name": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "grounding": {
+                  "properties": {
+                    "expression": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "expression_id": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "regions": {
+                      "items": {
+                        "properties": {
+                          "mask": {
+                            "required": [
+                              "size",
+                              "counts"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "mask"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "sent_id": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "expression_id",
+                    "sent_id",
+                    "expression",
+                    "regions"
+                  ],
+                  "type": "object"
+                },
+                "height": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "image_id": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "width": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "image_id",
+                "file_name",
+                "grounding"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "segmentation",
+          "description": "Segment the object(s) a natural-language expression refers to in an image, or decide that nothing matches.",
+          "id": "segmentation.referring.v1",
+          "metrics": [
+            {
+              "aggregation": "mean over expressions",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Mean over expressions of mask IoU; a correct no-target decision scores 1, a wrong one 0.",
+              "direction": "maximize",
+              "id": "mean_expression_iou",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          },
+          "protocol": "khai-mgd-expression-iou.v1",
+          "protocol_params": {},
+          "title": "Referring segmentation",
+          "version": "1.0.0"
+        },
+        "sha256": "24efb320651a30d81b03f8bfec2ddcc145c4ce44afd88a994248d3d9f2ada49e"
+      },
+      "segmentation.semantic.v1": {
+        "contract": {
+          "annotation": {
+            "data_format": "semantic.class-mask",
+            "description": "Integer class-ID mask aligned with the image, with an explicit class vocabulary (options.class_ids) and ignore policy (options.ignore_index).",
+            "prediction": "{\"mask\": int array (H, W) of class ids at original resolution}",
+            "row_schema": {
+              "properties": {
+                "file_name": {
+                  "type": "string"
+                },
+                "image_id": {
+                  "type": [
+                    "integer",
+                    "string"
+                  ]
+                },
+                "sample_id": {
+                  "type": "string"
+                },
+                "target": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "path"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "file_name",
+                "target"
+              ],
+              "type": "object"
+            }
+          },
+          "category": "segmentation",
+          "description": "Assign one class to each image pixel.",
+          "id": "segmentation.semantic.v1",
+          "metrics": [
+            {
+              "aggregation": "dataset per-class IoU, then unweighted class mean",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Mean over evaluated classes of dataset IoU (sum of intersections / sum of unions); classes absent from both target and prediction are excluded.",
+              "direction": "maximize",
+              "id": "miou",
+              "unit": "fraction"
+            },
+            {
+              "aggregation": "dataset pixel counts",
+              "bounds": [
+                0.0,
+                1.0
+              ],
+              "description": "Correct non-ignored pixels / non-ignored pixels.",
+              "direction": "maximize",
+              "id": "pixel_accuracy",
+              "unit": "fraction"
+            }
+          ],
+          "options_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "class_ids": {
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "ignore_index": {
+                "default": 255,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "class_ids"
+            ],
+            "type": "object"
+          },
+          "protocol": "khai-semantic-miou.v1",
+          "protocol_params": {},
+          "title": "Semantic segmentation",
+          "version": "1.0.0"
+        },
+        "sha256": "b12373f54e85049aefbd9925fd9ad273bc4fe34409929f301f8f2106ff36a59f"
+      }
+    },
+    "versions": {
+      "cv_contract": 1,
+      "khai.core": "0.1.0.dev5",
+      "khai_deploy": "0.1.0.dev0"
+    }
+  },
+  "container_contract": 1,
+  "domain": "cv",
+  "entrypoint": "khai-op",
+  "operations": {
+    "compile": 1,
+    "evaluate_predictions": 1,
+    "measure": 1,
+    "read_source": 1,
+    "run_code": 1
+  },
+  "verbs": {
+    "check": "khai-op check  -> JSON array of CheckResult; exit 0 ready, 40 not ready",
+    "describe": "khai-op describe  -> the Describe document",
+    "idle": "khai-op idle [--heartbeat FILE]  -> the Project container's startup command: one JSON ready line, then waits for SIGTERM or SIGINT and exits 0; never runs work",
+    "run": "khai-op run --job <dir>/job.json --inputs <dir>/inputs --outputs <dir>/outputs  -> one operation; idempotent by the request's idempotency_key"
+  },
+  "version": "0.1.0.dev5"
+}

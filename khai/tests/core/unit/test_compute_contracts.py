@@ -23,6 +23,7 @@ from khai.core.contracts.jobs import (
     JobSnapshot,
     JobSpec,
     JobState,
+    JobTiming,
     ResourceRequirements,
     job_handle,
     job_spec_digest,
@@ -113,6 +114,45 @@ def test_complete_and_default_job_records_round_trip(spec, handle, snapshot, art
             type(record).from_dict({**payload, "schema_version": 2})
         with pytest.raises(ValidationError):
             type(record).from_dict({**payload, "undeclared": "field"})
+
+
+def test_a_job_result_reports_its_phase_timings_and_sizes(handle):
+    timing = JobTiming(
+        queued_ms=4,
+        staged_ms=10,
+        started_ms=20,
+        ran_ms=900,
+        published_ms=30,
+        request_bytes=1234,
+        result_bytes=567,
+    )
+    result = JobResult(handle=handle, state=JobState.SUCCEEDED, exit_code=0, timing=timing)
+    decoded = JobResult.from_dict(result.to_dict())
+    assert decoded == result
+    assert decoded.timing == timing
+
+    # A Job result journaled before the field existed still parses.
+    bare = JobResult(handle=handle, state=JobState.SUCCEEDED, exit_code=0)
+    payload = bare.to_dict()
+    del payload["timing"]
+    assert JobResult.from_dict(payload).timing is None
+
+    assert JobTiming().to_dict() == {
+        "schema_version": 1,
+        "queued_ms": None,
+        "staged_ms": None,
+        "started_ms": None,
+        "ran_ms": None,
+        "published_ms": None,
+        "request_bytes": None,
+        "result_bytes": None,
+    }
+    with pytest.raises(ValidationError):
+        JobTiming(queued_ms=-1)
+    with pytest.raises(ValidationError):
+        JobTiming(request_bytes=-2)
+    with pytest.raises(ValidationError):
+        JobTiming(ran_ms=1.5)
 
 
 def test_wire_defaults_nested_versions_and_required_fields(spec):

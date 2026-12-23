@@ -473,7 +473,8 @@ class ResourceMonitoring:
         try:
             observation = _daemon_call(self._observation)
             sample, _, _ = await asyncio.wait_for(asyncio.shield(observation), _PROBE_TIMEOUT)
-        except Exception:
+        except Exception as error:  # best-effort: a failed idle probe reports no sample
+            _LOG.debug("Resource idle probe failed: %r", error)
             return None
         return sample
 
@@ -498,8 +499,8 @@ class ResourceMonitoring:
                 # Late observations describe a previous instant, never the current idle baseline.
                 try:
                     self._probe_task.result()
-                except Exception:
-                    pass
+                except Exception as error:  # best-effort: a superseded probe's failure is dropped
+                    _LOG.debug("Previous resource probe failed: %r", error)
                 self._probe_task = None
             self._probe_task = _daemon_call(self._observation)
             sample, disk, device = await asyncio.wait_for(asyncio.shield(self._probe_task), _PROBE_TIMEOUT)
@@ -768,8 +769,8 @@ class ResourceMonitoring:
             )
             try:
                 await asyncio.wait_for(asyncio.shield(snapshot), _HEALTH_SNAPSHOT_SECONDS)
-            except Exception:
-                pass
+            except Exception as error:  # best-effort: the write's failure is logged; the snapshot is extra
+                _LOG.debug("Resource checkpoint failure snapshot failed: %r", error)
 
     def _write_state(self, payload: bytes, generation: int) -> None:
         with self._io_lock:
@@ -851,8 +852,8 @@ class SystemHealth:
         if self._write is None or self._write.done():
             try:
                 await asyncio.wait_for(asyncio.shield(_daemon_call(self.path.unlink, True)), _IO_TIMEOUT)
-            except Exception:
-                pass
+            except Exception as error:  # best-effort: shutdown removes the state file when it can
+                _LOG.debug("Resource state file removal failed: %r", error)
 
     async def _run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():

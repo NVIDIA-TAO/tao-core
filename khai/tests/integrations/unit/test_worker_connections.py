@@ -16,7 +16,7 @@ from khai.core.contracts.callbacks import ExecutionRef
 from khai.core.contracts.compute_projects import ProjectKey
 from khai.core.contracts.jobs import JobKey, JobSpec, ObjectTransfer, TransferDirection, job_handle
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration
+from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import ConflictError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.channel import WorkerChannel, rpc_error, rpc_request, rpc_result
@@ -396,7 +396,7 @@ def test_unmatched_reply_closes_connection_and_fails_pending(binding):
 
 
 def test_pending_requests_bounded_and_duplicate_correlation_rejected(binding, monkeypatch):
-    import khai.integrations.compute.connections as module
+    import khai.integrations.compute.connection_common as module
 
     monkeypatch.setattr(module, "_MAX_PENDING_REQUESTS", 1)
 
@@ -1036,7 +1036,7 @@ def test_reconnect_backoff_outlasts_stale_registration_without_takeover(binding)
 
 
 def test_late_reply_releases_abandoned_correlation_below_capacity(binding, monkeypatch):
-    import khai.integrations.compute.connections as module
+    import khai.integrations.compute.connection_common as module
 
     monkeypatch.setattr(module, "_MAX_PENDING_REQUESTS", 2)
 
@@ -1735,7 +1735,7 @@ def test_boolean_heartbeat_ack_cannot_renew_durable_deadline(binding):
 
 
 def test_cancelled_listener_start_finishes_bind_and_closes_owned_server(binding, monkeypatch):
-    import khai.integrations.compute.connections as module
+    import khai.integrations.compute.connection_common as module
 
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
@@ -1764,7 +1764,7 @@ def test_cancelled_listener_start_finishes_bind_and_closes_owned_server(binding,
         with pytest.raises(asyncio.CancelledError):
             await starting
         assert closed == ["close", "settled"]
-        assert not host.is_listening
+        assert host.bound_port is None
         await host.close()
 
     asyncio.run(scenario())
@@ -2067,7 +2067,7 @@ def test_protocol_close_with_pending_command_keeps_selected_close_code(binding):
 
 
 def test_exhausted_abandoned_correlations_disconnect_without_replaying(binding, monkeypatch, caplog):
-    import khai.integrations.compute.connections as module
+    import khai.integrations.compute.connection_common as module
 
     caplog.set_level(logging.WARNING, logger="khai.integrations")
 
@@ -2186,7 +2186,7 @@ def test_new_commands_wait_while_the_worker_runs_ones_the_host_stopped_waiting_f
 def test_commands_abandoned_long_ago_no_longer_hold_new_ones_back(binding, monkeypatch):
     """A command the worker never answers cannot block it for good: past the busy window new
     commands are sent again, and the old command's late reply is still recognized."""
-    import khai.integrations.compute.connections as module
+    import khai.integrations.compute.connection_host as module
 
     monkeypatch.setattr(module, "_BUSY_ABANDONED_SECONDS", 0.05)
 
@@ -2282,7 +2282,7 @@ def test_a_worker_disconnect_is_logged_with_why(binding, caplog):
 
 
 def test_the_worker_logs_a_slow_command_with_its_outcome(binding, monkeypatch, caplog):
-    import khai.integrations.compute.connections as module
+    import khai.integrations.compute.connection_worker as module
 
     monkeypatch.setattr(module, "_SLOW_COMMAND_SECONDS", 0.02)
     caplog.set_level(logging.WARNING, logger="khai.integrations")
@@ -2438,7 +2438,7 @@ def test_contact_hook_preserves_pong_observation_times_during_slow_persistence(b
 
 
 def test_contact_observation_backlog_is_bounded_and_fails_closed(binding, monkeypatch):
-    import khai.integrations.compute.connections as module
+    import khai.integrations.compute.connection_common as module
 
     async def scenario():
         monkeypatch.setattr(module, "_MAX_PENDING_CONTACTS", 1)
@@ -2856,7 +2856,7 @@ def test_a_held_write_does_not_stop_the_reader_from_dispatching(binding):
 
 
 def test_a_full_send_queue_closes_the_connection(binding, monkeypatch):
-    import khai.integrations.compute.connections as module
+    import khai.integrations.compute.connection_common as module
 
     async def scenario():
         monkeypatch.setattr(module, "_SEND_QUEUE_HEADROOM", 1)
@@ -2877,64 +2877,11 @@ def test_a_full_send_queue_closes_the_connection(binding, monkeypatch):
     assert (code, aborted, sent) == ("worker_send_backlog", True, [])
 
 
-def test_the_listener_lists_its_connected_workers_with_their_gpus_in_registration_order():
-    """``workers``: each connected worker's registration with the GPUs it reported, the first to register
-    first; a worker that left is not listed."""
-    scope = AccessScope(user_id="user", workspace_id="workspace")
-    first, second = (
-        WorkerBinding(worker_id=name, scope=scope, target_id=f"{name}-host") for name in ("w1", "w2")
-    )
-
-    async def scenario():
-        async def dispatch(command):
-            return reply(command)
-
-        host = HostWorkerListener(
-            "127.0.0.1",
-            0,
-            workers=(first, second),
-            heartbeat_timeout_seconds=0.5,
-            request_timeout_seconds=0.5,
-        )
-        await host.start()
-        a100 = GpuInfo(index=0, name="NVIDIA A100 80GB PCIe", memory_mib=81920)
-        gb10 = GpuInfo(index=0, name="NVIDIA GB10", memory_mib=122_571, shared_memory=True)
-        settings = dict(
-            heartbeat_interval_seconds=0.02, connect_timeout_seconds=0.3, reconnect_delay_seconds=0.02
-        )
-        stops = [asyncio.Event(), asyncio.Event()]
-        workers = [
-            WorkerConnection(
-                replace(registration(binding), gpus=(gpu,)), "127.0.0.1", host.bound_port, dispatch=dispatch,
-                expected_host_timeout_seconds=host.heartbeat_timeout_seconds, **settings,
-            )
-            for binding, gpu in ((second, gb10), (first, a100))
-        ]
-        assert host.workers() == ()
-        runs = [asyncio.create_task(workers[0].run(stops[0]))]
-        await wait_until(lambda: len(host.workers()) == 1)
-        runs.append(asyncio.create_task(workers[1].run(stops[1])))
-        try:
-            await wait_until(lambda: len(host.workers()) == 2)
-            listed = [(item.worker_id, item.gpus) for item in host.workers()]
-            assert listed == [("w2", (gb10,)), ("w1", (a100,))]
-            stops[0].set()
-            await runs[0]
-            await wait_until(lambda: [item.worker_id for item in host.workers()] == ["w1"])
-        finally:
-            for stop in stops:
-                stop.set()
-            await asyncio.gather(*runs)
-            await host.close()
-
-    asyncio.run(scenario())
-
-
 def test_the_gateway_logs_slow_and_failed_worker_commands(binding, monkeypatch, caplog):
     """The gateway logs a worker command that took long or failed, with its action."""
-    from khai.integrations.compute import connections
+    from khai.integrations.compute import connection_host
 
-    monkeypatch.setattr(connections, "_HOST_SLOW_CALL_SECONDS", 0.05)
+    monkeypatch.setattr(connection_host, "_HOST_SLOW_CALL_SECONDS", 0.05)
 
     async def scenario():
         async def dispatch(command):
@@ -2963,7 +2910,7 @@ def test_the_gateway_logs_slow_and_failed_worker_commands(binding, monkeypatch, 
             await connection.drain()
             await host.close()
 
-    with caplog.at_level(logging.WARNING, logger=connections.__name__):
+    with caplog.at_level(logging.WARNING, logger=connection_host.__name__):
         asyncio.run(scenario())
 
     messages = [record.getMessage() for record in caplog.records if " command '" in record.getMessage()]

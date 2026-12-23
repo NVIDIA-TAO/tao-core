@@ -9,7 +9,7 @@ A model pack is a directory with ``manifest.json`` (``PackManifest``) and an ent
 operation container (contract). The job names the operation, checkpoint, configuration, input datasets
 (paths inside the staged inputs), the plan's scoring options and the output directory; the worker writes
 ``result.json`` (``PackResult``) and the output manifest there. Scoring is shared per task
-(``khai.op.tasks.<category>.<name>.evaluation``).
+(the model stack's registered task scorer, resolved by ``khai.op.tasks``).
 """
 
 from typing import Annotated, Literal, Optional
@@ -17,7 +17,7 @@ from typing import Annotated, Literal, Optional
 from pydantic import Field, model_validator
 
 from khai.core.cv.schema.common import Document, Object, Text
-from khai.core.cv.vocab import Device, Module, Name, Operation, PackRole, PackStatus, SearchMethod
+from khai.core.cv.vocab import Device, Name, PackRole, PackStatus
 
 CONTRACT_VERSION = 1
 WORKER_PACKAGE = "khai.op"  # the worker runtime (model code, tasks, gear-module methods)
@@ -25,7 +25,6 @@ WORKER_MODULE = f"{WORKER_PACKAGE}.cli"  # ``python -m <WORKER_MODULE> run|selfc
 WORKER_ENTRYPOINT = "khai-op"  # the same worker as a console script
 # ``run --job <JOB_FILE>`` writes ``<output>/<RESULT_FILE>``
 JOB_FILE, RESULT_FILE = ("job.json", "result.json")
-SELFCHECK_CONFIG_FILE = "config.json"  # ``selfcheck --config <file>``
 PACK_MANIFEST_FILE = "manifest.json"  # a pack's ``PackManifest``
 PACK_MODULE_PREFIX = "khai_pack_"  # a loaded pack's unique import name: <prefix><id>_<location digest>
 INFERENCE_SCRIPT = "inference"  # ``khai-op inference``: predict without annotations (scripts/inference.py)
@@ -50,8 +49,12 @@ class OutputFile(Name):
     GAP_REPORT = "gap_report.json"  # analyze
     EMBEDDINGS = "embeddings.npy"  # embed, evaluate: one vector per row
     SAMPLE_IDS = "sample_ids.json"  # embed: the rows' ids, in vector order
+    EMBEDDINGS_METADATA = "embeddings.json"  # embed: the space, source and shape of the matrix
     SELECTED = "selected.jsonl"  # mine: the chosen pool rows
     SELECTION = "selection.json"  # mine: the policy and the matches
+    MINING_SCORES = "mining_scores.json"  # score: the scores document (``schema.mining.MiningScores``)
+    CANDIDATE_EMBEDDINGS = "candidate_embeddings.npy"  # score: one float32 row per scored pool sample
+    QUERY_EMBEDDINGS = "query_embeddings.npy"  # score: one float32 row per failure query
     LABELED = "labeled.jsonl"  # pseudo_label
     TRAINING_ROWS = "training.jsonl"  # the runner's round training set
     TRAINING_LOG = "training.json"  # train: per-epoch losses
@@ -61,28 +64,11 @@ class OutputFile(Name):
     ONNX = "model.onnx"  # export: the exported graph (a model may write several, e.g. per encoder)
     EXPORT_METADATA = "export.json"  # export: the exported files, how to feed them (``schema.export``)
     QUANTIZED_CHECKPOINT = "model.quantized.pth"  # quantize: weights with the quantizer state (ModelOpt)
-    QUANTIZATION = "quantization.json"  # quantize: how it was quantized (``components.Quantized`` fields)
+    QUANTIZATION = "quantization.json"  # quantize: how it was quantized (the quantizer's result fields)
     PREDICTIONS = "predictions.jsonl"  # infer: one prediction per row
     ENVIRONMENT = "environment.json"  # the worker's environment facts
     SELFCHECK = "selfcheck.json"  # ``selfcheck --output``
     NATIVE = "native"  # the directory of a native (in-process) operation's files
-
-
-# What a pack listing shows of its manifest
-SUMMARY_FIELDS = (
-    "id",
-    "title",
-    "description",
-    "tasks",
-    "data_format",
-    "roles",
-    "operations",
-    "requirements",
-    "runtime",
-    "license",
-    "params",
-    "catalog",
-)
 
 
 class WorkerVerb(Name):
@@ -97,6 +83,7 @@ class WorkerVerb(Name):
     SELFCHECK = "selfcheck"
     PROBE = "probe"
     LIST = "list"
+    EXPORT_SCORER = "export_scorer"
 
 
 # The options of each worker command (``khai-op <verb> --<option> ...``); ``worker_command`` and the worker's
@@ -105,25 +92,12 @@ WORKER_OPTIONS = {
     WorkerVerb.RUN: ("job", "inputs", "outputs"),
     WorkerVerb.IDLE: ("heartbeat",),
     WorkerVerb.CHECK: (),
-    WorkerVerb.DESCRIBE: (),
+    WorkerVerb.DESCRIBE: ("output",),
     WorkerVerb.SELFCHECK: ("pack", "model", "config", "output"),
     WorkerVerb.PROBE: ("requirements",),
     WorkerVerb.LIST: (),
+    WorkerVerb.EXPORT_SCORER: ("output",),
 }
-
-
-def worker_command(python: str, verb: WorkerVerb, **options: str) -> list[str]:
-    """``<python> -m <WORKER_MODULE> <verb> --<option> <value> ...`` (option names with ``_`` become
-    ``-``).
-    """
-    verb = WorkerVerb(verb)
-    unknown = set(options) - set(WORKER_OPTIONS[verb])
-    if unknown:
-        raise ValueError(f"khai-op {verb.value} has no option {', '.join(sorted(unknown))}")
-    argv = [python, "-m", WORKER_MODULE, verb.value]
-    for name, value in options.items():
-        argv += [f"--{name.replace('_', '-')}", str(value)]
-    return argv
 
 
 # The standard pack layout every built-in pack (and the template) follows.
@@ -138,8 +112,7 @@ LAYOUT = {
     "scripts/train.py": "training ability and CLI",
     "scripts/evaluate.py": "evaluation ability and CLI",
     "scripts/inference.py": "inference ability and CLI",
-    "scripts/analyze.py": "gap analysis ability and CLI",
-    "scripts/enhance.py": "data enhancement ability (embed, mine, pseudo-label) and CLI",
+    "scripts/embed.py": "embedding ability (the vectors mining selects from) and CLI",
 }
 
 
@@ -189,7 +162,8 @@ class ModelMetadata(Document):
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")
     title: Text
     data_format: Text
-    operations: list[Operation] = Field(min_length=1)
+    # the base operations it implements, and any its image offers by a name of its own
+    operations: list[Text] = Field(min_length=1)
     # "pkg.module:Class" or "file.py:Class"
     entry: str = Field(pattern=r"^[A-Za-z0-9_./]+:[A-Za-z_][A-Za-z0-9_]*$")
     requirements: Requirements
@@ -199,15 +173,18 @@ class ModelMetadata(Document):
     variants: Optional[list[str]] = None
     parameter_count: Optional[int] = Field(default=None, ge=1)  # total parameters, when verified
     params: Optional[Object] = None  # tunable parameter ranges a plan may use
-    searchable: Optional[list[SearchMethod]] = None  # the NAS search methods this model implements
     runtime: Optional[Object] = None  # e.g. {"env": "vision", "gpus": {"min": 1}}
     status: Optional[PackStatus] = None
     catalog: Optional[list[Object]] = None  # published metrics (dataset, metric, value, variant)
     roles: Optional[list[PackRole]] = None
     supports_epochs: Optional[bool] = None  # train() honors the job's per-experiment epochs
+    # the config field the job's epochs writes (bound checked against its own schema)
+    epochs_path: Optional[Text] = None
     license: Optional[str] = None
     sources: Optional[ModelSources] = None  # where its base weights and starting checkpoint come from
-    methods: Optional[dict[Module, Text]] = None  # the model's own method per module, over khai's defaults
+    methods: Optional[dict[Text, Text]] = None  # the model's own method per module, over khai's defaults
+    # facts the model states about itself (a method's default_for may match them)
+    traits: Optional[list[Text]] = None
     # the config paths a plan proposal shows the user; a request's model.config may change them
     shown_config: Optional[list[Text]] = None
     # the config paths that change only how the work runs, never what is learned or measured (data loader
@@ -216,13 +193,18 @@ class ModelMetadata(Document):
 
     @model_validator(mode="after")
     def _no_repeats(self):
-        """``tasks``, ``operations``, ``searchable`` and ``roles`` repeat no entry; ``ValueError`` naming the
-        field.
-        """
-        for field in ("tasks", "operations", "searchable", "roles"):
+        """``tasks``, ``operations`` and ``roles`` repeat no entry; ``ValueError`` naming the field."""
+        for field in ("tasks", "operations", "roles", "traits"):
             items = getattr(self, field) or []
             if len(items) != len(set(items)):
                 raise ValueError(f"{field} must not repeat an entry")
+        return self
+
+    @model_validator(mode="after")
+    def _epochs_names_a_field(self):
+        """``supports_epochs`` names ``epochs_path``: the config field the job's epochs writes."""
+        if self.supports_epochs and not self.epochs_path:
+            raise ValueError("supports_epochs names epochs_path, the field a job's epochs writes")
         return self
 
 
@@ -245,6 +227,7 @@ class PackManifest(ModelMetadata):
 
     defaults: Optional[Object] = None
     config_schema: Optional[Object] = None
+    legacy: Optional[list[Object]] = None  # config keys dropped on load: [{"drop": "<dot.path>", "reason"}]
     presets: Optional[dict[Text, ModelPreset]] = None  # from ``cv/config``: the model's presets by name
 
 
@@ -266,7 +249,7 @@ class PackJob(Document):
     """
 
     contract_version: Literal[CONTRACT_VERSION]
-    operation: Operation
+    operation: Text  # a base operation (``vocab.Operation``) or one a gear's image offers by its own name
     model: str
     pack: str
     checkpoint: str
@@ -280,6 +263,10 @@ class PackJob(Document):
     epochs: Optional[int] = Field(None, ge=1)
     options: Optional[Object] = None  # resolved decision values, gap options, a component Job's request, ...
     scoring: Optional[Object] = None  # resolved tolerance / coco and the plan's task scoring options
+    task_contract: Optional[Object] = None  # {"sha256", "path"}: a staged khai/task-contract@1 the
+                                             # worker installs
+    scorer_bundle: Optional[Object] = None  # {"sha256", "path"}: a staged khai/scorer-bundle@1 an
+                                            # evaluate_predictions Job runs (``khai.op.scorer_bundle``)
     op_key: Optional[str] = None  # the Job's idempotency key (JobRequest.idempotency_key)
     sealed_grant: Optional[bool] = None  # only a final_benchmark Job may read sealed data
 
@@ -297,7 +284,7 @@ class PackResult(Document):
     """
 
     contract_version: Literal[CONTRACT_VERSION]
-    operation: Operation
+    operation: Text  # the Job's
     model: str
     task_profile: str
     status: Literal["succeeded"]
@@ -307,7 +294,9 @@ class PackResult(Document):
     report: Optional[str] = None  # analyze / mine: gap report file
     embeddings: Optional[str] = None  # embed: .npy matrix, rows in sample_ids order
     sample_ids: Optional[str] = None  # embed: JSON list of sample ids
+    embeddings_metadata: Optional[str] = None  # embed: the space, source and shape (``khai.op.embeddings``)
     embedding_space: Optional[str] = None
+    scores: Optional[str] = None  # score: the mining-scores document (its matrices sit beside it)
     selection: Optional[str] = None  # mine: matches and provenance
     rows: Optional[str] = None  # mine / pseudo_label: JSONL rows for training
     count: Optional[int] = Field(None, ge=0)

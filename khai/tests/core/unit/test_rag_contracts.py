@@ -30,7 +30,6 @@ from khai.core.contracts.retrieval import CitationLocation, RetrievalProvenance
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import CapabilityError, SchemaVersionError, ValidationError
 from khai.core.interfaces.embeddings import EmbeddingPort
-from khai.core.interfaces.knowledge_collections import KnowledgeCollectionPort
 
 
 @pytest.fixture
@@ -379,7 +378,4 @@ def test_new_ports_are_passive_async_structural_protocols():
         async def retire(self, key, *, operation_id, expected_generation): ...
 
     assert isinstance(Provider(), EmbeddingPort)
-    assert isinstance(Provider(), KnowledgeCollectionPort)
     assert iscoroutinefunction(EmbeddingPort.embed)
-    for name in ("begin", "get_snapshot", "get_head", "publish", "retire"):
-        assert iscoroutinefunction(getattr(KnowledgeCollectionPort, name))

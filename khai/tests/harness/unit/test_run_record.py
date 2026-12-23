@@ -80,7 +80,29 @@ def _plan(rounds, status="exhausted", value=0.62, met=False, used=1.2, card=True
                 "rounds": rounds,
             }
         ],
-        "planning_model": {"calls": 9, "input_tokens": 35077, "output_tokens": 900},
+        "planning_model": {
+            "calls": 9,
+            "input_tokens": 35077,
+            "output_tokens": 900,
+            "cached_tokens": 20000,
+            "reasoning_tokens": 0,
+            "by_agent": {
+                "intake": {
+                    "calls": 5,
+                    "input_tokens": 25000,
+                    "output_tokens": 400,
+                    "cached_tokens": 20000,
+                    "reasoning_tokens": 0,
+                },
+                "plan_supervisor": {
+                    "calls": 4,
+                    "input_tokens": 10077,
+                    "output_tokens": 500,
+                    "cached_tokens": 0,
+                    "reasoning_tokens": 0,
+                },
+            },
+        },
         "wall_seconds": 5400.0,
         "progress": None if card else {"running": "i1_train", "steps_done": 7, "steps_total": 12, "round": 1},
         "delivered": {
@@ -128,9 +150,24 @@ def test_a_final_record_answers_the_first_screen_from_rules_and_measurements():
     assert record["iterations"]["r1"]["gpu_hours"] == 0.5
     assert record["constraints"]["budget"] == {"unit": "GPU-hours", "limit": 2, "spent": 1.2, "left": 0.8}
     assert "uri" not in str(record["constraints"])  # no paths to the user's data
+    # every role's source is labelled (the request gave the paths); the benchmark is sealed
+    assert record["constraints"]["datasets"] == {
+        "proxy": {
+            "role": "tuning", "may_train": False, "may_choose": True,
+            "source": "user_provided", "sealed": False,
+        },
+        "mining_pool": {
+            "role": "pool", "may_train": True, "may_choose": False,
+            "source": "user_provided", "sealed": False,
+        },
+        "benchmark": {
+            "role": "test", "may_train": False, "may_choose": False,
+            "source": "user_provided", "sealed": True,
+        },
+    }
     assert [a["what"] for a in record["next_actions"]] == [
         "another round on bottom color=grey",
-        "allow another teacher or more rounds",
+        "allow another candidate or more rounds",
     ]
     assert record["constraints"]["data_sent_off_site"] == [
         {
@@ -140,12 +177,32 @@ def test_a_final_record_answers_the_first_screen_from_rules_and_measurements():
     ]
     cost = record["cost"]
     assert (cost["wall_hours"], cost["planning_model"]["calls"], cost["images_added"]) == (1.5, 9, 600)
+    assert cost["planning_model"]["by_agent"]["intake"]["cached_tokens"] == 20000
     report = run_record.render(record)
     assert report.startswith("# KHAI run plan-1: short of the target")
-    assert "planning model: 9 calls, 35,077 input and 900 output tokens" in report
-    assert "0.600 → 0.620 (+0.020 ± 0.010, 100 searches); target ≥ 0.900, short by 0.280" in report
+    assert "planning model: 9 calls, 35,077 input, 20,000 cached and 900 output tokens" in report
+    assert "per agent: intake 5 calls, 25,000 input and 400 output" in report
+    assert "plan_supervisor 4 calls, 10,077 input and 500 output" in report
+    assert (headline["delta"]["absolute"], headline["delta"]["relative_percent"]) == (
+        pytest.approx(0.02),
+        pytest.approx(0.02 / 0.6 * 100),
+    )
+    assert (
+        "0.600 → 0.620 (+0.020, +3.3%; ± 0.010, 100 searches); target ≥ 0.900, short by 0.280"
+        in report
+    )
     row = "| RC-01 | top outer type=shirt | 50% (20 of 40 in r1) | 0.100 → 0.300 | +0.100 | improved |"
     assert row in report
+    assert "| benchmark | test | user-provided | yes | no | no |" in report
+    assert "| proxy | tuning | user-provided | no | no | yes |" in report
+
+
+def test_a_baseline_of_zero_leaves_the_relative_change_unanswered():
+    record = run_record.build(_plan([_round(1, [], 0.0, 0.62)], value=0.62), run_record.FINAL)
+
+    delta = record["header"]["headline"]["delta"]
+    assert (delta["absolute"], delta["relative_percent"]) == (pytest.approx(0.62), None)
+    assert "0.000 → 0.620 (+0.620, n/a" in run_record.render(record)
 
 
 def test_a_cause_keeps_its_id_across_rounds_and_pauses_after_two_unclear_attempts():
@@ -307,7 +364,11 @@ def test_a_workflow_that_trains_nothing_reports_the_start_checkpoints_score_as_s
     record = run_record.build(plan, "final")
 
     headline = record["header"]["headline"]
-    assert (headline["start"], headline["end"], headline["end_is"]) == (0.78, 0.78, run_record.START)
+    assert (headline["start"], headline["end"], headline["end_is"]) == (
+        0.78,
+        0.78,
+        run_record.START,
+    )
     assert record["final"]["checkpoints"]["selection_rule"] == run_record.NOTHING_TRAINED_RULE
     assert record["header"]["main_caveat"] == run_record.TEST_NOT_SCORED  # no training run to repeat
     assert not any("run-to-run" in item for item in record["not_checked"])
@@ -319,7 +380,7 @@ def test_a_model_line_names_only_what_the_plan_has():
 
     report = run_record.render(run_record.build(plan, "final"))
 
-    assert "None" not in report and "no local file (round start, teacher " in report
+    assert "None" not in report and "no local file (round start, candidate " in report
 
 
 def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_start():
@@ -337,8 +398,6 @@ def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_
     }
     (round_,) = record["iterations"].values()
     assert round_["how"] == "trained on the user's training set"  # not a search of the data pool
-
-
 # --- the KPI's change from the baseline (US-032)
 
 

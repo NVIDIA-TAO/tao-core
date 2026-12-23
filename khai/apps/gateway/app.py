@@ -6,6 +6,9 @@
 import asyncio
 import json
 import logging
+import re
+
+import khai
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from typing import TYPE_CHECKING, Any, Literal
@@ -15,14 +18,17 @@ from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatEvent, ChatService
 
 from khai.apps.config.storage import s3_config, s3_endpoint
-from khai.apps.gateway.service import API_VERSION, PLANS_NOT_IMPLEMENTED, SessionService, plan_progress
+from khai.apps.gateway.service import API_VERSION, PLANS_UNAVAILABLE, SessionService, plan_progress
+from khai.apps.gateway.telemetry import install_routes
+from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS, GpuSmokeRequest
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.storage.s3_endpoints import S3Endpoint, S3EndpointRegistry
+    from khai.integrations.telemetry.resource_monitoring import SystemHealth
 
-    from khai.integrations.compute.backends.registered import WorkerComputes
+    from khai.integrations.compute.backends.registered import RegisteredCompute
     from khai.apps.host.gpu_smoke import GpuSmokeRunner, SmokeEvent
 
 # Reuse uvicorn's logger so the listener's address appears with the server's own startup lines.
@@ -54,7 +60,7 @@ STORAGE_ENDPOINTS_UNAVAILABLE = "storage_endpoints_unavailable"
 
 
 def _status_for(error: KhaiError) -> int:
-    if error.code in (PLANS_NOT_IMPLEMENTED, CHAT_NOT_CONFIGURED):
+    if error.code in (PLANS_UNAVAILABLE, CHAT_NOT_CONFIGURED):
         return 501
     return _STATUS_BY_CATEGORY.get(error.category, 500)
 
@@ -72,6 +78,7 @@ def _envelope(
 
 
 def _sse(event: ChatEvent) -> str:
+    # A comment line keeps the connection visibly alive without being an event the client parses.
     if event.name == "keepalive":
         return ": keepalive\n\n"
     return f"event: {event.name}\ndata: {json.dumps(event.data)}\n\n"
@@ -86,7 +93,8 @@ def _smoke_sse(event: "SmokeEvent") -> str:
 
 
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
-# A chat stream silent this long gets a keepalive comment; well under the CLI's read timeout (600 s).
+# How long a chat stream may stay silent before a keepalive comment (the CLI reads a turn for up to
+# ``client.STREAM_READ_TIMEOUT_SECONDS``).
 CHAT_KEEPALIVE_SECONDS = 15.0
 _SSE_RESPONSES = {
     200: {"description": "Server-sent events", "content": {"text/event-stream": {"schema": {"type": "string"}}}}
@@ -103,6 +111,14 @@ def _endpoint_view(
     }
 
 
+def _api_version() -> str:
+    """The OpenAPI ``info.version``: semver whose major is the wire API version the envelopes and
+    ``/v<major>/`` paths carry, its minor.patch the khai distribution's when that is a clean
+    ``x.y.z``, else ``0.0`` (a development build)."""
+    release = re.fullmatch(r"\d+\.(\d+\.\d+)", khai.__version__)
+    return f"{API_VERSION}.{release.group(1) if release else '0.0'}"
+
+
 def create_app(
     service: SessionService,
     chat: ChatService | None = None,
@@ -112,11 +128,11 @@ def create_app(
     worker_listener: "HostWorkerListener | None" = None,
     gpu_smoke: "GpuSmokeRunner | None" = None,
     storage_endpoints: "S3EndpointRegistry | None" = None,
-    cv_compute: "WorkerComputes | None" = None,
+    cv_compute: "RegisteredCompute | None" = None,
     telemetry: Any = None,
     telemetry_scope: Any = None,
+    health: "SystemHealth | None" = None,
     configuration: Any = None,
-    health: Any = None,
 ) -> "FastAPI":
     """Build the gateway app; fastapi is imported here so importing this module stays cheap.
 
@@ -125,16 +141,16 @@ def create_app(
     workers on request; an active run is cancelled when the app stops, before the listener closes.
     ``storage_endpoints`` holds the S3 credentials users manage through ``/v1/storage/endpoints``.
     ``cv_compute`` (the gear sessions' compute backend) runs its calls on the app's event loop from
-    when the app starts, before the plans start. ``health`` (the gateway's ``SystemHealth``) checks
-    the machine from when the app starts until it stops.
+    when the app starts, before the plans start. ``health`` runs its system health check from when
+    the app starts until it stops (and it must not delay readiness). ``configuration`` (the
+    live ``GatewayConfiguration``) serves ``/v1/config`` and holds the chat and plans a
+    configuration change swaps in.
     """
-    from fastapi import Body, FastAPI, Query, Request
-    from fastapi.exceptions import RequestValidationError
-    from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
-    from pydantic import BaseModel
-    from starlette.exceptions import HTTPException as StarletteHTTPException
-
-    from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS, GpuSmokeRequest
+    from fastapi import Body, FastAPI, Query, Request  # optional: apps
+    from fastapi.exceptions import RequestValidationError  # optional: apps
+    from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse  # optional: apps
+    from pydantic import BaseModel, Field  # optional: apps
+    from starlette.exceptions import HTTPException as StarletteHTTPException  # optional: apps
 
     def respond(envelope: dict[str, Any]) -> JSONResponse:
         return JSONResponse(status_code=envelope["status"], content=envelope["body"])
@@ -157,6 +173,10 @@ def create_app(
         region: str | None = None
         default: bool = False
 
+    class StopPlanBody(BaseModel):
+        reason: str = Field(min_length=1)
+        request_id: str = Field(min_length=1)
+
     class GpuSmokeBody(BaseModel):
         s3: S3Body | None = None
         model_uri: str = DEFAULT_MODEL_URI
@@ -170,14 +190,15 @@ def create_app(
         async with AsyncExitStack() as cleanup:
             if close_resources is not None:
                 cleanup.push_async_callback(close_resources)
+            if health is not None:
+                # Run the system health check for the app's whole life; it closes after chat.
+                await health.start()
+                cleanup.push_async_callback(health.close)
             async def close_chat():
                 current = configuration.chat if configuration else chat
                 if current:
                     await current.close()
             cleanup.push_async_callback(close_chat)
-            if health is not None:
-                await health.start()
-                cleanup.push_async_callback(health.close)
             if worker_listener is not None:
                 await worker_listener.start()
                 cleanup.push_async_callback(worker_listener.close)
@@ -201,14 +222,24 @@ def create_app(
                 configuration.start()
             yield
 
-    app = FastAPI(title="KHAI Gateway API", version=str(API_VERSION), lifespan=lifespan)
+    app = FastAPI(title="KHAI Gateway API", version=_api_version(), lifespan=lifespan)
 
     @app.get("/", include_in_schema=False)
     async def api_docs() -> RedirectResponse:
         return RedirectResponse("docs")
+    # info.version's major is the wire API version the envelopes carry as api_version and the
+    # paths as /v<major>/; the package's own version goes under x-khai-version.
+    default_openapi = app.openapi
 
+    def openapi() -> dict[str, Any]:
+        if app.openapi_schema is None:
+            schema = default_openapi()
+            schema["info"]["x-khai-version"] = khai.__version__
+            app.openapi_schema = schema
+        return app.openapi_schema
+
+    app.openapi = openapi
     if telemetry_scope is not None:
-        from khai.apps.gateway.telemetry import install_routes
         install_routes(app, telemetry, telemetry_scope)
 
     def require_endpoints() -> "S3EndpointRegistry":
@@ -323,8 +354,6 @@ def create_app(
         handle = await require_chat().start_turn(session_id, body.text)
 
         async def events() -> AsyncIterator[str]:
-            # A turn can think for minutes (the CV agent drafting a plan); keepalives keep the client's
-            # read timeout from taking the silence for a dead gateway.
             async for event in handle.events(keepalive_seconds=CHAT_KEEPALIVE_SECONDS):
                 yield _sse(event)
 
@@ -396,5 +425,13 @@ def create_app(
     @app.get("/v1/sessions/{session_id}/plans/{plan_id}")
     async def get_plan(session_id: str, plan_id: str) -> Any:
         return await service.plan(session_id, plan_id)
+
+    @app.get("/v1/sessions/{session_id}/plans/{plan_id}/report")
+    async def get_plan_report(session_id: str, plan_id: str) -> Any:
+        return await service.report(session_id, plan_id)
+
+    @app.post("/v1/sessions/{session_id}/plans/{plan_id}/stop", status_code=202)
+    async def stop_plan(session_id: str, plan_id: str, body: StopPlanBody) -> Any:
+        return await service.stop(session_id, plan_id, body.reason, body.request_id)
 
     return app

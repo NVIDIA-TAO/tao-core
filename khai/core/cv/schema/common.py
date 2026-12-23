@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Field types the CV document models share, ``Budget``, ``CacheRef`` and the workflow setting
-documents (``SettingRef``, ``Deployment``, ``SearchSpace``, ``SelectionPolicy``) that
+documents (``SettingRef``, ``Deployment``, ``SearchSpace``) that
 ``schema.workflow`` and ``workflows.steps`` both name.
 
 ``CacheRef`` is the unpublished, content-addressed reference CV components exchange inside a run (a local
@@ -34,7 +34,6 @@ __all__ = [
     "PositiveFloat",
     "Ref",
     "SearchSpace",
-    "SelectionPolicy",
     "SETTING_KEY",
     "SettingRef",
     "Sha256",
@@ -54,6 +53,13 @@ PositiveFloat = Annotated[float, Field(gt=0)]
 NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Similarity = Annotated[float, Field(ge=-1, le=1)]  # cosine similarity
 Object = dict[str, Any]
+
+
+def non_empty(item: Any) -> Any:
+    """The type of a list of ``item`` with at least one entry (a field typed with it is required)."""
+    return Annotated[list[item], Field(min_length=1)]
+
+
 Metrics = dict[str, dict[str, float]]  # {task_id: {metric_id: value}}; metadata lives in the task profile
 
 
@@ -109,18 +115,6 @@ class SearchSpace(Document):
     candidates: Optional[list[Text]] = None
     options: Optional[Object] = None
     experimental: Optional[bool] = None
-
-
-class SelectionPolicy(Document):
-    """How mining picks pool samples near the failures (embedding neighbours in one pinned space).
-    ``embedding_space`` left out: the one space the proxy and the pool rows carry, pinned when the plan is
-    compiled.
-    """
-
-    embedding_space: Optional[Text] = None
-    top_k: int = Field(ge=1)
-    max_samples: Optional[int] = Field(ge=1)  # None: no limit
-    similarity_threshold: float = Field(ge=-1, le=1)
 
 
 class ParamRange(Document):

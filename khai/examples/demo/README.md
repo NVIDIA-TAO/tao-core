@@ -4,7 +4,7 @@ Two teachers and scripted backends in which:
 
 - the first teacher, `oneformer`, reaches only 0.85 mIoU, at 20 ms;
 - the next, `segformer`, reaches 0.93 mIoU but takes 83 ms on the Jetson AGX Orin;
-- the scripted Model Gear turns `segformer` into `student-s` at 0.91 mIoU and 24 ms.
+- the scripted next stage turns `segformer` into `student-s` at 0.91 mIoU and 24 ms.
 
 The teachers are the model catalog's bindings, one per model with its model id, tried in id order;
 each starts from its catalog entry's checkpoint source. `site.json` names no models: it declares the
@@ -15,14 +15,19 @@ The TaskSpec in `task.json` is a CV request: its KPI is mIoU ≥ 0.9 with a late
 
 1. runs `oneformer` and judges that accuracy is not met;
 2. proposes `segformer`, the next teacher;
-3. judges that `segformer` meets accuracy but not latency, and starts the Model Gear;
+3. judges that `segformer` meets accuracy but not latency, and starts the gear that addresses a
+   deployment limit as the attempt's next stage (`next-stage`);
 4. judges that the student meets both, and finishes with the student as the candidate.
 
-Nothing is trained: `scenario.json` scripts every result, including the Model Gear's student.
-Without the `model_gear` section in the scenario, the loop uses the Model Gear placeholder, which
-fails every request and hands the decision back to the agent. The datasets in `task.json` are
-paths in the demo's data store, relative to this folder (nothing reads them), and nothing is
-downloaded.
+Nothing is trained: `scenario.json` scripts every result, including the next stage's student (its
+`sessions` section, by catalog binding id). Without the `sessions` section in the scenario, every stage
+after an attempt's first fails with a reason and hands the decision back to the agent. The datasets
+in `task.json` are paths in the demo's data store, relative to this folder (nothing reads them), and
+nothing is downloaded.
+
+This scripted example omits scientific method overrides. A real request can set `methods`,
+but planning those overrides requires the site's image-described schemas and defaults; see
+`docs/core/run-methods.md`. Scripted results are not evidence of GPU execution.
 
 SegFormer and OneFormer here are the harness test fixtures (`tests/harness/fixture_models`), not
 built-in models: khai's only built-in model is `siglip2-pas`. The scripted backend keys each
@@ -68,6 +73,6 @@ with installed(ConfigSpec(name="demo", models="fixture_models")):
     run_action(config, "demo", "status", {"plan_id": plan["plan_id"]})  # repeat until "next": "decide"
 ```
 
-Continue with `propose`, `model-gear` and `finish` in the same `with` block, as the plan supervisor's instructions describe (`khai/harness/agents/instructions/plan-supervisor.md`).
-The KHAI gateway (khai.apps) runs only its built-in production config (`apps/config/khai-cv.json`, with
+Continue with `propose`, `next-stage` and `finish` in the same `with` block, as the plan supervisor's instructions describe (`khai/harness/agents/instructions/plan-supervisor.md`).
+The KHAI gateway (khai.apps) runs only its built-in production config (`apps/config/cv-site.json`, with
 `KHAI_WORK_DIR`), so this scripted demo runs through the actions, as above or in the test, not through chat.

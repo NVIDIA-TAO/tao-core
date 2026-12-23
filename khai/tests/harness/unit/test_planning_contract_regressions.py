@@ -4,7 +4,7 @@
 
 import copy
 import json
-from dataclasses import replace
+from unittest import mock
 
 import pytest
 from harness_support import TEACHER_A, judgment, task, teacher
@@ -14,6 +14,7 @@ from khai.core.errors import ValidationError
 from khai.harness.agents.khai_cv_tool import _input_schema
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.loop.actions import ACTIONS
+from khai.harness.cv.registries.catalog import entries
 from khai.harness.cv.task import PlanCompiler
 
 
@@ -43,7 +44,7 @@ def test_first_draft_discovers_configured_workflow_and_preserves_user_locations(
         workflow: {"iterations": 2},
     }
     tool_schema = _input_schema(ACTIONS["task-draft"])
-    Draft202012Validator(tool_schema).validate({"task": partial})
+    Draft202012Validator(tool_schema).validate({"task": partial, "provided": []})
     assert "$ref" not in json.dumps(tool_schema)
     original = copy.deepcopy(partial)
     draft = compiler.draft(partial)
@@ -55,7 +56,7 @@ def test_first_draft_discovers_configured_workflow_and_preserves_user_locations(
     assert draft["task"]["budget"]["gpu_hours"] == 3.5
     assert draft["task"]["kpi"]["objectives"][0]["target"] == 0.913
     assert draft["task"]["data"]["proxy"]["uri"] == "/datasets/pas user data/proxy"
-    assert any("planner.workflows.data_gear" in note for note in draft["defaults_applied"])
+    assert any("the data gear's declared workflow" in note for note in draft["defaults_applied"])
 
 
 def test_discovery_does_not_invent_device_and_validation_still_requires_it(harness):
@@ -69,12 +70,12 @@ def test_discovery_does_not_invent_device_and_validation_still_requires_it(harne
 
 
 def test_workflow_resolution_uses_context_and_site_priority_not_a_hardcoded_choice(harness):
-    cv_defaults = copy.deepcopy(harness.context.defaults)
-    cv_defaults["planner"]["workflows"]["data_gear"] = "deft"
-    context = replace(harness.context, defaults=cv_defaults)
-    assert PlanCompiler(context).input_requirements()["defaults"]["workflow"] == "deft"
-    own = SiteDefaults({"request": {"workflow": "deft_mining"}})
-    assert PlanCompiler(context, own).input_requirements()["defaults"]["workflow"] == "deft_mining"
+    context = harness.context
+    declared = {"a_gear": {"addresses": ["task"], "workflow": "deft"}}
+    with mock.patch("khai.harness.cv.defaults.offered_gears", return_value=declared):
+        assert PlanCompiler(context).input_requirements()["defaults"]["workflow"] == "deft"
+        own = SiteDefaults({"request": {"workflow": "deft_mining"}})
+        assert PlanCompiler(context, own).input_requirements()["defaults"]["workflow"] == "deft_mining"
     given = own.complete({"workflow": "unknown"}, context)
     assert given.task["workflow"] == "unknown"
     with pytest.raises(ValidationError):
@@ -130,10 +131,10 @@ def test_task_tool_accepts_nested_completion_and_its_own_canonical_output(harnes
         deft_mining={"deployment": {"runtime": "trt"}},
     )
     validator = Draft202012Validator(_input_schema(ACTIONS["task-draft"]))
-    validator.validate({"task": partial})
+    validator.validate({"task": partial, "provided": []})
     compiler = PlanCompiler(harness.context, defaults)
     draft = compiler.draft(partial)
-    validator.validate({"task": draft["task"]})
+    validator.validate({"task": draft["task"], "provided": []})
     assert compiler.draft(draft["task"])["digest"] == draft["digest"]
     assert draft["task"]["methods"]["mining"]["name"] == "knn_embedding"
 
@@ -170,15 +171,44 @@ def test_revised_teacher_rounds_do_not_make_original_approval_facts_look_current
         plan_id,
         {
             "judgment": judgment(status),
-            "gears": teacher(data_gear={"iterations": 7}),
+            "gears": teacher(settings={"iterations": 7}),
             "reason": "the next teacher uses a different round setting",
         },
     )
     current = harness.service.status(plan_id)
     spec = harness.service.plan_revisions(plan_id)["spec"]
-    assert spec["gears"]["data_gear"]["iterations"] == 7
+    assert spec["gears"]["gears"]["data_gear"]["iterations"] == 7
     assert current["execution_constraints"] == original
     assert original["rounds"]["maximum"] == 2
     assert original["rounds"]["basis"] == "initial_approved_task"
     assert "Original plan configuration: up to 2 rounds" in current["execution_disclosure"]
     assert "later revisions may change this setting" in current["execution_disclosure"]
+
+
+def test_the_catalog_marks_the_workflows_a_plan_cannot_run_yet(harness):
+    """A workflow row is ``built`` only when every step type it uses has a build list or a layout; else
+    ``not_built_steps`` names them: a plan that uses an unbuilt step fails ``not_implemented`` before
+    any Job runs."""
+    workflows = {
+        row["id"]: row for row in entries(harness.context) if row["kind"] == "workflows"
+    }
+    assert workflows["deft_mining"]["built"] is True and "not_built_steps" not in workflows["deft_mining"]
+    assert workflows["deft"]["built"] is False
+    assert set(workflows["deft"]["not_built_steps"]) == {"augment", "generate", "auto_label", "verify"}
+    # the Model Gear's fit ladder is not built either: neither of its workflows can run yet
+    assert workflows["compress"]["not_built_steps"] == ["fit", "measure_students"]
+    assert workflows["quantize"]["not_built_steps"] == ["fit"]
+
+
+def test_the_catalog_marks_the_steps_a_plan_cannot_run_yet(harness):
+    """Each ``steps`` row of the catalog says whether a plan can run the step type (``built``) and,
+    when it cannot, what it still needs (``not_built``); an unbuilt step type is listed even though
+    no described image offers its operation."""
+    steps_rows = {row["id"]: row for row in entries(harness.context) if row["kind"] == "steps"}
+    for unbuilt in ("augment", "generate", "auto_label", "verify"):
+        assert steps_rows[unbuilt]["built"] is False and steps_rows[unbuilt]["not_built"]
+    for built in ("analyze", "check", "mine", "route", "check_pool"):
+        assert steps_rows[built]["built"] is True and "not_built" not in steps_rows[built]
+    workflows = {row["id"]: row for row in entries(harness.context) if row["kind"] == "workflows"}
+    assert workflows["deft"]["built"] is False
+    assert workflows["deft_mining"]["built"] is True

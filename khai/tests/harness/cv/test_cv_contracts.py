@@ -88,7 +88,6 @@ def matches(module, prefixes):
 def leaves(value, path=()):
     for key, item in value.items():
         if isinstance(item, dict) and key not in {
-            "budget_splits",
             "requirements",
             "distributions",
             "area_ranges",
@@ -146,7 +145,7 @@ class ContractTests(unittest.TestCase):
             for path in modules(part)
             if "project_id" in path.read_text()
         ]
-        self.assertEqual(found, ["runner/operations.py"])
+        self.assertEqual(found, ["runner/job_client.py"])
 
     def test_comparisons_use_vocabulary_members_not_strings(self):
         found = []

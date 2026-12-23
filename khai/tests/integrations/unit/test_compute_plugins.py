@@ -564,11 +564,16 @@ def test_readiness_check_sends_the_project_alone_and_returns_the_failed_checks_a
     )
     plugin = TransportComputePlugin(spec.key.scope, spec.key.target_id, transport)
 
-    errors, free_bytes = asyncio.run(plugin.check_readiness(project))
+    errors, free_bytes, gpus, gpu_probe_error, machine_id = asyncio.run(
+        plugin.check_readiness(project)
+    )
 
-    assert (dict(errors), free_bytes) == (
+    assert (dict(errors), free_bytes, gpus, gpu_probe_error, machine_id) == (
         {"gpu": "nvidia_toolkit_missing: Install the required NVIDIA prerequisite"},
         12 * 10**9,
+        None,
+        None,
+        None,
     )
     (request,) = transport.requests
     assert (request.action, request.project_spec) == (WorkerAction.CHECK_READINESS, project)

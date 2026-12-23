@@ -24,7 +24,7 @@ DEFAULT_PLAN_POLL_SECONDS = 5.0
 DEFAULT_MAX_EXECUTING_PLANS = 1
 # The khai-cv config built into khai.apps: the gear images and which operation runs in which. Its
 # relative paths (site.json, the loop database, the gear folders) resolve against KHAI_WORK_DIR.
-BUILTIN_CV_CONFIG = Path(__file__).with_name("khai-cv.json")
+BUILTIN_CV_CONFIG = Path(__file__).with_name("cv-site.json")
 # Where the gateway's logs are under KHAI_WORK_DIR: scripts/lib/common.sh gateway_log_dir, whose
 # gateway_script writes one log per gateway start there. A diagnosis searches them.
 GATEWAY_LOGS = Path("logs", "gateway")

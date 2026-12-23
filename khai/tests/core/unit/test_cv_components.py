@@ -4,8 +4,9 @@
 
 import pytest
 
-from khai.core.cv.schema import PackManifest, kind_schemas
-from khai.core.cv.schema.components import TrainRequest
+from khai.core.cv.schema import PackManifest
+from khai.core.cv.schema.components import AnalysisRequest
+from khai.core.cv.workflows.declarations import declarations
 from khai.core.validation import validate_json
 
 REF = {"uri": "cache://x", "sha256": "a" * 64, "schema": "dataset"}
@@ -30,21 +31,22 @@ INVALID = [
 
 @pytest.mark.parametrize("request_", VALID)
 def test_a_train_request_takes_a_training_set_or_a_pool_selection(request_):
-    TrainRequest.check(request_)
-    validate_json(request_, kind_schemas("trainer")[0])
+    validate_json(request_, declarations().components()["model.train"]["request"])
 
 
 @pytest.mark.parametrize("request_", INVALID)
 def test_a_train_request_needs_exactly_one_source(request_):
-    with pytest.raises(ValueError, match="training"):
-        TrainRequest.check(request_)
     with pytest.raises(ValueError):
-        validate_json(request_, kind_schemas("trainer")[0])
+        validate_json(request_, declarations().components()["model.train"]["request"])
 
 
 def test_a_pack_manifest_names_its_tasks_and_has_no_legacy_task_profile(catalog_manifests):
     manifest = catalog_manifests["probe_model"]
     PackManifest.check(manifest)
+    # an operation of the pack's own name is valid: its image's describe document offers it
+    PackManifest.check({**manifest, "operations": [*manifest["operations"], "toy_op"]})
+    with pytest.raises(ValueError):
+        PackManifest.check({**manifest, "operations": []})
     single = {key: value for key, value in manifest.items() if key != "tasks"}
     for invalid in (
         single,
@@ -63,30 +65,10 @@ ANALYSIS = {"schema_version": 1, "task_profile": "embedding.retrieval.v1", "reco
 
 @pytest.mark.parametrize("context", [ANALYSIS_CONTEXT, {**ANALYSIS_CONTEXT, "snapshot": REF}])
 def test_an_analysis_context_may_name_the_proxy_snapshot_whose_images_an_analysis_reads(context):
-    request_ = {**ANALYSIS, "context": context}
-    validate_json(request_, kind_schemas("analyzer")[0])
+    AnalysisRequest.check({**ANALYSIS, "context": context})
 
 
 @pytest.mark.parametrize("snapshot", [{"uri": "cache://x"}, "cache://x", {**REF, "extra": 1}])
 def test_an_analysis_context_snapshot_is_a_reference(snapshot):
     with pytest.raises(ValueError):
-        request_ = {**ANALYSIS, "context": {**ANALYSIS_CONTEXT, "snapshot": snapshot}}
-        validate_json(request_, kind_schemas("analyzer")[0])
-
-
-EVALUATION = {"schema_version": 1, "metrics": {"m": 0.5}, "protocol": "p", "predictions": REF, "assets": [],
-              "provenance": {}}
-ANALYSIS = {"schema_version": 1, "task_profile": "embedding.retrieval.v1",
-            "context": {"dataset_role": "proxy", "checkpoint": REF, "dataset": REF, "predictions": REF,
-                        "protocol": "p", "embeddings": REF}}
-
-
-@pytest.mark.parametrize("result", [{**EVALUATION, "embeddings": None},
-                                    {**EVALUATION, "embeddings": REF, "analysis_request": ANALYSIS}])
-def test_an_evaluation_always_names_its_embeddings_null_when_the_model_has_none(result):
-    validate_json(result, kind_schemas("evaluator")[1])
-
-
-def test_an_evaluation_without_its_embeddings_is_refused():
-    with pytest.raises(ValueError):
-        validate_json(EVALUATION, kind_schemas("evaluator")[1])
+        AnalysisRequest.check({**ANALYSIS, "context": {**ANALYSIS_CONTEXT, "snapshot": snapshot}})

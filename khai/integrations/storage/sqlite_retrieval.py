@@ -12,7 +12,7 @@ from khai.core.contracts.knowledge import EvidenceChunk, KnowledgeQuery, Knowled
 from khai.core.contracts.memory import MemoryItem, MemoryQuery, MemoryRecord, MemoryRef
 from khai.core.errors import CapabilityError, ConflictError, NotFoundError, ValidationError
 from khai.core.telemetry import observe
-from khai.integrations.storage.sqlite import _json
+from khai.integrations.storage.sqlite_records import _json
 
 if TYPE_CHECKING:
     from khai.integrations.storage.sqlite import SQLiteAgentStore

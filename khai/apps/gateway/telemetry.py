@@ -88,7 +88,7 @@ def parse_filters(value: str | None) -> dict[str, str]:
 
 def install_routes(app: Any, store: Any, scope: AccessScope) -> None:
     """Attach endpoints bound to the application's configured scope, never a request-supplied scope."""
-    from fastapi import Query, Request
+    from fastapi import Query, Request  # optional: apps
 
     def require_store() -> Any:
         if store is None:

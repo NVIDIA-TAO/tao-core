@@ -12,7 +12,7 @@ from setuptools import find_packages, setup
 from setuptools.command.build_py import build_py
 
 NOT_PACKAGED = ["tests", "tests.*", "docs", "docs.*", "scripts", "scripts.*", "deploy", "deploy.*",
-                "benchmarks", "benchmarks.*", "examples", "examples.*", "build", "build.*"]
+                "examples", "examples.*", "build", "build.*"]
 
 
 class BuildPyWithoutSetupScript(build_py):

@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 from collections.abc import Mapping
+from uuid import uuid4
 from pathlib import Path
 from typing import TextIO
 
@@ -15,12 +16,21 @@ from khai.core.contracts.knowledge import KnowledgeQuery
 from khai.core.contracts.knowledge_collections import CollectionKey, SnapshotKey
 from khai.core.contracts.scope import AccessScope, SessionKey
 from khai.core.errors import CapabilityError, ValidationError
+from khai.core.telemetry import TelemetryRecorder, observe
+from khai.integrations.knowledge.workflow import build_snapshot, prepare_snapshot, stage_snapshot
+from khai.integrations.telemetry.store import SQLiteTelemetryStore
 
 from khai.apps.bootstrap.knowledge import open_knowledge
+from khai.apps.bootstrap.knowledge_sources import (
+    read_local_sources,
+    read_storage_sources,
+    validate_source_count,
+)
 from khai.apps.config.app import DEFAULT_WORKSPACE_ID, DUMMY_USER_ID
 from khai.apps.config.dotenv import apply_dotenv, load_dotenv_file
 from khai.apps.config.knowledge import KnowledgeSettings
 from khai.apps.config.storage import OPTIONAL_S3_FIELDS, REQUIRED_S3_FIELDS
+from khai.apps.config.telemetry import TelemetrySettings
 
 
 def add_commands(groups: argparse._SubParsersAction) -> None:
@@ -165,8 +175,6 @@ def _validate_command(
     arguments: argparse.Namespace, settings: KnowledgeSettings
 ) -> None:
     if arguments.command == "build":
-        from khai.apps.bootstrap.knowledge_sources import validate_source_count
-
         validate_source_count(len(arguments.storage_key or arguments.source))
         _storage_values(arguments)
     requested = arguments.collection
@@ -272,15 +280,7 @@ async def _execute_with_telemetry(
         if arguments.command == "rebuild-index":
             await store.rebuild_fts(key)
             return {"snapshot": key.to_dict(), "index": "keyword", "rebuilt": True}
-        from khai.integrations.knowledge.workflow import (
-            build_snapshot,
-            prepare_snapshot,
-            stage_snapshot,
-        )
-
         if arguments.storage_key:
-            from khai.apps.bootstrap.knowledge_sources import read_storage_sources
-
             sources = await read_storage_sources(
                 tuple(arguments.storage_key),
                 environment,
@@ -292,8 +292,6 @@ async def _execute_with_telemetry(
                 telemetry=telemetry,
             )
         else:
-            from khai.apps.bootstrap.knowledge_sources import read_local_sources
-
             sources = await read_local_sources(tuple(arguments.source), telemetry=telemetry)
         prepared = await asyncio.to_thread(
             prepare_snapshot,
@@ -327,11 +325,6 @@ async def _execute(
     environment: Mapping[str, str],
 ) -> dict:
     """Retain command telemetry alongside the configured gateway data, including failed builds."""
-    from uuid import uuid4
-    from khai.apps.config.telemetry import TelemetrySettings
-    from khai.core.telemetry import TelemetryRecorder, observe
-    from khai.integrations.telemetry.store import SQLiteTelemetryStore
-
     config = TelemetrySettings.from_environment(environment)
     telemetry_store = None
     recorder = None

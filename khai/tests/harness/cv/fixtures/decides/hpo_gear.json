@@ -1,0 +1,2682 @@
+{
+ "recorded_from": {
+  "tao-automl": "81b32a35cc9820b390cc618deeb1d5804543167b"
+ },
+ "records": [
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "base_config": {
+      "$context": "binding.config"
+     },
+     "configuration": {
+      "$context": "configuration"
+     },
+     "default_first": true,
+     "grid_points": 3,
+     "history": [],
+     "method": "random",
+     "model": {
+      "$context": "model"
+     },
+     "sample_attempts": 20,
+     "schema_version": 1,
+     "seed": 0,
+     "space": {
+      "params": {
+       "train.optim.scheduler": {
+        "choices": [
+         "cosine",
+         "constant",
+         "linear"
+        ],
+        "scale": "linear",
+        "type": "string"
+       },
+       "train.optim.text_lr": {
+        "high": 0.001,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       },
+       "train.optim.vision_lr": {
+        "high": 0.001,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       },
+       "train.optim.warmup_steps": {
+        "high": 1000.0,
+        "low": 0.0,
+        "scale": "linear",
+        "step": 50.0,
+        "type": "integer"
+       },
+       "train.optim.weight_decay": {
+        "high": 0.1,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       }
+      }
+     },
+     "trial": 1,
+     "trials": 2
+    },
+    "point": "next_trial"
+   },
+   "result": {
+    "decision": {
+     "attempts": 1,
+     "default": true,
+     "hyperparameters": {},
+     "schema_version": 1,
+     "trial": 1
+    },
+    "reason": "the model's default configuration is the first trial"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "base_config": {
+      "$context": "binding.config"
+     },
+     "configuration": {
+      "$context": "configuration"
+     },
+     "default_first": true,
+     "grid_points": 3,
+     "history": [
+      {
+       "evaluation": {
+        "assets": [],
+        "embeddings": null,
+        "metrics": {
+         "recall_at_1": 0.6,
+         "recall_at_5": 0.6,
+         "retrieval_map": 0.6
+        },
+        "predictions": {
+         "artifact": "model-predictions",
+         "number": 1
+        },
+        "protocol": "khai-retrieval-cosine-map.v2",
+        "provenance": {
+         "binding_digest": "scripted-binding",
+         "checkpoint": {
+          "artifact": "model-checkpoint",
+          "number": 2
+         },
+         "dataset": {
+          "artifact": "dataset",
+          "number": 3
+         },
+         "dataset_role": "proxy"
+        },
+        "schema_version": 1
+       },
+       "hyperparameters": {}
+      }
+     ],
+     "method": "random",
+     "model": {
+      "$context": "model"
+     },
+     "sample_attempts": 20,
+     "schema_version": 1,
+     "seed": 0,
+     "space": {
+      "params": {
+       "train.optim.scheduler": {
+        "choices": [
+         "cosine",
+         "constant",
+         "linear"
+        ],
+        "scale": "linear",
+        "type": "string"
+       },
+       "train.optim.text_lr": {
+        "high": 0.001,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       },
+       "train.optim.vision_lr": {
+        "high": 0.001,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       },
+       "train.optim.warmup_steps": {
+        "high": 1000.0,
+        "low": 0.0,
+        "scale": "linear",
+        "step": 50.0,
+        "type": "integer"
+       },
+       "train.optim.weight_decay": {
+        "high": 0.1,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       }
+      }
+     },
+     "trial": 2,
+     "trials": 2
+    },
+    "point": "next_trial"
+   },
+   "result": {
+    "decision": {
+     "attempts": 1,
+     "default": false,
+     "hyperparameters": {
+      "train.optim.scheduler": "cosine",
+      "train.optim.text_lr": 3.479966424221549e-06,
+      "train.optim.vision_lr": 0.00014604061327159462,
+      "train.optim.warmup_steps": 400,
+      "train.optim.weight_decay": 0.00016725431986454773
+     },
+     "schema_version": 1,
+     "trial": 2
+    },
+    "reason": "random draw of seed 0, attempt 1"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose_trial.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "default_first": true,
+      "method": "random",
+      "seed": 0,
+      "space": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "agent",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "training": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       }
+      },
+      "defaults": {
+       "bayesian": {
+        "candidates": 512,
+        "initial_trials": 2,
+        "xi": 0.01
+       },
+       "budget_splits": {
+        "reserve": 0.1,
+        "search": 0.9
+       },
+       "grid_points": 3,
+       "methods": {
+        "$context": "methods"
+       },
+       "sample_attempts": 20
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.82,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 3,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "trials": 3
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       }
+      },
+      "snapshots": {
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "training": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "default_first": true,
+         "method": "random",
+         "seed": 0,
+         "space": null
+        },
+        "step": "propose_trial"
+       },
+       {
+        "options": {
+         "data": "training",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "tuning": "hyperparameters",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": true
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_trial"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "hpo.propose",
+       "give": {
+        "hyperparameters": [
+         "hyperparameters"
+        ]
+       },
+       "request": {
+        "base_config": {
+         "$context": "binding.config"
+        },
+        "configuration": {
+         "$context": "configuration"
+        },
+        "default_first": true,
+        "grid_points": 3,
+        "history": {
+         "$state": "trial_history"
+        },
+        "method": "random",
+        "model": {
+         "$context": "model"
+        },
+        "sample_attempts": 20,
+        "schema_version": 1,
+        "seed": 0,
+        "space": {
+         "$state": "hpo_space"
+        },
+        "trial": {
+         "$state": "round"
+        },
+        "trials": {
+         "$state": "rounds"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "trial_history": []
+     }
+    },
+    "reason": "one trial proposer Job over 0 finished trials"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose_trial.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "default_first": true,
+      "method": "random",
+      "seed": 0,
+      "space": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "agent",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "training": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       }
+      },
+      "defaults": {
+       "bayesian": {
+        "candidates": 512,
+        "initial_trials": 2,
+        "xi": 0.01
+       },
+       "budget_splits": {
+        "reserve": 0.1,
+        "search": 0.9
+       },
+       "grid_points": 3,
+       "methods": {
+        "$context": "methods"
+       },
+       "sample_attempts": 20
+      },
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "iteration_settings": null,
+      "kept": [
+       {
+        "$from": "i1_best",
+        "path": [
+         "accepted"
+        ]
+       },
+       {
+        "$from": "i2_best",
+        "path": [
+         "accepted"
+        ]
+       }
+      ],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.82,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 3,
+      "rounds": 3,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "trials": 3
+      },
+      "slots": {
+       "accepted": {
+        "$from": "i2_best",
+        "else": {
+         "$from": "i1_best",
+         "else": {
+          "$from": "baseline",
+          "path": []
+         },
+         "path": [
+          "evaluation"
+         ]
+        },
+        "path": [
+         "evaluation"
+        ]
+       },
+       "analysis_request": {
+        "$from": "i2_best",
+        "else": {
+         "$from": "i1_best",
+         "else": {
+          "$from": "baseline",
+          "path": [
+           "analysis_request"
+          ]
+         },
+         "path": [
+          "evaluation",
+          "analysis_request"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "analysis_request"
+        ]
+       },
+       "candidate": {
+        "$from": "i2_train",
+        "else": {
+         "$from": "i1_train",
+         "path": [
+          "checkpoint"
+         ]
+        },
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "checkpoint": {
+        "$from": "i2_best",
+        "else": {
+         "$from": "i1_best",
+         "else": {
+          "artifact": "model-checkpoint",
+          "number": 3
+         },
+         "path": [
+          "checkpoint"
+         ]
+        },
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "evaluation": {
+        "$from": "i2_evaluate",
+        "else": {
+         "$from": "i1_evaluate",
+         "else": {
+          "$from": "baseline",
+          "path": []
+         },
+         "path": []
+        },
+        "path": []
+       },
+       "hyperparameters": {
+        "$from": "i2_trial",
+        "else": {
+         "$from": "i1_trial",
+         "path": [
+          "hyperparameters"
+         ]
+        },
+        "path": [
+         "hyperparameters"
+        ]
+       },
+       "proxy_embeddings": {
+        "$from": "i2_best",
+        "else": {
+         "$from": "i1_best",
+         "else": {
+          "$from": "baseline",
+          "path": [
+           "embeddings"
+          ]
+         },
+         "path": [
+          "evaluation",
+          "embeddings"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "embeddings"
+        ]
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       }
+      },
+      "snapshots": {
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "training": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "accepted": "i2_best",
+       "analysis_request": "i2_best",
+       "candidate": "i2_train",
+       "checkpoint": "i2_best",
+       "evaluation": "i2_evaluate",
+       "hyperparameters": "i2_trial",
+       "proxy_embeddings": "i2_best"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "default_first": true,
+         "method": "random",
+         "seed": 0,
+         "space": null
+        },
+        "step": "propose_trial"
+       },
+       {
+        "options": {
+         "data": "training",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "tuning": "hyperparameters",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": true
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       }
+      ],
+      "trained": [],
+      "trial_history": [
+       {
+        "evaluation": {
+         "$from": "i1_evaluate",
+         "else": null,
+         "path": []
+        },
+        "hyperparameters": {
+         "$from": "i1_trial",
+         "else": null,
+         "path": [
+          "hyperparameters"
+         ]
+        }
+       }
+      ]
+     },
+     "step_id": "i3_trial"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "hpo.propose",
+       "give": {
+        "hyperparameters": [
+         "hyperparameters"
+        ]
+       },
+       "request": {
+        "base_config": {
+         "$context": "binding.config"
+        },
+        "configuration": {
+         "$context": "configuration"
+        },
+        "default_first": true,
+        "grid_points": 3,
+        "history": {
+         "$state": "trial_history"
+        },
+        "method": "random",
+        "model": {
+         "$context": "model"
+        },
+        "sample_attempts": 20,
+        "schema_version": 1,
+        "seed": 0,
+        "space": {
+         "$state": "hpo_space"
+        },
+        "trial": {
+         "$state": "round"
+        },
+        "trials": {
+         "$state": "rounds"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "trial_history": [
+       {
+        "evaluation": {
+         "$from": "i1_evaluate",
+         "else": null,
+         "path": []
+        },
+        "hyperparameters": {
+         "$from": "i1_trial",
+         "else": null,
+         "path": [
+          "hyperparameters"
+         ]
+        }
+       },
+       {
+        "evaluation": {
+         "$from": "i2_evaluate",
+         "else": null,
+         "path": []
+        },
+        "hyperparameters": {
+         "$from": "i2_trial",
+         "else": null,
+         "path": [
+          "hyperparameters"
+         ]
+        }
+       }
+      ]
+     }
+    },
+    "reason": "one trial proposer Job over 2 finished trials"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose_trial.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "default_first": true,
+      "method": "random",
+      "seed": 0,
+      "space": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "agent",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "training": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       }
+      },
+      "defaults": {
+       "bayesian": {
+        "candidates": 512,
+        "initial_trials": 2,
+        "xi": 0.01
+       },
+       "budget_splits": {
+        "reserve": 0.1,
+        "search": 0.9
+       },
+       "grid_points": 3,
+       "methods": {
+        "$context": "methods"
+       },
+       "sample_attempts": 20
+      },
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "iteration_settings": null,
+      "kept": [
+       {
+        "$from": "i1_best",
+        "path": [
+         "accepted"
+        ]
+       }
+      ],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.82,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 2,
+      "rounds": 3,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "trials": 3
+      },
+      "slots": {
+       "accepted": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": [
+         "evaluation"
+        ]
+       },
+       "analysis_request": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "analysis_request"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "analysis_request"
+        ]
+       },
+       "candidate": {
+        "$from": "i1_train",
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "checkpoint": {
+        "$from": "i1_best",
+        "else": {
+         "artifact": "model-checkpoint",
+         "number": 3
+        },
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "evaluation": {
+        "$from": "i1_evaluate",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": []
+       },
+       "hyperparameters": {
+        "$from": "i1_trial",
+        "path": [
+         "hyperparameters"
+        ]
+       },
+       "proxy_embeddings": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "embeddings"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "embeddings"
+        ]
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       }
+      },
+      "snapshots": {
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "training": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "accepted": "i1_best",
+       "analysis_request": "i1_best",
+       "candidate": "i1_train",
+       "checkpoint": "i1_best",
+       "evaluation": "i1_evaluate",
+       "hyperparameters": "i1_trial",
+       "proxy_embeddings": "i1_best"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "default_first": true,
+         "method": "random",
+         "seed": 0,
+         "space": null
+        },
+        "step": "propose_trial"
+       },
+       {
+        "options": {
+         "data": "training",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "tuning": "hyperparameters",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": true
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       }
+      ],
+      "trained": [],
+      "trial_history": []
+     },
+     "step_id": "i2_trial"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "hpo.propose",
+       "give": {
+        "hyperparameters": [
+         "hyperparameters"
+        ]
+       },
+       "request": {
+        "base_config": {
+         "$context": "binding.config"
+        },
+        "configuration": {
+         "$context": "configuration"
+        },
+        "default_first": true,
+        "grid_points": 3,
+        "history": {
+         "$state": "trial_history"
+        },
+        "method": "random",
+        "model": {
+         "$context": "model"
+        },
+        "sample_attempts": 20,
+        "schema_version": 1,
+        "seed": 0,
+        "space": {
+         "$state": "hpo_space"
+        },
+        "trial": {
+         "$state": "round"
+        },
+        "trials": {
+         "$state": "rounds"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "trial_history": [
+       {
+        "evaluation": {
+         "$from": "i1_evaluate",
+         "else": null,
+         "path": []
+        },
+        "hyperparameters": {
+         "$from": "i1_trial",
+         "else": null,
+         "path": [
+          "hyperparameters"
+         ]
+        }
+       }
+      ]
+     }
+    },
+    "reason": "one trial proposer Job over 1 finished trials"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose_trial.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "default_first": true,
+      "method": "random",
+      "seed": 0,
+      "space": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "proxy": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "training": {
+        "artifact": "dataset",
+        "number": 2
+       }
+      },
+      "defaults": {
+       "bayesian": {
+        "candidates": 512,
+        "initial_trials": 2,
+        "xi": 0.01
+       },
+       "budget_splits": {
+        "reserve": 0.1,
+        "search": 0.9
+       },
+       "grid_points": 3,
+       "methods": {
+        "$context": "methods"
+       },
+       "sample_attempts": 20
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "trials": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       }
+      },
+      "snapshots": {
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "training": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "default_first": true,
+         "method": "random",
+         "seed": 0,
+         "space": null
+        },
+        "step": "propose_trial"
+       },
+       {
+        "options": {
+         "data": "training",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "tuning": "hyperparameters",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": true
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_trial"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "hpo.propose",
+       "give": {
+        "hyperparameters": [
+         "hyperparameters"
+        ]
+       },
+       "request": {
+        "base_config": {
+         "$context": "binding.config"
+        },
+        "configuration": {
+         "$context": "configuration"
+        },
+        "default_first": true,
+        "grid_points": 3,
+        "history": {
+         "$state": "trial_history"
+        },
+        "method": "random",
+        "model": {
+         "$context": "model"
+        },
+        "sample_attempts": 20,
+        "schema_version": 1,
+        "seed": 0,
+        "space": {
+         "$state": "hpo_space"
+        },
+        "trial": {
+         "$state": "round"
+        },
+        "trials": {
+         "$state": "rounds"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "trial_history": []
+     }
+    },
+    "reason": "one trial proposer Job over 0 finished trials"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose_trial.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "default_first": true,
+      "method": "random",
+      "seed": 0,
+      "space": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "proxy": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "training": {
+        "artifact": "dataset",
+        "number": 2
+       }
+      },
+      "defaults": {
+       "bayesian": {
+        "candidates": 512,
+        "initial_trials": 2,
+        "xi": 0.01
+       },
+       "budget_splits": {
+        "reserve": 0.1,
+        "search": 0.9
+       },
+       "grid_points": 3,
+       "methods": {
+        "$context": "methods"
+       },
+       "sample_attempts": 20
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "trials": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       }
+      },
+      "snapshots": {},
+      "sources": {
+       "evaluation": "baseline"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "default_first": true,
+         "method": "random",
+         "seed": 0,
+         "space": null
+        },
+        "step": "propose_trial"
+       },
+       {
+        "options": {
+         "data": "training",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "tuning": "hyperparameters",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": true
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_trial"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "hpo.propose",
+       "give": {
+        "hyperparameters": [
+         "hyperparameters"
+        ]
+       },
+       "request": {
+        "base_config": {
+         "$context": "binding.config"
+        },
+        "configuration": {
+         "$context": "configuration"
+        },
+        "default_first": true,
+        "grid_points": 3,
+        "history": {
+         "$state": "trial_history"
+        },
+        "method": "random",
+        "model": {
+         "$context": "model"
+        },
+        "sample_attempts": 20,
+        "schema_version": 1,
+        "seed": 0,
+        "space": {
+         "$state": "hpo_space"
+        },
+        "trial": {
+         "$state": "round"
+        },
+        "trials": {
+         "$state": "rounds"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "trial_history": []
+     }
+    },
+    "reason": "one trial proposer Job over 0 finished trials"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose_trial.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "default_first": true,
+      "method": "random",
+      "seed": 0,
+      "space": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "proxy": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "training": {
+        "artifact": "dataset",
+        "number": 2
+       }
+      },
+      "defaults": {
+       "bayesian": {
+        "candidates": 512,
+        "initial_trials": 2,
+        "xi": 0.01
+       },
+       "budget_splits": {
+        "reserve": 0.1,
+        "search": 0.9
+       },
+       "grid_points": 3,
+       "methods": {
+        "$context": "methods"
+       },
+       "sample_attempts": 20
+      },
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "iteration_settings": null,
+      "kept": [
+       {
+        "$from": "i1_best",
+        "path": [
+         "accepted"
+        ]
+       }
+      ],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 2,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "trials": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": [
+         "evaluation"
+        ]
+       },
+       "analysis_request": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "analysis_request"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "analysis_request"
+        ]
+       },
+       "candidate": {
+        "$from": "i1_train",
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "checkpoint": {
+        "$from": "i1_best",
+        "else": {
+         "artifact": "model-checkpoint",
+         "number": 3
+        },
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "evaluation": {
+        "$from": "i1_evaluate",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": []
+       },
+       "hyperparameters": {
+        "$from": "i1_trial",
+        "path": [
+         "hyperparameters"
+        ]
+       },
+       "proxy_embeddings": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "embeddings"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "embeddings"
+        ]
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       }
+      },
+      "snapshots": {
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "training": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "accepted": "i1_best",
+       "analysis_request": "i1_best",
+       "candidate": "i1_train",
+       "checkpoint": "i1_best",
+       "evaluation": "i1_evaluate",
+       "hyperparameters": "i1_trial",
+       "proxy_embeddings": "i1_best"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "default_first": true,
+         "method": "random",
+         "seed": 0,
+         "space": null
+        },
+        "step": "propose_trial"
+       },
+       {
+        "options": {
+         "data": "training",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "tuning": "hyperparameters",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": true
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       }
+      ],
+      "trained": [],
+      "trial_history": []
+     },
+     "step_id": "i2_trial"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "hpo.propose",
+       "give": {
+        "hyperparameters": [
+         "hyperparameters"
+        ]
+       },
+       "request": {
+        "base_config": {
+         "$context": "binding.config"
+        },
+        "configuration": {
+         "$context": "configuration"
+        },
+        "default_first": true,
+        "grid_points": 3,
+        "history": {
+         "$state": "trial_history"
+        },
+        "method": "random",
+        "model": {
+         "$context": "model"
+        },
+        "sample_attempts": 20,
+        "schema_version": 1,
+        "seed": 0,
+        "space": {
+         "$state": "hpo_space"
+        },
+        "trial": {
+         "$state": "round"
+        },
+        "trials": {
+         "$state": "rounds"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "trial_history": [
+       {
+        "evaluation": {
+         "$from": "i1_evaluate",
+         "else": null,
+         "path": []
+        },
+        "hyperparameters": {
+         "$from": "i1_trial",
+         "else": null,
+         "path": [
+          "hyperparameters"
+         ]
+        }
+       }
+      ]
+     }
+    },
+    "reason": "one trial proposer Job over 1 finished trials"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "hpo.propose_trial.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "default_first": true,
+      "method": "random",
+      "seed": 0,
+      "space": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "proxy": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "training": {
+        "artifact": "dataset",
+        "number": 2
+       }
+      },
+      "defaults": {
+       "bayesian": {
+        "candidates": 512,
+        "initial_trials": 2,
+        "xi": 0.01
+       },
+       "budget_splits": {
+        "reserve": 0.1,
+        "search": 0.9
+       },
+       "grid_points": 3,
+       "methods": {
+        "$context": "methods"
+       },
+       "sample_attempts": 20
+      },
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "iteration_settings": null,
+      "kept": [
+       {
+        "$from": "i1_best",
+        "path": [
+         "accepted"
+        ]
+       }
+      ],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 2,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "trials": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": [
+         "evaluation"
+        ]
+       },
+       "analysis_request": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "analysis_request"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "analysis_request"
+        ]
+       },
+       "candidate": {
+        "$from": "i1_train",
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "checkpoint": {
+        "$from": "i1_best",
+        "else": {
+         "artifact": "model-checkpoint",
+         "number": 3
+        },
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "evaluation": {
+        "$from": "i1_evaluate",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": []
+       },
+       "hyperparameters": {
+        "$from": "i1_trial",
+        "path": [
+         "hyperparameters"
+        ]
+       },
+       "proxy_embeddings": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "embeddings"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "embeddings"
+        ]
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 3
+       }
+      },
+      "snapshots": {},
+      "sources": {
+       "accepted": "i1_best",
+       "analysis_request": "i1_best",
+       "candidate": "i1_train",
+       "checkpoint": "i1_best",
+       "evaluation": "i1_evaluate",
+       "hyperparameters": "i1_trial",
+       "proxy_embeddings": "i1_best"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "default_first": true,
+         "method": "random",
+         "seed": 0,
+         "space": null
+        },
+        "step": "propose_trial"
+       },
+       {
+        "options": {
+         "data": "training",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "tuning": "hyperparameters",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": true
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       }
+      ],
+      "trained": [],
+      "trial_history": []
+     },
+     "step_id": "i2_trial"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "hpo.propose",
+       "give": {
+        "hyperparameters": [
+         "hyperparameters"
+        ]
+       },
+       "request": {
+        "base_config": {
+         "$context": "binding.config"
+        },
+        "configuration": {
+         "$context": "configuration"
+        },
+        "default_first": true,
+        "grid_points": 3,
+        "history": {
+         "$state": "trial_history"
+        },
+        "method": "random",
+        "model": {
+         "$context": "model"
+        },
+        "sample_attempts": 20,
+        "schema_version": 1,
+        "seed": 0,
+        "space": {
+         "$state": "hpo_space"
+        },
+        "trial": {
+         "$state": "round"
+        },
+        "trials": {
+         "$state": "rounds"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "hpo_space": {
+       "params": {
+        "train.optim.scheduler": {
+         "choices": [
+          "cosine",
+          "constant",
+          "linear"
+         ],
+         "scale": "linear",
+         "type": "string"
+        },
+        "train.optim.text_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.vision_lr": {
+         "high": 0.001,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        },
+        "train.optim.warmup_steps": {
+         "high": 1000.0,
+         "low": 0.0,
+         "scale": "linear",
+         "step": 50.0,
+         "type": "integer"
+        },
+        "train.optim.weight_decay": {
+         "high": 0.1,
+         "low": 1e-06,
+         "scale": "log",
+         "type": "number"
+        }
+       }
+      },
+      "trial_history": [
+       {
+        "evaluation": {
+         "$from": "i1_evaluate",
+         "else": null,
+         "path": []
+        },
+        "hyperparameters": {
+         "$from": "i1_trial",
+         "else": null,
+         "path": [
+          "hyperparameters"
+         ]
+        }
+       }
+      ]
+     }
+    },
+    "reason": "one trial proposer Job over 1 finished trials"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": true,
+    "component": "hpo.propose",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "base_config": {
+      "$context": "binding.config"
+     },
+     "configuration": {
+      "$context": "configuration"
+     },
+     "default_first": true,
+     "grid_points": 3,
+     "history": [],
+     "method": "random",
+     "model": {
+      "$context": "model"
+     },
+     "sample_attempts": 20,
+     "schema_version": 1,
+     "seed": 0,
+     "space": {
+      "params": {
+       "train.optim.scheduler": {
+        "choices": [
+         "cosine",
+         "constant",
+         "linear"
+        ],
+        "scale": "linear",
+        "type": "string"
+       },
+       "train.optim.text_lr": {
+        "high": 0.001,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       },
+       "train.optim.vision_lr": {
+        "high": 0.001,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       },
+       "train.optim.warmup_steps": {
+        "high": 1000.0,
+        "low": 0.0,
+        "scale": "linear",
+        "step": 50.0,
+        "type": "integer"
+       },
+       "train.optim.weight_decay": {
+        "high": 0.1,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       }
+      }
+     },
+     "trial": 1,
+     "trials": 3
+    },
+    "point": "next_trial"
+   },
+   "result": {
+    "decision": {
+     "attempts": 1,
+     "default": true,
+     "hyperparameters": {},
+     "schema_version": 1,
+     "trial": 1
+    },
+    "reason": "the model's default configuration is the first trial"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": true,
+    "component": "hpo.propose",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "base_config": {
+      "$context": "binding.config"
+     },
+     "configuration": {
+      "$context": "configuration"
+     },
+     "default_first": true,
+     "grid_points": 3,
+     "history": [
+      {
+       "evaluation": {
+        "assets": [],
+        "embeddings": null,
+        "metrics": {
+         "recall_at_1": 0.7,
+         "recall_at_5": 0.9,
+         "retrieval_map": 0.8
+        },
+        "predictions": {
+         "artifact": "json.v1",
+         "number": 1
+        },
+        "protocol": "khai-retrieval-cosine-map.v1",
+        "provenance": {
+         "binding_digest": "artifact:2",
+         "checkpoint": {
+          "artifact": "model-checkpoint",
+          "number": 3
+         },
+         "dataset": {
+          "artifact": "khai.dataset.v1",
+          "number": 4
+         },
+         "dataset_role": "proxy"
+        },
+        "schema_version": 1
+       },
+       "hyperparameters": {}
+      }
+     ],
+     "method": "random",
+     "model": {
+      "$context": "model"
+     },
+     "sample_attempts": 20,
+     "schema_version": 1,
+     "seed": 0,
+     "space": {
+      "params": {
+       "train.optim.scheduler": {
+        "choices": [
+         "cosine",
+         "constant",
+         "linear"
+        ],
+        "scale": "linear",
+        "type": "string"
+       },
+       "train.optim.text_lr": {
+        "high": 0.001,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       },
+       "train.optim.vision_lr": {
+        "high": 0.001,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       },
+       "train.optim.warmup_steps": {
+        "high": 1000.0,
+        "low": 0.0,
+        "scale": "linear",
+        "step": 50.0,
+        "type": "integer"
+       },
+       "train.optim.weight_decay": {
+        "high": 0.1,
+        "low": 1e-06,
+        "scale": "log",
+        "type": "number"
+       }
+      }
+     },
+     "trial": 2,
+     "trials": 3
+    },
+    "point": "next_trial"
+   },
+   "result": {
+    "decision": {
+     "attempts": 1,
+     "default": false,
+     "hyperparameters": {
+      "train.optim.scheduler": "cosine",
+      "train.optim.text_lr": 3.479966424221549e-06,
+      "train.optim.vision_lr": 0.00014604061327159462,
+      "train.optim.warmup_steps": 400,
+      "train.optim.weight_decay": 0.00016725431986454773
+     },
+     "schema_version": 1,
+     "trial": 2
+    },
+    "reason": "random draw of seed 0, attempt 1"
+   }
+  }
+ ]
+}

@@ -137,9 +137,13 @@ class TelemetryRecorder:
                     _LOG.warning("Telemetry health reporting failed")
             if self.failed_events == 1 or self.failed_events % 100 == 0:
                 _LOG.warning(
-                    "Telemetry collection failed; rejected_events=%d error_type=%s",
+                    "Telemetry collection failed; rejected_events=%d error_type=%s"
+                    " event_name=%s component=%s category=%s",
                     self.failed_events,
                     type(error).__name__,
+                    event_name,
+                    component,
+                    category,
                 )
             return None
 

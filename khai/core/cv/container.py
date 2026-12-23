@@ -19,7 +19,8 @@ A Job's directory holds its request and everything it reports, so no other chann
   (exit ``Exit.CANCELLED``).
 
 Exit 0 means ``result.json`` and ``manifest.json`` exist and are valid. The CV payload of a request is
-``schema.PackJob`` (``payloads.OPERATION_TYPE``); the operations are ``vocab.Operation``.
+``schema.PackJob`` (``payloads.OPERATION_TYPE``); the operations are ``vocab.Operation`` and the names
+an image offers of its own (``Describe.operations``).
 
 A host runs operation Jobs on a GPU worker through ComputeController (khai.harness
 ``runner.operations``). ``ExecutionPort`` (submit / status / result / cancel by id) is what a plan's
@@ -39,6 +40,7 @@ from khai.core.cv.schema.packs import WORKER_ENTRYPOINT, JobUsage, WorkerVerb
 from khai.core.cv.vocab import Name
 
 CONTRACT_VERSION = 1
+OP_API_MAJOR = 1  # the khai.op API major an image built from this tree declares (khai.op.api.API_VERSION)
 DOMAIN = "cv"
 ENTRYPOINT = WORKER_ENTRYPOINT  # khai-op
 IMAGE_DIGEST_ENV = "KHAI_IMAGE_DIGEST"  # set by the host when it creates the container: the image's digest
@@ -79,6 +81,7 @@ class Root(Name):
 
 JOB_FILE, RESULT_FILE, MANIFEST_FILE, LOG_FILE = "job.json", "result.json", "manifest.json", "operation.log"
 PROGRESS_FILE, CANCEL_FILE = "progress.jsonl", "cancel"
+COLLECTED_FILE = "collected"  # in a Job folder: the runner copied every output into its cache
 INPUTS_DIR, OUTPUTS_DIR = "inputs", "outputs"
 
 VERBS = {
@@ -159,13 +162,15 @@ class JobStatus:
     ``error_code``: the stable code of a failed Job's ``error``, when the backend knows it (for a gear
     session, ``ErrorCode.WORKER_PREFLIGHT_FAILED`` when its worker failed the preflight check);
     ``error_details``: that error's JSON details, when it has any (the evidence it was raised with and,
-    under ``remediation``, what fixes it)."""
+    under ``remediation``, what fixes it). ``timing``: the ended Job's ``JobResult.timing``
+    (each phase's milliseconds and the request/result sizes), when the worker reported it."""
 
     state: JobState
     error: Optional[str] = None
     gpu_seconds: float = 0.0
     error_code: Optional[str] = None
     error_details: Optional[Mapping[str, Any]] = None
+    timing: Optional[Mapping[str, Any]] = None
 
 
 class ExecutionPort(Protocol):
@@ -189,8 +194,8 @@ class ExecutionPort(Protocol):
 class JobRequest(Document):
     """``job.json``: one CV operation Job, written by the host (``khai.harness.cv.runner.operations``) into
     the Job's directory before ``khai-op run`` is submitted, and read by the worker
-    (``khai.op.container``). ``payload`` is a ``schema.PackJob`` (``payload_type``
-    ``payloads.OPERATION_TYPE``).
+    (``khai.op.container``). The explicit ``payload_type`` selects the pack or model-free
+    service contract. Current sites encode submissions through the pack adapter.
 
     ``stage``: why the Job runs (only a final benchmark Job sees the ``sealed`` root). ``idempotency_key``:
     the Job's identity; a repeated run of the same key returns the earlier exit code unless that run was

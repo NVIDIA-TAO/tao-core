@@ -1,20 +1,23 @@
 # AGENTS.md — khai
 
-KHAI lives in this `khai/` folder of the tao-khai repository (TAO Core). The folder is one Python distribution,
-`khai`, and it is also the import package `khai`, which holds four packages. KHAI and the TAO code
-elsewhere in this repository are independent: neither imports the other. KHAI's documentation is at
-the repository root: `../README.md` (deployment, architecture, reference) and `../docs/` (one folder
-per package); `README.md` here is the distribution's short readme.
+KHAI lives in this `khai/` folder of the tao-khai repository. The folder is one Python distribution,
+`khai`, and it is also the import package `khai`. KHAI and the TAO code
+elsewhere in this repository are independent: neither imports the other.
 
 | Package | Folder | Tests | Docs |
 |---|---|---|---|
-| `khai.core` | `core/` | `tests/core/` | `../docs/core/` |
-| `khai.harness` | `harness/` | `tests/harness/` | `../docs/harness/` |
-| `khai.integrations` | `integrations/` | `tests/integrations/` | `../docs/integrations/` |
-| `khai.apps` | `apps/` | `tests/apps/` | `../docs/apps/`, `../README.md` |
+| `khai.core` | `core/` | `tests/core/` | `docs/core/` |
+| `khai.harness` | `harness/` | `tests/harness/` | `docs/harness/` |
+| `khai.integrations` | `integrations/` | `tests/integrations/` | `docs/integrations/` |
+| `khai.apps` | `apps/` | `tests/apps/` | `docs/apps/`, `README.md` |
+| `khai.op` | `op/` | `tests/op/` | `docs/op/` |
 
-The CV operation package (formerly `khai.cv`: `khai-op` and the GPU operation image) is no longer in
-this folder; it is moving to the TAO repositories. The rules below still set its boundaries.
+`deploy/` (the deployment assets), `examples/` (the demos) and `scripts/` (the setup and lifecycle
+scripts) are not packages of the distribution; `docs/` and `tests/` sit beside them.
+
+`khai.op` is the operation runtime (`khai-op`, the Job container and its stack plug-ins); the
+GPU-operation implementations live in the gear packages of the TAO repositories. The rules below
+still set its boundaries.
 
 ## Package responsibilities
 
@@ -25,6 +28,11 @@ Own CLI, application configuration, request validation, application composition 
 ### khai.core
 
 Own shared contracts, ports, pure validation/config/error primitives and reusable helpers. Existing shared CV contracts and vocabulary in khai.core.cv remain usable by host and worker code independently of khai.harness. Keep host-side CV planning, scientific policies, DEFT orchestration, GPU-operation implementations, provider clients, database connections and controllers outside core. Confirm the shared location and versioning of CV-specific payload schemas when introducing or relocating them.
+
+CV analyzer settings belong beside their analyzers in the data image, not in shared task profiles.
+The host reads analyzer metadata and image-owned schemas from describe documents, never by importing
+a gear. `python -m khai.core.cv schemas --describe FILE --out DIR` exports a described site's schemas;
+without describe documents it exports core schemas only. Preserve public IDs and schema bodies.
 
 ### khai.harness
 
@@ -37,7 +45,7 @@ Own concrete model providers, state/session/memory/knowledge stores, credentials
 ## Working with the codebase
 
 - The user's task determines what to implement. Read the relevant code, tests and local component map; ask about material contract ambiguities rather than inventing requirements.
-- Update the package's documentation (`../docs/<package>/`, at the repository root) when paths or public contracts change. Document actual behavior and limitations; never add successful no-op implementations to satisfy imports or tests.
+- Update the package's documentation (`docs/<package>/`) when paths or public contracts change. Document actual behavior and limitations; never add successful no-op implementations to satisfy imports or tests.
 - Keep imports free of I/O, process startup and optional GPU/provider initialization. Use explicit configuration and dependency injection.
 
 ## Architecture and data boundaries
@@ -51,13 +59,13 @@ Own concrete model providers, state/session/memory/knowledge stores, credentials
 - KHAI configures Intake as the sole conversational user gateway. Route CV/Feedback questions and explanations through Intake; internal agents receive structured Intent/task input rather than the full user conversation. The framework keeps this gateway configurable.
 - A CV agent clarification ends that invocation. Intake gathers the answer, updates the structured Intent and creates a new linked CV invocation; do not reopen the finished invocation or copy its private model/tool history into the new one.
 - Keep machine-readable execution/status/command callbacks separate from agent dialogue; authorized deterministic components may deliver those callbacks directly to the application. Final conversational explanations pass through Feedback/Intake.
-- A plan runs only after the user approves it: Intake makes the intent clear (for the DEFT loop, the data, the accuracy KPI and the number of loops), writes the request the CV agent plans from, and shows the user the CV agent's proposal (the loop's steps and bounds, every value filled from the configured task defaults) before asking for approval; only the approved proposal is created, exactly as shown. A value the user gave is never replaced. Route existing-plan/history queries to Feedback; CV knowledge queries do not require creating a Plan.
+- A plan runs only after the user approves it: Intake makes the intent clear for the plan's policy — a DEFT optimization (the data, the accuracy KPI and the number of loops) or a direct task (the steps and only the inputs they need), writes the request the CV agent plans from, and shows the user the CV agent's proposal (the loop's steps and bounds, every value filled from the configured task defaults) before asking for approval; only the approved proposal is created, exactly as shown. A value the user gave is never replaced. Route existing-plan/history queries to Feedback; CV knowledge queries do not require creating a Plan.
 - Persist execution state, ordered events and execution-recovery checkpoints in RunStore. Persist private agent histories/checkpoints in InvocationStore and public conversation/references in SessionStore. Store datasets, model-weight checkpoints and required logs as artifacts through Storage Controller; pass verified ArtifactRefs instead of large payloads.
 - MemoryPort represents user/session memory; KnowledgePort represents curated retrieval knowledge. Preserve source/version/access provenance and keep indexes rebuildable.
 - A cancellation acknowledgement is not terminal confirmation. Persist stop/submission intent before external effects; reconcile uncertain outcomes before retrying. Do not blindly repeat an unknown job submission.
 - Keep CV scientific decisions, recipe/task adaptation, DEFT state/orchestration and results/provenance in the CV domain modules of khai.harness. Keep the deterministic Run supervisor separate from agent decisions: coded budgets/stopping rules persist stop intent and await worker terminal confirmation. Generic transport, storage and worker infrastructure belong in khai.integrations.
 - Keep CV planning and agentic DEFT orchestration in khai.harness on the OpenShell-managed host. Submit qualified GPU operations through ExecutionPort → Execution Controller → ComputePort → WorkerService. Workers load the CV operation package's entry points and their dependencies; the DEFT loop and agent runtime stay on the host. Model Gear selects/configures operations in khai.harness; GPU implementations of those operations belong in the CV operation package.
-- Keep tunable defaults out of CV operation module constants: deployment defaults live in `core/cv/defaults.py` (schema `khai.cv.defaults.v1`), read through `khai.core.cv.defaults.load(overrides)`; shared model experiment classes live in `core/cv/config/common/common_config.py`; model defaults, validation and YAML recipes live in `core/cv/config/models/<model>/`; the composition root passes overrides.
+- Keep tunable defaults out of CV operation module constants: deployment defaults live in `core/cv/defaults.py` (schema `khai.cv.defaults.v1`), read through `khai.core.cv.defaults.load(overrides)`; a gear's own defaults live in its `gear.yaml` (`defaults`: values and their JSON Schema), read from the installed describe documents and overridden by a site under `gears.<gear name>.<key>`; a module's default method resolves, first match winning: the request's `method`, the site's `methods.<module>.default` (or `gears.<gear name>.methods.<module>`), the bound model manifest's own `methods`, a described method whose `default_for` matches the model's `traits`/`tasks`/`data_format`, the declaring gear's `gear.yaml` `methods`, a described method marked `module_default` — resolved through `resolved.method_choice`/`method_levels` (`methods_table` merges the site and gear levels); two claimants at the same level are refused `ambiguous_method_default`; conflicting old and new site method keys are refused; model defaults, validation and YAML recipes live in the stack plug-in's `config_package` (tao-pytorch's `khai_pytorch/config/`); the composition root passes overrides.
 - Route dataset/artifact staging, publication and retrieval through Storage Controller and its storage plugins. Domain and operation code uses shared interfaces with injected implementations; concrete storage clients, credential resolution and backend-specific behavior belong in khai.integrations. Keep state-store providers behind their respective ports. Local scratch/cache is not authoritative execution state or evidence of durable publication.
 - Preflight checks report readiness without installing software. Explicit setup/remediation belongs in integration components and must be followed by a readiness recheck; block execution until required checks pass.
 - Keep credential resolution behind its port; do not embed credentials in source, examples, events or logs. Redact sensitive provider and subprocess errors.
@@ -95,6 +103,6 @@ Own concrete model providers, state/session/memory/knowledge stores, credentials
 
 ## Module placement
 
-See each package's [components](../docs/) map (`../docs/<package>/components.md`) and implementation considerations (`../docs/<package>/decisions.md`) for navigation. If an older map conflicts with the responsibilities above, follow these package boundaries and reconcile the affected guidance when touching that component.
+See each package's [components](docs/) map (`docs/<package>/components.md`) and implementation considerations (`docs/<package>/decisions.md`) for navigation. If an older map conflicts with the responsibilities above, follow these package boundaries and reconcile the affected guidance when touching that component.
 
 - khai.harness: keep generic runtime/context/tool/session mechanisms distinct from host-side CV catalog, planning, runner, adapters, policies, recipes, results and Model Gear domain modules. Agent-role definitions belong under `harness/agents/`; the generic tool registry, dispatcher and tool loop are in `harness/tools/`; the context builder is in `harness/context/`; the generic plan threads (`harness/planning/`, `harness/projects/`) know plans only through the PlanBackend and PlanAgent ports, and CV implements them in `harness/cv/loop/`. Inspect the current source layout before creating modules; proposed domain paths are not evidence that a component already exists.

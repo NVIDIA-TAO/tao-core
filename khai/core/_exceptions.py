@@ -51,7 +51,7 @@ class KhaiError(Exception):
     @property
     def info(self) -> "ErrorInfo":
         """Build a wire diagnostic only at the serialization boundary."""
-        from khai.core.contracts.error_info import ErrorInfo
+        from khai.core.contracts.error_info import ErrorInfo  # cycle: error_info imports the errors
 
         return ErrorInfo(
             code=self._code,

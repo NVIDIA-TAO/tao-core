@@ -54,7 +54,8 @@ class AgentRun:
     A failed/interrupted run may retain pending tool calls; it cannot be persisted as completed.
     ``report`` is set when the run succeeded, ``error`` otherwise.
     ``created_plan_id`` is the plan the run created (``plan-create``, ``replan``), if any.
-    """
+    ``attachments`` is what the run's tools left for the caller next to the report
+    (``ToolContext.attachments``: the ``plan-propose`` action's proposal view)."""
 
     agent: AgentRef
     task_name: str
@@ -66,6 +67,7 @@ class AgentRun:
     error: KhaiError | None = None
     created_plan_id: str | None = None
     invocation_id: str | None = None
+    attachments: Mapping[str, Any] = field(default_factory=dict, repr=False)
     checkpoint: LoopCheckpoint | None = field(default=None, repr=False)
 
     @property
@@ -165,10 +167,16 @@ class TaskAgent:
                 run,
                 error=error,
                 created_plan_id=own.created_plan_id,
+                attachments=dict(own.attachments),
                 checkpoint=progress,
                 messages=(task_message, *(progress.exchange if progress else ())),
             )
-        run = replace(run, created_plan_id=own.created_plan_id, checkpoint=own.last_checkpoint)
+        run = replace(
+            run,
+            created_plan_id=own.created_plan_id,
+            attachments=dict(own.attachments),
+            checkpoint=own.last_checkpoint,
+        )
         history = (task_message, *result.exchange)
         if not result.turn.text.strip():
             limit = definition.model.max_output_tokens
@@ -228,13 +236,15 @@ class SubAgent:
     async def run(self, task: PlanTask, context: ToolContext) -> AgentRun:
         """Run once for ``task`` on the context owner's plans, retrieving for the context's
         session; failures are returned, not raised. The run's tools see the turn's user prompts and
-        the task it was handed (``ToolContext.handoff``: the CV agent's intent), so a proposal it makes
-        names what it came from."""
+        the task it was handed (``ToolContext.handoff``: the CV agent's intent), so a proposal it
+        makes names what it came from."""
         child = ToolContext(
             owner=context.owner,
             session=context.session,
             parent_invocation_id=context.invocation_id,
             checkpoint=context.checkpoint,
+            request_message=context.request_message,
+            user_texts=context.user_texts,
             reply_notices=context.reply_notices,
             user_prompts=context.user_prompts,
             handoff=task.to_input(),
@@ -274,4 +284,4 @@ class SubAgentHandler:
                 message=f"The {self._label} failed: {info.message}",
                 details={"code": info.code},
             )
-        return {"report": run.report}
+        return {"report": run.report, **dict(run.attachments)}

@@ -234,12 +234,35 @@ class TransportComputePlugin:
             raise ProviderError("worker_reply_mismatch", "Worker answered other mounts than asked")
         return reply.mount_tokens, reply.mount_errors
 
-    async def check_readiness(self, spec: ProjectSpec) -> tuple[Mapping[str, str], int]:
+    async def check_readiness(
+        self, spec: ProjectSpec
+    ) -> tuple[Mapping[str, str], int, list[dict] | None, str | None, str | None]:
         """Whether the worker could run ``spec``'s container now: why each failed readiness check
-        fails, by check (``READINESS_CHECKS``; empty when every one passed), and the bytes free on the
-        disk holding the worker's state. The Project is not prepared and its image is not pulled."""
+        fails, by check (``READINESS_CHECKS``; empty when every one passed), the bytes free on the
+        disk holding the worker's state, the worker's GPU inventory (``None`` when the worker
+        reports none — GPU facts unknown) with why its probe failed, and the worker's machine
+        (``None``: not known). The Project is not prepared and its image is not pulled."""
         self._check_project(spec.key)
         reply = await self._call(
             WorkerRequest(request_id=uuid4().hex, action=WorkerAction.CHECK_READINESS, project_spec=spec)
         )
-        return reply.readiness_errors, reply.free_bytes
+        gpus = (
+            [
+                {
+                    "index": gpu.index,
+                    "model": gpu.model,
+                    "memory_mb": gpu.memory_mb,
+                    "shared_memory": gpu.shared_memory,
+                }
+                for gpu in reply.gpus
+            ]
+            if reply.gpus is not None
+            else None
+        )
+        return (
+            reply.readiness_errors,
+            reply.free_bytes,
+            gpus,
+            reply.gpu_probe_error,
+            reply.machine_id,
+        )

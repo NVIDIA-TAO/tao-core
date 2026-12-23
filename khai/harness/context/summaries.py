@@ -72,15 +72,6 @@ class CompactionPolicy:
                 )
 
 
-def digest_history(history: Sequence[ConversationMessage]) -> str:
-    """Hash a typed transcript prefix, including message identities and source provenance."""
-    if not isinstance(history, Sequence) or any(
-        not isinstance(message, ConversationMessage) for message in history
-    ):
-        raise ValidationError("invalid_context_summary", "Summary sources must be transcript messages")
-    return digest_messages(history)
-
-
 def completed_history_boundaries(history: Sequence[ConversationMessage]) -> tuple[int, ...]:
     """Return end offsets before the first unanswered or mismatched public exchange.
 

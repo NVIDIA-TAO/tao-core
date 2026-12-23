@@ -4,6 +4,7 @@
 """Diagnostic contracts remain immutable, bounded and free of arbitrary payloads."""
 
 import asyncio
+import logging
 
 import pytest
 
@@ -92,6 +93,29 @@ def test_failed_sink_does_not_replace_cancellation_or_tool_result():
         with observe(recorder, "call", component="runtime", category="agent"):
             raise asyncio.CancelledError()
     assert recorder.failed_events == 1
+
+
+def test_a_rejected_event_warning_names_the_event(caplog):
+    """A drop is traceable to its emitter: the warning names the event, its component and its
+    category — identifiers only, never values or payloads."""
+    class Sink:
+        def emit(self, value):
+            pass
+
+    recorder = TelemetryRecorder(Sink(), AccessScope(user_id="u", workspace_id="w"))
+    with caplog.at_level(logging.WARNING, logger="khai.core.telemetry"):
+        recorder.record(
+            "deft.run_event",
+            component="deft_runner",
+            category="deft",
+            measurements={"sequence": float("nan")},
+        )
+    assert recorder.failed_events == 1
+    message = caplog.records[-1].getMessage()
+    assert "rejected_events=1" in message
+    assert "event_name=deft.run_event" in message
+    assert "component=deft_runner" in message
+    assert "category=deft" in message
 
 
 def test_offsets_are_normalized_before_date_comparison():

@@ -1,0 +1,12 @@
+id: toy_count_flow
+version: 1
+title: Toy count flow
+description: Run the step that calls the toy gear's own component.
+settings:
+  minimum: {type: integer, default: 1, description: "The fewest rows the count accepts"}
+baseline: []
+round: []
+rounds: 0
+final:
+  - step: toy_count
+    minimum: {$setting: minimum}

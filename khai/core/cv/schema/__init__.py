@@ -6,7 +6,9 @@
 
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from khai.core.cv.document import Document, OpenDocument, Versioned
 from khai.core.cv.schema.common import Budget, CacheRef
@@ -19,19 +21,18 @@ from khai.core.cv.schema.components import (
 )
 from khai.core.cv.schema.decisions import (
     DECISION_POINTS,
-    ParetoPickDecision,
-    RoutingDecision,
-    SearchSpaceDecision,
-    StudentsDecision,
+    DecideRequest,
+    DecideResult,
+    PendingDecision,
 )
-from khai.core.cv.schema.deploy import EngineMetadata, parse_engine_metadata
 from khai.core.cv.schema.events import EVENT_PAYLOADS, RunEvent
-from khai.core.cv.schema.export import ExportMetadata, parse_export_metadata
-from khai.core.cv.schema.gears import DataGearRequest, DataGearResult, ModelGearRequest, ModelGearResult
+from khai.core.cv.schema.export import ExportMetadata, parse_export_metadata, read_export
+from khai.core.cv.schema.gears import GearRequest, GearResult
 from khai.core.cv.schema.graph import Condition, GraphStep, Link, StepGraph, StopRule
 from khai.core.cv.schema.memory import ExperienceRecord, MemoryHit, MemoryQuery
 from khai.core.cv.schema.methods import MethodInfo, MethodSpec
-from khai.core.cv.schema.mining import ImageMiningRequest, MiningResult
+from khai.core.cv.schema.metrics import MetricDefinition
+from khai.core.cv.schema.mining import MiningScores
 from khai.core.cv.schema.packs import (
     CONTRACT_VERSION,
     JOB_FILE,
@@ -58,10 +59,12 @@ from khai.core.cv.schema.plan import (
     agreement_at,
     run_digest,
 )
-from khai.core.cv.schema.reports import GapReport, RootCauseReport, RunManifest, RunResult, SearchReport
+from khai.core.cv.schema.reports import RunResult
 from khai.core.cv.schema.request import Request, canonical_role, workflow_id
-from khai.core.cv.schema.workflow import Deployment, SearchSpace, SelectionPolicy, Step, Workflow, WorkflowRef
-from khai.core.cv.validation import json_schema
+from khai.core.cv.schema.scorers import ScorerBundle
+from khai.core.cv.schema.tasks import TaskProfile
+from khai.core.cv.schema.workflow import Deployment, SearchSpace, Step, Workflow, WorkflowRef
+from khai.core.cv.validation import json_schema, schema_documents
 
 # Published name -> model. ``python -m khai.core.cv schemas --out DIR`` writes each as ``<name>.json``.
 SCHEMAS = {
@@ -75,28 +78,25 @@ SCHEMAS = {
     "step-graph.v1": StepGraph,
     "method-spec.v1": MethodSpec,
     "method-info.v1": MethodInfo,
-    "image-mining-request.v1": ImageMiningRequest,
-    "mining-result.v1": MiningResult,
+    "mining-scores.v1": MiningScores,
+    "metric-definition.v1": MetricDefinition,
     "pack-manifest.v1": PackManifest,
     "model-metadata.v1": ModelMetadata,
     "pack-job.v1": PackJob,
     "pack-result.v1": PackResult,
     "run-event.v1": RunEvent,
     "run-result.v1": RunResult,
-    "run-manifest.v1": RunManifest,
-    "gap-report.v1": GapReport,
-    "root-cause-report.v1": RootCauseReport,
-    "search-report.v1": SearchReport,
-    "data-gear-request.v1": DataGearRequest,
-    "data-gear-result.v1": DataGearResult,
-    "model-gear-request.v1": ModelGearRequest,
-    "model-gear-result.v1": ModelGearResult,
+    "gear-request.v1": GearRequest,
+    "gear-result.v1": GearResult,
     **{f"decision-{point.value.replace('_', '-')}.v1": model for point, model in DECISION_POINTS.items()},
+    "decide-request.v1": DecideRequest,
+    "decide-result.v1": DecideResult,
     "experience-record.v1": ExperienceRecord,
     "memory-query.v1": MemoryQuery,
     "memory-hit.v1": MemoryHit,
     "export-metadata.v1": ExportMetadata,
-    "engine-metadata.v1": EngineMetadata,
+    "task-contract.v1": TaskProfile,
+    "scorer-bundle.v1": ScorerBundle,
 }
 
 
@@ -110,14 +110,21 @@ def is_request(payload: dict) -> bool:
     return bool(_REQUEST_ONLY & set(payload))
 
 
-def export_schemas(directory: str | os.PathLike[str]) -> list[str]:
-    """Write every published schema as ``<name>.json`` (self-contained JSON Schema) and return the names."""
+def export_schemas(
+    directory: str | os.PathLike[str], described: Mapping[str, dict[str, Any]] | None = None
+) -> list[str]:
+    """Write core and optional described-image schemas; an image cannot override a core schema."""
+    documents = schema_documents(described or {}, "described schemas")
+    repeated = sorted(set(documents) & set(SCHEMAS))
+    if repeated:
+        raise ValueError(f"An image cannot override core schema {repeated[0]!r}")
+    documents = {**{name: {"$id": f"khai.cv.{name}", **json_schema(model)}
+                    for name, model in SCHEMAS.items()}, **documents}
     target = Path(directory)
     target.mkdir(parents=True, exist_ok=True)
-    for name, model in SCHEMAS.items():
-        schema = {"$id": f"khai.cv.{name}", **json_schema(model)}
+    for name, schema in documents.items():
         (target / f"{name}.json").write_text(json.dumps(schema, indent=2, sort_keys=True) + "\n")
-    return sorted(SCHEMAS)
+    return sorted(documents)
 
 
 __all__ = [
@@ -134,20 +141,17 @@ __all__ = [
     "ComponentSchemas",
     "kind_schemas",
     "DECISION_POINTS",
-    "ParetoPickDecision",
-    "RoutingDecision",
-    "SearchSpaceDecision",
-    "StudentsDecision",
+    "DecideRequest",
+    "DecideResult",
+    "PendingDecision",
     "EVENT_PAYLOADS",
     "RunEvent",
     "ExportMetadata",
     "parse_export_metadata",
-    "parse_engine_metadata",
-    "DataGearRequest",
-    "DataGearResult",
-    "ModelGearRequest",
-    "ModelGearResult",
+    "read_export",
     "Condition",
+    "GearRequest",
+    "GearResult",
     "GraphStep",
     "Link",
     "StepGraph",
@@ -157,8 +161,7 @@ __all__ = [
     "MemoryQuery",
     "MethodInfo",
     "MethodSpec",
-    "ImageMiningRequest",
-    "MiningResult",
+    "MiningScores",
     "CONTRACT_VERSION",
     "JOB_FILE",
     "LAYOUT",
@@ -182,17 +185,12 @@ __all__ = [
     "RunSpec",
     "agreement_at",
     "run_digest",
-    "GapReport",
-    "RootCauseReport",
-    "RunManifest",
     "RunResult",
-    "SearchReport",
     "Request",
     "canonical_role",
     "workflow_id",
     "Deployment",
     "SearchSpace",
-    "SelectionPolicy",
     "Step",
     "Workflow",
     "WorkflowRef",

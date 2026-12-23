@@ -6,12 +6,15 @@
 import asyncio
 import stat
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from unittest import mock
 
+import khai
+
 from khai.core.contracts.requests import UserRequest
+from khai.core.errors import NotFoundError
 from khai.core.contracts.scope import SessionKey
-from khai.harness.sessions.lifecycle import SessionReferences
 
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.gateway.app import create_app
@@ -68,7 +71,10 @@ class GatewayTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertIn("/openapi.json", redoc.text)
 
         schema = self.client.get("/openapi.json").json()
-        self.assertEqual(schema["info"]["version"], str(self.client.get("/v1/user").json()["api_version"]))
+        self.assertEqual(
+            schema["info"]["version"].split(".", 1)[0],
+            str(self.client.get("/v1/user").json()["api_version"]),
+        )
         paths = schema["paths"]
         self.assertNotIn("/", paths)
         self.assertIn("post", paths["/v1/sessions"])
@@ -97,15 +103,21 @@ class GatewayTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual([item["session_id"] for item in listed], [session_id])
 
     def test_unknown_session_is_not_found_for_every_route(self):
-        for method, path in (
-            ("get", "/v1/sessions/missing"),
-            ("get", "/v1/sessions/missing/messages"),
-            ("get", "/v1/sessions/missing/plans"),
-            ("get", "/v1/sessions/missing/plans/p"),
-            ("delete", "/v1/sessions/missing"),
+        for method, path, options in (
+            ("get", "/v1/sessions/missing", {}),
+            ("get", "/v1/sessions/missing/messages", {}),
+            ("get", "/v1/sessions/missing/plans", {}),
+            ("get", "/v1/sessions/missing/plans/p", {}),
+            ("get", "/v1/sessions/missing/plans/p/report", {}),
+            (
+                "post",
+                "/v1/sessions/missing/plans/p/stop",
+                {"json": {"reason": "stop", "request_id": "req-1"}},
+            ),
+            ("delete", "/v1/sessions/missing", {}),
         ):
             with self.subTest(path=path, method=method):
-                response = getattr(self.client, method)(path)
+                response = getattr(self.client, method)(path, **options)
                 self.assertEqual(response.status_code, 404)
                 self.assertEqual(response.json()["error"]["code"], "session_not_found")
 
@@ -134,23 +146,192 @@ class GatewayTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(self.client.get(f"/v1/sessions/{session_id}").json()["user_id"], DUMMY_USER_ID)
         self.assertEqual(self.config.scope.user_id, DUMMY_USER_ID)
 
-    def test_plan_routes_report_not_implemented_even_when_the_store_holds_references(self):
+    def plan_client(self, actions, on_plans_changed=None):
+        """A gateway whose plan routes run the recording ``actions`` fake."""
+        from fastapi.testclient import TestClient
+
+        return TestClient(
+            create_app(
+                SessionService(
+                    self.application.sessions,
+                    plan_actions=actions,
+                    on_plans_changed=on_plans_changed,
+                )
+            ),
+            base_url="http://127.0.0.1",
+        )
+
+    def test_plan_list_show_and_report_run_the_khai_cv_actions_as_the_session(self):
+        actions = FakePlanActions(
+            {
+                "status": lambda values: (
+                    {"plans": [{"plan_id": "plan-1", "status": "executing"}]}
+                    if "plan_id" not in values
+                    else {"plan_id": values["plan_id"], "status": "executing", "next": "command"}
+                ),
+                "report": lambda values: {
+                    "plan_id": values["plan_id"],
+                    "state": "running",
+                    "markdown": "# KHAI run\n",
+                    "record": {"header": {"record_state": "running"}},
+                },
+            }
+        )
+        with self.plan_client(actions) as client:
+            session_id = self.create_session()
+
+            listed = client.get(f"/v1/sessions/{session_id}/plans")
+            self.assertEqual(listed.status_code, 200)
+            self.assertEqual(
+                listed.json(),
+                {
+                    "api_version": 1,
+                    "session_id": session_id,
+                    "plans": [{"plan_id": "plan-1", "status": "executing"}],
+                },
+            )
+
+            shown = client.get(f"/v1/sessions/{session_id}/plans/plan-1")
+            self.assertEqual(shown.status_code, 200)
+            self.assertEqual(
+                shown.json()["plan"],
+                {"plan_id": "plan-1", "status": "executing", "next": "command"},
+            )
+
+            report = client.get(f"/v1/sessions/{session_id}/plans/plan-1/report")
+            self.assertEqual(report.status_code, 200)
+            self.assertEqual(
+                report.json(),
+                {
+                    "api_version": 1,
+                    "session_id": session_id,
+                    "plan_id": "plan-1",
+                    "state": "running",
+                    "markdown": "# KHAI run\n",
+                    "record": {"header": {"record_state": "running"}},
+                },
+            )
+        self.assertEqual(
+            actions.calls,
+            [
+                (session_id, "status", {}),
+                (session_id, "status", {"plan_id": "plan-1"}),
+                (session_id, "report", {"plan_id": "plan-1"}),
+            ],
+        )
+
+    def test_stopping_a_plan_posts_a_stop_command_and_wakes_the_scheduler(self):
+        actions = FakePlanActions(
+            {
+                "plan-command": lambda values: {
+                    "command_id": "command-1",
+                    "plan_id": values["plan_id"],
+                    "kind": values["kind"],
+                    "status": "pending",
+                }
+            }
+        )
+        woken = []
+        with self.plan_client(actions, on_plans_changed=lambda: woken.append(1)) as client:
+            session_id = self.create_session()
+            response = client.post(
+                f"/v1/sessions/{session_id}/plans/plan-1/stop",
+                json={"reason": "no longer needed", "request_id": "req-1"},
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(
+            response.json(),
+            {
+                "api_version": 1,
+                "session_id": session_id,
+                "command_id": "command-1",
+                "plan_id": "plan-1",
+                "kind": "stop",
+                "status": "pending",
+            },
+        )
+        self.assertEqual(
+            actions.calls,
+            [
+                (
+                    session_id,
+                    "plan-command",
+                    {
+                        "plan_id": "plan-1",
+                        "kind": "stop",
+                        "text": "no longer needed",
+                        "idempotency_key": "rest-req-1",
+                    },
+                )
+            ],
+        )
+        self.assertEqual(woken, [1])
+
+    def test_stopping_a_plan_needs_a_reason_and_a_request_id(self):
         session_id = self.create_session()
+        for body in (
+            {},
+            {"reason": "", "request_id": "req-1"},
+            {"reason": "no longer needed"},
+            {"reason": "no longer needed", "request_id": ""},
+        ):
+            with self.subTest(body=body):
+                response = self.client.post(
+                    f"/v1/sessions/{session_id}/plans/plan-1/stop", json=body
+                )
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json()["error"]["code"], "invalid_request")
+
+    def test_plan_routes_do_not_call_the_actions_for_an_unknown_session(self):
+        actions = FakePlanActions({})
+        with self.plan_client(actions) as client:
+            for method, path, options in (
+                ("get", "/v1/sessions/missing/plans", {}),
+                ("get", "/v1/sessions/missing/plans/plan-1", {}),
+                ("get", "/v1/sessions/missing/plans/plan-1/report", {}),
+                (
+                    "post",
+                    "/v1/sessions/missing/plans/plan-1/stop",
+                    {"json": {"reason": "stop", "request_id": "req-1"}},
+                ),
+            ):
+                with self.subTest(path=path):
+                    response = getattr(client, method)(path, **options)
+                    self.assertEqual(response.status_code, 404)
+                    self.assertEqual(response.json()["error"]["code"], "session_not_found")
+        self.assertEqual(actions.calls, [])
+
+    def test_a_plan_action_error_maps_to_its_http_status(self):
+        actions = FakePlanActions({}, error=NotFoundError("unknown_plan", "No plan plan-1"))
+        with self.plan_client(actions) as client:
+            session_id = self.create_session()
+            response = client.get(f"/v1/sessions/{session_id}/plans/plan-1")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error"]["code"], "unknown_plan")
+
+    def test_a_gateway_without_khai_cv_settings_has_no_plans(self):
+        session_id = self.create_session()
+        session = asyncio.run(self.application.sessions.restore(session_id))
         asyncio.run(
-            self.application.sessions.add_references(
-                self.key(session_id), SessionReferences(plan_ids=("plan-1",))
+            self.application.sessions.stores.sessions.save(
+                replace(session, plan_ids=("plan-1",)), session.version
             )
         )
-        for path in (f"/v1/sessions/{session_id}/plans", f"/v1/sessions/{session_id}/plans/plan-1"):
+        for path in (
+            f"/v1/sessions/{session_id}/plans",
+            f"/v1/sessions/{session_id}/plans/plan-1",
+            f"/v1/sessions/{session_id}/plans/plan-1/report",
+        ):
             with self.subTest(path=path):
                 response = self.client.get(path)
                 self.assertEqual(response.status_code, 501)
-                self.assertEqual(response.json()["error"]["code"], "plans_not_implemented")
+                self.assertEqual(response.json()["error"]["code"], "plans_unavailable")
                 self.assertEqual(response.json()["api_version"], 1)
-
-    def test_plan_routes_still_report_unknown_sessions(self):
-        response = self.client.get("/v1/sessions/missing/plans")
-        self.assertEqual((response.status_code, response.json()["error"]["code"]), (404, "session_not_found"))
+        response = self.client.post(
+            f"/v1/sessions/{session_id}/plans/plan-1/stop",
+            json={"reason": "stop", "request_id": "req-1"},
+        )
+        self.assertEqual((response.status_code, response.json()["error"]["code"]), (501, "plans_unavailable"))
 
     def test_requests_for_non_loopback_hosts_are_refused(self):
         for host in ("evil.example", "evil.example:8650", "10.0.0.5", ""):
@@ -176,6 +357,34 @@ class GatewayTests(TemporaryDirectoryMixin, unittest.TestCase):
         for path in ("", f"/{session_id}", f"/{session_id}/messages", f"/{session_id}/plans"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(f"/v1/sessions{path}").json()["api_version"], 1)
+
+    def test_the_openapi_version_is_the_envelope_api_version(self):
+        document = self.client.get("/openapi.json").json()
+
+        self.assertRegex(document["info"]["version"], r"^\d+\.\d+\.\d+\S*$")
+        major = int(document["info"]["version"].split(".", 1)[0])
+        self.assertEqual(major, self.client.get("/v1/user").json()["api_version"])
+        self.assertEqual(document["info"]["x-khai-version"], khai.__version__)
+        for path in document["paths"]:
+            with self.subTest(path=path):
+                self.assertTrue(path.startswith(f"/v{major}/"), path)
+
+
+class FakePlanActions:
+    """A ``plan_actions`` fake: records ``(owner, action, values)`` calls and answers each
+    action with its mapping entry (a value or a callable of the values) or raises ``error``."""
+
+    def __init__(self, results, error=None):
+        self.calls = []
+        self.results = results
+        self.error = error
+
+    async def __call__(self, owner, action, values):
+        self.calls.append((owner, action, dict(values)))
+        if self.error is not None:
+            raise self.error
+        result = self.results[action]
+        return result(values) if callable(result) else result
 
 
 class FakePlanRuntime:

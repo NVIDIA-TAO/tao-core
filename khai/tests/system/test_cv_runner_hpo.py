@@ -3,7 +3,9 @@
 """The hpo gear on the fake MGD pack through real stacks and gears (the system tier): ``build``
 produces the trial graph (``propose_trial`` -> ``train`` with ``hyperparameters`` -> ``evaluate``
 -> ``keep_best`` per round), the epochs/space conflicts fail ``invalid_settings`` before any Job,
-and the run result carries the winning trial's values.
+and the run result carries the winning trial's values. ``propose_trial`` is laid out by the hpo
+image's layout decision (a ``decide`` Job while the graph is built); the trial proposer's own rules
+are tested in tao-automl (``khai_automl/tests/gear``).
 """
 
 import tempfile
@@ -11,18 +13,11 @@ import unittest
 from pathlib import Path
 
 from cv_support import local_defaults, mgd_fixture
-from khai.harness.cv.runner.gears.hpo_gear.decisions.propose import propose
-from khai.harness.cv.runner.gears.hpo_gear.decisions.sampler import (
-    check_values,
-    draw,
-    grid_at,
-    grid_size,
-)
 from test_cv_runner_workflows import training_snapshot
 
 from khai.core.errors import KhaiError
-from khai.harness.cv.runner.gears import BoundRunner, RunInputs
 from khai.harness.cv.runner.results import ResultScope, run_result
+from khai.harness.cv.runner.steps import BoundRunner, RunInputs
 from khai.harness.cv.runner.workflows import build
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 
@@ -39,29 +34,6 @@ def hpo_graph(bound, inputs, **settings):
             settings=settings,
         ),
     )
-
-
-SPACE = {
-    "params": {
-        "lr": {"low": 1e-6, "high": 1e-3, "scale": "log", "type": "number"},
-        "epochs": {"low": 1, "high": 5, "step": 1, "type": "integer"},
-        "opt": {"choices": ["a", "b"], "type": "string"},
-    }
-}
-REQUEST = {
-    "schema_version": 1,
-    "model": "unknown-model",
-    "space": SPACE,
-    "method": "random",
-    "seed": 0,
-    "trial": 2,
-    "trials": 4,
-    "default_first": True,
-    "base_config": {},
-    "grid_points": 3,
-    "sample_attempts": 20,
-    "history": [],
-}
 
 
 class HpoGraphTests(unittest.TestCase):
@@ -148,67 +120,6 @@ class HpoGraphTests(unittest.TestCase):
         # gives 3 points, fewer than the 9 non-default trials
         with self.assertRaisesRegex(KhaiError, "grid"):
             self.graph(trials=10, method="grid")
-
-
-class ProposeTests(unittest.TestCase):
-    def test_the_default_trial_is_the_empty_config(self):
-        request = {**REQUEST, "trial": 1}
-        self.assertEqual(
-            propose(request),
-            {"trial": 1, "hyperparameters": {}, "default": True, "attempts": 1},
-        )
-
-    def test_random_proposals_are_deterministic_and_seed_sensitive(self):
-        one = propose(REQUEST)
-        again = propose({**REQUEST})
-        self.assertEqual(one, again)
-        self.assertNotEqual(one["hyperparameters"], propose({**REQUEST, "seed": 1})["hyperparameters"])
-        values = one["hyperparameters"]
-        check_values(SPACE, values)
-        self.assertIsInstance(values["epochs"], int)
-        self.assertIn(values["opt"], ("a", "b"))
-        self.assertGreaterEqual(values["lr"], 1e-6)
-
-    def test_repeated_history_is_not_proposed_again(self):
-        repeated = propose(REQUEST)["hyperparameters"]
-        request = {**REQUEST, "history": [{"hyperparameters": repeated, "evaluation": None}]}
-        second = propose(request)
-        self.assertNotEqual(second["hyperparameters"], repeated)
-        self.assertGreaterEqual(second["attempts"], 2)
-
-    def test_exhausted_attempts_fail_the_trial(self):
-        repeated = propose(REQUEST)["hyperparameters"]
-        request = {
-            **REQUEST,
-            "sample_attempts": 1,
-            "history": [{"hyperparameters": repeated, "evaluation": None}],
-        }
-        with self.assertRaisesRegex(ValueError, "attempts"):
-            propose(request)
-
-    def test_grid_enumerates_the_product_in_sorted_path_order(self):
-        request = {**REQUEST, "method": "grid"}
-        self.assertEqual(grid_size(SPACE, 3), 2 * 5 * 3)
-        first = propose({**request, "trial": 2})
-        self.assertEqual(
-            first["hyperparameters"],
-            grid_at(SPACE, 3, 0),
-        )
-        with self.assertRaises(ValueError):
-            propose({**request, "trial": grid_size(SPACE, 3) + 2})
-
-    def test_an_invalid_proposal_is_rejected(self):
-        request = {
-            **REQUEST,
-            "space": {
-                "params": {
-                    "x": {"low": -2.0, "high": -1.0, "type": "number"}  # int would fail: not
-                }
-            },
-            "sample_attempts": 3,
-        }
-        values = draw(request["space"], 0, 2, 1)
-        self.assertIn("x", values)
 
 
 class RunResultTests(unittest.TestCase):

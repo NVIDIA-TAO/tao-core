@@ -56,7 +56,7 @@ _FIRST_SERVER_ERROR_STATUS = 500
 @lru_cache(maxsize=1)
 def _connectivity_error_types() -> tuple[type[BaseException], ...]:
     try:
-        from botocore import exceptions
+        from botocore import exceptions  # optional: s3
     except ImportError:
         return ()
     return (

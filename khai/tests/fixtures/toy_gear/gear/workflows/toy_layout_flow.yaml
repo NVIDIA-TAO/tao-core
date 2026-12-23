@@ -1,0 +1,12 @@
+id: toy_layout_flow
+version: 1
+title: Toy layout flow
+description: Run the step the toy gear lays out.
+settings:
+  mode: {type: string, default: checks, description: "What the layout returns"}
+baseline: []
+round: []
+rounds: 0
+final:
+  - step: toy_layout
+    mode: {$setting: mode}

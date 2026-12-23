@@ -14,6 +14,7 @@ from khai.core.contracts.llm import (
     AgentModelConfig,
     FinishReason,
     LLMTurn,
+    Message,
     ModelCapabilities,
     ModelRef,
     Role,
@@ -21,7 +22,7 @@ from khai.core.contracts.llm import (
 )
 from khai.core.contracts.scope import AccessScope, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage
-from khai.core.contracts.tools import ToolCall, ToolDefinition
+from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolResult
 from khai.core.errors import BudgetExceeded, CapabilityError, ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
@@ -32,7 +33,7 @@ from khai.harness.agents.retrieval import MemoryRetrieval, RetrievalPolicy, Retr
 from khai.harness.agents.task_agent import HANDOFFS_EXHAUSTED, SubAgent, SubAgentHandler, TaskAgent
 from khai.harness.context.builder import ContextBuilder, ContextInput, next_window
 from khai.harness.tools.dispatcher import ToolDispatcher
-from khai.harness.tools.loop import run_tool_loop
+from khai.harness.tools.loop import ToolLoopResult, run_tool_loop
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolRef, ToolRegistry
 
 MODEL = AgentModelConfig(model=ModelRef(provider="test", name="model"), max_output_tokens=100)
@@ -322,7 +323,7 @@ def test_a_sub_agents_tools_see_the_turns_user_prompts_and_the_task_it_was_hande
 
     async def run(self, task, owner, earlier, session, context=None):
         seen.append(context)
-        return SimpleNamespace(error=None, report="proposed")
+        return SimpleNamespace(error=None, report="proposed", attachments={})
 
     monkeypatch.setattr(TaskAgent, "run", run)
     prompts = ({"message_id": "request:a", "text": "Improve my detector"},)
@@ -345,7 +346,7 @@ def test_the_feedback_agent_tool_hands_over_the_question_and_returns_the_report(
 
         async def run(self, task, context):
             self.tasks.append(task)
-            return SimpleNamespace(error=None, report="The proposal was refused: …")
+            return SimpleNamespace(error=None, report="The proposal was refused: …", attachments={})
 
     agent = _Explains()
     context = ToolContext(owner="s", max_handoffs=2)
@@ -358,6 +359,30 @@ def test_the_feedback_agent_tool_hands_over_the_question_and_returns_the_report(
     assert [task.to_input() for task in agent.tasks] == [question, {"question": "Why?", "plan_id": "p1"}]
     assert [task.plan_id for task in agent.tasks] == [None, "p1"]
     assert len(context.agent_runs) == 2
+
+
+def test_a_sub_agents_tool_result_merges_the_runs_attachments_next_to_the_report():
+    class _Proposes:
+        async def run(self, task, context):
+            context.attachments["proposal"] = {
+                "digest": "d1",
+                "summary": {"budget": {"gpu_hours": 2}},
+            }
+            return SimpleNamespace(
+                error=None,
+                report="The plan is proposed: gpt62sol",
+                attachments=dict(context.attachments),
+            )
+
+    context = ToolContext(owner="s", max_handoffs=1)
+    handler = SubAgentHandler(_Proposes(), "CV agent", cv_task)
+
+    result = asyncio.run(handler({"instruction": "propose", "intent": "x"}, context))
+
+    assert result == {
+        "report": "The plan is proposed: gpt62sol",
+        "proposal": {"digest": "d1", "summary": {"budget": {"gpu_hours": 2}}},
+    }
 
 
 def test_agent_context_telemetry_keeps_correlation_and_budget_failures():
@@ -384,3 +409,313 @@ def test_agent_context_telemetry_keeps_correlation_and_budget_failures():
     assert prepared.measurements["input_budget_tokens"] == 1500
     assert prepared.attributes["memory_status"] == "disabled"
     assert all("PRIVATE_TASK" not in str(event.to_dict()) for event in events)
+
+
+def _run_with_calls(*messages):
+    """An agent run carrying its private messages (task, exchange, answer)."""
+    return SimpleNamespace(messages=messages)
+
+
+def _called(name, call_id, arguments=None):
+    return Message(
+        role=Role.ASSISTANT,
+        content="calling",
+        tool_calls=(ToolCall(call_id=call_id, name=name, arguments=arguments or {}),),
+    )
+
+
+def _tool_result(call_id, output=None, failure=None):
+    return Message(
+        role=Role.TOOL,
+        tool_call_id=call_id,
+        tool_result=ToolResult(
+            call_id=call_id,
+            output=output,
+            failure=failure,
+        ),
+    )
+
+
+ASK = (
+    "Before I can draft the plan, I still need from you:\n"
+    "- data.proxy: the proxy dataset's location\n"
+    "- deployment: a deployment target (device and runtime), or 'no deployment target'\n"
+    "- The device DGX H200 is not available (fields: deployment.device)"
+)
+
+
+def test_the_reply_carrying_an_unanswered_ask_user_gets_every_item():
+    from khai.harness.runtime.reply_guards import _with_clarification
+
+    draft = _tool_result("c1", output={"result": {"task": {}, "ask_user": ASK}})
+    runs = (_run_with_calls(_called("task_draft", "c1"), draft),)
+    # the model asked for the dataset only: the rest is appended verbatim
+    reply = "Please give me the proxy dataset's location."
+    completed = _with_clarification(reply, runs)
+    assert completed.startswith(reply)
+    assert f"\n\n{ASK}" in completed
+
+
+def test_the_reply_naming_every_ask_user_item_stays_as_the_model_wrote_it():
+    from khai.harness.runtime.reply_guards import _with_clarification
+
+    draft = _tool_result("c1", output={"result": {"task": {}, "ask_user": ASK}})
+    runs = (_run_with_calls(_called("task_draft", "c1"), draft),)
+    reply = (
+        "I still need data.proxy and a deployment target, and note: "
+        "The device DGX H200 is not available."
+    )
+    assert _with_clarification(reply, runs) == reply
+
+
+def test_a_draft_refusal_ask_user_counts_the_same_as_a_successful_one():
+    from khai.core.contracts.tools import ToolFailure, ToolFailureKind
+    from khai.harness.runtime.reply_guards import _with_clarification
+
+    refused = _tool_result(
+        "c1",
+        failure=ToolFailure(
+            kind=ToolFailureKind.TOOL_ERROR,
+            message="resources_unavailable",
+            details={"error": {"code": "resources_unavailable", "details": {"ask_user": ASK}}},
+        ),
+    )
+    runs = (_run_with_calls(_called("task_draft", "c1"), refused),)
+    completed = _with_clarification("The device is not available.", runs)
+    assert f"\n\n{ASK}" in completed
+
+
+OVERLAP_ISSUES = [
+    {
+        "code": "data_overlap",
+        "path": ["data"],
+        "message": "data: the benchmark and proxy roles overlap — 10 shared sample(s): "
+        "pas-val-g-00001, pas-val-g-00002",
+    },
+    {
+        "code": "dataset_not_found",
+        "path": ["data", "val"],
+        "message": "data/val: no dataset at /datasets/val: the path does not exist",
+    },
+]
+
+
+def _refused(call_id, code, issues):
+    from khai.core.contracts.tools import ToolFailure, ToolFailureKind
+
+    return _tool_result(
+        call_id,
+        failure=ToolFailure(
+            kind=ToolFailureKind.TOOL_ERROR,
+            message=code,
+            details={"error": {"code": code, "details": {"issues": issues}}},
+        ),
+    )
+
+
+def test_a_dropped_issue_fact_is_appended_as_the_refusals_message():
+    from khai.harness.runtime.reply_guards import _with_refusal
+
+    refused = _refused("c1", "data_overlap", OVERLAP_ISSUES)
+    runs = (_run_with_calls(_called("task_draft", "c1"), refused),)
+    # the model kept the count but dropped the sample ids and the path
+    reply = "The two datasets share 10 samples."
+    completed = _with_refusal(reply, runs)
+    assert completed.startswith(reply)
+    assert "\n\n- " + OVERLAP_ISSUES[0]["message"] in completed
+    assert "\n- " + OVERLAP_ISSUES[1]["message"] in completed
+
+
+def test_a_reply_citing_every_issue_fact_is_left_alone():
+    from khai.harness.runtime.reply_guards import _with_refusal
+
+    refused = _refused("c1", "data_overlap", OVERLAP_ISSUES)
+    runs = (_run_with_calls(_called("task_draft", "c1"), refused),)
+    reply = (
+        "The benchmark and proxy folders share 10 samples, for example "
+        "pas-val-g-00001 and pas-val-g-00002; also data/val at /datasets/val does not exist."
+    )
+    assert _with_refusal(reply, runs) == reply
+
+
+def test_a_propose_refusal_is_delivered_the_same_way():
+    from khai.harness.runtime.reply_guards import _with_refusal
+
+    refused = _refused("c1", "invalid_task", ["data/train: no dataset at /datasets/train"])
+    runs = (_run_with_calls(_called("plan_propose", "c1"), refused),)
+    completed = _with_refusal("The request cannot be planned.", runs)
+    assert "\n\n- data/train: no dataset at /datasets/train" in completed
+
+
+def test_a_successful_draft_or_proposal_after_the_refusal_leaves_the_reply_alone():
+    from khai.harness.runtime.reply_guards import _with_refusal
+
+    refused = _refused("c1", "data_overlap", OVERLAP_ISSUES)
+    draft = _tool_result("c2", output={"result": {"task": {}, "ask_user": None}})
+    proposed = _tool_result("c3", output={"result": {"plan_id": "plan-1"}})
+    for calls in (
+        (_called("task_draft", "c1"), refused, _called("task_draft", "c2"), draft),
+        (_called("task_draft", "c1"), refused, _called("plan_propose", "c3"), proposed),
+    ):
+        reply = "All set."
+        assert _with_refusal(reply, (_run_with_calls(*calls),)) == reply
+
+
+def test_a_proposal_after_the_ask_user_leaves_the_reply_alone():
+    from khai.harness.runtime.reply_guards import _with_clarification
+
+    draft = _tool_result("c1", output={"result": {"task": {}, "ask_user": ASK}})
+    proposed = _tool_result("c2", output={"result": {"plan_id": "plan-1", "proposal": {}}})
+    runs = (
+        _run_with_calls(
+            _called("task_draft", "c1"),
+            draft,
+            _called("plan_propose", "c2"),
+            proposed,
+        ),
+    )
+    reply = "Here is the proposed plan."
+    assert _with_clarification(reply, runs) == reply
+
+
+def test_a_forced_tool_choice_reaches_only_the_runs_first_model_call():
+    model = _Model()
+    context = ContextInput(definition=_definition(), task={"instruction": "go"})
+    forced = {"type": "function", "function": {"name": "cv_agent"}}
+    with pytest.raises(ProviderError):  # the scripted model keeps asking for its echo tool
+        asyncio.run(
+            run_tool_loop(
+                model, _builder(), context, ToolContext(owner="s"), tool_choice=forced
+            )
+        )
+    assert model.requests[0].tool_choice == forced
+    assert model.requests[1].tool_choice is None
+
+
+def _turns(proposal_pending=None, allowed=("cv_agent",), reply=None):
+    from types import SimpleNamespace
+
+    from khai.harness.runtime.engine_turns import _Turns
+
+    turns = _Turns.__new__(_Turns)
+    turns._agent = SimpleNamespace(
+        definition=SimpleNamespace(
+            allowed_tools=tuple(ToolRef(name=name, version="1") for name in allowed)
+        ),
+        reply=reply,
+    )
+    turns._proposal_pending = proposal_pending
+    return turns
+
+
+def _ask_answer(question="Which metric should the model reach?", exchange=()):
+    return ToolLoopResult(
+        turn=LLMTurn(text=question, finish_reason=FinishReason.END_TURN), exchange=exchange
+    )
+
+
+def test_a_question_without_any_tool_call_reneeds_the_cv_agent():
+    key = INVOCATION.session
+    assert asyncio.run(
+        _turns()._needs_cv_agent(key, _ask_answer(), ToolContext(owner="s"))
+    )
+
+
+def test_the_cv_agent_guard_stands_down_for_a_turn_that_used_tools():
+    call = ToolCall(call_id="c1", name="echo", arguments={"x": 1})
+    exchange = (Message(role=Role.ASSISTANT, tool_calls=(call,)),)
+    key = INVOCATION.session
+    assert not asyncio.run(
+        _turns()._needs_cv_agent(key, _ask_answer(exchange=exchange), ToolContext(owner="s"))
+    )
+
+
+def test_the_cv_agent_guard_stands_down_when_no_question_is_asked():
+    key = INVOCATION.session
+    answer = _ask_answer(question="The plan is being proposed.")
+    assert not asyncio.run(_turns()._needs_cv_agent(key, answer, ToolContext(owner="s")))
+
+
+def test_the_cv_agent_guard_stands_down_for_a_plan_created_or_proposal_waiting():
+    key = INVOCATION.session
+    created = ToolContext(owner="s")
+    created.created_plan_id = "plan-1"
+    assert not asyncio.run(_turns()._needs_cv_agent(key, _ask_answer(), created))
+
+    async def pending(owner):
+        return True
+
+    assert not asyncio.run(
+        _turns(proposal_pending=pending)._needs_cv_agent(
+            key, _ask_answer(), ToolContext(owner="s")
+        )
+    )
+
+
+def test_the_cv_agent_guard_stands_down_when_intake_has_no_cv_agent_tool():
+    key = INVOCATION.session
+    assert not asyncio.run(
+        _turns(allowed=("echo",))._needs_cv_agent(
+            key, _ask_answer(), ToolContext(owner="s")
+        )
+    )
+
+
+def test_the_forced_retry_uses_the_cv_agent_tool_choice_once():
+    calls = []
+
+    async def reply(context, history, text, window, *, summary, tool_choice):
+        calls.append(tool_choice)
+        return _ask_answer(question="From the CV agent: which metric?")
+
+    turns = _turns(reply=reply)
+    answer = _ask_answer()
+    forced = asyncio.run(
+        turns._answer_with_cv_agent(answer, ToolContext(owner="s"), (), "hi", None, None, "s")
+    )
+    assert calls == [{"type": "function", "function": {"name": "cv_agent"}}]
+    assert forced.turn.text == "From the CV agent: which metric?"
+
+
+def test_a_failed_forced_retry_delivers_the_original_reply():
+    async def broken(*args, **kwargs):
+        raise ProviderError("model_timeout", "timed out")
+
+    turns = _turns(reply=broken)
+    answer = _ask_answer()
+    delivered = asyncio.run(
+        turns._answer_with_cv_agent(answer, ToolContext(owner="s"), (), "hi", None, None, "s")
+    )
+    assert delivered is answer
+
+
+def test_an_unusable_forced_retry_delivers_the_original_reply():
+    async def unusable(*args, **kwargs):
+        call = ToolCall(call_id="c9", name="echo", arguments={})
+        return ToolLoopResult(
+            turn=LLMTurn(text="", finish_reason=FinishReason.TOOL_USE, tool_calls=(call,))
+        )
+
+    turns = _turns(reply=unusable)
+    answer = _ask_answer()
+    delivered = asyncio.run(
+        turns._answer_with_cv_agent(answer, ToolContext(owner="s"), (), "hi", None, None, "s")
+    )
+    assert delivered is answer
+
+
+def test_an_earlier_ask_user_followed_by_a_later_draft_still_applies():
+    from khai.harness.runtime.reply_guards import _with_clarification
+
+    first = _tool_result("c1", output={"result": {"task": {}, "ask_user": ASK}})
+    later = _tool_result("c2", output={"result": {"task": {}, "ask_user": ASK}})
+    runs = (
+        _run_with_calls(
+            _called("task_draft", "c1"),
+            first,
+            _called("task_draft", "c2"),
+            later,
+        ),
+    )
+    reply = "Which metric should the model reach?"
+    assert f"\n\n{ASK}" in _with_clarification(reply, runs)

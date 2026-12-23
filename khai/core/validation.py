@@ -3,7 +3,9 @@
 
 """Pure validation for shared values and local JSON Schemas."""
 
+import json
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator
@@ -96,15 +98,27 @@ def validate_schema(schema: Mapping[str, Any]) -> None:
         document = thaw_json(freeze_json(schema))
         if not isinstance(document, dict):
             raise ValueError("Schema must be an object")
-        dialect = document.get("$schema", Draft202012Validator.META_SCHEMA["$id"])
-        if type(dialect) is not str or dialect.rstrip("#") != Draft202012Validator.META_SCHEMA["$id"]:
-            raise ValidationError("unsupported_schema_dialect", "Only JSON Schema Draft 2020-12 is supported")
-        _check_local_references(document)
-        Draft202012Validator.check_schema(document)
+        key = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        _checked_schema(key)
     except (ValueError, SchemaError) as error:
         if isinstance(error, ValidationError):
             raise
         raise ValidationError("invalid_schema", "Invalid JSON Schema") from error
+
+
+@lru_cache(maxsize=4096)
+def _checked_schema(key: str) -> None:
+    """The metadata checks of ``validate_schema`` on the schema whose canonical JSON text is
+    ``key``, once per schema. Errors are not cached: an invalid schema raises identically on
+    every call."""
+    document = json.loads(key)
+    dialect = document.get("$schema", Draft202012Validator.META_SCHEMA["$id"])
+    if type(dialect) is not str or dialect.rstrip("#") != Draft202012Validator.META_SCHEMA["$id"]:
+        raise ValidationError(
+            "unsupported_schema_dialect", "Only JSON Schema Draft 2020-12 is supported"
+        )
+    _check_local_references(document)
+    Draft202012Validator.check_schema(document)
 
 
 def validate_json(value: Any, schema: Mapping[str, Any]) -> None:

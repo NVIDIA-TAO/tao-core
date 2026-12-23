@@ -56,8 +56,8 @@ def test_a_maximum_runtime_of_a_minute_or_less_is_refused(seconds, shown):
             attempt(with_runtime(seconds))
 
         assert refused.value.code == "invalid_task"
-        assert list(refused.value.info.details["issues"]) == [
-            f"budget/wall_clock_s: the plan's maximum runtime must be more than 1 minute; it is {shown}"
+        assert [issue["message"] for issue in refused.value.info.details["issues"]] == [
+            f"budget/wall_clock_s: the plan's maximum runtime must be more than 1 minute; it is {shown}."
         ]
 
 
@@ -65,7 +65,11 @@ def test_a_maximum_runtime_of_a_minute_or_less_is_refused(seconds, shown):
 def test_a_maximum_runtime_up_to_30_minutes_is_kept_with_a_warning(seconds, shown):
     draft = compiler().draft(with_runtime(seconds))
 
-    [warning] = draft["summary"]["warnings"]
+    [warning] = [
+        warning
+        for warning in draft["summary"]["warnings"]
+        if warning["code"] == "short_runtime"
+    ]
     assert warning == {
         "code": "short_runtime",
         "message": SHORT.format(shown),
@@ -73,7 +77,7 @@ def test_a_maximum_runtime_up_to_30_minutes_is_kept_with_a_warning(seconds, show
     }
     assert draft["task"]["budget"]["wall_clock_s"] == seconds  # the user's, kept
     assert draft["summary"]["execution_constraints"]["runtime"]["source"] == "request"
-    assert proposal_notices(draft)["proposal_warnings"] == f"Warning: {SHORT.format(shown)}"
+    assert f"Warning: {SHORT.format(shown)}" in proposal_notices(draft)["proposal_warnings"]
     # a warning does not block the plan
     spec = compiler().compile(with_runtime(seconds), draft["digest"], HEADER)
     assert spec["budget"]["wall_clock_s"] == seconds
@@ -106,12 +110,23 @@ def test_a_proposed_taskspec_has_the_same_fields_whichever_defaults_the_agent_wr
 
     assert first["task"] == second["task"] and first["digest"] == second["digest"]
     assert set(first["task"]) == {
-        "schema_version", "workflow", "deft_mining", "task", "model", "data", "kpi", "methods",
-        "deployment", "budget", "decisions", "target",
+        "schema_version", "workflow", "workflow_version", "deft_mining", "task", "model", "data",
+        "kpi", "methods", "deployment", "budget", "decisions", "target", "loop",
     }
-    assert first["task"]["methods"] == {}  # every module runs its default method
-    # an empty block fills in nothing, so it is not listed as a default
-    assert not [line for line in first["defaults_applied"] if line.startswith(("methods", "deft_mining"))]
+    # our compiler resolves the default methods into the task (upstream leaves `methods` {}); an
+    # empty block spelled out fills in nothing more than one left out (listed whole-block for the
+    # terse request, per module for `{}`), and `decisions`/`target` spelled out are the user's
+    assert first["task"]["methods"] == second["task"]["methods"]
+    def top_level(lines):
+        return {line.split(" ", 1)[0].split(".", 1)[0] for line in lines}
+    assert top_level(first["defaults_applied"]) - {"decisions", "target"} == top_level(
+        second["defaults_applied"]
+    )
+    assert not [
+        line
+        for line in second["defaults_applied"]
+        if line.startswith(("decisions", "target"))
+    ]
 
 
 def test_a_request_normalizes_with_its_methods_decisions_and_target():

@@ -130,7 +130,7 @@ class Renderer:
         lines is not sent as a turn of its own."""
         try:
             # Imported for its effect: input() gets line editing and history.
-            import readline  # noqa: F401  # pylint: disable=unused-import
+            import readline  # noqa: F401  # pylint: disable=unused-import  # optional: readline (POSIX editing)
         except ImportError:  # pragma: no cover - platform without readline
             pass
         with self.lock:
@@ -368,7 +368,7 @@ def _pending_input(seconds: float = PASTE_SECONDS) -> bool:
 def _typed() -> str:
     """What the user has typed at the open prompt so far (readline's buffer)."""
     try:
-        import readline
+        import readline  # optional: readline (POSIX editing)
 
         typed = readline.get_line_buffer()
     except ImportError:  # pragma: no cover

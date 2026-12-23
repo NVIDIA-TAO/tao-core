@@ -70,7 +70,9 @@ class LocalRelease:
             name = paths[0]
         if not any(entry["path"] == name for entry in self.files):
             raise ValidationError(
-                ErrorCode.MODEL_SOURCE_MISSING.value, f"{self.uri} has no file {name}", self._listing()
+                ErrorCode.MODEL_SOURCE_MISSING.value,
+                f"{self.uri} has no file {name}",
+                self._listing(),
             )
         return self.folder / name
 

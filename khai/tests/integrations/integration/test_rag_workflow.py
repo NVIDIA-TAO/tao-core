@@ -14,7 +14,6 @@ from khai.core.contracts.knowledge import KnowledgeQuery
 from khai.core.contracts.scope import AccessScope, SessionKey
 from khai.core.errors import ConflictError, ProviderError
 from khai.core.telemetry import TelemetryRecorder
-from khai.integrations.knowledge.evaluation import RetrievalCase, evaluate_retrieval
 from khai.integrations.knowledge.sources import SourceInput
 from khai.integrations.knowledge.store import SQLiteRAGConfig, SQLiteRAGStore
 from khai.integrations.knowledge.workflow import build_snapshot, prepare_snapshot, stage_snapshot
@@ -107,21 +106,6 @@ def test_build_reopen_evaluate_and_idempotent_publication(tmp_path):
         replay = await build_snapshot(store, first, operation_id="publish1", expected_generation=0)
         assert replay.receipt == published.receipt
         assert (await store.collections.get_head(first.spec.key.collection)).current_snapshot == "s2"
-        score = await evaluate_retrieval(
-            store.knowledge,
-            (
-                RetrievalCase(
-                    case_id="paraphrase",
-                    query=query("quota", ("s1",)),
-                    relevant_sources=frozenset({"budget-guide"}),
-                ),
-                RetrievalCase(
-                    case_id="no-answer", query=query("astronomy", ("s1",)), relevant_sources=frozenset()
-                ),
-            ),
-        )
-        assert score["mean_recall_at_k"] == score["mrr_at_k"] == score["no_answer_accuracy"] == 1.0
-        assert "quota" not in str(score) and "Budget measures" not in str(score)
         await store.close()
 
     asyncio.run(scenario())
@@ -221,15 +205,6 @@ def test_workflow_telemetry_preserves_content_privacy_and_published_evidence(tmp
         await build_snapshot(store, snapshot, operation_id="publish", expected_generation=0)
         found = await store.knowledge.retrieve(query("budget"))
         assert found and found[0].record.content == secret.decode()
-        await evaluate_retrieval(
-            store.knowledge,
-            (
-                RetrievalCase(
-                    case_id="held-out-1", query=query("budget"), relevant_sources=frozenset({"source-one"})
-                ),
-            ),
-            telemetry=recorder,
-        )
         await store.close()
 
     asyncio.run(scenario())
@@ -243,7 +218,6 @@ def test_workflow_telemetry_preserves_content_privacy_and_published_evidence(tmp
         "knowledge.publish",
         "knowledge.index_search",
         "knowledge.retrieve",
-        "knowledge.benchmark_case",
     } <= names
     retrieved = next(event for event in events if event.event_name == "knowledge.retrieve")
     assert retrieved.measurements["result_count"] == 1

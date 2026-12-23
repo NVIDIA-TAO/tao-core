@@ -1,0 +1,50 @@
+# toy_check calls a component tao-khai still lists; toy_count calls the gear's own component
+# (components.yaml), which no table of tao-khai names; toy_decide calls the gear's decision
+# component; toy_layout is laid out by the gear's layout decision.
+toy_check:
+  kind: checker
+  operation: null
+  summary: "A toy step: one pool-check Job built from its declaration's build list."
+  options:
+    pool: {type: role, default: proxy}
+  roles: [pool]
+  build:
+    - component: inspect.pool.remaining
+      request:
+        schema_version: 1
+        pool: {$dataset: {$option: pool}}
+        exclude: []
+toy_count:
+  kind: checker
+  operation: null
+  summary: "A toy step: one Job of the gear's own declared component."
+  options:
+    pool: {type: role, default: proxy}
+    minimum: {type: integer, default: 1, configurable: true}
+  roles: [pool]
+  build:
+    - component: toy.count
+      request:
+        schema_version: 1
+        pool: {$dataset: {$option: pool}}
+        minimum: {$option: minimum}
+toy_decide:
+  kind: decision
+  operation: null
+  summary: "A toy step: one decision of the toy gear, answered by a decide Job."
+  options:
+    subject: {type: text, default: sides}
+  build:
+    - component: toy.choose
+      request:
+        schema_version: 1
+        subject: {$option: subject}
+toy_layout:
+  kind: checker
+  operation: null
+  summary: "A toy step laid out by the toy gear's layout decision."
+  options:
+    pool: {type: role, default: proxy}
+    mode: {type: text, default: checks, configurable: true}
+  roles: [pool]
+  layout: toy.layout

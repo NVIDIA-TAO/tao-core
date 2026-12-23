@@ -1,0 +1,22 @@
+# A minimal task profile (schema: khai.core.cv.schema.tasks.TaskProfile) for the reader tests.
+id: detection.probe.v1
+category: detection
+title: Probe detection again
+description: A task the reader tests declare.
+annotation:
+  data_format: detection.probe
+  description: "Per image: labelled boxes."
+  prediction: '{"boxes": []}'
+  row_schema:
+    type: object
+    required: [file_name]
+    properties:
+      file_name: {type: string}
+metrics:
+- id: probe_score
+  description: The probe's score.
+  direction: maximize
+  unit: fraction
+  aggregation: dataset mean
+  bounds: [0, 1]
+protocol: probe.v1

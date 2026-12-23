@@ -11,6 +11,7 @@ the full system the catalog follows the registry release the GPU image serves (D
 model (``runner.run_spec.bind_model``) and does not read it.
 """
 
+import logging
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
@@ -24,7 +25,7 @@ from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.packs import Requirements
 from khai.core.cv.schema.plan import Experiment
 from khai.core.cv.validation import digest, json_schema
-from khai.core.cv.vocab import BINDING_OPERATIONS, DEFT_OPERATIONS, ErrorCode, Operation
+from khai.core.cv.vocab import ErrorCode
 from khai.harness.cv.errors import fail
 from khai.harness.cv.registries.models import (
     BindingRequest,
@@ -33,6 +34,7 @@ from khai.harness.cv.registries.models import (
     source_files,
 )
 from khai.harness.cv.schema import merged
+from khai.harness.logs import log_event
 
 # A binding id has the canonical identifier form of an experiment id (the experiment that names the
 # binding).
@@ -103,6 +105,18 @@ def weight_source(host: HostBinding, overrides: Mapping[str, Any] | None = None)
     return weights["variants"][variant], weights["config"]
 
 
+def refused_operations(host: HostBinding, operations: Iterable[str], bound: Iterable[str]) -> list[str]:
+    """The model operations among ``operations`` (a workflow's) that binding ``host`` cannot run: one a
+    component registers bound to its model (``bound`` — the described components' ``bound:
+    model|binding`` operations, ``Declarations.bound_operations``) that the site does not permit for
+    it. A binding may permit only operations its model's manifest declares, so ``infer`` is refused
+    like any other: undeclared and never permitted. Every other operation of a workflow (a gear's own:
+    quantizing, measuring, augmenting, ...) is a component's Job in the image that offers it: a binding
+    neither permits nor refuses it (the planner refuses one no configured image offers).
+    """
+    return sorted(set(operations) & set(bound) - set(host.operations))
+
+
 def config_value(config: Mapping[str, Any], key: str) -> Any:
     """The value at a dotted ``key`` of a configuration, or None."""
     value: Any = config
@@ -123,23 +137,74 @@ def _binding_id(value: dict[str, Any], taken: Mapping[str, HostBinding]) -> str:
     return key
 
 
+# The operations a binding's ``operations`` list could name at v0.1: the key keeps that meaning —
+# it restricts just those, and every other operation the manifest declares stays permitted. The
+# exact permitted set goes under ``permitted_operations``.
+V01_BINDING_OPERATIONS = frozenset({"predict", "evaluate", "train", "export"})
+
+_LOGGER = logging.getLogger(__name__)
+
+# The deprecated binding keys this process already warned about (``site.deprecated_key``).
+_deprecated_keys_warned: set[str] = set()
+
+
 def _operations(value: dict[str, Any], models: ModelRegistry) -> tuple[str, ...]:
-    """Pop the binding's permitted operations; by default what the model implements (frozen encoders
-    have no train). ``invalid_binding`` for an empty or duplicate list, or one naming an operation a
-    binding cannot register (``BINDING_OPERATIONS``).
+    """Pop the binding's permitted operations; by default what the model implements (its manifest's;
+    frozen encoders have no train). A model no catalog offers has none to default to: its binding
+    is refused when it is bound (``ModelRegistry.bind``: ``unknown_model``). ``invalid_binding`` for
+    an empty or duplicate list.
+
+    ``permitted_operations`` is the exact permitted set, a subset of the model's manifest
+    ``operations`` (the describe document's ``capabilities.catalog``). ``operations`` (deprecated;
+    warned once a process) keeps its v0.1 meaning: it may name only ``V01_BINDING_OPERATIONS`` —
+    it restricts just those, every other manifest operation stays permitted.
     """
+    model = value.get("model")
+    permitted = value.pop("permitted_operations", None)
     operations = value.pop("operations", None)
-    if operations is None:
-        spec = models.get(value["model"]) if value.get("model") in models.ids() else None
-        operations = [Operation(name).value for name in (spec.operations if spec else DEFT_OPERATIONS)]
+    if operations is not None:
+        if permitted is not None:
+            fail(
+                ErrorCode.INVALID_BINDING,
+                "A binding takes 'permitted_operations' or 'operations', not both",
+            )
+        if "operations" not in _deprecated_keys_warned:
+            _deprecated_keys_warned.add("operations")
+            log_event(
+                _LOGGER,
+                "site.deprecated_key",
+                level=logging.WARNING,
+                key="operations",
+                replacement="permitted_operations",
+                message="rename 'operations' to 'permitted_operations'; the old key will be removed in a later release",
+            )
+        if (
+            not isinstance(operations, list)
+            or not operations
+            or len(set(operations)) != len(operations)
+        ):
+            fail(ErrorCode.INVALID_BINDING, "Unsupported or duplicate operations")
+        if set(operations) - V01_BINDING_OPERATIONS:
+            fail(
+                ErrorCode.INVALID_BINDING,
+                "'operations' may name only predict, evaluate, train, export (its legacy meaning);"
+                " use 'permitted_operations' for the exact permitted set",
+            )
+        manifest = set(models.get(model).operations) if model in models.ids() else set()
+        return tuple(sorted(set(operations) | (manifest - V01_BINDING_OPERATIONS)))
+    if permitted is None:
+        if model not in models.ids():
+            return ()
+        permitted = list(models.get(model).operations)
     if (
-        not isinstance(operations, list)
-        or not operations
-        or set(operations) - set(BINDING_OPERATIONS)
-        or len(set(operations)) != len(operations)
+        not isinstance(permitted, list)
+        or not permitted
+        or len(set(permitted)) != len(permitted)
     ):
         fail(ErrorCode.INVALID_BINDING, "Unsupported or duplicate operations")
-    return tuple(sorted(operations))
+    if model in models.ids() and set(permitted) - set(models.get(model).operations):
+        fail(ErrorCode.INVALID_BINDING, "Unsupported or duplicate operations")
+    return tuple(sorted(permitted))
 
 
 class BindingCatalog(Mapping):
@@ -265,8 +330,8 @@ class BindingCatalog(Mapping):
 
 
 def catalog_bindings(models: ModelRegistry) -> list[dict[str, Any]]:
-    """One binding per model of ``models`` (khai's built-in model configurations,
-    ``khai/core/cv/config/models``), with the model id as its id: the model's default configuration and
+    """One binding per model of ``models`` (the declared model configurations,
+    ``khai/core/cv/config``), with the model id as its id: the model's default configuration and
     operations, and the checkpoint and weight sources of its catalog entry."""
     return [{"id": model, "model": model} for model in sorted(models.ids())]
 

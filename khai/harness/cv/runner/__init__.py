@@ -8,18 +8,20 @@ khai.op in the operation container (the harness decides, khai.op computes).
 One role per folder:
 
 * ``workflows/``   a workflow config (one loop: gate, baseline, rounds, final) → the step graph
-* ``steps/``       request builders, one per step type, in the file of its gear (``data_gear``,
-                   ``model_gear``)
-* ``decisions/``   the runner's rules, by gear: ``common`` (KPI, keep-best, root cause), ``data_gear``
-                   (routing), ``model_gear`` (fit ladder, NAS controller)
+* ``steps/``       how a step type becomes Jobs: its declared ``build`` list (``build``) or its
+                   gear's ``layout`` decision (``layout``), on the plan of ``plan``; and the
+                   engine's own decisions: the KPI & Config checker (``checker``), keep-best
+                   (``keep_best``), decision parking (``parking``)
+* ``decisions``    a gear's decision as a component: one ``decide`` Job in the gear's image
 * ``engine/``      ``Runner``: runs a graph through registered components, with receipts, recovery and
                    control
 * ``operations``   the one place work becomes a Job: submit, reconcile, poll, cancel, collect; the
-                   gear site (``cv/gear_session.py``) runs each Job on the worker through
+                   gear site (``cv/site/site.py``) runs each Job on the worker through
                    ComputeController
-* ``compose``      the composition root: every component a graph can name (Jobs + the runner's decisions)
+* ``compose``      the composition root: every component a graph can name (Jobs, the engine's own
+                   decisions and what the installed gear documents declare)
 * entry points     ``staging``: the request's data staged and checked before the first Job;
-                   ``run_spec``: a revision's run spec into its graph and run; ``check``: the image check
+                   ``run_spec``: a revision's run spec into its graph and run
 * records          ``results`` (the RunResult), ``workspace`` (file-backed stores),
                    ``cache`` (artifacts)
 
@@ -53,8 +55,8 @@ from khai.harness.cv.runner.engine.components import (
     ComponentDescriptor,
     ComponentRegistry,
 )
-from khai.harness.cv.runner.gears.common.decisions import Comparator
 from khai.harness.cv.runner.run_spec import benchmark_graph
+from khai.harness.cv.runner.steps.checker import Comparator
 from khai.harness.cv.runner.workflows import build
 
 __all__ = [

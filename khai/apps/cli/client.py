@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 DEFAULT_TIMEOUT_SECONDS = 10.0
 SUPPORTED_API_VERSION = 1
+# The gateway streams a keepalive comment every CHAT_KEEPALIVE_SECONDS while a turn runs; ten minutes
+# of silence is its turn timeout (``turn_timeout_seconds``) plus margin.
 STREAM_READ_TIMEOUT_SECONDS = 600.0
 
 
@@ -36,7 +38,7 @@ class GatewayClient:
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         transport: "httpx.BaseTransport | None" = None,
     ) -> None:
-        import httpx
+        import httpx  # optional: apps
 
         self._http = httpx.Client(
             base_url=base_url,
@@ -137,7 +139,7 @@ class GatewayClient:
         self, path: str, body: dict[str, Any], interrupted: str
     ) -> Iterator[tuple[str, dict[str, Any]]]:
         """POST ``body`` and yield server-sent events; a stream without ``done`` is an error."""
-        import httpx
+        import httpx  # optional: apps
 
         timeout = httpx.Timeout(DEFAULT_TIMEOUT_SECONDS, read=STREAM_READ_TIMEOUT_SECONDS)
         try:
@@ -152,11 +154,10 @@ class GatewayClient:
                 if not finished:
                     raise GatewayError("stream_interrupted", interrupted)
         except httpx.ReadTimeout:
-            # The gateway was reached, but sent nothing (not even a keepalive) for this long.
             raise GatewayError(
                 "gateway_no_answer",
-                f"The gateway sent nothing for {STREAM_READ_TIMEOUT_SECONDS:.0f} s; its work may still"
-                " finish: check /history, and the gateway log",
+                "The gateway did not answer for 10 minutes; the turn may still be running."
+                " Check the session's /history before resending",
             ) from None
         except httpx.TransportError:
             raise GatewayError("gateway_unreachable", "Could not reach the gateway") from None
@@ -164,8 +165,24 @@ class GatewayClient:
     def get_plan(self, session_id: str, plan_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/sessions/{_segment(session_id)}/plans/{_segment(plan_id)}")
 
+    def get_plan_report(self, session_id: str, plan_id: str) -> dict[str, Any]:
+        """The plan's delivery report: ``state``, ``markdown`` and the ``record`` behind it."""
+        return self._request(
+            "GET", f"/v1/sessions/{_segment(session_id)}/plans/{_segment(plan_id)}/report"
+        )
+
+    def stop_plan(
+        self, session_id: str, plan_id: str, *, reason: str, request_id: str
+    ) -> dict[str, Any]:
+        """Post a stop plan command; a repeated ``request_id`` returns the first response."""
+        return self._request(
+            "POST",
+            f"/v1/sessions/{_segment(session_id)}/plans/{_segment(plan_id)}/stop",
+            json={"reason": reason, "request_id": request_id},
+        )
+
     def _request(self, method: str, path: str, **options: Any) -> dict[str, Any]:
-        import httpx
+        import httpx  # optional: apps
 
         try:
             response = self._http.request(method, path, **options)

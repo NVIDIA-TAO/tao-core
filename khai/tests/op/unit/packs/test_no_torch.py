@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from khai.core.cv.vocab import Device, Operation
+from khai.core.cv.vocab import Device
 from khai.op import cli, container, environment, plugins
 
 
@@ -98,8 +98,10 @@ def test_describe_and_check_have_no_torch_traceback(no_torch, monkeypatch, tmp_p
     empty_path = tmp_path / "empty-bin"
     empty_path.mkdir()
     monkeypatch.setenv("PATH", str(empty_path))
-    fake = plugins.StackPlugin(name="fake", operations=frozenset({Operation.PROFILE}), packs_root=None,
-                               register=lambda tables: tables.services.__setitem__(Operation.PROFILE, object()))
+    operation = "fixture_profile"
+    fake = plugins.StackPlugin(name="fake", operations=frozenset({operation}), packs_root=None,
+                                   khai_api={"op": 1, "core": 1},
+                               register=lambda tables: tables.services.__setitem__(operation, object()))
     with plugins.installed(fake):
         document = container.describe()
         assert document["operations"]

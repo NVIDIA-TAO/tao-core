@@ -11,11 +11,13 @@ from dataclasses import replace
 from pathlib import Path
 
 import yaml
+from describe_fixtures import declarations as fixture_declarations
 from harness_cv_support import local_defaults, mgd_fixture_pack
 
 from khai.core.cv.catalog import reader
 from khai.core.cv.config import spec
 from khai.core.cv.config.spec import ConfigSpec
+from khai.core.cv.schema.components import ComponentSchemas
 from khai.core.errors import KhaiError
 from khai.harness.cv.registries.models import BindingRequest, ModelSpec
 from khai.harness.cv.registries.packaged import task_profiles
@@ -28,13 +30,12 @@ from khai.harness.cv.runner import (
     default_tasks,
     register_operations,
 )
-from khai.harness.cv.runner.gears.common.decisions import rootcause
 
 REF = {"uri": "file:///fixture", "sha256": "a" * 64, "schema": "fixture.v1"}
 
 
 class TaskRegistryTests(unittest.TestCase):
-    def test_profiles_are_the_core_catalogs_task_profiles(self):
+    def test_profiles_are_the_declared_task_profiles(self):
         registry = TaskRegistry()
         self.assertEqual(registry.ids(), sorted(task_profiles()))  # the packs score the same profiles
         referring = registry.describe("segmentation.referring.v1")
@@ -147,14 +148,15 @@ class ComponentRegistryTests(unittest.TestCase):
 
         trainer = Trainer()
         registry = ComponentRegistry()
-        registry.register(trainer)
+        schema = fixture_declarations().components()["model.train"]
+        registry.register(trainer, ComponentSchemas(schema["request"], schema["result"]))
         request = {"schema_version": 1, "checkpoint": REF, "validation": REF, "training": REF}
         self.assertEqual(registry.invoke("custom.trainer", request)["checkpoint"], REF)
         with self.assertRaises(ValueError):
             registry.invoke("custom.trainer", {**request, "run_id": "unneeded"})
         self.assertEqual(trainer.calls, 1)
         with self.assertRaises(ValueError):
-            registry.register(trainer)
+            registry.register(trainer, ComponentSchemas(schema["request"], schema["result"]))
         with self.assertRaises(ValueError):
             registry.invoke(("custom.trainer", "2.0.0"), request)
 
@@ -166,7 +168,8 @@ class ComponentRegistryTests(unittest.TestCase):
                 return {"schema_version": 1}
 
         registry = ComponentRegistry()
-        registry.register(Invalid())
+        schema = fixture_declarations().components()["inspect.pool.remaining"]
+        registry.register(Invalid(), ComponentSchemas(schema["request"], schema["result"]))
         with self.assertRaisesRegex(ValueError, "component result"):
             registry.invoke(("invalid", "1"), {"schema_version": 1, "pool": REF, "exclude": []})
 
@@ -199,7 +202,8 @@ class ComponentRegistryTests(unittest.TestCase):
                 }
 
         registry = ComponentRegistry()
-        registry.register(RuleAnalyzer())
+        schema = fixture_declarations().components()["task.analyze"]
+        registry.register(RuleAnalyzer(), ComponentSchemas(schema["request"], schema["result"]))
         result = registry.invoke(
             "rule-analysis",
             {
@@ -209,26 +213,6 @@ class ComponentRegistryTests(unittest.TestCase):
             },
         )
         self.assertEqual(result["failures"][0]["kind"], "retrieval_miss")
-
-
-class RootCauseContractTests(unittest.TestCase):
-    def test_the_report_shape_is_fixed_and_the_rules_are_delegated(self):
-        kpi = {"objectives": [{"task": "segmentation.semantic.v1", "metric": "mIoU", "target": 0.5}]}
-        cause = {
-            "cause": "data_coverage",
-            "confidence": 0.7,
-            "recommendation": "Add night scenes to the mining pool",
-        }
-        document = rootcause.report(
-            rootcause.RunOutcome("run_1", kpi, {"segmentation.semantic.v1": {"mIoU": 0.42}}, 3),
-            [{**cause, "cause": "capacity", "confidence": 0.2}, cause],
-            stop_reason="no_gain",
-        )
-        self.assertEqual([item["cause"] for item in document["causes"]], ["data_coverage", "capacity"])
-        with self.assertRaises(ValueError):
-            rootcause.report(rootcause.RunOutcome("run_1", kpi, {}, 3), [{**cause, "cause": "bad_luck"}])
-        with self.assertRaisesRegex(KhaiError, "not built yet"):
-            rootcause.diagnose(None, {})
 
 
 if __name__ == "__main__":

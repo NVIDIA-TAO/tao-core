@@ -76,7 +76,6 @@ DATA_SERVICES = "registry.example/khai-data-services@sha256:" + "b" * 64
 EXECUTION = {
     "images": {"pytorch": PYTORCH, "data_services": DATA_SERVICES},
     "default_image": "pytorch",
-    "operation_images": {"probe": "data_services"},
 }
 FAST = SmokeTimings(poll_seconds=0, project_ready_seconds=5, job_seconds=5)
 MODEL_CONTENT = b"weights" * 100
@@ -133,6 +132,43 @@ class FakeModelStore:
         return LocalRelease(uri, "mobilenet_v2", folder, (entry,))
 
 
+def seed_describe_store(root: Path) -> None:
+    """The two fake images' ``khai-op describe`` documents in the gear execution's describe store
+    (``<root>/gears/compute/state/describe/<digest>.json``): the pytorch image offers the model
+    operations, the data_services image the dataset ones — ``image_for`` then routes the smoke's
+    Jobs and no describe Job runs."""
+    store = root / "gears" / "compute" / "state" / "describe"
+    store.mkdir(parents=True, exist_ok=True)
+    documents = {
+        PYTORCH.rsplit("@sha256:", 1)[-1]: {
+            "operations": {
+                operation: 1
+                for operation in (
+                    "train", "evaluate", "predict", "export", "measure",
+                    "mine", "distill", "quantize", "pseudo_label",
+                )
+            },
+            "container_contract": 1,
+            "capabilities": {"versions": {"cv_contract": 1}, "models": ["mobilenet_v2"], "stacks": {"model": {}},
+                      "plugins": {"model": {"khai_api": {"op": 1, "core": 1}}}},
+        },
+        DATA_SERVICES.rsplit("@sha256:", 1)[-1]: {
+            "operations": {
+                operation: 1
+                for operation in (
+                    "probe", "profile", "snapshot", "analyze",
+                    "check_disjoint", "check_embeddings",
+                )
+            },
+            "container_contract": 1,
+            "capabilities": {"versions": {"cv_contract": 1}, "models": [], "stacks": {"data": {}},
+                      "plugins": {"data": {"khai_api": {"op": 1, "core": 1}}}},
+        },
+    }
+    for digest, document in documents.items():
+        (store / f"{digest}.json").write_text(json.dumps(document))
+
+
 def write_gear_config(root: Path, execution=None) -> Path:
     """A khai-cv config whose gear runs on ``execution``'s images, with the site's stores under ``root``."""
     for store in ("data", "models"):
@@ -146,10 +182,11 @@ def write_gear_config(root: Path, execution=None) -> Path:
         "workspace": "state/work",
         "site": "site.json",
         "domain": "production",
-        "data_gear": {"root": "gears", "execution": execution or EXECUTION},
+        "gears": {"data": {"root": "gears", "execution": execution or EXECUTION}},
         "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "state/jobs"},
     }
     path.write_text(json.dumps(config))
+    seed_describe_store(root)
     return path
 
 
@@ -258,10 +295,10 @@ class ScriptedWorker:
 
     def _run_op(self, container):
         """A khai-op Job: the probe of the folder its request names, its outputs written as khai-op
-        writes them, packed over S3 by the script the Job carries (khai-op standing in as `true`)."""
+        writes them, published over S3 by the script the Job carries (khai-op standing in as `true`)."""
         argv = container.argv
-        packed = argv[:2] == ("bash", "-c")
-        command = argv[7:] if packed else argv
+        published = argv[:2] == ("bash", "-c")
+        command = argv[8:] if published else argv
         paths = dict(zip(command[2::2], command[3::2]))
         request = json.loads(self._host(container, paths["--job"]).read_text())
         location = self._host(container, request["payload"]["options"]["uri"])
@@ -275,9 +312,9 @@ class ScriptedWorker:
         outputs.mkdir(parents=True, exist_ok=True)
         for name, data in files.items():
             (outputs / name).write_bytes(data)
-        if packed:
-            folders = [str(self._host(container, path)) for path in argv[4:6]]
-            subprocess.run(["bash", "-c", argv[2], "khai-pack", *folders, argv[6], "true"], check=True)
+        if published:
+            folders = [str(self._host(container, path)) for path in argv[5:7]]
+            subprocess.run(["bash", "-c", argv[2], "khai-run", argv[4], *folders, argv[7], "true"], check=True)
         return JobState.SUCCEEDED, 0, f"probed {len(images)} images"
 
     def _host(self, container, inside):
@@ -474,6 +511,21 @@ class RunnerMixin(TemporaryDirectoryMixin):
 
 
 class GpuSmokeWorkflowTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
+    def test_a_binding_whose_model_the_packaged_catalog_lacks_is_not_the_smoke_tests(self):
+        """The gear site reads only the site's stores and gears: a binding of a model the packaged
+        catalog does not know (``siglip2-pas`` is a gear image's) must not fail ``unknown_model``."""
+        runner = self.runner(ScriptedWorker())
+        site = json.loads((self.directory / "site.json").read_text())
+        site["bindings"] = [{"id": "pas", "model": "siglip2-pas", "config": {"model": {}}}]
+        (self.directory / "site.json").write_text(json.dumps(site))
+        loop = asyncio.new_event_loop()
+        try:
+            gear = runner._gear_site(self.listener.registration, 0, loop)
+        finally:
+            loop.close()
+        self.assertEqual(dict(gear.execution.images), EXECUTION["images"])
+        self.assertIsNotNone(gear.context.stores)
+
     async def run_workflow(self, worker, request=None, **runner_options):
         steps = []
         runner = self.runner(worker, **runner_options)
@@ -501,7 +553,8 @@ class GpuSmokeWorkflowTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
 
         # The worker was asked once about the gear's folders, then a container of each image opened.
         (check,) = worker.of(WorkerAction.CHECK_MOUNTS)
-        folders = [str(self.jobs), str(self.directory / "data"), str(self.directory / "models")]
+        describes = self.jobs.parent / "describe-jobs"  # the describe Jobs' folders, beside the Job folders
+        folders = [str(self.jobs), str(describes), str(self.directory / "data"), str(self.directory / "models")]
         self.assertEqual([mount.source for mount in check.project_spec.container.mounts], folders)
         projects = {request.project_spec.key.project_id: request.project_spec for request in worker.of(WorkerAction.PREPARE_PROJECT)}
         self.assertEqual(set(projects), {f"{run_id}.pytorch.1", f"{run_id}.data_services.1", "r1.data_services.1"})
@@ -588,7 +641,7 @@ class GpuSmokeWorkflowTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(WorkerAction.PREPARE_PROJECT, worker.actions())
 
     async def test_a_worker_on_another_machine_gets_the_model_and_returns_the_gpu_image_through_s3(self):
-        folders = (self.jobs, self.directory / "data", self.directory / "models")
+        folders = (self.jobs, self.jobs.parent / "describe-jobs", self.directory / "data", self.directory / "models")
         worker = ScriptedWorker(answers={str(folder): "mount_source_not_allowed" for folder in folders})
         worker.data_dir = self.directory / "worker"
         gear = "https://s3.example.invalid/smoke-bucket/khai-gear/"
@@ -605,12 +658,13 @@ class GpuSmokeWorkflowTests(RunnerMixin, unittest.IsolatedAsyncioTestCase):
         specs = worker.submitted()
         model_delivery, dataset_delivery = [spec for spec in specs if spec.key.execution.job_id.startswith("deliver-")]
         self.assertEqual([transfer.url for transfer in model_delivery.pre_transfers], [f"{gear}{model}"])
-        # khai-op probed the dataset over S3: delivered as its content tree, its outputs packed
+        # khai-op probed the dataset over S3: delivered as its content tree, its outputs published by content
         tree = {transfer.url.split("/trees/")[1].split("/")[0] for transfer in dataset_delivery.pre_transfers}
         self.assertEqual((len(dataset_delivery.pre_transfers), len(tree)), (6, 1))
         (probe,) = [spec for spec in specs if spec.container is not None and spec.container.argv[0] == "bash"]
-        self.assertEqual(probe.container.argv[:2] + probe.container.argv[7:9], ("bash", "-c", "khai-op", "run"))
-        self.assertTrue(any(url.startswith(f"{gear}jobs/{probe.key.execution.job_id}/archive/part-") for url in worker.objects))
+        self.assertEqual(probe.container.argv[:2] + probe.container.argv[8:10], ("bash", "-c", "khai-op", "run"))
+        self.assertTrue(any(url.startswith(f"{gear}jobs/{probe.key.execution.job_id}/publish/") for url in worker.objects))
+        self.assertTrue(any(url.startswith(f"{gear}jobs/{probe.key.execution.job_id}/report/") for url in worker.objects))
         self.assertIn("khai-op found the 6 images (image_folder); its report reached the gateway", steps)
         commands = {spec.container.argv[0]: spec for spec in specs if spec.container is not None}
         self.assertEqual(commands["sha256sum"].container.argv, ("sha256sum", f"/khai/data/khai-gear/{model}"))

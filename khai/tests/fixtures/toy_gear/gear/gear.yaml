@@ -1,0 +1,32 @@
+# The toy gear: a gear no file of tao-khai knows. Its declarations travel in describe.json
+# (the capabilities.gears a khai-op describe of this folder publishes).
+name: toy_gear
+title: Toy gear
+addresses: [task]
+state: [toy_seen]
+workflow: toy_flow
+defaults:
+  values: {checks: 2}
+  schema:
+    type: object
+    additionalProperties: false
+    required: [checks]
+    properties:
+      checks: {type: integer, minimum: 1}
+result:
+  type: object
+  properties:
+    choice: {type: string}
+guide: "A toy gear: choose it to exercise the engine with no real gear installed."
+decisions:
+  toy_choice:
+    component: toy.choose
+    summary: Choose one of the subject's two sides.
+    answer:
+      type: object
+      additionalProperties: false
+      required: [schema_version, choice]
+      properties:
+        schema_version: {const: 1}
+        choice: {type: string, enum: [left, right]}
+    guide: Answer left unless the subject says otherwise.

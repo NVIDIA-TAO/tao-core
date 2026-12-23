@@ -17,14 +17,15 @@ It runs its own event loop on its own thread. ``submit`` (called by the plan sch
    gear stage parked on a decision) the executor answers it with an agent task (``tasks``; the
    decision's recommendation when no agent is configured) and posts the answer
    (``PlanBackend.answer_decision``);
-3. when the plan has ended, or another executor holds its lease, the execution ends and
+3. when the plan has ended, waits idle for a follow-up (an idle plan holds no slot — a follow-up
+   starts it again through the queue), or another executor holds its lease, the execution ends and
    ``on_done`` tells the scheduler.
 
 The last status each executing plan read (2.) is kept until its execution ends: ``live`` serves
 it to a live progress view without another backend call.
 
 ``handle_commands`` wakes the plan agent for the pending plan commands of a plan no
-execution drives (queued, or ended); it takes no execution slot.
+execution drives (queued, idle, or ended); it takes no execution slot.
 
 A failed plan agent run is logged and retried on the next poll; the plan keeps waiting.
 ``step`` is one round of 2, so it can be tested without threads.
@@ -158,8 +159,8 @@ class PlanExecutor:
 
     async def step(self, plan: Mapping[str, Any]) -> bool:
         """One round for an executing plan: advance it, and wake the plan agent for a pending
-        plan command or a decision. True when this execution is over (the plan ended, or another
-        executor drives it)."""
+        plan command or a decision. True when this execution is over (the plan ended, waits idle
+        for a follow-up, or another executor drives it)."""
         owner, plan_id = plan["owner"], plan["plan_id"]
         try:
             status = await self._call(self._backend.status, owner, plan_id, self.executor_id)
@@ -168,14 +169,16 @@ class PlanExecutor:
                 return True
             raise
         with self._lock:
-            if status["next"] == "done":
+            if status["next"] in ("done", "follow_up"):
                 self._latest.pop(plan_id, None)
             else:
                 self._latest[plan_id] = (owner, status, time.time())
         if status["commands"]:
             await self._supervise(owner, plan_id, status["commands"][0])
             return False
-        if status["next"] == "done":
+        if status["next"] in ("done", "follow_up"):
+            # an idle task plan waits for a follow-up or a close: this execution is over; the
+            # plan re-enters through the queue when its next stage starts
             return True
         if status["next"] == "decide":
             await self._supervise(owner, plan_id)

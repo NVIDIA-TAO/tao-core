@@ -14,7 +14,6 @@ import asyncio
 import json
 import logging
 import sqlite3
-import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -34,12 +33,11 @@ from khai.core.contracts.telemetry import (
     utc_now,
 )
 from khai.core.errors import ProviderError, ValidationError
-from khai.integrations.telemetry import resources as system
+from khai.integrations.telemetry import resources
 
 _LOG = logging.getLogger(__name__)
 _APPLICATION_ID = 0x4B48544D
 _SCHEMA_VERSION = 1
-_SNAPSHOT_SECONDS = 30.0  # how long a stalled call waits for its system snapshot
 _MAX_CURSOR = (1 << 63) - 1
 _FILTERS = frozenset({"component", "category", "event_name", "outcome", "source_id", *CORRELATION_FIELDS})
 _COLUMNS = tuple(sorted(CORRELATION_FIELDS))
@@ -127,31 +125,21 @@ class SQLiteTelemetryStore:
                 raise ProviderError("telemetry_closed", "Telemetry collector is closed")
         future: Future[Any] = Future()
         self._queue.put_nowait(_Command(function, future))
-        started = time.monotonic()
         try:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout)
         except TimeoutError as error:
-            # A WARNING with what the disk and this process were doing when telemetry stalled (at most
-            # every 30 s), bounded so a stalled disk cannot hold the caller up much longer.
-            _LOG.warning(
-                "Telemetry store %s did not answer in %.1f s (queue %d)",
-                self.path.name,
-                time.monotonic() - started,
-                self._queue.qsize(),
-            )
+            # Why the write did not finish, and the disk's state then (at most every 30 s).
             try:
                 await asyncio.wait_for(
                     asyncio.to_thread(
-                        system.log_snapshot,
-                        f"telemetry store {self.path.name} did not answer",
-                        self.path.parent,
-                        detail=f"after {time.monotonic() - started:.1f} s, queue {self._queue.qsize()}",
-                        stacks=True,
+                        resources.log_snapshot,
+                        f"Telemetry store write blocked for over {timeout:.0f}s",
+                        self.path,
                     ),
-                    _SNAPSHOT_SECONDS,
+                    30,
                 )
-            except TimeoutError:
-                pass
+            except Exception as error:  # best-effort: the block's cause is raised; the snapshot is extra
+                _LOG.debug("Telemetry blocked-write snapshot failed: %r", error)
             raise ProviderError("telemetry_unavailable", "Telemetry persistence did not complete") from error
 
     async def flush(self, *, timeout_seconds: float = 10) -> None:
@@ -165,10 +153,11 @@ class SQLiteTelemetryStore:
             raise ValidationError("invalid_telemetry_batch", "Expected at most 1000 telemetry events")
         await self._call(lambda connection: self._insert(connection, batch, strict=True))
 
-    def model_usage(self, scope: AccessScope, plan_id: str, *, timeout: float = 10) -> dict[str, int]:
-        """``calls``, ``input_tokens`` and ``output_tokens`` of the ``llm.call`` events tagged with
-        ``plan_id`` (``ModelUsageReader``). Blocking, on the collector's own thread: call it off the
-        event loop."""
+    def model_usage(self, scope: AccessScope, plan_id: str, *, timeout: float = 10) -> dict[str, Any]:
+        """``calls``, ``input_tokens``, ``output_tokens``, ``cached_tokens`` and ``reasoning_tokens``
+        of the ``llm.call`` events tagged with ``plan_id``, plus the same totals ``by_agent``
+        (the ``agent_name`` the recording invocation bound; calls without one under ``unknown``)
+        (``ModelUsageReader``). Blocking, on the collector's own thread: call it off the event loop."""
         self._require_scope(scope)
         with self._lock:
             if self._closed:
@@ -176,16 +165,37 @@ class SQLiteTelemetryStore:
         future: Future[Any] = Future()
         query = (
             "SELECT COUNT(*), COALESCE(SUM(json_extract(payload, '$.measurements.input_tokens')), 0),"
-            " COALESCE(SUM(json_extract(payload, '$.measurements.output_tokens')), 0) FROM events"
+            " COALESCE(SUM(json_extract(payload, '$.measurements.output_tokens')), 0),"
+            " COALESCE(SUM(json_extract(payload, '$.measurements.cached_input_tokens')), 0),"
+            " COALESCE(SUM(json_extract(payload, '$.measurements.reasoning_output_tokens')), 0),"
+            " COALESCE(json_extract(payload, '$.attributes.agent_name'), 'unknown') FROM events"
             " WHERE user_id=? AND workspace_id=? AND event_name='llm.call' AND plan_id=?"
+            " GROUP BY json_extract(payload, '$.attributes.agent_name')"
         )
         values = (scope.user_id, scope.workspace_id, plan_id)
-        self._queue.put_nowait(_Command(lambda c: c.execute(query, values).fetchone(), future))
+        self._queue.put_nowait(_Command(lambda c: c.execute(query, values).fetchall(), future))
         try:
-            calls, inputs, outputs = future.result(timeout)
+            rows = future.result(timeout)
         except TimeoutError as error:
             raise ProviderError("telemetry_unavailable", "Telemetry persistence did not complete") from error
-        return {"calls": int(calls), "input_tokens": int(inputs), "output_tokens": int(outputs)}
+        by_agent = {
+            str(agent): {
+                "calls": int(calls),
+                "input_tokens": int(inputs),
+                "output_tokens": int(outputs),
+                "cached_tokens": int(cached),
+                "reasoning_tokens": int(reasoning),
+            }
+            for calls, inputs, outputs, cached, reasoning, agent in rows
+        }
+        return {
+            "calls": sum(row["calls"] for row in by_agent.values()),
+            "input_tokens": sum(row["input_tokens"] for row in by_agent.values()),
+            "output_tokens": sum(row["output_tokens"] for row in by_agent.values()),
+            "cached_tokens": sum(row["cached_tokens"] for row in by_agent.values()),
+            "reasoning_tokens": sum(row["reasoning_tokens"] for row in by_agent.values()),
+            "by_agent": by_agent,
+        }
 
     async def snapshot(self, scope: AccessScope) -> int:
         """Capture a scoped upper insertion cursor for stable exports/deletion."""

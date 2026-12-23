@@ -27,10 +27,10 @@ from khai.core.cv.schema.common import (
     Versioned,
 )
 from khai.core.cv.schema.methods import MethodSpec
-from khai.core.cv.schema.request import Decisions, Request
+from khai.core.cv.schema.request import Decisions, InputArtifact, Request
 from khai.core.cv.schema.workflow import Deployment, WorkflowRef
 from khai.core.cv.validation import digest
-from khai.core.cv.vocab import DecisionSource, Gear, Module, Role
+from khai.core.cv.vocab import DecisionSource, Role
 
 # Task scoring options (class vocabulary, ignore index, ...) per task profile, validated by that profile's
 # options_schema. The planner sets them once per plan, so every candidate is scored the same way.
@@ -72,18 +72,26 @@ class RunSpec(Document):
     workflow_version: int = Field(ge=1)
     workflow_ref: Optional[WorkflowRef] = None  # predefined, or custom (config in the plan's request)
     settings: Object  # validated against the workflow's settings schema
-    binding: Text  # model binding / candidate id
+    binding: Optional[Text] = None  # model binding / candidate id; None for a model-free run
     model: Optional[RunModelConfig] = None
-    checkpoint: Ref
-    datasets: dict[Role, Ref]
+    config: Object = {}  # overrides of the binding's configuration, applied to this run's pack Jobs
+    checkpoint: Optional[Ref] = None
+    datasets: dict[Role, Ref] = {}
     # the ``if_present`` roles staging left out because their location was not there ({role: location});
     # not identifying: the run is the same whether the optional role is there or not
     skipped_datasets: Optional[dict[Role, Text]] = None
+    inputs: dict[str, Object] = {}  # slot -> the InputArtifact staged into it
+    # the plan's earlier analysis-bundle results, marked ``evidence_only``: the run's decide
+    # requests carry them as evidence (the run-context document's ``evidence`` member)
+    evidence: Optional[list[Object]] = None
     scoring: Optional[Scoring] = None  # {task_id: options}: the same for every run spec
-    # {module: {name, params}}: the request's methods over the CV defaults, the run's decision values
-    methods: Optional[dict[Module, MethodSpec]] = None
+    methods: Optional[dict[Text, MethodSpec]] = None  # resolved choices scoped to this run
+    # the DEFT endpoint ({model, base_url}) a data gear run's decide requests use, pinned at spec
+    # time (``sessions.GearSessions._pin_decision_endpoint``); the credential reference is in
+    # ``methods.gap_analysis.params.api_key_env``, never here
+    decision_endpoint: Optional[Object] = None
     kpi: Optional[Kpi] = None  # {objectives, guards}; met = every objective reached, every guard held
-    gear: Optional[Gear] = None
+    gear: Optional[Text] = None  # the gear whose stage this run is, by name
     decisions: Optional[Decisions] = None
     budget: Optional[Budget] = None
     pins: Optional[Pins] = None
@@ -116,10 +124,14 @@ class Agreement(Document):
     """
 
     workflow: Text  # a predefined workflow id, or the request's custom workflow id
-    gear: Gear  # the gear it runs (a gear change is an agreement change, so a revision)
+    # ``loop``: the plan's policy (``Request.loop``); new revision-1 agreements carry it, a revision
+    # written before it reads as ``optimize``.
+    loop: Literal["optimize", "task"] = "optimize"
+    gear: Text  # the gear it runs, by the name its describe document declares (a gear change is a revision)
     settings: Object = {}
-    model: RunModel
-    candidates: list[Text] = Field(min_length=1)
+    model: Optional[RunModel] = None  # None: a model-free workflow (no candidates)
+    candidates: list[Text] = []
+    inputs: dict[str, InputArtifact] = {}  # slot -> artifact staged before the first step
     kpi: Optional[Kpi] = None
     budget: Budget  # the plan's total
     run_budget: Optional[Budget] = None  # this revision's share
@@ -297,11 +309,9 @@ RUN_DIGEST_FIELDS = (
     "kpi",
     "scoring",
 )
-# Identifying when set: a spec without methods keeps the digest it had before the field existed.
-OPTIONAL_DIGEST_FIELDS = ("methods",)
 
 
 def run_digest(spec: Mapping[str, Any]) -> str:
     """The digest of a run spec's identifying fields (missing fields count as ``None``)."""
-    optional = {key: spec[key] for key in OPTIONAL_DIGEST_FIELDS if spec.get(key) is not None}
+    optional = {"methods": spec["methods"]} if spec.get("methods") is not None else {}
     return digest({**{key: spec.get(key) for key in RUN_DIGEST_FIELDS}, **optional})

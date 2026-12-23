@@ -8,13 +8,15 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration
-from khai.core.errors import ProviderError
-from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute, WorkerComputes
+from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.errors import ProviderError, ValidationError
+from khai.integrations.compute.backends import registered
+from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute, registered_controller
 from khai.integrations.compute.transport import RequestNotSentError
 
 SLEEP = "khai.integrations.compute.backends.registered.time.sleep"
@@ -73,6 +75,15 @@ class CallTests(unittest.TestCase):
             return controller
 
         self.assertEqual(self.compute(loop.loop).call(echo), "controller")
+
+    def test_wait_started_reports_the_bound_loop(self):
+        """``wait_started`` is what the describe prefetch waits on before its first call."""
+        compute = self.compute()
+        self.assertFalse(compute.wait_started(0.01))
+        loop = LoopThread()
+        self.addCleanup(loop.stop)
+        compute.start(loop.loop)
+        self.assertTrue(compute.wait_started(0.01))
 
     def test_a_call_on_the_loops_own_thread_is_refused(self):
         async def blocking_call():
@@ -258,103 +269,6 @@ class CallTests(unittest.TestCase):
 
 
 
-def worker(worker_id, *names):
-    """A registration of ``worker_id`` with one GPU of each name."""
-    return WorkerRegistration(
-        worker_id=worker_id,
-        instance_id=f"{worker_id}-boot",
-        scope=AccessScope(user_id="user", workspace_id="workspace"),
-        target_id=f"{worker_id}-host",
-        gpus=tuple(GpuInfo(index=index, name=name, memory_mib=81920) for index, name in enumerate(names)),
-    )
-
-
-class Workers:
-    """A host listener with these workers connected, in the order they registered (``workers``)."""
-
-    open_enrollment = True
-
-    def __init__(self, *registered):
-        self.registered = list(registered)
-
-    def workers(self):
-        return tuple(self.registered)
-
-
-class WorkerComputesTests(unittest.TestCase):
-    """``WorkerComputes``: the gateway's compute over every registered worker."""
-
-    def computes(self, *registered, worker_id=None):
-        timings = ComputeTimings(poll_seconds=0.01, worker_wait_seconds=0.05)
-        return WorkerComputes(Workers(*registered), JOURNALS, worker_id, timings)
-
-    def test_a_worker_is_chosen_by_gpu_type_in_the_order_they_registered(self):
-        a100, gb10 = worker("w1", "NVIDIA A100 80GB PCIe"), worker("w2", "NVIDIA GB10")
-        other = worker("w3", "NVIDIA A100-SXM4-40GB")
-        computes = self.computes(a100, gb10, other)
-        self.assertEqual(computes.with_gpu_type("GB10"), gb10)
-        self.assertEqual(computes.with_gpu_type("a100"), a100)  # the first registered with one
-        self.assertEqual(computes.with_gpu_type(None), a100)  # any GPU: the first registered
-        started = time.monotonic()
-        self.assertIsNone(computes.with_gpu_type("H100"))  # none within the worker wait
-        self.assertGreaterEqual(time.monotonic() - started, 0.05)
-
-    def test_a_worker_is_chosen_by_the_plans_gpus_when_it_names_them(self):
-        rtx = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
-        two, eight = worker("w1", rtx, rtx), worker("w2", *[rtx] * 8)
-        computes = self.computes(two, eight)
-        self.assertEqual(computes.with_gpu_type("RTX PRO 6000", [0, 1]), two)
-        self.assertEqual(computes.with_gpu_type("RTX PRO 6000", [4, 5]), eight)  # w1 has no GPU 4
-        self.assertEqual(computes.with_gpu_type(None, [7]), eight)
-        self.assertIsNone(computes.with_gpu_type("A100", [0]))
-        self.assertIsNone(computes.with_gpu_type(None, [8]))
-
-    def test_a_worker_that_registers_during_the_wait_is_chosen(self):
-        computes = self.computes(worker("w1", "NVIDIA A100 80GB PCIe"))
-        later = worker("w2", "NVIDIA H100 80GB HBM3")
-        timer = threading.Timer(0.02, computes.listener.registered.append, (later,))
-        timer.start()
-        self.addCleanup(timer.cancel)
-        computes.timings = ComputeTimings(poll_seconds=0.01, worker_wait_seconds=2)
-        self.assertEqual(computes.with_gpu_type("H100"), later)
-
-    def test_a_pinned_gateway_lists_and_uses_only_its_worker(self):
-        a100, gb10 = worker("w1", "NVIDIA A100 80GB PCIe"), worker("w2", "NVIDIA GB10")
-        computes = self.computes(a100, gb10, worker_id="w2")
-        self.assertEqual(computes.workers(), (gb10,))
-        self.assertEqual(computes.with_gpu_type(None), gb10)
-        self.assertIsNone(computes.with_gpu_type("A100"))
-
-    def test_each_worker_has_one_compute_started_on_the_gateways_loop(self):
-        computes = self.computes(worker("w1", "NVIDIA A100 80GB PCIe"))
-        before = computes.for_worker("w1")
-        loop = LoopThread()
-        self.addCleanup(loop.stop)
-        computes.start(loop.loop)
-        after = computes.for_worker("w2")
-        self.assertIs(computes.for_worker("w1"), before)
-        self.assertIs(before._loop, loop.loop)
-        self.assertIs(after._loop, loop.loop)
-        self.assertEqual((before.journals, after.journals), (JOURNALS, JOURNALS))  # one journal folder
-
-    def test_a_call_without_a_worker_of_its_own_runs_on_the_first_registered(self):
-        computes = self.computes(worker("w1", "NVIDIA A100 80GB PCIe"), worker("w2", "NVIDIA GB10"))
-        calls = []
-
-        class Compute:
-            def call(self, work, timeout_seconds):
-                calls.append((work, timeout_seconds))
-                return "done"
-
-        computes._computes = {"w1": Compute()}
-        self.assertEqual(computes.call("work", 5), "done")
-        self.assertEqual(calls, [("work", 5)])
-        with self.assertRaises(ProviderError) as raised:
-            self.computes().call("work")
-        self.assertEqual(raised.exception.code, "compute_worker_unavailable")
-        self.assertTrue(raised.exception.info.retryable)
-
-
 class ObjectMovesTests(unittest.TestCase):
     def test_the_hosts_object_uploads_and_downloads_are_kept_for_callers_that_move_objects(self):
         async def upload(files):
@@ -373,3 +287,55 @@ class ObjectMovesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeveralWorkersTests(unittest.TestCase):
+    """One controller drives a site's labelled workers: a plugin each, by its target."""
+
+    def test_the_controller_has_a_plugin_for_each_configured_worker(self):
+        scope = AccessScope(user_id="u", workspace_id="w")
+        registrations = {
+            worker: WorkerRegistration(worker_id=worker, instance_id="i", scope=scope, target_id=f"t-{worker}")
+            for worker in ("train", "dgx")
+        }
+
+        class Listener:
+            asked = []
+
+            async def wait_for_worker(self, worker_id, timeout_seconds):
+                self.asked.append(worker_id)
+                return registrations[worker_id]
+
+        built = []
+
+        def controller(listener, registration, journals, telemetry=None):
+            built.append(registration)
+            return "controller"
+
+        loop = LoopThread()
+        self.addCleanup(loop.stop)
+        with unittest.mock.patch.object(registered, "registered_controller", controller):
+            compute = RegisteredCompute.on_listener(Listener(), JOURNALS, timings=QUICK, workers=("train", "dgx"))
+            compute.start(loop.loop)
+
+            async def got(controller_):
+                return controller_
+
+            self.assertEqual(compute.call(got), "controller")
+        self.assertEqual(Listener.asked, ["train", "dgx"])
+        self.assertEqual(built, [(registrations["train"], registrations["dgx"])])
+        with self.assertRaises(Exception):
+            RegisteredCompute.on_listener(Listener(), JOURNALS, "one", workers=("train",))
+
+    def test_workers_of_different_scopes_or_one_target_are_refused(self):
+        def registration(worker, user="u", target=None):
+            scope = AccessScope(user_id=user, workspace_id="w")
+            return WorkerRegistration(worker_id=worker, instance_id="i", scope=scope, target_id=target or f"t-{worker}")
+
+        for pair, code in (
+            ((registration("a"), registration("b", user="other")), "compute_scope_mismatch"),
+            ((registration("a", target="t"), registration("b", target="t")), "compute_target_conflict"),
+        ):
+            with self.subTest(code=code), self.assertRaises(ValidationError) as raised:
+                registered_controller(object(), pair, JOURNALS)
+            self.assertEqual(raised.exception.code, code)

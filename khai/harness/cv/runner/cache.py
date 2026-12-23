@@ -16,17 +16,17 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping
-from io import BytesIO
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import unquote, urlparse
 
+from khai.core.cv.artifact_writer import ArtifactWriter
 from khai.core.cv.schema import CacheRef
 from khai.core.cv.validation import (
     PENDING_PREFIX,
     READ_CHUNK_BYTES,
-    canonical_json,
+    atomic_json,
     file_sha256,
     json_schema,
 )
@@ -69,24 +69,23 @@ def _remember_verified(path: Path, sha256: str) -> None:
     _VERIFIED[(str(path), sha256)] = (status.st_size, status.st_mtime_ns)
 
 
-class ObjectStore:
+REMOTE_SUFFIX = ".remote"  # <root>/<sha256>.remote: an object held remotely, by its parts' object URLs
+
+# Brings an object held remotely here: (its remote record, the file to write) -> None.
+Fetch = Callable[[Mapping[str, Any], Path], None]
+
+
+class ObjectStore(ArtifactWriter):
     """Content-addressed files under ``root`` (created on first write; reads never create it).
-    ``CONTAINERS``: the artifact schemas whose JSON nests further references.
+    ``CONTAINERS``: the artifact schemas whose JSON nests further references. ``fetch`` brings an
+    object held remotely (``put_remote``) here when it is read; None: such an object cannot be read.
     """
 
     CONTAINERS = CONTAINERS
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, fetch: Fetch | None = None) -> None:
         self.root = Path(root).resolve()
-
-    def put_file(self, path: str | Path, schema: str) -> dict[str, str]:
-        """Store a file's bytes; their artifact reference."""
-        with Path(path).open("rb") as stream:
-            return self.put_stream(stream, schema)
-
-    def put_json(self, value: Any, schema: str = ArtifactSchema.JSON) -> dict[str, str]:
-        """Store a value as canonical JSON; its artifact reference."""
-        return self.put_stream(BytesIO(canonical_json(value).encode()), schema)
+        self.fetch = fetch
 
     def put_stream(self, stream: BinaryIO, schema: str) -> dict[str, str]:
         """Store ``stream``'s bytes under their digest (atomically; an existing object is never
@@ -115,16 +114,46 @@ class ObjectStore:
             Path(temporary).unlink(missing_ok=True)
 
     def has(self, sha256: str) -> bool:
-        """Whether this store holds the object ``sha256`` (not verified; ``path`` verifies)."""
+        """Whether this store holds the object ``sha256`` here or remotely (not verified; ``path``
+        verifies)."""
+        return self.local(sha256) or self.remote(sha256) is not None
+
+    def local(self, sha256: str) -> bool:
+        """Whether this store holds the bytes of ``sha256`` here."""
         return bool(re.fullmatch(SHA256_PATTERN, sha256)) and (self.root / sha256).is_file()
 
+    def remote(self, sha256: str) -> dict[str, Any] | None:
+        """The remote record of ``sha256`` (``put_remote``) while its bytes are not here, else None."""
+        if not re.fullmatch(SHA256_PATTERN, sha256) or (self.root / sha256).is_file():
+            return None
+        marker = self.root / f"{sha256}{REMOTE_SUFFIX}"
+        return json.loads(marker.read_text()) if marker.is_file() else None
+
+    def put_remote(self, record: Mapping[str, Any], schema: str) -> dict[str, str]:
+        """Hold the object ``record`` names remotely: ``{sha256, size, parts: [{url, sha256, size}]}``,
+        its parts in order (the object is their bytes joined). Its reference, like a local object's."""
+        sha256 = record["sha256"]
+        if not re.fullmatch(SHA256_PATTERN, sha256) or not record.get("parts"):
+            raise ValueError("A remote object needs its sha256 and its parts")
+        if not self.local(sha256):
+            self.root.mkdir(parents=True, exist_ok=True)
+            atomic_json(self.root / f"{sha256}{REMOTE_SUFFIX}", dict(record))
+        return {"uri": (self.root / sha256).as_uri(), "sha256": sha256, "schema": str(schema)}
+
     def held(self, sha256: str, schema: str) -> dict[str, str] | None:
-        """The reference of an object this store holds, or None (not verified here; ``path`` verifies
-        on read).
+        """The reference of an object this store holds, here or remotely, or None (not verified
+        here; ``path`` verifies on read).
         """
         if not self.has(sha256):
             return None
         return {"uri": (self.root / sha256).as_uri(), "sha256": sha256, "schema": str(schema)}
+
+    def verify_held(self, reference: Any) -> None:
+        """Check a reference as ``path`` does, without bringing a remotely held object here: its
+        record stands for it (the digest its producer computed is the one the reference carries)."""
+        if is_reference(reference) and self.remote(reference["sha256"]) is not None:
+            return
+        self.path(reference)
 
     def missing(self, digests: Iterable[str]) -> list[str]:
         """The digests this store does not hold, in order and without repeats."""
@@ -145,6 +174,7 @@ class ObjectStore:
             raise ValueError("Invalid artifact SHA256")
         # A copy cached in this store by digest wins over the URI's location.
         local = self.root / reference["sha256"]
+        self._fetched(reference["sha256"], local)
         path = local if local.is_file() else Path(unquote(uri.path)).resolve()
         if _unchanged_since_verified(path, reference["sha256"]):
             return path
@@ -152,6 +182,30 @@ class ObjectStore:
             raise ValueError(f"Artifact digest mismatch: {path}")
         _remember_verified(path, reference["sha256"])
         return path
+
+    def _fetched(self, sha256: str, local: Path) -> None:
+        """Bring a remotely held ``sha256`` to ``local`` (through ``fetch``, into a temporary file
+        renamed once its bytes match), then drop its remote record; nothing for one not remote.
+        ``ValueError`` without a ``fetch``."""
+        record = self.remote(sha256)
+        if record is None:
+            return
+        if self.fetch is None:
+            raise ValueError(f"Artifact {sha256} is held remotely and this cache cannot fetch it")
+        fd, temporary = tempfile.mkstemp(dir=self.root, prefix=PENDING_PREFIX)
+        os.close(fd)
+        try:
+            self.fetch(record, Path(temporary))
+            if file_sha256(Path(temporary)) != sha256:
+                raise ValueError(f"Artifact digest mismatch: the fetched bytes of {sha256}")
+            try:
+                os.link(temporary, local)
+            except FileExistsError:
+                pass
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        _remember_verified(local, sha256)
+        (self.root / f"{sha256}{REMOTE_SUFFIX}").unlink(missing_ok=True)
 
     def read_json(self, reference: Mapping[str, str]) -> Any:
         """The JSON value an artifact holds."""
@@ -178,9 +232,9 @@ class ObjectStore:
 
     def verify_tree(self, value: Any) -> None:
         """Verify every distinct reference in ``value``, and the references nested inside container
-        artifacts."""
+        artifacts (``verify_held``: a remotely held object is not brought here)."""
         for reference in self.references(value):
-            self.path(reference)
+            self.verify_held(reference)
 
 
-__all__ = ["CONTAINERS", "ObjectStore", "REFERENCE_FIELDS", "chunks", "is_reference"]
+__all__ = ["CONTAINERS", "REMOTE_SUFFIX", "Fetch", "ObjectStore", "REFERENCE_FIELDS", "chunks", "is_reference"]

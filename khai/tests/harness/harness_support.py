@@ -11,13 +11,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from harness_cv_support import described_offers
+
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
+from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedSessions
 from khai.harness.cv.loop.plan_index import index_path
-from khai.harness.cv.loop.records import DEFAULT_OWNER
+from khai.harness.cv.loop.records import DEFAULT_OWNER, StagePort, StagePorts
 from khai.harness.cv.loop.service import CvService, ServicePorts
 from khai.harness.cv.loop.store import LoopStore
+from khai.harness.cv.recipes import SCRIPTED_STAGE, SESSION_STAGE
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.schema import digest
@@ -47,7 +50,7 @@ def checkpoint(name: str) -> dict[str, str]:
 BINDINGS = [
     {"id": TEACHER_A, "model": MODEL_A, "checkpoint": checkpoint("a")},
     {"id": TEACHER_B, "model": MODEL_B, "checkpoint": checkpoint("b")},
-    # Cannot be trained, so it cannot run the Data Gear.
+    # Cannot be trained, so it cannot run the first stage.
     {"id": WEAK, "model": MODEL_A, "operations": ["evaluate", "predict"], "checkpoint": checkpoint("w")},
 ]
 POLICY = {"top_k": 5, "max_samples": 200, "similarity_threshold": 0.5}
@@ -56,7 +59,8 @@ LATENCY_GUARD = {"task": "system", "metric": "latency_ms", "max": LATENCY_BUDGET
 TASK = {
     "schema_version": 1,
     "workflow": "deft_mining",
-    "methods": {"mining": {"name": "knn_embedding", "params": POLICY}},
+    "deft_mining": {},
+    "methods": {"mining": {"name": "knn_embedding", "params": dict(POLICY)}},
     "task": PROFILE,
     "model": {"candidates": [MODEL_A, MODEL_B], "max_candidates": 3},
     "data": {role: f"s3://data/{role}" for role in ("proxy", "mining_pool", "benchmark")},
@@ -65,8 +69,8 @@ TASK = {
     "budget": {"gpu_hours": 10},
 }
 
-# The diagram: teacher A misses accuracy; teacher B meets accuracy but not latency; the Model
-# Gear distills B into a student that meets both.
+# The diagram: teacher A misses accuracy; teacher B meets accuracy but not latency; the next stage
+# (a gear that addresses the system, scripted) distills B into a student that meets both.
 SCENARIO = {
     "polls_to_finish": 1,
     "gpu_seconds_per_job": GPU_SECONDS_PER_JOB,
@@ -82,7 +86,7 @@ SCENARIO = {
             "latency": {"metrics": {"latency_ms": 83.0}},
         },
     },
-    "model_gear": {TEACHER_B: {"student": STUDENT, "metrics": {"miou": 0.91, "latency_ms": 24.0}}},
+    "sessions": {TEACHER_B: {"student": STUDENT, "metrics": {"miou": 0.91, "latency_ms": 24.0}}},
 }
 TASK_PROFILES = {MODEL_A: PROFILE, MODEL_B: PROFILE}
 
@@ -113,11 +117,12 @@ def write_site(path: Path) -> Path:
 
 
 def site(bindings: list[dict[str, Any]] | None = None) -> CvContext:
-    """The fixture site: ``bindings`` (``BINDINGS`` by default) over the built-in catalog models."""
+    """The fixture site: ``bindings`` (``BINDINGS`` by default) over the built-in catalog models.
+    It uses recorded image metadata; no gear or op package is imported."""
     defaults = load_cv_defaults()
     models = ModelRegistry(catalog_specs(), defaults=defaults)
     catalog = BindingCatalog(models, copy.deepcopy(bindings or BINDINGS), defaults=defaults)
-    return CvContext(catalog, defaults=defaults)
+    return CvContext(catalog, defaults=defaults, offers=described_offers())
 
 
 class Clock:
@@ -129,28 +134,34 @@ class Clock:
 
 
 class Harness:
-    """A service over a real SQLite file, the fixture site and scripted backends."""
+    """A service over a real SQLite file, the fixture site (or ``context``) and scripted backends:
+    the first stage of an attempt runs the scripted recipe's operation Jobs (``execution``), every
+    later stage the scripted gear session (``sessions``)."""
 
-    def __init__(self, root: Path, script: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, root: Path, script: dict[str, Any] | None = None, context: CvContext | None = None
+    ) -> None:
         self.root = root
-        self.context = site()
+        self.context = context or site()
         self.clock = Clock()
         self.script = script or SCENARIO
-        self.model_gear = ScriptedModelGear(self.script)
+        self.sessions = ScriptedSessions(self.script)
         self._plan_numbers = itertools.count(1)  # plan-1, plan-2, ... across reopens
         self.reopen(ScriptedExecution(self.script, TASK_PROFILES))
 
     def reopen(
-        self, execution: Any, model_gear: Any = None, owner: str = DEFAULT_OWNER, **ports: Any
+        self, execution: Any, sessions: Any = None, owner: str = DEFAULT_OWNER, **ports: Any
     ) -> CvService:
         """A new service on the same database, as after a process restart: ``owner``'s, with any other
         ``ServicePorts`` values in ``ports`` (the diagnosis folders)."""
         self.execution = execution
-        self.model_gear = model_gear or self.model_gear
+        self.sessions = sessions or self.sessions
         service_ports = ServicePorts(
             store=LoopStore(self.root / "loop.sqlite"),
-            execution=execution,
-            model_gear=self.model_gear,
+            stages=StagePorts(
+                first=StagePort.shared(SCRIPTED_STAGE, execution),
+                following=StagePort.shared(SESSION_STAGE, self.sessions),
+            ),
             context=self.context,
             clock=self.clock,
             new_plan_id=lambda: f"plan-{next(self._plan_numbers)}",

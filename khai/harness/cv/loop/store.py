@@ -7,15 +7,23 @@ Plans and idempotency keys belong to an owner, so callers sharing one store neve
 each other's.
 """
 
+import fcntl
 import json
 import sqlite3
+import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from khai.core.errors import NotFoundError, SchemaVersionError
+from khai.core.errors import ConflictError, NotFoundError, SchemaVersionError
+from khai.harness.cv.loop.migrations import (
+    _MIGRATIONS,
+    _TABLES,
+    OLDEST_SUPPORTED,
+    SCHEMA_VERSION,
+)
 from khai.harness.cv.loop.records import (
     AgentReport,
     Attempt,
@@ -28,223 +36,58 @@ from khai.harness.cv.loop.records import (
     StepRecord,
     StepStatus,
 )
-from khai.harness.cv.targets import Gear
 
-SCHEMA_VERSION = 13
 
-_REVISIONS_TABLE = """
-CREATE TABLE plan_revisions (
-    plan_id TEXT NOT NULL REFERENCES plans(plan_id), revision INTEGER NOT NULL,
-    spec TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (plan_id, revision));
-"""
-# A plan can be replaced once: at most one plan names it as its parent.
-_PARENT_INDEX = "CREATE UNIQUE INDEX plans_parent ON plans(parent_plan_id);"
-_AGENT_RUNS_TABLE = """
-CREATE TABLE agent_runs (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL REFERENCES plans(plan_id),
-    revision INTEGER NOT NULL, agent TEXT NOT NULL, report TEXT NOT NULL, created_at REAL NOT NULL);
-"""
+@dataclass(frozen=True)
+class StoredFollowUp:
+    """An idle task plan's pending follow-up: the ``change`` the user asked for, the resolved
+    ``preview`` it was kept with and why."""
 
-# ``origin`` (JSON): what the command came from (``PlanCommand.origin``).
-_COMMANDS_TABLE = """
-CREATE TABLE plan_commands (
-    command_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(plan_id), kind TEXT NOT NULL,
-    text TEXT NOT NULL, created_at REAL NOT NULL, handled_at REAL, report TEXT, reported_at REAL,
-    origin TEXT);
-CREATE INDEX plan_commands_plan ON plan_commands(plan_id);
-"""
+    change: Any
+    resolved: Any
+    reason: str
+    created_at: float
 
-# The plan proposal waiting for the owner's approval: at most one per owner, replaced by the next;
-# ``origin`` (JSON): what it came from (``Proposal.origin``).
-_PROPOSALS_TABLE = """
-CREATE TABLE proposals (
-    owner TEXT PRIMARY KEY, task TEXT NOT NULL, digest TEXT NOT NULL, draft TEXT NOT NULL,
-    created_at REAL NOT NULL, origin TEXT);
-"""
 
-_TABLES = f"""
-CREATE TABLE plans (
-    plan_id TEXT PRIMARY KEY, spec TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
-    created_at REAL NOT NULL, owner TEXT NOT NULL, parent_plan_id TEXT, started_at REAL,
-    executor_id TEXT, lease_until REAL, submitted_reported_at REAL, ended_reported_at REAL,
-    auto_resume_at REAL, auto_resumes INTEGER NOT NULL DEFAULT 0);
-{_PARENT_INDEX}
-CREATE TABLE attempts (
-    plan_id TEXT NOT NULL REFERENCES plans(plan_id), number INTEGER NOT NULL, revision INTEGER NOT NULL,
-    reason TEXT NOT NULL, PRIMARY KEY (plan_id, number));
-CREATE TABLE stages (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL, attempt INTEGER NOT NULL,
-    gear TEXT NOT NULL, status TEXT NOT NULL, outcome TEXT, judgment TEXT, ended_at REAL,
-    progress_reported_at REAL, decision_overdue_reported_at REAL,
-    UNIQUE (plan_id, attempt, gear),
-    FOREIGN KEY (plan_id, attempt) REFERENCES attempts(plan_id, number));
-CREATE TABLE steps (
-    plan_id TEXT NOT NULL, attempt INTEGER NOT NULL, gear TEXT NOT NULL, idx INTEGER NOT NULL,
-    name TEXT NOT NULL, status TEXT NOT NULL, job TEXT, result TEXT, error TEXT,
-    gpu_seconds REAL NOT NULL DEFAULT 0, error_code TEXT, error_details TEXT,
-    PRIMARY KEY (plan_id, attempt, gear, idx),
-    FOREIGN KEY (plan_id, attempt, gear) REFERENCES stages(plan_id, attempt, gear));
-CREATE TABLE idempotency_keys (
-    owner TEXT NOT NULL, idempotency_key TEXT NOT NULL, action TEXT NOT NULL,
-    fingerprint TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY (owner, idempotency_key));
-{_REVISIONS_TABLE}{_AGENT_RUNS_TABLE}{_COMMANDS_TABLE}{_PROPOSALS_TABLE}"""
+@dataclass(frozen=True)
+class StoredBundle:
+    """A code bundle the store keeps (``schema.code``): its digest, owner, purpose, status,
+    lineage (author, reason, parent), where its document is (``uri``), when it was created and
+    approved, and the merge request that promoted it."""
 
-# Version 1 had no plan links and stored only each plan's spec, which becomes its first revision.
-_FROM_V1 = f"""
-ALTER TABLE plans ADD COLUMN parent_plan_id TEXT;
-{_PARENT_INDEX}
-{_REVISIONS_TABLE}
-INSERT INTO plan_revisions
-    SELECT plan_id, COALESCE(json_extract(spec, '$.revision'), 1), spec, created_at FROM plans;
-"""
+    sha256: str
+    owner: str
+    purpose: str
+    status: str
+    author: str
+    reason: str
+    parent: str | None
+    uri: str
+    created_at: float
+    approved_at: float | None = None
+    promotion: str | None = None
 
-# Version 2 PlanSpecs listed every project so far (``projects``) and capped them with
-# ``scope.max_projects``. Version 3 describes only the current teacher, the last of that list, at
-# the top level (its GPU hours as ``teacher_budget``) and caps teachers with ``scope.max_teachers``.
-# Earlier teachers are kept with their attempts.
-_LAST = "'$.projects[' || (json_array_length(spec, '$.projects') - 1) || ']'"
-# The version 3 field and the version 2 project field it comes from; fixed, like the migration.
-_V3_TEACHER = (
-    ("model", "model"),
-    ("recipe", "recipe"),
-    ("datasets", "datasets"),
-    ("kpi", "kpi"),
-    ("data_gear", "data_gear"),
-    ("model_gear", "model_gear"),
-    ("teacher_budget", "budget"),
-)
-_TEACHER_PATHS = ",\n    ".join(
-    f"'$.{field}', json(json_extract(spec, {_LAST} || '.{source}'))" for field, source in _V3_TEACHER
-)
-_FLAT_TEACHER = f"""
-json_set(json_remove(spec, '$.projects', '$.scope.max_projects'),
-    {_TEACHER_PATHS},
-    '$.scope.max_teachers', json_extract(spec, '$.scope.max_projects'))"""
-_FROM_V2 = f"""
-UPDATE plans SET spec = {_FLAT_TEACHER} WHERE json_type(spec, '$.projects') = 'array';
-UPDATE plan_revisions SET spec = {_FLAT_TEACHER} WHERE json_type(spec, '$.projects') = 'array';
-"""
 
-# Version 3 PlanSpecs held the current teacher's gears at the top level (and its GPU hours as
-# ``teacher_budget``), and each attempt stored a copy of them. Version 4 groups them under
-# ``gears``, and an attempt stores the number of the revision whose gears it runs: the revision
-# whose ``propose`` decision started it, else revision 1.
-_NESTED_GEARS = """
-json_set(json_remove(spec, '$.model', '$.recipe', '$.datasets', '$.kpi', '$.data_gear',
-                     '$.model_gear', '$.teacher_budget'),
-    '$.gears', json_object(
-        'model', json(json_extract(spec, '$.model')),
-        'recipe', json(json_extract(spec, '$.recipe')),
-        'datasets', json(json_extract(spec, '$.datasets')),
-        'kpi', json(json_extract(spec, '$.kpi')),
-        'data_gear', json(json_extract(spec, '$.data_gear')),
-        'model_gear', json(json_extract(spec, '$.model_gear')),
-        'budget', json(json_extract(spec, '$.teacher_budget'))))"""
-_FROM_V3 = f"""
-UPDATE plans SET spec = {_NESTED_GEARS} WHERE json_type(spec, '$.teacher_budget') IS NOT NULL;
-UPDATE plan_revisions SET spec = {_NESTED_GEARS}
-    WHERE json_type(spec, '$.teacher_budget') IS NOT NULL;
-ALTER TABLE attempts ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
-UPDATE attempts SET revision = COALESCE((
-    SELECT r.revision FROM plan_revisions r
-    WHERE r.plan_id = attempts.plan_id
-      AND json_extract(r.spec, '$.decision.command') = 'propose'
-      AND json_extract(r.spec, '$.decision.attempt') = attempts.number), 1);
-ALTER TABLE attempts DROP COLUMN project;
-"""
+@dataclass(frozen=True)
+class StoredStudy:
+    """An experiment study of an idle task plan (``khai.experiment.v1``, ``experiments.py``): its id,
+    plan, owner and state (``proposed``, ``deciding``, ``running``, ``stopping`` while active;
+    ``completed``, ``exhausted``, ``stopped``, ``failed`` once ended), the CAS ``version`` every
+    mutation claims, the JSON ``payload`` (``digest``, ``scope``, ``trials``, decision provenance)
+    and when it was created and last changed. Ended studies stay as history."""
 
-# Version 4 started a plan when it was created. Version 5 queues it until the plan executor starts
-# it, leases it to one executor and records when the user was told it was submitted and ended.
-# Existing plans count as started and reported, so nobody is told about them again.
-_FROM_V4 = f"""
-ALTER TABLE plans ADD COLUMN started_at REAL;
-ALTER TABLE plans ADD COLUMN executor_id TEXT;
-ALTER TABLE plans ADD COLUMN lease_until REAL;
-ALTER TABLE plans ADD COLUMN submitted_reported_at REAL;
-ALTER TABLE plans ADD COLUMN ended_reported_at REAL;
-UPDATE plans SET started_at = created_at, submitted_reported_at = created_at;
-UPDATE plans SET ended_reported_at = created_at
-    WHERE status IN ('candidate_found', 'exhausted', 'stopped');
-{_AGENT_RUNS_TABLE}"""
+    study_id: str
+    plan_id: str
+    owner: str
+    state: str
+    version: int
+    payload: Any
+    created_at: float
+    updated_at: float
 
-# Version 6 adds the users' commands about existing plans (change, stop) for the plan supervisor.
-_FROM_V5 = """
-CREATE TABLE plan_events (
-    event_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(plan_id), kind TEXT NOT NULL,
-    request TEXT NOT NULL, created_at REAL NOT NULL, handled_at REAL, report TEXT, reported_at REAL);
-CREATE INDEX plan_events_plan ON plan_events(plan_id);
-"""
 
-# Version 7 names them plan commands (``command_id``, the user's ``text``), names the stored
-# responses by idempotency key and action, and records a revision's decision under
-# ``decision.action``.
-_DECISION_ACTION = """
-json_set(json_remove(spec, '$.decision.command'),
-    '$.decision.action', json_extract(spec, '$.decision.command'))"""
-_FROM_V6 = f"""
-DROP INDEX plan_events_plan;
-ALTER TABLE plan_events RENAME TO plan_commands;
-ALTER TABLE plan_commands RENAME COLUMN event_id TO command_id;
-ALTER TABLE plan_commands RENAME COLUMN request TO text;
-CREATE INDEX plan_commands_plan ON plan_commands(plan_id);
-ALTER TABLE requests RENAME TO idempotency_keys;
-ALTER TABLE idempotency_keys RENAME COLUMN request_id TO idempotency_key;
-ALTER TABLE idempotency_keys RENAME COLUMN tool TO action;
-UPDATE plans SET spec = {_DECISION_ACTION} WHERE json_type(spec, '$.decision.command') IS NOT NULL;
-UPDATE plan_revisions SET spec = {_DECISION_ACTION}
-    WHERE json_type(spec, '$.decision.command') IS NOT NULL;
-"""
-
-# Version 8 records when a stage ended, when the user was told about it and when the user was told
-# its decision is overdue. Stages that already ended count as reported, so nobody is told about them
-# again.
-_FROM_V7 = """
-ALTER TABLE stages ADD COLUMN ended_at REAL;
-ALTER TABLE stages ADD COLUMN progress_reported_at REAL;
-ALTER TABLE stages ADD COLUMN decision_overdue_reported_at REAL;
-UPDATE stages SET progress_reported_at = 0, decision_overdue_reported_at = 0
-    WHERE status != 'running';
-"""
-
-# Version 9 keeps the plan proposal each owner has not approved yet.
-_FROM_V8 = """
-CREATE TABLE proposals (
-    owner TEXT PRIMARY KEY, task TEXT NOT NULL, digest TEXT NOT NULL, draft TEXT NOT NULL,
-    created_at REAL NOT NULL);
-"""
-
-# Version 10 records a failed step's error code (``error_code``): a step whose worker failed its
-# preflight check fails the plan. Earlier failed steps have none.
-_FROM_V9 = """
-ALTER TABLE steps ADD COLUMN error_code TEXT;
-"""
-
-# Version 11 records a failed step's error details (``error_details``, JSON): the evidence its error
-# was raised with and what fixes it. Earlier failed steps have none.
-_FROM_V10 = """
-ALTER TABLE steps ADD COLUMN error_details TEXT;
-"""
-
-# Version 12 records when the plan scheduler resumes a failed plan by itself (``auto_resume_at``: its
-# gap analysis was rate-limited by its VLM endpoint) and how often it did (``auto_resumes``).
-_FROM_V11 = """
-ALTER TABLE plans ADD COLUMN auto_resume_at REAL;
-ALTER TABLE plans ADD COLUMN auto_resumes INTEGER NOT NULL DEFAULT 0;
-"""
-
-# Version 13 records what each proposal and plan command came from (``origin``, JSON: the user's request
-# of the turn that made it and, for a proposal, the intent Intake handed the CV agent). Earlier ones have
-# none.
-_FROM_V12 = """
-ALTER TABLE proposals ADD COLUMN origin TEXT;
-ALTER TABLE plan_commands ADD COLUMN origin TEXT;
-"""
-
-# The migration from each version to the next, from version 1.
-_MIGRATIONS = (
-    _FROM_V1, _FROM_V2, _FROM_V3, _FROM_V4, _FROM_V5, _FROM_V6, _FROM_V7, _FROM_V8, _FROM_V9, _FROM_V10,
-    _FROM_V11, _FROM_V12,
-)
+# The states a study holds one of a plan's ``studies_active`` slots in.
+STUDY_ACTIVE_STATES = ("proposed", "deciding", "running", "stopping")
 
 
 @dataclass(frozen=True)
@@ -259,9 +102,7 @@ class StoredResponse:
 @dataclass(frozen=True)
 class Proposal:
     """A plan waiting for the owner's approval: the partial TaskSpec as proposed, the digest of its
-    completed task, the draft shown to the user (``task-draft``'s output) and what it came from
-    (``origin``: the user's ``request`` of the turn that proposed it, ``{message_id, text}``, and the
-    ``intent`` Intake handed the CV agent; None when not known)."""
+    completed task, and the draft shown to the user (``task-draft``'s output)."""
 
     task: Any
     digest: str
@@ -276,6 +117,12 @@ def _dump(value: Any) -> str | None:
 
 def _load(text: str | None) -> Any:
     return None if text is None else json.loads(text)
+
+
+def draft_id(digest: str) -> str:
+    """A stored draft's public id — ``draft-<digest prefix>``: it names the draft to the agent;
+    the ``sha256`` in its handle pins the exact stored task."""
+    return f"draft-{digest[:12]}"
 
 
 def _tracking(plan: Plan) -> tuple[Any, ...]:
@@ -319,22 +166,127 @@ def _plan(row: tuple[Any, ...]) -> Plan:
     )
 
 
+def _study_row(row: tuple[Any, ...]) -> StoredStudy:
+    study_id, plan_id, owner, state, version, payload, created_at, updated_at = row
+    return StoredStudy(
+        study_id=study_id,
+        plan_id=plan_id,
+        owner=owner,
+        state=state,
+        version=version,
+        payload=_load(payload),
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+
+
+def _stage(plan_id: str, row: tuple[Any, ...]) -> Stage:
+    """The stage of a ``stages`` row (``position``: its place in its attempt, stored)."""
+    attempt, position, gear, workflow, status, outcome, judgment, *times = row
+    ended_at, progress_reported_at, decision_overdue_reported_at = times
+    return Stage(
+        plan_id=plan_id,
+        attempt=attempt,
+        gear=gear,
+        workflow=workflow,
+        status=StageStatus(status),
+        outcome=_load(outcome),
+        judgment=_load(judgment),
+        ended_at=ended_at,
+        progress_reported_at=progress_reported_at,
+        decision_overdue_reported_at=decision_overdue_reported_at,
+        position=position,
+    )
+
+
 class LoopStore:
     """All loop state in one SQLite file. Writes are atomic per ``transaction()``."""
 
     def __init__(self, path: Path) -> None:
-        self._connection = sqlite3.connect(str(path), check_same_thread=False)
+        self._path = Path(path).resolve()
+        # autocommit: a statement outside ``transaction()`` commits by itself; the transactions
+        # are explicit ``BEGIN IMMEDIATE`` so a concurrent store on the same file serializes
+        # (``busy_timeout`` waits out another's write) instead of racing a read-then-write
+        self._connection = sqlite3.connect(
+            str(path), check_same_thread=False, isolation_level=None
+        )
         self._connection.execute("PRAGMA foreign_keys = ON")
+        self._connection.execute("PRAGMA busy_timeout = 30000")
+        # the connection may be shared across threads (``check_same_thread=False``): the open
+        # transaction and its depth belong to one thread — the lock serializes writers, a block
+        # opened on another thread waits rather than joining a unit it cannot see
+        self._transaction_lock = threading.RLock()
+        self._transaction_thread = None
+        self._depth = 0
         self._migrate()
 
     def close(self) -> None:
         self._connection.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
-        """Commit everything written inside the block, or nothing if it raises."""
-        with self._connection:
+    def scoring(self, lock_digest: str) -> Iterator[None]:
+        """Serialize one selection's private reads without holding the SQLite writer lock."""
+        if self.in_transaction:
+            raise ConflictError("evaluation_busy", "Score outside the calling transaction")
+        # The caller has matched this digest to the stored approval. Use a sibling of
+        # the database so all hosts opening the same store use the same lock.
+        if len(lock_digest) != 64 or any(c not in "0123456789abcdef" for c in lock_digest):
+            raise ConflictError("evaluation_mismatch", "Invalid lock digest")
+        path = self._path.with_name(f"{self._path.name}.{lock_digest}.score.lock")
+        with path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             yield
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether the calling thread already owns an uncommitted write transaction."""
+        return bool(self._depth and self._transaction_thread is threading.current_thread())
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Commit everything written inside the block, or nothing if it raises — one
+        ``BEGIN IMMEDIATE`` unit: it takes the write lock up front, so a read-then-write inside
+        it (``_once``'s stored response, a study's CAS) cannot race a concurrent store on the
+        same file. A block opened inside one joins the open unit — it never commits halfway
+        through and a later raise still undoes its writes. Only the thread that began the unit
+        may join it: a ``transaction()`` on another thread waits on ``_transaction_lock`` for
+        the unit to end, then begins its own — the shared connection never interleaves two."""
+        if self._depth and self._transaction_thread is threading.current_thread():
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+            return
+        with self._transaction_lock:
+            self._transaction_thread = threading.current_thread()
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._depth = 1
+            try:
+                yield
+            except BaseException:
+                self._depth = 0
+                self._transaction_thread = None
+                self._connection.rollback()
+                raise
+            self._depth = 0
+            self._transaction_thread = None
+            self._connection.commit()
+
+    @contextmanager
+    def savepoint(self, name: str) -> Iterator[None]:
+        """``name``'s undo point inside the open ``transaction()``: a raise rolls back only what
+        the block wrote (a study's claimed decision survives a ``code.run`` that fails after it
+        wrote the pending follow-up — nothing dangles)."""
+        self._connection.execute(f"SAVEPOINT {name}")
+        try:
+            yield
+        except BaseException:
+            self._connection.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            self._connection.execute(f"RELEASE SAVEPOINT {name}")
+            raise
+        else:
+            self._connection.execute(f"RELEASE SAVEPOINT {name}")
 
     def add_plan(self, plan: Plan) -> None:
         self._connection.execute(
@@ -385,6 +337,246 @@ class LoopStore:
             ended,
         )
         return [_plan(row) for row in rows]
+
+    def put_follow_up(self, plan_id: str, follow_up: StoredFollowUp) -> None:
+        """Keep ``follow_up`` as ``plan_id``'s pending one, replacing any before it."""
+        self._connection.execute(
+            "INSERT OR REPLACE INTO follow_ups (plan_id, change, resolved, reason, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (
+                plan_id,
+                _dump(follow_up.change),
+                _dump(follow_up.resolved),
+                follow_up.reason,
+                follow_up.created_at,
+            ),
+        )
+
+    def follow_up(self, plan_id: str) -> StoredFollowUp | None:
+        """``plan_id``'s pending follow-up, or None."""
+        row = self._connection.execute(
+            "SELECT change, resolved, reason, created_at FROM follow_ups WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return StoredFollowUp(_load(row[0]), _load(row[1]), row[2], row[3])
+
+    def delete_follow_up(self, plan_id: str) -> None:
+        """Drop ``plan_id``'s pending follow-up (it was approved, or the plan closed)."""
+        self._connection.execute("DELETE FROM follow_ups WHERE plan_id = ?", (plan_id,))
+
+    def put_bundle(self, bundle: StoredBundle) -> None:
+        """Keep ``bundle`` (a new one, or its changed status)."""
+        self._connection.execute(
+            "INSERT OR REPLACE INTO code_bundles (sha256, owner, purpose, status, author, reason, parent,"
+            " uri, created_at, approved_at, promotion) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                bundle.sha256, bundle.owner, bundle.purpose, bundle.status, bundle.author, bundle.reason,
+                bundle.parent, bundle.uri, bundle.created_at, bundle.approved_at, bundle.promotion,
+            ),
+        )
+
+    def bundle(self, sha256: str) -> StoredBundle | None:
+        """The bundle ``sha256``, or None."""
+        row = self._connection.execute(
+            "SELECT sha256, owner, purpose, status, author, reason, parent, uri, created_at, approved_at,"
+            " promotion FROM code_bundles WHERE sha256 = ?",
+            (sha256,),
+        ).fetchone()
+        return StoredBundle(*row) if row is not None else None
+
+    def bundles(self, owner: str) -> list[StoredBundle]:
+        """``owner``'s bundles, oldest first."""
+        rows = self._connection.execute(
+            "SELECT sha256, owner, purpose, status, author, reason, parent, uri, created_at, approved_at,"
+            " promotion FROM code_bundles WHERE owner = ? ORDER BY created_at",
+            (owner,),
+        ).fetchall()
+        return [StoredBundle(*row) for row in rows]
+
+    def put_study(self, study: StoredStudy) -> None:
+        """Keep ``study`` (a new row). The ``studies_active`` index refuses a second active study
+        on its plan (``study_active``): the check the caller ran before stays enforced."""
+        try:
+            self._connection.execute(
+                "INSERT INTO studies (study_id, plan_id, owner, state, version, payload,"
+                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    study.study_id, study.plan_id, study.owner, study.state, study.version,
+                    _dump(study.payload), study.created_at, study.updated_at,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise ConflictError(
+                "study_active",
+                f"Plan {study.plan_id} already has an active study",
+                {"plan_id": study.plan_id},
+            ) from None
+
+    def study(self, study_id: str) -> StoredStudy | None:
+        """The study ``study_id``, or None."""
+        row = self._connection.execute(
+            "SELECT study_id, plan_id, owner, state, version, payload, created_at, updated_at"
+            " FROM studies WHERE study_id = ?",
+            (study_id,),
+        ).fetchone()
+        return _study_row(row) if row is not None else None
+
+    def studies(self, plan_id: str) -> list[StoredStudy]:
+        """``plan_id``'s studies, active and ended, oldest first."""
+        rows = self._connection.execute(
+            "SELECT study_id, plan_id, owner, state, version, payload, created_at, updated_at"
+            " FROM studies WHERE plan_id = ? ORDER BY created_at, rowid",
+            (plan_id,),
+        ).fetchall()
+        return [_study_row(row) for row in rows]
+
+    def active_study(self, plan_id: str) -> StoredStudy | None:
+        """``plan_id``'s active study (one of ``STUDY_ACTIVE_STATES``), or None."""
+        row = self._connection.execute(
+            "SELECT study_id, plan_id, owner, state, version, payload, created_at, updated_at"
+            f" FROM studies WHERE plan_id = ? AND state IN"
+            f" ({', '.join('?' * len(STUDY_ACTIVE_STATES))})",
+            (plan_id, *STUDY_ACTIVE_STATES),
+        ).fetchone()
+        return _study_row(row) if row is not None else None
+
+    def update_study(self, study: StoredStudy, expected_version: int) -> bool:
+        """Write ``study`` while its row is still at ``expected_version`` (the CAS every study
+        mutation claims: a caller that read an older one cannot double-spend a decision or a
+        trial). Whether the claim took."""
+        cursor = self._connection.execute(
+            "UPDATE studies SET state = ?, version = ?, payload = ?, updated_at = ?"
+            " WHERE study_id = ? AND version = ?",
+            (
+                study.state, study.version, _dump(study.payload), study.updated_at,
+                study.study_id, expected_version,
+            ),
+        )
+        return cursor.rowcount == 1
+
+    def supersede_proposed_studies(self, plan_id: str) -> None:
+        """Mark ``plan_id``'s ``proposed`` studies ``superseded`` (a new proposal supersedes the
+        preview): ended, so its ``studies_active`` slot frees, and kept as history."""
+        self._connection.execute(
+            "UPDATE studies SET state = 'superseded'"
+            " WHERE plan_id = ? AND state = 'proposed'",
+            (plan_id,),
+        )
+
+    def evaluation(self, study_id: str) -> dict[str, Any] | None:
+        """``study_id``'s locked evaluation, or None — its preview, lock digest, lock time
+        and, once it ran, its result and when it finished."""
+        row = self._connection.execute(
+            "SELECT preview, lock_digest, locked_at, result, finished_at"
+            " FROM study_evaluations WHERE study_id = ?",
+            (study_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "preview": _load(row[0]),
+            "digest": row[1],
+            "locked_at": row[2],
+            "result": _load(row[3]),
+            "finished_at": row[4],
+        }
+
+    def lock_evaluation(
+        self,
+        dataset_key: str,
+        study_id: str,
+        lock_digest: str,
+        preview: dict[str, Any],
+        now: float,
+    ) -> None:
+        """Claim ``dataset_key`` for ``study_id`` under ``lock_digest`` with its preview —
+        one study per dataset, one dataset per study, one claim per digest:
+        ``evaluation_locked`` when any is already taken."""
+        try:
+            self._connection.execute(
+                "INSERT INTO study_evaluations"
+                " (dataset_key, study_id, lock_digest, preview, locked_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (dataset_key, study_id, lock_digest, _dump(preview), now),
+            )
+        except sqlite3.IntegrityError:
+            raise ConflictError(
+                "evaluation_locked", "The study or evaluation set is already locked"
+            ) from None
+
+    def finish_evaluation(
+        self, study_id: str, lock_digest: str, result: dict[str, Any], now: float
+    ) -> None:
+        """Record ``result`` on ``study_id``'s unfinished lock of exactly ``lock_digest`` —
+        the CAS of the evaluation's one finish: ``evaluation_locked`` for a second finish,
+        another digest's or none."""
+        changed = self._connection.execute(
+            "UPDATE study_evaluations SET result = ?, finished_at = ?"
+            " WHERE study_id = ? AND lock_digest = ? AND result IS NULL",
+            (_dump(result), now, study_id, lock_digest),
+        )
+        if changed.rowcount != 1:
+            raise ConflictError("evaluation_locked", "No matching unfinished evaluation")
+
+    def claim_replay(self, lock_digest: str, request_id: str, now: float) -> None:
+        """Claim ``lock_digest``'s one replay for ``request_id`` — the lock must exist and a
+        replay is claimed once: ``replay_claimed`` for a second claim or a missing lock."""
+        try:
+            self._connection.execute(
+                "INSERT INTO study_replays (lock_digest, request_id, started_at)"
+                " VALUES (?, ?, ?)",
+                (lock_digest, request_id, now),
+            )
+        except sqlite3.IntegrityError:
+            raise ConflictError(
+                "replay_claimed", "Replay already claimed or lock missing"
+            ) from None
+
+    def replay(self, lock_digest: str) -> dict[str, Any] | None:
+        """``lock_digest``'s replay, or None — the request that claimed it, when it started
+        and, once it ran, its receipt and when it finished."""
+        row = self._connection.execute(
+            "SELECT request_id, started_at, receipt, finished_at"
+            " FROM study_replays WHERE lock_digest = ?",
+            (lock_digest,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "request_id": row[0],
+            "started_at": row[1],
+            "receipt": _load(row[2]),
+            "finished_at": row[3],
+        }
+
+    def record_replay(
+        self, lock_digest: str, request_id: str, receipt: dict[str, Any], now: float
+    ) -> None:
+        """Record ``receipt`` on ``lock_digest``'s pending replay of exactly ``request_id`` —
+        the replay's one finish: ``replay_claimed`` for a second record, another request's
+        or none."""
+        changed = self._connection.execute(
+            "UPDATE study_replays SET receipt = ?, finished_at = ?"
+            " WHERE lock_digest = ? AND request_id = ? AND receipt IS NULL",
+            (_dump(receipt), now, lock_digest, request_id),
+        )
+        if changed.rowcount != 1:
+            raise ConflictError("replay_claimed", "No matching pending replay")
+
+    def add_code_run(self, plan_id: str, sha256: str, created_at: float) -> None:
+        """Record that ``plan_id`` ran bundle ``sha256``."""
+        self._connection.execute(
+            "INSERT INTO code_runs (plan_id, sha256, created_at) VALUES (?, ?, ?)",
+            (plan_id, sha256, created_at),
+        )
+
+    def code_runs(self, plan_id: str) -> int:
+        """How many bundle runs ``plan_id`` made."""
+        return self._connection.execute(
+            "SELECT COUNT(*) FROM code_runs WHERE plan_id = ?", (plan_id,)
+        ).fetchone()[0]
 
     def add_revision(self, plan_id: str, spec: Mapping[str, Any], created_at: float) -> None:
         """Store ``spec`` as the plan's revision ``spec["revision"]`` and make it current.
@@ -526,6 +718,15 @@ class LoopStore:
             (attempt.plan_id, attempt.number, attempt.revision, attempt.reason),
         )
 
+    def update_attempt_revision(self, plan_id: str, number: int, revision: int) -> None:
+        """Set the revision attempt ``number`` runs under: a user's ``retry`` writes the raised
+        budget in a new revision and points the attempt at it (its gears, and so its GPU cap,
+        are read from that revision's spec)."""
+        self._connection.execute(
+            "UPDATE attempts SET revision = ? WHERE plan_id = ? AND number = ?",
+            (revision, plan_id, number),
+        )
+
     def attempts(self, plan_id: str) -> list[Attempt]:
         rows = self._connection.execute(
             "SELECT a.plan_id, a.number, a.revision, json_extract(r.spec, '$.gears'), a.reason"
@@ -540,45 +741,63 @@ class LoopStore:
         ]
 
     def add_stage(self, stage: Stage, step_names: tuple[str, ...]) -> None:
+        """Store the stage at ``stage.position`` of its attempt with its steps, each under the id
+        its job is submitted under (``<plan>.<attempt>.<stage>.<step>``, kept with the step from
+        here on): the stage name is its gear's, suffixed with its position when the attempt ran
+        that gear already (a task plan's follow-ups may)."""
         self._connection.execute(
-            "INSERT INTO stages (plan_id, attempt, gear, status) VALUES (?, ?, ?, ?)",
-            (stage.plan_id, stage.attempt, stage.gear.value, stage.status.value),
+            "INSERT INTO stages (plan_id, attempt, position, gear, workflow, status)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                stage.plan_id,
+                stage.attempt,
+                stage.position,
+                stage.gear,
+                stage.workflow,
+                stage.status.value,
+            ),
         )
+        stage_id = f"{stage.plan_id}.{stage.attempt}.{stage.gear}"
+        repeated = self._connection.execute(
+            "SELECT 1 FROM stages WHERE plan_id = ? AND attempt = ? AND gear = ? AND position != ?",
+            (stage.plan_id, stage.attempt, stage.gear, stage.position),
+        ).fetchone()
+        if repeated:
+            stage_id += f"-{stage.position}"
+        pending = StepStatus.PENDING.value
         self._connection.executemany(
-            "INSERT INTO steps (plan_id, attempt, gear, idx, name, status) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO steps (plan_id, attempt, position, idx, gear, name, status, job_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (stage.plan_id, stage.attempt, stage.gear.value, index, name, StepStatus.PENDING.value)
+                (
+                    stage.plan_id,
+                    stage.attempt,
+                    stage.position,
+                    index,
+                    stage.gear,
+                    name,
+                    pending,
+                    f"{stage_id}.{name}",
+                )
                 for index, name in enumerate(step_names)
             ],
         )
 
     def stages(self, plan_id: str) -> list[Stage]:
-        """Every stage of the plan, in the order they started."""
+        """Every stage of the plan, in the order they started, each with its place in its attempt."""
         rows = self._connection.execute(
-            "SELECT attempt, gear, status, outcome, judgment, ended_at, progress_reported_at,"
-            " decision_overdue_reported_at FROM stages WHERE plan_id = ? ORDER BY seq",
+            "SELECT attempt, position, gear, workflow, status, outcome, judgment, ended_at,"
+            " progress_reported_at, decision_overdue_reported_at FROM stages"
+            " WHERE plan_id = ? ORDER BY seq",
             (plan_id,),
         ).fetchall()
-        return [
-            Stage(
-                plan_id=plan_id,
-                attempt=row[0],
-                gear=Gear(row[1]),
-                status=StageStatus(row[2]),
-                outcome=_load(row[3]),
-                judgment=_load(row[4]),
-                ended_at=row[5],
-                progress_reported_at=row[6],
-                decision_overdue_reported_at=row[7],
-            )
-            for row in rows
-        ]
+        return [_stage(plan_id, row) for row in rows]
 
     def update_stage(self, stage: Stage) -> None:
         self._connection.execute(
             "UPDATE stages SET status = ?, outcome = ?, judgment = ?, ended_at = ?,"
             " progress_reported_at = ?, decision_overdue_reported_at = ?"
-            " WHERE plan_id = ? AND attempt = ? AND gear = ?",
+            " WHERE plan_id = ? AND attempt = ? AND position = ?",
             (
                 stage.status.value,
                 _dump(stage.outcome),
@@ -588,15 +807,15 @@ class LoopStore:
                 stage.decision_overdue_reported_at,
                 stage.plan_id,
                 stage.attempt,
-                stage.gear.value,
+                stage.position,
             ),
         )
 
     def steps(self, stage: Stage) -> list[StepRecord]:
         rows = self._connection.execute(
-            "SELECT idx, name, status, job, result, error, gpu_seconds, error_code, error_details"
-            " FROM steps WHERE plan_id = ? AND attempt = ? AND gear = ? ORDER BY idx",
-            (stage.plan_id, stage.attempt, stage.gear.value),
+            "SELECT idx, name, status, job, result, error, gpu_seconds, error_code, error_details,"
+            " job_id FROM steps WHERE plan_id = ? AND attempt = ? AND position = ? ORDER BY idx",
+            (stage.plan_id, stage.attempt, stage.position),
         ).fetchall()
         return [
             StepRecord(
@@ -606,12 +825,14 @@ class LoopStore:
                 index=row[0],
                 name=row[1],
                 status=StepStatus(row[2]),
+                job_id=row[9],
                 job=_load(row[3]),
                 result=_load(row[4]),
                 error=row[5],
                 gpu_seconds=row[6],
                 error_code=row[7],
                 error_details=_load(row[8]),
+                position=stage.position,
             )
             for row in rows
         ]
@@ -619,7 +840,8 @@ class LoopStore:
     def update_step(self, step: StepRecord) -> None:
         self._connection.execute(
             "UPDATE steps SET status = ?, job = ?, result = ?, error = ?, gpu_seconds = ?,"
-            " error_code = ?, error_details = ? WHERE plan_id = ? AND attempt = ? AND gear = ? AND idx = ?",
+            " error_code = ?, error_details = ?"
+            " WHERE plan_id = ? AND attempt = ? AND position = ? AND idx = ?",
             (
                 step.status.value,
                 _dump(step.job),
@@ -630,7 +852,7 @@ class LoopStore:
                 _dump(step.error_details),
                 step.plan_id,
                 step.attempt,
-                step.gear.value,
+                step.position,
                 step.index,
             ),
         )
@@ -663,17 +885,19 @@ class LoopStore:
     def proposal(self, owner: str) -> Proposal | None:
         """The owner's plan proposal waiting for approval, if any."""
         row = self._connection.execute(
-            "SELECT task, digest, draft, created_at, origin FROM proposals WHERE owner = ?", (owner,)
+            "SELECT task, digest, draft, created_at, origin FROM proposals WHERE owner = ?",
+            (owner,),
         ).fetchone()
-        if row is None:
-            return None
-        return Proposal(_load(row[0]), row[1], _load(row[2]), row[3], _load(row[4]))
+        return (
+            None
+            if row is None
+            else Proposal(_load(row[0]), row[1], _load(row[2]), row[3], _load(row[4]))
+        )
 
     def put_proposal(self, owner: str, proposal: Proposal) -> None:
         """Store ``proposal`` as the owner's, replacing the one before."""
         self._connection.execute(
-            "INSERT OR REPLACE INTO proposals (owner, task, digest, draft, created_at, origin)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO proposals VALUES (?, ?, ?, ?, ?, ?)",
             (
                 owner,
                 _dump(proposal.task),
@@ -687,6 +911,39 @@ class LoopStore:
     def delete_proposal(self, owner: str) -> None:
         self._connection.execute("DELETE FROM proposals WHERE owner = ?", (owner,))
 
+    def put_draft(
+        self, owner: str, digest: str, draft: Mapping[str, Any], created_at: float
+    ) -> None:
+        """Keep the completed draft of ``digest`` — the proposal of the same task carries its
+        field classification and applied defaults forward (re-drafting the same task stores the
+        newest classification)."""
+        self._connection.execute(
+            "INSERT OR REPLACE INTO drafts VALUES (?, ?, ?, ?)",
+            (owner, digest, _dump(draft), created_at),
+        )
+
+    def stored_draft(self, owner: str, digest: str) -> Mapping[str, Any] | None:
+        """The owner's stored draft of ``digest``, or None."""
+        row = self._connection.execute(
+            "SELECT draft FROM drafts WHERE owner = ? AND digest = ?",
+            (owner, digest),
+        ).fetchone()
+        return None if row is None else _load(row[0])
+
+    def stored_draft_by_id(
+        self, owner: str, draft_id: str
+    ) -> tuple[str, Mapping[str, Any]] | None:
+        """The owner's stored draft named by ``draft_id`` — its ``(digest, draft)`` — or None
+        (a draft belongs to its owner: another session's draft is None too)."""
+        prefix = draft_id.removeprefix("draft-")
+        if not prefix:
+            return None
+        row = self._connection.execute(
+            "SELECT digest, draft FROM drafts WHERE owner = ? AND substr(digest, 1, ?) = ?",
+            (owner, len(prefix), prefix),
+        ).fetchone()
+        return None if row is None else (row[0], _load(row[1]))
+
     def _migrate(self) -> None:
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
@@ -694,9 +951,15 @@ class LoopStore:
                 "unsupported_store_version",
                 f"Store schema {version} is newer than supported {SCHEMA_VERSION}",
             )
+        if 0 < version < OLDEST_SUPPORTED:
+            raise SchemaVersionError(
+                "store_too_old",
+                f"Store schema {version} predates the v0.1 release (schema {OLDEST_SUPPORTED}); "
+                "start a new store",
+            )
         if version < SCHEMA_VERSION:
             # Version n migrates with every step from n on; a new store gets the tables.
-            script = _TABLES if version == 0 else "".join(_MIGRATIONS[version - 1 :])
+            script = _TABLES if version == 0 else "".join(_MIGRATIONS[version - OLDEST_SUPPORTED :])
             # executescript commits first, so the version is written inside the same script.
             self._connection.executescript(
                 f"BEGIN;\n{script}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"

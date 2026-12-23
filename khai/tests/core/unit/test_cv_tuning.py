@@ -10,13 +10,15 @@ from pydantic import Field
 
 from khai.core.cv.config.tuning import (
     Tunable,
+    _default_space,
     as_config,
+    check_configuration_overrides,
     check_overrides,
-    check_space,
-    default_space,
-    merge_space,
-    trial_config,
+    configuration_fields,
+    configuration_space,
+    merge_configuration_space,
     tunable_fields,
+    tunable_map,
 )
 from khai.core.cv.schema.common import (
     Document,
@@ -129,49 +131,6 @@ def test_a_non_scalar_field_cannot_be_tunable():
 
 
 # ---- search spaces and trial configs ------------------------------------------------------------------
-def test_the_default_space_holds_the_default_search_params_typed():
-    space = default_space(EXPERIMENT_SCHEMA)
-    params = space.params
-    assert set(params) == {
-        "train.lr",
-        "train.weight_decay",
-        "train.schedule",
-        "train.variant",
-        "train.dropout",
-    }
-    assert params["train.lr"].type == "number"
-    assert params["train.schedule"].choices == ("cosine", "constant")
-
-
-def test_merge_space_adds_replaces_and_removes_only_tunable_paths():
-    base = default_space(EXPERIMENT_SCHEMA)
-    override = HyperparameterSpace.parse(
-        {"params": {"train.lr": {"low": 1e-5, "high": 1e-4}}}
-    )
-    merged = merge_space(base, override, EXPERIMENT_SCHEMA)
-    assert merged.params["train.lr"].high == 1e-4
-    assert merged.params["train.lr"].type == "number"
-    removed = merge_space(
-        base, HyperparameterSpace.parse({"params": {"train.schedule": None}}), EXPERIMENT_SCHEMA
-    )
-    assert "train.schedule" not in removed.params
-    for bad in (
-        {"params": {"train.device": {"low": 0, "high": 1}}},  # not tunable
-        {"params": {"train.lr": {"low": 0, "high": 1}}},  # outside the field (lr must be > 0)
-        {"params": {path: None for path in base.params}},  # empties the space
-    ):
-        with pytest.raises(ValueError):
-            merge_space(base, HyperparameterSpace.parse(bad), EXPERIMENT_SCHEMA)
-
-
-def test_check_space_rejects_untunable_paths_and_invalid_ranges():
-    with pytest.raises(ValueError, match="tunable"):
-        check_space(
-            HyperparameterSpace.parse({"params": {"train.device": {"low": 0, "high": 1}}}),
-            EXPERIMENT_SCHEMA,
-        )
-
-
 def test_overrides_apply_to_tunable_fields_and_validate_values():
     assert check_overrides({"train.epochs": 5, "train.variant": "b"}, EXPERIMENT_SCHEMA)
     for bad in (
@@ -190,20 +149,6 @@ def test_as_config_nests_dot_paths():
     }
 
 
-def test_trial_config_merges_and_validates_against_a_schema():
-    manifest = {
-        "defaults": {"train": {"epochs": 10}},
-        "config_schema": EXPERIMENT_SCHEMA,
-    }
-    config = trial_config(manifest, {}, {"train.epochs": 3, "train.lr": 1e-4})
-    assert config["train"]["epochs"] == 3
-    assert config["train"]["lr"] == 1e-4
-    with pytest.raises(ValueError):
-        trial_config(manifest, {}, {"train.epochs": 0})
-    with pytest.raises(ValueError):
-        trial_config(manifest, {}, {"train.device": "cpu"})
-
-
 def test_a_param_range_needs_bounds_or_choices():
     with pytest.raises(ValueError, match="low and high"):
         ParamRange(low=0)
@@ -215,12 +160,79 @@ def test_a_param_range_needs_bounds_or_choices():
         HyperparameterSpace.parse({"params": {}})
 
 
-def test_default_space_needs_a_default_search_param():
-    class Bare(Document):
-        """A config with only out-of-default-search or unmarked fields."""
+# ---- describe-document configurations -----------------------------------------------------------------
+def _configuration() -> dict:
+    """A describe document's configuration entry for ``_Experiment``: its schema, resolved defaults
+    and the ``tunable`` ranges ``tunable_map`` publishes (what ``Offers.configuration`` returns)."""
+    return {
+        "schema": EXPERIMENT_SCHEMA,
+        "defaults": _Experiment().model_dump(mode="json"),
+        "tunable": tunable_map(EXPERIMENT_SCHEMA),
+    }
 
-        epochs: Annotated[Positive, Tunable(1, 50, default_search=False)] = 10
-        device: str = "cuda"
 
-    with pytest.raises(ValueError, match="default search space"):
-        default_space(Bare.model_json_schema())
+def test_tunable_map_carries_each_fields_resolved_range():
+    tunable = tunable_map(EXPERIMENT_SCHEMA)
+    assert set(tunable) == set(_domains())
+    assert tunable["train.lr"] == {
+        "low": 1e-6,
+        "high": 1e-3,
+        "scale": "log",
+        "step": None,
+        "choices": None,
+        "default_search": True,
+    }
+    assert tunable["train.epochs"]["default_search"] is False
+    assert tunable["train.schedule"]["choices"] == ["cosine", "constant"]
+    assert tunable["train.flag"]["choices"] == [True, False]
+
+
+def test_configuration_fields_match_the_schema_fields():
+    assert configuration_fields(_configuration()) == _domains()
+
+
+def test_configuration_space_matches_the_schema_space():
+    configuration = _configuration()
+    space = configuration_space(configuration)
+    assert space == _default_space(tunable_fields(EXPERIMENT_SCHEMA))
+    merged = merge_configuration_space(
+        space,
+        HyperparameterSpace.parse({"params": {"train.epochs": {"low": 5, "high": 20}}}),
+        configuration,
+    )
+    assert merged.params["train.epochs"].low == 5
+    for bad in (
+        {"params": {"train.device": {"low": 0, "high": 1}}},  # not tunable
+        {"params": {"train.lr": {"low": 0, "high": 1}}},  # outside the field (lr must be > 0)
+    ):
+        with pytest.raises(ValueError):
+            merge_configuration_space(space, HyperparameterSpace.parse(bad), configuration)
+
+
+def test_configuration_overrides_are_checked_against_the_declared_ranges():
+    configuration = _configuration()
+    values = {"train.lr": 5e-4, "train.epochs": 30, "train.variant": "b"}
+    assert check_configuration_overrides(values, configuration) == values
+    for bad in ({"train.device": "cpu"}, {"train.epochs": 0}, {"train.lr": -1}):
+        with pytest.raises(ValueError):
+            check_configuration_overrides(bad, configuration)
+
+
+def test_a_configuration_rejects_a_tunable_path_the_schema_lacks():
+    configuration = _configuration()
+    configuration["tunable"] = {
+        **configuration["tunable"],
+        "train.missing": {"low": 1, "high": 2},
+    }
+    with pytest.raises(ValueError, match="no config field"):
+        configuration_fields(configuration)
+
+
+def test_a_configuration_rejects_an_invalid_range():
+    configuration = _configuration()
+    configuration["tunable"] = {
+        **configuration["tunable"],
+        "train.lr": {**configuration["tunable"]["train.lr"], "low": 0.5, "high": 0.1},
+    }
+    with pytest.raises(ValueError, match="low < high"):
+        configuration_fields(configuration)

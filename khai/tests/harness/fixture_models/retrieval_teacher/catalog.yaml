@@ -14,9 +14,7 @@ operations:
 - predict
 - evaluate
 - train
-- analyze
 - embed
-- mine
 - infer
 entry: pack:RetrievalTeacherPack
 requirements:
@@ -24,6 +22,7 @@ requirements:
   modules:
   - numpy
 supports_epochs: true
+epochs_path: train.epochs
 variants:
 - fixture-so400m-256
 - fixture-base-224

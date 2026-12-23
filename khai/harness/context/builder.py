@@ -50,10 +50,10 @@ from khai.core.contracts.scope import SessionKey
 from khai.core.contracts.sessions import ConversationMessage
 from khai.core.contracts.tools import ToolDefinition
 from khai.core.errors import BudgetExceeded, CapabilityError, ValidationError
-from khai.core.interfaces.memory import MemoryPort
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.harness.agents.definitions import AgentDefinition
+from khai.harness.context.compaction import SUMMARY_RULES, summary_message
 from khai.harness.context.estimation import EstimatedTokenCounter
 from khai.harness.context.packing import ContextEvidence, ContextPacker, PackingInput, TokenCounter
 from khai.harness.context.retrieval import (
@@ -138,11 +138,6 @@ class ContextBuilder:
     def dispatcher(self) -> ToolDispatcher:
         """The dispatcher every agent's tool calls go through."""
         return self._dispatcher
-
-    @property
-    def memory_provider(self) -> MemoryPort | None:
-        """The user memory the gateway agent's retrieval reads."""
-        return self._ports.memory
 
     def definitions_for(self, agent: AgentDefinition) -> tuple[ToolDefinition, ...]:
         """The agent's exact model-visible tool definitions, without I/O."""
@@ -367,8 +362,6 @@ class ContextBuilder:
         This does not authorize sending an oversized request. ``build`` enforces
         the input budget after compaction and optional evidence packing.
         """
-        from khai.harness.context.compaction import SUMMARY_RULES, summary_message
-
         definition = context.definition
         evidence = tuple(evidence)
         self._require_context(context, evidence)

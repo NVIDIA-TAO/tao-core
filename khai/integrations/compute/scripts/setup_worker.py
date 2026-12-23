@@ -23,6 +23,8 @@ import time
 import traceback
 from urllib.parse import urlsplit
 
+SERVICE_NAME = "khai-worker.service"
+LEGACY_SERVICE_PREFIX = "khai-worker-"
 SYSTEMD_UNIT_DIR = pathlib.Path("/etc/systemd/system")
 UNIT_TEMPLATE_NAME = "khai-worker.service.in"
 PLACEHOLDER = re.compile(r"\{\{([A-Z_]+)\}\}")
@@ -172,10 +174,13 @@ def check_service_root(root, name):
     noted in the setup log, so its file need not be deleted by hand.
     """
     working_directory = "WorkingDirectory=" + unit_directory(str(root))
-    for unit in (SYSTEMD_UNIT_DIR / "khai-worker.service", *SYSTEMD_UNIT_DIR.glob("khai-worker-*.service")):
+    for unit in (
+        SYSTEMD_UNIT_DIR / SERVICE_NAME,
+        *SYSTEMD_UNIT_DIR.glob(LEGACY_SERVICE_PREFIX + "*.service"),
+    ):
         try:
-            lines = unit.read_text(encoding="utf-8").splitlines()
-        except FileNotFoundError:  # absent legacy unit, or a concurrent uninstall
+            lines = unit.read_text().splitlines()
+        except OSError:
             continue
         same_root = working_directory in lines or working_directory.rstrip("/") in lines
         if unit.name == name and not same_root:
@@ -185,7 +190,8 @@ def check_service_root(root, name):
                 fail(
                     "worker_root_used_by_other_service",
                     f"{unit} uses this root and is enabled or running;"
-                    f" stop and disable it (sudo systemctl disable --now {unit.name}) or choose another root",
+                    f" stop and disable it (sudo systemctl disable --now {unit.name}) or choose"
+                    " another root",
                 )
             log_line(f"ignoring {unit}: it uses this root but is disabled and stopped")
 
@@ -393,7 +399,9 @@ def worker_configuration(root):
         # The khai package is this folder, so its parent makes it importable.
         sys.path.insert(0, str(checkout.parent))
         try:
-            from khai.integrations.compute.workers.settings import worker_document
+            from khai.integrations.compute.workers.settings import (
+                worker_document,  # optional: khai is importable only after the sys.path fixup above
+            )
         except ImportError:
             fail("invalid_checkout_sources")
         environment = dict(os.environ)
@@ -574,6 +582,7 @@ def report_ready(root, configuration):
 def install_deployment(root, python_executable):
     """Install an explicit deployment into a validated target root."""
     unit = service_name()
+
     checkout = checkout_root()
     require_entry_point(checkout)
     configuration = worker_configuration(root)

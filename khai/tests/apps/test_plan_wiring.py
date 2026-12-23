@@ -80,12 +80,22 @@ def test_supervisor_tools_and_gear_inference_use_only_the_deft_profile(tmp_path,
         (chat_url + "/chat/completions", "Bearer chat-key", "chat"),
     ] * 3
     # Check the system instructions delivered to Intake and to the CV agent it calls.
-    for _, _, body in requests[:2]:
+    for index, (_, _, body) in enumerate(requests[:2]):
         instructions = "\n".join(msg["content"] for msg in body["messages"] if msg["role"] == "system")
-        for setting in ("KHAI_LLM_MODEL", "KHAI_LLM_BASE_URL", "KHAI_DEFT_MODEL", "KHAI_DEFT_BASE_URL"):
-            assert setting in instructions
-        assert "deft_not_configured" in instructions
-        assert "astra_attribute" in instructions
+        if index == 0:
+            # Intake reads the settings from its `model_settings` guide on demand (`guide` tool);
+            # its instructions name the topic (the refusal code lives in the guide's text).
+            assert "model_settings" in instructions
+            tool_names = {
+                tool.get("name") or tool.get("function", {}).get("name")
+                for tool in body.get("tools", ())
+            }
+            assert "guide" in tool_names
+        else:
+            for setting in ("KHAI_LLM_MODEL", "KHAI_LLM_BASE_URL", "KHAI_DEFT_MODEL", "KHAI_DEFT_BASE_URL"):
+                assert setting in instructions
+            assert "deft_not_configured" in instructions
+            assert "astra_attribute" in instructions
         serialized = json.dumps(body)
         assert "chat-key" not in serialized
         assert "vision-key" not in serialized
@@ -141,8 +151,8 @@ class GatewayPathsTests(unittest.TestCase):
                     "jobs": str(gears / "compute" / "jobs"),
                     "runner": str(gears / "runner"),
                     "gear_sessions": str(gears / "sessions"),
-                    "datasets": str((work / "data").resolve()),
-                    "models": str((work / "models").resolve()),
+                    "datasets": str(work / "data"),
+                    "models": str(work / "models"),
                     "compute_journal": str(gears / "compute" / "journal"),
                 },
             )

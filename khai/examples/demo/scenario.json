@@ -37,7 +37,7 @@
       }
     }
   },
-  "model_gear": {
+  "sessions": {
     "segformer": {
       "student": "student-s",
       "metrics": {

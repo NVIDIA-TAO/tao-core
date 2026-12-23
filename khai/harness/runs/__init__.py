@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """KHAI runs: the run control bridge, which runs gear stages through their execution backends,
-and the run supervisor (scaffold)."""
+and the run supervisor's deterministic stop rules."""

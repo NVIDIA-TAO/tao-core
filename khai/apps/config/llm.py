@@ -98,6 +98,10 @@ class LLMSettings:
     ``effort`` (``KHAI_LLM_EFFORT``, ``high`` by default) is Intake's reasoning effort: ``low`` turns
     a thinking model's reasoning off for Intake's turns.
 
+    ``requires_reasoning_replay`` (``KHAI_LLM_REASONING_REPLAY``) opts into refusing responses or
+    histories carrying provider reasoning the endpoint cannot take back; unset, reasoning is
+    dropped instead of failing.
+
     The optional DEFT profile owns inference for plan execution.
     """
 
@@ -118,6 +122,7 @@ class LLMSettings:
     compaction: CompactionSettings | None = None
     deft: DeftModelSettings | None = None
     effort: str = DEFAULT_LLM_EFFORT
+    requires_reasoning_replay: bool = False
 
     def __post_init__(self) -> None:
         for name in ("model_name", "base_url", "api_key_env_var"):
@@ -211,6 +216,8 @@ class LLMSettings:
             compaction=compaction,
             deft=deft,
             effort=(environment.get("KHAI_LLM_EFFORT") or DEFAULT_LLM_EFFORT).strip().lower(),
+            requires_reasoning_replay=environment.get("KHAI_LLM_REASONING_REPLAY", "").strip().lower()
+            in ("1", "true", "yes"),
         )
 
 

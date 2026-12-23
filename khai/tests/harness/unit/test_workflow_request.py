@@ -46,12 +46,19 @@ def test_any_other_object_without_an_id_names_every_accepted_shape(workflow):
 
 def test_a_predefined_workflow_and_an_intent_are_still_drafted():
     assert PlanCompiler(site()).draft(task(workflow="deft_mining"))["task"]["workflow"] == "deft_mining"
-    composed = PlanCompiler(site()).draft(task(workflow={"intent": {"evaluate": True, "analyze": True}}))
+    value = task(workflow={"intent": {"evaluate": True, "analyze": True}})
+    del value["deft_mining"]  # a settings block may only be named after the request's workflow
+    composed = PlanCompiler(site()).draft(value)
     assert composed["task"]["workflow"]["id"].startswith("user_")
 
 
 def test_the_request_check_refuses_a_workflow_object_without_an_id():
     """Below the draft (another caller of the request schema), the check refuses it too."""
     with pytest.raises(ValueError, match="your own workflow config with its text 'id'"):
-        request = {"schema_version": 1, "workflow": {"name": "x"}, "task": "t", "data": {"proxy": "/d"}}
+        request = {
+            "schema_version": 1,
+            "workflow": {"name": "x"},
+            "task": "t",
+            "data": {"proxy": "/d"},
+        }
         Request.check(request, "request")

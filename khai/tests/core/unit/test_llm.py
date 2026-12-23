@@ -117,12 +117,14 @@ def test_image_only_input_is_valid(artifact):
         ImageContent(artifact=artifact, media_type="application/octet-stream")
 
 
-def test_unknown_usage_does_not_manufacture_zero():
-    assert TokenUsage().total_tokens is None
-    assert TokenUsage(input_tokens=10).total_tokens is None
-    assert TokenUsage(input_tokens=0, output_tokens=0).total_tokens == 0
+def test_unknown_usage_stays_none():
+    assert (TokenUsage().input_tokens, TokenUsage().output_tokens) == (None, None)
+    partial = TokenUsage(input_tokens=10)
+    assert (partial.input_tokens, partial.output_tokens) == (10, None)
+    zero = TokenUsage(input_tokens=0, output_tokens=0)
+    assert (zero.input_tokens, zero.output_tokens) == (0, 0)
     usage = TokenUsage(input_tokens=10, output_tokens=5, cached_input_tokens=4, reasoning_output_tokens=3)
-    assert usage.total_tokens == 15
+    assert (usage.input_tokens, usage.output_tokens) == (10, 5)
 
 
 @pytest.mark.parametrize(

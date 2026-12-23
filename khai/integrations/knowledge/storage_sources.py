@@ -5,6 +5,7 @@
 
 import asyncio
 import hashlib
+import logging
 import re
 import stat
 import tempfile
@@ -20,6 +21,7 @@ from khai.core.validation import require_non_empty
 from khai.integrations.knowledge.sources import MAX_SOURCE_BYTES, SourceInput
 
 _Result = TypeVar("_Result")
+_LOG = logging.getLogger(__name__)
 
 
 class StorageSourceReader:
@@ -140,6 +142,7 @@ async def _settled_io(
             except asyncio.CancelledError:
                 continue
             except Exception:
+                _LOG.debug("Drained a failed task while its waiter was cancelled", exc_info=True)
                 break
         if task.done() and not task.cancelled():
             error = task.exception()

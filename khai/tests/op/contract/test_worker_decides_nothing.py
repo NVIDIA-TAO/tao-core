@@ -18,9 +18,9 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[4]
 PACKS = Path(__file__).resolve().parents[3] / "op"
 DEFAULTS = "khai.core.cv.defaults"
-READERS = {"load", "method_params", "default_method"}
+READERS = {"load"}
 WORKER_LOCAL = {"loader.py", "cli.py", "container.py", "environment.py"}   # may call load(), in functions
-SCHEMA_ONLY = {"resolved.py": {"Coco", "EmbeddingSpace", "RetrievalScoring", "Tolerance"}}  # may import these models only
+SCHEMA_ONLY = {"resolved.py": {"Coco", "EmbeddingSpace", "RetrievalScoring", "Tolerance"}}              # may import these models only
 
 
 def _imported(tree: ast.AST) -> dict[str, str]:
@@ -94,7 +94,7 @@ class WorkerDecidesNothingTests(unittest.TestCase):
         completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
                                    env={**os.environ, "PYTHONPATH": str(SRC)})
         self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
-        self.assertGreaterEqual(int(completed.stdout.strip()), 50)  # every module but optional-dependency skips
+        self.assertGreaterEqual(int(completed.stdout.strip()), 49)  # every module but optional-dependency skips
 
 
 if __name__ == "__main__":

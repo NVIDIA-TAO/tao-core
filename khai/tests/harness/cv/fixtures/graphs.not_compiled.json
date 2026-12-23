@@ -1,0 +1,32 @@
+{
+  "compress": {
+    "category": "capability",
+    "code": "not_implemented",
+    "details": {
+      "remediation": "Use a workflow without fit until it lands"
+    },
+    "exception": "CapabilityError",
+    "message": "Step fit (compress_teacher) is not built yet: the fit ladder's rungs (quantize.ptq_fp16 / ptq_int8 / mixed_precision / qkd, measured on the target) need a fitter component",
+    "retryable": false
+  },
+  "deft": {
+    "category": "capability",
+    "code": "not_implemented",
+    "details": {
+      "remediation": "Use a workflow without augment until it lands"
+    },
+    "exception": "CapabilityError",
+    "message": "Step augment (i1_augment) is not built yet: the mining & augmentation path needs augment.guided_augment and its component",
+    "retryable": false
+  },
+  "quantize": {
+    "category": "capability",
+    "code": "not_implemented",
+    "details": {
+      "remediation": "Use a workflow without fit until it lands"
+    },
+    "exception": "CapabilityError",
+    "message": "Step fit (fit) is not built yet: the fit ladder's rungs (quantize.ptq_fp16 / ptq_int8 / mixed_precision / qkd, measured on the target) need a fitter component",
+    "retryable": false
+  }
+}

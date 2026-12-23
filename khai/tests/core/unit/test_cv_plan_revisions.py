@@ -157,6 +157,22 @@ def test_a_run_spec_names_its_plan_and_revision_optionally():
         RunSpec.check({**spec, "revision": 0})
 
 
+def test_a_run_spec_is_stamped_with_any_gears_name():
+    """The gear is a name, not one of a closed list: a gear tao-khai has no code for stamps its run."""
+    spec = {
+        "workflow": "toy_flow",
+        "workflow_version": 1,
+        "settings": {},
+        "binding": "segformer",
+        "checkpoint": {"uri": "file:///c", "sha256": "b" * 64, "schema": "model-checkpoint"},
+        "datasets": {},
+    }
+    for gear in ("data_gear", "toy_gear"):
+        assert RunSpec.parse({**spec, "gear": gear}).gear == gear
+    with pytest.raises(ValueError, match="gear"):
+        RunSpec.check({**spec, "gear": ""})
+
+
 def test_execution_project_id_is_one_container_per_revision_plus_the_sealed_one():
     assert execution_project_id(3, Stage.RUN) == "r3"
     assert execution_project_id(3, Stage.PLANNING) == "r3"

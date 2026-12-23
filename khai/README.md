@@ -5,5 +5,5 @@ This folder is the `khai` Python distribution (`pyproject.toml`) and the import 
 the GPU worker service.
 
 How to deploy, the architecture and the reference are in the repository's
-[README](../README.md); the design and component docs are in [docs](../docs/). Rules for changing the
+[README](../README.md); the design and component docs are in [docs](docs/). Rules for changing the
 code are in [AGENTS.md](AGENTS.md).

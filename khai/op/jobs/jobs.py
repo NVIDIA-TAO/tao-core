@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""One Job inside the operation container: its artifact store, its context, its model binding and its component.
+"""One Job inside the operation container: its artifact store, its context and its component.
 
 The runner sends a component's request with the Job (``PackJob.options``: ``component``, ``request``) and the decision
 values the component's work uses (``options.methods`` ..., ``scoring``: ``resolved``); every artifact it
@@ -15,19 +15,16 @@ import re
 import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from khai.core.cv.artifact_writer import ArtifactWriter
 from khai.core.cv.schema import CacheRef
-from khai.core.cv.validation import PENDING_PREFIX, READ_CHUNK_BYTES, canonical_json, json_schema
-from khai.core.cv.vocab import ArtifactSchema, ErrorCode, Operation
+from khai.core.cv.validation import PENDING_PREFIX, READ_CHUNK_BYTES, json_schema
+from khai.core.cv.vocab import ArtifactSchema, ErrorCode
 from khai.core.errors import ValidationError
 from khai.op import plugins
-from khai.op.jobs.binding import PackBinding
-from khai.op.jobs.operations import ModelOperation  # noqa: F401  (re-export edge)
-from khai.op.jobs.packs import PackModelSpec
-from khai.op.loader import discover, pack_config
+from khai.op.loader import discover
 from khai.op.resolved import NO_VALUES, Resolved
 
 OBJECTS_DIR = "objects"                        # <outputs>/objects/<sha256>: the objects a Job writes
@@ -42,7 +39,7 @@ def is_reference(value: Any) -> bool:
     return isinstance(value, dict) and set(value) == REFERENCE_FIELDS
 
 
-class JobArtifacts:
+class JobArtifacts(ArtifactWriter):
     """A Job's content-addressed objects: the staged inputs (``inputs/<sha256>``, read only) and the objects it writes
     (``outputs/objects/<sha256>``, never rewritten). An object is verified against its digest on its first read in the
     Job; later reads of it reuse that check. A reference's URI is only a hint.
@@ -52,15 +49,6 @@ class JobArtifacts:
         self.inputs, self.root = Path(inputs).resolve(), Path(outputs).resolve() / OBJECTS_DIR
         self.schemas = {}                      # sha256 -> schema of every object this Job wrote
         self.verified = {}                     # sha256 -> its file, once its bytes matched the digest
-
-    def put_file(self, path: str | Path, schema: str) -> dict[str, str]:
-        """Write the file at ``path`` as an object of ``schema``; its reference."""
-        with Path(path).open("rb") as stream:
-            return self.put_stream(stream, schema)
-
-    def put_json(self, value: Any, schema: str = ArtifactSchema.JSON) -> dict[str, str]:
-        """Write ``value`` as canonical JSON (an object of ``schema``); its reference."""
-        return self.put_stream(BytesIO(canonical_json(value).encode()), schema)
 
     def put_stream(self, stream: BinaryIO, schema: str) -> dict[str, str]:
         """Write ``stream``'s bytes under their digest (atomically; an existing object is kept); its reference."""
@@ -145,28 +133,16 @@ def pack_directory(job: Mapping[str, Any]) -> Path:
     return packs[model]
 
 
-def bind(job: Mapping[str, Any]) -> PackBinding:
-    """The Job's model binding: the pack, its configuration (manifest defaults beneath the host's) and the host
-    binding's identity (``options.binding_digest``); raises ValueError when the pack is another model's.
-    """
-    pack = pack_directory(job)
-    spec = PackModelSpec(pack)
-    if spec.id != job["model"]:
-        raise ValueError(f"Job model {job['model']} differs from pack {spec.id}")
-    return PackBinding(spec.id, pack, pack_config(spec.manifest, job["config"]),
-                       (job.get("options") or {}).get("binding_digest", ""), spec)
-
-
 def component(job: Mapping[str, Any]) -> Any:
     """The component a Job runs (``options.component``): the one the active stacks' providers offer for the Job —
-    a model operation (``mine`` with a bound pack: ``MineOp``), the task's analyzer, the neighbour selector, the
-    pool checker or a method component. ``ValidationError`` (``unknown_id``) when no provider offers it.
+    a model operation on its bound pack, the task's analyzer, the neighbour selector, the pool checker or a
+    method component. ``ValidationError`` (``unknown_id``) when no provider offers it.
     """
-    options, operation = job["options"], Operation(job["operation"])
+    options = job["options"]
     candidates = [candidate for provider in plugins.registries().components for candidate in provider(job)]
     found = next((c for c in candidates if c.descriptor.id == options["component"]), None)
     if found is None:
-        raise ValidationError(ErrorCode.UNKNOWN_ID.value, f"Operation {operation.value} has no component {options['component']}")
+        raise ValidationError(ErrorCode.UNKNOWN_ID.value, f"Operation {job['operation']} has no component {options['component']}")
     return found
 
 
@@ -178,5 +154,5 @@ def invoke(job: Mapping[str, Any], context: JobContext) -> dict[str, Any]:
     return found.invoke(request)
 
 
-__all__ = ["CONTAINERS", "JobArtifacts", "JobContext", "OBJECTS_DIR", "bind", "component", "invoke",
+__all__ = ["CONTAINERS", "JobArtifacts", "JobContext", "OBJECTS_DIR", "component", "invoke",
            "is_reference", "pack_directory"]

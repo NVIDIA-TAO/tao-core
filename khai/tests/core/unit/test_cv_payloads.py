@@ -8,7 +8,7 @@ from khai.core.cv import payloads
 from khai.core.cv.schema import SCHEMAS, PlanRevision, Request, RunResult, RunSpec
 from khai.core.cv.schema.packs import CONTRACT_VERSION, OutputFile, PackResult
 from khai.core.cv.schema.plan import ExperimentDefinition
-from khai.core.cv.vocab import ArtifactSchema, Branch, Operation, RunResultStatus
+from khai.core.cv.vocab import ArtifactSchema, Branch, RunResultStatus
 
 SCHEMA_TYPES = {
     payloads.REQUEST_TYPE: Request,
@@ -43,7 +43,9 @@ def test_the_plan_spec_payload_is_the_plan_revision():
 
 def test_a_succeeded_run_result_carries_the_checker_outcome():
     assert RunResult.parse(RESULT).outcome == Branch.STOP
-    assert RunResult.parse({**RESULT, "outcome": "model_gear"}).outcome == Branch.MODEL_GEAR
+    limited = {**RESULT, "outcome": "system_unmet", "verdict": {"branch": "system_unmet"}}
+    assert RunResult.parse(limited).outcome == Branch.SYSTEM_UNMET
+    assert RunResult.parse(limited).verdict == {"branch": "system_unmet"}
 
 
 @pytest.mark.parametrize(
@@ -69,14 +71,14 @@ def test_a_failed_run_result_has_no_outcome():
 def test_operation_results_name_predictions_exports_and_tracking():
     """infer / export / train results carry their files and tracking run; unknown fields stay rejected."""
     base = {"contract_version": CONTRACT_VERSION, "model": "m", "task_profile": "t", "status": "succeeded"}
-    PackResult.check({**base, "operation": Operation.INFER,
+    PackResult.check({**base, "operation": "infer",
                       "predictions": OutputFile.PREDICTIONS.value, "count": 2})
-    PackResult.check({**base, "operation": Operation.EXPORT, "exported": [OutputFile.ONNX.value],
+    PackResult.check({**base, "operation": "export", "exported": [OutputFile.ONNX.value],
                       "export_metadata": OutputFile.EXPORT_METADATA.value})
-    PackResult.check({**base, "operation": Operation.TRAIN, "checkpoint": OutputFile.CHECKPOINT.value,
+    PackResult.check({**base, "operation": "train", "checkpoint": OutputFile.CHECKPOINT.value,
                       "tracking": {"provider": "wandb", "mode": "offline",
                                    "run_id": "r", "directory": "tracking"}})
     with pytest.raises(ValueError):
-        PackResult.check({**base, "operation": Operation.EXPORT, "engine": "model.engine"})
+        PackResult.check({**base, "operation": "export", "engine": "model.engine"})
     assert {ArtifactSchema.TRAINING_STATE, ArtifactSchema.ONNX_MODEL, ArtifactSchema.ONNX_DATA,
             ArtifactSchema.TRACKING} <= set(ArtifactSchema)

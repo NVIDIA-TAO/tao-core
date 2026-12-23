@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The schema-checked ComponentRegistry the engine invokes steps through (contracts:
-``khai.core.cv.schema.KINDS``).
+"""The schema-checked ComponentRegistry the engine invokes steps through (contracts: the schemas a
+component is registered with — a declared component's own (``runner.declared``), else its kind's
+in ``khai.core.cv.schema.KINDS``).
 
 Graphs name components; nothing else runs. The components that do work run as Jobs
 (``runner.operations.OperationComponent``; the work is khai.op's ``core/runtime``); the runner's own
-components are pure decisions (routing, checkpoint choice, the NAS controller).
+components are pure decisions (the KPI & Config checker, the checkpoint choice). A gear's kind has
+no contract here: its component is registered with the schemas its ``components.yaml`` declares.
 """
 
-import json
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from threading import RLock
@@ -18,10 +19,9 @@ from jsonschema import Draft202012Validator
 
 from khai.core.cv.schema import KINDS, Component, ComponentDescriptor, kind_schemas
 from khai.core.cv.schema.components import ComponentSchemas
-from khai.core.cv.validation import canonical_json, digest
+from khai.core.cv.schema.decisions import resolve_markers
+from khai.core.cv.validation import check_json, digest
 from khai.core.cv.vocab import COMPONENT_VERSION
-from khai.core.errors import ValidationError
-from khai.core.validation import validate_json
 
 __all__ = ["Component", "ComponentDescriptor", "ComponentRegistry", "ComponentSchemas", "check_json"]
 
@@ -39,16 +39,6 @@ def _check_schema(schema: Mapping[str, Any]) -> None:
     if key not in _VALID_SCHEMAS:
         Draft202012Validator.check_schema(schema)
         _VALID_SCHEMAS.add(key)
-
-
-def check_json(value: Any, schema: Mapping[str, Any], name: str) -> None:
-    """``value`` (as the JSON it travels as) against ``schema``; a ``ValidationError`` naming ``name``
-    otherwise.
-    """
-    try:
-        validate_json(json.loads(canonical_json(value)), schema)
-    except ValidationError as error:
-        raise ValidationError(error.code, f"Invalid {name}: {error.message}", error.detail) from error
 
 
 class ComponentRegistry:
@@ -119,6 +109,11 @@ class ComponentRegistry:
 
         self.register(FunctionComponent(), schemas)
 
+    def registered(self, component_id: str, version: str = COMPONENT_VERSION) -> bool:
+        """Whether ``(component_id, version)`` is registered."""
+        with self._lock:
+            return (component_id, version) in self._entries
+
     def describe(self, component_id: str, version: str = COMPONENT_VERSION) -> dict[str, Any]:
         """One component version's descriptor and schemas."""
         try:
@@ -154,7 +149,13 @@ class ComponentRegistry:
         info = self.describe(component_id, version)
         request = deepcopy(request)
         digest(request)  # Enforce the JSON boundary, including finite numbers.
-        check_json(request, info["input_schema"], "component request")
+        # A decide request's input may carry {$context:} markers (RunContext members the Job's
+        # image resolves); check the input with them resolved (``schema.decisions``).
+        checked = request
+        run_context = getattr(context, "run_context", None) if context is not None else None
+        if run_context is not None:
+            checked = resolve_markers(request, context.artifacts.read_json(run_context))
+        check_json(checked, info["input_schema"], "component request")
         if (
             info["task_profiles"]
             and "task_profile" in request

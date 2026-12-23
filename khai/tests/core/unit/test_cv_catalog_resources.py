@@ -26,7 +26,7 @@ sys.meta_path.insert(0, RejectLoaders())
 with patch.object(Path, 'read_text', side_effect=AssertionError('Import must not read data')):
     import khai.core.cv.catalog
 root = files('khai.core.cv.catalog')
-assert root.joinpath('tasks', 'embedding', 'retrieval.yaml').is_file()
+assert not root.joinpath('tasks').is_dir()  # task profiles are the declaring gear's package data
 assert not root.joinpath('models').is_dir()
 assert sorted(p.name for p in root.iterdir() if p.name.endswith('.py')) == ['__init__.py', 'reader.py']
 assert 'khai.core.cv.catalog.reader' not in sys.modules

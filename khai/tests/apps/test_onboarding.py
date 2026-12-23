@@ -184,19 +184,54 @@ class OnboardingTests(unittest.TestCase):
     def environment(self):
         return {"PATH": str(self.bin), "HOME": str(self.home), "STUB_LOG": str(self.log), "STUB_CLI": str(self.cli)}
 
+    def pty_run(self, *answers):
+        """Run onboarding on a pseudo-terminal (``read -p`` displays prompts only when stdin is
+        one), feeding the answers and collecting the output until the child exits."""
+        import pty
+        import select
+
+        pid, master = pty.fork()
+        if pid == 0:  # child
+            os.chdir(self.root)
+            os.execvpe("bash", ["bash", "./onboarding.sh"], self.environment())
+        output, status = b"", None
+        try:
+            # The answers are far smaller than the pty's input buffer: one write feeds them all.
+            os.write(master, ("\n".join(answers) + "\n").encode())
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.25)[0]:
+                    try:
+                        output += os.read(master, 65536)
+                    except OSError:
+                        break  # the child closed the pty
+                finished, status = os.waitpid(pid, os.WNOHANG)
+                if finished:
+                    break
+            else:
+                os.kill(pid, signal.SIGKILL)
+            try:
+                _, status = os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        finally:
+            os.close(master)
+        returncode = os.waitstatus_to_exitcode(status) if status is not None else -1
+        return subprocess.CompletedProcess([], returncode, output.decode(errors="replace"), "")
+
     def onboard(self, *answers, terminal=False):
-        command = ["bash", str(self.root / "onboarding.sh")]
         if terminal:  # Bash displays read -p prompts only when stdin is a terminal.
-            command = [shutil.which("script"), "-qe", "-c", "bash ./onboarding.sh", "/dev/null"]
-        result = subprocess.run(
-            command, cwd=self.root,
-            input="\n".join(answers) + "\n",
-            capture_output=True,
-            check=False,
-            text=True,
-            env=self.environment(),
-            timeout=30,
-        )
+            result = self.pty_run(*answers)
+        else:
+            result = subprocess.run(
+                ["bash", str(self.root / "onboarding.sh")], cwd=self.root,
+                input="\n".join(answers) + "\n",
+                capture_output=True,
+                check=False,
+                text=True,
+                env=self.environment(),
+                timeout=30,
+            )
         if (self.root / ".env").exists() and (path := self.settings().get("KHAI_MODEL_CREDENTIALS_FILE")):
             if Path(path).parent.match("/dev/shm/khai-model-keys.*"):
                 self.addCleanup(shutil.rmtree, Path(path).parent, True)
@@ -628,7 +663,9 @@ class OnboardingTests(unittest.TestCase):
         self.assertNotIn("bindings", site)  # the models are the built-in configurations, not the site's
         self.assertEqual(site["stores"]["data"], {"backend": "local", "root": "data"})
         # The containers run as this account, as the gateway does.
-        self.assertEqual(site["data_gear"], {"execution": {"container_user": f"{GATEWAY_UID}:{os.getgid()}"}})
+        self.assertEqual(
+            site["gears"]["data"], {"execution": {"container_user": f"{GATEWAY_UID}:{os.getgid()}"}}
+        )
         self.assertIn("KHAI_HOST=<address of this machine> KHAI_HOST_PORT=2444", result.stdout)
 
         (self.work / "site.json").write_text('{"cv_defaults": {}}\n', encoding="utf-8")

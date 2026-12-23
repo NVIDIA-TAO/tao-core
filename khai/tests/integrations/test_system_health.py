@@ -8,6 +8,7 @@ import logging
 import sqlite3
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +23,9 @@ from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring, 
 from khai.integrations.telemetry.resources import ResourceSample
 
 HEALTHY = {"MemTotal": 100 * 1024 * 1024, "MemAvailable": 80 * 1024 * 1024, "Dirty": 0, "Writeback": 0}
+
+
+HAS_PROC_LOCKS = Path("/proc/locks").exists()  # POSIX lock listing is Linux-only
 
 
 def _hold_write_lock(path):
@@ -83,6 +87,8 @@ def test_posix_locks_names_the_process_holding_a_sqlite_write_lock(tmp_path):
         holder.rollback()
         holder.close()
 
+    if not HAS_PROC_LOCKS:
+        pytest.skip("/proc/locks exists on Linux only")
     # In WAL mode SQLite's write lock is byte 120 of the -shm file.
     assert any(
         line.startswith("accounting.sqlite-shm: ") and "WRITE" in line and "WAL write lock" in line
@@ -120,7 +126,8 @@ def test_a_locked_accounting_database_logs_the_sqlite_error_and_what_else_was_ru
     assert "SQLITE_BUSY" in failure
     assert "'BEGIN IMMEDIATE'" in failure
     assert "waiter: tick for" in failure
-    assert "WAL write lock" in failure
+    if HAS_PROC_LOCKS:
+        assert "WAL write lock" in failure
     assert "python threads:" in failure
 
 

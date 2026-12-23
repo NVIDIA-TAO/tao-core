@@ -11,7 +11,7 @@ Usage:
                                           DIR; a DIR/cancel file stops it at its next safe point (exit 10).
     khai-op check                         This image here: runtime, GPU, each built-in model (CheckResult array; exit 0 / 40).
     khai-op describe                      The image's Describe document (verbs, operations, exit codes).
-    khai-op train|evaluate|infer|inference|analyze|embed|mine|pseudo_label (--pack DIR | --model ID)
+    khai-op train|evaluate|infer|inference|embed|score (--pack DIR | --model ID)
             --checkpoint ... --data ... --images ... --output ...
     khai-op export (--pack DIR | --model ID) --checkpoint ... --output ... [--config config.json]
                                           The pack script commands the active stacks offer: run a pack's
@@ -35,7 +35,7 @@ from khai.core.cv.loading import optional_module
 from khai.core.cv.schema.packs import WORKER_ENTRYPOINT, WORKER_OPTIONS, WORKER_PACKAGE, WorkerVerb
 from khai.core.cv.vocab import Device, ErrorCode
 from khai.core.errors import ValidationError
-from khai.op import container, plugins
+from khai.op import container, plugins, scorer_bundle
 from khai.op.environment import module_versions, nvidia_gpus, probe
 from khai.op.loader import discover, layout_issues, load_entry, load_manifest, pack_config
 
@@ -126,7 +126,8 @@ def _commands() -> dict[str, Callable[[Sequence[str]], None]]:
 
 _HELP = {RUN: "Run one operation Job (container contract)", IDLE: "Wait as the Project container until SIGTERM",
          CHECK: "Check this image here (one CheckResult per prerequisite)", DESCRIBE: "The image's Describe document", WorkerVerb.SELFCHECK: "Check this worker environment for a pack",
-         WorkerVerb.PROBE: "Check this interpreter for a binding's requirements", WorkerVerb.LIST: "List built-in model packs"}
+         WorkerVerb.PROBE: "Check this interpreter for a binding's requirements", WorkerVerb.LIST: "List built-in model packs",
+         WorkerVerb.EXPORT_SCORER: "The scorer bundle this image's scoring package builds (khai.scorer-bundle.v1)"}
 _ARGUMENTS = {
     "job": {"required": True, "type": Path, "help": "The JobRequest (job.json); its directory is the Job's"},
     "inputs": {"required": True, "type": Path, "help": "The Job's staged inputs, by sha256"},
@@ -170,8 +171,12 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Exit:
 
 
 def _describe(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Exit:
-    """``khai-op describe``: print the image's Describe document."""
-    print(json.dumps(container.describe(), indent=2))
+    """``khai-op describe``: the image's Describe document, to ``--output`` or stdout."""
+    document = json.dumps(container.describe(), indent=2)
+    if args.output:
+        args.output.write_text(document + "\n")
+    else:
+        print(document)
     return Exit.SUCCEEDED
 
 
@@ -201,9 +206,16 @@ def _list(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Exit:
     return Exit.SUCCEEDED
 
 
+def _export_scorer(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Exit:
+    """``khai-op export_scorer``: this image's scorer bundle, to ``--output`` or stdout."""
+    scorer_bundle.export_scorer(args.output)
+    return Exit.SUCCEEDED
+
+
 COMMANDS: dict[str, Callable[[argparse.ArgumentParser, argparse.Namespace], Exit]] = {
     RUN: _run, IDLE: _idle, CHECK: _check, DESCRIBE: _describe, WorkerVerb.SELFCHECK.value: _selfcheck,
-    WorkerVerb.PROBE.value: _probe, WorkerVerb.LIST.value: _list}
+    WorkerVerb.PROBE.value: _probe, WorkerVerb.LIST.value: _list,
+    WorkerVerb.EXPORT_SCORER.value: _export_scorer}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

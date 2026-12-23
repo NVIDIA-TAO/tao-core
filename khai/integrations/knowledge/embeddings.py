@@ -12,6 +12,7 @@ import math
 import os
 import re
 import threading
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -131,6 +132,32 @@ def model_directory_sha256(directory: Path) -> str:
     return digest.hexdigest()
 
 
+async def _observed_embed(
+    telemetry: TelemetryRecorder | None,
+    space: EmbeddingSpace,
+    request: EmbeddingRequest,
+    embed: Callable[[EmbeddingRequest], Awaitable[EmbeddingResult]],
+) -> EmbeddingResult:
+    """Embed one batch with content-free latency, cardinality and space attribution."""
+    with observe(
+        telemetry,
+        "embedding.batch",
+        component="embedding_provider",
+        category="rag",
+        attributes={
+            "embedding_model": space.model,
+            "embedding_version": space.revision,
+            "embedding_dimension": space.dimensions,
+            "provider": space.provider,
+            "purpose": request.purpose.value,
+        },
+    ) as observation:
+        observation.measurements["input_count"] = len(request.texts)
+        result = await embed(request)
+        observation.measurements["vector_count"] = len(result.vectors)
+        return result
+
+
 class LocalCPUEmbeddingProvider:
     """One CPU SentenceTransformer, serialized across callers including cancelled callers.
 
@@ -172,7 +199,7 @@ class LocalCPUEmbeddingProvider:
         revision = model_directory_sha256(config.model_directory)
         failure = None
         try:
-            from sentence_transformers import SentenceTransformer
+            from sentence_transformers import SentenceTransformer  # optional: rag-local
 
             model = SentenceTransformer(
                 str(config.model_directory),
@@ -226,23 +253,7 @@ class LocalCPUEmbeddingProvider:
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
         """Embed one batch with content-free latency, cardinality and space attribution."""
-        with observe(
-            self._telemetry,
-            "embedding.batch",
-            component="embedding_provider",
-            category="rag",
-            attributes={
-                "embedding_model": self.space.model,
-                "embedding_version": self.space.revision,
-                "embedding_dimension": self.space.dimensions,
-                "provider": self.space.provider,
-                "purpose": request.purpose.value,
-            },
-        ) as observation:
-            observation.measurements["input_count"] = len(request.texts)
-            result = await self._embed_observed(request)
-            observation.measurements["vector_count"] = len(result.vectors)
-            return result
+        return await _observed_embed(self._telemetry, self.space, request, self._embed_observed)
 
     async def _embed_observed(self, request: EmbeddingRequest) -> EmbeddingResult:
         _require_space(request, self.space)
@@ -391,23 +402,7 @@ class EndpointEmbeddingProvider:
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
         """Embed one batch with content-free latency, cardinality and space attribution."""
-        with observe(
-            self._telemetry,
-            "embedding.batch",
-            component="embedding_provider",
-            category="rag",
-            attributes={
-                "embedding_model": self.space.model,
-                "embedding_version": self.space.revision,
-                "embedding_dimension": self.space.dimensions,
-                "provider": self.space.provider,
-                "purpose": request.purpose.value,
-            },
-        ) as observation:
-            observation.measurements["input_count"] = len(request.texts)
-            result = await self._embed_observed(request)
-            observation.measurements["vector_count"] = len(result.vectors)
-            return result
+        return await _observed_embed(self._telemetry, self.space, request, self._embed_observed)
 
     async def _embed_observed(self, request: EmbeddingRequest) -> EmbeddingResult:
         _require_space(request, self.space)
@@ -430,7 +425,7 @@ class EndpointEmbeddingProvider:
             payload["dimensions"] = self.config.dimensions
         failure = None
         try:
-            import httpx
+            import httpx  # optional: rag-endpoint
         except ImportError:
             failure = ProviderError("embedding_dependency_unavailable", "Install the rag-endpoint extra")
         if failure:

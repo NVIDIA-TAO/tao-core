@@ -11,31 +11,50 @@ only in the operation container (``khai-op``); the host never imports it.
 """
 
 import hashlib
+import logging as logger
 import math
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
 
-from khai.core.cv.validation import digest
-from khai.core.cv.vocab import BINDING_OPERATIONS, ErrorCode, analyzer_component
+from khai.core.cv.config.loader import merge as _merge_config
+from khai.core.cv.config.paths import upgrade_config
+from khai.core.cv.config.tuning import tunable_map
+from khai.core.cv.validation import digest, schema_at
+from khai.core.cv.vocab import ErrorCode, operation_component
 from khai.harness.cv.errors import fail
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks, manifest_tasks
+
+if TYPE_CHECKING:
+    from khai.harness.cv.offers import Offers
+
+# The model stack's evaluator operation (tao-pytorch's ``model.evaluate`` component, ``bound:
+# binding``): the ``evaluate.<model>`` component composed for every bound model.
+EVALUATE_OPERATION = "evaluate"
 
 __all__ = [
     "BindingRequest",
     "ModelBinding",
     "ModelRegistry",
+    "EVALUATE_OPERATION",
     "ModelSpec",
     "catalog_specs",
     "merge",
     "source_digest",
     "source_files",
 ]
+
+
+def merge(base: Mapping[str, Any], override: Mapping[str, Any],
+          schema: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Apply the shared model configuration merge (``schema``: the configuration's JSON Schema, so
+    composite fields stay whole)."""
+    return _merge_config(base, override, schema)
 
 
 def source_files(root: str | Path, defaults) -> dict[str, str]:
@@ -59,14 +78,6 @@ def source_files(root: str | Path, defaults) -> dict[str, str]:
     }
 
 
-def source_digest(pack: str, defaults) -> str:
-    """Identity of a pack location: a research pack directory's source/config files (not data or
-    caches); a built-in model id names the image's copy, whose identity is the image itself (pinned
-    with the plan).
-    """
-    return digest(source_files(pack, defaults)) if Path(pack).is_dir() else digest({"builtin": pack})
-
-
 def without_paths(config: Mapping[str, Any], paths: Iterable[str]) -> dict[str, Any]:
     """A copy of ``config`` without the settings at the dotted ``paths`` (a path it lacks is skipped)."""
     kept = deepcopy(dict(config))
@@ -80,18 +91,12 @@ def without_paths(config: Mapping[str, Any], paths: Iterable[str]) -> dict[str, 
     return kept
 
 
-def merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
-    """Deep-merge configuration dictionaries; ``override`` wins (nested objects merge, other values
-    replace).
+def source_digest(pack: str, defaults) -> str:
+    """Identity of a pack location: a research pack directory's source/config files (not data or
+    caches); a built-in model id names the image's copy, whose identity is the image itself (pinned
+    with the plan).
     """
-    result = deepcopy(dict(base))
-    for key, value in override.items():
-        result[key] = (
-            merge(result[key], value)
-            if isinstance(value, dict) and isinstance(result.get(key), dict)
-            else deepcopy(value)
-        )
-    return result
+    return digest(source_files(pack, defaults)) if Path(pack).is_dir() else digest({"builtin": pack})
 
 
 @dataclass(frozen=True)
@@ -102,7 +107,10 @@ class ModelSpec:
     reports first (with the task's protocol); ``metrics`` lists all of them; ``failure_kinds`` is the
     task's gap-analysis vocabulary; ``analyzer`` is the component id of the model's task analyzer;
     ``supports_epochs``: ``train`` honors a per-experiment epoch count.
-    ``sources``: where the model's files are downloaded from (kept out of ``manifest``).
+    ``configuration``: the model's ``{"schema", "defaults", "tunable"}`` — the describe document's
+    ``capabilities.configurations`` entry when the site has one, else resolved from the manifest's
+    ``config_schema``/``defaults``; ``sources``: where the model's files are downloaded from (kept
+    out of ``manifest``).
     """
 
     id: str
@@ -116,12 +124,21 @@ class ModelSpec:
     analyzer: str
     supports_epochs: bool
     manifest: dict = field(compare=False, repr=False)
+    configuration: dict = field(default_factory=dict, compare=False, repr=False)
     sources: dict = field(default_factory=dict, compare=False, repr=False)
 
     @classmethod
-    def from_manifest(cls, manifest: Mapping[str, Any], tasks: TaskRegistry) -> "ModelSpec":
+    def from_manifest(
+        cls,
+        manifest: Mapping[str, Any],
+        tasks: TaskRegistry,
+        configuration: Mapping[str, Any] | None = None,
+    ) -> "ModelSpec":
         """The spec of a validated pack manifest (``khai.core.cv.schema.PackManifest``) over
-        ``tasks``; ``ValueError`` when the pack's data format is not its primary task's.
+        ``tasks``; ``configuration`` is the describe document's ``capabilities.configurations``
+        entry for the model (``Offers.configuration``), resolved from the manifest's
+        ``config_schema``/``defaults`` when omitted; ``ValueError`` when the pack's data format is
+        not its primary task's.
         """
         profile = tasks.describe(manifest_tasks(manifest)[0])
         if manifest["data_format"] != profile["annotation"]["data_format"]:
@@ -129,45 +146,93 @@ class ModelSpec:
                 f"Pack data format {manifest['data_format']} differs from task format "
                 f"{profile['annotation']['data_format']}"
             )
+        configuration = _configuration(manifest, configuration)
+        epochs_path = manifest.get("epochs_path")
+        if epochs_path and schema_at(configuration.get("schema") or {}, epochs_path) is None:
+            raise ValueError(
+                f"Pack {manifest['id']} names epochs_path {epochs_path}, not a field of its "
+                "config schema"
+            )
         primary = profile["metrics"][0]
         return cls(
             manifest["id"],
             manifest["title"],
             profile["id"],
             manifest["data_format"],
-            tuple(op for op in BINDING_OPERATIONS if op in manifest["operations"]),
+            tuple(manifest["operations"]),
             {
                 "id": primary["id"],
                 "direction": primary["direction"],
                 "unit": primary["unit"],
                 "bounds": list(primary["bounds"]),
                 "protocol": profile["protocol"],
+                "task_contract": tasks.contract_digest(profile["id"]),
+                **({"scorer": tasks.scorer_digest(profile["id"])}
+                   if tasks.scorer_digest(profile["id"]) else {}),
             },
             tuple(m["id"] for m in profile["metrics"]),
             tuple(profile["gap_analyzer"]["failure_kinds"]),
-            analyzer_component(manifest["id"], profile["id"].split(".")[1]),
+            operation_component(
+                tasks.analyzer_operation(), f"{manifest['id']}.{profile['id'].split('.')[1]}"
+            ),
             bool(manifest.get("supports_epochs")),
             deepcopy({key: value for key, value in manifest.items() if key != "sources"}),
+            configuration,
             deepcopy(dict(manifest.get("sources") or {})),
         )
 
     def configure(self, config: Mapping[str, Any]) -> dict[str, Any]:
-        """The manifest's defaults beneath ``config``, validated against the manifest's
-        ``config_schema``; ``ValueError`` when invalid.
+        """The configuration's ``defaults`` beneath ``config``, validated against its ``schema``
+        (the describe document's entry, or the manifest's own for a spec built without one);
+        ``ValueError`` when invalid. Keys the configuration's ``legacy`` declares are dropped
+        (logged once) before merging — a stored config written while they were fields still loads.
         """
-        merged = merge(self.manifest.get("defaults") or {}, config)
-        schema = self.manifest.get("config_schema")
+        configuration = self.configuration or {}
+        config, dropped = upgrade_config(config, configuration.get("legacy"))
+        if dropped:
+            logger.getLogger(__name__).info(
+                "Dropped legacy %s config keys: %s", self.id, ", ".join(dropped)
+            )
+        schema = configuration.get("schema") or self.manifest.get("config_schema")
+        merged = merge(configuration.get("defaults") or {}, config, schema)
         error = next(Draft202012Validator(schema).iter_errors(merged), None) if schema else None
         if error:
             raise ValueError(f"Invalid {self.id} configuration: {error.message}")
         return merged
 
 
-def catalog_specs(tasks: TaskRegistry | None = None) -> tuple[ModelSpec, ...]:
-    """One spec per built-in model of the khai.core catalog."""
-    tasks = tasks if tasks is not None else default_tasks()
+def _configuration(
+    manifest: Mapping[str, Any], configuration: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """The ``{"schema", "defaults", "tunable", "legacy"}`` a spec carries: the describe document's
+    ``capabilities.configurations`` entry when given, else the manifest's own ``config_schema``,
+    ``defaults`` and ``legacy`` with the ``Tunable`` marks resolved by ``tunable_map`` (the
+    packaged catalog and research packs, for callers with no describe store)."""
+    if configuration is not None:
+        return deepcopy(dict(configuration))
+    schema = manifest.get("config_schema")
+    return {
+        "schema": schema,
+        "defaults": manifest.get("defaults") or {},
+        "tunable": tunable_map(schema) if schema else {},
+        "legacy": list(manifest.get("legacy") or []),
+    }
+
+
+def catalog_specs(
+    tasks: TaskRegistry | None = None, offers: "Offers | None" = None
+) -> tuple[ModelSpec, ...]:
+    """One spec per model of the catalog: the site's joined describe documents (``offers``) when given,
+    else the packaged khai.core catalog; each spec's ``configuration`` is the document's
+    ``capabilities.configurations`` entry (``Offers.configurations``), resolved from the manifest
+    when the document declares none.
+    """
+    if tasks is None:
+        tasks = TaskRegistry(offers=offers) if offers is not None else default_tasks()
+    configurations = offers.configurations() if offers is not None else {}
     return tuple(
-        ModelSpec.from_manifest(manifest, tasks) for _, manifest in sorted(model_manifests().items())
+        ModelSpec.from_manifest(manifest, tasks, configurations.get(manifest["id"]))
+        for _, manifest in sorted(model_manifests(offers).items())
     )
 
 
@@ -202,6 +267,7 @@ class ModelBinding:
     source_digest: str
     spec: ModelSpec = field(compare=False, repr=False)
     _defaults: Any = field(compare=False, repr=False, default=None)
+    tasks: Any = field(compare=False, repr=False, default=None)  # the registry its spec was checked against
 
     @property
     def profile(self) -> str:
@@ -322,4 +388,5 @@ class ModelRegistry:
             source_digest(pack, self._defaults),
             spec,
             self._defaults,
+            self.tasks,
         )

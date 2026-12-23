@@ -1,0 +1,163 @@
+toy.count:
+  operation: profile
+  uses:
+    methods: []
+    values:
+    - pool
+  summary: Count the rows of a dataset role.
+  request:
+    type: object
+    additionalProperties: false
+    required:
+    - schema_version
+    - pool
+    - minimum
+    properties:
+      schema_version:
+        type: integer
+        const: 1
+      pool:
+        type: object
+        required:
+        - uri
+        - sha256
+        - schema
+      minimum:
+        type: integer
+        minimum: 0
+  result:
+    type: object
+    additionalProperties: false
+    required:
+    - schema_version
+    - count
+    - identity_policy
+    properties:
+      schema_version:
+        type: integer
+        const: 1
+      count:
+        type: integer
+        minimum: 0
+      identity_policy:
+        type: string
+        minLength: 1
+toy.result:
+  operation: null
+  uses:
+    methods: []
+    values: []
+  summary: Give the toy stage result of an ended run.
+  request:
+    type: object
+    required:
+    - schema_version
+    - run
+    - results
+  result:
+    type: object
+    oneOf:
+    - type: object
+      additionalProperties: false
+      required:
+      - schema_version
+      - result
+      properties:
+        schema_version:
+          const: 1
+        result:
+          type: object
+          additionalProperties: false
+          properties:
+            metrics:
+              type: object
+            checkpoint: {}
+            model_id:
+              type: string
+            report:
+              type: string
+            details:
+              type: object
+    - type: object
+      additionalProperties: false
+      required:
+      - schema_version
+      - no_result
+      properties:
+        schema_version:
+          const: 1
+        no_result:
+          type: string
+          minLength: 1
+inspect.pool.remaining:
+  operation: profile
+  kind: checker
+  uses:
+    methods: []
+    values:
+    - pool
+  summary: Count unused annotated sample identities before proxy diagnosis.
+  request:
+    additionalProperties: false
+    description: 'The ``checker`` request: the mining pool and the sample ids already
+      trained on.'
+    properties:
+      exclude:
+        items:
+          items:
+            minLength: 1
+            type: string
+          type: array
+        type: array
+      pool:
+        additionalProperties: false
+        description: 'An immutable, content-addressed object: ``sha256`` is its identity,
+          ``uri`` a location hint and
+
+          ``schema`` its content type (``vocab.ArtifactSchema``). Compare references
+          by ``sha256``. Step requests
+
+          and results carry them; the host''s object cache and a Job''s staged inputs
+          hold the objects.'
+        properties:
+          schema:
+            minLength: 1
+            type: string
+          sha256:
+            pattern: ^[a-f0-9]{64}$
+            type: string
+          uri:
+            minLength: 1
+            type: string
+        required:
+        - uri
+        - sha256
+        - schema
+        type: object
+      schema_version:
+        const: 1
+        type: integer
+    required:
+    - schema_version
+    - pool
+    - exclude
+    type: object
+  result:
+    additionalProperties: false
+    description: 'The ``checker`` result: how many pool samples are unused, and what
+      identifies a sample.'
+    properties:
+      count:
+        minimum: 0
+        type: integer
+      identity_policy:
+        minLength: 1
+        type: string
+      schema_version:
+        const: 1
+        type: integer
+    required:
+    - schema_version
+    - count
+    - identity_policy
+    type: object

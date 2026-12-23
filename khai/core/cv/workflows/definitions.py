@@ -1,18 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Load the predefined workflow configs (``workflows/<gear>/<id>.yaml``) and name them for requests.
-The settings and catalog rules they pass live in ``workflows.validate``; its public names are
-re-exported here for callers that already import them from this module.
+"""Load the predefined workflow configs of the installed declarations (``declarations().workflows()``)
+and name them for requests. The settings and catalog rules they pass live in ``workflows.validate``;
+its public names are re-exported here for callers that already import them from this module.
+
+A workflow may use step types of other repos (one gear's steps beside the model's base steps,
+or one gear's steps declared by two images). It is predefined only when every step type it uses
+is declared; ``incomplete_workflows`` names the others and what they lack.
 """
 
+from collections.abc import Mapping
 from copy import deepcopy
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
-import yaml
-
-from khai.core.cv.vocab import Gear
+from khai.core.cv.vocab import Part
+from khai.core.cv.workflows.declarations import declarations
+from khai.core.cv.workflows.steps import steps
 from khai.core.cv.workflows.validate import (
     check_workflow,
     is_setting,  # noqa: F401 - re-exported for callers of this module
@@ -20,41 +24,49 @@ from khai.core.cv.workflows.validate import (
     settings_properties,  # noqa: F401 - re-exported for callers of this module
     settings_schema,  # noqa: F401 - re-exported for callers of this module
     typed_settings,  # noqa: F401 - re-exported for callers of this module
-    workflow_gear,
 )
 
-WORKFLOWS_DIR = Path(__file__).resolve().parent
+UNDECLARED_STEP = "a step type no image declares"  # what a workflow lacks for such a step
+
+
+def undeclared_steps(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """The step types a workflow config uses that the installed step catalog does not declare,
+    sorted.
+    """
+    used = {
+        entry["step"]
+        for part in Part
+        for entry in config.get(part.value) or []
+        if isinstance(entry, Mapping) and isinstance(entry.get("step"), str)
+    }
+    return tuple(sorted(used - set(steps())))
+
+
+def incomplete_workflows() -> dict[str, tuple[str, ...]]:
+    """The declared workflows that use a step type no installed declaration declares: id -> those
+    step types. Such a workflow is not predefined — it cannot be checked or compiled until the
+    repo that declares its missing step types is described too.
+    """
+    lacking = {}
+    for workflow_id, config in declarations().workflows().items():
+        missing = undeclared_steps(config)
+        if missing:
+            lacking[workflow_id] = missing
+    return lacking
 
 
 @lru_cache(maxsize=1)
 def _predefined() -> dict[str, dict[str, Any]]:
-    """The predefined workflow configs by id, each validated (``Workflow.check``) and filed under its gear's
-    folder as ``workflows/<gear>/<id>.yaml`` (``common/`` for the workflows every gear may run); read once.
+    """The installed declarations' predefined workflow configs by id (``declarations().workflows()``)
+    whose step types are all declared, each checked against the step catalog (``check_workflow``);
+    read once per installed value.
     """
     workflows = {}
-    folders = sorted(
-        path
-        for path in WORKFLOWS_DIR.iterdir()
-        if path.is_dir() and path.name not in ("steps", "__pycache__")
-    )
-    for folder_path in folders:
-        folder = folder_path.name
-        if folder != "common" and folder not in Gear.values():
-            raise ValueError(f"Workflow folder {folder!r} is not common or a gear of vocab.Gear")
-        for path in sorted(folder_path.glob("*.yaml")):
-            config = yaml.safe_load(path.read_text())
-            check_workflow(config, f"workflow {path.name}")
-            if config["id"] != path.stem:
-                raise ValueError(
-                    f"Workflow {config['id']} must be in"
-                    f" khai.core/cv/workflows/{folder}/{config['id']}.yaml"
-                )
-            if config["id"] in workflows:
-                raise ValueError(f"Workflow {config['id']} is defined twice")
-            gear = workflow_gear(config)
-            if (folder == "common") != (gear is None) or (gear is not None and gear != folder):
-                raise ValueError(f"Workflow {config['id']} of gear {gear} does not belong in {folder}/")
-            workflows[config["id"]] = config
+    for workflow_id, config in declarations().workflows().items():
+        if undeclared_steps(config):
+            continue
+        check_workflow(config, f"workflow {workflow_id}")
+        workflows[workflow_id] = config
     return workflows
 
 

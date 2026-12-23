@@ -33,38 +33,40 @@ from khai.harness.cv.runner.staging import (
     check_experiment,
     objective,
     stage_datasets,
-    stage_methods,
 )
 
 TASK = "segmentation.referring.v1"
-PROVIDER = ErrorCategory.PROVIDER
+SPACE = "fixture-v1"
 
 
 class FakeDatasets:
     """Stages any location as a snapshot reference (and records it); refuses locations named
-    ``broken``; a location named ``missing`` is not reachable. The disjointness check fails when
-    ``overlap`` is set."""
+    ``broken``; a location named ``missing`` is not reachable. Records the embedding checks; the
+    disjointness check fails when ``overlap`` is set."""
 
     def __init__(self):
-        self.staged, self.overlap = [], False
+        self.staged, self.staged_tasks = [], []
+        self.embedding_checks, self.disjoint_tasks, self.overlap = [], [], False
 
     def probe(self, location):
         return {"reachable": "missing" not in location, "listing": f"listing of {location}"}
 
-    def snapshot(self, location, kind):
+    def snapshot(self, location, kind, task_profiles=()):
         if "broken" in location:
             raise ValueError("Dataset requires annotations.jsonl")
         if "crashed" in location:
             raise failure(
-                "Job j1 failed: khai-op exited 1; its last output: ImportError: no module", PROVIDER
+                "Job j1 failed: khai-op exited 1; its last output: ImportError: no module", ErrorCategory.PROVIDER
             )
         self.staged.append((location, dict(kind)))
+        self.staged_tasks.append(tuple(task_profiles))
         return {
             "dataset": {"uri": f"file://{location}", "sha256": "a" * 64, "schema": "dataset"},
             "profile": {},
         }
 
-    def check_disjoint(self, datasets, data_format=None):
+    def check_disjoint(self, datasets, data_format=None, task_profiles=()):
+        self.disjoint_tasks.append(tuple(task_profiles))
         if self.overlap:
             fail(
                 ErrorCode.ROLE_OVERLAP,
@@ -82,6 +84,10 @@ class FakeDatasets:
                 },
             )
         return {role: {"format": data_format} for role in datasets}
+
+    def check_embeddings(self, datasets, space, task_profiles=()):
+        self.embedding_checks.append((len(datasets), space, tuple(task_profiles)))
+        return {}
 
 
 class StagingCase(unittest.TestCase):
@@ -139,6 +145,18 @@ class StagingTests(StagingCase):
             all(kind["listing"] == f"listing of {where}" for where, kind in self.datasets.staged)
         )
 
+    def test_the_bound_tasks_profile_rides_every_staging_and_check_job(self):
+        """A snapshot's format is resolved in the worker's task table: a task the data image does
+        not publish must be named ``options.task_profiles`` so its contract is staged with the Job.
+        """
+        datasets, issues, _ = stage_datasets(
+            self.staging, self.request["data"], "mgd.referring", TASK
+        )
+        self.assertEqual(issues, [])
+        self.assertEqual(self.datasets.staged_tasks, [(TASK,)] * len(datasets))
+        check_datasets(self.staging, datasets, TASK)
+        self.assertEqual(self.datasets.disjoint_tasks, [(TASK,)])
+
     def test_a_mining_pool_split_into_sources_uses_the_real_one(self):
         pool = self.partial["data"]["mining_pool"]
         datasets, issues, _ = self.stage({"mining_pool": {"real": pool}})
@@ -148,7 +166,9 @@ class StagingTests(StagingCase):
     def test_a_location_that_cannot_be_staged_names_its_role(self):
         for location in ("/data/broken", "/data/missing"):
             _, issues, _ = self.stage({"benchmark": location})
-            self.assertEqual(self.codes(issues), [(ErrorCode.DATASET, ["data", "benchmark"])])
+            self.assertEqual(
+                self.codes(issues), [(ErrorCode.SITE_INPUT_INVALID, ["data", "benchmark"])]
+            )
 
     def test_only_a_data_problem_asks_for_the_tasks_layout(self):
         _, broken, _ = self.stage({"benchmark": "/data/broken"})
@@ -167,31 +187,38 @@ class StagingTests(StagingCase):
         datasets, issues, skipped = self.stage(
             {"proxy": "/data/proxy", "benchmark": {"uri": "/data/missing", "if_present": True}}
         )
-        self.assertEqual((sorted(datasets), issues, skipped),
-                         (["proxy"], [], {"benchmark": "/data/missing"}))
+        self.assertEqual(
+            (sorted(datasets), issues, skipped),
+            (["proxy"], [], {"benchmark": "/data/missing"}),
+        )
         self.assertEqual([where for where, _ in self.datasets.staged], ["/data/proxy"])
 
     def test_an_if_present_role_that_is_there_is_staged_like_any_role(self):
         datasets, issues, skipped = self.stage(
             {"proxy": "/data/proxy", "benchmark": {"uri": "/data/benchmark", "if_present": True}}
         )
-        self.assertEqual((sorted(datasets), issues, skipped),
-                         (["benchmark", "proxy"], [], {}))
+        self.assertEqual(
+            (sorted(datasets), issues, skipped), (["benchmark", "proxy"], [], {})
+        )
 
     def test_an_if_present_role_that_cannot_be_staged_is_still_an_issue(self):
         _, issues, skipped = self.stage(
             {"benchmark": {"uri": "/data/broken", "if_present": True}}
         )
         self.assertEqual(skipped, {})
-        self.assertEqual(self.codes(issues), [(ErrorCode.DATASET, ["data", "benchmark"])])
+        self.assertEqual(
+            self.codes(issues), [(ErrorCode.SITE_INPUT_INVALID, ["data", "benchmark"])]
+        )
 
 
 class CheckTests(StagingCase):
-    """``check_experiment`` on the fixture's staged roles."""
+    """``check_experiment`` on the fixture's staged roles, each snapshot carrying ``spaces``."""
 
-    def check(self, datasets=None, settings=None):
+    def check(self, spaces=(SPACE,), datasets=None, settings=None):
         datasets = self.inputs["datasets"] if datasets is None else datasets
-        snapshots = {role: {"format": self.binding.format} for role in datasets}
+        snapshots = {
+            role: {"format": self.binding.format, "embedding_spaces": list(spaces)} for role in datasets
+        }
         experiment = {
             "binding": BINDING,
             "checkpoint": self.inputs["checkpoint"],
@@ -201,22 +228,40 @@ class CheckTests(StagingCase):
         found = objective(self.context, self.request, [self.context.host(BINDING)])
         return check_experiment(self.staging, experiment, CheckInputs(found, datasets, snapshots))
 
-    def stage(self, params=None, name="knn_embedding"):
-        """The request's methods (its mining ``name`` with ``params``) staged on the fixture's roles."""
-        datasets = self.inputs["datasets"]
-        snapshots = {role: {"format": self.binding.format} for role in datasets}
-        found = objective(self.context, self.request, [self.context.host(BINDING)])
-        given = self.request["methods"]["mining"]["params"] if params is None else params
-        mining = {"name": name, "params": dict(given)}
-        inputs = CheckInputs(found, datasets, snapshots)
-        return stage_methods(self.staging, self.context.host(BINDING), {"mining": mining}, inputs)
+    def unpinned_settings(self):
+        return {k: v for k, v in self.request["deft_mining"].items() if k != "embedding_space"}
 
-    def test_a_feasible_experiment_leaves_its_mining_params_to_the_models_mine(self):
-        host, workflow, _ = self.check()
+    def test_a_feasible_experiment_keeps_its_pinned_space_and_checks_no_embeddings(self):
+        """The embeddings check is the mining step's own (its gear's layout asks for it when the
+        graph is built): staging sends none."""
+        host, workflow, settings = self.check()
         self.assertEqual((host.id, workflow.id), (BINDING, self.request["workflow"]))
-        for name in ("knn_embedding", "hybrid_mining"):
-            staged = self.stage(params={"max_samples": 500}, name=name)
-            self.assertEqual(staged["mining"], {"name": name, "params": {"max_samples": 500}})
+        self.assertEqual(settings["embedding_space"], SPACE)
+        self.assertEqual(self.datasets.embedding_checks, [])
+
+    def test_embedding_identity_is_not_a_generic_staging_policy(self):
+        _, _, settings = self.check(settings=self.unpinned_settings())
+        self.assertNotIn("embedding_space", settings)
+
+    def test_ambiguous_embedding_identity_is_left_for_the_owning_gear_to_refuse(self):
+        """Several spaces or none: nothing here can choose one. Whether the step that reads the
+        policy needs a space is its gear's rule (its layout refuses a policy it cannot use)."""
+        for spaces in ((SPACE, "other-v1"), ()):
+            with self.subTest(spaces=spaces):
+                _, _, settings = self.check(spaces=spaces, settings=self.unpinned_settings())
+                self.assertNotIn("embedding_space", settings)
+        self.assertEqual(self.datasets.embedding_checks, [])
+
+    def test_a_workflow_without_a_selection_policy_gets_its_settings_back(self):
+        """The ``evaluate`` workflow on the proxy role alone, whose snapshot carries no embedding."""
+        datasets = {"proxy": self.inputs["datasets"]["proxy"]}
+        snapshots = {"proxy": {"format": self.binding.format, "embedding_spaces": []}}
+        experiment = {"binding": BINDING, "checkpoint": self.inputs["checkpoint"], "workflow": "evaluate"}
+        found = objective(self.context, self.request, [self.context.host(BINDING)])
+        inputs = CheckInputs(found, datasets, snapshots)
+        _, workflow, settings = check_experiment(self.staging, experiment, inputs)
+        self.assertEqual((workflow.id, settings), ("evaluate", {}))
+        self.assertEqual(self.datasets.embedding_checks, [])
 
     def test_a_workflow_role_without_staged_data_fails(self):
         datasets = {k: v for k, v in self.inputs["datasets"].items() if k != "proxy"}
@@ -237,6 +282,10 @@ class CheckTests(StagingCase):
         self.assertEqual(raised.exception.code, ErrorCode.MISSING_DATASETS)
         self.assertIn("mining_pool", raised.exception.message)
         self.assertNotIn("benchmark", raised.exception.message)
+
+
+class ResourceAndDatasetChecks(StagingCase):
+    """Generic staging still enforces GPU constraints and held-out disjointness."""
 
     def test_a_teacher_that_trains_on_more_gpus_than_configured_is_refused(self):
         def host(train):

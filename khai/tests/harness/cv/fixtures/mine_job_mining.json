@@ -1,0 +1,1 @@
+{"name": "knn_embedding", "params": {"chunk_size": 512, "max_samples": null, "similarity_threshold": -1.0, "top_k": 25}}

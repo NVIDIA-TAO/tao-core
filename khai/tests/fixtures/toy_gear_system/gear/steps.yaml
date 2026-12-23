@@ -1,0 +1,15 @@
+# toy_measure calls the gear's own component (components.yaml) on the checkpoint its stage
+# starts from.
+toy_measure:
+  kind: measurement
+  operation: null
+  summary: "A toy step: one Job of the toy system gear's own declared component."
+  options:
+    pool: {type: role, default: proxy}
+  roles: [pool]
+  build:
+    - component: toy.measure
+      request:
+        schema_version: 1
+        pool: {$dataset: {$option: pool}}
+        checkpoint: {$slot: checkpoint}

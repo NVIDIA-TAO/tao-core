@@ -71,7 +71,7 @@ def _judgment(status: dict) -> dict:
 def test_demo_reaches_a_candidate(tmp_path):
     agent = Agent(tmp_path)
     task = demo_task()
-    draft = agent.run("task-draft", task=task)
+    draft = agent.run("task-draft", task=task, provided=[])
     plan_id = agent.run("plan-create", task=task, digest=draft["digest"], idempotency_key="create")[
         "plan_id"
     ]
@@ -89,13 +89,17 @@ def test_demo_reaches_a_candidate(tmp_path):
     agent.run("propose", plan_id=plan_id, proposal=proposal, idempotency_key="propose")
 
     status = agent.wait_for_decision(plan_id)
-    decision = {"judgment": _judgment(status), "reason": "accuracy met, find student to meet latency"}
-    agent.run("model-gear", plan_id=plan_id, decision=decision, idempotency_key="model-gear")
+    decision = {
+        "judgment": _judgment(status),
+        "gear": "model_gear",
+        "reason": "accuracy met, find student to meet latency",
+    }
+    agent.run("next-stage", plan_id=plan_id, decision=decision, idempotency_key="next-stage")
 
     status = agent.wait_for_decision(plan_id)
     finish = {
         "kind": "candidate_found",
-        "candidate": {"attempt": 2, "stage": "model"},
+        "candidate": {"attempt": 2, "stage": "model_gear"},
         "judgment": _judgment(status),
         "reason": "student meets accuracy and latency",
     }

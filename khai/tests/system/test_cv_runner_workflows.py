@@ -23,10 +23,10 @@ from khai.core.cv.schema import run_digest
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.registries.workflows import WorkflowRegistry, load_workflow
-from khai.harness.cv.runner import default_models
-from khai.harness.cv.runner.gears import BoundRunner
+from khai.harness.cv.runner.compose import default_models
 from khai.harness.cv.runner.run_spec import run_graph, run_revision
 from khai.harness.cv.runner.staging import StagingContext, stage_datasets
+from khai.harness.cv.runner.steps import BoundRunner
 from khai.harness.cv.runner.workflows import WorkflowSources
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 
@@ -71,8 +71,9 @@ class RunnerLoopTests(unittest.TestCase):
             "revision": revision,
             "decisions": {"answerer": "policy"},
             "workflow": workflow,
-            "workflow_version": 1,
+            "workflow_version": 2 if workflow == MINING_DEFT["id"] else 1,
             "settings": settings or {},
+            "methods": self.inputs["methods"],
             "binding": "mgd-cpu",
             "checkpoint": self.inputs["checkpoint"],
             "kpi": {"objectives": [{"metric": "mean_expression_iou", "target": 0.99}]},
@@ -129,14 +130,13 @@ class RunnerLoopTests(unittest.TestCase):
             graph["steps"][4]["input"]["checkpoint"],  # trains from the best (else the start)
             {"$from": "i1_best", "path": ["checkpoint"], "else": self.inputs["checkpoint"]},
         )
-        self.assertEqual(retrain.model_operations({"rounds": 2}), 5)
         run = self.runner.resume(self.runner.create(graph))
         self.assertEqual(run["status"], "succeeded", run)
 
     def test_evaluate_and_deft_specs_plan_from_the_same_spec_shape(self):
         evaluate = run_graph(BoundRunner(self.runner, self.binding), self.spec("evaluate"))
         self.assertEqual([s["id"] for s in evaluate["steps"]], ["baseline"])
-        settings = {"iterations": 1}
+        settings = {"iterations": 1, "embedding_space": self.inputs["embedding_space"]}
         deft = run_graph(
             BoundRunner(self.runner, self.binding),
             self.spec(MINING_DEFT["id"], settings),
@@ -153,7 +153,8 @@ class RunnerLoopTests(unittest.TestCase):
         )
         registry = mining_workflows()
         registry.register(nobench)
-        spec = self.spec(nobench.id, {"iterations": 1})
+        settings = {"iterations": 1, "embedding_space": self.inputs["embedding_space"]}
+        spec = self.spec(nobench.id, settings)
         del spec["datasets"]["benchmark"]
         run = run_revision(
             BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
@@ -169,9 +170,9 @@ class RunnerLoopTests(unittest.TestCase):
         self.assertEqual(getattr(raised.exception, "code", None), "missing_datasets")
 
     def test_a_data_roots_optional_role_is_staged_when_present_and_skipped_when_not(self):
-        """An ``if_present`` role (what a ``data_root`` fills for optional roles) stages like any role
-        when its folder is there and is skipped without an issue when it is not; the DEFT runs to its
-        end either way."""
+        """An ``if_present`` role (what a ``data_root`` fills for optional roles) stages like any
+        role when its folder is there and is skipped without an issue when it is not; the DEFT
+        runs to its end either way."""
         data_root = self.root / "dataroot"
         write_mgd_roles(data_root)
         context = CvContext(
@@ -203,33 +204,40 @@ class RunnerLoopTests(unittest.TestCase):
 
         # The folder is there: the role is staged like any other, and held out of mining.
         datasets, issues, skipped = stage_datasets(staging, data, self.binding.format)
-        self.assertEqual((sorted(datasets), issues, skipped),
-                         (["benchmark", "mining_pool", "proxy"], [], {}))
-        spec = {**self.spec(workflow.id, {"iterations": 1}), "datasets": datasets}
+        self.assertEqual(
+            (sorted(datasets), issues, skipped),
+            (["benchmark", "mining_pool", "proxy"], [], {}),
+        )
+        settings = {"iterations": 1, "embedding_space": self.inputs["embedding_space"]}
+        spec = {**self.spec(workflow.id, settings), "datasets": datasets}
         graph = run_graph(
             BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
         )
-        heldout = next(s["input"]["heldout"] for s in graph["steps"] if s["id"] == "i1_select")
+        heldout = next(
+            s["input"]["heldout"] for s in graph["steps"] if s["id"] == "i1_select"
+        )
         self.assertTrue(heldout)
         run = run_revision(
             BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
         )
         self.assertNotEqual(run["status"], "failed", run)
 
-        # The folder is not there: the role is skipped without an issue, and the run still completes.
+        # The folder is not there: the role is skipped without an issue, and the run still
+        # completes.
         datasets, issues, skipped = stage_datasets(
             staging,
             {**data, "benchmark": {"uri": str(data_root / "missing"), "if_present": True}},
             self.binding.format,
         )
-        self.assertEqual((sorted(datasets), issues),
-                         (["mining_pool", "proxy"], []))
+        self.assertEqual((sorted(datasets), issues), (["mining_pool", "proxy"], []))
         self.assertEqual(skipped, {"benchmark": str(data_root / "missing")})
-        spec = {**self.spec(workflow.id, {"iterations": 1}, revision=2), "datasets": datasets}
+        spec = {**self.spec(workflow.id, settings, revision=2), "datasets": datasets}
         graph = run_graph(
             BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)
         )
-        heldout = next(s["input"]["heldout"] for s in graph["steps"] if s["id"] == "i1_select")
+        heldout = next(
+            s["input"]["heldout"] for s in graph["steps"] if s["id"] == "i1_select"
+        )
         self.assertFalse(heldout)
         run = run_revision(
             BoundRunner(self.runner, self.binding), spec, WorkflowSources(workflows=registry)

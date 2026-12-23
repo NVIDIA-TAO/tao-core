@@ -24,8 +24,8 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.telemetry import observe
+from khai.integrations.knowledge.canonical import canonical
 from khai.integrations.knowledge.index import vector_blob
-from khai.integrations.knowledge.store import canonical
 
 if TYPE_CHECKING:
     from khai.integrations.knowledge.store import SQLiteRAGStore

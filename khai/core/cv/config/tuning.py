@@ -5,7 +5,7 @@
 
 A domain names a scalar config field by its dot path; the field's own type and bounds stay the authority
 on validity, and the declared domain must lie inside them. ``tunable_fields`` reads a model's JSON Schema
-(``config.models.loader.model_schema`` or a manifest's ``config_schema``) and raises ``ValueError`` on an
+(``config.loader.model_schema`` or a manifest's ``config_schema``) and raises ``ValueError`` on an
 invalid domain.
 """
 
@@ -18,7 +18,6 @@ from pydantic import GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
-from khai.core.cv.config.models import loader
 from khai.core.cv.schema.common import HyperparameterSpace, ParamRange
 from khai.core.validation import validate_json
 
@@ -199,30 +198,121 @@ def _tunable_specs(config_schema: Mapping[str, Any]) -> tuple[Mapping[str, Any],
     return defs, specs
 
 
+def _property_schema(
+    config_schema: Mapping[str, Any], defs: Mapping[str, Any], path: str
+) -> dict[str, Any]:
+    """The property schema at dot ``path`` of ``config_schema`` (each level's ``$ref``/``anyOf``
+    resolved like ``_tunable_specs`` walks); ``ValueError`` when the path names no field.
+    """
+    node = config_schema
+    for segment in path.split("."):
+        properties = (_nullable_branch(node, defs)).get("properties") or {}
+        if segment not in properties:
+            raise ValueError(f"Tunable field {path} names no config field")
+        node = properties[segment]
+    return node
+
+
+def _configuration_specs(
+    configuration: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], dict[str, Any]]:
+    """The ``$defs`` and the property schemas of a describe document's configuration entry
+    (``{"schema", "defaults", "tunable"}`` — ``Offers.configuration``): each ``tunable`` dot path's
+    field schema of ``schema`` carrying the document's resolved range as its ``automl`` marker, so
+    the domain checks below read the ranges the document declares, not the schema's marks.
+    """
+    schema = configuration["schema"]
+    defs = schema.get("$defs", {})
+    specs: dict[str, Any] = {}
+    for path, entry in configuration["tunable"].items():
+        marker = {key: value for key, value in entry.items() if value is not None}
+        specs[path] = {**_property_schema(schema, defs, path), "automl": marker}
+    return defs, specs
+
+
+def _domains(defs: Mapping[str, Any], specs: Mapping[str, Any]) -> dict[str, Domain]:
+    """The validated ``Domain`` of every spec, by dot path."""
+    return {path: _domain(path, spec, defs) for path, spec in specs.items()}
+
+
 def tunable_fields(config_schema: Mapping[str, Any]) -> dict[str, Domain]:
     """The tunable fields of a model config schema, keyed by dot path, each a validated ``Domain``;
     ``ValueError`` on an invalid domain.
     """
     defs, specs = _tunable_specs(config_schema)
-    return {path: _domain(path, spec, defs) for path, spec in specs.items()}
+    return _domains(defs, specs)
 
 
-def _check_range(path: str, range_: ParamRange, branch: Mapping[str, Any]) -> ParamRange:
-    """``range_`` as a resolved ``ParamRange`` of the field at ``path`` (its ``type`` filled); ``ValueError``
-    unless the range is a valid domain inside the field's own bounds.
+def configuration_fields(configuration: Mapping[str, Any]) -> dict[str, Domain]:
+    """The tunable fields a describe document's configuration entry declares, keyed by dot path,
+    each a validated ``Domain``; ``ValueError`` on an invalid range or a path the schema lacks.
     """
+    defs, specs = _configuration_specs(configuration)
+    return _domains(defs, specs)
+
+
+def tunable_map(config_schema: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The ``tunable`` ranges of a model configuration as a describe document carries them:
+    ``{dot path: {low, high, scale, step, choices, default_search}}`` — ``tunable_fields`` resolved
+    and validated, minus the path and the JSON type (the schema's own fields give those).
+    """
+    result = {}
+    for path, domain in tunable_fields(config_schema).items():
+        entry = {
+            key: getattr(domain, key)
+            for key in ("low", "high", "scale", "step", "choices", "default_search")
+        }
+        if entry["choices"] is not None:
+            entry["choices"] = list(entry["choices"])
+        result[path] = entry
+    return result
+
+
+def _narrows(override: Domain, declared: Domain) -> bool:
+    """``override`` narrows the field's declared ``Domain``: a subset of its choices or low/high
+    inside its bounds on the same scale (equal counts — the default domain narrows itself).
+    """
+    if declared.choices is not None:
+        return override.choices is not None and set(override.choices) <= set(declared.choices)
+    if override.choices is not None or override.low is None or override.high is None:
+        return False
+    if declared.low is not None and override.low < declared.low:
+        return False
+    if declared.high is not None and override.high > declared.high:
+        return False
+    return override.scale == declared.scale
+
+
+def _check_range(
+    path: str, range_: ParamRange, branch: Mapping[str, Any], declared: Domain | None = None
+) -> ParamRange:
+    """``range_`` as a resolved ``ParamRange`` of the field at ``path`` (its ``type`` filled); ``ValueError``
+    unless the range is a valid domain inside the field's own bounds and — when ``declared`` is
+    given — inside the field's declared search domain.
+    """
+    # ``scale`` defaults to linear, so an unstated scale cannot be told from a stated one: a log
+    # declared domain keeps its scale (a stated ``log`` on a linear domain stays ``log`` and
+    # ``_narrows`` refuses it as a scale change).
+    scale = range_.scale
+    if declared is not None and declared.scale == "log" and scale != "log":
+        scale = "log"
     marker = {
         key: value
         for key, value in {
             "low": range_.low,
             "high": range_.high,
-            "scale": range_.scale,
+            "scale": scale,
             "step": range_.step,
             "choices": list(range_.choices) if range_.choices is not None else None,
         }.items()
         if value is not None
     }
     domain = _domain(path, {**branch, "automl": marker}, {})
+    if declared is not None and not _narrows(domain, declared):
+        raise ValueError(
+            f"{path} widens the field's declared domain "
+            "(a domain narrows: low/high inside, a choices subset, the same scale)"
+        )
     return ParamRange(
         low=domain.low,
         high=domain.high,
@@ -233,10 +323,10 @@ def _check_range(path: str, range_: ParamRange, branch: Mapping[str, Any]) -> Pa
     )
 
 
-def default_space(config_schema: Mapping[str, Any]) -> HyperparameterSpace:
-    """The model's default search space: one resolved param per tunable field in its default search."""
+def _default_space(domains: Mapping[str, Domain]) -> HyperparameterSpace:
+    """The default search space of resolved ``domains``: one param per field in its default search."""
     params = {}
-    for path, domain in tunable_fields(config_schema).items():
+    for path, domain in domains.items():
         if not domain.default_search:
             continue
         params[path] = ParamRange(
@@ -254,18 +344,29 @@ def default_space(config_schema: Mapping[str, Any]) -> HyperparameterSpace:
     return HyperparameterSpace(params=params)
 
 
-def check_space(space: HyperparameterSpace, config_schema: Mapping[str, Any]) -> HyperparameterSpace:
-    """``space`` resolved (every param's ``type`` filled); ``ValueError`` for a param that is not tunable or
-    a range outside the field's bounds.
-    """
-    defs, specs = _tunable_specs(config_schema)
+def configuration_space(configuration: Mapping[str, Any]) -> HyperparameterSpace:
+    """The default search space a describe document's configuration entry declares: one resolved
+    param per ``tunable`` field in its default search."""
+    return _default_space(configuration_fields(configuration))
+
+
+def _check_space(
+    space: HyperparameterSpace, defs: Mapping[str, Any], specs: Mapping[str, Any]
+) -> HyperparameterSpace:
+    """``space`` resolved (every param's ``type`` filled); ``ValueError`` for a param that is not
+    tunable or a range outside the field's bounds."""
     resolved = {}
     for path, range_ in space.params.items():
         if path not in specs:
             raise ValueError(f"{path} is not a tunable field")
         if range_ is None:
             continue
-        resolved[path] = _check_range(path, range_, _nullable_branch(specs[path], defs))
+        resolved[path] = _check_range(
+            path,
+            range_,
+            _nullable_branch(specs[path], defs),
+            _domain(path, specs[path], defs),
+        )
     return HyperparameterSpace(
         params=resolved,
         grid_points=space.grid_points,
@@ -273,15 +374,14 @@ def check_space(space: HyperparameterSpace, config_schema: Mapping[str, Any]) ->
     )
 
 
-def merge_space(
+def _merge_space(
     base: HyperparameterSpace,
     override: HyperparameterSpace,
-    config_schema: Mapping[str, Any],
+    defs: Mapping[str, Any],
+    specs: Mapping[str, Any],
 ) -> HyperparameterSpace:
-    """``base`` with ``override`` applied: a range adds or replaces a tunable path, ``null`` removes one;
-    the result must stay non-empty. ``ValueError`` for an untunable path or an invalid range.
-    """
-    _, specs = _tunable_specs(config_schema)
+    """``base`` with ``override`` applied over the tunable ``specs``: a range adds or replaces a
+    param, ``null`` removes one; the result must stay non-empty."""
     params = dict(base.params)
     for path, range_ in override.params.items():
         if range_ is None:
@@ -299,14 +399,24 @@ def merge_space(
             override.sample_attempts if override.sample_attempts is not None else base.sample_attempts
         ),
     )
-    return check_space(merged, config_schema)
+    return _check_space(merged, defs, specs)
 
 
-def check_overrides(values: Mapping[str, Any], config_schema: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Flat dot-path -> value overrides checked: every path is a tunable field and every value is valid for
-    the field; ``ValueError`` naming the first problem. Returns ``values`` unchanged.
-    """
-    defs, specs = _tunable_specs(config_schema)
+def merge_configuration_space(
+    base: HyperparameterSpace,
+    override: HyperparameterSpace,
+    configuration: Mapping[str, Any],
+) -> HyperparameterSpace:
+    """``base`` with ``override`` applied over a describe document's configuration entry."""
+    defs, specs = _configuration_specs(configuration)
+    return _merge_space(base, override, defs, specs)
+
+
+def _check_overrides(
+    values: Mapping[str, Any], defs: Mapping[str, Any], specs: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    """Flat dot-path -> value overrides checked against the tunable ``specs``: every path is tunable
+    and every value is valid for the field; ``ValueError`` naming the first problem."""
     for path, value in values.items():
         if path not in specs:
             raise ValueError(f"{path} is not a tunable field")
@@ -322,6 +432,22 @@ def check_overrides(values: Mapping[str, Any], config_schema: Mapping[str, Any])
     return values
 
 
+def check_overrides(values: Mapping[str, Any], config_schema: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Flat dot-path -> value overrides checked: every path is a tunable field and every value is valid for
+    the field; ``ValueError`` naming the first problem. Returns ``values`` unchanged.
+    """
+    defs, specs = _tunable_specs(config_schema)
+    return _check_overrides(values, defs, specs)
+
+
+def check_configuration_overrides(
+    values: Mapping[str, Any], configuration: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    """``check_overrides`` over a describe document's configuration entry."""
+    defs, specs = _configuration_specs(configuration)
+    return _check_overrides(values, defs, specs)
+
+
 def as_config(values: Mapping[str, Any]) -> dict[str, Any]:
     """Flat dot-path -> value overrides as a nested config dict."""
     config: dict[str, Any] = {}
@@ -332,29 +458,3 @@ def as_config(values: Mapping[str, Any]) -> dict[str, Any]:
             node = node.setdefault(part, {})
         node[leaf] = value
     return config
-
-
-def trial_config(
-    model_or_manifest: Any, base_config: Mapping[str, Any], values: Mapping[str, Any]
-) -> dict[str, Any]:
-    """One trial's full model config: the model's defaults merged with ``base_config`` and the proposed
-    ``values`` (flat dot path -> value), then validated. A built-in model id validates through its pydantic
-    ``ExperimentConfig`` (cross-field validators run); a manifest validates through its ``config_schema``.
-    ``ValueError`` on an untunable path or an invalid result.
-    """
-    if isinstance(model_or_manifest, str):
-        check_overrides(values, loader.model_schema(model_or_manifest))
-        return loader.load_model(
-            model_or_manifest, loader.merge(base_config, as_config(values))
-        )
-    manifest = dict(model_or_manifest)
-    schema = manifest["config_schema"]
-    check_overrides(values, schema)
-    merged = loader.merge(
-        loader.merge(manifest.get("defaults", {}), base_config), as_config(values)
-    )
-    try:
-        validate_json(merged, schema)
-    except ValueError:
-        raise ValueError("Invalid trial config") from None
-    return merged

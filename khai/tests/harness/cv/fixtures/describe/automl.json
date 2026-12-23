@@ -1,0 +1,1596 @@
+{
+  "capabilities": {
+    "catalog": {},
+    "configurations": {},
+    "exit_codes": {
+      "0": "succeeded: result.json and manifest.json are valid (a missed KPI is still 0)",
+      "10": "cancelled at a safe point (the cancel file or the deadline); result.json says why",
+      "2": "usage or contract error (bad arguments, a path outside the roots, unsupported request)",
+      "20": "failed (typed error in result.json)",
+      "3": "the operation is contracted but not built yet",
+      "30": "needs recovery (an uncertain step needs an explicit retry decision)",
+      "40": "not ready (see the check results)"
+    },
+    "gears": {
+      "hpo_gear": {
+        "components": {
+          "hpo.propose": {
+            "operation": null,
+            "request": {
+              "$defs": {
+                "space": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "grid_points": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "params": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "choices": {
+                                "items": {},
+                                "type": "array"
+                              },
+                              "high": {
+                                "type": "number"
+                              },
+                              "low": {
+                                "type": "number"
+                              },
+                              "scale": {
+                                "default": "linear",
+                                "enum": [
+                                  "linear",
+                                  "log"
+                                ],
+                                "type": "string"
+                              },
+                              "step": {
+                                "type": "number"
+                              },
+                              "type": {
+                                "enum": [
+                                  "number",
+                                  "integer",
+                                  "string",
+                                  "boolean"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "minProperties": 1,
+                      "propertyNames": {
+                        "minLength": 1
+                      },
+                      "type": "object"
+                    },
+                    "sample_attempts": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "params"
+                  ],
+                  "type": "object"
+                }
+              },
+              "additionalProperties": false,
+              "if": {
+                "properties": {
+                  "method": {
+                    "const": "bayesian"
+                  }
+                },
+                "required": [
+                  "method"
+                ]
+              },
+              "properties": {
+                "base_config": {
+                  "description": "The model config a trial's values apply over.",
+                  "type": "object"
+                },
+                "bayesian": {
+                  "additionalProperties": false,
+                  "description": "Method bayesian's settings - the scored trials before the model fits, the candidate set's size and the expected-improvement xi.",
+                  "properties": {
+                    "candidates": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "initial_trials": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "xi": {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "initial_trials",
+                    "candidates",
+                    "xi"
+                  ],
+                  "type": "object"
+                },
+                "configuration": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "defaults": {
+                          "description": "The model's default configuration.",
+                          "type": "object"
+                        },
+                        "schema": {
+                          "description": "JSON Schema of the model's configuration.",
+                          "type": "object"
+                        },
+                        "tunable": {
+                          "description": "Dot path -> the field's declared search range.",
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "schema",
+                        "defaults",
+                        "tunable"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The bound model's configuration entry as its image's describe document carries it; a proposal is checked against it as a full trial config. Without one a proposal is checked against the space's own types and bounds."
+                },
+                "default_first": {
+                  "type": "boolean"
+                },
+                "grid_points": {
+                  "minimum": 2,
+                  "type": "integer"
+                },
+                "history": {
+                  "description": "The finished trials, in order.",
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "One finished trial; a field is null when the trial did not produce it (a failed round).",
+                    "properties": {
+                      "evaluation": {
+                        "anyOf": [
+                          {
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "hyperparameters": {
+                        "anyOf": [
+                          {
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "hyperparameters",
+                      "evaluation"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "method": {
+                  "enum": [
+                    "random",
+                    "grid",
+                    "bayesian"
+                  ],
+                  "type": "string"
+                },
+                "model": {
+                  "description": "The bound model's id.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "objective": {
+                  "additionalProperties": false,
+                  "description": "What method bayesian optimizes - the run KPI's first objective.",
+                  "properties": {
+                    "direction": {
+                      "default": "maximize",
+                      "enum": [
+                        "maximize",
+                        "minimize"
+                      ],
+                      "type": "string"
+                    },
+                    "metric": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "metric"
+                  ],
+                  "type": "object"
+                },
+                "sample_attempts": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "seed": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "space": {
+                  "$ref": "#/$defs/space"
+                },
+                "trial": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "trials": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "schema_version",
+                "model",
+                "space",
+                "method",
+                "seed",
+                "trial",
+                "trials",
+                "default_first",
+                "base_config",
+                "grid_points",
+                "sample_attempts",
+                "history"
+              ],
+              "then": {
+                "required": [
+                  "objective",
+                  "bayesian"
+                ]
+              },
+              "type": "object"
+            },
+            "result": {
+              "additionalProperties": false,
+              "description": "One trial's hyperparameters ({} for the default trial), whether it is the default, and how many sampling attempts the proposal took. acquisition is the expected improvement of a model-based proposal - absent for the other methods and for a bayesian proposal that fell back to a random draw.",
+              "properties": {
+                "acquisition": {
+                  "type": "number"
+                },
+                "attempts": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "default": {
+                  "type": "boolean"
+                },
+                "hyperparameters": {
+                  "type": "object"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "trial": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "schema_version",
+                "trial",
+                "hyperparameters",
+                "default",
+                "attempts"
+              ],
+              "type": "object"
+            },
+            "summary": "Propose the next trial's hyperparameters from the search space, the method, the KPI objective and the trials so far."
+          },
+          "hpo.propose_trial.layout": {
+            "operation": null,
+            "request": {
+              "$defs": {
+                "defaults": {
+                  "additionalProperties": false,
+                  "description": "The gear's defaults (gear.yaml defaults) and, under methods, the method defaults the site resolved (not read by this gear).",
+                  "properties": {
+                    "bayesian": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "candidates": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "initial_trials": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "xi": {
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "initial_trials",
+                        "candidates",
+                        "xi"
+                      ],
+                      "type": "object"
+                    },
+                    "budget_splits": {
+                      "additionalProperties": false,
+                      "description": "The share of a stage's GPU budget per part; the shares sum to 1.",
+                      "properties": {
+                        "reserve": {
+                          "maximum": 1,
+                          "minimum": 0,
+                          "type": "number"
+                        },
+                        "search": {
+                          "maximum": 1,
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "search",
+                        "reserve"
+                      ],
+                      "type": "object"
+                    },
+                    "grid_points": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "methods": {
+                      "type": "object"
+                    },
+                    "sample_attempts": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "budget_splits",
+                    "grid_points",
+                    "sample_attempts",
+                    "bayesian"
+                  ],
+                  "type": "object"
+                },
+                "link": {
+                  "additionalProperties": false,
+                  "description": "A step-graph link - a value read from an earlier step's result.",
+                  "properties": {
+                    "$from": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "else": {},
+                    "path": {
+                      "items": {
+                        "type": [
+                          "string",
+                          "integer"
+                        ]
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "$from",
+                    "path"
+                  ],
+                  "type": "object"
+                },
+                "space": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "grid_points": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "params": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "choices": {
+                                "items": {},
+                                "type": "array"
+                              },
+                              "high": {
+                                "type": "number"
+                              },
+                              "low": {
+                                "type": "number"
+                              },
+                              "scale": {
+                                "default": "linear",
+                                "enum": [
+                                  "linear",
+                                  "log"
+                                ],
+                                "type": "string"
+                              },
+                              "step": {
+                                "type": "number"
+                              },
+                              "type": {
+                                "enum": [
+                                  "number",
+                                  "integer",
+                                  "string",
+                                  "boolean"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "minProperties": 1,
+                      "propertyNames": {
+                        "minLength": 1
+                      },
+                      "type": "object"
+                    },
+                    "sample_attempts": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "params"
+                  ],
+                  "type": "object"
+                },
+                "trial_history": {
+                  "description": "One record per finished round - links to what its proposal and its evaluation returned, null when the step has no result.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evaluation": {
+                        "$ref": "#/$defs/link"
+                      },
+                      "hyperparameters": {
+                        "$ref": "#/$defs/link"
+                      }
+                    },
+                    "required": [
+                      "hyperparameters",
+                      "evaluation"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "additionalProperties": false,
+              "properties": {
+                "options": {
+                  "additionalProperties": false,
+                  "description": "The step's options after defaults.",
+                  "properties": {
+                    "default_first": {
+                      "type": "boolean"
+                    },
+                    "method": {
+                      "enum": [
+                        "random",
+                        "grid",
+                        "bayesian"
+                      ],
+                      "type": "string"
+                    },
+                    "seed": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "space": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/space"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "method",
+                    "seed",
+                    "default_first"
+                  ],
+                  "type": "object"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "state": {
+                  "description": "The plan state the layout reads; whatever else the engine passes (the binding, slots, datasets, settings...) is allowed and not read.",
+                  "properties": {
+                    "configuration": {
+                      "anyOf": [
+                        {
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The bound model's configuration entry (schema, defaults, tunable)."
+                    },
+                    "defaults": {
+                      "$ref": "#/$defs/defaults"
+                    },
+                    "hpo_space": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/space"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "kpi": {
+                      "anyOf": [
+                        {
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The run's KPI."
+                    },
+                    "model": {
+                      "description": "The bound model's id.",
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "round": {
+                      "description": "The round being laid out, from 1.",
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "rounds": {
+                      "description": "The workflow's round count.",
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "sources": {
+                      "additionalProperties": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "description": "Slot -> the step that last gave it.",
+                      "type": "object"
+                    },
+                    "steps": {
+                      "description": "The workflow's steps with their resolved options.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "options": {
+                            "type": "object"
+                          },
+                          "step": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "step",
+                          "options"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "trial_history": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/trial_history"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The gear's state - null before the first round sets it."
+                    }
+                  },
+                  "required": [
+                    "model",
+                    "round",
+                    "rounds",
+                    "steps",
+                    "sources",
+                    "defaults"
+                  ],
+                  "type": "object"
+                },
+                "step_id": {
+                  "description": "The step's id in the graph.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "schema_version",
+                "step_id",
+                "options",
+                "state"
+              ],
+              "type": "object"
+            },
+            "result": {
+              "$defs": {
+                "link": {
+                  "additionalProperties": false,
+                  "description": "A step-graph link - a value read from an earlier step's result.",
+                  "properties": {
+                    "$from": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "else": {},
+                    "path": {
+                      "items": {
+                        "type": [
+                          "string",
+                          "integer"
+                        ]
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "$from",
+                    "path"
+                  ],
+                  "type": "object"
+                },
+                "space": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "grid_points": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "params": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "choices": {
+                                "items": {},
+                                "type": "array"
+                              },
+                              "high": {
+                                "type": "number"
+                              },
+                              "low": {
+                                "type": "number"
+                              },
+                              "scale": {
+                                "default": "linear",
+                                "enum": [
+                                  "linear",
+                                  "log"
+                                ],
+                                "type": "string"
+                              },
+                              "step": {
+                                "type": "number"
+                              },
+                              "type": {
+                                "enum": [
+                                  "number",
+                                  "integer",
+                                  "string",
+                                  "boolean"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "minProperties": 1,
+                      "propertyNames": {
+                        "minLength": 1
+                      },
+                      "type": "object"
+                    },
+                    "sample_attempts": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "params"
+                  ],
+                  "type": "object"
+                },
+                "trial_history": {
+                  "description": "One record per finished round - links to what its proposal and its evaluation returned, null when the step has no result.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "evaluation": {
+                        "$ref": "#/$defs/link"
+                      },
+                      "hyperparameters": {
+                        "$ref": "#/$defs/link"
+                      }
+                    },
+                    "required": [
+                      "hyperparameters",
+                      "evaluation"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "additionalProperties": false,
+              "properties": {
+                "build": {
+                  "description": "The step's build list (tao-core's build entry shape).",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "component": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "give": {
+                        "additionalProperties": {
+                          "type": "array"
+                        },
+                        "type": "object"
+                      },
+                      "request": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "component",
+                      "request"
+                    ],
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "state": {
+                  "additionalProperties": false,
+                  "description": "The gear's run state after this step, stored before build is resolved.",
+                  "properties": {
+                    "hpo_space": {
+                      "$ref": "#/$defs/space"
+                    },
+                    "trial_history": {
+                      "$ref": "#/$defs/trial_history"
+                    }
+                  },
+                  "required": [
+                    "hpo_space",
+                    "trial_history"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "schema_version",
+                "build",
+                "state"
+              ],
+              "type": "object"
+            },
+            "summary": "Lay out one round's propose_trial step - resolve and check the run's search space, record the round before, and return the build list with the gear's updated state."
+          }
+        },
+        "decisions": {
+          "next_trial": {
+            "component": "hpo.propose",
+            "input_schema": {
+              "$defs": {
+                "space": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "grid_points": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "params": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "choices": {
+                                "items": {},
+                                "type": "array"
+                              },
+                              "high": {
+                                "type": "number"
+                              },
+                              "low": {
+                                "type": "number"
+                              },
+                              "scale": {
+                                "default": "linear",
+                                "enum": [
+                                  "linear",
+                                  "log"
+                                ],
+                                "type": "string"
+                              },
+                              "step": {
+                                "type": "number"
+                              },
+                              "type": {
+                                "enum": [
+                                  "number",
+                                  "integer",
+                                  "string",
+                                  "boolean"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "minProperties": 1,
+                      "propertyNames": {
+                        "minLength": 1
+                      },
+                      "type": "object"
+                    },
+                    "sample_attempts": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "params"
+                  ],
+                  "type": "object"
+                }
+              },
+              "additionalProperties": false,
+              "if": {
+                "properties": {
+                  "method": {
+                    "const": "bayesian"
+                  }
+                },
+                "required": [
+                  "method"
+                ]
+              },
+              "properties": {
+                "base_config": {
+                  "description": "The model config a trial's values apply over.",
+                  "type": "object"
+                },
+                "bayesian": {
+                  "additionalProperties": false,
+                  "description": "Method bayesian's settings - the scored trials before the model fits, the candidate set's size and the expected-improvement xi.",
+                  "properties": {
+                    "candidates": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "initial_trials": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "xi": {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "initial_trials",
+                    "candidates",
+                    "xi"
+                  ],
+                  "type": "object"
+                },
+                "configuration": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "defaults": {
+                          "description": "The model's default configuration.",
+                          "type": "object"
+                        },
+                        "schema": {
+                          "description": "JSON Schema of the model's configuration.",
+                          "type": "object"
+                        },
+                        "tunable": {
+                          "description": "Dot path -> the field's declared search range.",
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "schema",
+                        "defaults",
+                        "tunable"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The bound model's configuration entry as its image's describe document carries it; a proposal is checked against it as a full trial config. Without one a proposal is checked against the space's own types and bounds."
+                },
+                "default_first": {
+                  "type": "boolean"
+                },
+                "grid_points": {
+                  "minimum": 2,
+                  "type": "integer"
+                },
+                "history": {
+                  "description": "The finished trials, in order.",
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "One finished trial; a field is null when the trial did not produce it (a failed round).",
+                    "properties": {
+                      "evaluation": {
+                        "anyOf": [
+                          {
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "hyperparameters": {
+                        "anyOf": [
+                          {
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "hyperparameters",
+                      "evaluation"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "method": {
+                  "enum": [
+                    "random",
+                    "grid",
+                    "bayesian"
+                  ],
+                  "type": "string"
+                },
+                "model": {
+                  "description": "The bound model's id.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "objective": {
+                  "additionalProperties": false,
+                  "description": "What method bayesian optimizes - the run KPI's first objective.",
+                  "properties": {
+                    "direction": {
+                      "default": "maximize",
+                      "enum": [
+                        "maximize",
+                        "minimize"
+                      ],
+                      "type": "string"
+                    },
+                    "metric": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "metric"
+                  ],
+                  "type": "object"
+                },
+                "sample_attempts": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "seed": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "space": {
+                  "$ref": "#/$defs/space"
+                },
+                "trial": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "trials": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "schema_version",
+                "model",
+                "space",
+                "method",
+                "seed",
+                "trial",
+                "trials",
+                "default_first",
+                "base_config",
+                "grid_points",
+                "sample_attempts",
+                "history"
+              ],
+              "then": {
+                "required": [
+                  "objective",
+                  "bayesian"
+                ]
+              },
+              "type": "object"
+            },
+            "output_schema": {
+              "additionalProperties": false,
+              "description": "One trial's hyperparameters ({} for the default trial), whether it is the default, and how many sampling attempts the proposal took. acquisition is the expected improvement of a model-based proposal - absent for the other methods and for a bayesian proposal that fell back to a random draw.",
+              "properties": {
+                "acquisition": {
+                  "type": "number"
+                },
+                "attempts": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "default": {
+                  "type": "boolean"
+                },
+                "hyperparameters": {
+                  "type": "object"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "type": "integer"
+                },
+                "trial": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "schema_version",
+                "trial",
+                "hyperparameters",
+                "default",
+                "attempts"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "gear": {
+          "addresses": [
+            "task"
+          ],
+          "decisions": {
+            "next_trial": {
+              "component": "hpo.propose",
+              "summary": "Propose the next trial's hyperparameters from the search space, the method, the KPI objective and the trials so far. A coded rule; it never asks."
+            }
+          },
+          "defaults": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "bayesian": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "candidates": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "initial_trials": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "xi": {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "initial_trials",
+                    "candidates",
+                    "xi"
+                  ],
+                  "type": "object"
+                },
+                "budget_splits": {
+                  "additionalProperties": false,
+                  "description": "The share of a stage's GPU budget per part; the shares sum to 1.",
+                  "properties": {
+                    "reserve": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "search": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "search",
+                    "reserve"
+                  ],
+                  "type": "object"
+                },
+                "grid_points": {
+                  "minimum": 2,
+                  "type": "integer"
+                },
+                "sample_attempts": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "budget_splits",
+                "grid_points",
+                "sample_attempts",
+                "bayesian"
+              ],
+              "type": "object"
+            },
+            "values": {
+              "bayesian": {
+                "candidates": 512,
+                "initial_trials": 2,
+                "xi": 0.01
+              },
+              "budget_splits": {
+                "reserve": 0.1,
+                "search": 0.9
+              },
+              "grid_points": 3,
+              "sample_attempts": 20
+            }
+          },
+          "guide": "Tunes a model's training settings: each trial fine-tunes the start checkpoint with one proposed configuration and is scored on the proxy set; the best checkpoint is kept. Choose it when a task objective is unmet and the model declares tunable fields. A stage costs one training per trial. Its result names the winning configuration under hyperparameters. A trial whose proposal or training fails counts against max_failed_trials; the stage stops for inspection past it.",
+          "name": "hpo_gear",
+          "result": {
+            "additionalProperties": false,
+            "properties": {
+              "hyperparameters": {
+                "description": "The winning trial's configuration (flat dot path -> value); absent when the best checkpoint is the start checkpoint or the default trial's.",
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "skill": "skills/khai-hpo-gear",
+          "state": [
+            "trial_history",
+            "hpo_space"
+          ],
+          "title": "HPO gear",
+          "workflow": "hpo"
+        },
+        "steps": {
+          "propose_trial": {
+            "gear": "hpo_gear",
+            "gives": [
+              "hyperparameters"
+            ],
+            "kind": "trial-proposer",
+            "layout": "hpo.propose_trial.layout",
+            "needs": [],
+            "operation": null,
+            "options": {
+              "default_first": {
+                "configurable": true,
+                "default": true,
+                "type": "boolean"
+              },
+              "method": {
+                "choices": [
+                  "random",
+                  "grid",
+                  "bayesian"
+                ],
+                "configurable": true,
+                "default": "random",
+                "type": "text"
+              },
+              "seed": {
+                "configurable": true,
+                "default": 0,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "space": {
+                "configurable": true,
+                "nullable": true,
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "grid_points": {
+                      "minimum": 2,
+                      "type": "integer"
+                    },
+                    "params": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "choices": {
+                                "items": {},
+                                "type": "array"
+                              },
+                              "high": {
+                                "type": "number"
+                              },
+                              "low": {
+                                "type": "number"
+                              },
+                              "scale": {
+                                "default": "linear",
+                                "enum": [
+                                  "linear",
+                                  "log"
+                                ],
+                                "type": "string"
+                              },
+                              "step": {
+                                "type": "number"
+                              },
+                              "type": {
+                                "enum": [
+                                  "number",
+                                  "integer",
+                                  "string",
+                                  "boolean"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "minProperties": 1,
+                      "propertyNames": {
+                        "minLength": 1
+                      },
+                      "type": "object"
+                    },
+                    "sample_attempts": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "params"
+                  ],
+                  "type": "object"
+                },
+                "type": "object"
+              }
+            },
+            "sections": [
+              "round"
+            ],
+            "summary": "Propose the next trial's hyperparameters from the search space, the method, the KPI objective and the trials so far."
+          }
+        },
+        "workflows": {
+          "hpo": {
+            "baseline": [
+              {
+                "id": "baseline",
+                "role": "proxy",
+                "step": "evaluate",
+                "stop_at_kpi": false
+              }
+            ],
+            "description": "Evaluate the start checkpoint on the proxy set; then per trial: propose a configuration from the search space, fine-tune the start checkpoint with it, evaluate on the proxy set and keep the better checkpoint.",
+            "id": "hpo",
+            "round": [
+              {
+                "default_first": {
+                  "$setting": "default_first"
+                },
+                "id": "trial",
+                "method": {
+                  "$setting": "method"
+                },
+                "seed": {
+                  "$setting": "seed"
+                },
+                "space": {
+                  "$setting": "space"
+                },
+                "step": "propose_trial"
+              },
+              {
+                "data": "training",
+                "epochs": {
+                  "$setting": "epochs"
+                },
+                "of": "start",
+                "step": "train",
+                "tuning": "hyperparameters",
+                "validate_on": "proxy"
+              },
+              {
+                "of": "candidate",
+                "role": "proxy",
+                "step": "evaluate"
+              },
+              {
+                "id": "best",
+                "step": "keep_best"
+              }
+            ],
+            "round_failures": {
+              "max": {
+                "$setting": "max_failed_trials"
+              }
+            },
+            "rounds": {
+              "$setting": "trials"
+            },
+            "settings": {
+              "default_first": {
+                "default": true,
+                "description": "Trial 1 trains with the model's default configuration",
+                "type": "boolean"
+              },
+              "epochs": {
+                "description": "Training epochs; omit to use the model default",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "max_failed_trials": {
+                "default": 2,
+                "description": "Failed trials tolerated; one more stops the run for inspection",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "method": {
+                "default": "random",
+                "description": "How trials are proposed: random draws, the grid's points, or a Gaussian process's expected improvement (bayesian)",
+                "enum": [
+                  "random",
+                  "grid",
+                  "bayesian"
+                ],
+                "type": "string"
+              },
+              "seed": {
+                "default": 0,
+                "description": "Seed of the proposals",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "space": {
+                "additionalProperties": false,
+                "description": "Changes to the model's default search space; omit to use it",
+                "properties": {
+                  "grid_points": {
+                    "minimum": 2,
+                    "type": "integer"
+                  },
+                  "params": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "choices": {
+                              "items": {},
+                              "type": "array"
+                            },
+                            "high": {
+                              "type": "number"
+                            },
+                            "low": {
+                              "type": "number"
+                            },
+                            "scale": {
+                              "default": "linear",
+                              "enum": [
+                                "linear",
+                                "log"
+                              ],
+                              "type": "string"
+                            },
+                            "step": {
+                              "type": "number"
+                            },
+                            "type": {
+                              "enum": [
+                                "number",
+                                "integer",
+                                "string",
+                                "boolean"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "minProperties": 1,
+                    "propertyNames": {
+                      "minLength": 1
+                    },
+                    "type": "object"
+                  },
+                  "sample_attempts": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "params"
+                ],
+                "type": "object"
+              },
+              "trials": {
+                "default": 8,
+                "description": "Trials, run one after another",
+                "maximum": 50,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "stops": [
+              "target_met",
+              "max_rounds"
+            ],
+            "title": "Hyperparameter search (HPO gear)",
+            "version": 1
+          }
+        }
+      }
+    },
+    "job_states": {
+      "failed": "read result.json (JobFailure) if present, else the logs",
+      "succeeded": "read result.json (PackResult)",
+      "unknown": "read the status of result.json if present"
+    },
+    "methods": {},
+    "metrics": {},
+    "models": [],
+    "payload_type": "khai.cv.op.v1",
+    "plugins": {
+      "hpo": {
+        "khai_api": {
+          "core": 1,
+          "op": 1
+        }
+      }
+    },
+    "provides": {},
+    "scorer_bundles": {},
+    "scorer_runtime": {
+      "api": 2,
+      "numpy": "2.5.5",
+      "python": "3.12.13"
+    },
+    "scoring": {},
+    "slots": {},
+    "stacks": {
+      "hpo": {
+        "decide": []
+      }
+    },
+    "task_analyzers": {},
+    "tasks": {},
+    "versions": {
+      "cv_contract": 1,
+      "khai.core": "0.1.0.dev5",
+      "khai_automl": "0.1.0.dev0"
+    }
+  },
+  "container_contract": 1,
+  "domain": "cv",
+  "entrypoint": "khai-op",
+  "operations": {
+    "decide": 1,
+    "evaluate_predictions": 1,
+    "read_source": 1,
+    "run_code": 1
+  },
+  "verbs": {
+    "check": "khai-op check  -> JSON array of CheckResult; exit 0 ready, 40 not ready",
+    "describe": "khai-op describe  -> the Describe document",
+    "idle": "khai-op idle [--heartbeat FILE]  -> the Project container's startup command: one JSON ready line, then waits for SIGTERM or SIGINT and exits 0; never runs work",
+    "run": "khai-op run --job <dir>/job.json --inputs <dir>/inputs --outputs <dir>/outputs  -> one operation; idempotent by the request's idempotency_key"
+  },
+  "version": "0.1.0.dev5"
+}

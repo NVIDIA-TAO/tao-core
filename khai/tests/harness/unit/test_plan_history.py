@@ -13,6 +13,7 @@ from pathlib import Path
 
 import harness_support
 import pytest
+from harness_cv_support import described_offers
 from harness_support import EXECUTOR, SCENARIO, Harness, judgment, task, write_site
 
 from khai.core.contracts.llm import (
@@ -42,6 +43,7 @@ from khai.harness.agents.plan_observations import (
     fallback_observation,
     plan_observations_binding,
 )
+from khai.harness.cv.context import CvContext
 from khai.harness.cv.loop import plan_index, run_record
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.plan_index import PlanDocuments, PlanIndex, index_path, plan_facts, run_query
@@ -298,9 +300,21 @@ def test_the_configuration_is_copied_for_a_query_only_when_it_reads_it(sql, copi
 
 
 def test_a_single_workflow_is_told_apart_from_a_deft_loop(tmp_path):
+    """A task plan (``loop: task``, one workflow's steps once) is ``single_workflow``, not a DEFT loop.
+
+    Upstream uses a ``mine``-from-intent workflow (ported under 62f0b87b); ours runs a single
+    ``export`` step.
+    """
     harness = Harness(tmp_path)
-    value = task(workflow={"intent": {"mine": True}}, kpi={"objectives": [{"metric": "miou"}]})
-    del value["deployment"]
+    value = {
+        "schema_version": 1,
+        "workflow": {"step": "evaluate"},
+        "task": harness_support.PROFILE,
+        "model": {"id": harness_support.MODEL_B},
+        "budget": {"gpu_hours": 2},
+        "loop": "task",
+        "data": task()["data"],
+    }
     plan_id = harness.create(value)
 
     (row,) = harness.service.search_plans(f"SELECT workflow_kind FROM plans WHERE plan_id = '{plan_id}'")[
@@ -314,7 +328,7 @@ def test_a_single_workflow_is_told_apart_from_a_deft_loop(tmp_path):
         plan_index.read_documents(tmp_path / "work" / plan_id),
     )
     assert facts["workflow"]["kind"] == "single_workflow"
-    assert "mine" in facts["workflow"]["steps"] and "train" not in facts["workflow"]["steps"]
+    assert "train" not in facts["workflow"]["steps"]
     assert facts["workflow"]["scope"].startswith("A single workflow, not a DEFT loop: it ran ")
     assert fallback_observation(facts).startswith("A single workflow, not a DEFT loop")
     assert "workflow.kind" in agent_instructions(PLAN_OBSERVER)
@@ -563,6 +577,8 @@ def cv_config(tmp_path, monkeypatch):
     """A khai-cv config over the scripted backend, its datasets in the site's data store."""
     data = {role: str(tmp_path / "data" / role) for role in harness_support.TASK["data"]}
     monkeypatch.setitem(harness_support.TASK, "data", data)
+    # Ours reads planning offers from describe documents, not the site file (upstream bakes them in).
+    monkeypatch.setattr(CvContext, "planning_offers", lambda self: described_offers())
     write_site(tmp_path / "site.json")
     (tmp_path / "scenario.json").write_text(json.dumps(SCENARIO))
     path = tmp_path / "khai-cv.json"
@@ -581,7 +597,7 @@ def cv_config(tmp_path, monkeypatch):
 
 def _ran(config, owner="s1"):
     """A plan of ``owner`` whose first stage ended: it has its plan.json and its running report.json."""
-    draft = run_action(config, owner, "task-draft", {"task": task()})
+    draft = run_action(config, owner, "task-draft", {"task": task(), "provided": []})
     created = run_action(
         config, owner, "plan-create", {"task": task(), "digest": draft["digest"], "idempotency_key": "c1"}
     )
@@ -738,7 +754,7 @@ def test_the_feedback_agent_searches_and_observes_past_plans():
     assert "- `kpi_value` (REAL):" in rules and "- `this_conversation` (INTEGER):" in rules
     assert "datetime('now', '-2 days')" in rules
     assert "past plans" in FEEDBACK_DELEGATE_RULES
-    assert "When the user asks about past plans" in agent_instructions(INTAKE)
+    assert "comparing past plans, call `feedback_agent`" in agent_instructions(INTAKE)
 
 
 def test_plan_search_is_a_read_only_tool_and_plan_facts_is_no_tool(tmp_path):

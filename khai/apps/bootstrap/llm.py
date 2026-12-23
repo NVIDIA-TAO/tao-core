@@ -37,7 +37,7 @@ def vlm_check(
     passed: dict[tuple[str, str], float] = {}
 
     def check(model: str, base_url: str) -> None:
-        from khai.integrations.llm.discovery import check_responses_model
+        from khai.integrations.llm.discovery import check_responses_model  # optional: the probe's provider stack
 
         config = vlm_config(settings, model, base_url)
         if clock() - passed.get((config.base_url, model), -math.inf) < VLM_CHECK_PASSED_SECONDS:
@@ -55,7 +55,7 @@ def vlm_check(
 
 def vlm_config(settings: LLMSettings, model: str, base_url: str) -> "ModelDiscoveryConfig":
     """Probe Astra only at the configured plan endpoint and with the plan credential."""
-    from khai.integrations.llm.discovery import ModelDiscoveryConfig
+    from khai.integrations.llm.discovery import ModelDiscoveryConfig  # optional: the probe's provider stack
 
     profile = settings.deft
     if profile is None or model != profile.model or base_url.rstrip("/") != profile.base_url.rstrip("/"):
@@ -101,7 +101,7 @@ async def resolve_llm_settings(settings: LLMSettings, *, credential: str | None 
     continues with them and logs a warning; otherwise the typed failure names the settings to
     configure. No output cap or model is guessed.
     """
-    from khai.integrations.llm.discovery import (
+    from khai.integrations.llm.discovery import (  # optional: the probe's provider stack
         ModelDiscoveryConfig,
         discover_model_limits,
     )

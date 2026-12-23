@@ -110,7 +110,7 @@ class HttpObjects:
     """
 
     def __init__(self) -> None:
-        import requests
+        import requests  # optional: compute
 
         self._session = requests.Session()
         self._timeout = (_CONNECT_TIMEOUT_SECONDS, _READ_TIMEOUT_SECONDS)
@@ -146,7 +146,7 @@ class HttpObjects:
         self._session.close()
 
     def _request(self, method: str, url: str, **options: Any) -> Any:
-        import requests
+        import requests  # optional: compute
 
         try:
             response = self._session.request(method, url, timeout=self._timeout, **options)

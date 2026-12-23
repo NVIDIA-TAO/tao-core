@@ -16,10 +16,12 @@ load_settings
 work_dir=$(setting KHAI_WORK_DIR)
 port=$(setting KHAI_GATEWAY_PORT)
 listener_port=$(setting KHAI_WORKER_LISTENER_PORT)
-listener_enabled=${SETTINGS[KHAI_WORKER_LISTENER_ENABLED]:-true}
+listener_enabled=$(env_of SETTING_ KHAI_WORKER_LISTENER_ENABLED)
+listener_enabled=${listener_enabled:-true}
 unset_settings=()
-for key in "${!SETTINGS[@]}"; do
-  is_model_key "$key" "${SETTINGS[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}" || unset_settings+=("$key")
+api_key_env=$(env_of SETTING_ KHAI_LLM_API_KEY_ENV)
+for key in $(env_keys SETTING_); do
+  is_model_key "$key" "${api_key_env:-KHAI_LLM_API_KEY}" || unset_settings+=("$key")
   [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "invalid setting name in $ENV_FILE"
 done
 check_work_dir "$work_dir"
@@ -65,7 +67,7 @@ for _ in {1..60}; do
   systemctl --user is-active --quiet "$unit" || break
   pid=$(systemctl --user show -p MainPID --value "$unit")
   if [[ $pid =~ ^[1-9][0-9]*$ ]] && owns_socket "$port"; then
-    case "${listener_enabled,,}:$listener_port" in
+    case "$(printf '%s' "$listener_enabled" | awk '{print tolower($0)}'):$listener_port" in
       0:*|false:*|no:*|off:*|*:0) ;;  # disabled, or an explicitly requested ephemeral port
       *) owns_socket "$listener_port" || break ;;
     esac

@@ -3,22 +3,30 @@
 """KHAI_STACK selects the active plug-ins (design change 3): what describe offers, which operations a
 Job may run, and how a refused Job fails — on three fake stacks so the test is the same with or
 without the real gear packages installed."""
+import contextlib
+import io
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from khai.core.cv.container import Exit
-from khai.core.cv.vocab import ErrorCode, Operation
+from khai.core.cv.vocab import ErrorCode
 from khai.core.errors import ValidationError
 from khai.op import cli, container, plugins
 from khai.op.plugins import StackPlugin
 
-FAKES = (StackPlugin(name="data", operations=frozenset({Operation.PROFILE}), packs_root=None,
-                     register=lambda tables: tables.services.__setitem__(Operation.PROFILE, object())),
-         StackPlugin(name="model", operations=frozenset({Operation.TRAIN}), packs_root=None,
-                     register=lambda tables: tables.flows.__setitem__(Operation.TRAIN, object())),
-         StackPlugin(name="deploy", operations=frozenset({Operation.COMPILE}), packs_root=None,
-                     register=lambda tables: tables.flows.__setitem__(Operation.COMPILE, object())))
+FAKES = (StackPlugin(name="data", operations=frozenset({"profile"}), packs_root=None,
+                         khai_api={"op": 1, "core": 1},
+                     register=lambda tables: tables.services.__setitem__("profile", object())),
+         StackPlugin(name="model", operations=frozenset({"train"}), packs_root=None,
+                         khai_api={"op": 1, "core": 1},
+                     register=lambda tables: tables.flows.__setitem__("train", object())),
+         StackPlugin(name="deploy", operations=frozenset({"compile"}), packs_root=None,
+                         khai_api={"op": 1, "core": 1},
+                     register=lambda tables: tables.flows.__setitem__("compile", object())))
 
 
 class StackSelectionTests(unittest.TestCase):
@@ -50,11 +58,21 @@ class StackSelectionTests(unittest.TestCase):
             self.assertIn("bogus", str(raised.exception))
             self.assertIn("model", str(raised.exception))
 
+    def test_conflicting_service_owners_are_refused(self):
+        def claim(tables):
+            tables.services.update({"profile": object()})
+
+        second = StackPlugin("second", frozenset({"profile"}), None, claim, khai_api={"op": 1, "core": 1})
+        with mock.patch.object(plugins, "_installed", return_value=(*FAKES, second)):
+            plugins.reset()
+            with self.assertRaisesRegex(ValidationError, "profile.*second.*data"):
+                plugins.registries()
+
     def test_register_runs_only_for_the_active_plugins(self):
         seen = []
         def register(tables, marker=object()):
             seen.append(marker)
-        fake = StackPlugin(name="fake", operations=frozenset(), packs_root=None, register=register)
+        fake = StackPlugin(name="fake", operations=frozenset(), packs_root=None, register=register, khai_api={"op": 1, "core": 1})
         with plugins.installed(fake):
             with mock.patch.dict(os.environ, {plugins.KHAI_STACK_ENV: "model,data,deploy"}):
                 plugins.reset()
@@ -65,7 +83,8 @@ class StackSelectionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {plugins.KHAI_STACK_ENV: "data"}):
             plugins.reset()
             document = container.describe()
-            self.assertEqual(set(document["operations"]), {"profile"})
+            self.assertEqual(set(document["operations"]),
+                         {"profile", "run_code", "read_source", "evaluate_predictions"})
             self.assertEqual(set(document["capabilities"]["stacks"]), {"data"})
             self.assertEqual(document["capabilities"]["models"], [])
 
@@ -93,6 +112,17 @@ class CliMainTests(unittest.TestCase):
         with mock.patch.dict(cli.COMMANDS, {"describe": handler}):
             self.assertRaises(ValidationError, cli.main, ["describe"])
 
+    def test_describe_writes_the_document_to_output_not_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "describe.json"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["describe", "--output", str(target)]), Exit.SUCCEEDED)
+            self.assertEqual(out.getvalue(), "")
+            document = json.loads(target.read_text())
+            self.assertEqual(set(document["operations"]),
+                         {"profile", "train", "compile", "run_code", "read_source", "evaluate_predictions"})
+
 
 class CommandTableTests(unittest.TestCase):
     """``Registries.commands`` providers add ``khai-op <name>`` pack script commands; a name two
@@ -106,7 +136,7 @@ class CommandTableTests(unittest.TestCase):
     def _plugin(providers):
         def register(tables):
             tables.commands.extend(providers)
-        return StackPlugin(name="fake", operations=frozenset(), packs_root=None, register=register)
+        return StackPlugin(name="fake", operations=frozenset(), packs_root=None, register=register, khai_api={"op": 1, "core": 1})
 
     def test_a_provider_command_runs_with_the_rest_of_argv(self):
         seen = []

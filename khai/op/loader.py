@@ -14,6 +14,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import logging as logger
 import sys
 from collections.abc import Mapping
 from copy import deepcopy
@@ -23,12 +24,11 @@ from typing import Any, TypeVar
 
 from jsonschema import Draft202012Validator, validators
 
-from khai.core.cv import catalog
 from khai.core.cv.catalog import reader as catalog_reader
-from khai.core.cv.config import config_dirs
+from khai.core.cv.config.loader import merge as _merge_config
+from khai.core.cv.config.paths import upgrade_config
 from khai.core.cv.defaults import load as load_defaults
 from khai.core.cv.schema import LAYOUT, PackManifest
-from khai.core.cv.schema import packs as contract
 from khai.core.cv.schema.packs import (
     PACK_MANIFEST_FILE,
     PACK_MODULE_PREFIX,
@@ -36,25 +36,15 @@ from khai.core.cv.schema.packs import (
 from khai.core.cv.schema.tasks import TaskProfile
 from khai.op import plugins
 
-TASKS_DIR = Path(catalog.__file__).resolve().parent / "tasks"
-
 PACKS_ROOT = Path(__file__).resolve().parent
-# Shared worker code and khai.core data (model manifests, task profiles) included in every binding's source identity.
-def shared_sources() -> tuple:
-    """The sources every binding's identity covers: khai.core's contract, this file, the runtime's own code,
-    the declared model configuration folders and every active plug-in's ``shared_sources``."""
-    return (*_OWN_SOURCES, *config_dirs(),
-            *(source for plugin in plugins.active() for source in plugin.shared_sources))
 
 
-_OWN_SOURCES = (
-    Path(contract.__file__).resolve(), Path(__file__).resolve(),
-    # the former core/ and tasks/ sources at their step-0 places
-    *(PACKS_ROOT / f"{name}.py" for name in (
-        "cli", "container", "datasets", "documents", "environment", "flows", "registry",
-        "resolved", "scripts", "vectors")),
-    PACKS_ROOT / "components", PACKS_ROOT / "jobs", PACKS_ROOT / "tasks",
-    TASKS_DIR)
+def merge(base: Mapping[str, Any], override: Mapping[str, Any],
+          schema: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Apply the shared model configuration merge (``schema``: the configuration's JSON Schema, so
+    composite fields stay whole)."""
+    return _merge_config(base, override, schema)
+
 
 Value = TypeVar("Value")
 
@@ -139,17 +129,14 @@ def _validated(validator: Any, value: Value, name: str) -> Value:
     return value
 
 
-def merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
-    """Deep-merge configuration dictionaries; ``override`` wins (nested objects merge, other values replace)."""
-    result = deepcopy(dict(base))
-    for key, value in override.items():
-        result[key] = merge(result[key], value) if isinstance(value, dict) and isinstance(result.get(key), dict) else deepcopy(value)
-    return result
-
-
 def pack_config(manifest: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
     """Merge the recipe and overrides, apply schema field defaults, and validate an independent result."""
-    merged = merge(manifest.get("defaults", {}), config)
+    config, dropped = upgrade_config(config, manifest.get("legacy"))
+    if dropped:
+        logger.getLogger(__name__).info(
+            "Dropped legacy %s config keys: %s", manifest["id"], ", ".join(dropped)
+        )
+    merged = merge(manifest.get("defaults", {}), config, manifest.get("config_schema"))
     try:
         json.dumps(merged, allow_nan=False)
     except (TypeError, ValueError) as error:

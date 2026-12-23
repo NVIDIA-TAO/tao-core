@@ -137,7 +137,9 @@ def test_without_a_named_file_the_checkpoint_is_the_only_pth_file(tmp_path):
 
 
 def test_several_pth_files_need_the_catalog_to_name_the_checkpoint(tmp_path):
-    release = ensure(tmp_path, FakeSource({"best.pth": b"1", "last.pth": b"2", "experiment.yaml": b"3"}))
+    release = ensure(
+        tmp_path, FakeSource({"best.pth": b"1", "last.pth": b"2", "experiment.yaml": b"3"})
+    )
     with pytest.raises(ValidationError) as raised:
         release.file(None)
     assert raised.value.code == "model_source_missing"
@@ -164,7 +166,6 @@ def test_a_held_release_is_found_without_asking_its_source(tmp_path):
     held = store.held(URI)
     assert (held.pinned, held.folder, held.files) == (COMMIT, stored.folder, stored.files)
     assert store.held("hf://google/other@main") is None  # never downloaded
-
 
 
 def test_release_folders_follow_the_source_names():

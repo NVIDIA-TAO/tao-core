@@ -29,7 +29,6 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-
 usage() {
   info "Usage: $0 create|start|stop|status|delete"
   info "  create   create the sandbox from the built image (replaces an existing one and its database)"
@@ -47,7 +46,7 @@ read_sandbox_settings() {
   GATEWAY_PORT=$(setting KHAI_GATEWAY_PORT)
   LISTENER_ADDRESS=$(setting KHAI_WORKER_LISTENER_ADDRESS)
   LISTENER_PORT=$(setting KHAI_WORKER_LISTENER_PORT)
-  WORK_DIR=${SETTINGS[KHAI_WORK_DIR]:-}
+  WORK_DIR=$(env_of SETTING_ KHAI_WORK_DIR)
   LOG_DIR=""
   [ -z "$WORK_DIR" ] || LOG_DIR=$(gateway_log_dir "$WORK_DIR")
   STARTED=""
@@ -60,11 +59,12 @@ sandbox_exists() {
 # gateway_args ARRAY: append the sandbox's command: the gateway, with a log per start when there
 # is a working folder.
 gateway_args() {
-  local -n arguments=$1
+  local _gateway_script
   if [ -n "$LOG_DIR" ]; then
-    arguments+=(bash -c "$(gateway_script)" khai-gateway "$LOG_DIR")
+    _gateway_script=$(gateway_script)
+    array_append "$1" bash -c "$_gateway_script" khai-gateway "$LOG_DIR"
   else
-    arguments+=(uv run --no-sync khai gateway serve)
+    array_append "$1" uv run --no-sync khai gateway serve
   fi
 }
 
@@ -109,9 +109,8 @@ stop_forwards() {
   local port active=$WORK_DIR/.gateway-address.env
   local ports=("$GATEWAY_PORT" "$LISTENER_PORT")
   if [ -n "$WORK_DIR" ] && [ -r "$active" ]; then
-    local -A previous=()
-    read_env_file "$active" previous
-    for port in "${previous[KHAI_GATEWAY_PORT]:-}" "${previous[KHAI_WORKER_LISTENER_PORT]:-}"; do
+    read_env_file "$active" PREVIOUS_
+    for port in "$(env_of PREVIOUS_ KHAI_GATEWAY_PORT)" "$(env_of PREVIOUS_ KHAI_WORKER_LISTENER_PORT)"; do
       [[ $port =~ ^[0-9]{1,5}$ ]] && ports+=("$port")
     done
   fi
@@ -128,17 +127,16 @@ delete_sandbox() {
 # mount_args ARRAY: append --driver-config-json binding the working folder (read-write) and each
 # KHAI_SANDBOX_MOUNTS folder at its own path; nothing when there are none.
 mount_args() {
-  local -n arguments=$1
   local entry path read_only mounts="" entries=()
   if [ -n "$WORK_DIR" ]; then
     mounts="{\"type\":\"bind\",\"source\":\"$WORK_DIR\",\"target\":\"$WORK_DIR\",\"read_only\":false}"
   fi
-  IFS=, read -r -a entries <<<"${SETTINGS[KHAI_SANDBOX_MOUNTS]:-}"
-  if [ -n "${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]:-}" ] && [ -z "$WORK_DIR" ]; then
-    [ -r "${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]}" ] || fail "inference credentials unavailable; supply them again before starting"
-    entries+=("${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]}:ro")
+  IFS=, read -r -a entries <<<"$(env_of SETTING_ KHAI_SANDBOX_MOUNTS)"
+  if [ -n "$(env_of SETTING_ KHAI_MODEL_CREDENTIALS_FILE)" ] && [ -z "$WORK_DIR" ]; then
+    [ -r "$(env_of SETTING_ KHAI_MODEL_CREDENTIALS_FILE)" ] || fail "inference credentials unavailable; supply them again before starting"
+    entries+=("$(env_of SETTING_ KHAI_MODEL_CREDENTIALS_FILE):ro")
   fi
-  for entry in "${entries[@]}"; do
+  for entry in ${entries[@]+"${entries[@]}"}; do
     [ -n "$entry" ] || continue
     path=${entry%:ro}
     read_only=false
@@ -154,7 +152,7 @@ mount_args() {
     mounts+="${mounts:+,}{\"type\":\"bind\",\"source\":\"$path\",\"target\":\"$path\",\"read_only\":$read_only}"
   done
   if [ -n "$mounts" ]; then
-    arguments+=(--driver-config-json "{\"docker\":{\"mounts\":[$mounts]}}")
+    array_append "$1" --driver-config-json "{\"docker\":{\"mounts\":[$mounts]}}"
   fi
 }
 
@@ -183,8 +181,8 @@ cmd_create() {
     --name "$SANDBOX_NAME" \
     --from "$IMAGE_TAG" \
     --policy "$policy" \
-    "${mount_arguments[@]}" \
-    "${env_arguments[@]}" \
+    ${mount_arguments[@]+"${mount_arguments[@]}"} \
+    ${env_arguments[@]+"${env_arguments[@]}"} \
     --detach \
     -- "${gateway_arguments[@]}"
   start_forwards

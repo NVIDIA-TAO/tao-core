@@ -17,13 +17,13 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration, has_gpu_devices, has_gpu_type
+from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.backends._base import TransportComputePlugin
@@ -84,20 +84,32 @@ class RegisteredComputePlugin(TransportComputePlugin):
 
 def registered_controller(
     listener: HostWorkerListener,
-    registration: WorkerRegistration,
+    registration: WorkerRegistration | tuple[WorkerRegistration, ...],
     journals: Path,
     telemetry: TelemetryRecorder | None = None,
 ) -> ComputeController:
-    """A ComputeController for one worker registered with ``listener``: its plugin, and the Job and
-    Project journals in ``journals`` (``jobs.sqlite``, ``projects.sqlite``; the folder is created).
-    Blocking file I/O: call it off the event loop."""
-    plugin = RegisteredComputePlugin(
-        registration.scope, registration.target_id, listener=listener, worker_id=registration.worker_id
-    )
+    """A ComputeController for the workers registered with ``listener`` (one registration, or several
+    of one scope: a plugin each, by its target), and the Job and Project journals in ``journals``
+    (``jobs.sqlite``, ``projects.sqlite``; the folder is created). ``compute_scope_mismatch`` for
+    workers of different scopes, ``compute_target_conflict`` for two on one target. Blocking file
+    I/O: call it off the event loop."""
+    registrations = registration if isinstance(registration, tuple) else (registration,)
+    scopes = {item.scope for item in registrations}
+    if len(scopes) != 1:
+        raise ValidationError("compute_scope_mismatch", "The site's workers registered with different scopes")
+    targets = [item.target_id for item in registrations]
+    if len(set(targets)) != len(targets):
+        raise ValidationError("compute_target_conflict", "Two of the site's workers registered on one target")
+    plugins = {
+        item.target_id: RegisteredComputePlugin(
+            item.scope, item.target_id, listener=listener, worker_id=item.worker_id
+        )
+        for item in registrations
+    }
     journals.mkdir(parents=True, exist_ok=True)
     return ComputeController(
-        scope=registration.scope,
-        plugins={registration.target_id: plugin},
+        scope=registrations[0].scope,
+        plugins=plugins,
         journal=JobJournal(journals / JOBS_JOURNAL),
         projects=ProjectJournal(journals / PROJECTS_JOURNAL),
         telemetry=telemetry,
@@ -197,6 +209,7 @@ class RegisteredCompute:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._controller: ComputeController | None = None
         self._connecting: asyncio.Lock | None = None
+        self._started = threading.Event()
 
     def job_records(self, plan_id: str) -> list[dict[str, Any]]:
         """The Job journal's record of each Job of ``plan_id`` (``journal_job_records``), read from its
@@ -215,19 +228,30 @@ class RegisteredCompute:
         downloads: ObjectMoves | None = None,
         *,
         telemetry: TelemetryRecorder | None = None,
+        workers: tuple[str, ...] = (),
     ) -> "RegisteredCompute":
-        """The controller of ``worker_id`` (any worker when None) once it registers with ``listener``
-        within ``timings.worker_wait_seconds``; its journals in ``journals``."""
+        """The controller of ``worker_id`` (any worker when None), or of every one of ``workers`` (a
+        site's labelled workers), once each registers with ``listener`` within
+        ``timings.worker_wait_seconds``; its journals in ``journals``."""
+        if workers and worker_id is not None:
+            raise ValidationError("invalid_compute_config", "Name one worker_id or several workers, not both")
 
         async def connect() -> ComputeController:
             wait = timings.worker_wait_seconds
+            waiting = None
             try:
-                if worker_id is None:
+                if workers:
+                    registrations = []
+                    for waiting in workers:
+                        registrations.append(await listener.wait_for_worker(waiting, timeout_seconds=wait))
+                    registration = tuple(registrations)
+                elif worker_id is None:
                     registration = await listener.wait_for_any_worker(timeout_seconds=wait)
                 else:
+                    waiting = worker_id
                     registration = await listener.wait_for_worker(worker_id, timeout_seconds=wait)
             except ProviderError:
-                worker = f"worker {worker_id}" if worker_id else "a worker"
+                worker = f"worker {waiting}" if waiting else "a worker"
                 raise ProviderError(
                     "compute_worker_unavailable", f"No {worker} registered within {wait:g} s", retryable=True
                 ) from None
@@ -237,6 +261,12 @@ class RegisteredCompute:
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+        self._started.set()
+
+    def wait_started(self, timeout_seconds: float) -> bool:
+        """Wait until ``start`` bound the running loop — ``call`` raises ``compute_not_started``
+        before it and works from it on."""
+        return self._started.wait(timeout_seconds)
 
     async def controller(self) -> ComputeController:
         """The worker's ComputeController, connected once."""
@@ -327,112 +357,3 @@ class RegisteredCompute:
             raise ProviderError(
                 "compute_call_timeout", "The compute call did not finish in time", retryable=True
             ) from None
-
-
-class WorkerComputes:
-    """The gateway's compute over every worker registered with ``listener``: each plan's gear sessions run
-    on one of them, a worker with a GPU of the plan's type.
-
-    ``workers`` lists the workers connected now, in the order they registered (the first to register
-    first), each with the GPUs it reported when it registered. ``for_worker`` is one worker's
-    ``RegisteredCompute`` (its ComputeController, connected on first use and kept), started on the loop
-    ``start`` binds; every worker's over the same journals (``journals``: a Job or Project record names its
-    worker's target, and a plan's Projects stay on the worker it started on, so a Job journaled before
-    the gateway drove several workers is still found). ``with_gpu_type`` waits up to the worker wait
-    (``timings.worker_wait_seconds``) for a worker with a GPU of a type. ``worker_id`` (``site.json``'s
-    ``data_gear.execution.worker_id``) pins the gateway to that worker: the only one listed and used.
-
-    ``call`` (on the pinned worker, else the first registered), ``timings``, ``uploads``, ``downloads`` and
-    ``job_records`` serve a caller that drives no worker of its own, as one ``RegisteredCompute`` would.
-    """
-
-    ROUTES_WORKERS: ClassVar[bool] = True  # each gear session chooses its worker (harness.cv.gear_session)
-
-    def __init__(
-        self,
-        listener: HostWorkerListener,
-        journals: Path,
-        worker_id: str | None = None,
-        timings: ComputeTimings = ComputeTimings(),
-        uploads: ObjectMoves | None = None,
-        downloads: ObjectMoves | None = None,
-        *,
-        telemetry: TelemetryRecorder | None = None,
-    ) -> None:
-        self.listener, self.journals, self.worker_id = listener, journals, worker_id
-        self.timings, self.uploads, self.downloads, self.telemetry = timings, uploads, downloads, telemetry
-        self._computes: dict[str, RegisteredCompute] = {}
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._lock = threading.Lock()
-
-    def start(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Bind the event loop every worker's calls run on (the gateway's)."""
-        with self._lock:
-            self._loop = loop
-            for compute in self._computes.values():
-                compute.start(loop)
-
-    def workers(self) -> tuple[WorkerRegistration, ...]:
-        """The workers connected now, in the order they registered (only the pinned one, when pinned)."""
-        return tuple(
-            worker
-            for worker in self.listener.workers()
-            if self.worker_id is None or worker.worker_id == self.worker_id
-        )
-
-    def for_worker(self, worker_id: str) -> RegisteredCompute:
-        """The compute of worker ``worker_id``, made on first use and kept."""
-        with self._lock:
-            compute = self._computes.get(worker_id)
-            if compute is None:
-                compute = RegisteredCompute.on_listener(
-                    self.listener,
-                    self.journals,
-                    worker_id,
-                    self.timings,
-                    self.uploads,
-                    self.downloads,
-                    telemetry=self.telemetry,
-                )
-                if self._loop is not None:
-                    compute.start(self._loop)
-                self._computes[worker_id] = compute
-            return compute
-
-    def with_gpu_type(
-        self, gpu_type: str | None, gpu_devices: Sequence[int] | None = None
-    ) -> WorkerRegistration | None:
-        """The first worker, in registration order, with a GPU of ``gpu_type`` (``has_gpu_type``; any
-        worker when None) and, with ``gpu_devices``, a GPU at each of those host indexes, each of the type
-        (``has_gpu_devices``), waited for up to ``timings.worker_wait_seconds``; None when none is connected
-        by then. Blocks: call it from a driver thread, never the event loop."""
-        deadline = time.monotonic() + self.timings.worker_wait_seconds
-        while True:
-            found = next(
-                (
-                    worker
-                    for worker in self.workers()
-                    if (gpu_type is None or has_gpu_type(worker, gpu_type))
-                    and (not gpu_devices or has_gpu_devices(worker, gpu_devices, gpu_type))
-                ),
-                None,
-            )
-            remaining = deadline - time.monotonic()
-            if found is not None or remaining <= 0:
-                return found
-            time.sleep(min(self.timings.poll_seconds, remaining))
-
-    def call(self, work: Callable[[Any], Awaitable[Any]], timeout_seconds: float = CALL_SECONDS) -> Any:
-        """``work(controller)`` on the pinned worker, else the first registered (``RegisteredCompute.call``);
-        ``compute_worker_unavailable`` when no worker registers within the worker wait."""
-        worker = self.with_gpu_type(None)
-        if worker is None:
-            wait = self.timings.worker_wait_seconds
-            raise ProviderError(
-                "compute_worker_unavailable", f"No worker registered within {wait:g} s", retryable=True
-            )
-        return self.for_worker(worker.worker_id).call(work, timeout_seconds)
-
-    def job_records(self, plan_id: str) -> list[dict[str, Any]]:
-        """The Job journal's record of each Job of ``plan_id`` on any worker (``journal_job_records``)."""
-        return journal_job_records(self.journals, plan_id)

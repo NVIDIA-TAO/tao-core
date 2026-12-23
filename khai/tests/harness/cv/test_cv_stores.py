@@ -4,7 +4,9 @@
 """The site's stores (``cv/stores.py``) and the container path rewrite of a Job request."""
 
 import json
+from copy import deepcopy
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -14,6 +16,7 @@ from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.loop.session import load_site
 from khai.harness.cv.planner.feasibility import _same_filesystem, dataset_location_issues
+from khai.harness.cv.site.files import MountedFiles, TransferredFiles
 from khai.harness.cv.stores import ContainerPaths, Stores
 
 ROOTS = load_cv_defaults()["packs"]["container"]["roots"]
@@ -167,6 +170,37 @@ def test_a_host_path_outside_every_store_is_refused(tmp_path):
     with pytest.raises(ValidationError) as raised:
         ContainerPaths.of(Stores(tmp_path / "d", tmp_path / "m"), ROOTS).translate({"location": "/home/x"})
     assert raised.value.code == "path_outside_stores"
+
+
+@pytest.mark.parametrize("files_type", [MountedFiles, TransferredFiles])
+def test_decision_facts_keep_provenance_paths_without_rewriting_or_mounting_them(tmp_path, files_type):
+    paths = ContainerPaths.of(Stores(tmp_path / "d", tmp_path / "m"), ROOTS)
+    site = SimpleNamespace(
+        paths=paths, context=CvContext(None),
+        execution=SimpleNamespace(transfers_url="s3://bucket/khai/"),
+    )
+    facts = {
+        "component": "data.result",
+        "input": {"documents": {"a" * 64: {
+            "python": "/usr/bin/python", "snapshot": f"{tmp_path}/m/snapshot",
+        }}},
+        "answer": {"pointer": "/metrics/retrieval_map"},
+    }
+    request = {
+        "operation": "decide",
+        "payload": {"operation": "decide", "options": facts, "config": {}, "output": "."},
+    }
+    original = deepcopy(request)
+    translated = files_type(site).translate(request)
+    assert translated["payload"]["options"] == facts
+    assert request == original
+    translated["payload"]["options"]["input"].clear()
+    assert request == original
+
+    # Only the pure decision facts are opaque; filesystem inputs still enforce the stores.
+    request["payload"]["config"] = {"model": {"snapshot": "/outside/snapshot"}}
+    with pytest.raises(ValidationError, match="outside"):
+        files_type(site).translate(request)
 
 
 def test_a_dataset_with_an_absolute_symlink_is_reported_and_a_relative_one_is_not(tmp_path):

@@ -8,9 +8,10 @@ import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.embeddings import EmbeddingResult, EmbeddingSpace
 from khai.core.contracts.scope import AccessScope
@@ -36,6 +37,8 @@ from khai.apps.config.app import AppConfig
 from khai.apps.config.database import DatabaseConfig
 from khai.apps.config.knowledge import DEFAULT_MODEL_DIRECTORY, KnowledgeSettings
 from khai.apps.config.llm import LLMSettings
+from khai.apps.config.worker_listener import WorkerListenerConfig
+from khai.apps.gateway.app import create_app
 from apps_support import ScriptedLLM, drain
 
 
@@ -236,7 +239,9 @@ def test_intake_hands_failures_to_the_feedback_agent_which_only_reads_the_eviden
     assert binding.effect is ToolEffect.READ_ONLY
     feedback = binding.handler._agent._agent.definition
     assert feedback.ref == FEEDBACK_AGENT and feedback.retrieval is None
-    assert {"diagnose", "plan_history", "read_file", "search_logs"} <= {tool.name for tool in feedback.allowed_tools}
+    assert {"diagnose", "plan_history", "read_file", "search_logs"} <= {
+        tool.name for tool in feedback.allowed_tools
+    }
     # past plans: the search and the observations, which only the Feedback agent has
     assert {"plan_search", "plan_observations"} <= {tool.name for tool in feedback.allowed_tools}
     assert not {"plan_search", "plan_observations"} & set(intake)
@@ -497,12 +502,6 @@ def test_configured_snapshot_pins_cannot_be_broadened_by_query_flags(tmp_path):
 
 @pytest.mark.parametrize("startup_fails", [False, True])
 def test_gateway_closes_rag_resources_on_shutdown_and_startup_failure(startup_fails):
-    from unittest.mock import Mock
-
-    from fastapi.testclient import TestClient
-
-    from khai.apps.gateway.app import create_app
-
     resources, chat, plans = AsyncMock(), AsyncMock(), Mock()
     if startup_fails:
         plans.start.side_effect = RuntimeError("startup failed")
@@ -519,12 +518,6 @@ def test_gateway_closes_rag_resources_on_shutdown_and_startup_failure(startup_fa
 
 
 def test_gateway_stops_chat_before_closing_rag_even_when_plan_shutdown_fails():
-    from unittest.mock import Mock
-
-    from fastapi.testclient import TestClient
-
-    from khai.apps.gateway.app import create_app
-
     closed = []
     plans = Mock()
 
@@ -580,12 +573,6 @@ def test_local_default_uses_explicit_cpu_provider_without_network_fallback(tmp_p
     ],
 )
 def test_gateway_rag_and_worker_resources_close_together_even_on_failure(failure):
-    from unittest.mock import Mock
-
-    from fastapi.testclient import TestClient
-
-    from khai.apps.gateway.app import create_app
-
     events = []
 
     def action(name):
@@ -639,8 +626,6 @@ def test_gateway_rag_and_worker_resources_close_together_even_on_failure(failure
 
 def test_factory_closes_rag_when_worker_composition_fails_before_chat(tmp_path):
     # The worker listener is composed before the agents, whose khai-cv tools may run on its workers.
-    from khai.apps.config.worker_listener import WorkerListenerConfig
-
     async def exercise():
         resources, chat = AsyncMock(), AsyncMock()
         resources.store.knowledge = SimpleNamespace(
@@ -681,6 +666,7 @@ def test_factory_closes_rag_when_worker_composition_fails_before_chat(tmp_path):
 
 def test_gateway_construction_failure_closes_rag_resources(tmp_path):
     application = SimpleNamespace(
+        config=SimpleNamespace(cv=None),
         sessions=SimpleNamespace(),
         chat=None,
         plans=None,
@@ -689,6 +675,7 @@ def test_gateway_construction_failure_closes_rag_resources(tmp_path):
         storage_endpoints=None,
         cv_compute=None,
         telemetry_store=None,
+        health=None,
         close_resources=AsyncMock(),
     )
     with (

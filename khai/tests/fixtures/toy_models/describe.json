@@ -1,0 +1,1049 @@
+{
+ "capabilities": {
+  "catalog": {
+   "toy-model": {
+    "catalog": [],
+    "contract_version": 1,
+    "data_format": "retrieval.identities",
+    "description": "A model no file of tao-khai knows: the toy gears' stages run on it.",
+    "entry": "pack:ToyModelPack",
+    "id": "toy-model",
+    "operations": [
+     "predict",
+     "evaluate",
+     "train"
+    ],
+    "requirements": {
+     "device": "cpu",
+     "modules": []
+    },
+    "roles": [
+     "model"
+    ],
+    "sources": {
+     "checkpoint": {
+      "source": "ngc://nvidia/tao/toy-model:v1"
+     }
+    },
+    "supports_epochs": false,
+    "tasks": [
+     "embedding.retrieval.v1"
+    ],
+    "title": "Toy model"
+   }
+  },
+  "configurations": {
+   "toy-model": {
+    "defaults": {
+     "device": "cpu"
+    },
+    "schema": {
+     "additionalProperties": false,
+     "properties": {
+      "device": {
+       "type": "string"
+      }
+     },
+     "type": "object"
+    },
+    "tunable": {}
+   }
+  },
+  "gears": {
+   "toy-model-operations": {
+    "components": {
+     "toy.evaluate": {
+      "bound": "binding",
+      "kind": "evaluator",
+      "operation": "evaluate",
+      "request": {
+       "additionalProperties": false,
+       "description": "The ``evaluator`` request: score a checkpoint on the proxy or the benchmark dataset.",
+       "properties": {
+        "checkpoint": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "dataset": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "dataset_role": {
+         "enum": [
+          "proxy",
+          "benchmark"
+         ],
+         "type": "string"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        },
+        "scoring": {
+         "additionalProperties": true,
+         "type": "object"
+        }
+       },
+       "required": [
+        "schema_version",
+        "checkpoint",
+        "dataset",
+        "dataset_role"
+       ],
+       "type": "object"
+      },
+      "result": {
+       "additionalProperties": false,
+       "description": "The ``evaluator`` result: the task's metrics under its protocol, with the predictions.",
+       "properties": {
+        "assets": {
+         "items": {
+          "additionalProperties": false,
+          "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+          "properties": {
+           "schema": {
+            "minLength": 1,
+            "type": "string"
+           },
+           "sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+           },
+           "uri": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "uri",
+           "sha256",
+           "schema"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "metrics": {
+         "additionalProperties": {
+          "type": "number"
+         },
+         "type": "object"
+        },
+        "predictions": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "protocol": {
+         "type": "string"
+        },
+        "provenance": {
+         "additionalProperties": true,
+         "type": "object"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "schema_version",
+        "metrics",
+        "protocol",
+        "predictions",
+        "assets",
+        "provenance"
+       ],
+       "type": "object"
+      },
+      "summary": "Evaluate using the bound {model} pack.",
+      "uses": {
+       "methods": [],
+       "values": [
+        "scoring"
+       ]
+      }
+     },
+     "toy.predict": {
+      "bound": "binding",
+      "kind": "inferencer",
+      "operation": "predict",
+      "request": {
+       "additionalProperties": false,
+       "description": "The ``inferencer`` request: predict with a checkpoint on a dataset.",
+       "properties": {
+        "checkpoint": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "dataset": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        },
+        "scoring": {
+         "additionalProperties": true,
+         "type": "object"
+        }
+       },
+       "required": [
+        "schema_version",
+        "checkpoint",
+        "dataset"
+       ],
+       "type": "object"
+      },
+      "result": {
+       "additionalProperties": false,
+       "description": "The ``inferencer`` result: the predictions and the analyzer request built from them.",
+       "properties": {
+        "analysis_request": {
+         "additionalProperties": false,
+         "description": "The ``analyzer`` request: the task profile and the per-sample records to find failures in, with their\nproxy context.",
+         "properties": {
+          "context": {
+           "additionalProperties": false,
+           "description": "The proxy-set evaluation an analysis is about: checkpoint, dataset, predictions, protocol and label\nmap.",
+           "properties": {
+            "checkpoint": {
+             "additionalProperties": false,
+             "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+             "properties": {
+              "schema": {
+               "minLength": 1,
+               "type": "string"
+              },
+              "sha256": {
+               "pattern": "^[a-f0-9]{64}$",
+               "type": "string"
+              },
+              "uri": {
+               "minLength": 1,
+               "type": "string"
+              }
+             },
+             "required": [
+              "uri",
+              "sha256",
+              "schema"
+             ],
+             "type": "object"
+            },
+            "dataset": {
+             "additionalProperties": false,
+             "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+             "properties": {
+              "schema": {
+               "minLength": 1,
+               "type": "string"
+              },
+              "sha256": {
+               "pattern": "^[a-f0-9]{64}$",
+               "type": "string"
+              },
+              "uri": {
+               "minLength": 1,
+               "type": "string"
+              }
+             },
+             "required": [
+              "uri",
+              "sha256",
+              "schema"
+             ],
+             "type": "object"
+            },
+            "dataset_role": {
+             "const": "proxy",
+             "type": "string"
+            },
+            "label_map": {
+             "additionalProperties": false,
+             "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+             "properties": {
+              "schema": {
+               "minLength": 1,
+               "type": "string"
+              },
+              "sha256": {
+               "pattern": "^[a-f0-9]{64}$",
+               "type": "string"
+              },
+              "uri": {
+               "minLength": 1,
+               "type": "string"
+              }
+             },
+             "required": [
+              "uri",
+              "sha256",
+              "schema"
+             ],
+             "type": "object"
+            },
+            "predictions": {
+             "additionalProperties": false,
+             "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+             "properties": {
+              "schema": {
+               "minLength": 1,
+               "type": "string"
+              },
+              "sha256": {
+               "pattern": "^[a-f0-9]{64}$",
+               "type": "string"
+              },
+              "uri": {
+               "minLength": 1,
+               "type": "string"
+              }
+             },
+             "required": [
+              "uri",
+              "sha256",
+              "schema"
+             ],
+             "type": "object"
+            },
+            "protocol": {
+             "minLength": 1,
+             "type": "string"
+            }
+           },
+           "required": [
+            "dataset_role",
+            "checkpoint",
+            "dataset",
+            "predictions",
+            "protocol"
+           ],
+           "type": "object"
+          },
+          "failure_options": {
+           "additionalProperties": false,
+           "description": "Failure-finding thresholds (``minimum_iou``, ``confusion_fraction``, ``minimum_pixels``) and the\nevidence kept per failure (``max_evidence``).",
+           "properties": {
+            "confusion_fraction": {
+             "exclusiveMinimum": 0,
+             "maximum": 1,
+             "type": "number"
+            },
+            "max_evidence": {
+             "minimum": 1,
+             "type": "integer"
+            },
+            "minimum_iou": {
+             "maximum": 1,
+             "minimum": 0,
+             "type": "number"
+            },
+            "minimum_pixels": {
+             "minimum": 1,
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          },
+          "gallery_ids": {
+           "items": {
+            "minLength": 1,
+            "type": "string"
+           },
+           "minItems": 1,
+           "type": "array",
+           "uniqueItems": true
+          },
+          "minimum_support": {
+           "minimum": 1,
+           "type": "integer"
+          },
+          "options": {
+           "additionalProperties": true,
+           "type": "object"
+          },
+          "records": {
+           "items": {
+            "additionalProperties": true,
+            "type": "object"
+           },
+           "minItems": 1,
+           "type": "array"
+          },
+          "root": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "schema_version": {
+           "const": 1,
+           "type": "integer"
+          },
+          "task_profile": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "schema_version",
+          "task_profile",
+          "records"
+         ],
+         "type": "object"
+        },
+        "assets": {
+         "items": {
+          "additionalProperties": false,
+          "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+          "properties": {
+           "schema": {
+            "minLength": 1,
+            "type": "string"
+           },
+           "sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+           },
+           "uri": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "uri",
+           "sha256",
+           "schema"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "predictions": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "provenance": {
+         "additionalProperties": true,
+         "type": "object"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "schema_version",
+        "analysis_request",
+        "predictions",
+        "assets",
+        "provenance"
+       ],
+       "type": "object"
+      },
+      "summary": "Predict using the bound {model} pack.",
+      "uses": {
+       "methods": [],
+       "values": [
+        "scoring"
+       ]
+      }
+     },
+     "toy.train": {
+      "bound": "binding",
+      "kind": "trainer",
+      "operation": "train",
+      "request": {
+       "additionalProperties": false,
+       "description": "The ``trainer`` request: train from ``checkpoint``, validating on ``validation``. Its data is either\n``pool`` + ``selection`` (DEFT: a mined selection) or ``training`` (the train workflow), never both and\nnever neither; the published JSON Schema says the same (``oneOf``).",
+       "oneOf": [
+        {
+         "not": {
+          "anyOf": [
+           {
+            "required": [
+             "pool"
+            ]
+           },
+           {
+            "required": [
+             "selection"
+            ]
+           }
+          ]
+         },
+         "required": [
+          "training"
+         ]
+        },
+        {
+         "not": {
+          "required": [
+           "training"
+          ]
+         },
+         "required": [
+          "pool",
+          "selection"
+         ]
+        }
+       ],
+       "properties": {
+        "checkpoint": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "epochs": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "hyperparameters": {
+         "additionalProperties": true,
+         "type": "object"
+        },
+        "pool": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        },
+        "selection": {
+         "additionalProperties": false,
+         "description": "The ``enhancer`` result: the pool samples mined for the round and their training manifest.",
+         "properties": {
+          "count": {
+           "minimum": 0,
+           "type": "integer"
+          },
+          "pool": {
+           "additionalProperties": false,
+           "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+           "properties": {
+            "schema": {
+             "minLength": 1,
+             "type": "string"
+            },
+            "sha256": {
+             "pattern": "^[a-f0-9]{64}$",
+             "type": "string"
+            },
+            "uri": {
+             "minLength": 1,
+             "type": "string"
+            }
+           },
+           "required": [
+            "uri",
+            "sha256",
+            "schema"
+           ],
+           "type": "object"
+          },
+          "provenance": {
+           "additionalProperties": true,
+           "type": "object"
+          },
+          "sample_ids": {
+           "items": {
+            "minLength": 1,
+            "type": "string"
+           },
+           "type": "array"
+          },
+          "schema_version": {
+           "const": 1,
+           "type": "integer"
+          },
+          "training_manifest": {
+           "additionalProperties": false,
+           "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+           "properties": {
+            "schema": {
+             "minLength": 1,
+             "type": "string"
+            },
+            "sha256": {
+             "pattern": "^[a-f0-9]{64}$",
+             "type": "string"
+            },
+            "uri": {
+             "minLength": 1,
+             "type": "string"
+            }
+           },
+           "required": [
+            "uri",
+            "sha256",
+            "schema"
+           ],
+           "type": "object"
+          }
+         },
+         "required": [
+          "schema_version",
+          "count",
+          "sample_ids",
+          "pool",
+          "training_manifest",
+          "provenance"
+         ],
+         "type": "object"
+        },
+        "training": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "validation": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        }
+       },
+       "required": [
+        "schema_version",
+        "checkpoint",
+        "validation"
+       ],
+       "type": "object"
+      },
+      "result": {
+       "additionalProperties": false,
+       "description": "The ``trainer`` result: the trained checkpoint and the sample ids it trained on.",
+       "properties": {
+        "checkpoint": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "provenance": {
+         "additionalProperties": true,
+         "type": "object"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        },
+        "trained_sample_ids": {
+         "items": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "type": "array"
+        }
+       },
+       "required": [
+        "schema_version",
+        "checkpoint",
+        "trained_sample_ids",
+        "provenance"
+       ],
+       "type": "object"
+      },
+      "summary": "Train using the bound {model} pack.",
+      "uses": {
+       "methods": [],
+       "values": []
+      }
+     }
+    }
+   }
+  },
+  "metrics": {
+   "recall_at_1": {
+    "definition": {
+     "aggregation": "mean over evaluable queries",
+     "bounds": [
+      0.0,
+      1.0
+     ],
+     "description": "Queries whose nearest gallery item is relevant.",
+     "direction": "maximize",
+     "id": "recall_at_1",
+     "unit": "fraction"
+    },
+    "sha256": "45945778423bda7c904909e622f9ebe15d8f8bf8fa22e813f35539b767139b6c"
+   },
+   "recall_at_5": {
+    "definition": {
+     "aggregation": "mean over evaluable queries",
+     "bounds": [
+      0.0,
+      1.0
+     ],
+     "description": "Queries with a relevant item in the top 5.",
+     "direction": "maximize",
+     "id": "recall_at_5",
+     "unit": "fraction"
+    },
+    "sha256": "94620375aa2bf93c16b9faee2edf60a2d1e4b372bc981d515a4ff144f62902e2"
+   },
+   "retrieval_map": {
+    "definition": {
+     "aggregation": "mean over evaluable queries",
+     "bounds": [
+      0.0,
+      1.0
+     ],
+     "description": "Mean over queries of average precision of the cosine ranking.",
+     "direction": "maximize",
+     "id": "retrieval_map",
+     "unit": "fraction"
+    },
+    "sha256": "cdb24c90e9310d0753f9f8dd7259fc2a825a2302e9b98c0a87834212d7e080ec"
+   }
+  },
+  "models": [
+   "toy-model"
+  ],
+  "plugins": {
+   "toy_models": {
+    "khai_api": {
+     "core": 1,
+     "op": 1
+    }
+   }
+  },
+  "scoring": {
+   "embedding.retrieval.v1": {
+    "scorer": "khai_pytorch.scoring.embedding.retrieval:RetrievalScorer"
+   }
+  },
+  "tasks": {
+   "embedding.retrieval.v1": {
+    "contract": {
+     "annotation": {
+      "data_format": "retrieval.identities",
+      "description": "One row per image with a stable sample_id, an identity label (relevance = same identity) and an optional role: query, gallery or both (default). Self matches are excluded.",
+      "prediction": "{\"embedding\": float vector (same dimension for every image)}",
+      "row_schema": {
+       "properties": {
+        "file_name": {
+         "type": "string"
+        },
+        "identity": {
+         "type": [
+          "string",
+          "integer"
+         ]
+        },
+        "role": {
+         "enum": [
+          "query",
+          "gallery",
+          "both"
+         ]
+        },
+        "sample_id": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "sample_id",
+        "file_name",
+        "identity"
+       ],
+       "type": "object"
+      }
+     },
+     "category": "embedding",
+     "description": "Embed images so that images of the same identity are nearest neighbours.",
+     "id": "embedding.retrieval.v1",
+     "metrics": [
+      {
+       "aggregation": "mean over evaluable queries",
+       "bounds": [
+        0.0,
+        1.0
+       ],
+       "description": "Mean over queries of average precision of the cosine ranking.",
+       "direction": "maximize",
+       "id": "retrieval_map",
+       "unit": "fraction"
+      },
+      {
+       "aggregation": "mean over evaluable queries",
+       "bounds": [
+        0.0,
+        1.0
+       ],
+       "description": "Queries whose nearest gallery item is relevant.",
+       "direction": "maximize",
+       "id": "recall_at_1",
+       "unit": "fraction"
+      },
+      {
+       "aggregation": "mean over evaluable queries",
+       "bounds": [
+        0.0,
+        1.0
+       ],
+       "description": "Queries with a relevant item in the top 5.",
+       "direction": "maximize",
+       "id": "recall_at_5",
+       "unit": "fraction"
+      }
+     ],
+     "options_schema": {
+      "additionalProperties": false,
+      "properties": {
+       "trace_depth": {
+        "default": 0,
+        "description": "Per evaluable query, also report top_ids (the nearest gallery items) and gt_ids (the relevant items), both in ranking order and at most this many each. 0: report neither; the measurement is unchanged.",
+        "minimum": 0,
+        "type": "integer"
+       }
+      },
+      "type": "object"
+     },
+     "protocol": "khai-retrieval-cosine-map.v2",
+     "protocol_params": {
+      "default_role": "both",
+      "gallery_roles": [
+       "gallery",
+       "both"
+      ],
+      "recall_depth": 5
+     },
+     "title": "Vision encoder evaluated by retrieval",
+     "version": "1.0.0"
+    },
+    "sha256": "8615de65bc6539df4705b9a5ad8dd92f7aed4539055f392269591b4cdbdac769"
+   }
+  },
+  "versions": {
+   "cv_contract": 1,
+   "khai_toy_models": "0.1.0"
+  }
+ },
+ "container_contract": 1,
+ "operation": "khai-op describe",
+ "operations": {
+  "check_disjoint": 1,
+  "evaluate": 1,
+  "predict": 1,
+  "probe": 1,
+  "snapshot": 1,
+  "train": 1
+ },
+ "schema_version": 1
+}

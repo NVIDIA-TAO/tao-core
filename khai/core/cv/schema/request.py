@@ -8,18 +8,17 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
     workflow: deft            # a predefined workflow (khai.core/cv/workflows/), or your own config
     deft:                     # that workflow's settings, in a block named after its id (only this block)
       iterations: 3
-    methods:                  # optional: the methods the user chose, each over defaults.py ``methods:``
-      mining: {name: knn_embedding, params: {max_samples: 500}}   # params left out stay the defaults'
-      gap_analysis: {name: astra_attribute}
+      embedding_space: example.image.v1  # artifact context, not a method parameter
+    methods:
+      mining: {name: knn_embedding, params: {top_k: 10, max_samples: 100, similarity_threshold: 0.3}}
     task: segmentation.semantic.v1   # the task profile; a list when one model serves several tasks
-    model: {id: segformer, checkpoint: hf://nvidia/segformer-b2-ade}
-    # model: {candidates: [segformer, oneformer], max_candidates: 2}   # ... or let the planner pick
+    model: {id: example-model, checkpoint: hf://example/model}
+    # model: {candidates: [example-a, example-b], max_candidates: 2}   # ... or let the planner pick
     data: {proxy: /data/val, benchmark: /data/test, mining_pool: {real: /data/pool}}
     kpi:                      # met = every objective reached and every guard held
       objectives: [{metric: miou, target: 0.45}]
       guards: [{task: system, metric: latency_ms, max: 40}]
     budget: {gpu_hours: 20, wall_clock_s: 172800}
-    gpu_devices: [0, 1]       # optional: the worker GPUs (host indexes) the gears use; all when left out
 
 Your own workflow: put its config (``khai.cv.workflow.v1``) under ``workflow:`` and its settings under a block
 named after its ``id``; it must not reuse a predefined id. Role names other documents use (``validation``,
@@ -29,34 +28,45 @@ named after its ``id``; it must not reuse a predefined id. Role names other docu
 
 from collections.abc import Mapping
 from functools import lru_cache
-from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, Union
 
-import yaml
 from pydantic import Field, model_validator
 
+from khai.core.cv import kinds as _kinds
 from khai.core.cv import kpi as M
-from khai.core.cv.schema.common import Budget, Document, Object, OpenDocument, Text
+from khai.core.cv.loading import load
+from khai.core.cv.schema.common import (
+    Budget,
+    Document,
+    Object,
+    OpenDocument,
+    Positive,
+    Sha256,
+    Text,
+)
 from khai.core.cv.schema.methods import MethodSpec
-from khai.core.cv.schema.workflow import Deployment
-from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Gear, Module, Orientation, PoolSource, Role, TargetKind
-
-_WORKFLOWS_DIR = Path(__file__).resolve().parent.parent / "workflows"
+from khai.core.cv.schema.workflow import (
+    Deployment,
+    is_single_step,
+    single_step_id,
+)
+from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Orientation, PoolSource, Role, TargetKind
 
 
 @lru_cache(maxsize=1)
 def _workflow_names() -> dict[str, str]:
     """Every predefined workflow id and alias -> its id: the names a request's settings block may use.
-    Read from the catalog's YAML identities as data (``defaults._check_workflow_names`` does the same) —
-    schema cannot import ``workflows.definitions`` without a cycle.
+    Read from the installed declarations' workflows (``declarations().workflows()``) — resolved
+    through ``loading.load`` because schema cannot import ``workflows`` (a cycle through this
+    package's ``__init__``); ``workflows.declarations._clear_caches`` drops this cache when the
+    installed value changes.
     """
     names = {}
-    for gear in ("common", *Gear.values()):
-        for path in sorted(_WORKFLOWS_DIR.glob(f"{gear}/*.yaml")):
-            config = yaml.safe_load(path.read_text())
-            names[config["id"]] = config["id"]
-            for alias in config.get("aliases", []):
-                names[alias] = config["id"]
+    declarations = load("khai.core.cv.workflows.declarations:declarations")
+    for workflow_id, config in declarations().workflows().items():
+        names[workflow_id] = workflow_id
+        for alias in config.get("aliases", []):
+            names[alias] = workflow_id
     return names
 
 
@@ -83,7 +93,7 @@ class Dataset(Document):
 
 DatasetEntry = Union[Text, Dataset]
 Pool = Annotated[dict[PoolSource, DatasetEntry], Field(min_length=1)]
-# A GPU type: words of a GPU's name (``khai.core.contracts.worker_channels.gpu_matches``)
+# A GPU type: words of a GPU's name (``khai.core.contracts.workers.gpu_matches``)
 GpuType = Annotated[str, Field(min_length=1, max_length=128, pattern=r"[A-Za-z0-9]")]
 # Host GPU indexes (``nvidia-smi``'s) a plan's gear containers get: distinct, at most ``MAX_GPU_DEVICES``.
 MAX_GPU_DEVICES = 64
@@ -95,6 +105,23 @@ class Candidates(OpenDocument):
 
     ids: list[str]
     registry_release: Optional[str] = None
+
+
+class InputArtifact(Document):
+    """A run input: an artifact the request stages into a slot before the first step, as if a step had
+    given it (``{kind, uri, sha256?}`` — ``kind`` the slot's kind id, ``uri`` the same location forms a
+    dataset accepts). ``sha256`` absent means it is computed at staging and recorded in provenance.
+    """
+
+    kind: Text
+    uri: Text
+    sha256: Optional[Sha256] = None
+
+    @model_validator(mode="after")
+    def _kind_id(self):
+        """``kind`` must be a kind id ``<owner>/<name>@<major>``."""
+        _kinds.Kind.of(self.kind)
+        return self
 
 
 class Model(Document):
@@ -170,16 +197,20 @@ class Requirements(Document):
     model_config = {"extra": "allow"}
 
     workflow: Optional[Union[Text, Object]] = None  # a predefined workflow id, or a workflow config
+    workflow_version: Optional[Positive] = None
+    # ``loop``: the plan's policy — ``optimize`` (the DEFT loop: stages until the KPI is met or the
+    # budget is spent) or ``task`` (run the workflow's stage, then wait for follow-ups or close).
+    # Absent: ``optimize`` when the KPI has a target or a guard, else ``task``.
+    loop: Optional[Literal["optimize", "task"]] = None
     task: Optional[Union[Text, list[Text]]] = None
     targets: Optional[list[str]] = None  # classes / prompts
     input: Optional[Object] = None  # {modality, format}
     model: Optional[Model] = None
     data: Optional[Annotated[dict[str, Union[DatasetEntry, Pool]], Field(min_length=1)]] = None
+    inputs: dict[str, InputArtifact] = {}  # slot -> the artifact staged into it
     kpi: Optional[Union[Kpi, Objective]] = None
     scoring: Optional[dict[str, Object]] = None  # {task_id: options}, validated by each task profile
-    # {module: {name, params}}: the methods the user chose, each over defaults.py ``methods:`` (params left
-    # out stay the defaults'); checked by the planner
-    methods: Optional[dict[Module, MethodSpec]] = None
+    methods: Optional[dict[Text, MethodSpec]] = None  # image-declared modules, names and parameters
     budget: Optional[Budget] = None
     deployment: Optional[Deployment] = None  # where the deployable model runs
     # The GPU type the plan runs on: words of the GPU's name (``A100`` for ``NVIDIA A100 80GB PCIe``). A
@@ -201,7 +232,7 @@ class Requirements(Document):
         predefined workflow (id or alias) or the custom workflow's ``id``, and only the mining pool is
         split by source; ``ValueError`` otherwise.
         """
-        custom = self.workflow.get("id") if isinstance(self.workflow, dict) else None
+        custom = _custom_id(self.workflow)
         if isinstance(self.workflow, dict) and (not isinstance(custom, str) or not custom.strip()):
             predefined = ", ".join(sorted(set(_workflow_names().values())))
             raise ValueError(
@@ -236,13 +267,29 @@ class Request(Requirements):
     schema_version: Literal[1]
     workflow: Union[Text, Object]  # checked by the planner
     task: Union[Text, list[Text]]
-    data: dict[str, Union[DatasetEntry, Pool]] = Field(min_length=1)
+    data: dict[str, Union[DatasetEntry, Pool]] = {}
+
+
+def _custom_id(workflow: Any) -> str | None:
+    """The id a custom workflow value names: a config's ``id``, or a single-step request's expanded
+    ``step_<step type>`` id; None for a predefined id or alias.
+    """
+    if not isinstance(workflow, Mapping):
+        return None
+    if "id" in workflow:
+        return workflow["id"]
+    if is_single_step(workflow):
+        return single_step_id(str(workflow["step"]))
+    return None
 
 
 def workflow_id(request: Mapping[str, Any]) -> str:
-    """The id of a request's workflow: a predefined workflow's id for its id or alias, or a custom config's
-    id.
+    """The id of a request's workflow: a predefined workflow's id for its id or alias, a custom
+    config's id, or a single-step request's expanded ``step_<step type>`` id.
     """
     if isinstance(request["workflow"], Mapping):
+        custom = _custom_id(request["workflow"])
+        if custom is not None:
+            return custom
         return request["workflow"]["id"]
     return _workflow_names().get(request["workflow"], request["workflow"])

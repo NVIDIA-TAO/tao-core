@@ -40,6 +40,20 @@ def serve(app):
         thread.join(timeout=STARTUP_TIMEOUT_SECONDS)
 
 
+class FakePlanActions:
+    """A ``plan_actions`` fake for the served gateway: records ``(owner, action, values)`` calls
+    and answers each action with its mapping entry (a value or a callable of the values)."""
+
+    def __init__(self, results):
+        self.calls = []
+        self.results = results
+
+    async def __call__(self, owner, action, values):
+        self.calls.append((owner, action, dict(values)))
+        result = self.results[action]
+        return result(values) if callable(result) else result
+
+
 class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -112,13 +126,101 @@ class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertIn(f"user {DUMMY_USER_ID}", out)
         self.assertIn("messages: 0", out)
 
-    def test_plan_commands_report_that_plans_are_not_implemented(self):
+    def test_plan_commands_report_that_plans_are_unavailable(self):
         session_id = self.new_session()
-        for command in (("plan", "list", session_id), ("plan", "show", session_id, "any-plan")):
+        for command in (
+            ("plan", "list", session_id),
+            ("plan", "show", session_id, "plan-1"),
+            ("plan", "report", session_id, "plan-1"),
+            ("plan", "stop", session_id, "plan-1", "--reason", "stop"),
+        ):
             with self.subTest(command=command):
                 code, out, err = self.run_cli(*command)
                 self.assertEqual((code, out), (1, ""))
-                self.assertIn("plans_not_implemented", err)
+                self.assertIn("plans_unavailable", err)
+
+    def test_plan_list_show_report_and_stop(self):
+        from khai.apps.gateway.app import create_app
+        from khai.apps.gateway.service import SessionService
+
+        actions = FakePlanActions(
+            {
+                "status": lambda values: (
+                    {
+                        "plans": [
+                            {"plan_id": "plan-1", "status": "executing", "next": "command"}
+                        ]
+                    }
+                    if "plan_id" not in values
+                    else {
+                        "plan_id": values["plan_id"],
+                        "status": "executing",
+                        "revision": 2,
+                        "reason": "accuracy not met",
+                        "next": "command",
+                    }
+                ),
+                "report": lambda values: {
+                    "plan_id": values["plan_id"],
+                    "state": "final",
+                    "markdown": "# KHAI run plan-1: the model meets the target\n",
+                    "record": {"header": {"record_state": "final"}},
+                },
+                "plan-command": lambda values: {
+                    "command_id": "command-1",
+                    "plan_id": values["plan_id"],
+                    "kind": values["kind"],
+                    "status": "pending",
+                },
+            }
+        )
+        server = serve(
+            create_app(
+                SessionService(self.application.sessions, plan_actions=actions)
+            )
+        )
+        with server as port:
+            session_id = self.new_session()
+
+            code, out, _ = self.run_cli("plan", "list", session_id, port=port)
+            self.assertEqual(code, 0)
+            self.assertIn("plan-1  executing  next: command", out)
+
+            code, out, _ = self.run_cli("plan", "show", session_id, "plan-1", port=port)
+            self.assertEqual(code, 0)
+            self.assertIn("plan plan-1  executing  revision 2", out)
+            self.assertIn("reason: accuracy not met", out)
+
+            code, out, _ = self.run_cli("plan", "report", session_id, "plan-1", port=port)
+            self.assertEqual(code, 0)
+            self.assertEqual(out, "# KHAI run plan-1: the model meets the target\n")
+
+            code, out, _ = self.run_cli(
+                "plan",
+                "stop",
+                session_id,
+                "plan-1",
+                "--reason",
+                "no longer needed",
+                "--request-id",
+                "req-9",
+                port=port,
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("command command-1  pending", out)
+        self.assertEqual(
+            actions.calls[-1],
+            (
+                session_id,
+                "plan-command",
+                {
+                    "plan_id": "plan-1",
+                    "kind": "stop",
+                    "text": "no longer needed",
+                    "idempotency_key": "rest-req-9",
+                },
+            ),
+        )
 
     def test_plan_queue_shows_the_sessions_plans_with_their_place_and_estimated_wait(self):
         from khai.apps.gateway.app import create_app
@@ -131,14 +233,21 @@ class CliTests(TemporaryDirectoryMixin, unittest.TestCase):
         class Plans:  # what the plan threads last saw (``PlanRuntime.progress``)
             def progress(self, owner):
                 place = {"position": 2, "queue_length": 2, "estimated_at": time.time()}
-                return {"queued": [{"plan_id": "plan-9b1c", "owner": owner, "estimated_wait_seconds": 3600, **place}]}
+                return {
+                    "queued": [
+                        {"plan_id": "plan-9b1c", "owner": owner, "estimated_wait_seconds": 3600, **place}
+                    ]
+                }
 
         server = serve(create_app(SessionService(self.application.sessions), plans=Plans()))
         port = server.__enter__()
         self.addCleanup(server.__exit__, None, None, None)
         code, out, _ = self.run_cli("plan", "queue", session_id, port=port)
         self.assertEqual(code, 0)
-        self.assertRegex(out, r"^- Plan plan-9b1c is queued - 2 of 2 in the queue - starts in about (59m 5\ds|1h 00m)\n$")
+        self.assertRegex(
+            out,
+            r"^- Plan plan-9b1c is queued - 2 of 2 in the queue - starts in about (59m 5\ds|1h 00m)\n$",
+        )
 
     def test_delete_requires_confirmation_unless_yes(self):
         session_id = self.new_session()
@@ -263,7 +372,16 @@ class ClientContractTests(unittest.TestCase):
             return httpx.Response(200, json={"api_version": 1})
 
         self.client(handler).get_plan("a/b?c", "../x")
-        self.assertEqual(seen, ["/v1/sessions/a%2Fb%3Fc/plans/..%2Fx"])
+        self.client(handler).get_plan_report("a/b?c", "../x")
+        self.client(handler).stop_plan("a/b?c", "../x", reason="stop", request_id="r")
+        self.assertEqual(
+            seen,
+            [
+                "/v1/sessions/a%2Fb%3Fc/plans/..%2Fx",
+                "/v1/sessions/a%2Fb%3Fc/plans/..%2Fx/report",
+                "/v1/sessions/a%2Fb%3Fc/plans/..%2Fx/stop",
+            ],
+        )
 
     def test_missing_optional_dependency_is_reported_not_raised(self):
         out, err = io.StringIO(), io.StringIO()

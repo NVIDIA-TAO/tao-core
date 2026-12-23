@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The model-architecture gear and the DEFT decision skeleton: one-loop workflows (SDD step order,
-what a stop ends), the KPI & Config checker and the run's outcome, the fit ladder, the NAS
-controller's search methods, Pareto, and steps that are not built yet failing at plan compilation."""
+"""One-loop workflows on the engine (SDD step order, what a stop ends), the KPI & Config checker
+and the run's outcome. (A gear's rules - the fit ladder, the student search, the Pareto pick, the
+failure modes and routing - are tested in its repository's ``tests/gear``.)"""
 
 import tempfile
 import unittest
@@ -22,7 +22,7 @@ from cv_support import (
 )
 
 from khai.core.cv.schema import ComponentSchemas
-from khai.core.cv.vocab import COMPONENT_VERSION, Answerer, Branch, Comparison, Slot, StopCause
+from khai.core.cv.vocab import COMPONENT_VERSION, Answerer, Branch, Comparison, ComponentId, Slot, StopCause
 from khai.core.errors import KhaiError
 from khai.harness.cv.errors import DecisionRequired
 from khai.harness.cv.registries.workflows import (
@@ -30,26 +30,19 @@ from khai.harness.cv.registries.workflows import (
     default_workflows,
     load_workflow,
 )
-from khai.harness.cv.runner import ComponentDescriptor, ComponentRegistry, build, gears, output_of
-from khai.harness.cv.runner.gears import BoundRunner, RunInputs, StepPlan
-from khai.harness.cv.runner.gears.common.decisions import (
+from khai.harness.cv.runner import ComponentDescriptor, ComponentRegistry, build, output_of
+from khai.harness.cv.runner.results import ResultScope, run_result
+from khai.harness.cv.runner.run_spec import run_graph
+from khai.harness.cv.runner.steps import BoundRunner, RunInputs, StepPlan, builder
+from khai.harness.cv.runner.steps.checker import (
+    STOP_CAUSES,
     Check,
     KpiChecker,
     Progress,
     bound,
-    branch_stops,
     next_branch,
+    resolve_kpi,
 )
-from khai.harness.cv.runner.gears.common.decisions.checker import CHECKER, resolve_kpi
-from khai.harness.cv.runner.gears.data_gear.decisions import (
-    PATHS,
-    check_answer,
-    check_routes,
-    default_routes,
-    failure_modes,
-)
-from khai.harness.cv.runner.results import ResultScope, run_result
-from khai.harness.cv.runner.run_spec import run_graph
 
 KPI = {
     "objectives": [{"task": "t", "metric": "m", "direction": "maximize"}],
@@ -234,48 +227,17 @@ class OneLoopWorkflowTests(unittest.TestCase):
             load_workflow(staged)  # stages are gone
 
 
-class UnbuiltStepTests(unittest.TestCase):
-    def test_every_unbuilt_step_fails_when_the_plan_compiles_naming_the_step(self):
-        for step in UNBUILT:
-            with self.subTest(step=step), self.assertRaises(KhaiError) as caught:
-                gears.steps()[step](toy_plan(), f"x_{step}", {})
-            self.assertEqual(caught.exception.code, "not_implemented")
-            self.assertIn(f"Step {step} (x_{step})", str(caught.exception))
-
-    def test_search_methods_are_checked_when_the_plan_compiles(self):
-        options = {"candidates": 2, "strategy": "rule"}
-        for method in ("weight_sharing", "agentic"):
-            with self.subTest(method=method):
-                with self.assertRaises(KhaiError) as refused:
-                    gears.steps()["search_student"](
-                        toy_plan(), "propose", {**options, "space": {"method": method}}
-                    )
-                self.assertEqual(refused.exception.code, "experimental_space")  # no opt-in
-                with self.assertRaises(KhaiError) as unbuilt:
-                    gears.steps()["search_student"](
-                        toy_plan(),
-                        "propose",
-                        {**options, "space": {"method": method, "experimental": True}},
-                    )
-                self.assertEqual(unbuilt.exception.code, "not_implemented")  # opted in, not built yet
-        plan = toy_plan()
-        gears.steps()["search_student"](
-            plan, "propose", {**options, "space": {"method": "catalog", "candidates": ["a"]}}
-        )
-        self.assertEqual(plan.steps[-1]["input"]["space"], {"method": "catalog", "candidates": ["a"]})
-
-
 class CheckerTests(unittest.TestCase):
     """The KPI & Config checker: the branch for each KPI x deployment case, then the coded stop rules."""
 
     def test_the_branch_for_each_kpi_and_deployment_case(self):
         # KPI met, latency to be met
-        self.assertEqual(next_branch(checked(0.9))["branch"], Branch.MODEL_GEAR)
+        self.assertEqual(next_branch(checked(0.9))["branch"], Branch.SYSTEM_UNMET)
         met = next_branch(checked(0.9, deployment=None))  # no deployment: nothing to fit
         self.assertEqual((met["branch"], met["cause"]), (Branch.STOP, StopCause.KPI_TARGET_REACHED))
         no_limits = Check({"objectives": TASK_KPI["objectives"]}, {"m": 0.9}, DEPLOYMENT, Progress(1, 3))
         self.assertEqual(next_branch(no_limits)["branch"], Branch.STOP)
-        self.assertEqual(next_branch(checked(0.1))["branch"], Branch.DATA_GEAR)  # KPI not met
+        self.assertEqual(next_branch(checked(0.1))["branch"], Branch.TASK_UNMET)  # KPI not met
         guarded = {
             **TASK_KPI,
             "guards": [*TASK_KPI["guards"], {"task": "t", "metric": "recall", "min": 0.3}],
@@ -283,21 +245,21 @@ class CheckerTests(unittest.TestCase):
         # An in-task guard is part of the KPI
         self.assertEqual(
             next_branch(Check(guarded, {"m": 0.9, "recall": 0.1}, DEPLOYMENT, Progress(1, 3)))["branch"],
-            Branch.DATA_GEAR,
+            Branch.TASK_UNMET,
         )
         last_round = next_branch(checked(0.9, deployment=None, progress=Progress(3, 3)))
         self.assertEqual(last_round["cause"], StopCause.KPI_TARGET_REACHED)  # the KPI rule comes first
 
     def test_the_coded_rules_that_end_the_loop(self):
-        """Rounds, data and gain end the data-gear loop with a data_gear outcome (another revision may
+        """Rounds, data and gain end the loop with a task_unmet outcome (another stage or model may
         still meet the KPI); the budget ends the plan."""
         cases = {
-            Progress(3, 3): (Branch.DATA_GEAR, StopCause.GRAPH_COMPLETED),
-            Progress(1, 3, selected=0): (Branch.DATA_GEAR, StopCause.ANNOTATED_POOL_EXHAUSTED),
-            Progress(2, 3, kept=(True, False)): (Branch.DATA_GEAR, StopCause.NO_IMPROVEMENT),
+            Progress(3, 3): (Branch.TASK_UNMET, StopCause.GRAPH_COMPLETED),
+            Progress(1, 3, selected=0): (Branch.TASK_UNMET, StopCause.ANNOTATED_POOL_EXHAUSTED),
+            Progress(2, 3, kept=(True, False)): (Branch.TASK_UNMET, StopCause.NO_IMPROVEMENT),
             Progress(1, 3, time_left_s=0.0): (Branch.STOP, StopCause.BUDGET_EXHAUSTED),
             # the teacher's loop time: the loop ends as after its last round, the plan goes on
-            Progress(1, 3, loop_time_left_s=0.0): (Branch.DATA_GEAR, StopCause.GRAPH_COMPLETED),
+            Progress(1, 3, loop_time_left_s=0.0): (Branch.TASK_UNMET, StopCause.GRAPH_COMPLETED),
         }
         for progress, expected in cases.items():
             with self.subTest(expected=expected):
@@ -314,7 +276,7 @@ class CheckerTests(unittest.TestCase):
             )
         )
         # The next round runs
-        self.assertEqual((going["branch"], going["cause"]), (Branch.DATA_GEAR, ""))
+        self.assertEqual((going["branch"], going["cause"]), (Branch.TASK_UNMET, ""))
 
     def test_the_no_gain_patience_lets_rounds_without_a_kept_candidate_go_on(self):
         """With a patience of 2, one iteration without a kept candidate lets the next iteration run;
@@ -330,25 +292,25 @@ class CheckerTests(unittest.TestCase):
             with self.subTest(kept=kept):
                 progress = Progress(len(kept), 5, kept=kept, selected=4, patience=2)
                 verdict = next_branch(checked(0.1, progress=progress))
-                self.assertEqual((verdict["branch"], verdict["cause"]), (Branch.DATA_GEAR, cause))
+                self.assertEqual((verdict["branch"], verdict["cause"]), (Branch.TASK_UNMET, cause))
         ended = next_branch(checked(0.1, progress=Progress(2, 5, kept=(False, False), patience=2)))
         self.assertIn("last 2 rounds", ended["reasons"][0])
 
     def test_an_answer_is_bounded_by_the_coded_rules(self):
         answer = {"schema_version": 1, "rationale": "keep improving"}
         self.assertEqual(
-            bound(checked(0.9), {**answer, "branch": "data_gear"})["branch"], Branch.DATA_GEAR
+            bound(checked(0.9), {**answer, "branch": "task_unmet"})["branch"], Branch.TASK_UNMET
         )
         stopped = bound(checked(0.1), {**answer, "branch": "stop"})
         self.assertEqual((stopped["branch"], stopped["cause"]), (Branch.STOP, StopCause.NO_IMPROVEMENT))
-        ended = bound(checked(0.9, progress=Progress(3, 3)), {**answer, "branch": "data_gear"})
+        ended = bound(checked(0.9, progress=Progress(3, 3)), {**answer, "branch": "task_unmet"})
         self.assertEqual(
-            (ended["branch"], ended["cause"]), (Branch.DATA_GEAR, StopCause.GRAPH_COMPLETED)
+            (ended["branch"], ended["cause"]), (Branch.TASK_UNMET, StopCause.GRAPH_COMPLETED)
         )
         for check, branch in (
-            (checked(0.1), "model_gear"),
-            (checked(0.1, progress=Progress(1, 3, time_left_s=0.0)), "data_gear"),
-            (checked(0.9, deployment=None), "model_gear"),
+            (checked(0.1), "system_unmet"),
+            (checked(0.1, progress=Progress(1, 3, time_left_s=0.0)), "task_unmet"),
+            (checked(0.9, deployment=None), "system_unmet"),
         ):
             with self.subTest(branch=branch), self.assertRaises(KhaiError) as caught:
                 bound(check, {**answer, "branch": branch})
@@ -364,15 +326,15 @@ class CheckerTests(unittest.TestCase):
             "progress": {"round": 1, "rounds": 3},
         }
         policy = KpiChecker().invoke_with_context(request, mock.Mock(control=None, decision=None))
-        self.assertEqual((policy["branch"], policy["schema_version"]), (Branch.MODEL_GEAR, 1))
+        self.assertEqual((policy["branch"], policy["schema_version"]), (Branch.SYSTEM_UNMET, 1))
         answered = KpiChecker().invoke_with_context(
             request,
             mock.Mock(
                 control=mock.Mock(deadline=None, loop_deadline=None),
-                decision={"schema_version": 1, "branch": "data_gear"},
+                decision={"schema_version": 1, "branch": "task_unmet"},
             ),
         )
-        self.assertEqual(answered["branch"], Branch.DATA_GEAR)
+        self.assertEqual(answered["branch"], Branch.TASK_UNMET)
         late = KpiChecker().invoke_with_context(
             {**request, "evaluation": {"metrics": {"m": 0.1}}},
             mock.Mock(control=mock.Mock(deadline=0.0, loop_deadline=None), decision=None),
@@ -391,26 +353,26 @@ class CheckerTests(unittest.TestCase):
             KpiChecker().invoke_with_context(request, mock.Mock(control=None, decision=None))
         ask = raised.exception.ask
         self.assertEqual(ask.point, "next_branch")
-        self.assertEqual(ask.recommendation["branch"], Branch.MODEL_GEAR)
+        self.assertEqual(ask.recommendation["branch"], Branch.SYSTEM_UNMET)
         bounded = KpiChecker().invoke_with_context(
             request,
             mock.Mock(
                 control=mock.Mock(deadline=None, loop_deadline=None),
-                decision={"schema_version": 1, "branch": "data_gear"},
+                decision={"schema_version": 1, "branch": "task_unmet"},
             ),
         )
-        self.assertEqual(bounded["branch"], Branch.DATA_GEAR)
+        self.assertEqual(bounded["branch"], Branch.TASK_UNMET)
 
     def test_the_check_step_reads_the_round_and_a_verdict_with_a_cause_ends_the_loop(self):
         plan = toy_plan()
         plan.round, plan.rounds = 1, 3
         plan.slots[Slot.EVALUATION] = output_of("i1_evaluate")
-        plan.slots[Slot.SELECTION] = output_of("i1_select")
+        plan.slots["selection"] = output_of("i1_select")
         plan.slots[Slot.ACCEPTED] = output_of("baseline")
-        gears.steps()["keep_best"](plan, "i1_best", {})
-        gears.steps()["check"](plan, "i1_check", {"deployment": DEPLOYMENT})
+        builder("keep_best")(plan, "i1_best", {})
+        builder("check")(plan, "i1_check", {"deployment": DEPLOYMENT})
         step = plan.steps[-1]
-        self.assertEqual((step["component"], step["part"]), (CHECKER, "round"))
+        self.assertEqual((step["component"], step["part"]), (ComponentId.KPI_CHECKER, "round"))
         self.assertEqual(
             step["input"]["progress"],
             {
@@ -473,7 +435,7 @@ class CheckerRunTests(unittest.TestCase):
         plan.add(
             "check",
             (
-                CHECKER,
+                ComponentId.KPI_CHECKER,
                 {
                     "schema_version": 1,
                     "evaluation": output_of("evaluate"),
@@ -482,7 +444,10 @@ class CheckerRunTests(unittest.TestCase):
                     **({"deployment": deployment} if deployment else {}),
                 },
             ),
-            branch_stops(),
+            [
+                {"path": ["cause"], "op": Comparison.EQ, "value": cause, "reason": cause}
+                for cause in STOP_CAUSES
+            ],
         )
         plan.add("next_round", ("increment", {"schema_version": 1, "value": 1}))
         plan.part = "final"
@@ -491,9 +456,9 @@ class CheckerRunTests(unittest.TestCase):
 
     def test_a_verdict_with_a_cause_ends_the_rounds_with_it_and_the_final_steps_run(self):
         for metric, deployment, progress, branch, reason in (
-            (0.9, DEPLOYMENT, {"round": 1, "rounds": 3}, "model_gear", "kpi_target_reached"),
+            (0.9, DEPLOYMENT, {"round": 1, "rounds": 3}, "system_unmet", "kpi_target_reached"),
             (0.9, None, {"round": 1, "rounds": 3}, "stop", "kpi_target_reached"),
-            (0.1, DEPLOYMENT, {"round": 3, "rounds": 3}, "data_gear", "graph_completed"),
+            (0.1, DEPLOYMENT, {"round": 3, "rounds": 3}, "task_unmet", "graph_completed"),
         ):
             with self.subTest(reason=reason, branch=branch):
                 run = self.run_graph(metric, deployment, progress)
@@ -515,48 +480,6 @@ class CheckerRunTests(unittest.TestCase):
         self.assertEqual(run["steps"]["next_round"]["status"], "completed")
 
 
-
-
-
-
-class DataGearDecisionTests(unittest.TestCase):
-    REPORT = {
-        "failures": [
-            {"id": "f2", "kind": "missed", "slice": None, "rank": 2, "sample_ids": ["c"]},
-            {"id": "f1", "kind": "confused", "slice": "small", "rank": 1, "sample_ids": ["a", "b"]},
-        ]
-    }
-
-    def test_failure_modes_default_to_the_report_groups_and_answers_stay_inside_it(self):
-        answer = failure_modes(self.REPORT)
-        self.assertEqual(
-            [(m["failure_id"], m["root_cause"]) for m in answer["failure_modes"]],
-            [("f1", "unmapped_failure"), ("f2", "unmapped_failure")],
-        )
-        self.assertIs(check_answer(self.REPORT, answer), answer)
-        self.assertIsNone(failure_modes({"failures": []}))
-        bad = {
-            "schema_version": 1,
-            "failure_modes": [
-                {"failure_id": "f1", "mode": "m", "root_cause": "label_noise", "samples": ["c"]}
-            ],
-        }
-        with self.assertRaises(KhaiError):
-            check_answer(self.REPORT, bad)  # samples of another group
-
-    def test_routing_sends_each_kind_down_a_configured_path(self):
-        self.assertEqual([path.value for path in PATHS], ["mine", "augment", "generate"])
-        self.assertEqual(
-            default_routes(["missed", "confused"], list(PATHS)), {"missed": "mine", "confused": "mine"}
-        )
-        self.assertEqual(default_routes(["missed"], [PATHS[1]]), {"missed": "augment"})
-        answer = {"schema_version": 1, "routes": {"missed": "augment", "confused": "mine"}}
-        self.assertEqual(check_routes(answer, ["missed", "confused"], list(PATHS)), answer["routes"])
-        for routes in ({"missed": "generate", "confused": "mine"}, {"missed": "mine"}):
-            with self.subTest(routes=routes), self.assertRaises(KhaiError):
-                check_routes(
-                    {"schema_version": 1, "routes": routes}, ["missed", "confused"], list(PATHS[:2])
-                )
 
 
 
@@ -585,8 +508,9 @@ class RunOutcomeOnTheFixtureTests(unittest.TestCase):
             "revision": 1,
             "decisions": {"answerer": "policy"},
             "workflow": workflow,
-            "workflow_version": 1,
+            "workflow_version": 2 if workflow == MINING_DEFT["id"] else 1,
             "settings": settings,
+            "methods": self.inputs["methods"],
             "binding": "mgd-cpu",
             "checkpoint": self.inputs["checkpoint"],
             "datasets": self.inputs["datasets"],
@@ -598,6 +522,7 @@ class RunOutcomeOnTheFixtureTests(unittest.TestCase):
         RunResult)."""
         settings = {
             "iterations": iterations,
+            "embedding_space": self.inputs["embedding_space"],
             "deployment": DEPLOYMENT,
         }
         inputs = RunInputs(
@@ -607,6 +532,7 @@ class RunOutcomeOnTheFixtureTests(unittest.TestCase):
             Answerer.POLICY,
             self.KPI,
             settings=settings,
+            methods=self.inputs["methods"],
         )
         bound = BoundRunner(self.runner, self.binding)
         run = self.runner.run(build(bound, inputs, mining_workflows()))
@@ -634,23 +560,23 @@ class RunOutcomeOnTheFixtureTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "not_implemented")
         self.assertIn("Step fit ", str(caught.exception))  # no graph: nothing can run
 
-    def test_a_teacher_that_meets_the_kpi_with_deployment_limits_ends_with_a_model_gear_outcome(self):
+    def test_a_teacher_that_meets_the_kpi_with_deployment_limits_ends_with_a_system_unmet_outcome(self):
         self.runner, self.binding, self.inputs = mgd_fixture(self.root)
         run, result = self.run_spec(iterations=2)
         # The run ends here
         self.assertEqual((run["status"], run["reason"]), ("stopped", "kpi_target_reached"))
-        self.assertEqual(self.runner.result(run["id"], "baseline_check")["branch"], "data_gear")
-        self.assertEqual(self.runner.result(run["id"], "i1_check")["branch"], "model_gear")
+        self.assertEqual(self.runner.result(run["id"], "baseline_check")["branch"], "task_unmet")
+        self.assertEqual(self.runner.result(run["id"], "i1_check")["branch"], "system_unmet")
         self.assertEqual(run["steps"]["i2_gap"]["status"], "skipped")
         self.assertEqual(
             (result["outcome"], result["kpi_status"], result["stop_reason"]),
-            ("model_gear", "met", "target_met"),
+            ("system_unmet", "met", "target_met"),
         )
         self.assertEqual(
             result["best_checkpoint"], self.runner.result(run["id"], "i1_train")["checkpoint"]
         )
 
-    def test_a_round_without_gain_ends_the_run_with_a_data_gear_outcome(self):
+    def test_a_round_without_gain_ends_the_run_with_a_task_unmet_outcome(self):
         self.runner, self.binding, self.inputs = non_learning_mgd_fixture(self.root)
         run, result = self.run_spec(iterations=2)
         # Contract reason: no_gain
@@ -658,7 +584,7 @@ class RunOutcomeOnTheFixtureTests(unittest.TestCase):
         self.assertEqual(self.runner.result(run["id"], "i1_check")["cause"], StopCause.NO_IMPROVEMENT)
         self.assertEqual(
             (result["outcome"], result["kpi_status"], result["stop_reason"]),
-            ("data_gear", "unmet", "no_gain"),
+            ("task_unmet", "unmet", "no_gain"),
         )
 
 

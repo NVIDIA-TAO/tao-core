@@ -6,11 +6,12 @@ A ``Document`` is a wire contract: it is validated the way it travels, as JSON (
 values as strings; unknown fields rejected). ``Model.check(value)`` validates a plain dict and returns it
 unchanged, so digests over the dict stay stable; ``Model.parse(value)`` returns the typed object.
 ``Model.model_json_schema()`` is the JSON Schema. Pydantic stays inside ``khai.core.cv``.
+``SCHEMA_VERSION`` is the ``schema_version`` every versioned CV document carries.
 """
 
 import json
 from collections.abc import Mapping
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, get_args
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -68,3 +69,6 @@ class Versioned(Document):
     """A request or result that carries ``schema_version: 1``."""
 
     schema_version: Literal[1]
+
+
+SCHEMA_VERSION: int = get_args(Versioned.model_fields["schema_version"].annotation)[0]

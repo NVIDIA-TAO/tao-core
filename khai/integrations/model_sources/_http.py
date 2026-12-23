@@ -73,13 +73,13 @@ class HttpSource:
 
     def _http(self) -> Any:
         if self._client is None:
-            import httpx
+            import httpx  # optional: apps
 
             self._client = httpx.Client(timeout=TIMEOUT_SECONDS)
         return self._client
 
     def _get_json(self, url: str, uri: str, **options: Any) -> Any:
-        import httpx
+        import httpx  # optional: apps
 
         try:
             response = self._http().get(url, **options)
@@ -96,7 +96,7 @@ def stream_to(
     progress: Callable[[int], None],
 ) -> None:
     """Stream ``url`` into ``destination``; ``request`` is the URI (for errors) and its headers."""
-    import httpx
+    import httpx  # optional: apps
 
     uri, headers = request
     try:

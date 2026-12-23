@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Component contracts: what a DEFT step's component is, and the request / result model of each component
-kind.
+"""The engine's component interface, its own decisions, and contracts exchanged by images.
 
-Every step is a component: a versioned request -> result function. The runner's engine (khai.harness)
-registers and invokes components and checks every request and result against these models (as JSON Schema,
-specialized per binding where a task narrows them, e.g. an evaluator's metric bounds); khai.op implements the
-components that do the work. Both sides read the contracts from here, so neither imports the other's
-internals. ``KINDS`` maps each ``vocab.ComponentKind`` to its (request, result) models.
+``KINDS`` holds only keep-best and the KPI checker. Images declare all other components,
+including bound model operations, with their own JSON Schemas in ``components.yaml``.
+``AnalysisRequest`` (and its nested types) connects prediction to analysis; ``Selection``
+connects selection to training; ``Exported`` connects export to compilation.
+DeploymentCheck is the measured result that the host and model gear consume.
 """
 
 from collections.abc import Mapping
@@ -16,40 +15,21 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Annotated, Any, Literal, Optional, Protocol
 
-from pydantic import AfterValidator, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, ConfigDict, Field
 
-from khai.core.cv.kpi import Guard, Kpi
+from khai.core.cv.kpi import Kpi
 from khai.core.cv.schema.common import (
-    Deployment,
     Document,
     Fraction,
-    Identifier,
-    NonNegativeFloat,
     Object,
     OpenDocument,
     Ref,
-    Sha256,
     Text,
     Versioned,
 )
-from khai.core.cv.schema.deploy import HardwareProfile, Measurement, MeasureTarget
-from khai.core.cv.schema.export import CALIBRATED_PRECISIONS, Calibration
-from khai.core.cv.schema.methods import MethodSpec
-from khai.core.cv.schema.workflow import HyperparameterSpace, SelectionPolicy
+from khai.core.cv.schema.deploy import Measurement, MeasureTarget
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import (
-    Branch,
-    ComponentKind,
-    Disposition,
-    FitAction,
-    HpoMethod,
-    Method,
-    Precision,
-    QuantizedPrecision,
-    Role,
-    RoutingReason,
-    RoutingStatus,
-)
+from khai.core.cv.vocab import Branch, ComponentKind, Role
 
 
 @dataclass(frozen=True)
@@ -63,13 +43,17 @@ class ComponentSchemas:
 
 
 class ComponentDescriptor(Document):
-    """A registered component's identity (keyword construction; Python values are coerced, not only JSON)."""
+    """A registered component's identity (keyword construction; Python values are coerced, not only JSON).
+    ``kind`` is free text for display: a kind of ``KINDS`` names a contract (the schemas a
+    component registered without its own takes); a component a gear declares
+    (``components.yaml``) carries its own schemas and any kind text.
+    """
 
     model_config = ConfigDict(strict=False)
 
     id: Text
     version: Text
-    kind: ComponentKind
+    kind: Annotated[ComponentKind | Text, Field(union_mode="left_to_right")]
     task_profiles: tuple[str, ...] = ()
     description: str = ""
     binding_digest: str = ""
@@ -99,12 +83,10 @@ Ids = list[Text]
 UniqueIds = Annotated[list[Text], AfterValidator(_unique), Field(json_schema_extra={"uniqueItems": True})]
 
 
-# ---- analysis and routing (data gear) ----------------------------------------------------------------------
+# ---- analysis (the task analyzer tao-khai registers for every model) ---------------------------------------
 class AnalysisContext(Document):
-    """The proxy-set evaluation an analysis is about: checkpoint, dataset (its manifest), predictions,
-    protocol and label map. ``snapshot`` is the proxy set's snapshot bundle, so its images are staged with
-    the analysis: a gap-analysis method that looks at them (``astra_attribute`` shows them to a VLM) reads
-    them from it.
+    """The proxy-set evaluation an analysis is about: checkpoint, dataset, predictions, protocol, label map
+    and the proxy snapshot itself (a gap analysis that looks at the images is staged with them).
     """
 
     dataset_role: Literal[Role.PROXY.value]
@@ -134,7 +116,12 @@ class AnalysisRequest(Versioned):
     """
 
     task_profile: Text
-    records: Optional[list[Object]] = Field(None, min_length=1)  # absent: the context's dataset rows and predictions
+    iteration: Optional[int] = Field(
+        None, ge=1
+    )  # the DEFT round the analyzed evaluation belongs to
+    records: Optional[list[Object]] = Field(
+        None, min_length=1
+    )  # absent: the context's dataset rows and predictions
     root: Optional[Text] = None
     options: Optional[Object] = None
     gallery_ids: Optional[UniqueIds] = Field(None, min_length=1)
@@ -143,142 +130,9 @@ class AnalysisRequest(Versioned):
     failure_options: Optional[FailureOptions] = None
 
 
-class FailureEvidence(Document):
-    """One sample's evidence for a failure: its severity and measurements."""
-
-    sample_id: Text
-    severity: Fraction
-    measurements: Object
-
-
-class Failure(Document):
-    """One ranked failure group: its kind, slice, support, affected samples and priority score."""
-
-    id: Text
-    kind: Text
-    slice: Optional[str]
-    support: int = Field(ge=1)
-    affected_count: int = Field(ge=1)
-    affected_fraction: Fraction
-    mean_hardness: Optional[float] = Field(None, ge=0)
-    priority_score: float = Field(ge=0)
-    sample_ids: UniqueIds = Field(min_length=1)
-    rank: int = Field(ge=1)
-    selectors: Optional[Object] = None
-    evidence: Optional[list[FailureEvidence]] = None
-    evidence_truncated: Optional[bool] = None
-
-
-class GapAnalysis(Versioned):
-    """The ``analyzer`` result: the ranked failures of the analyzed samples, the ranking policy, limitations
-    and provenance.
-    """
-
-    task_profile: Text
-    sample_count: int = Field(ge=1)
-    failures: list[Failure]
-    hypotheses: list[Object]
-    ranking_policy: Object
-    limitations: list[Text]
-    provenance: Object
-    gap_report: Optional[Object] = None
-    context: Optional[AnalysisContext] = None
-    summary: Optional[Object] = None
-
-
-class ReportWithContext(GapAnalysis):
-    """A ``GapAnalysis`` with its proxy ``context``, as routing and mining read it."""
-
-    context: AnalysisContext
-
-
-class ComponentCall(Document):
-    """A call to a registered component: its id, exact version and configuration."""
-
-    component_id: Text
-    version: Text
-    configuration: Object
-
-
-class RoutingRequest(Document):
-    """The ``routing`` request: the analyzed report with its proxy context. ``rules``: the failure kinds
-    routed without a decision, each to its fix. ``paths``: the fix each configured path applies (``mine``,
-    ``augment``, ``generate``); a routing decision sends a kind without a rule down one of them.
-    """
-
-    report: ReportWithContext
-    rules: dict[str, ComponentCall]
-    paths: dict[str, ComponentCall] = {}
-
-
-class RoutingDecisionItem(Document):
-    """Routing's decision for one failure: propose its rule's fix or send it to review, with the query
-    samples.
-    """
-
-    failure_id: Text
-    disposition: Disposition
-    reason_code: RoutingReason
-    component: Optional[ComponentCall]
-    selectors: Object
-    query_sample_ids: UniqueIds = Field(min_length=1)
-
-
-class RoutingResult(Versioned):
-    """The ``routing`` result: one decision per failure and the overall status, tied to the report and the
-    rules by digest.
-    """
-
-    task_profile: Text
-    report_digest: Sha256
-    rules_digest: Sha256
-    status: RoutingStatus
-    decisions: list[RoutingDecisionItem]
-
-
-# ---- model operations (one binding) ------------------------------------------------------------------------
-class PredictRequest(Versioned):
-    """The ``inferencer`` request: predict with a checkpoint on a dataset."""
-
-    checkpoint: Ref
-    dataset: Ref
-    scoring: Optional[Object] = None
-
-
-class PredictResult(Versioned):
-    """The ``inferencer`` result: the predictions and the analyzer request built from them."""
-
-    analysis_request: AnalysisRequest
-    predictions: Ref
-    assets: list[Ref]
-    provenance: Object
-
-
-class EvaluateRequest(Versioned):
-    """The ``evaluator`` request: score a checkpoint on the proxy or the benchmark dataset."""
-
-    checkpoint: Ref
-    dataset: Ref
-    dataset_role: Literal[Role.PROXY.value, Role.BENCHMARK.value]
-    scoring: Optional[Object] = None
-
-
-class EvaluationResult(Versioned):
-    """The ``evaluator`` result: the task's metrics under its protocol, with the predictions and the model's
-    embedding of each row (``embeddings``: always present, null when the model's predictions are not embeddings).
-    On the proxy it also carries the gap analyzer's request (records by reference: its context's dataset and
-    predictions), so a round analyzes and mines from this evaluation without scoring the proxy again.
-    """
-
-    metrics: dict[str, float]  # narrowed per binding to the task's metrics and their bounds
-    protocol: str
-    predictions: Ref
-    assets: list[Ref]
-    provenance: Object
-    analysis_request: Optional[AnalysisRequest] = None
-    embeddings: Optional[Ref]  # required, null when none (a later step reads it by path)
-
-
+# A gear's selecting component returns it and a ``train`` request reads it (``TrainRequest.selection``).
+# The docstrings of this module's models travel as ``description`` in the schemas the gears generate
+# from them: a reworded docstring changes those documents.
 class Selection(Versioned):
     """The ``enhancer`` result: the pool samples mined for the round and their training manifest."""
 
@@ -287,81 +141,6 @@ class Selection(Versioned):
     pool: Ref
     training_manifest: Ref
     provenance: Object
-
-
-# Exactly one training source: ``training``, or ``pool`` together with ``selection``.
-_ONE_TRAINING_SOURCE = {
-    "oneOf": [
-        {"required": ["training"], "not": {"anyOf": [{"required": ["pool"]}, {"required": ["selection"]}]}},
-        {"required": ["pool", "selection"], "not": {"required": ["training"]}},
-    ]
-}
-
-
-class TrainRequest(Versioned):
-    """The ``trainer`` request: train from ``checkpoint``, validating on ``validation``. Its data is either
-    ``pool`` + ``selection`` (DEFT: a mined selection) or ``training`` (the train workflow), never both and
-    never neither; the published JSON Schema says the same (``oneOf``).
-    """
-
-    model_config = ConfigDict(json_schema_extra=_ONE_TRAINING_SOURCE)
-
-    checkpoint: Ref
-    validation: Ref
-    pool: Optional[Ref] = None
-    selection: Optional[Selection] = None
-    training: Optional[Ref] = None
-    epochs: Optional[int] = Field(None, ge=1)
-    hyperparameters: Optional[Object] = None  # a trial's tuned values (flat dot path -> value)
-
-    @model_validator(mode="after")
-    def _one_training_source(self) -> "TrainRequest":
-        """``training``, or ``pool`` together with ``selection``; ``ValueError`` for anything else."""
-        selected = self.pool is not None and self.selection is not None
-        partial = (self.pool is None) != (self.selection is None)
-        if partial or selected == (self.training is not None):
-            raise ValueError("give either training, or pool together with selection")
-        return self
-
-
-class TrainResult(Versioned):
-    """The ``trainer`` result: the trained checkpoint and the sample ids it trained on, and the trainer's
-    own files it kept (``artifacts``: file name -> reference, such as its training log and resume state).
-    """
-
-    checkpoint: Ref
-    trained_sample_ids: Ids
-    provenance: Object
-    artifacts: dict[Text, Ref] = {}
-
-
-# ---- data selection ----------------------------------------------------------------------------------------
-class SelectRequest(Versioned):
-    """The ``enhancer`` request: the report and its routing, the proxy and pool to mine, the held-out
-    datasets, the selection policy and the sample ids already trained on (one list per round).
-    """
-
-    report: ReportWithContext
-    routing: RoutingResult
-    proxy: Ref
-    pool: Ref
-    heldout: list[Ref]
-    configuration: SelectionPolicy
-    exclude: list[Ids]
-
-
-class PoolCheckRequest(Versioned):
-    """The ``checker`` request: the mining pool and the sample ids already trained on."""
-
-    pool: Ref
-    exclude: list[Ids]
-
-
-class PoolCheckResult(Versioned):
-    """The ``checker`` result: how many pool samples are unused, and what identifies a sample."""
-
-    count: int = Field(ge=0)
-    identity_policy: Text
 
 
 # ---- checkpoint choice -------------------------------------------------------------------------------------
@@ -397,19 +176,13 @@ class CheckpointChoice(Versioned):
     evaluation: Evaluation
 
 
-# ---- model-architecture gear -------------------------------------------------------------------------------
+# ---- the open request and the measure result ---------------------------------------------------------------
 class GearRequest(OpenDocument):
     """The request of every model-gear kind and of the labeler, verifier and KPI checker: open until their
     operations are built.
     """
 
     ask: bool = False  # true: park on the decision and let the answerer decide; the rule recommends
-
-
-class StudentEntry(OpenDocument):
-    """One student in a model-gear result, by ``id``."""
-
-    id: Text
 
 
 class DeploymentCheck(OpenDocument):
@@ -426,91 +199,6 @@ class DeploymentCheck(OpenDocument):
     checkpoint: Optional[Ref] = None
 
 
-class StudentProposal(OpenDocument):
-    """The ``student-searcher`` result: the students to try."""
-
-    students: list[StudentEntry]
-
-
-class Distilled(OpenDocument):
-    """The ``distiller`` result: the distilled ``students``, or the one distilled ``student``."""
-
-    students: Optional[list[StudentEntry]] = None
-    student: Optional[Ref] = None
-
-
-class StudentScores(OpenDocument):
-    """The ``student-evaluator`` result: each student's scores."""
-
-    scores: list[StudentEntry]
-
-
-class ParetoChoice(OpenDocument):
-    """The ``pareto-selector`` result: the front, whether it still improves, the chosen student and whether
-    its guards hold.
-    """
-
-    front: list
-    improved: bool
-    chosen: Optional[str] = None
-    student: Optional[Object] = None
-    guards_hold: Optional[bool] = None
-
-
-class QuantizeRequest(Versioned):
-    """The ``quantizer`` request: quantize ``checkpoint`` of the bound model (``model``, ``pack`` and its
-    ``config``, so the worker can load it) to ``precision`` with the resolved quantize method (the Job's
-    options), calibrating INT8 / FP8 on ``calibration`` (a dataset of role ``calibration_role``).
-    """
-
-    model: Text
-    pack: str  # the pack directory, or "" for the image's built-in pack of ``model``
-    config: Object = {}
-    checkpoint: Ref
-    precision: QuantizedPrecision
-    calibration: Optional[Ref] = None
-    calibration_role: Optional[Role] = None
-
-    @model_validator(mode="after")
-    def _calibration(self) -> "QuantizeRequest":
-        """INT8 / FP8 name their calibration dataset and its role; FP16 names neither."""
-        calibrated = self.precision in CALIBRATED_PRECISIONS
-        given = self.calibration is not None and self.calibration_role is not None
-        if calibrated and not given:
-            raise ValueError(f"{self.precision} quantization needs calibration and calibration_role")
-        if not calibrated and (self.calibration is not None or self.calibration_role is not None):
-            raise ValueError(f"{self.precision} quantization is not calibrated")
-        return self
-
-
-class Quantized(Versioned):
-    """The ``quantizer`` result: the quantized checkpoint (weights with the quantizer state,
-    ``ArtifactSchema.QUANTIZED_CHECKPOINT``), how it was quantized and the modules left unquantized.
-    """
-
-    checkpoint: Ref
-    precision: QuantizedPrecision
-    method: Method
-    excluded: list[Text] = []  # module-name patterns left unquantized
-    calibration: Optional[Calibration] = None
-    provenance: Object
-
-    @model_validator(mode="after")
-    def _calibrated(self) -> "Quantized":
-        """INT8 / FP8 report their calibration; FP16 has none."""
-        if (self.precision in CALIBRATED_PRECISIONS) != (self.calibration is not None):
-            raise ValueError("calibration is reported exactly for int8 / fp8")
-        return self
-
-
-class ExportRequest(Versioned):
-    """The ``exporter`` request (a binding's ``export.<model>``): export ``checkpoint`` (quantized or not) as
-    ONNX graphs with ``export.json`` (``khai.export.v1``).
-    """
-
-    checkpoint: Ref
-
-
 class Exported(Versioned):
     """The ``exporter`` result: ``export.json`` (``ArtifactSchema.EXPORT_METADATA``) and every file it lists
     (graphs, external data, sidecars).
@@ -521,226 +209,32 @@ class Exported(Versioned):
     provenance: Object
 
 
-class CompileRequest(Versioned):
-    """The ``compiler`` request: build an engine for ``deployment`` from each graph of the export (every
-    graph, or those ``graphs`` names), reusing ``timing_cache`` when given.
+# ---- the checker -------------------------------------------------------------------------------------------
+class Unmet(Document):
+    """What an evaluation leaves unmet: the metrics of the KPI objectives whose target it does not
+    reach, and the metrics of the guards that do not hold (an in-task guard it breaks; a deployment
+    limit, which no evaluation measures).
     """
 
-    model: Text
-    exported: Exported
-    deployment: Deployment
-    graphs: list[Identifier] = []  # empty: every graph of export.json
-    timing_cache: Optional[Ref] = None
-
-    @model_validator(mode="after")
-    def _unique_graphs(self) -> "CompileRequest":
-        """A graph is named once."""
-        if len(self.graphs) != len(set(self.graphs)):
-            raise ValueError("a graph is named once")
-        return self
-
-
-class CompiledEngine(Document):
-    """One graph's engine (``ArtifactSchema.TRT_ENGINE``) and its ``engine.json``
-    (``ArtifactSchema.ENGINE_METADATA``).
-    """
-
-    graph: Identifier
-    engine: Ref
-    metadata: Ref
-
-
-class Compiled(Versioned):
-    """The ``compiler`` result: one engine per graph, the checkpoint the export came from (what measurements
-    and scores of the engines name), their precision, the hardware they were built on (and run on only) and
-    the timing cache after the build, for the next build to reuse.
-    """
-
-    engines: list[CompiledEngine] = Field(min_length=1)
-    checkpoint: Ref
-    precision: Precision
-    hardware: HardwareProfile
-    timing_cache: Optional[Ref] = None
-    provenance: Object
-
-    @model_validator(mode="after")
-    def _one_engine_per_graph(self) -> "Compiled":
-        """Each graph has one engine."""
-        graphs = [entry.graph for entry in self.engines]
-        if len(graphs) != len(set(graphs)):
-            raise ValueError("each graph has one engine")
-        return self
-
-
-def _samples_with_role(dataset: Optional[Ref], role: Optional[Role]) -> None:
-    """``ValueError`` unless a dataset and its role are given together or not at all."""
-    if (dataset is None) != (role is None):
-        raise ValueError("dataset and dataset_role are given together")
-
-
-class EngineMeasureRequest(Versioned):
-    """A ``deployment-checker`` request on engines: time the ``compiled`` engines (every one, or those
-    ``graphs`` names) on the deployment target and judge the KPI's ``system`` ``guards``; feed samples of
-    ``dataset`` (role ``dataset_role``) when given, else inputs of the engines' shapes and types.
-    """
-
-    model: Text
-    compiled: Compiled
-    deployment: Deployment
-    guards: list[Guard] = []
-    graphs: list[Identifier] = []
-    dataset: Optional[Ref] = None
-    dataset_role: Optional[Role] = None
-    method: Optional[MethodSpec] = None
-
-    @model_validator(mode="after")
-    def _samples(self) -> "EngineMeasureRequest":
-        """Samples name their role."""
-        _samples_with_role(self.dataset, self.dataset_role)
-        return self
-
-
-class EngineEvaluateRequest(Versioned):
-    """A ``student-evaluator`` request on engines: run the ``compiled`` engines on ``dataset`` (role
-    ``dataset_role``), fed as ``exported``'s ``export.json`` says (preprocessing, tokenizer sidecars), and
-    score the predictions with the task's shared evaluation (``method``: ``measure.trt_accuracy``).
-    """
-
-    model: Text
-    compiled: Compiled
-    exported: Exported
-    dataset: Ref
-    dataset_role: Role
-    kpi: Optional[Kpi] = None
-    method: Optional[MethodSpec] = None
-
-
-class EngineEvaluation(Versioned):
-    """An engine evaluation: the task's metrics, the checkpoint the engines came from, the predictions
-    (``ArtifactSchema.PREDICTIONS``) and the hardware the engines ran on.
-    """
-
-    metrics: dict[str, float]
-    checkpoint: Ref
-    predictions: Optional[Ref] = None
-    hardware: HardwareProfile
-    provenance: Object
-
-
-class FitRung(Document):
-    """One rung the fit ladder tried: the action, the quantized checkpoint, its metrics, the drop of every
-    gated metric against the baseline (baseline minus rung, in the metric's own units, for metrics where
-    higher is better), the deployment measurements when a target measured it, and whether it held.
-    """
-
-    action: FitAction
-    precision: Optional[QuantizedPrecision] = None
-    checkpoint: Optional[Ref] = None
-    metrics: dict[str, float] = {}
-    drop: dict[str, float] = {}
-    measured: Optional[Object] = None
-    holds: bool
-    reason: Optional[Text] = None
-
-
-class Fitted(Versioned):
-    """The ``fitter`` result: the rung kept (``action``; ``stop`` when none held), whether it meets every
-    limit, the kept model, the baseline metrics the drops compare against, the largest drop allowed and every
-    rung tried in order.
-    """
-
-    action: FitAction
-    holds: bool
-    model: Optional[Ref] = None
-    baseline: dict[str, float] = {}
-    max_drop: Optional[NonNegativeFloat] = None
-    rungs: list[FitRung] = []
-
-    @model_validator(mode="after")
-    def _kept_model(self) -> "Fitted":
-        """A rung that holds keeps a model."""
-        if self.holds and self.model is None:
-            raise ValueError("a fit that holds names its model")
-        return self
-
-
-# ---- HPO gear -----------------------------------------------------------------------------------------
-class TrialRecord(Document):
-    """One finished trial, as the proposer reads it in the request's ``history``."""
-
-    hyperparameters: Optional[Object] = None
-    evaluation: Optional[Object] = None
-
-
-class TrialProposalRequest(Versioned):
-    """The ``trial-proposer`` request: the resolved search space, the method, the trial counter and the
-    finished trials so far (``history``); ``base_config`` the model config a trial's values apply over.
-    """
-
-    model: Text
-    space: HyperparameterSpace  # resolved: every param's ``type`` filled
-    method: HpoMethod
-    seed: int = Field(ge=0)
-    trial: int = Field(ge=1)
-    trials: int = Field(ge=1)
-    default_first: bool
-    base_config: Object
-    grid_points: int = Field(ge=2)
-    sample_attempts: int = Field(ge=1)
-    history: list[TrialRecord]
-
-
-class TrialProposal(Versioned):
-    """The ``trial-proposer`` result: one trial's hyperparameters (``{}`` for the default trial), whether
-    it is the default, and how many sampling attempts the proposal took.
-    """
-
-    trial: int = Field(ge=1)
-    hyperparameters: Object
-    default: bool
-    attempts: int = Field(ge=1)
-
-
-# ---- data-gear enrichment and the checker (skeleton: open until their operations land) ---------------------
-class Enriched(OpenDocument):
-    """The ``labeler`` / ``verifier`` result: the round's labelled or verified samples; the ``rejected``
-    ones go back to routing.
-    """
-
-    rows: Optional[Ref] = None
-    count: Optional[int] = Field(None, ge=0)
-    rejected: Optional[int] = Field(None, ge=0)
+    objectives: list[Text] = []
+    guards: list[Text] = []
 
 
 class CheckResult(OpenDocument):
-    """The ``kpi-checker`` result: the KPI & Config checker's branch after an evaluation, and why."""
+    """The ``kpi-checker`` result (the verdict): what is unmet after an evaluation (``branch``:
+    ``vocab.Branch``; ``unmet``: the objectives and guards by metric), and why.
+    """
 
     branch: Branch
     reasons: list[str] = []
+    unmet: Unmet = Unmet()
 
 
+# The kinds tao-khai registers a component of without its own schemas, each with its (request,
+# result) models. A gear's kinds are not here: its components carry their schemas.
 KINDS = {
-    ComponentKind.ANALYZER: (AnalysisRequest, GapAnalysis),
-    ComponentKind.ROUTING: (RoutingRequest, RoutingResult),
-    ComponentKind.INFERENCER: (PredictRequest, PredictResult),
-    ComponentKind.EVALUATOR: (EvaluateRequest, EvaluationResult),
-    ComponentKind.TRAINER: (TrainRequest, TrainResult),
-    ComponentKind.ENHANCER: (SelectRequest, Selection),
-    ComponentKind.CHECKER: (PoolCheckRequest, PoolCheckResult),
     ComponentKind.CHECKPOINT_SELECTOR: (CheckpointChoiceRequest, CheckpointChoice),
-    ComponentKind.DEPLOYMENT_CHECKER: (GearRequest, DeploymentCheck),
-    ComponentKind.STUDENT_SEARCHER: (GearRequest, StudentProposal),
-    ComponentKind.DISTILLER: (GearRequest, Distilled),
-    ComponentKind.STUDENT_EVALUATOR: (GearRequest, StudentScores),
-    ComponentKind.PARETO_SELECTOR: (GearRequest, ParetoChoice),
-    ComponentKind.QUANTIZER: (QuantizeRequest, Quantized),
-    ComponentKind.EXPORTER: (ExportRequest, Exported),
-    ComponentKind.COMPILER: (CompileRequest, Compiled),
-    ComponentKind.FITTER: (GearRequest, Fitted),
-    ComponentKind.LABELER: (GearRequest, Enriched),
-    ComponentKind.VERIFIER: (GearRequest, Enriched),
     ComponentKind.KPI_CHECKER: (GearRequest, CheckResult),
-    ComponentKind.TRIAL_PROPOSER: (TrialProposalRequest, TrialProposal),
 }
 
 
@@ -752,7 +246,12 @@ def _schemas(kind: ComponentKind | str) -> tuple[dict[str, Any], dict[str, Any]]
 
 
 def kind_schemas(kind: ComponentKind | str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """(request, result) JSON Schemas of a component kind (fresh copies; ``ValueError`` for an unknown
-    kind).
+    """(request, result) JSON Schemas of a kind of ``KINDS`` (fresh copies). ``ValueError`` naming
+    a kind that has no contract here: a gear's kind, whose schemas its ``components.yaml`` carries.
     """
-    return deepcopy(_schemas(kind))
+    if kind not in {member.value for member in KINDS}:
+        raise ValueError(
+            f"No contract for component kind {str(kind)!r} in tao-khai: the kinds are"
+            f" {sorted(member.value for member in KINDS)}; a gear's component carries its own schemas"
+        )
+    return deepcopy(_schemas(str(kind)))

@@ -13,7 +13,7 @@ import os
 import signal
 import sqlite3
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -36,9 +36,13 @@ from pydantic import ValidationError as DocumentValidationError
 
 from khai.core.contracts.jobs import ResourceRequirements
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration, machine_identity
+from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.errors import KhaiError, ValidationError
+from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.compute import connections
 from khai.integrations.compute.transport import validate_timeout
+from khai.integrations.compute.workers import docker, entrypoint
+from khai.integrations.compute.workers import service as worker_service
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.settings import (
     DEFAULT_FINISHED_PLAN_RETENTION_SECONDS,
@@ -48,7 +52,10 @@ from khai.integrations.compute.workers.settings import (
 )
 from khai.integrations.compute.workers.settings import SCHEMA_VERSION as SCHEMA_VERSION
 from khai.integrations.compute.workers.settings import worker_document as compose_worker_document
-from khai.integrations.preflight.probes import gpu_inventory
+from khai.integrations.compute.workers.transfers import WorkerTransfers
+from khai.integrations.telemetry import resource_monitoring
+from khai.integrations.telemetry.resource_monitoring import SystemHealth
+from khai.integrations.telemetry.store import SQLiteTelemetryStore
 
 _LOGGER = logging.getLogger(__name__)
 _PACKAGE_LOGGER = "khai.integrations"
@@ -84,8 +91,7 @@ class WorkerConfiguration:
     max_active_projects: int = 100
     stop_timeout_seconds: int = 10
     data_dir: Path | None = None
-    # How often the worker samples its resources and checks the system's health (resource_monitoring's
-    # RESOURCE_INTERVAL_SECONDS: five minutes).
+    # How often the worker samples its resources and checks the system's health (System health).
     telemetry_sample_seconds: float = 300.0
     forward_job_output: bool = True  # each Job's output is also written to the service's log (the journal)
     # How long the worker journals keep a plan whose Projects have all ended (default three days).
@@ -322,7 +328,7 @@ def load_configuration(path: Path) -> WorkerConfiguration:
 
 def require_docker_group() -> None:
     """Require active target-user membership; never elevate or change membership."""
-    import grp
+    import grp  # optional: POSIX-only docker-group membership check
 
     try:
         group = grp.getgrnam("docker").gr_gid
@@ -338,30 +344,6 @@ def require_docker_group() -> None:
         )
 
 
-def worker_gpus(
-    inventory: Callable[[], tuple[GpuInfo, ...]] = gpu_inventory,
-) -> tuple[tuple[GpuInfo, ...], str | None]:
-    """The GPUs this worker advertises when it registers (``inventory``: each GPU's name and total
-    memory), or none and why (the inventory's error code), logged either way. Never fails: a worker whose
-    GPUs cannot be listed still registers, and the gateway runs no plan on it that asks for a GPU type."""
-    try:
-        gpus = inventory()
-    except KhaiError as error:
-        _LOGGER.warning(
-            "Worker lists no GPU (%s); the gateway cannot route plans to it by GPU type", error.code
-        )
-        return (), error.code
-    _LOGGER.info("Worker GPUs: %s", "; ".join(_gpu_text(gpu) for gpu in gpus))
-    return gpus, None
-
-
-def _gpu_text(gpu: GpuInfo) -> str:
-    """``0 NVIDIA A100 80GB PCIe (80.0 GiB)``; ``0 NVIDIA GB10 (119.7 GiB shared)``."""
-    if gpu.memory_mib is None:
-        return f"{gpu.index} {gpu.name} (memory not known)"
-    return f"{gpu.index} {gpu.name} ({gpu.memory_mib / 1024:.1f} GiB{' shared' if gpu.shared_memory else ''})"
-
-
 async def run_service(configuration: WorkerConfiguration) -> None:
     """Recover target state, then connect to the host without starting any Project."""
     if not isinstance(configuration, WorkerConfiguration):
@@ -369,15 +351,6 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     if sys.platform != "linux":
         raise ValidationError("unsupported_worker_os", "This worker service requires a Linux target")
     require_docker_group()
-    from khai.core.telemetry import TelemetryRecorder
-    from khai.integrations.compute.connections import WorkerConnection
-    from khai.integrations.compute.workers.docker import DockerRuntime
-    from khai.integrations.compute.workers.entrypoint import ExecutionWorker
-    from khai.integrations.compute.workers.service import WorkerService
-    from khai.integrations.compute.workers.transfers import WorkerTransfers
-    from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring, SystemHealth
-    from khai.integrations.telemetry.store import SQLiteTelemetryStore
-
     _LOGGER.info(
         "Starting worker %s for target %s; host %s:%d",
         configuration.worker_id,
@@ -385,7 +358,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         configuration.host,
         configuration.host_port,
     )
-    creation = asyncio.create_task(asyncio.to_thread(DockerRuntime, configuration.docker_endpoint))
+    creation = asyncio.create_task(asyncio.to_thread(docker.DockerRuntime, configuration.docker_endpoint))
     try:
         runtime = await asyncio.shield(creation)
     except asyncio.CancelledError:
@@ -395,7 +368,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     worker = None
     service = None
     telemetry_store = None
-    own_health = None
+    resource_monitor = None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     registered_signals = []
@@ -417,17 +390,11 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             "Docker ready; required GPU devices: %s",
             ", ".join(configuration.required_gpu_devices) or "none",
         )
-        listing = asyncio.create_task(asyncio.to_thread(worker_gpus))
-        try:
-            gpus, gpu_error = await asyncio.shield(listing)
-        except asyncio.CancelledError:
-            await listing
-            raise
         data_dir = configuration.data_dir
         transfers = None if data_dir is None else WorkerTransfers(data_dir)
         construction = asyncio.create_task(
             asyncio.to_thread(
-                ExecutionWorker,
+                entrypoint.ExecutionWorker,
                 scope=configuration.scope,
                 target_id=configuration.target_id,
                 state_dir=configuration.state_dir,
@@ -446,12 +413,6 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         except asyncio.CancelledError:
             worker = await construction
             raise
-        # The system health check: its probe file in the worker's working folder (the target root), and
-        # the state folder's databases (accounting, journals, telemetry) in its snapshots. The resource
-        # monitor runs it; without one (no telemetry), it runs on its own.
-        health = SystemHealth(
-            configuration.state_dir.parent, "worker", databases=(configuration.state_dir,)
-        )
         try:
             telemetry_store = await SQLiteTelemetryStore.open(configuration.state_dir / "telemetry.sqlite")
         except (KhaiError, OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -466,13 +427,18 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             if transfers is not None:
                 transfers.telemetry = recorder
             try:
-                worker.resource_monitor = ResourceMonitoring(
+                resource_monitor = resource_monitoring.ResourceMonitoring(
                     recorder,
                     disk_path=configuration.data_dir or configuration.state_dir,
                     state_dir=configuration.state_dir,
                     interval_seconds=configuration.telemetry_sample_seconds,
-                    health=health,
+                    health=SystemHealth(
+                        configuration.data_dir or configuration.state_dir,
+                        configuration.worker_id,
+                        databases=(configuration.state_dir,),
+                    ),
                 )
+                worker.resource_monitor = resource_monitor
             except Exception:
                 # Diagnostic configuration must not disable existing-container
                 # recovery or worker-owned stop safeguards.
@@ -484,21 +450,15 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 attributes={"target_id": configuration.target_id, "worker_id": configuration.worker_id},
             )
         await worker.start()
-        if worker.resource_monitor is not None:
-            await worker.resource_monitor.start()
-        else:
-            await health.start()
-            own_health = health
-        service = WorkerService(worker)
-        connection = WorkerConnection(
+        if resource_monitor is not None:
+            await resource_monitor.start()
+        service = worker_service.WorkerService(worker)
+        connection = connections.WorkerConnection(
             WorkerRegistration(
                 worker_id=configuration.worker_id,
                 instance_id=uuid4().hex,
                 scope=configuration.scope,
                 target_id=configuration.target_id,
-                gpus=gpus,
-                gpu_error=gpu_error,
-                machine_id=machine_identity(),
             ),
             configuration.host,
             configuration.host_port,
@@ -535,6 +495,8 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                     await worker.shutdown()
                 else:
                     await asyncio.to_thread(runtime.close)
+                if resource_monitor is not None:
+                    await resource_monitor.close()
             finally:
                 if telemetry_store is not None:
                     recorder.record(
@@ -544,8 +506,6 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                         attributes={"worker_id": configuration.worker_id},
                     )
                     await telemetry_store.close()
-            if own_health is not None:
-                await own_health.close()
             _LOGGER.info("Worker service stopped")
 
 
@@ -571,7 +531,6 @@ def main() -> int:
         _LOGGER.info("Worker configuration loaded from %s", args.config)
         asyncio.run(run_service(configuration))
     except KhaiError as error:
-        # The traceback, with its cause chain, says where the service failed.
         _LOGGER.error("Worker service failed: %s", error.code, exc_info=error)
         return 1
     except KeyboardInterrupt:

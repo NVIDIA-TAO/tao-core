@@ -7,13 +7,12 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 
 from khai.core.contracts.agents import AgentRef
-from khai.core.contracts.events import EventAudience, HarnessEvent, HarnessEventKind
+from khai.core.contracts.events import HarnessEvent
 from khai.core.contracts.exchanges import ExchangeKind
 from khai.core.contracts.invocations import ExchangeParticipants, InvocationState, UserTurnContext
 from khai.core.contracts.llm import Role
 from khai.core.contracts.memory import MemoryItem, MemoryQuery, MemoryRecord, MemoryRef
 from khai.core.contracts.requests import UserRequest
-from khai.core.contracts.runtime import Publication
 from khai.core.contracts.scope import AccessScope, InvocationKey, SessionKey
 from khai.core.contracts.sessions import ConversationMessage, SessionPage, SessionQuery, SessionState
 from khai.core.errors import (
@@ -29,7 +28,6 @@ from khai.core.interfaces.runtime import RuntimeStore
 from khai.core.interfaces.session import SessionStore
 from khai.core.interfaces.user_requests import UserRequestStore
 from khai.core.telemetry import TelemetryRecorder, observe
-from khai.core.validation import require_non_empty
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -65,24 +63,6 @@ class SessionBinding:
             raise ValidationError("invalid_session_binding", "Session binding requires typed identities")
         if type(self.allow_cross_session_memory) is not bool:
             raise ValidationError("invalid_memory_policy", "Cross-session memory policy must be boolean")
-
-
-@dataclass(frozen=True, kw_only=True)
-class SessionReferences:
-    """Execution identities referenced by the conversation, not execution snapshots."""
-
-    plan_ids: tuple[str, ...] = ()
-    project_ids: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        for name in ("plan_ids", "project_ids"):
-            values = getattr(self, name)
-            if type(values) is not tuple:
-                raise ValidationError(
-                    "invalid_session_references", "References require immutable tuples"
-                )
-            for value in values:
-                require_non_empty(name, value)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -239,6 +219,36 @@ class SessionLifecycle:
                 return acceptance.original
             return await self._save(acceptance.prepared)
 
+    async def append_notice(
+        self, session_id: str, text: str, plan_id: str, request_id: str
+    ) -> SessionState:
+        """Append ``text`` to the session's transcript as a user-role ``notice`` naming
+        ``plan_id``, with no user request and no model call (the plan runtime's direct notices).
+        ``request_id`` deduplicates a retried delivery: the same notice is not appended twice, a
+        different one under it conflicts."""
+        with observe(
+            self._telemetry,
+            "session.append_notice",
+            component="session_lifecycle",
+            category="session",
+            session_id=session_id,
+        ):
+            session = await self._restore_bound(
+                SessionKey(session_id=session_id, scope=self._binding.scope)
+            )
+            notice = ConversationMessage(
+                message_id=f"request:{request_id}",
+                request_id=request_id,
+                task_id=f"notice:{request_id}",
+                role=Role.USER,
+                content=text,
+                kind="notice",
+                plan_id=plan_id,
+            )
+            if self._existing_message(session, notice):
+                return session
+            return await self._save(replace(session, transcript=(*session.transcript, notice)))
+
     async def prepare_accept(self, request: UserRequest) -> SessionState:
         """Validate a submission and prepare its transcript update without writing.
 
@@ -272,30 +282,6 @@ class SessionLifecycle:
             await self._require_clarification_answer(session, request)
         prepared = session if present else replace(session, transcript=(*session.transcript, message))
         return _Acceptance(original=session, prepared=prepared, request_persisted=persisted is not None)
-
-    async def attach_invocation(self, key: InvocationKey) -> SessionState:
-        """Attach a persisted invocation reference without copying its private messages."""
-        session = await self._restore_bound(key.session)
-        invocation = await self._load_invocation(key)
-        candidate = replace(session, invocations=tuple(dict.fromkeys((*session.invocations, key))))
-        candidate.require_invocation(invocation)
-        if candidate == session:
-            return session
-        return await self._save(candidate)
-
-    async def add_references(self, key: SessionKey, references: SessionReferences) -> SessionState:
-        """Add Plan/Project references; this does not prove execution ownership/readiness."""
-        if not isinstance(references, SessionReferences):
-            raise ValidationError("invalid_session_references", "Expected typed session references")
-        session = await self._restore_bound(key)
-        candidate = replace(
-            session,
-            plan_ids=tuple(dict.fromkeys((*session.plan_ids, *references.plan_ids))),
-            project_ids=tuple(dict.fromkeys((*session.project_ids, *references.project_ids))),
-        )
-        if candidate == session:
-            return session
-        return await self._save(candidate)
 
     async def remember(self, record: MemoryRecord) -> MemoryRef:
         """Remember an explicitly reviewed user/session record, never private history.
@@ -365,76 +351,6 @@ class SessionLifecycle:
         if provider is None:
             raise CapabilityError("memory_not_configured", "No session-memory provider is configured")
         return provider
-
-    async def append_gateway(self, event: HarnessEvent) -> SessionState:
-        """Verify an already committed dialogue entry; never append independently.
-
-        The runtime coordinator commits publication and transcript atomically.
-        This compatibility entry point verifies that exact stored pair for replay;
-        it cannot repair a missing transcript by moving an old event to the tail.
-        """
-        with observe(
-            self._telemetry,
-            "session.append_gateway",
-            component="session_lifecycle",
-            category="memory" if "append_gateway" in ("remember", "recall") else "session",
-        ):
-            if not isinstance(event, HarnessEvent):
-                raise ValidationError("invalid_gateway_event", "Expected a typed harness event")
-            session = await self._restore_bound(event.session)
-            coordinator = self._stores.coordinator
-            if coordinator is None:
-                raise CapabilityError(
-                    "publication_store_required", "Gateway verification requires the runtime coordinator"
-                )
-            publication = await coordinator.get_event(session.key, event.event_id)
-            if publication is None:
-                raise NotFoundError("publication_not_found", "Gateway publication was not found")
-            if not isinstance(publication, Publication) or publication.event != event:
-                raise ConflictError("publication_mismatch", "Gateway event differs from its publication")
-            if event.sequence >= session.next_event_sequence:
-                raise ValidationError("event_not_committed", "Publication is outside the committed sequence")
-            if event.invocation is None:
-                raise CapabilityError("missing_event_source", "Public dialogue needs an invocation")
-            source = await self._load_invocation(event.invocation)
-            request = await self._stores.requests.get(session.key, event.request_id)
-            if request is None:
-                raise NotFoundError(
-                    "request_not_found", "Public dialogue needs its persisted user submission"
-                )
-            session.require_invocation(source)
-            if (
-                source.agent not in (session.gateway_agent, *session.historical_gateway_agents)
-                or event.audience is not EventAudience.USER
-                or event.kind
-                not in (
-                    HarnessEventKind.OUTPUT,
-                    HarnessEventKind.NEEDS_INPUT,
-                    HarnessEventKind.ERROR,
-                    HarnessEventKind.CANCELLED,
-                )
-                or (event.agent, event.task_id, event.request_id)
-                != (source.agent.name, source.task_id, request.request_id)
-                or (request.session, request.task_id) != (session.key, source.task_id)
-            ):
-                raise CapabilityError("invalid_user_event", "Publication source or user turn does not match")
-            text = event.payload.get("text")
-            if not isinstance(text, str) or not text.strip():
-                raise ValidationError("missing_public_text", "Public dialogue needs explicit text")
-            expected = ConversationMessage(
-                message_id=f"event:{event.event_id}",
-                request_id=event.request_id,
-                task_id=event.task_id,
-                role=Role.ASSISTANT,
-                content=text,
-                source_agent=source.agent,
-                source_invocation=source.key,
-            )
-            if not self._existing_message(session, expected):
-                raise ConflictError(
-                    "atomic_transcript_required", "Publication must already have its atomic transcript entry"
-                )
-            return session
 
     async def list(self, query: SessionQuery) -> SessionPage:
         """Return a scoped bounded page; cursor semantics belong to the store."""

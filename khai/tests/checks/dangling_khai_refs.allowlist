@@ -1,0 +1,19 @@
+# Deliberate mentions: service ids (not modules; versioned schema ids are skipped), the ``khai.stacks`` entry-point
+# group name, the names the packages had before the split, kept verbatim in prose and the
+# migration documentation, and the gear packages' own module paths (they live in the sibling gear
+# repositories, which the docs name but this distribution does not install).
+khai.config
+khai.cv
+khai.cv.service
+khai.gears
+khai.run
+khai.stacks
+khai_core.cv
+khai_data_services.ops
+khai_data_services.ops.services
+khai_harness.cv
+khai_pytorch.config.common
+khai_pytorch.config.common.common_config
+khai_pytorch.config.models
+khai_pytorch.config.tasks
+khai_pytorch.ops.components

@@ -5,7 +5,6 @@
 from collections.abc import Mapping
 from typing import Any
 
-
 # The notices the gateway shows with a proposal (``proposal_notices``), by name.
 MODEL_NOTICE, WARNINGS_NOTICE = "proposal", "proposal_warnings"
 PROPOSAL_NOTICES = (MODEL_NOTICE, WARNINGS_NOTICE)

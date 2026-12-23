@@ -3,12 +3,11 @@
 """The catalog rules a workflow config must pass: its settings form a valid JSON Schema whose defaults
 fit it, every step names a catalog type with valid options, ``{$setting: name}`` references are declared
 and fit the options (and the rounds) that use them, every slot a step needs was given by an earlier part
-or step, step ids are unique within a part, and the steps belong to at most one gear plus the common
-steps. ``schema.workflow.Workflow.check`` calls ``check_workflow`` after the shape check; the predefined
-configs load through ``definitions``.
+and step, step ids are unique within a part. ``schema.workflow.Workflow.check`` calls
+``check_workflow`` after the shape check; the predefined configs load through ``definitions``.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -16,10 +15,11 @@ from typing import Any, Optional
 from khai.core.cv.schema.common import SETTING_KEY
 from khai.core.cv.schema.workflow import Workflow
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import Gear, Part, Slot
+from khai.core.cv.vocab import Part, Slot
+from khai.core.cv.workflows.declarations import declarations
 from khai.core.cv.workflows.steps import (
+    NAMED_TYPES,
     STEP_KEYS,
-    TYPES,
     OptionSpec,
     StepType,
     options,
@@ -29,7 +29,7 @@ from khai.core.cv.workflows.steps import (
 )
 from khai.core.validation import validate_json, validate_schema
 
-_TYPE_KEY = "$type"  # a workflow setting declared by a named type of ``TYPES``
+_TYPE_KEY = "$type"  # a workflow setting declared by a named type (``steps.NAMED_TYPES``)
 
 _TYPE_ANNOTATIONS = frozenset({"description", "title", "default", "examples"})
 
@@ -78,13 +78,13 @@ def settings_properties(config: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(spec, dict):
             raise ValueError(f"{where} must be a JSON Schema object or {{$type: <name>}}")
         if _TYPE_KEY in spec:
-            if spec[_TYPE_KEY] not in TYPES:
+            if spec[_TYPE_KEY] not in NAMED_TYPES:
                 raise ValueError(f"{where} has unknown $type {spec[_TYPE_KEY]!r}")
             extra = set(spec) - {_TYPE_KEY} - _TYPE_ANNOTATIONS
             if extra:
                 raise ValueError(f"{where}: $type takes only annotations, not {sorted(extra)}")
             properties[name] = {
-                **json_schema(TYPES[spec[_TYPE_KEY]]),
+                **json_schema(NAMED_TYPES[spec[_TYPE_KEY]]),
                 **{k: v for k, v in spec.items() if k != _TYPE_KEY},
             }
         else:
@@ -94,9 +94,9 @@ def settings_properties(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def typed_settings(config: Mapping[str, Any], kind: Any) -> list[str]:
     """The names of a workflow's settings declared as ``{$type: <name of kind>}`` (``kind``: a type of
-    ``TYPES``).
+    ``steps.NAMED_TYPES``).
     """
-    names = {name for name, value in TYPES.items() if value is kind}
+    names = {name for name, value in NAMED_TYPES.items() if value is kind}
     return [
         name
         for name, spec in (config.get("settings") or {}).items()
@@ -114,35 +114,46 @@ def settings_schema(config: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def workflow_gear(config: Mapping[str, Any]) -> Gear | None:
-    """The one gear a workflow's steps belong to (``None`` when it uses only common steps); ``ValueError``
-    when its steps mix gears.
-    """
-    gears = {
-        step_type(step["step"]).gear
-        for part in Part
-        for step in config.get(part.value, [])
-    } - {None}
-    if len(gears) > 1:
-        raise ValueError(
-            f"Workflow {config.get('id')}: steps mix the gears {sorted(gears)};"
-            " a workflow runs one gear's steps plus the common ones"
-        )
-    return gears.pop() if gears else None
-
-
-def check_workflow(config: Mapping[str, Any], name: str | None = None) -> Mapping[str, Any]:
+def check_workflow(
+    config: Mapping[str, Any], name: str | None = None, given: Iterable[str] = ()
+) -> Mapping[str, Any]:
     """The full check of a workflow config: the ``Workflow`` shape, then the catalog rules — the settings
     form a valid JSON Schema whose defaults fit it, every step names a catalog type with valid options,
-    settings references are declared and fit the options (and the rounds) that use them, every slot a
-    step needs was given by an earlier part or step, step ids are unique within a part, and the steps
-    belong to at most one gear plus the common steps.
+    settings references are declared and fit the options (and the rounds) that use them, and every slot
+    a step needs was given by an earlier part or step — ``given`` names the slots a run stages into the
+    workflow before the first step (its ``inputs``). Steps of any gear may mix: which images offer them
+    is the host's ``Offers.missing`` question, not this catalog's.
     """
     Workflow.check(config, name)
     properties = _checked_settings(config)
-    workflow_gear(config)
-    _WorkflowValidator(config["id"], properties).check_loop(config)
+    _WorkflowValidator(
+        config["id"],
+        properties,
+        deployment=bool(typed_settings(config, NAMED_TYPES["deployment"])),
+        slots={Slot.CHECKPOINT.value, Slot.START.value, *given},
+    ).check_loop(config)
+    _check_result(config)
     return config
+
+
+def _check_result(config: Mapping[str, Any]) -> None:
+    """``result`` names a decision component the installed documents describe: a ``components.yaml``
+    entry without an ``operation`` or a ``gear.yaml`` decision point's component. ``ValueError``
+    otherwise.
+    """
+    result = config.get("result")
+    if result is None:
+        return
+    declared = declarations()
+    components = {
+        name for name, spec in declared.components().items() if spec.get("operation") is None
+    }
+    known = components | set(declared.decision_components())
+    if result not in known:
+        raise ValueError(
+            f"Workflow {config.get('id')}: result {result!r} is not a decision component the"
+            " installed documents describe"
+        )
 
 
 def _checked_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -206,6 +217,7 @@ class _WorkflowValidator:
 
     workflow: str
     settings: Mapping[str, Any]  # name -> expanded JSON Schema
+    deployment: bool = False  # the workflow declares a deployment-typed setting the run can fill
     slots: set[str] = field(
         default_factory=lambda: {Slot.CHECKPOINT.value, Slot.START.value}
     )
@@ -250,6 +262,11 @@ class _WorkflowValidator:
             if name in seen:
                 raise ValueError(f"Workflow {self.workflow}: step id {name} is used twice in {part.value}")
             seen.add(name)
+            if kind.sections is not None and part.value not in kind.sections:
+                raise ValueError(
+                    f"Workflow {self.workflow}: step {name} belongs in"
+                    f" {[str(allowed) for allowed in kind.sections]}, not {part.value}"
+                )
             self._check_options(name, kind, step)
             absent = [slot for slot in step_needs(step) if slot not in self.slots]
             if absent:
@@ -267,6 +284,11 @@ class _WorkflowValidator:
         if unknown:
             raise ValueError(f"{where} has unknown options {sorted(unknown)}")
         missing = {key for key, spec in kind.options.items() if spec.required} - set(step)
+        if self.deployment:
+            # the run's deployment fills a deployment-typed option the step leaves unset
+            missing -= {
+                key for key, spec in kind.options.items() if spec.type == "deployment"
+            }
         if missing:
             raise ValueError(f"{where} needs options {sorted(missing)}")
         for key, value in options(step).items():
@@ -280,7 +302,7 @@ class _WorkflowValidator:
 
     def _check_setting_type(self, option: OptionSpec, name: str, where: str) -> None:
         """A setting used as a whole option value declares the option's JSON type (integer fits number)."""
-        expected = "string" if option.choices else _json_type(json_schema(TYPES[option.type]))
+        expected = "string" if option.choices else _json_type(json_schema(NAMED_TYPES[option.type]))
         declared = _json_type(self.settings[name])
         if expected and declared and declared != expected and (declared, expected) not in _WIDENS:
             raise ValueError(f"{where}: setting {name} is {declared}, the option takes {expected}")

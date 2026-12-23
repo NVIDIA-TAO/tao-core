@@ -17,9 +17,15 @@ from pathlib import Path
 from typing import Any
 
 from khai.core.cv.vocab import ErrorCode
+from khai.core.cv.workflows.declarations import declarations
 from khai.core.errors import KhaiError
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.registries.bindings import HostBinding, starting_checkpoint, weight_source
+from khai.harness.cv.registries.bindings import (
+    HostBinding,
+    refused_operations,
+    starting_checkpoint,
+    weight_source,
+)
 from khai.harness.cv.registries.workflows import resolve_workflow
 
 Issue = dict[str, Any]
@@ -86,7 +92,7 @@ def task_issues(context: CvContext, request: Mapping[str, Any]) -> list[Issue]:
 def teacher_issues(context: CvContext, key: str, request: Mapping[str, Any]) -> list[Issue]:
     """Why site binding ``key`` cannot be the normalized request's teacher, without staging anything:
     unknown or changed since it was registered, another task, no starting checkpoint, or the request's
-    workflow needs an operation the binding does not permit.
+    workflow needs a model operation the binding does not permit (``refused_operations``).
     """
     if key not in context.bindings:
         return [
@@ -116,8 +122,10 @@ def teacher_issues(context: CvContext, key: str, request: Mapping[str, Any]) -> 
             }
         )
     issues.extend(_source_issues(context, host, request))
-    workflow = resolve_workflow(request["workflow"], context.workflows)
-    if not set(workflow.operations) <= set(host.operations):
+    workflow = resolve_workflow(
+        request["workflow"], context.workflows, given=request.get("inputs") or {}
+    )
+    if refused_operations(host, workflow.operations, declarations().bound_operations()):
         issues.append(
             {
                 "code": ErrorCode.UNSUPPORTED_OPERATION,
@@ -130,7 +138,7 @@ def teacher_issues(context: CvContext, key: str, request: Mapping[str, Any]) -> 
 
 def _source_issues(context: CvContext, host: HostBinding, request: Mapping[str, Any]) -> list[Issue]:
     """No weight source for the request's variant, or a checkpoint to download without stores."""
-    overrides = (request.get("data_gear") or {}).get("config")
+    overrides = (request.get("settings") or {}).get("config")
     try:
         weight_source(host, overrides if isinstance(overrides, Mapping) else None)
     except KhaiError as error:

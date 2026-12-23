@@ -1,0 +1,711 @@
+[
+ {
+  "analyzer": "analyze.siglip2-pas.retrieval",
+  "capabilities": [
+   "predict",
+   "evaluate",
+   "train",
+   "embed",
+   "score",
+   "infer",
+   "export"
+  ],
+  "failure_kinds": [
+   "retrieval.miss_at_1",
+   "retrieval.low_ap",
+   "attribute.violation",
+   "attribute.confusion"
+  ],
+  "format": "retrieval.identities",
+  "id": "siglip2-pas",
+  "kind": "model_specs",
+  "metrics": [
+   {
+    "bounds": [
+     0.0,
+     1.0
+    ],
+    "direction": "maximize",
+    "id": "retrieval_map",
+    "protocol": "khai-retrieval-cosine-map.v2",
+    "task_contract": "8615de65bc6539df4705b9a5ad8dd92f7aed4539055f392269591b4cdbdac769",
+    "unit": "fraction"
+   }
+  ],
+  "models": [
+   "pas"
+  ],
+  "name": "SigLIP2 image/text encoder with PAS training",
+  "task_kinds": [
+   "embedding"
+  ],
+  "task_profiles": [
+   "embedding.retrieval.v1"
+  ],
+  "workflows": [
+   "deft_mining",
+   "evaluate",
+   "hpo",
+   "train"
+  ]
+ },
+ {
+  "capabilities": [
+   "embed",
+   "evaluate",
+   "export",
+   "infer",
+   "predict",
+   "score",
+   "train"
+  ],
+  "component_binding_digest": "9a62996d7dd869d14d8929d034cc343f040431044907d4509e6c72b01709a5e2",
+  "fit_evidence": "Registered task and annotation format support; customer-data accuracy is unmeasured.",
+  "format": "retrieval.identities",
+  "id": "pas",
+  "kind": "models",
+  "metrics": [
+   {
+    "bounds": [
+     0.0,
+     1.0
+    ],
+    "direction": "maximize",
+    "id": "retrieval_map",
+    "protocol": "khai-retrieval-cosine-map.v2",
+    "task_contract": "8615de65bc6539df4705b9a5ad8dd92f7aed4539055f392269591b4cdbdac769",
+    "unit": "fraction"
+   }
+  ],
+  "model": "siglip2-pas",
+  "name": "pas",
+  "options": {},
+  "performance_evidence": [],
+  "priority": null,
+  "requirements": {
+   "device": "cuda",
+   "modules": [
+    "torch"
+   ]
+  },
+  "simulation": false,
+  "task_kinds": [
+   "embedding"
+  ],
+  "task_profiles": [
+   "embedding.retrieval.v1"
+  ],
+  "workflows": [
+   "deft_mining",
+   "evaluate",
+   "hpo",
+   "train"
+  ]
+ },
+ {
+  "capabilities": [
+   "analyze"
+  ],
+  "id": "embedding.retrieval.v1",
+  "kind": "tasks",
+  "metrics": [
+   {
+    "aggregation": "mean over evaluable queries",
+    "bounds": [
+     0.0,
+     1.0
+    ],
+    "description": "Mean over queries of average precision of the cosine ranking.",
+    "direction": "maximize",
+    "id": "retrieval_map",
+    "unit": "fraction"
+   },
+   {
+    "aggregation": "mean over evaluable queries",
+    "bounds": [
+     0.0,
+     1.0
+    ],
+    "description": "Queries whose nearest gallery item is relevant.",
+    "direction": "maximize",
+    "id": "recall_at_1",
+    "unit": "fraction"
+   },
+   {
+    "aggregation": "mean over evaluable queries",
+    "bounds": [
+     0.0,
+     1.0
+    ],
+    "description": "Queries with a relevant item in the top 5.",
+    "direction": "maximize",
+    "id": "recall_at_5",
+    "unit": "fraction"
+   }
+  ],
+  "models": [
+   "pas"
+  ],
+  "name": "Vision encoder evaluated by retrieval",
+  "task_kinds": [
+   "embedding"
+  ],
+  "task_profiles": [
+   "embedding.retrieval.v1"
+  ],
+  "workflows": []
+ },
+ {
+  "built": true,
+  "capabilities": [
+   "evaluate",
+   "train"
+  ],
+  "component_kinds": [
+   "analyzer",
+   "checker",
+   "checkpoint-selector",
+   "enhancer",
+   "evaluator",
+   "kpi-checker",
+   "routing",
+   "trainer"
+  ],
+  "dataset_roles": [
+   "benchmark",
+   "mining_pool",
+   "proxy"
+  ],
+  "description": "Evaluate on the proxy set and check; then per round: diagnose proxy failures, route them to mining, mine pool samples near the failures, train the starting weights on every sample mined so far, re-evaluate, keep the better checkpoint and check again.",
+  "gears": [
+   "data_gear"
+  ],
+  "id": "deft_mining",
+  "kind": "workflows",
+  "metrics": [],
+  "models": [
+   "pas"
+  ],
+  "name": "DEFT loop, mining path (data gear)",
+  "plan": {
+   "actions": [
+    "propose",
+    "model-gear",
+    "finish"
+   ],
+   "delivers": [
+    "checkpoint",
+    "training_artifacts",
+    "gap_report"
+   ],
+   "ends_as": [
+    "candidate_found",
+    "exhausted"
+   ],
+   "requires": [
+    "deployment",
+    "kpi_target"
+   ]
+  },
+  "required_settings": [],
+  "settings": {
+   "deployment": {
+    "$type": "deployment",
+    "description": "Where the deployable model runs (the request's deployment block); omit when there is none"
+   },
+   "embedding_space": {
+    "$type": "text",
+    "description": "Artifact space for embedding mining; omit only when the staged snapshots share exactly one"
+   },
+   "epochs": {
+    "description": "Training epochs; omit to use the model default",
+    "minimum": 1,
+    "type": "integer"
+   },
+   "iterations": {
+    "default": 1,
+    "description": "Maximum DEFT rounds",
+    "maximum": 20,
+    "minimum": 1,
+    "type": "integer"
+   },
+   "routed_kinds": {
+    "$type": "texts",
+    "description": "Failure kinds routed to mining without a decision; omit for every kind the task reports"
+   }
+  },
+  "settings_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "deployment": {
+     "additionalProperties": false,
+     "description": "Where the deployable model runs (the request's deployment block); omit when there is none",
+     "properties": {
+      "batch": {
+       "minimum": 1,
+       "type": "integer"
+      },
+      "device": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "precision": {
+       "description": "The precision a deployable model runs at (``Deployment.precision``).",
+       "enum": [
+        "int8",
+        "fp8",
+        "fp16",
+        "fp32"
+       ],
+       "type": "string"
+      },
+      "runtime": {
+       "description": "The runtime a deployable model runs in (``Deployment.runtime``).",
+       "enum": [
+        "trt",
+        "ort"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "device",
+      "runtime"
+     ],
+     "type": "object"
+    },
+    "embedding_space": {
+     "description": "Artifact space for embedding mining; omit only when the staged snapshots share exactly one",
+     "minLength": 1,
+     "type": "string"
+    },
+    "epochs": {
+     "description": "Training epochs; omit to use the model default",
+     "minimum": 1,
+     "type": "integer"
+    },
+    "iterations": {
+     "default": 1,
+     "description": "Maximum DEFT rounds",
+     "maximum": 20,
+     "minimum": 1,
+     "type": "integer"
+    },
+    "routed_kinds": {
+     "description": "Failure kinds routed to mining without a decision; omit for every kind the task reports",
+     "items": {
+      "minLength": 1,
+      "type": "string"
+     },
+     "type": "array"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "task_kinds": [
+   "embedding"
+  ],
+  "task_profiles": [
+   "embedding.retrieval.v1"
+  ],
+  "workflows": [
+   "deft_mining"
+  ]
+ },
+ {
+  "built": true,
+  "capabilities": [
+   "evaluate"
+  ],
+  "component_kinds": [
+   "evaluator"
+  ],
+  "dataset_roles": [
+   "proxy"
+  ],
+  "description": "Evaluate one checkpoint on the proxy (validation) set; with a KPI, report it met or unmet.",
+  "gears": [],
+  "id": "evaluate",
+  "kind": "workflows",
+  "metrics": [],
+  "models": [
+   "pas"
+  ],
+  "name": "Evaluation",
+  "plan": {
+   "actions": [
+    "finish"
+   ],
+   "delivers": [],
+   "ends_as": [
+    "completed"
+   ],
+   "requires": []
+  },
+  "required_settings": [],
+  "settings": {},
+  "settings_schema": {
+   "additionalProperties": false,
+   "properties": {},
+   "required": [],
+   "type": "object"
+  },
+  "task_kinds": [
+   "embedding"
+  ],
+  "task_profiles": [
+   "embedding.retrieval.v1"
+  ],
+  "workflows": [
+   "evaluate"
+  ]
+ },
+ {
+  "built": true,
+  "capabilities": [
+   "evaluate",
+   "train"
+  ],
+  "component_kinds": [
+   "checkpoint-selector",
+   "evaluator",
+   "trainer",
+   "trial-proposer"
+  ],
+  "dataset_roles": [
+   "proxy",
+   "training"
+  ],
+  "description": "Evaluate the start checkpoint on the proxy set; then per trial: propose a configuration from the search space, fine-tune the start checkpoint with it, evaluate on the proxy set and keep the better checkpoint.",
+  "gears": [
+   "hpo_gear"
+  ],
+  "id": "hpo",
+  "kind": "workflows",
+  "metrics": [],
+  "models": [
+   "pas"
+  ],
+  "name": "Hyperparameter search (HPO gear)",
+  "plan": {
+   "actions": [
+    "finish"
+   ],
+   "delivers": [
+    "checkpoint",
+    "training_artifacts"
+   ],
+   "ends_as": [
+    "candidate_found",
+    "exhausted"
+   ],
+   "requires": [
+    "kpi_target"
+   ]
+  },
+  "required_settings": [],
+  "settings": {
+   "default_first": {
+    "default": true,
+    "description": "Trial 1 trains with the model's default configuration",
+    "type": "boolean"
+   },
+   "epochs": {
+    "description": "Training epochs; omit to use the model default",
+    "minimum": 1,
+    "type": "integer"
+   },
+   "max_failed_trials": {
+    "default": 2,
+    "description": "Failed trials tolerated; one more stops the run for inspection",
+    "minimum": 0,
+    "type": "integer"
+   },
+   "method": {
+    "default": "random",
+    "description": "How trials are proposed: random draws, the grid's points, or a Gaussian process's expected improvement (bayesian)",
+    "enum": [
+     "random",
+     "grid",
+     "bayesian"
+    ],
+    "type": "string"
+   },
+   "seed": {
+    "default": 0,
+    "description": "Seed of the proposals",
+    "minimum": 0,
+    "type": "integer"
+   },
+   "space": {
+    "additionalProperties": false,
+    "description": "Changes to the model's default search space; omit to use it",
+    "properties": {
+     "grid_points": {
+      "minimum": 2,
+      "type": "integer"
+     },
+     "params": {
+      "additionalProperties": {
+       "anyOf": [
+        {
+         "additionalProperties": false,
+         "properties": {
+          "choices": {
+           "items": {},
+           "type": "array"
+          },
+          "high": {
+           "type": "number"
+          },
+          "low": {
+           "type": "number"
+          },
+          "scale": {
+           "default": "linear",
+           "enum": [
+            "linear",
+            "log"
+           ],
+           "type": "string"
+          },
+          "step": {
+           "type": "number"
+          },
+          "type": {
+           "enum": [
+            "number",
+            "integer",
+            "string",
+            "boolean"
+           ],
+           "type": "string"
+          }
+         },
+         "type": "object"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "minProperties": 1,
+      "propertyNames": {
+       "minLength": 1
+      },
+      "type": "object"
+     },
+     "sample_attempts": {
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "params"
+    ],
+    "type": "object"
+   },
+   "trials": {
+    "default": 8,
+    "description": "Trials, run one after another",
+    "maximum": 50,
+    "minimum": 1,
+    "type": "integer"
+   }
+  },
+  "settings_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "default_first": {
+     "default": true,
+     "description": "Trial 1 trains with the model's default configuration",
+     "type": "boolean"
+    },
+    "epochs": {
+     "description": "Training epochs; omit to use the model default",
+     "minimum": 1,
+     "type": "integer"
+    },
+    "max_failed_trials": {
+     "default": 2,
+     "description": "Failed trials tolerated; one more stops the run for inspection",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "method": {
+     "default": "random",
+     "description": "How trials are proposed: random draws, the grid's points, or a Gaussian process's expected improvement (bayesian)",
+     "enum": [
+      "random",
+      "grid",
+      "bayesian"
+     ],
+     "type": "string"
+    },
+    "seed": {
+     "default": 0,
+     "description": "Seed of the proposals",
+     "minimum": 0,
+     "type": "integer"
+    },
+    "space": {
+     "additionalProperties": false,
+     "description": "Changes to the model's default search space; omit to use it",
+     "properties": {
+      "grid_points": {
+       "minimum": 2,
+       "type": "integer"
+      },
+      "params": {
+       "additionalProperties": {
+        "anyOf": [
+         {
+          "additionalProperties": false,
+          "properties": {
+           "choices": {
+            "items": {},
+            "type": "array"
+           },
+           "high": {
+            "type": "number"
+           },
+           "low": {
+            "type": "number"
+           },
+           "scale": {
+            "default": "linear",
+            "enum": [
+             "linear",
+             "log"
+            ],
+            "type": "string"
+           },
+           "step": {
+            "type": "number"
+           },
+           "type": {
+            "enum": [
+             "number",
+             "integer",
+             "string",
+             "boolean"
+            ],
+            "type": "string"
+           }
+          },
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "minProperties": 1,
+       "propertyNames": {
+        "minLength": 1
+       },
+       "type": "object"
+      },
+      "sample_attempts": {
+       "minimum": 1,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "params"
+     ],
+     "type": "object"
+    },
+    "trials": {
+     "default": 8,
+     "description": "Trials, run one after another",
+     "maximum": 50,
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "task_kinds": [
+   "embedding"
+  ],
+  "task_profiles": [
+   "embedding.retrieval.v1"
+  ],
+  "workflows": [
+   "hpo"
+  ]
+ },
+ {
+  "built": true,
+  "capabilities": [
+   "evaluate",
+   "train"
+  ],
+  "component_kinds": [
+   "checkpoint-selector",
+   "evaluator",
+   "trainer"
+  ],
+  "dataset_roles": [
+   "proxy",
+   "training"
+  ],
+  "description": "Evaluate the start checkpoint on the proxy set, fine-tune on the training set (validating on the proxy set), re-evaluate on the proxy set and keep the better checkpoint.",
+  "gears": [],
+  "id": "train",
+  "kind": "workflows",
+  "metrics": [],
+  "models": [
+   "pas"
+  ],
+  "name": "Fine-tune",
+  "plan": {
+   "actions": [
+    "finish"
+   ],
+   "delivers": [
+    "checkpoint",
+    "training_artifacts"
+   ],
+   "ends_as": [
+    "candidate_found",
+    "exhausted"
+   ],
+   "requires": [
+    "kpi_target"
+   ]
+  },
+  "required_settings": [],
+  "settings": {
+   "epochs": {
+    "description": "Training epochs; omit to use the model default",
+    "minimum": 1,
+    "type": "integer"
+   }
+  },
+  "settings_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "epochs": {
+     "description": "Training epochs; omit to use the model default",
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "task_kinds": [
+   "embedding"
+  ],
+  "task_profiles": [
+   "embedding.retrieval.v1"
+  ],
+  "workflows": [
+   "train"
+  ]
+ }
+]

@@ -7,6 +7,8 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
 from khai.core.errors import ValidationError
+from khai.integrations.storage.s3 import S3StorageConfig
+from khai.integrations.storage.s3_endpoints import S3Endpoint
 
 REQUIRED_S3_FIELDS = ("endpoint_url", "bucket", "access_key_id", "secret_access_key")
 OPTIONAL_S3_FIELDS = ("region", "addressing_style")
@@ -30,8 +32,6 @@ def s3_config(values: Mapping[str, str | None]):
 
     A rejected field is named in the error, with the rule it breaks; its value never is.
     """
-    from khai.integrations.storage.s3 import S3StorageConfig
-
     required = {field: values[field] for field in REQUIRED_S3_FIELDS}
     optional = {field: values[field] for field in OPTIONAL_S3_FIELDS if values.get(field)}
     with _named_field_errors():
@@ -40,8 +40,6 @@ def s3_config(values: Mapping[str, str | None]):
 
 def s3_endpoint(values: Mapping[str, str | None]):
     """Build the gateway-held ``S3Endpoint`` credentials from field values; errors as ``s3_config``."""
-    from khai.integrations.storage.s3_endpoints import S3Endpoint
-
     required = {field: values[field] for field in ENDPOINT_FIELDS}
     region = {"region": values["region"]} if values.get("region") else {}
     with _named_field_errors():

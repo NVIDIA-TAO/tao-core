@@ -14,7 +14,8 @@ from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import Field, model_validator
 
-from khai.core.cv.schema.common import Count, Document, Object, Text
+from khai.core.cv.schema.common import CacheRef, Count, Document, Object, Text
+from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.vocab import Comparison, Part
 
 Path = list[Union[str, Annotated[int, Field(ge=0)]]]  # keys and list indexes
@@ -40,8 +41,9 @@ class Condition(Document):
 
 class StopRule(Document):
     """One comparison, or ``all`` comparisons (e.g. every KPI objective reached). What a stop ends depends on
-    the step's part (``vocab.Part``). ``reason``: the ``vocab.StopCause`` the runner records when the rule
-    fires (its contract reason: ``vocab.stop_reason``).
+    the step's part (``vocab.Part``). ``reason``: the stop cause the runner records when the rule
+    fires: the engine's own (``vocab.StopCause``, its contract reason ``vocab.stop_reason``) or a
+    gear's text (its contract reason: the gear's ``gear.yaml`` ``stops``).
     """
 
     reason: Text
@@ -63,7 +65,8 @@ class StopRule(Document):
 
 class GraphStep(Document):
     """One step of the graph: the registered component and version it invokes, its input, its stop rules and
-    its workflow part.
+    its workflow part. ``ask``: the step calls a gear's decision and may park on its question (the run's
+    answerer is not the policy); false, the decision answers from its own default.
     """
 
     id: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
@@ -72,6 +75,7 @@ class GraphStep(Document):
     input: Object
     stop_if: list[StopRule] = []
     part: Optional[Part] = None
+    ask: bool = False
 
 
 class ResolvedRoundFailures(Document):
@@ -86,3 +90,6 @@ class StepGraph(Document):
     schema_version: Literal[1]
     steps: list[GraphStep] = Field(min_length=1)  # at most limits.graph_steps (checked by the engine)
     round_failures: Optional[ResolvedRoundFailures] = None
+    methods: Optional[dict[Text, MethodSpec]] = None  # immutable choices shared by this run's Jobs
+    config: Optional[Object] = None  # the run's overrides of its binding's configuration
+    context: Optional[CacheRef] = None  # the run's RunContext document, for its decide Jobs

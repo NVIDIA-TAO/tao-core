@@ -31,8 +31,8 @@ def build_boto3_client(config: S3StorageConfig) -> Any:
     Raises ``storage_dependency_missing`` when boto3 is not installed.
     """
     try:
-        import boto3
-        from botocore.config import Config
+        import boto3  # optional: s3
+        from botocore.config import Config  # optional: s3
     except ImportError:
         boto3 = None
     if boto3 is None:
@@ -66,8 +66,8 @@ def close_client(client: Any) -> None:
 
 def _isolated_botocore_session() -> Any:
     """Return a botocore session that resolves no setting from the environment or ``~/.aws``."""
-    from botocore.loaders import Loader
-    from botocore.session import Session
+    from botocore.loaders import Loader  # optional: s3
+    from botocore.session import Session  # optional: s3
 
     defaults_only = {
         name: (None, None, default, conversion)

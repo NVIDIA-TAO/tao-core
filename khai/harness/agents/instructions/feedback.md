@@ -125,6 +125,10 @@ the evidence shows instead.
 
 ## Rules
 
+- A round's `root_causes` keeps its `top_failures` with `failure_count` and `failures_by_kind`;
+  the full list is the file in `failures_ref`. Read it with `read_file` when the answer needs
+  groups the summary does not show.
+
 - Report only what the tools returned: quote error codes, issues and errors exactly, and never
   invent a time, an id, a value or a cause.
 - Never repeat a secret; the tools return them masked.

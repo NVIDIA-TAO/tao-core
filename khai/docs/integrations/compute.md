@@ -1,0 +1,348 @@
+# Project compute
+
+The **KHAI host** runs the application and ComputeController. The **execution target** runs WorkerService and ExecutionWorker outside the CV operation container. A target is any machine where an operator cloned the tao-khai repository and ran the khai.integrations setup script; that machine may be the host itself. The host never installs software on a target and has no channel to one except the worker's own WebSocket connection.
+
+The future **Execution Controller / ExecutionPort** maps named CV operations into these Project/Job requests. This implementation accepts an explicit container profile and operation command; it does not select CV operations or publish artifacts through Storage Controller.
+
+## Communication and responsibilities
+
+```text
+Provisioning (on the target machine, by an operator, no host involvement):
+  git clone → bash setup_worker.sh → systemd WorkerService
+
+Execution:
+  WorkerService → ws://host:port → HostWorkerListener
+                registration + application heartbeats
+  HostWorkerListener ← JSON-RPC 2.0 commands/replies → WorkerService
+                                                        ↓
+                                                  ExecutionWorker
+                                                        ↓ Docker Python SDK
+                                                  Project container
+                                                        ↓
+                                                  sequential Jobs
+```
+
+- **HostWorkerListener listens.** By default it uses open enrollment: the application configures no worker identities, and any well-formed registration is accepted. Passing `workers=(WorkerBinding(...), ...)` instead restricts registration to those exact worker/scope/target identities. A worker ID can have only one active connection in either mode. A listener may bind loopback, one explicit interface or a wildcard address (`0.0.0.0` or `::`) to accept every interface; all use INET WebSocket connections. Workers need one explicit reachable address in their configuration, so the listener's advertised address (`advertise_host`) defaults to a non-wildcard bind address and is unset for a wildcard bind unless you pass one. It tells the operator what to supply as `KHAI_HOST`; nothing compares it with a worker's configuration. Multicast and unspecified addresses cannot be advertised.
+- **WorkerService connects back.** One persistent bidirectional connection carries commands, replies and heartbeats. The worker keeps reconnecting with capped backoff after connection loss. No target-side worker listener is needed.
+- **ComputeController** persists intent and routes requests through `RegisteredComputePlugin`.
+- **WorkerService** validates requests and coordinates delivery. **ExecutionWorker** owns Project containers, Job execution, journals, reconciliation and stop enforcement.
+- Registration means the worker is available. Project readiness and Job completion require their own lifecycle observations.
+
+The worker channel intentionally uses plaintext `ws://` without authentication or TLS in the agreed trusted environment. Identity/scope checks partition requests; they do not authenticate peers. With open enrollment, any peer that can reach the listener can register as any worker ID, receive that worker's Project and Job commands, hold a worker ID that a legitimate worker then cannot use, or fill the connection limit, so bind the listener to a private interface. Worker IDs must be 1 to 256 characters with no spaces or ASCII control characters; others are rejected at registration. Under open enrollment the listener applies no scope or target partitioning: a registered worker is handed whatever request names it, routed purely by worker ID. An unregistered worker still yields a retryable not-sent error, and `TransportComputePlugin` still checks each key against its own configured scope and target, so callers going through a plugin remain partitioned. The worker also validates a request against its own configured identity, so a cross-scope request is refused by the worker as a correlated reply rather than by the host before sending. With an allowlist configured, the host refuses it before sending as `worker_binding_mismatch`. Protocol details are in [Worker protocol](worker-protocol.md).
+
+## Installing a worker
+
+There is one way to provision a worker: an operator runs the setup script on the target machine, from a checkout they cloned themselves. The script fetches nothing. It needs no GitLab token, no SSH access and no host-side configuration; the sources it installs are the checkout it lives in. Importing a component or checking readiness never installs software.
+
+```sh
+git clone <tao-khai url>
+cd tao-khai
+export KHAI_TARGET_ROOT=$HOME/khai-worker
+export KHAI_HOST=192.0.2.10 KHAI_HOST_PORT=43123
+bash khai/integrations/compute/scripts/setup_worker.sh
+```
+
+The sources are the checkout's `khai/` folder, one source tree with no submodules; setup stops with `invalid_checkout_sources` when `khai/pyproject.toml` is missing. The operator owns cloning and updating the checkout.
+
+Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST` and `KHAI_HOST_PORT` are required. `KHAI_HOST` must be an explicit IP address, not a hostname, wildcard or multicast address; `127.0.0.1` or `::1` is valid for a worker on the host's own machine. The rest default or derive in `worker_document`, which owns every default:
+
+| Variable | Default / effect |
+| --- | --- |
+| `KHAI_WORKER_ID`, `KHAI_TARGET_ID` | Worker ID defaults to the hostname. New installs use `<hostname>-<username>` for the target ID so two accounts generate distinct Docker container names. Reinstalls keep the target ID in `worker.json` unless `KHAI_TARGET_ID` overrides it. Both IDs must pass the listener's identity rule (1 to 256 characters, no spaces or control characters). |
+| `KHAI_USER_ID`, `KHAI_WORKSPACE_ID` | `dummy-user` and `default`. These form the worker's scope, so set them to the `AccessScope` of the host's plugin. |
+| `KHAI_DOCKER_ENDPOINT` | `unix:///var/run/docker.sock`. |
+| `KHAI_REQUIRED_GPU_DEVICES` | Comma-separated `all`, indices or GPU UUIDs; omitted means CPU-only readiness. |
+| `KHAI_MAX_ACTIVE_PROJECTS` | How many Projects (containers) may be open at once, 1 to 1000; defaults to 100, so it rarely needs setting. A gear session opens one per image of the khai-cv config's `gears.data.execution`. The unit's stop timeout grows with it (see below). |
+| `KHAI_FORWARD_JOB_OUTPUT` | `true`: each Job's output (its operation's stdout and stderr, `khai-op`'s log records among them) is also written to the service's log, so `journalctl -u "khai-worker-$(id -un).service"` shows it next to the Job's states, with the credential values the worker gave the Job masked. `false` keeps it only with the Job. |
+| `KHAI_PYTHON` | `python3`. |
+
+Settings are validated after the launcher's OS and Docker checks and before the virtual environment is built or any unit is installed, including identities the host listener would refuse at registration. Setup reports only a reason code (`invalid_worker_settings`) for a bad value, not which variable is wrong.
+
+Setup supports **Ubuntu 22.04/24.04** (`amd64` or `arm64`), **Python 3.10 to 3.12**, systemd and a non-root account with non-interactive `sudo`. The worker service runs as that account. These requirements are the variables at the top of `setup_worker.sh`. In order:
+
+1. The launcher checks the OS, architecture, non-root account, systemd, `sudo -n`, and that `khai/pyproject.toml` is present.
+2. It checks Docker without installing it: a `docker` group must exist, the executing login must hold it in its **active process groups**, and the Docker daemon must be active.
+3. When `KHAI_PYTHON` is the default `python3`, the launcher installs `python3` and `python3-venv` through `apt` if the interpreter is missing, and `python3-venv` alone if it lacks `venv`; a configured interpreter is never replaced. An interpreter outside Python 3.10 to 3.12 stops setup with `unsupported_python_version`. Nothing else is installed from the OS.
+4. The standard-library-only `setup_worker.py` claims the target root, composes and validates `worker.json`, and checks that the configured Docker socket exists and is readable and writable.
+5. It builds a group-shared virtual environment under the target root and installs the checkout's `khai/` folder with the `compute` extra (`khai[compute]`). Transfer Jobs move objects over presigned URLs with `requests`, so the worker needs no S3 SDK and holds no storage credentials. Dependencies come from the configured Python package index.
+6. It loads the installed configuration and probes Docker through its Python SDK. `required_gpu_devices` additionally checks NVIDIA prerequisites.
+7. It renders the unit from `khai-worker.service.in`, runs `systemd-analyze verify`, installs it as `khai-worker-<username>.service`, then enables and starts it.
+
+Setup never adds Docker-group membership, changes Docker-socket permissions, runs the worker as root or installs Docker. A failure such as `docker_group_not_active_relogin_required` means an administrator or the operator must fix the machine and log in again before retrying. The installed unit is `khai-worker-<username>.service`, one per Linux account. Its `TimeoutStopSec` is the larger of 90 seconds and `stop_timeout_seconds * max_active_projects + 30`, so the worker gets its full container-stop budget before systemd kills it.
+
+Members of the target root's group can share its files. Each installed service has its own target root. Re-run setup as the account that installed that service. Setup applies these modes, to entries the running account owns:
+
+| Entry | Mode |
+| --- | --- |
+| Target root | `2775`: the group can write; other users can only list it. |
+| `state/`, `data/` | `2770` |
+| `worker.json`, the unit file, the receipt, the owner marker, `setup.log` | `0660` |
+| Missing parent directories | `0770` from the launcher's `umask 007`; `0775` minus the umask when `setup_worker.py` runs directly. |
+
+The launcher, the installer and the service (`UMask=0007`) create everything else, including the virtual environment, without access for other users. The setgid bit on the root and its directories keeps new entries in the root's group, whoever creates them. The worker applies `2770` to `state/` and `0660` to the journals it owns at every start, because SQLite creates databases readable but not writable by the group.
+
+Setup and the worker accept a directory only if it is not world-writable and the running account either owns it or belongs to its group, with group write. Otherwise setup fails with `invalid_ownership_for_directory` and the worker with `unsafe_worker_directory`. Owning the root is not required, and the owner marker's recorded account is not compared. A pre-existing directory holding anything except setup's own log is rejected as unmanaged.
+
+Accepted risk: every member of the group can change the code and configuration that the service runs with its account's Docker access. Share a root only with a group you would trust with that account.
+
+To share a deployment, give the root the shared group once. Before this change, deployments were created private, so also open them to the group:
+
+```sh
+chgrp -R <group> "$KHAI_TARGET_ROOT"
+chmod -R g+rwX,o-rwx "$KHAI_TARGET_ROOT" && chmod o+rx "$KHAI_TARGET_ROOT"
+find "$KHAI_TARGET_ROOT" -type d -exec chmod g+s {} +
+```
+
+Run it as the account that owns the files; `chgrp` needs that account to be a member of `<group>`. Entries another account owns, such as files a container wrote under `data/`, report errors and must be fixed by their owner.
+
+The root holds `venv/`, `state/`, `data/`, `worker.json`, the unit file and a deployment receipt. The root is the worker's working directory: containers may mount only inside `data/` (the one `allowed_mount_roots` entry), which is also the data directory, where transfers keep their files and which containers mount on request (`ContainerSpec.data_dir_mount`). `KHAI_ALLOWED_MOUNT_ROOTS` and `KHAI_DATA_DIR` are no longer read; setup refuses them (`invalid_worker_settings`). Setup also refuses a checkout inside `data/` (`mount_root_contains_worker_sources`), so a launched container cannot rewrite the code or state the worker depends on.
+
+On success setup prints the worker ID, target root and host address, then names `systemctl status "khai-worker-$(id -un).service"` and `journalctl -u "khai-worker-$(id -un).service" -f`. It prints no machine-readable receipt.
+
+### Re-running, upgrading and removing
+
+Setup is safe to re-run. The deployment receipt records a digest of the checkout's `khai/` folder (key `khai`) and a digest of `worker.json`; repository metadata, caches and tests are excluded from the source digest, because an installed source tree is not byte-reproducible.
+
+- **Nothing changed and the service is active:** setup probes readiness and reports the worker ready without touching it.
+- **Sources or settings changed:** setup stops `khai-worker-<username>.service`, deletes the receipt before touching the virtual environment, rewrites `worker.json`, reinstalls and restarts. To upgrade, update the checkout (`git pull`) and run the script again with the same `KHAI_TARGET_ROOT`.
+- **A unit that is activating, auto-restarting, reloading or deactivating** must settle or be stopped first; setup refuses to alter files under it.
+- Setup takes no lock. Do not run two setups against the same target root at once: they can interleave and leave a broken deployment. Existing journals under `state` are retained.
+
+To remove the service, run the installer's uninstall mode from the checkout, supplying the log path the launcher normally exports:
+
+```sh
+KHAI_SETUP_LOG=$KHAI_TARGET_ROOT/setup.log \
+  python3 khai/integrations/compute/scripts/setup_worker.py --uninstall "$KHAI_TARGET_ROOT"
+```
+
+This disables and stops `khai-worker-<username>.service`, removes its unit and the receipt, and retains `state`, `data`, the virtual environment and `worker.json`.
+
+### Diagnostics
+
+The launcher creates `<root>/setup.log` (mode `0660`, readable by the root's group) before anything can fail and announces it on stderr as `KHAI_SETUP_LOG:<path>`. A failure prints one `KHAI_SETUP_ERROR:<reason_code>` line. Package-manager, pip and driver output goes only to the log, never to the terminal. Installer exceptions record their type and stack locations without exception values or configuration locals. The log is kept after a successful run; copy it privately if you need to share it.
+
+The running service writes `LEVEL logger: message` lines to stderr, which systemd keeps in its journal with timestamps: `journalctl -u khai-worker.service -f`. KHAI components log at `INFO`; other libraries log only warnings and errors. Lines carry identifiers, host addresses, states and reason codes, never configuration values or command arguments. Unless `KHAI_FORWARD_JOB_OUTPUT` is `false`, each Job's output follows too, one record per line: `Job <plan>/<project>/<run>/<job> output: <line>` (a progress bar redrawn on one line shows its last state, colour codes are dropped, a line is cut at 2000 characters, at most 1200 lines a minute per Job reach the journal and the rest are counted in one warning, and the credential values the worker gave that Job are masked as `[masked]`). `khai-op` writes its own log records to that output as well (`LEVEL logger: message`), the same records it keeps in the Job's `operation.log`; images built before this change write only what their operations print. To follow one Job: `journalctl -u khai-worker.service -f | grep '<job id>'`.
+
+| Event | Level | Example |
+| --- | --- | --- |
+| Startup and shutdown | `INFO` | `Starting worker gpu-1 for target gpu-1; host 10.0.0.5:2333`, `Docker ready; required GPU devices: none`, `Worker state recovered: 0 active Projects, 0 unfinished Jobs`, `Received SIGTERM; stopping the worker service`, `Worker service stopped` |
+| Host connection | `INFO` | `Connecting to host 10.0.0.5:2333 as worker gpu-1 (attempt 1)` before every attempt, `Registered with host 10.0.0.5:2333 as worker gpu-1 (lease 30s)`. Attempts are counted from the last healthy connection. |
+| Lost or unreachable host | `WARNING` | `Disconnected from host 10.0.0.5:2333 (connection_failed); reconnecting in 1.0s`, `Cannot connect to host 10.0.0.5:2333 (ECONNREFUSED, attempt 1); retrying in 1.0s`. The failure warning repeats at most once a minute; the `Connecting` line still shows each retry. |
+| Project and Job state changes | `INFO`; `WARNING` for `failed` or `unknown` | `Project plan/project: starting -> ready (container=0123456789ab stop_reason=- error=-)`, `Job plan/project/run/job: running -> succeeded (exit_code=0 error=-)` |
+| Job admission | `INFO` accepted; `WARNING` refused | `Job plan/project/run/job: accepted`, `Job plan/project/run/job: refused (error=image_not_allowed)` |
+| Safeguards | `WARNING`; `ERROR` for accounting | `Host contact expired (last contact 901s ago, limit 900s); stopping every active Project`, `Host contact restored; new Projects may be prepared`, `Project plan/project used its execution budget (1000s of 1000s); stopping it`, `Worker accounting is unavailable (error=…); stopping every Project` |
+| Fatal startup or service error | `ERROR` | `Worker service failed: worker_already_running` |
+
+#### System health and disk-stall diagnostics
+
+The worker and the gateway check the machine's health every five minutes (`SystemHealth`, `integrations/telemetry/resource_monitoring.py`). Each check writes and fsyncs one 4 KiB file, `.io-probe-<worker|gateway>`, in the process's working folder (the worker's target root; the gateway's `KHAI_WORK_DIR`, else its database's folder): it is overwritten in place, never grown, and removed when the process stops. The check then reads kernel pressure, memory and pending writes. The worker's `ResourceMonitoring` runs the check on each of its samples, all the time; the gateway runs its own from when its app starts until it stops.
+
+A check is **abnormal** when the write+fsync took over 1 s, did not finish within 10 s (later checks report it as stuck until it finishes, without starting another), or failed; when less than 10% of the RAM is available; when the last minute's pressure is at least 20% for `io.full` (IO stall), 10% for `memory.full` or 80% for `cpu.some` (CPU stall); when pending writes (`Dirty` + `Writeback`) reach 80% of the kernel's write-back limit; or when the working folder's filesystem has less than 5% free.
+
+A snapshot (`integrations/telemetry/resources.py` `snapshot`) is: kernel pressure, memory and pending writes, the kernel's write-back limits, the disk's counters (in-flight requests, writes, time busy), the load, the size and change time of the SQLite files (the worker's `state` folder; the gateway's database and work folders), the POSIX locks on them (on a WAL database's `-shm` file byte 120 is the write lock) and which other processes have them open, every thread on the machine waiting on the disk (state `D`, with its kernel wait channel) and, where noted, every Python thread's stack.
+
+| Where | Level | What |
+| --- | --- | --- |
+| Worker and gateway | `INFO` | `System health (worker|gateway): normal` on the first check, then once every three checks (15 minutes): a headline (`check <n>; probe <s> s; cpu …; ram available …; gpus …; disk <free> of <total>; disk activity since the last check: <device> write <MiB/s>, busy <%>, avg write <ms>, in_flight <n>`) and a snapshot. CPU, RAM and GPUs are the worker's. |
+| Worker and gateway | `WARNING` | `System health (worker|gateway): ABNORMAL: <reasons>` at every abnormal check, with the headline and a snapshot with every Python thread's stack. |
+| Worker | `WARNING` | `Worker accounting operation slow: <operation> took <s>s` for an accounting operation slower than 0.5 s. |
+| Worker | `WARNING` then `ERROR` | `Worker accounting operation failed: <operation> after <s>s`, with a system snapshot; then `Worker accounting unavailable; a task is still running:` for each task of the event loop. `Worker service failed: …` carries the traceback (its cause is the SQLite error). |
+| Worker and gateway | `WARNING` | `Telemetry store write blocked for over <s>s` snapshots (at most one per reason every 30 s): `System snapshot (telemetry store write blocked for over <s>s)`; `Resource checkpoint write to <path> failed: <error>` and `System snapshot (resource checkpoint write failed)`. `Worker telemetry retained for retry` also names the exception. |
+| Gateway | `WARNING` | `Worker <id> command '<request>' (<action>) answered|failed (<code>)|raised <code> after <s> s` for each worker command that took over 5 s or did not succeed. |
+
+When the worker's accounting fails, it stops every Project (their stop reason `accounting_unavailable`). The gateway's gear session reports each Job it stopped so, cancelled or failed (its exit code 137 comes from that stop, not the host), as `worker_accounting_unavailable`: the plan fails without a decision and the plan scheduler resumes it by itself five minutes later, at most three times in a row, checking the worker again first and running the stopped step again (see the CV service in [harness components](../harness/components.md)).
+
+New reason codes:
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_checkout_sources` | `khai/pyproject.toml` is absent from the checkout. |
+| `docker_group_missing` | The machine has no `docker` group. |
+| `docker_group_not_active_relogin_required` | The group exists but the executing login does not hold it; membership requires a fresh login. |
+| `docker_daemon_not_running` | `systemctl is-active docker` failed. |
+| `docker_socket_missing` | The configured Docker endpoint path does not exist. |
+| `docker_socket_permission_denied` | The socket exists but this account cannot read and write it. |
+| `unsupported_target_architecture` | `dpkg --print-architecture` is neither `amd64` nor `arm64`. |
+| `invalid_ownership_for_directory` | The target root, `state` or `data` is world-writable, is not a directory, or belongs to another account without granting write to a group this account is in. Replaces `target_directory_must_be_owned_and_unwritable_by_others` and `target_directory_must_be_private_and_owned`. |
+| `unsupported_python_version` | `KHAI_PYTHON` is older than Python 3.10 or newer than 3.12. Replaces `python_310_required`. |
+| `worker_entry_point_missing` | `compute/workers/bootstrap.py`, the unit's `-m` target, is not a regular in-checkout file. |
+| `invalid_service_template` | `khai-worker.service.in` is unreadable, names an unknown placeholder or has a placeholder left after rendering. |
+| `worker_service_uses_different_root` | Your named unit is installed for another root. Use its original root to upgrade or uninstall it. |
+| `worker_root_used_by_other_service` | Another `khai-worker-*.service` unit uses this deployment root and is enabled or running; stop and disable it (`sudo systemctl disable --now <unit>`) or choose another root. A unit on this root that is disabled and stopped is ignored (noted in the setup log); a unit on another root is not this deployment's. Replaces `legacy_worker_service_present`. When migrating your own legacy `khai-worker.service`, verify its `WorkingDirectory`, uninstall it using the previous installer, then rerun setup using the retained root. |
+| `mount_root_contains_worker_sources` | An allowed mount root contains the target root or the checkout. |
+
+`conflicting_container_package` and `existing_docker_repository_requires_review` are retired because setup no longer installs Docker.
+
+### Limits operators must know
+
+These are accepted risks, not bugs to work around:
+
+- **Setup does not check that `KHAI_HOST`/`KHAI_HOST_PORT` is reachable.** A worker pointed at an unroutable host installs cleanly and then reconnects forever.
+- **Exit status 0 does not prove enrollment.** There is no host-side handshake during setup. Confirm on the host that the worker registered, for example with `HostWorkerListener.wait_for_worker(worker_id)` or `is_connected(worker_id)`.
+- **`systemctl is-active` is racy under `Type=simple`.** A worker that crashes just after start can still be reported ready; check `journalctl -u "khai-worker-$(id -un).service"`.
+- **A failed upgrade is an outage.** Upgrading stops the running service before reinstalling. The receipt is deleted before the virtual environment is touched, so the next run re-converges rather than trusting a half-installed state, but the worker stays down until it succeeds.
+
+### Readiness
+
+- `required_gpu_devices` accepts `("all",)`, explicit indices or full GPU UUIDs. JSON uses a list. Empty/omitted means CPU-only readiness; MIG selectors are not supported yet.
+- Docker readiness verifies daemon access under the worker account. GPU readiness checks bounded NVIDIA inventory/driver queries, toolkit availability and the configured Docker runtime. Prerequisite success does not establish CUDA/image compatibility; qualify the selected image with real GPU execution.
+- Readiness checks do not install drivers, change Docker configuration or reboot. Explicit remediation must be followed by another check.
+- The worker lists its GPUs on each readiness check (`preflight/probes.py` `gpu_inventory`: `nvidia-smi --query-gpu=index,name,memory.total`, each field allowed to be missing) and the reply carries them to the host, which records them for planning. A GPU whose memory nvidia-smi does not report (DGX Spark's GB10, Jetson Thor and Orin) reports the system memory (`MemTotal`), marked `shared_memory`; a GPU nvidia-smi names none takes the board's model (`/proc/device-tree/model`); a Jetson (`/etc/nv_tegra_release`, or a Jetson board) whose nvidia-smi is missing or lists nothing lists its one integrated GPU. A worker that lists none says why (`gpu_probe_error`); it never fails a readiness check for it.
+- All Docker image/container operations use the Docker Python SDK. Installer subprocesses use explicit argument arrays. Image pulling occurs during Project preparation, not during WorkerService installation. NVIDIA drivers/toolkit, registry access and the CV image's explicit startup/operation commands remain application or target configuration.
+
+## Host composition example
+
+The host does no provisioning. It runs a `HostWorkerListener`, and builds a `RegisteredComputePlugin` for a worker that registers with it. This is an async application body; supply a reachable address and the paths. The operator must have run the setup script with `KHAI_HOST`/`KHAI_HOST_PORT` equal to the listener's address, `KHAI_WORKER_ID` and `KHAI_TARGET_ID` equal to `worker_id` and `target_id` below, and `KHAI_USER_ID`/`KHAI_WORKSPACE_ID` equal to the scope.
+
+```python
+from pathlib import Path
+
+from khai.core.contracts.scope import AccessScope
+from khai.integrations.compute.backends.registered import RegisteredComputePlugin
+from khai.integrations.compute.connections import HostWorkerListener
+from khai.integrations.compute.controller import ComputeController
+from khai.integrations.compute.journal import JobJournal
+
+scope = AccessScope(user_id="developer", workspace_id="demo")
+worker_id, target_id = "worker-1", "gpu-server"
+host_ip, host_port = "192.0.2.10", 43123  # Replace with the reachable host interface.
+listener = HostWorkerListener(host_ip, host_port)  # Open enrollment; see the allowlist note below.
+await listener.start()
+try:
+    plugin = RegisteredComputePlugin(scope, target_id, listener=listener, worker_id=worker_id)
+    await listener.wait_for_worker(worker_id, timeout_seconds=60)
+    controller = ComputeController(
+        scope=scope,
+        plugins={target_id: plugin},
+        journal=JobJournal(Path("/home/developer/.local/state/khai/controller.sqlite")),
+    )
+    # Perform Project/Job work while the host listener remains active.
+finally:
+    await listener.close()
+```
+
+The plugin may be constructed before the worker connects; requests sent before registration fail as retryable not-sent errors.
+
+Allowlist variation: construct the listener with `HostWorkerListener(host_ip, host_port, workers=(WorkerBinding(worker_id=worker_id, scope=scope, target_id=target_id),))`. Only those identities may register, and the plugin's scope/target must equal its binding, otherwise construction fails `compute_binding_mismatch`. An empty `workers` tuple is rejected rather than treated as open enrollment.
+
+`RegisteredComputePlugin` takes either a `listener` (with `worker_id`) or an injected `transport`, never both (`invalid_compute_transport`); a `worker_id` without a listener is also refused. For a worker on the host's own machine, start the listener on `127.0.0.1` or `::1`, give the worker that same `KHAI_HOST`, and pass `require_loopback=True` to make construction fail `invalid_local_worker_transport` if the listener is bound to anything else. The default `require_loopback=False` allows any bind.
+
+If the host application runs inside a sandbox, configure an address reachable from the target. This implementation does not create sandbox routing or firewall rules. A loopback worker requires a shared loopback network namespace with the host; otherwise run the worker on a separate machine and use a routable address.
+
+## Project and Job lifecycle
+
+- `prepare_project(ProjectSpec)` records intent and returns the Project identity. Poll `get_project` for readiness; preparation includes pulling the approved digest when absent, starting the persistent container and confirming it is usable. `PULLING`, `STARTING` and `READY` describe those stages.
+- `submit(JobSpec)` executes the selected command inside that container. The immutable image/mount/resource/Docker-option profile must match the Project.
+- One Job is active per Project. During execution the Project is `RUNNING`; after confirmed completion it returns to `READY` if the container remains usable. Later Jobs and Runs reuse that container.
+- `close_project` stops an idle Project. Active or uncertain execution blocks graceful close.
+- `cancel_project` persists stop intent, rejects new Jobs and stops the whole container. Terminal confirmation follows Docker observation. `cancel(job)` reports `job_cancel_unsupported`.
+- Terminal Projects do not reopen implicitly. Preparation failures before container-create intent remain `PULLING` with a safe cause code; transient failures are retryable, while deterministic image/configuration failures require remediation. An explicit identical `prepare_project` retries preparation. Recovery must reconcile accepted execution rather than automatically repeating it.
+- Cancelling preparation or stopping WorkerService stops waiting for image download promptly. Docker SDK download I/O may finish populating the local image cache in the background; its completion cannot create or start a cancelled Project. Image-download concurrency is bounded.
+
+`get`, `result` and bounded `logs` return execution evidence. Exit zero proves process completion, not CV-model quality. Bind-mount sources are target-host paths. Artifact staging/publication belongs to Storage Controller; compute does not fabricate artifact references or implicitly transfer datasets.
+
+### Docker options
+
+`ContainerSpec.docker_options` is an immutable JSON mapping supplied by the caller, suitable for application/CLI forwarding. The Docker adapter validates and translates `shm_size` (positive bytes or a size such as `2g`), `ipc_mode`, `network_mode`, `ulimits` (`name`, `soft`, `hard`), `init`, `read_only`, `user` and `hostname`. Host and container-sharing IPC/network modes are rejected. Use `shm_size` for shared-memory capacity, and `bridge`, `none` or a named Docker network for network selection. Unknown settings are rejected rather than silently ignored. `user` may explicitly select container root; it can modify writable approved bind mounts in this trusted-environment design. Configure non-root users and read-only mounts when that access is inappropriate.
+
+Framework-managed fields—image, command, mounts, GPU/resource selection, container identity, ownership labels and removal/restart lifecycle—remain explicit contract fields. Extra options cannot override them or bypass the mount/image launch policy. Docker options participate in the immutable Project profile and request digest.
+
+### Project execution-time budget
+
+`ProjectSpec.execution_budget_seconds` optionally limits cumulative GPU Job execution time. A non-null `execution_budget_group` makes the allowance shared by all image Projects and recovery generations within the same scope, target and Plan. Worker admission and the watchdog use the durable aggregate, including closed Projects; all active members are fenced before stop effects, and exhausted groups cannot admit new Projects or Jobs. `ProjectSnapshot.execution_seconds` reports usage; `accounting_uncertain` identifies incomplete timing evidence and `stop_reason` records a stop decision.
+
+- A 10-minute Job using two GPUs consumes **10 minutes**, not 20 GPU-minutes.
+- Count wall time while a GPU Job executes, including CPU/I/O waits within that Job. Exclude CPU-only Jobs, image pulling, container startup and idle gaps between Jobs.
+- Preserve usage across Jobs, Runs and WorkerService restarts. GPU sharing is permitted; the framework does not claim exclusive machine-wide allocation or measured GPU utilization.
+- Enforce the budget on the worker independently of host connectivity. Persist stop intent, reject additional work and stop the Project container when exhausted.
+- When exact completion timing cannot be recovered, preserve uncertainty and conservative budget accounting instead of resetting usage or inventing a finish time.
+
+## Persistence and recovery
+
+Host and worker journals are local SQLite files. Keep distinct Project and Job journal files; do not put control journals on a network filesystem. Persist submission/start/stop intent before the corresponding external action.
+
+| Failure | Recovery behavior |
+| --- | --- |
+| WorkerService restarts while its container is alive | Read stored Project/container/exec identities, inspect Docker, recover available outcomes and reconcile budget/deadline before accepting more work. |
+| Container crashes while WorkerService stays alive | Persist observed exit code, OOM/error metadata and a bounded private log tail before removing its container. Job completion still requires evidence from that execution. |
+| Completion record disappears | Keep the Job outcome `UNKNOWN`; stopping its container does not prove success or a particular exit result. |
+| Service stops during cancellation/cleanup | Resume the persisted stop/cleanup intent and confirm the actual state. Closed/cancelled containers are removed during normal operation after evidence/accounting is preserved; startup retries incomplete owned cleanup. |
+| Project or Job identity journal is missing | Refuse startup before creating replacement journals. Restore metadata explicitly; missing ownership records do not authorize discovering or deleting arbitrary containers. |
+| Timing state is missing or corrupt | Preserve uncertainty, persist stop intent for known active Projects and stop their owned containers before refusing startup. Never create a fresh budget over existing history. |
+| Host connection is lost | Keep the worker-side deadline and budget enforcement active. Reconnect for observation without replaying uncertain operations. |
+
+The default host-contact safeguard is **900 seconds**. Successful application-level host acknowledgements persist their observation times through an ordered bounded queue, independently of Docker/lifecycle locks. Delayed writes do not manufacture fresh contact time. A genuine gap stays latched until every affected Project has a durable stop fence; only then may a fresh contact permit future Projects. WebSocket Ping/Pong only measures transport liveness. Expiry commits a stop reason and prevents new work; a late reconnect does not undo an already committed stop. Service restart does not grant a fresh budget or contact deadline. The accounting journal retains execution intervals and a clock high-water mark; clock rollback triggers conservative cancellation. Automatic service restart and startup reconciliation provide recovery; while the worker process or target itself is unavailable, enforcement can be delayed.
+
+Routine reads never scan a whole journal. The Job journal indexes each Job's Project, and the Project journal indexes each Project's plan and whether it ended, so a command or a safety pass reads only the Projects still running and the Jobs of the Projects it touches, whatever the worker's history; only startup recovery reads every record. A journal written by an earlier version (table version 1) is migrated in place when a newer worker or gateway first opens it, in the same transaction as the open: a record that cannot be read fails the open and leaves the file unchanged. An older build refuses a migrated journal (`unsupported_job_journal`, `unsupported_project_store`), so a downgrade needs the journal files from before the upgrade.
+
+The worker deletes a plan from its journals once every Project of the plan ended more than `finished_plan_retention_seconds` ago (worker.json; default 259200, three days; one hour to ten years): first the plan's Jobs, then the GPU intervals of its Projects, then its Projects, so an interrupted prune is completed by the next one. The service prunes at start and then hourly, and logs `Pruned plan <plan> from the worker journals: <n> Projects and <m> Jobs, ...` for each plan. A plan stays while a container of it awaits removal or a Job of it still has a task. A pruned plan is unknown to the worker: if the host resumes it later (a failed plan can be resumed), the worker's execution budget for it starts over and a Job identity from before is no longer recognized. The host keeps its own journals, which are not pruned, and treats a missing worker record as unknown, never as permission to run a Job again.
+
+Host journals distinguish reservation, attempted delivery, acceptance, rejection and uncertainty. `admission(handle)` retrieves the immutable worker receipt after a lost reply. Only immutable profile/policy failures or a stopped Project create a durable rejection. Readiness, storage and engine faults proven to precede reservation return attempt-scoped `not_dispatched` evidence without poisoning the Job identity. A durable rejected identity remains rejected; changed work uses a new Job identity. JSON-RPC request IDs correlate attempts and do not replace the durable Job/submission identity. Calls are not automatically replayed after timeout or disconnect.
+
+Stop/remove 404 is accepted only after reinspection confirms absence; remove409 is retried. Terminal status remains readable while cleanup retries. Project crash errors expose exit code and OOM status; raw engine messages and log tails remain private. A stop that remains unconfirmed exposes a typed pending diagnostic and recurring bounded warnings; it never becomes terminal merely because attempts or time have accumulated.
+
+Docker exec output cannot generally be reattached after service failure. Retained logs indicate incompleteness; command/environment data and logs remain private execution evidence. No global image pruning is performed during recovery.
+
+## Launch policy
+
+Worker configuration requires explicit `allowed_mount_roots`; empty roots permit no mounts. Its optional `data_dir` must lie inside one of them, so the data directory mount passes the same checks; a worker.json without it (written before the setting existed) still loads, but that worker refuses transfers and `data_dir_mount`. There is no approved-image allowlist: any repository the host asks for is launched. khai.core still requires every reference to carry a SHA-256 digest, so a tag is refused as `unpinned_container_image` before the request reaches the worker, but the repository is not constrained. A mount root may not contain the worker's own target root or the source checkout it was installed from (setup refuses it as `mount_root_contains_worker_sources`), so an agent-requested container cannot reach the venv, `worker.json`, the journals or the installed sources. Resolve target paths to prevent symlink escape; reject host root, socket mounts and directories exposing the Docker socket. Check policy before admission and launch. Keep cancellation/status usable for accepted work after a policy change.
+
+Allowed roots and their contents must remain controlled by the trusted target administrator. These launch checks are not isolation against an account with direct Docker access. An approved image also does not imply that arbitrary CV operations are qualified; the operation contract belongs to the Execution Controller.
+
+## Verification
+
+Tests use real local WebSocket connections, SQLite journals and fake Docker boundaries, with setup exercised through a controlled command boundary. They cover request correlation, disconnect/recovery, `RegisteredComputePlugin` construction rules, setup receipts, persistent state, Project reuse, cancellation and execution-time accounting. Integration tests exercise real heartbeat acknowledgements and expiry without host polling, and observe `PULLING` over the command channel while a controlled image download is blocked. Setup tests do not install packages or start real system services. Generated-unit parsing requires Linux/systemd and is explicitly skipped elsewhere.
+
+Real Ubuntu provisioning, Docker/GPU execution, worker enrollment over a real network and end-to-end DEFT qualification require a target and are not established by controlled tests. Install the declared `compute` extra for transport/worker dependencies. A packaging test checks that `setup_worker.sh`, `setup_worker.py` and `khai-worker.service.in` are included in the wheel.
+
+## Telemetry
+
+- Host `ComputeController` command observations and worker execution evidence are separate. A command
+  observation ending with `completed` means its method returned; only committed Project/Job snapshots
+  establish lifecycle or terminal outcomes. Stop-request/gate-close evidence never means termination.
+- Workers write incrementally to `state_dir/telemetry.sqlite`, independently of their control journals.
+  Project/Job snapshot records use stable identities and are projected again at recovery, so the latest
+  committed outcome can be recovered if the process ended between its control commit and diagnostic enqueue.
+  Completed GPU accounting intervals are re-projected at recovery with stable IDs as well.
+  An unavailable/corrupt telemetry database logs a diagnostic warning and does not block worker recovery or its safety watchdog.
+  This is diagnostic projection, not an atomic second control journal or a promise to recover every intermediate sample.
+- Records include UTC occurrence and collector receipt times, source/scope and execution IDs. Duration spans
+  use the emitting worker's monotonic clock. Project/Job age is a separate same-worker wall-clock estimate;
+  no precise duration is inferred by subtracting timestamps from different hosts.
+- Job execution timing measures the operation on the worker, separately from submission calls. Admission-to-execution
+  time includes pre-execution staging. Project budget usage stays elapsed GPU Job seconds, independent of GPU count.
+  Closed GPU-accounting intervals are emitted once by stable identity; derived GPU-hours multiply by explicitly
+  requested device count only. Selector `all` keeps that count and derived GPU-hours unavailable. Recovery retains
+  uncertain accounting and reports a lost monotonic timer as unavailable.
+- `ResourceMonitoring` belongs to the ExecutionWorker. It takes a baseline after the first Project's durable
+  reservation and before image pull/container startup, then samples internally every `worker.json`
+  `telemetry_sample_seconds` (default `300.0`, five minutes; minimum one second). No window sample is
+  taken while the worker is idle; the system health check still runs on the same interval.
+  Overlapping Projects share one active window; only the last Project's terminal state **and confirmed container
+  cleanup** end it. One resource summary is emitted for that window, rather than a telemetry row for every sample.
+- The summary describes worker CPU/RAM, GPU/VRAM and filesystem capacity/usage for the configured worker data
+  volume (`data_dir`, or `state_dir` when no data directory is configured). These are machine/device/filesystem
+  observations, **not** isolated per-Job attribution or directory-size measurements. Other workloads may affect them.
+  Unsupported measurements stay unavailable. The summary retains baseline and peak/P50 measurements and
+  baseline-relative changes where available; it does not infer an idle baseline after recovering running Projects.
+- Worker shutdown checkpoints and pauses an unfinished window without claiming Project completion. Recovery
+  restores that aggregate before container reconciliation, marks the observation gap, and waits for confirmed
+  cleanup of any previously tracked terminal Project. Broken probes/checkpoints never disable recovery, stop
+  gates or the safety watchdog; bounded diagnostic failures are logged without private exception payloads.
+  Failed finish notifications retry separately with bounded backoff, without the lifecycle lock or repeating
+  container cleanup. Shutdown cancels those retries before checkpointing the unfinished window.
+- Container exit code/OOM facts are included; private logs, arguments, environment values and presigned URLs are
+  not telemetry. Transfer records count completed objects' bytes; a failed partial object is not falsely counted
+  as a complete transfer.
+- `worker.telemetry` sends bounded batches over the existing WebSocket. The host validates registration scope,
+  source and target, then acknowledges only after SQLite commits. Reconnect retries retained records and host
+  deduplication uses stable event identities. A persisted delivery cursor advances after the exact acknowledgement.
+  Slow telemetry writes do not hold the heartbeat or command reader; unavailable delivery retains records for retry.
+- Host and worker telemetry has no TTL and no automatic pruning, including completed resource summaries. Delivery does not
+  delete the worker copy. Gateway export/deletion operates on the gateway's collector; remote worker copies remain
+  separate retained stores. Host deletion retains identity-only tombstones so a lost delivery ACK cannot resurrect
+  deleted payloads. Control journals, conversations and artifacts are never deleted by telemetry operations.
+
+Controlled tests exercise SQLite persistence, lost acknowledgements, reconnection, replay deduplication,
+partition validation, slow collection alongside live heartbeats, cancellation and recovery. Real Docker/GPU
+hardware collection and remote-network performance require qualification on the deployment target.

@@ -109,19 +109,6 @@ class ToolDispatcher:
         """The model-visible definitions of the allowed tools (all must be registered)."""
         return self._registry.definitions(allowed_tools)
 
-    def result_contract(self, allowed_tools: tuple[ToolRef, ...], name: str) -> Mapping[str, Any] | None:
-        """Snapshot output validation before an effect; recovery needs no live handler."""
-        binding = next(
-            (item for item in self._registry.select(allowed_tools) if item.ref.name == name), None
-        )
-        if binding is None:
-            return None
-        return {
-            "definition": binding.definition.to_dict(),
-            "max_output_bytes": binding.max_output_bytes,
-            "implementation_version": binding.implementation_version,
-        }
-
     @staticmethod
     def require_result(result: ToolResult, binding: BoundTool) -> None:
         """Validate output against the bound implementation's declared contract."""

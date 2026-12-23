@@ -18,9 +18,11 @@ planning-model tokens per plan, and a root cause status outside the model.
 """
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from khai.harness.agents.decision_provenance import disclosure, summarize
+from khai.harness.cv.loop.evidence import round_failures
 
 SCHEMA_VERSION = "khai.run-record.v0.3"  # v0.3 adds the KPI's absolute and relative change and the outcome
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -32,13 +34,15 @@ TOP_FAILURES = 5  # failure groups an outcome's gap analysis lists, by the analy
 EXAMPLES = 3  # example sample ids of each listed failure group
 POLICY_KEYS = ("top_k", "max_samples", "min_similarity")  # the mining policy an outcome shows
 FIRST_SCREEN_ACTIONS = 3
-TUNING, POOL, TEST, TRAINING = "tuning", "pool", "test", "training"
+TUNING, POOL, TEST = "tuning", "pool", "test"
 ROLES = {  # dataset role -> its data role and what KHAI may do with it
     "proxy": {"role": TUNING, "may_train": False, "may_choose": True},
     "mining_pool": {"role": POOL, "may_train": True, "may_choose": False},
     "benchmark": {"role": TEST, "may_train": False, "may_choose": False},
-    "training": {"role": TRAINING, "may_train": True, "may_choose": False},
+    "training": {"role": "training", "may_train": True, "may_choose": False},
+    "calibration": {"role": "calibration", "may_train": False, "may_choose": False},
 }
+USER_PROVIDED = "user_provided"  # a dataset whose path the request gave ("split": KHAI-derived; none yet)
 PLANNING_MODEL_COUNTED = (
     "llm.call events tagged with the plan: the plan supervisor, the gear agent and Intake's turns about the "
     "plan; Intake's turns before the plan existed are not counted"
@@ -63,7 +67,7 @@ ONE_RUN = "one training run per round"
 # How each stop case is decided (``stop_case``) and what it says.
 STOP_RULES = {
     "target_met": "stop when a candidate meets every target",
-    "teachers_tried": "stop when every allowed teacher was tried without meeting the targets",
+    "teachers_tried": "stop when every allowed candidate was tried without meeting the targets",
     "budget": "stop when the GPU-hours are used",
     "user_stop": "stop when the user asks",
     "worker_failed": "stop when the worker fails its check before a gear runs",
@@ -77,7 +81,8 @@ VOCABULARY = {
         TUNING: "scored every round to choose what to try and which round is best; never trained on",
         POOL: "where KHAI searches for new training images",
         TEST: "scores the final result once, at the end; never trained on, never used to choose",
-        TRAINING: "the user's own training set: trained on as it is, never used to choose",
+        "training": "the ready training set a train workflow fine-tunes on",
+        "calibration": "quantization calibration samples, apart from tuning and test",
     },
     "group_map": "mean average precision over measured query IDs supplied for the group",
     "gain_over_failed": "the group's mAP change minus the change over measured mining seed queries",
@@ -124,7 +129,9 @@ def data_of(data: Mapping[str, Any], skipped: set[str]) -> dict[str, Any]:
     }
 
 
-def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
+def build(
+    plan: Mapping[str, Any], state: str, plan_dir: Path | None = None
+) -> dict[str, Any]:
     """The run record of ``plan``: a mapping the loop service assembles from its store, with
     ``plan_id``, ``status``, ``resumable`` (whether ``resume_plan`` takes it), ``reason`` (the plan
     supervisor's words), ``generated_at``, ``data``
@@ -133,8 +140,8 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     ``budget`` (``gpu_hours``, ``gpu_hours_used``, ``max_teachers``, ``teachers_used``),
     ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``), ``delivered``
     (the model card, or None while the plan runs), ``unjudged`` (the workflow judges no candidate: it
-    keeps what it trained, ``Workflow.profile``), ``trains`` (the workflow has a training step; True
-    when not given), ``planning_model`` (its ``calls`` and tokens tagged
+    keeps what it trained), ``trains`` (the workflow has a training step; True
+    when not given), ``planning_model`` (its ``calls``, tokens ``by_agent`` and cached tokens tagged
     with the plan, or None when the telemetry cannot total them), ``progress`` (the running stage's,
     or None), ``wall_seconds`` (since the plan started, or None) and ``outcome``: for a plan that runs
     one workflow rather than the DEFT loop, its ``workflow`` (``id``, ``title`` and ``steps``), the
@@ -147,7 +154,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         for record in attempt["rounds"]
         if "effect" in record
     ]
-    causes = _causes(rounds)
+    causes = _causes(rounds, plan_dir)
     base, unexplained = _failure_base(rounds)
     kpi, budget = plan["kpi"], plan["budget"]
     case = stop_case(plan["status"], bool(kpi["met"]), budget)
@@ -164,10 +171,10 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     rule = KEEP_BEST_RULE if not unjudged else KEEP_TRAINED_RULE if trained else NOTHING_TRAINED_RULE
     route = TRAINED if unjudged and trains else MINED
     spread = [f"{ONE_RUN}, so the run-to-run spread is not measured"] if trained else []
-    test_set = TEST_NOT_SCORED if "benchmark" in plan["data"] else TEST_NOT_GIVEN
     # A plan that trains nothing has no candidate to compare with its start checkpoint.
     compared = changes(start, end) if rule != NOTHING_TRAINED_RULE else changes(None, None)
     outcome = plan.get("outcome")
+    test_set = TEST_NOT_SCORED if "benchmark" in plan["data"] else TEST_NOT_GIVEN
     record = {
         "header": {
             "schema_version": SCHEMA_VERSION,
@@ -189,6 +196,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
                 "end": end,
                 **compared,
                 "change": _change(rounds, delivered_round),
+                "delta": _delta(start, end),
                 "end_is": delivered_round,
                 "target": kpi["target"],
                 "direction": kpi["direction"],
@@ -199,7 +207,10 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         },
         "vocabulary": VOCABULARY,
         "constraints": {
-            "datasets": {role: dict(ROLES[role]) for role in plan["data"]},
+            "datasets": {
+                role: {**ROLES[role], "source": USER_PROVIDED, "sealed": _sealed(role, entry)}
+                for role, entry in plan["data"].items()
+            },
             "data_sent_off_site": _sent_off_site(plan["attempts"]),
             "budget": {
                 "unit": "GPU-hours",
@@ -336,7 +347,7 @@ def render(record: Mapping[str, Any]) -> str:
         "",
         f"- **Why it stopped:** {stop['case'].replace('_', ' ')} ({stop['rule']}; {stop['observed']})",
         f"- **{headline['metric']} on the tuning set:** {_fmt(headline['start'])} → {_fmt(headline['end'])}"
-        f"{_change_text(headline['change'])}; target {_goal(headline)}"
+        f"{_kpi_change(headline)}; target {_goal(headline)}"
         + (f", short by {_fmt(headline['gap'])}" if header["target_met"] is False else ""),
         *(
             [f"- **Change from the baseline:** {_change_pair(headline)}"]
@@ -345,7 +356,6 @@ def render(record: Mapping[str, Any]) -> str:
         ),
         f"- **Test set:** {header['test_set']}",
         f"- **Model to use:** {_model_text(final, stop['case'])}",
-        *_delivered_lines(final),
         f"- **Main caveat:** {header['main_caveat']}",
     ]
     if notice := disclosure(record.get("provenance", {}).get("decision_provenance", {})):
@@ -415,10 +425,11 @@ def render(record: Mapping[str, Any]) -> str:
         "",
         "## Data",
         "",
-        "| Dataset | Role | May train | May choose |",
-        "|---|---|---|---|",
+        "| Dataset | Role | Source | Sealed | May train | May choose |",
+        "|---|---|---|---|---|---|",
         *(
-            f"| {name} | {d['role']} | {_yes(d['may_train'])} | {_yes(d['may_choose'])} |"
+            f"| {name} | {d['role']} | {d['source'].replace('_', '-')} | {_yes(d['sealed'])} "
+            f"| {_yes(d['may_train'])} | {_yes(d['may_choose'])} |"
             for name, d in record["constraints"]["datasets"].items()
         ),
         "",
@@ -451,6 +462,19 @@ def render(record: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _sealed(role: str, entry: Any) -> bool:
+    """Whether the role's dataset is sealed to the run: the benchmark always is; another role's
+    entry is when the request marks it (``{uri, sealed}``). A pool's parts follow the same rule.
+    """
+    if role == "benchmark":
+        return True
+    if isinstance(entry, Mapping):
+        if "sealed" in entry:
+            return bool(entry["sealed"])
+        return any(_sealed(role, part) for part in entry.values())
+    return False
+
+
 def _sent_off_site(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
     """What the attempts' CV methods send off the worker (``SENT_BY_METHOD``)."""
     sent = {
@@ -472,14 +496,17 @@ def _metric(metrics: Mapping[str, Any], name: str) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
 
 
-def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+def _causes(
+    rounds: Sequence[Mapping[str, Any]], plan_dir: Path | None
+) -> dict[str, dict[str, Any]]:
     """The failure groups of every round as root causes, ``RC-01``… in order of first appearance (a
-    group keeps its id across rounds), each with its attempts, verdicts and status."""
+    group keeps its id across rounds), each with its attempts, verdicts and status. A bounded
+    round's full list comes from its ``failures_ref`` file (``round_failures``)."""
     causes: dict[str, dict[str, Any]] = {}
     keys: dict[str, str] = {}
     for record in rounds:
         failed = _failed_queries(record)
-        for failure in record["root_causes"]["failures"]:
+        for failure in round_failures(record, plan_dir or Path()):
             if "group" not in failure:
                 continue
             identity = failure.get("id") or failure["group"]
@@ -588,10 +615,10 @@ def _hours(record: Mapping[str, Any]) -> float | None:
 def _delivered_round(
     rounds: Sequence[Mapping[str, Any]], card: Mapping[str, Any] | None, unjudged: bool, trained: bool = True
 ) -> str | None:
-    """The round whose checkpoint is delivered: the last kept round of the delivered attempt (its last
-    round when the workflow judges no candidate: ``unjudged``, it keeps what it trained), else its
-    starting checkpoint (``START``, also for a workflow that judges none and trained nothing: ``trained``
-    false, e.g. mining on its own); None while the plan runs."""
+    """The round whose checkpoint is delivered: the last kept round of the delivered attempt (kept:
+    the best so far, or every round when the workflow judges no candidate — ``unjudged``, it keeps
+    what it trained), else its starting checkpoint (``start``, also for a workflow that judges none
+    and trained nothing: ``trained`` false, e.g. mining on its own); None while the plan runs."""
     if card is None or card.get("from") is None:
         return None
     if unjudged and not trained:
@@ -753,10 +780,8 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 def _final(
     card: Mapping[str, Any] | None, checkpoints: Mapping[str, Any], tuning: Mapping[str, Any]
 ) -> dict[str, Any] | None:
-    """The delivered result: which checkpoint and by what rule (``checkpoints``), the model file, the
-    tuning-set scores (``tuning``: metric, start, end), the other ``files`` in the delivery folder (name ->
-    path) and, for a mining-only plan, what it ``mined`` (count, by failure kind, its files); None while
-    the plan runs."""
+    """The delivered result: which checkpoint and by what rule (``checkpoints``), the model file and
+    the tuning-set scores (``tuning``: metric, start, end); None while the plan runs."""
     if card is None:
         return None
     return {
@@ -769,15 +794,13 @@ def _final(
         },
         "tuning": dict(tuning),
         "test": None,
-        "files": dict(card.get("files") or {}),
-        "mined": dict(card["mined"]) if card.get("mined") else None,
     }
 
 
 def _observed(case: str, budget: Mapping[str, Any]) -> str:
     used = f"{budget['gpu_hours_used']:.2f} of {budget['gpu_hours']} GPU-hours used"
     if case == "teachers_tried":
-        return f"{budget['teachers_used']} of {budget['max_teachers']} teachers tried; {used}"
+        return f"{budget['teachers_used']} of {budget['max_teachers']} candidates tried; {used}"
     return used
 
 
@@ -819,7 +842,7 @@ def _next_actions(
     if case == "budget":
         actions.append({"who": "you", "what": "approve more GPU-hours", "from_cause": None})
     if case == "teachers_tried":
-        actions.append({"who": "you", "what": "allow another teacher or more rounds", "from_cause": None})
+        actions.append({"who": "you", "what": "allow another candidate or more rounds", "from_cause": None})
     return actions
 
 
@@ -832,9 +855,18 @@ def _fmt(value: Any) -> str:
 def _tokens(usage: Mapping[str, Any] | None) -> str:
     if usage is None:
         return "planning-model tokens: not recorded"
+    cached = usage.get("cached_tokens")
+    cached_text = f", {_fmt(cached)} cached" if isinstance(cached, int) else ""
+    agents = usage.get("by_agent") or {}
+    per_agent = "; ".join(
+        f"{name} {_fmt(totals['calls'])} calls, {_fmt(totals['input_tokens'])} input and "
+        f"{_fmt(totals['output_tokens'])} output"
+        for name, totals in sorted(agents.items())
+    )
+    agents_text = f"; per agent: {per_agent}" if per_agent else ""
     return (
-        f"planning model: {_fmt(usage['calls'])} calls, {_fmt(usage['input_tokens'])} input and "
-        f"{_fmt(usage['output_tokens'])} output tokens ({usage['counted']})"
+        f"planning model: {_fmt(usage['calls'])} calls, {_fmt(usage['input_tokens'])} input{cached_text} and "
+        f"{_fmt(usage['output_tokens'])} output tokens ({usage['counted']}){agents_text}"
     )
 
 
@@ -861,6 +893,31 @@ def _gap(kpi: Mapping[str, Any], end: float | None) -> float | None:
     if kpi["target"] is None or end is None:
         return None
     return 0.0 if kpi["met"] else abs(kpi["target"] - end)
+
+
+def _delta(start: float | None, end: float | None) -> dict[str, Any] | None:
+    """The KPI's absolute and relative change from the baseline to the delivered value; the
+    relative one is a percent (``None`` — rendered "n/a" — when the baseline is 0)."""
+    if start is None or end is None:
+        return None
+    absolute = end - start
+    return {"absolute": absolute, "relative_percent": None if start == 0 else absolute / start * 100}
+
+
+def _kpi_change(headline: Mapping[str, Any]) -> str:
+    """``( +abs, +rel% )`` of the headline's ``delta`` with the bootstrap ``±`` kept where shown."""
+    delta, change = headline.get("delta"), headline.get("change")
+    parts = []
+    if delta is not None:
+        relative = (
+            "n/a"
+            if delta["relative_percent"] is None
+            else f"{delta['relative_percent']:+.1f}%"
+        )
+        parts.append(f"{delta['absolute']:+.3f}, {relative}")
+    if change:
+        parts.append(f"± {change['ci95']:.3f}, {change['of']:,} searches")
+    return f" ({'; '.join(parts)})" if parts else ""
 
 
 def _change_text(change: Mapping[str, Any] | None) -> str:
@@ -1017,34 +1074,17 @@ def _sentence(text: str) -> str:
     return text if text.endswith((".", "!", "?")) else f"{text}."
 
 
-def _delivered_lines(final: Mapping[str, Any] | None) -> list[str]:
-    """The first screen's lines on what the delivery folder holds besides the model: what a mining-only
-    plan mined (how many pool samples, per failure kind, the file listing them) and the other files."""
-    if not final:
-        return []
-    lines = []
-    mined = final.get("mined")
-    if mined:
-        kinds = ", ".join(f"{k['kind']} ({k['failures']} failures)" for k in mined.get("by_kind") or [])
-        where = mined.get("samples") or mined.get("selection")
-        lines.append(
-            f"- **Mined:** {mined.get('count')} pool samples"
-            + (f" for {kinds}" if kinds else "")
-            + (f"; listed in {where}" if where else "")
-        )
-    files = final.get("files") or {}
-    if files:
-        lines.append(f"- **Files delivered:** {', '.join(sorted(files.values()))}")
-    return lines
-
-
 def _model_text(final: Mapping[str, Any] | None, case: str) -> str:
     if final is None:
-        return "not chosen yet: the plan is running" if case == "running" else "none: the plan delivered none"
+        return (
+            "not chosen yet: the plan is running"
+            if case == "running"
+            else "none: the plan delivered none"
+        )
     model = final["model"]
     shown = {
         "round": final["checkpoints"]["delivered"],
-        "teacher": model["teacher"],
+        "candidate": model["teacher"],
         "sha256": model["sha256"],
     }
     details = ", ".join(f"{name} {value}" for name, value in shown.items() if value is not None)

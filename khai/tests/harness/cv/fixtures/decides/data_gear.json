@@ -1,0 +1,7174 @@
+{
+ "recorded_from": {
+  "tao-data-services": "90df204acbc943e3f11cc61df7400b3f99776acb"
+ },
+ "records": [
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.mine.layout",
+    "context": {
+     "sha256": "0afb2b9af0713707def8e443c21626d23a57e5f754182a8cab1bae6627a016ce"
+    },
+    "input": {
+     "options": {
+      "heldout": [
+       "benchmark"
+      ],
+      "pool": "mining_pool",
+      "query": "proxy"
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      },
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 1,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "deployment": {
+        "device": "local",
+        "runtime": "ort"
+       },
+       "embedding_space": "fixture-v1",
+       "iterations": 1
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "iteration_settings": {
+        "$from": "i1_route_settings",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "routing": {
+        "$from": "i1_route",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "iteration_settings": "i1_route_settings",
+       "report": "i1_gap",
+       "routing": "i1_route"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_select"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "data.mine.seeds",
+       "id": "seeds",
+       "request": {
+        "exclude": {
+         "$state": "trained"
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "schema_version": 1
+       },
+       "stop_if": [
+        {
+         "cause": "no_proxy_failures",
+         "equals": 0,
+         "path": [
+          "count"
+         ]
+        }
+       ]
+      },
+      {
+       "capability": "score",
+       "give": {
+        "mining_scores": [
+         "scores"
+        ]
+       },
+       "id": "score",
+       "of": "bound_model",
+       "request": {
+        "checkpoint": {
+         "$slot": "checkpoint"
+        },
+        "dataset": {
+         "$dataset": {
+          "$option": "query"
+         }
+        },
+        "options": {
+         "exclude": {
+          "$step": "seeds",
+          "path": [
+           "exclude"
+          ]
+         },
+         "policy": {
+          "$slot": "iteration_settings",
+          "path": [
+           "configuration"
+          ]
+         },
+         "query_sample_ids": {
+          "$step": "seeds",
+          "path": [
+           "query_sample_ids"
+          ]
+         }
+        },
+        "pool": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "select.annotated.mining-scores",
+       "give": {
+        "selection": []
+       },
+       "record": {
+        "trained": [
+         "sample_ids"
+        ]
+       },
+       "request": {
+        "exclude": {
+         "$state": "trained"
+        },
+        "heldout": [
+         {
+          "$dataset": "benchmark"
+         }
+        ],
+        "policy": {
+         "$slot": "iteration_settings",
+         "path": [
+          "configuration"
+         ]
+        },
+        "pool": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "schema_version": 1,
+        "scores": {
+         "$step": "score",
+         "path": [
+          "scores"
+         ]
+        }
+       },
+       "stop_if": [
+        {
+         "cause": "no_unused_training_candidates",
+         "equals": 0,
+         "path": [
+          "count"
+         ]
+        }
+       ]
+      },
+      {
+       "component": "select.accumulated",
+       "give": {
+        "accumulated_selection": []
+       },
+       "id": "accumulate",
+       "request": {
+        "previous": {
+         "$slot": "accumulated_selection",
+         "optional": true
+        },
+        "schema_version": 1,
+        "selection": {
+         "$slot": "selection"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i1_select_accumulate"
+      }
+     }
+    },
+    "reason": "3 hybrid_mining mining Job(s), then the accumulated selection"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.mine.layout",
+    "context": {
+     "sha256": "1de29038b09cc8cb1b5d67048c3de5e68d246ad4b02ae1dae26155a1798ec728"
+    },
+    "input": {
+     "options": {
+      "heldout": [
+       "benchmark"
+      ],
+      "pool": "mining_pool",
+      "query": "proxy"
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      },
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 1,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "deployment": {
+        "device": "local",
+        "runtime": "ort"
+       },
+       "embedding_space": "fixture-v1",
+       "iterations": 1
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "iteration_settings": {
+        "$from": "i1_route_settings",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "routing": {
+        "$from": "i1_route",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "iteration_settings": "i1_route_settings",
+       "report": "i1_gap",
+       "routing": "i1_route"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_select"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "select.annotated.embedding-neighbors",
+       "give": {
+        "selection": []
+       },
+       "record": {
+        "trained": [
+         "sample_ids"
+        ]
+       },
+       "request": {
+        "configuration": {
+         "$slot": "iteration_settings",
+         "path": [
+          "configuration"
+         ]
+        },
+        "exclude": {
+         "$state": "trained"
+        },
+        "heldout": [
+         {
+          "$dataset": "benchmark"
+         }
+        ],
+        "pool": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "proxy": {
+         "$dataset": {
+          "$option": "query"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "routing": {
+         "$slot": "routing"
+        },
+        "schema_version": 1
+       },
+       "stop_if": [
+        {
+         "cause": "no_unused_training_candidates",
+         "equals": 0,
+         "path": [
+          "count"
+         ]
+        }
+       ]
+      },
+      {
+       "component": "select.accumulated",
+       "give": {
+        "accumulated_selection": []
+       },
+       "id": "accumulate",
+       "request": {
+        "previous": {
+         "$slot": "accumulated_selection",
+         "optional": true
+        },
+        "schema_version": 1,
+        "selection": {
+         "$slot": "selection"
+        }
+       }
+      }
+     ],
+     "prepare": [
+      {
+       "operation": "check_embeddings",
+       "options": {
+        "datasets": [
+         {
+          "artifact": "khai.dataset.v1",
+          "number": 3
+         },
+         {
+          "artifact": "khai.dataset.v1",
+          "number": 2
+         }
+        ],
+        "space": "fixture-v1"
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i1_select_accumulate"
+      }
+     }
+    },
+    "reason": "1 knn_embedding mining Job(s), then the accumulated selection"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.mine.layout",
+    "context": {
+     "sha256": "217b13ab2934b60a4fbda06408c875ca8e5a85ccdb68877efc38410b6b32bdfe"
+    },
+    "input": {
+     "options": {
+      "heldout": [
+       "benchmark"
+      ],
+      "pool": "mining_pool",
+      "query": "proxy"
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "dataset",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "dataset",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      },
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "embedding_space": "fixture-v1",
+       "iterations": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "iteration_settings": {
+        "$from": "i1_route_settings",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "routing": {
+        "$from": "i1_route",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "iteration_settings": "i1_route_settings",
+       "report": "i1_gap",
+       "routing": "i1_route"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_select"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "select.annotated.embedding-neighbors",
+       "give": {
+        "selection": []
+       },
+       "record": {
+        "trained": [
+         "sample_ids"
+        ]
+       },
+       "request": {
+        "configuration": {
+         "$slot": "iteration_settings",
+         "path": [
+          "configuration"
+         ]
+        },
+        "exclude": {
+         "$state": "trained"
+        },
+        "heldout": [
+         {
+          "$dataset": "benchmark"
+         }
+        ],
+        "pool": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "proxy": {
+         "$dataset": {
+          "$option": "query"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "routing": {
+         "$slot": "routing"
+        },
+        "schema_version": 1
+       },
+       "stop_if": [
+        {
+         "cause": "no_unused_training_candidates",
+         "equals": 0,
+         "path": [
+          "count"
+         ]
+        }
+       ]
+      },
+      {
+       "component": "select.accumulated",
+       "give": {
+        "accumulated_selection": []
+       },
+       "id": "accumulate",
+       "request": {
+        "previous": {
+         "$slot": "accumulated_selection",
+         "optional": true
+        },
+        "schema_version": 1,
+        "selection": {
+         "$slot": "selection"
+        }
+       }
+      }
+     ],
+     "prepare": [
+      {
+       "operation": "check_embeddings",
+       "options": {
+        "datasets": [
+         {
+          "artifact": "dataset",
+          "number": 3
+         },
+         {
+          "artifact": "dataset",
+          "number": 2
+         }
+        ],
+        "space": "fixture-v1"
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i1_select_accumulate"
+      }
+     }
+    },
+    "reason": "1 knn_embedding mining Job(s), then the accumulated selection"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.mine.layout",
+    "context": {
+     "sha256": "217b13ab2934b60a4fbda06408c875ca8e5a85ccdb68877efc38410b6b32bdfe"
+    },
+    "input": {
+     "options": {
+      "heldout": [
+       "benchmark"
+      ],
+      "pool": "mining_pool",
+      "query": "proxy"
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "dataset",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "dataset",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      },
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "embedding_space": "fixture-v1",
+       "iterations": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "iteration_settings": {
+        "$from": "i1_route_settings",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "routing": {
+        "$from": "i1_route",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "iteration_settings": "i1_route_settings",
+       "report": "i1_gap",
+       "routing": "i1_route"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {},
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "augment"
+       },
+       {
+        "options": {},
+        "step": "generate"
+       },
+       {
+        "options": {},
+        "step": "auto_label"
+       },
+       {
+        "options": {},
+        "step": "verify"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_select"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "select.annotated.embedding-neighbors",
+       "give": {
+        "selection": []
+       },
+       "record": {
+        "trained": [
+         "sample_ids"
+        ]
+       },
+       "request": {
+        "configuration": {
+         "$slot": "iteration_settings",
+         "path": [
+          "configuration"
+         ]
+        },
+        "exclude": {
+         "$state": "trained"
+        },
+        "heldout": [
+         {
+          "$dataset": "benchmark"
+         }
+        ],
+        "pool": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "proxy": {
+         "$dataset": {
+          "$option": "query"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "routing": {
+         "$slot": "routing"
+        },
+        "schema_version": 1
+       },
+       "stop_if": [
+        {
+         "cause": "no_unused_training_candidates",
+         "equals": 0,
+         "path": [
+          "count"
+         ]
+        }
+       ]
+      },
+      {
+       "component": "select.accumulated",
+       "give": {
+        "accumulated_selection": []
+       },
+       "id": "accumulate",
+       "request": {
+        "previous": {
+         "$slot": "accumulated_selection",
+         "optional": true
+        },
+        "schema_version": 1,
+        "selection": {
+         "$slot": "selection"
+        }
+       }
+      }
+     ],
+     "prepare": [
+      {
+       "operation": "check_embeddings",
+       "options": {
+        "datasets": [
+         {
+          "artifact": "dataset",
+          "number": 3
+         },
+         {
+          "artifact": "dataset",
+          "number": 2
+         }
+        ],
+        "space": "fixture-v1"
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i1_select_accumulate"
+      }
+     }
+    },
+    "reason": "1 knn_embedding mining Job(s), then the accumulated selection"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.mine.layout",
+    "context": {
+     "sha256": "217b13ab2934b60a4fbda06408c875ca8e5a85ccdb68877efc38410b6b32bdfe"
+    },
+    "input": {
+     "options": {
+      "heldout": [
+       "benchmark"
+      ],
+      "pool": "mining_pool",
+      "query": "proxy"
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "dataset",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "dataset",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i2_route_settings"
+      },
+      "kept": [
+       {
+        "$from": "i1_best",
+        "path": [
+         "accepted"
+        ]
+       }
+      ],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 2,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i1_select_accumulate"
+      },
+      "settings": {
+       "embedding_space": "fixture-v1",
+       "iterations": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": [
+         "evaluation"
+        ]
+       },
+       "accumulated_selection": {
+        "$from": "i1_select_accumulate",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "analysis_request"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "analysis_request"
+        ]
+       },
+       "candidate": {
+        "$from": "i1_train",
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "checkpoint": {
+        "$from": "i1_best",
+        "else": {
+         "artifact": "model-checkpoint",
+         "number": 4
+        },
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "evaluation": {
+        "$from": "i1_evaluate",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": []
+       },
+       "iteration_settings": {
+        "$from": "i2_route_settings",
+        "else": {
+         "$from": "i1_route_settings",
+         "path": []
+        },
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "embeddings"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i2_gap",
+        "else": {
+         "$from": "i1_gap",
+         "path": []
+        },
+        "path": []
+       },
+       "routing": {
+        "$from": "i2_route",
+        "else": {
+         "$from": "i1_route",
+         "path": []
+        },
+        "path": []
+       },
+       "selection": {
+        "$from": "i1_select",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "accepted": "i1_best",
+       "accumulated_selection": "i1_select_accumulate",
+       "analysis_request": "i1_best",
+       "candidate": "i1_train",
+       "checkpoint": "i1_best",
+       "evaluation": "i1_evaluate",
+       "iteration_settings": "i2_route_settings",
+       "proxy_embeddings": "i1_best",
+       "report": "i2_gap",
+       "routing": "i2_route",
+       "selection": "i1_select"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [
+       {
+        "$from": "i1_select",
+        "path": [
+         "sample_ids"
+        ]
+       }
+      ],
+      "trial_history": null
+     },
+     "step_id": "i2_select"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "select.annotated.embedding-neighbors",
+       "give": {
+        "selection": []
+       },
+       "record": {
+        "trained": [
+         "sample_ids"
+        ]
+       },
+       "request": {
+        "configuration": {
+         "$slot": "iteration_settings",
+         "path": [
+          "configuration"
+         ]
+        },
+        "exclude": {
+         "$state": "trained"
+        },
+        "heldout": [
+         {
+          "$dataset": "benchmark"
+         }
+        ],
+        "pool": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "proxy": {
+         "$dataset": {
+          "$option": "query"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "routing": {
+         "$slot": "routing"
+        },
+        "schema_version": 1
+       },
+       "stop_if": [
+        {
+         "cause": "no_unused_training_candidates",
+         "equals": 0,
+         "path": [
+          "count"
+         ]
+        }
+       ]
+      },
+      {
+       "component": "select.accumulated",
+       "give": {
+        "accumulated_selection": []
+       },
+       "id": "accumulate",
+       "request": {
+        "previous": {
+         "$slot": "accumulated_selection",
+         "optional": true
+        },
+        "schema_version": 1,
+        "selection": {
+         "$slot": "selection"
+        }
+       }
+      }
+     ],
+     "prepare": [
+      {
+       "operation": "check_embeddings",
+       "options": {
+        "datasets": [
+         {
+          "artifact": "dataset",
+          "number": 3
+         },
+         {
+          "artifact": "dataset",
+          "number": 2
+         }
+        ],
+        "space": "fixture-v1"
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i2_select_accumulate"
+      }
+     }
+    },
+    "reason": "1 knn_embedding mining Job(s), then the accumulated selection"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.mine.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "heldout": [
+       "benchmark"
+      ],
+      "pool": "mining_pool",
+      "query": "proxy"
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "agent",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      },
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.7,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 1,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "deployment": {
+        "device": "local",
+        "runtime": "ort"
+       },
+       "iterations": 1
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "iteration_settings": {
+        "$from": "i1_route_settings",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "routing": {
+        "$from": "i1_route",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "iteration_settings": "i1_route_settings",
+       "report": "i1_gap",
+       "routing": "i1_route"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {},
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "augment"
+       },
+       {
+        "options": {},
+        "step": "generate"
+       },
+       {
+        "options": {},
+        "step": "auto_label"
+       },
+       {
+        "options": {},
+        "step": "verify"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_select"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "capability": "embed",
+       "id": "embed",
+       "of": "bound_model",
+       "request": {
+        "checkpoint": {
+         "$slot": "checkpoint"
+        },
+        "dataset": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "options": {
+         "text_field": "caption"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "select.annotated.deterministic-v2",
+       "give": {
+        "selection": []
+       },
+       "record": {
+        "trained": [
+         "sample_ids"
+        ]
+       },
+       "request": {
+        "configuration": {
+         "$slot": "iteration_settings",
+         "path": [
+          "configuration"
+         ]
+        },
+        "embeddings": {
+         "$slot": "proxy_embeddings",
+         "optional": true
+        },
+        "exclude": {
+         "$state": "trained"
+        },
+        "heldout": [
+         {
+          "$dataset": "benchmark"
+         }
+        ],
+        "model": {
+         "$binding": "model"
+        },
+        "pool": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "pool_embeddings": {
+         "$step": "embed",
+         "path": [
+          "embeddings"
+         ]
+        },
+        "pool_sample_ids": {
+         "$step": "embed",
+         "path": [
+          "sample_ids"
+         ]
+        },
+        "proxy": {
+         "$dataset": {
+          "$option": "query"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "routing": {
+         "$slot": "routing"
+        },
+        "schema_version": 1
+       },
+       "stop_if": [
+        {
+         "cause": "no_unused_training_candidates",
+         "equals": 0,
+         "path": [
+          "count"
+         ]
+        }
+       ]
+      },
+      {
+       "component": "select.accumulated",
+       "give": {
+        "accumulated_selection": []
+       },
+       "id": "accumulate",
+       "request": {
+        "previous": {
+         "$slot": "accumulated_selection",
+         "optional": true
+        },
+        "schema_version": 1,
+        "selection": {
+         "$slot": "selection"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i1_select_accumulate"
+      }
+     }
+    },
+    "reason": "2 deterministic_v2 mining Job(s), then the accumulated selection"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.mine.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "heldout": [
+       "benchmark"
+      ],
+      "pool": "mining_pool",
+      "query": "proxy"
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      },
+      "kept": [],
+      "kpi": {
+       "guards": [
+        {
+         "max": 20,
+         "metric": "latency_ms",
+         "task": "system"
+        }
+       ],
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.3,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 1,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "deployment": {
+        "device": "local",
+        "runtime": "ort"
+       },
+       "embedding_space": "fixture-v1",
+       "iterations": 1
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "iteration_settings": {
+        "$from": "i1_route_settings",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "routing": {
+        "$from": "i1_route",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "iteration_settings": "i1_route_settings",
+       "report": "i1_gap",
+       "routing": "i1_route"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_select"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "capability": "embed",
+       "id": "embed",
+       "of": "bound_model",
+       "request": {
+        "checkpoint": {
+         "$slot": "checkpoint"
+        },
+        "dataset": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "options": {
+         "text_field": "caption"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "select.annotated.deterministic-v2",
+       "give": {
+        "selection": []
+       },
+       "record": {
+        "trained": [
+         "sample_ids"
+        ]
+       },
+       "request": {
+        "configuration": {
+         "$slot": "iteration_settings",
+         "path": [
+          "configuration"
+         ]
+        },
+        "embeddings": {
+         "$slot": "proxy_embeddings",
+         "optional": true
+        },
+        "exclude": {
+         "$state": "trained"
+        },
+        "heldout": [
+         {
+          "$dataset": "benchmark"
+         }
+        ],
+        "model": {
+         "$binding": "model"
+        },
+        "pool": {
+         "$dataset": {
+          "$option": "pool"
+         }
+        },
+        "pool_embeddings": {
+         "$step": "embed",
+         "path": [
+          "embeddings"
+         ]
+        },
+        "pool_sample_ids": {
+         "$step": "embed",
+         "path": [
+          "sample_ids"
+         ]
+        },
+        "proxy": {
+         "$dataset": {
+          "$option": "query"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "routing": {
+         "$slot": "routing"
+        },
+        "schema_version": 1
+       },
+       "stop_if": [
+        {
+         "cause": "no_unused_training_candidates",
+         "equals": 0,
+         "path": [
+          "count"
+         ]
+        }
+       ]
+      },
+      {
+       "component": "select.accumulated",
+       "give": {
+        "accumulated_selection": []
+       },
+       "id": "accumulate",
+       "request": {
+        "previous": {
+         "$slot": "accumulated_selection",
+         "optional": true
+        },
+        "schema_version": 1,
+        "selection": {
+         "$slot": "selection"
+        }
+       }
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i1_select_accumulate"
+      }
+     }
+    },
+    "reason": "2 deterministic_v2 mining Job(s), then the accumulated selection"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.result",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "decisions": [],
+     "documents": {
+      "artifact:1": {
+       "of": "artifact:3"
+      }
+     },
+     "execution_by_step": {},
+     "gear": "data_gear",
+     "gpu_by_step": {},
+     "kpi": {
+      "guards": [
+       {
+        "max": 20,
+        "metric": "latency_ms",
+        "task": "system"
+       }
+      ],
+      "objectives": [
+       {
+        "direction": "maximize",
+        "metric": "retrieval_map",
+        "target": 0.3,
+        "task": "embedding.retrieval.v1"
+       }
+      ]
+     },
+     "results": {
+      "baseline": {
+       "assets": [],
+       "embeddings": null,
+       "metrics": {
+        "recall_at_1": 0.3,
+        "recall_at_5": 0.5,
+        "retrieval_map": 0.4
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 1
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:2",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 3
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 4
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      },
+      "baseline_check": {
+       "branch": "system_unmet",
+       "cause": "kpi_target_reached",
+       "reasons": [
+        "KPI met; the deployment limits are still to be measured and met"
+       ],
+       "schema_version": 1,
+       "unmet": {
+        "guards": [
+         "latency_ms"
+        ],
+        "objectives": []
+       }
+      }
+     },
+     "run": {
+      "artifacts": {},
+      "checkpoint": "artifact:3",
+      "metrics": {
+       "recall_at_1": 0.3,
+       "recall_at_5": 0.5,
+       "retrieval_map": 0.4
+      },
+      "report": "target_met: kpi_target_reached",
+      "status": "succeeded",
+      "stop_cause": "kpi_target_reached",
+      "stop_reason": "target_met"
+     },
+     "schema_version": 1,
+     "settings": {
+      "deployment": {
+       "device": "local",
+       "runtime": "ort"
+      },
+      "embedding_space": "fixture-v1",
+      "iterations": 1
+     },
+     "steps": [
+      {
+       "id": "baseline",
+       "result": {
+        "artifact": "khai.result.v1",
+        "number": 5
+       },
+       "state": "completed",
+       "step": "evaluate"
+      },
+      {
+       "id": "baseline_check",
+       "result": {
+        "artifact": "khai.result.v1",
+        "number": 6
+       },
+       "state": "completed",
+       "step": "check"
+      },
+      {
+       "id": "i1_reuse",
+       "result": null,
+       "state": "skipped",
+       "step": "check_pool"
+      },
+      {
+       "id": "i1_gap",
+       "result": null,
+       "state": "skipped",
+       "step": "analyze"
+      },
+      {
+       "id": "i1_route_settings",
+       "result": null,
+       "state": "skipped",
+       "step": null
+      },
+      {
+       "id": "i1_route",
+       "result": null,
+       "state": "skipped",
+       "step": "route"
+      },
+      {
+       "id": "i1_select_embed",
+       "result": null,
+       "state": "skipped",
+       "step": null
+      },
+      {
+       "id": "i1_select",
+       "result": null,
+       "state": "skipped",
+       "step": "mine"
+      },
+      {
+       "id": "i1_select_accumulate",
+       "result": null,
+       "state": "skipped",
+       "step": null
+      },
+      {
+       "id": "i1_train",
+       "result": null,
+       "state": "skipped",
+       "step": "train"
+      },
+      {
+       "id": "i1_evaluate",
+       "result": null,
+       "state": "skipped",
+       "step": "evaluate"
+      },
+      {
+       "id": "i1_best",
+       "result": null,
+       "state": "skipped",
+       "step": "keep_best"
+      },
+      {
+       "id": "i1_check",
+       "result": null,
+       "state": "skipped",
+       "step": "check"
+      }
+     ],
+     "workflow": "deft_mining"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "result": {
+      "details": {
+       "rounds": []
+      }
+     },
+     "schema_version": 1
+    },
+    "reason": "0 DEFT round records"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.result",
+    "input": {
+     "decisions": [],
+     "documents": {
+      "artifact:0": [
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q1"
+       },
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q2"
+       },
+       {
+        "evaluable": true,
+        "identity": "c",
+        "nearest_identity": "c",
+        "recall_at_1": true,
+        "sample_id": "q3"
+       }
+      ],
+      "artifact:5": [
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "a",
+        "recall_at_1": true,
+        "sample_id": "q1"
+       },
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q2"
+       },
+       {
+        "evaluable": true,
+        "identity": "c",
+        "nearest_identity": "c",
+        "recall_at_1": true,
+        "sample_id": "q3"
+       }
+      ],
+      "artifact:6": {
+       "matches": [
+        {
+         "similarity": 0.62
+        },
+        {
+         "similarity": 0.81
+        }
+       ]
+      }
+     },
+     "execution_by_step": null,
+     "gear": "data_gear",
+     "gpu_by_step": null,
+     "kpi": {
+      "guards": [
+       {
+        "max": 20,
+        "metric": "latency_ms",
+        "task": "system"
+       }
+      ],
+      "objectives": [
+       {
+        "direction": "maximize",
+        "metric": "retrieval_map",
+        "target": 0.7,
+        "task": "embedding.retrieval.v1"
+       }
+      ]
+     },
+     "results": {
+      "baseline": {
+       "assets": [],
+       "metrics": {
+        "recall_at_1": 0.3,
+        "recall_at_5": 0.5,
+        "retrieval_map": 0.4
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 0
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:1",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 2
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      },
+      "baseline_check": {
+       "branch": "data_gear",
+       "cause": "",
+       "reasons": [
+        "the KPI is not met"
+       ]
+      },
+      "i1_best": {
+       "accepted": false,
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 2
+       },
+       "evaluation": {
+        "assets": [],
+        "metrics": {
+         "recall_at_1": 0.3,
+         "recall_at_5": 0.5,
+         "retrieval_map": 0.4
+        },
+        "predictions": {
+         "artifact": "json.v1",
+         "number": 0
+        },
+        "protocol": "khai-retrieval-cosine-map.v1",
+        "provenance": {
+         "binding_digest": "artifact:1",
+         "checkpoint": {
+          "artifact": "model-checkpoint",
+          "number": 2
+         },
+         "dataset": {
+          "artifact": "khai.dataset.v1",
+          "number": 3
+         },
+         "dataset_role": "proxy"
+        },
+        "schema_version": 1
+       },
+       "schema_version": 1
+      },
+      "i1_check": {
+       "branch": "stop",
+       "cause": "kpi_target_reached",
+       "reasons": [
+        "the KPI is met"
+       ]
+      },
+      "i1_deployed": {
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "holds": true,
+       "measured": {
+        "latency_ms": 12.5,
+        "memory_mb": 512.0
+       }
+      },
+      "i1_evaluate": {
+       "assets": [],
+       "metrics": {
+        "recall_at_1": 0.7,
+        "recall_at_5": 0.9,
+        "retrieval_map": 0.8
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 5
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:1",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 4
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      },
+      "i1_gap": {
+       "context": {
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "failures": [
+        {
+         "affected_count": 2,
+         "kind": "retrieval.miss_at_1",
+         "slice": null,
+         "support": 3
+        },
+        {
+         "affected_count": 2,
+         "kind": "retrieval.miss_at_1",
+         "slice": "identity=a",
+         "support": 2
+        }
+       ],
+       "gap_report": {
+        "dataset": {
+         "digest": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+         "role": "proxy"
+        },
+        "iteration": 1,
+        "kind": "khai.gap-report"
+       }
+      },
+      "i1_select": {
+       "count": 2,
+       "provenance": {
+        "method": "knn_embedding",
+        "policy": {
+         "max_samples": 200,
+         "min_similarity": 0.5
+        },
+        "query_sample_ids": [
+         "q1",
+         "q2"
+        ],
+        "selection": {
+         "artifact": "json.v1",
+         "number": 6
+        }
+       }
+      },
+      "i1_train": {
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "provenance": {
+        "epochs": 3
+       },
+       "schema_version": 1
+      }
+     },
+     "run": {
+      "artifacts": {
+       "gap_report": [
+        {
+         "artifact": "json.v1",
+         "number": 7
+        }
+       ]
+      },
+      "checkpoint": "artifact:2",
+      "metrics": {
+       "recall_at_1": 0.3,
+       "recall_at_5": 0.5,
+       "retrieval_map": 0.4
+      },
+      "report": "no_gain: no_improvement",
+      "status": "succeeded",
+      "stop_cause": "no_improvement",
+      "stop_reason": "no_gain"
+     },
+     "schema_version": 1,
+     "settings": {
+      "deployment": {
+       "device": "jetson-agx-orin",
+       "precision": "int8",
+       "runtime": "trt"
+      },
+      "embedding_space": "fixture-v1",
+      "epochs": 3,
+      "iterations": 2
+     },
+     "steps": [
+      {
+       "id": "baseline",
+       "result": null,
+       "state": "completed",
+       "step": "evaluate"
+      },
+      {
+       "id": "baseline_check",
+       "result": null,
+       "state": "completed",
+       "step": "check"
+      },
+      {
+       "id": "i1_gap",
+       "result": null,
+       "state": "completed",
+       "step": "analyze"
+      },
+      {
+       "id": "i1_select",
+       "result": null,
+       "state": "completed",
+       "step": "mine"
+      },
+      {
+       "id": "i1_train",
+       "result": null,
+       "state": "completed",
+       "step": "train"
+      },
+      {
+       "id": "i1_evaluate",
+       "result": null,
+       "state": "completed",
+       "step": "evaluate"
+      },
+      {
+       "id": "i1_best",
+       "result": null,
+       "state": "completed",
+       "step": "keep_best"
+      },
+      {
+       "id": "i1_deployed",
+       "result": null,
+       "state": "completed",
+       "step": null
+      },
+      {
+       "id": "i1_check",
+       "result": null,
+       "state": "completed",
+       "step": "check"
+      }
+     ],
+     "workflow": "deft_mining"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "result": {
+      "details": {
+       "baseline": {
+        "evaluation": {
+         "result": null,
+         "step": "baseline"
+        },
+        "metric": "retrieval_map",
+        "value": 0.4
+       },
+       "rounds": [
+        {
+         "action": {
+          "epochs": 3,
+          "max_samples": 200,
+          "method": "knn_embedding",
+          "min_similarity": 0.5,
+          "seeds": 2,
+          "selected": 2,
+          "similarity": {
+           "max": 0.81,
+           "min": 0.62
+          },
+          "top_k": null,
+          "training_rows": null
+         },
+         "baseline": {
+          "evaluation": {
+           "result": null,
+           "step": "baseline"
+          },
+          "metric": "retrieval_map",
+          "value": 0.4
+         },
+         "cost": {
+          "execution_seconds": null,
+          "gpu_seconds": null
+         },
+         "decisions": [],
+         "effect": {
+          "check": {
+           "cause": "kpi_target_reached",
+           "reasons": [
+            "the KPI is met"
+           ]
+          },
+          "kept": false,
+          "map_change": null,
+          "metric_after": {
+           "recall_at_1": 0.7,
+           "recall_at_5": 0.9,
+           "retrieval_map": 0.8
+          },
+          "metric_before": {
+           "recall_at_1": 0.3,
+           "recall_at_5": 0.5,
+           "retrieval_map": 0.4
+          },
+          "miss_at_1_after": {
+           "missed": 1,
+           "of": 3
+          },
+          "miss_at_1_before": {
+           "missed": 2,
+           "of": 3
+          },
+          "seeds_fixed": {
+           "fixed": 1,
+           "of": 2
+          }
+         },
+         "iteration": 1,
+         "root_causes": {
+          "analyzed_queries": null,
+          "dataset": {
+           "digest": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+           "role": "proxy"
+          },
+          "failed_map": {
+           "after": null,
+           "before": null
+          },
+          "failed_queries": null,
+          "failures": [
+           {
+            "failing": 2,
+            "kind": "retrieval.miss_at_1",
+            "of": 3
+           },
+           {
+            "examples": [],
+            "failing": 2,
+            "group": "identity=a",
+            "group_map": {
+             "after": null,
+             "before": null,
+             "of": 0
+            },
+            "id": null,
+            "kind": "retrieval.miss_at_1",
+            "of": 2
+           }
+          ],
+          "grouped_queries": 2,
+          "iteration": 1,
+          "top_confusions": [
+           {
+            "confused_with": "b",
+            "count": 2,
+            "identity": "a"
+           }
+          ]
+         }
+        }
+       ]
+      }
+     },
+     "schema_version": 1
+    },
+    "reason": "1 DEFT round records"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.result",
+    "input": {
+     "decisions": [],
+     "documents": {
+      "artifact:0": [
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q1"
+       },
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q2"
+       },
+       {
+        "evaluable": true,
+        "identity": "c",
+        "nearest_identity": "c",
+        "recall_at_1": true,
+        "sample_id": "q3"
+       }
+      ],
+      "artifact:5": [
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "a",
+        "recall_at_1": true,
+        "sample_id": "q1"
+       },
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q2"
+       },
+       {
+        "evaluable": true,
+        "identity": "c",
+        "nearest_identity": "c",
+        "recall_at_1": true,
+        "sample_id": "q3"
+       }
+      ],
+      "artifact:6": {
+       "matches": [
+        {
+         "similarity": 0.62
+        },
+        {
+         "similarity": 0.81
+        }
+       ]
+      }
+     },
+     "execution_by_step": null,
+     "gear": "data_gear",
+     "gpu_by_step": null,
+     "kpi": {
+      "guards": [
+       {
+        "max": 20,
+        "metric": "latency_ms",
+        "task": "system"
+       }
+      ],
+      "objectives": [
+       {
+        "direction": "maximize",
+        "metric": "retrieval_map",
+        "target": 0.7,
+        "task": "embedding.retrieval.v1"
+       }
+      ]
+     },
+     "results": {
+      "baseline": {
+       "assets": [],
+       "metrics": {
+        "recall_at_1": 0.3,
+        "recall_at_5": 0.5,
+        "retrieval_map": 0.4
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 0
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:1",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 2
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      },
+      "baseline_check": {
+       "branch": "data_gear",
+       "cause": "",
+       "reasons": [
+        "the KPI is not met"
+       ]
+      },
+      "i1_best": {
+       "accepted": true,
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "assets": [],
+        "metrics": {
+         "recall_at_1": 0.7,
+         "recall_at_5": 0.9,
+         "retrieval_map": 0.8
+        },
+        "predictions": {
+         "artifact": "json.v1",
+         "number": 5
+        },
+        "protocol": "khai-retrieval-cosine-map.v1",
+        "provenance": {
+         "binding_digest": "artifact:1",
+         "checkpoint": {
+          "artifact": "model-checkpoint",
+          "number": 4
+         },
+         "dataset": {
+          "artifact": "khai.dataset.v1",
+          "number": 3
+         },
+         "dataset_role": "proxy"
+        },
+        "schema_version": 1
+       },
+       "schema_version": 1
+      },
+      "i1_check": {
+       "branch": "stop",
+       "cause": "kpi_target_reached",
+       "reasons": [
+        "the KPI is met"
+       ]
+      },
+      "i1_deployed": {
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "holds": true,
+       "measured": {
+        "latency_ms": 12.5,
+        "memory_mb": 512.0
+       }
+      },
+      "i1_evaluate": {
+       "assets": [],
+       "metrics": {
+        "recall_at_1": 0.7,
+        "recall_at_5": 0.9,
+        "retrieval_map": 0.8
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 5
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:1",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 4
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      },
+      "i1_gap": {
+       "context": {
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "failures": [
+        {
+         "affected_count": 2,
+         "kind": "retrieval.miss_at_1",
+         "slice": null,
+         "support": 3
+        },
+        {
+         "affected_count": 2,
+         "kind": "retrieval.miss_at_1",
+         "slice": "identity=a",
+         "support": 2
+        }
+       ],
+       "gap_report": {
+        "dataset": {
+         "digest": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+         "role": "proxy"
+        },
+        "iteration": 1,
+        "kind": "khai.gap-report"
+       }
+      },
+      "i1_select": {
+       "count": 2,
+       "provenance": {
+        "method": "knn_embedding",
+        "policy": {
+         "max_samples": 200,
+         "min_similarity": 0.5
+        },
+        "query_sample_ids": [
+         "q1",
+         "q2"
+        ],
+        "selection": {
+         "artifact": "json.v1",
+         "number": 6
+        }
+       }
+      },
+      "i1_train": {
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "provenance": {
+        "epochs": 3
+       },
+       "schema_version": 1
+      }
+     },
+     "run": {
+      "artifacts": {
+       "gap_report": [
+        {
+         "artifact": "json.v1",
+         "number": 7
+        }
+       ]
+      },
+      "checkpoint": "artifact:4",
+      "metrics": {
+       "latency_ms": 12.5,
+       "memory_mb": 512.0,
+       "recall_at_1": 0.7,
+       "recall_at_5": 0.9,
+       "retrieval_map": 0.8
+      },
+      "report": "target_met: kpi_target_reached",
+      "status": "succeeded",
+      "stop_cause": "kpi_target_reached",
+      "stop_reason": "target_met"
+     },
+     "schema_version": 1,
+     "settings": {
+      "deployment": {
+       "device": "jetson-agx-orin",
+       "precision": "int8",
+       "runtime": "trt"
+      },
+      "embedding_space": "fixture-v1",
+      "epochs": 3,
+      "iterations": 2
+     },
+     "steps": [
+      {
+       "id": "baseline",
+       "result": null,
+       "state": "completed",
+       "step": "evaluate"
+      },
+      {
+       "id": "baseline_check",
+       "result": null,
+       "state": "completed",
+       "step": "check"
+      },
+      {
+       "id": "i1_gap",
+       "result": null,
+       "state": "completed",
+       "step": "analyze"
+      },
+      {
+       "id": "i1_select",
+       "result": null,
+       "state": "completed",
+       "step": "mine"
+      },
+      {
+       "id": "i1_train",
+       "result": null,
+       "state": "completed",
+       "step": "train"
+      },
+      {
+       "id": "i1_evaluate",
+       "result": null,
+       "state": "completed",
+       "step": "evaluate"
+      },
+      {
+       "id": "i1_best",
+       "result": null,
+       "state": "completed",
+       "step": "keep_best"
+      },
+      {
+       "id": "i1_deployed",
+       "result": null,
+       "state": "completed",
+       "step": null
+      },
+      {
+       "id": "i1_check",
+       "result": null,
+       "state": "completed",
+       "step": "check"
+      }
+     ],
+     "workflow": "deft_mining"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "result": {
+      "details": {
+       "baseline": {
+        "evaluation": {
+         "result": null,
+         "step": "baseline"
+        },
+        "metric": "retrieval_map",
+        "value": 0.4
+       },
+       "rounds": [
+        {
+         "action": {
+          "epochs": 3,
+          "max_samples": 200,
+          "method": "knn_embedding",
+          "min_similarity": 0.5,
+          "seeds": 2,
+          "selected": 2,
+          "similarity": {
+           "max": 0.81,
+           "min": 0.62
+          },
+          "top_k": null,
+          "training_rows": null
+         },
+         "baseline": {
+          "evaluation": {
+           "result": null,
+           "step": "baseline"
+          },
+          "metric": "retrieval_map",
+          "value": 0.4
+         },
+         "cost": {
+          "execution_seconds": null,
+          "gpu_seconds": null
+         },
+         "decisions": [],
+         "effect": {
+          "check": {
+           "cause": "kpi_target_reached",
+           "reasons": [
+            "the KPI is met"
+           ]
+          },
+          "kept": true,
+          "map_change": null,
+          "metric_after": {
+           "recall_at_1": 0.7,
+           "recall_at_5": 0.9,
+           "retrieval_map": 0.8
+          },
+          "metric_before": {
+           "recall_at_1": 0.3,
+           "recall_at_5": 0.5,
+           "retrieval_map": 0.4
+          },
+          "miss_at_1_after": {
+           "missed": 1,
+           "of": 3
+          },
+          "miss_at_1_before": {
+           "missed": 2,
+           "of": 3
+          },
+          "seeds_fixed": {
+           "fixed": 1,
+           "of": 2
+          }
+         },
+         "iteration": 1,
+         "root_causes": {
+          "analyzed_queries": null,
+          "dataset": {
+           "digest": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+           "role": "proxy"
+          },
+          "failed_map": {
+           "after": null,
+           "before": null
+          },
+          "failed_queries": null,
+          "failures": [
+           {
+            "failing": 2,
+            "kind": "retrieval.miss_at_1",
+            "of": 3
+           },
+           {
+            "examples": [],
+            "failing": 2,
+            "group": "identity=a",
+            "group_map": {
+             "after": null,
+             "before": null,
+             "of": 0
+            },
+            "id": null,
+            "kind": "retrieval.miss_at_1",
+            "of": 2
+           }
+          ],
+          "grouped_queries": 2,
+          "iteration": 1,
+          "top_confusions": [
+           {
+            "confused_with": "b",
+            "count": 2,
+            "identity": "a"
+           }
+          ]
+         }
+        }
+       ]
+      }
+     },
+     "schema_version": 1
+    },
+    "reason": "1 DEFT round records"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.result",
+    "input": {
+     "decisions": [],
+     "documents": {
+      "artifact:0": [
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q1"
+       },
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q2"
+       },
+       {
+        "evaluable": true,
+        "identity": "c",
+        "nearest_identity": "c",
+        "recall_at_1": true,
+        "sample_id": "q3"
+       }
+      ]
+     },
+     "execution_by_step": null,
+     "gear": "data_gear",
+     "gpu_by_step": null,
+     "kpi": {
+      "guards": [
+       {
+        "max": 20,
+        "metric": "latency_ms",
+        "task": "system"
+       }
+      ],
+      "objectives": [
+       {
+        "direction": "maximize",
+        "metric": "retrieval_map",
+        "target": 0.7,
+        "task": "embedding.retrieval.v1"
+       }
+      ]
+     },
+     "results": {
+      "baseline": {
+       "assets": [],
+       "metrics": {
+        "recall_at_1": 0.3,
+        "recall_at_5": 0.5,
+        "retrieval_map": 0.4
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 0
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:1",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 2
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      }
+     },
+     "run": {
+      "artifacts": {},
+      "checkpoint": "artifact:2",
+      "metrics": {
+       "recall_at_1": 0.3,
+       "recall_at_5": 0.5,
+       "retrieval_map": 0.4
+      },
+      "report": ": ",
+      "status": "failed",
+      "stop_cause": "",
+      "stop_reason": ""
+     },
+     "schema_version": 1,
+     "settings": {
+      "deployment": {
+       "device": "jetson-agx-orin",
+       "precision": "int8",
+       "runtime": "trt"
+      },
+      "embedding_space": "fixture-v1",
+      "epochs": 3,
+      "iterations": 2
+     },
+     "steps": [
+      {
+       "id": "baseline",
+       "result": null,
+       "state": "completed",
+       "step": "evaluate"
+      }
+     ],
+     "workflow": "deft_mining"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "no_result": "failed",
+     "schema_version": 1
+    },
+    "reason": "the run gives no result: failed"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.result",
+    "input": {
+     "decisions": [],
+     "documents": {
+      "artifact:0": [
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q1"
+       },
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q2"
+       },
+       {
+        "evaluable": true,
+        "identity": "c",
+        "nearest_identity": "c",
+        "recall_at_1": true,
+        "sample_id": "q3"
+       }
+      ]
+     },
+     "execution_by_step": null,
+     "gear": "data_gear",
+     "gpu_by_step": null,
+     "kpi": {
+      "guards": [
+       {
+        "max": 20,
+        "metric": "latency_ms",
+        "task": "system"
+       }
+      ],
+      "objectives": [
+       {
+        "direction": "maximize",
+        "metric": "retrieval_map",
+        "target": 0.7,
+        "task": "embedding.retrieval.v1"
+       }
+      ]
+     },
+     "results": {
+      "baseline": {
+       "assets": [],
+       "metrics": {
+        "recall_at_1": 0.3,
+        "recall_at_5": 0.5,
+        "retrieval_map": 0.4
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 0
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:1",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 2
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      }
+     },
+     "run": {
+      "artifacts": {},
+      "checkpoint": "artifact:2",
+      "metrics": {
+       "recall_at_1": 0.3,
+       "recall_at_5": 0.5,
+       "retrieval_map": 0.4
+      },
+      "report": ": step i1_train failed: out of memory",
+      "status": "failed",
+      "stop_cause": "step i1_train failed: out of memory",
+      "stop_reason": ""
+     },
+     "schema_version": 1,
+     "settings": {
+      "deployment": {
+       "device": "jetson-agx-orin",
+       "precision": "int8",
+       "runtime": "trt"
+      },
+      "embedding_space": "fixture-v1",
+      "epochs": 3,
+      "iterations": 2
+     },
+     "steps": [
+      {
+       "id": "baseline",
+       "result": null,
+       "state": "completed",
+       "step": "evaluate"
+      }
+     ],
+     "workflow": "deft_mining"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "no_result": "step i1_train failed: out of memory",
+     "schema_version": 1
+    },
+    "reason": "the run gives no result: step i1_train failed: out of memory"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.result",
+    "input": {
+     "decisions": [
+      {
+       "answered_by": "gear-agent",
+       "point": "next_branch",
+       "step": "baseline_check"
+      },
+      {
+       "answered_by": "gear-agent",
+       "point": "routing",
+       "step": "i1_route"
+      }
+     ],
+     "documents": {
+      "artifact:0": [
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q1"
+       },
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q2"
+       },
+       {
+        "evaluable": true,
+        "identity": "c",
+        "nearest_identity": "c",
+        "recall_at_1": true,
+        "sample_id": "q3"
+       }
+      ],
+      "artifact:5": [
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "a",
+        "recall_at_1": true,
+        "sample_id": "q1"
+       },
+       {
+        "evaluable": true,
+        "identity": "a",
+        "nearest_identity": "b",
+        "recall_at_1": false,
+        "sample_id": "q2"
+       },
+       {
+        "evaluable": true,
+        "identity": "c",
+        "nearest_identity": "c",
+        "recall_at_1": true,
+        "sample_id": "q3"
+       }
+      ],
+      "artifact:6": {
+       "matches": [
+        {
+         "similarity": 0.62
+        },
+        {
+         "similarity": 0.81
+        }
+       ]
+      }
+     },
+     "execution_by_step": null,
+     "gear": "data_gear",
+     "gpu_by_step": null,
+     "kpi": {
+      "guards": [
+       {
+        "max": 20,
+        "metric": "latency_ms",
+        "task": "system"
+       }
+      ],
+      "objectives": [
+       {
+        "direction": "maximize",
+        "metric": "retrieval_map",
+        "target": 0.7,
+        "task": "embedding.retrieval.v1"
+       }
+      ]
+     },
+     "results": {
+      "baseline": {
+       "assets": [],
+       "metrics": {
+        "recall_at_1": 0.3,
+        "recall_at_5": 0.5,
+        "retrieval_map": 0.4
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 0
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:1",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 2
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      },
+      "baseline_check": {
+       "branch": "data_gear",
+       "cause": "",
+       "reasons": [
+        "the KPI is not met"
+       ]
+      },
+      "i1_best": {
+       "accepted": true,
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "assets": [],
+        "metrics": {
+         "recall_at_1": 0.7,
+         "recall_at_5": 0.9,
+         "retrieval_map": 0.8
+        },
+        "predictions": {
+         "artifact": "json.v1",
+         "number": 5
+        },
+        "protocol": "khai-retrieval-cosine-map.v1",
+        "provenance": {
+         "binding_digest": "artifact:1",
+         "checkpoint": {
+          "artifact": "model-checkpoint",
+          "number": 4
+         },
+         "dataset": {
+          "artifact": "khai.dataset.v1",
+          "number": 3
+         },
+         "dataset_role": "proxy"
+        },
+        "schema_version": 1
+       },
+       "schema_version": 1
+      },
+      "i1_check": {
+       "branch": "stop",
+       "cause": "kpi_target_reached",
+       "reasons": [
+        "the KPI is met"
+       ]
+      },
+      "i1_deployed": {
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "holds": true,
+       "measured": {
+        "latency_ms": 12.5,
+        "memory_mb": 512.0
+       }
+      },
+      "i1_evaluate": {
+       "assets": [],
+       "metrics": {
+        "recall_at_1": 0.7,
+        "recall_at_5": 0.9,
+        "retrieval_map": 0.8
+       },
+       "predictions": {
+        "artifact": "json.v1",
+        "number": 5
+       },
+       "protocol": "khai-retrieval-cosine-map.v1",
+       "provenance": {
+        "binding_digest": "artifact:1",
+        "checkpoint": {
+         "artifact": "model-checkpoint",
+         "number": 4
+        },
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "schema_version": 1
+      },
+      "i1_gap": {
+       "context": {
+        "dataset": {
+         "artifact": "khai.dataset.v1",
+         "number": 3
+        },
+        "dataset_role": "proxy"
+       },
+       "failures": [
+        {
+         "affected_count": 2,
+         "kind": "retrieval.miss_at_1",
+         "slice": null,
+         "support": 3
+        },
+        {
+         "affected_count": 2,
+         "kind": "retrieval.miss_at_1",
+         "slice": "identity=a",
+         "support": 2
+        }
+       ],
+       "gap_report": {
+        "dataset": {
+         "digest": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+         "role": "proxy"
+        },
+        "iteration": 1,
+        "kind": "khai.gap-report"
+       }
+      },
+      "i1_select": {
+       "count": 2,
+       "provenance": {
+        "method": "knn_embedding",
+        "policy": {
+         "max_samples": 200,
+         "min_similarity": 0.5
+        },
+        "query_sample_ids": [
+         "q1",
+         "q2"
+        ],
+        "selection": {
+         "artifact": "json.v1",
+         "number": 6
+        }
+       }
+      },
+      "i1_train": {
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "provenance": {
+        "epochs": 3
+       },
+       "schema_version": 1
+      }
+     },
+     "run": {
+      "artifacts": {
+       "gap_report": [
+        {
+         "artifact": "json.v1",
+         "number": 7
+        }
+       ]
+      },
+      "checkpoint": "artifact:4",
+      "metrics": {
+       "latency_ms": 12.5,
+       "memory_mb": 512.0,
+       "recall_at_1": 0.7,
+       "recall_at_5": 0.9,
+       "retrieval_map": 0.8
+      },
+      "report": "target_met: kpi_target_reached",
+      "status": "succeeded",
+      "stop_cause": "kpi_target_reached",
+      "stop_reason": "target_met"
+     },
+     "schema_version": 1,
+     "settings": {
+      "deployment": {
+       "device": "jetson-agx-orin",
+       "precision": "int8",
+       "runtime": "trt"
+      },
+      "embedding_space": "fixture-v1",
+      "epochs": 3,
+      "iterations": 2
+     },
+     "steps": [
+      {
+       "id": "baseline",
+       "result": null,
+       "state": "completed",
+       "step": "evaluate"
+      },
+      {
+       "id": "baseline_check",
+       "result": null,
+       "state": "completed",
+       "step": "check"
+      },
+      {
+       "id": "i1_gap",
+       "result": null,
+       "state": "completed",
+       "step": "analyze"
+      },
+      {
+       "id": "i1_select",
+       "result": null,
+       "state": "completed",
+       "step": "mine"
+      },
+      {
+       "id": "i1_train",
+       "result": null,
+       "state": "completed",
+       "step": "train"
+      },
+      {
+       "id": "i1_evaluate",
+       "result": null,
+       "state": "completed",
+       "step": "evaluate"
+      },
+      {
+       "id": "i1_best",
+       "result": null,
+       "state": "completed",
+       "step": "keep_best"
+      },
+      {
+       "id": "i1_deployed",
+       "result": null,
+       "state": "completed",
+       "step": null
+      },
+      {
+       "id": "i1_check",
+       "result": null,
+       "state": "completed",
+       "step": "check"
+      }
+     ],
+     "workflow": "deft_mining"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "result": {
+      "details": {
+       "baseline": {
+        "evaluation": {
+         "result": null,
+         "step": "baseline"
+        },
+        "metric": "retrieval_map",
+        "value": 0.4
+       },
+       "rounds": [
+        {
+         "baseline": {
+          "evaluation": {
+           "result": null,
+           "step": "baseline"
+          },
+          "metric": "retrieval_map",
+          "value": 0.4
+         },
+         "decisions": [
+          {
+           "answered_by": "gear-agent",
+           "point": "next_branch",
+           "step": "baseline_check"
+          }
+         ],
+         "iteration": 0
+        },
+        {
+         "action": {
+          "epochs": 3,
+          "max_samples": 200,
+          "method": "knn_embedding",
+          "min_similarity": 0.5,
+          "seeds": 2,
+          "selected": 2,
+          "similarity": {
+           "max": 0.81,
+           "min": 0.62
+          },
+          "top_k": null,
+          "training_rows": null
+         },
+         "baseline": {
+          "evaluation": {
+           "result": null,
+           "step": "baseline"
+          },
+          "metric": "retrieval_map",
+          "value": 0.4
+         },
+         "cost": {
+          "execution_seconds": null,
+          "gpu_seconds": null
+         },
+         "decisions": [
+          {
+           "answered_by": "gear-agent",
+           "point": "routing",
+           "step": "i1_route"
+          }
+         ],
+         "effect": {
+          "check": {
+           "cause": "kpi_target_reached",
+           "reasons": [
+            "the KPI is met"
+           ]
+          },
+          "kept": true,
+          "map_change": null,
+          "metric_after": {
+           "recall_at_1": 0.7,
+           "recall_at_5": 0.9,
+           "retrieval_map": 0.8
+          },
+          "metric_before": {
+           "recall_at_1": 0.3,
+           "recall_at_5": 0.5,
+           "retrieval_map": 0.4
+          },
+          "miss_at_1_after": {
+           "missed": 1,
+           "of": 3
+          },
+          "miss_at_1_before": {
+           "missed": 2,
+           "of": 3
+          },
+          "seeds_fixed": {
+           "fixed": 1,
+           "of": 2
+          }
+         },
+         "iteration": 1,
+         "root_causes": {
+          "analyzed_queries": null,
+          "dataset": {
+           "digest": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+           "role": "proxy"
+          },
+          "failed_map": {
+           "after": null,
+           "before": null
+          },
+          "failed_queries": null,
+          "failures": [
+           {
+            "failing": 2,
+            "kind": "retrieval.miss_at_1",
+            "of": 3
+           },
+           {
+            "examples": [],
+            "failing": 2,
+            "group": "identity=a",
+            "group_map": {
+             "after": null,
+             "before": null,
+             "of": 0
+            },
+            "id": null,
+            "kind": "retrieval.miss_at_1",
+            "of": 2
+           }
+          ],
+          "grouped_queries": 2,
+          "iteration": 1,
+          "top_confusions": [
+           {
+            "confused_with": "b",
+            "count": 2,
+            "identity": "a"
+           }
+          ]
+         }
+        }
+       ]
+      }
+     },
+     "schema_version": 1
+    },
+    "reason": "2 DEFT round records"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.route.layout",
+    "context": {
+     "sha256": "0afb2b9af0713707def8e443c21626d23a57e5f754182a8cab1bae6627a016ce"
+    },
+    "input": {
+     "options": {
+      "routed_kinds": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 1,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "deployment": {
+        "device": "local",
+        "runtime": "ort"
+       },
+       "embedding_space": "fixture-v1",
+       "iterations": 1
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "report": "i1_gap"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_route"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "decide.iteration.settings",
+       "give": {
+        "iteration_settings": []
+       },
+       "id": "settings",
+       "request": {
+        "configuration": {
+         "candidate_multiplier": 10,
+         "chunk_size": 256,
+         "diversity_weight": 0.2,
+         "duplicate_similarity": 0.995,
+         "exploration_fraction": 0.0,
+         "hard_min_similarity": 0.6,
+         "max_samples": null,
+         "min_similarity": 0.8,
+         "neighbors_per_query": 25,
+         "similarity_step": 0.05
+        },
+        "epochs": {
+         "$setting": "epochs"
+        },
+        "evidence": {
+         "accepted": {
+          "$slot": "accepted",
+          "optional": true
+         },
+         "evaluation": {
+          "$slot": "evaluation",
+          "optional": true
+         },
+         "kept": {
+          "$state": "kept"
+         },
+         "report": {
+          "$slot": "report"
+         },
+         "selected": {
+          "$slot": "selection",
+          "optional": true,
+          "path": [
+           "count"
+          ]
+         }
+        },
+        "method": "hybrid_mining",
+        "previous": {
+         "$slot": "iteration_settings",
+         "optional": true
+        },
+        "round": {
+         "$state": "round"
+        },
+        "rounds": {
+         "$state": "rounds"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "route.failures",
+       "give": {
+        "routing": []
+       },
+       "request": {
+        "enhancers": [
+         {
+          "id": "select.annotated.mining-scores",
+          "version": "1.0.0"
+         }
+        ],
+        "paths": {
+         "mine": {
+          "component_id": "select.annotated.mining-scores",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "rules": {
+         "attribute.confusion": {
+          "component_id": "select.annotated.mining-scores",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "attribute.violation": {
+          "component_id": "select.annotated.mining-scores",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.low_ap": {
+          "component_id": "select.annotated.mining-scores",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.miss_at_1": {
+          "component_id": "select.annotated.mining-scores",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        }
+       },
+       "stop_if": [
+        {
+         "cause": "routing_requires_review",
+         "equals": "needs_review",
+         "path": [
+          "status"
+         ]
+        },
+        {
+         "cause": "no_proxy_failures",
+         "equals": "no_action",
+         "path": [
+          "status"
+         ]
+        }
+       ]
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      }
+     }
+    },
+    "reason": "a settings Job, then 4 failure kinds routed to mining"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.route.layout",
+    "context": {
+     "sha256": "1de29038b09cc8cb1b5d67048c3de5e68d246ad4b02ae1dae26155a1798ec728"
+    },
+    "input": {
+     "options": {
+      "routed_kinds": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 1,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "deployment": {
+        "device": "local",
+        "runtime": "ort"
+       },
+       "embedding_space": "fixture-v1",
+       "iterations": 1
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "report": "i1_gap"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_route"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "decide.iteration.settings",
+       "give": {
+        "iteration_settings": []
+       },
+       "id": "settings",
+       "request": {
+        "configuration": {
+         "chunk_size": 512,
+         "embedding_space": "fixture-v1",
+         "max_samples": null,
+         "similarity_threshold": -1.0,
+         "top_k": 25
+        },
+        "epochs": {
+         "$setting": "epochs"
+        },
+        "evidence": {
+         "accepted": {
+          "$slot": "accepted",
+          "optional": true
+         },
+         "evaluation": {
+          "$slot": "evaluation",
+          "optional": true
+         },
+         "kept": {
+          "$state": "kept"
+         },
+         "report": {
+          "$slot": "report"
+         },
+         "selected": {
+          "$slot": "selection",
+          "optional": true,
+          "path": [
+           "count"
+          ]
+         }
+        },
+        "method": "knn_embedding",
+        "previous": {
+         "$slot": "iteration_settings",
+         "optional": true
+        },
+        "round": {
+         "$state": "round"
+        },
+        "rounds": {
+         "$state": "rounds"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "route.failures",
+       "give": {
+        "routing": []
+       },
+       "request": {
+        "enhancers": [
+         {
+          "id": "select.annotated.embedding-neighbors",
+          "version": "1.0.0"
+         }
+        ],
+        "paths": {
+         "mine": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "rules": {
+         "attribute.confusion": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "attribute.violation": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.low_ap": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.miss_at_1": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        }
+       },
+       "stop_if": [
+        {
+         "cause": "routing_requires_review",
+         "equals": "needs_review",
+         "path": [
+          "status"
+         ]
+        },
+        {
+         "cause": "no_proxy_failures",
+         "equals": "no_action",
+         "path": [
+          "status"
+         ]
+        }
+       ]
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      }
+     }
+    },
+    "reason": "a settings Job, then 4 failure kinds routed to mining"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.route.layout",
+    "context": {
+     "sha256": "217b13ab2934b60a4fbda06408c875ca8e5a85ccdb68877efc38410b6b32bdfe"
+    },
+    "input": {
+     "options": {
+      "routed_kinds": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "dataset",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "dataset",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "embedding_space": "fixture-v1",
+       "iterations": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "report": "i1_gap"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_route"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "decide.iteration.settings",
+       "give": {
+        "iteration_settings": []
+       },
+       "id": "settings",
+       "request": {
+        "configuration": {
+         "chunk_size": 512,
+         "embedding_space": "fixture-v1",
+         "max_samples": 1,
+         "similarity_threshold": 0.9,
+         "top_k": 2
+        },
+        "epochs": {
+         "$setting": "epochs"
+        },
+        "evidence": {
+         "accepted": {
+          "$slot": "accepted",
+          "optional": true
+         },
+         "evaluation": {
+          "$slot": "evaluation",
+          "optional": true
+         },
+         "kept": {
+          "$state": "kept"
+         },
+         "report": {
+          "$slot": "report"
+         },
+         "selected": {
+          "$slot": "selection",
+          "optional": true,
+          "path": [
+           "count"
+          ]
+         }
+        },
+        "method": "knn_embedding",
+        "previous": {
+         "$slot": "iteration_settings",
+         "optional": true
+        },
+        "round": {
+         "$state": "round"
+        },
+        "rounds": {
+         "$state": "rounds"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "route.failures",
+       "give": {
+        "routing": []
+       },
+       "request": {
+        "enhancers": [
+         {
+          "id": "select.annotated.embedding-neighbors",
+          "version": "1.0.0"
+         }
+        ],
+        "paths": {
+         "mine": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "rules": {
+         "attribute.confusion": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "attribute.violation": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.low_ap": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.miss_at_1": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        }
+       },
+       "stop_if": [
+        {
+         "cause": "routing_requires_review",
+         "equals": "needs_review",
+         "path": [
+          "status"
+         ]
+        },
+        {
+         "cause": "no_proxy_failures",
+         "equals": "no_action",
+         "path": [
+          "status"
+         ]
+        }
+       ]
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      }
+     }
+    },
+    "reason": "a settings Job, then 4 failure kinds routed to mining"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.route.layout",
+    "context": {
+     "sha256": "217b13ab2934b60a4fbda06408c875ca8e5a85ccdb68877efc38410b6b32bdfe"
+    },
+    "input": {
+     "options": {
+      "routed_kinds": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "dataset",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "dataset",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      },
+      "kept": [
+       {
+        "$from": "i1_best",
+        "path": [
+         "accepted"
+        ]
+       }
+      ],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 2,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": {
+       "slot": "accumulated_selection",
+       "step": "i1_select_accumulate"
+      },
+      "settings": {
+       "embedding_space": "fixture-v1",
+       "iterations": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": [
+         "evaluation"
+        ]
+       },
+       "accumulated_selection": {
+        "$from": "i1_select_accumulate",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "analysis_request"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "analysis_request"
+        ]
+       },
+       "candidate": {
+        "$from": "i1_train",
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "checkpoint": {
+        "$from": "i1_best",
+        "else": {
+         "artifact": "model-checkpoint",
+         "number": 4
+        },
+        "path": [
+         "checkpoint"
+        ]
+       },
+       "evaluation": {
+        "$from": "i1_evaluate",
+        "else": {
+         "$from": "baseline",
+         "path": []
+        },
+        "path": []
+       },
+       "iteration_settings": {
+        "$from": "i1_route_settings",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "i1_best",
+        "else": {
+         "$from": "baseline",
+         "path": [
+          "embeddings"
+         ]
+        },
+        "path": [
+         "evaluation",
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i2_gap",
+        "else": {
+         "$from": "i1_gap",
+         "path": []
+        },
+        "path": []
+       },
+       "routing": {
+        "$from": "i1_route",
+        "path": []
+       },
+       "selection": {
+        "$from": "i1_select",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "accepted": "i1_best",
+       "accumulated_selection": "i1_select_accumulate",
+       "analysis_request": "i1_best",
+       "candidate": "i1_train",
+       "checkpoint": "i1_best",
+       "evaluation": "i1_evaluate",
+       "iteration_settings": "i1_route_settings",
+       "proxy_embeddings": "i1_best",
+       "report": "i2_gap",
+       "routing": "i1_route",
+       "selection": "i1_select"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [
+       {
+        "$from": "i1_select",
+        "path": [
+         "sample_ids"
+        ]
+       }
+      ],
+      "trial_history": null
+     },
+     "step_id": "i2_route"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "decide.iteration.settings",
+       "give": {
+        "iteration_settings": []
+       },
+       "id": "settings",
+       "request": {
+        "configuration": {
+         "chunk_size": 512,
+         "embedding_space": "fixture-v1",
+         "max_samples": 1,
+         "similarity_threshold": 0.9,
+         "top_k": 2
+        },
+        "epochs": {
+         "$setting": "epochs"
+        },
+        "evidence": {
+         "accepted": {
+          "$slot": "accepted",
+          "optional": true
+         },
+         "evaluation": {
+          "$slot": "evaluation",
+          "optional": true
+         },
+         "kept": {
+          "$state": "kept"
+         },
+         "report": {
+          "$slot": "report"
+         },
+         "selected": {
+          "$slot": "selection",
+          "optional": true,
+          "path": [
+           "count"
+          ]
+         }
+        },
+        "method": "knn_embedding",
+        "previous": {
+         "$slot": "iteration_settings",
+         "optional": true
+        },
+        "round": {
+         "$state": "round"
+        },
+        "rounds": {
+         "$state": "rounds"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "route.failures",
+       "give": {
+        "routing": []
+       },
+       "request": {
+        "enhancers": [
+         {
+          "id": "select.annotated.embedding-neighbors",
+          "version": "1.0.0"
+         }
+        ],
+        "paths": {
+         "mine": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "rules": {
+         "attribute.confusion": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "attribute.violation": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.low_ap": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.miss_at_1": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        }
+       },
+       "stop_if": [
+        {
+         "cause": "routing_requires_review",
+         "equals": "needs_review",
+         "path": [
+          "status"
+         ]
+        },
+        {
+         "cause": "no_proxy_failures",
+         "equals": "no_action",
+         "path": [
+          "status"
+         ]
+        }
+       ]
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i2_route_settings"
+      }
+     }
+    },
+    "reason": "a settings Job, then 4 failure kinds routed to mining"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.route.layout",
+    "context": {
+     "sha256": "217b13ab2934b60a4fbda06408c875ca8e5a85ccdb68877efc38410b6b32bdfe"
+    },
+    "input": {
+     "options": {},
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "dataset",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "dataset",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "dataset",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.9,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 2,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "embedding_space": "fixture-v1",
+       "iterations": 2
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "report": "i1_gap"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {},
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "augment"
+       },
+       {
+        "options": {},
+        "step": "generate"
+       },
+       {
+        "options": {},
+        "step": "auto_label"
+       },
+       {
+        "options": {},
+        "step": "verify"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": null
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_route"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "decide.iteration.settings",
+       "give": {
+        "iteration_settings": []
+       },
+       "id": "settings",
+       "request": {
+        "configuration": {
+         "chunk_size": 512,
+         "embedding_space": "fixture-v1",
+         "max_samples": 1,
+         "similarity_threshold": 0.9,
+         "top_k": 2
+        },
+        "epochs": {
+         "$setting": "epochs"
+        },
+        "evidence": {
+         "accepted": {
+          "$slot": "accepted",
+          "optional": true
+         },
+         "evaluation": {
+          "$slot": "evaluation",
+          "optional": true
+         },
+         "kept": {
+          "$state": "kept"
+         },
+         "report": {
+          "$slot": "report"
+         },
+         "selected": {
+          "$slot": "selection",
+          "optional": true,
+          "path": [
+           "count"
+          ]
+         }
+        },
+        "method": "knn_embedding",
+        "previous": {
+         "$slot": "iteration_settings",
+         "optional": true
+        },
+        "round": {
+         "$state": "round"
+        },
+        "rounds": {
+         "$state": "rounds"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "route.failures",
+       "give": {
+        "routing": []
+       },
+       "request": {
+        "enhancers": [
+         {
+          "id": "select.annotated.embedding-neighbors",
+          "version": "1.0.0"
+         }
+        ],
+        "paths": {
+         "mine": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "rules": {
+         "attribute.confusion": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "attribute.violation": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.low_ap": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.miss_at_1": {
+          "component_id": "select.annotated.embedding-neighbors",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        }
+       },
+       "stop_if": [
+        {
+         "cause": "routing_requires_review",
+         "equals": "needs_review",
+         "path": [
+          "status"
+         ]
+        },
+        {
+         "cause": "no_proxy_failures",
+         "equals": "no_action",
+         "path": [
+          "status"
+         ]
+        }
+       ]
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      }
+     }
+    },
+    "reason": "a settings Job, then 4 failure kinds routed to mining"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.route.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {
+      "routed_kinds": null
+     },
+     "schema_version": 1,
+     "state": {
+      "answerer": "policy",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "guards": [
+        {
+         "max": 20,
+         "metric": "latency_ms",
+         "task": "system"
+        }
+       ],
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.3,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 1,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "deployment": {
+        "device": "local",
+        "runtime": "ort"
+       },
+       "embedding_space": "fixture-v1",
+       "iterations": 1
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "report": "i1_gap"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {
+         "routed_kinds": null
+        },
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_route"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "decide.iteration.settings",
+       "give": {
+        "iteration_settings": []
+       },
+       "id": "settings",
+       "request": {
+        "configuration": {
+         "max_samples": null,
+         "neighbors_per_query": 25
+        },
+        "epochs": {
+         "$setting": "epochs"
+        },
+        "evidence": {
+         "accepted": {
+          "$slot": "accepted",
+          "optional": true
+         },
+         "evaluation": {
+          "$slot": "evaluation",
+          "optional": true
+         },
+         "kept": {
+          "$state": "kept"
+         },
+         "report": {
+          "$slot": "report"
+         },
+         "selected": {
+          "$slot": "selection",
+          "optional": true,
+          "path": [
+           "count"
+          ]
+         }
+        },
+        "method": "deterministic_v2",
+        "previous": {
+         "$slot": "iteration_settings",
+         "optional": true
+        },
+        "round": {
+         "$state": "round"
+        },
+        "rounds": {
+         "$state": "rounds"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "route.failures",
+       "give": {
+        "routing": []
+       },
+       "request": {
+        "enhancers": [
+         {
+          "id": "select.annotated.deterministic-v2",
+          "version": "1.0.0"
+         }
+        ],
+        "paths": {
+         "mine": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "rules": {
+         "attribute.confusion": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "attribute.violation": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.low_ap": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.miss_at_1": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        }
+       },
+       "stop_if": [
+        {
+         "cause": "routing_requires_review",
+         "equals": "needs_review",
+         "path": [
+          "status"
+         ]
+        },
+        {
+         "cause": "no_proxy_failures",
+         "equals": "no_action",
+         "path": [
+          "status"
+         ]
+        }
+       ]
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      }
+     }
+    },
+    "reason": "a settings Job, then 4 failure kinds routed to mining"
+   }
+  },
+  {
+   "request": {
+    "answer": null,
+    "ask": false,
+    "component": "data.route.layout",
+    "context": {
+     "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e"
+    },
+    "input": {
+     "options": {},
+     "schema_version": 1,
+     "state": {
+      "answerer": "agent",
+      "binding": {
+       "$context": "binding"
+      },
+      "configuration": {
+       "$context": "configuration"
+      },
+      "datasets": {
+       "benchmark": {
+        "artifact": "khai.dataset.v1",
+        "number": 1
+       },
+       "mining_pool": {
+        "artifact": "khai.dataset.v1",
+        "number": 2
+       },
+       "proxy": {
+        "artifact": "khai.dataset.v1",
+        "number": 3
+       }
+      },
+      "defaults": {
+       "budget_splits": {
+        "reserve": 0.1,
+        "teacher": 0.9
+       },
+       "embedding_roles": [
+        "proxy",
+        "mining_pool"
+       ],
+       "methods": {
+        "$context": "methods"
+       }
+      },
+      "hpo_space": null,
+      "iteration_settings": null,
+      "kept": [],
+      "kpi": {
+       "objectives": [
+        {
+         "direction": "maximize",
+         "metric": "retrieval_map",
+         "target": 0.7,
+         "task": "embedding.retrieval.v1"
+        }
+       ]
+      },
+      "model": {
+       "$context": "model"
+      },
+      "part": "round",
+      "round": 1,
+      "rounds": 1,
+      "scoring": null,
+      "search_history": null,
+      "selection_source": null,
+      "settings": {
+       "deployment": {
+        "device": "local",
+        "runtime": "ort"
+       },
+       "iterations": 1
+      },
+      "slots": {
+       "accepted": {
+        "$from": "baseline",
+        "path": []
+       },
+       "analysis_request": {
+        "$from": "baseline",
+        "path": [
+         "analysis_request"
+        ]
+       },
+       "checkpoint": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       },
+       "evaluation": {
+        "$from": "baseline",
+        "path": []
+       },
+       "proxy_embeddings": {
+        "$from": "baseline",
+        "path": [
+         "embeddings"
+        ]
+       },
+       "report": {
+        "$from": "i1_gap",
+        "path": []
+       },
+       "start": {
+        "artifact": "model-checkpoint",
+        "number": 4
+       }
+      },
+      "snapshots": {
+       "benchmark": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "mining_pool": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       },
+       "proxy": {
+        "embedding_spaces": [
+         "fixture-v1"
+        ],
+        "format": "retrieval.identities"
+       }
+      },
+      "sources": {
+       "evaluation": "baseline",
+       "report": "i1_gap"
+      },
+      "steps": [
+       {
+        "options": {
+         "of": "checkpoint",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "check_pool"
+       },
+       {
+        "options": {},
+        "step": "analyze"
+       },
+       {
+        "options": {},
+        "step": "route"
+       },
+       {
+        "options": {
+         "heldout": [
+          "benchmark"
+         ],
+         "pool": "mining_pool",
+         "query": "proxy"
+        },
+        "step": "mine"
+       },
+       {
+        "options": {
+         "pool": "mining_pool"
+        },
+        "step": "augment"
+       },
+       {
+        "options": {},
+        "step": "generate"
+       },
+       {
+        "options": {},
+        "step": "auto_label"
+       },
+       {
+        "options": {},
+        "step": "verify"
+       },
+       {
+        "options": {
+         "data": "selection",
+         "epochs": null,
+         "of": "start",
+         "pool": "mining_pool",
+         "validate_on": "proxy"
+        },
+        "step": "train"
+       },
+       {
+        "options": {
+         "of": "candidate",
+         "role": "proxy",
+         "stop_at_kpi": false
+        },
+        "step": "evaluate"
+       },
+       {
+        "options": {},
+        "step": "keep_best"
+       },
+       {
+        "options": {
+         "deployment": {
+          "device": "local",
+          "runtime": "ort"
+         }
+        },
+        "step": "check"
+       }
+      ],
+      "trained": [],
+      "trial_history": null
+     },
+     "step_id": "i1_route"
+    },
+    "point": null
+   },
+   "result": {
+    "decision": {
+     "build": [
+      {
+       "component": "decide.iteration.settings",
+       "give": {
+        "iteration_settings": []
+       },
+       "id": "settings",
+       "request": {
+        "configuration": {
+         "max_samples": null,
+         "neighbors_per_query": 25
+        },
+        "epochs": {
+         "$setting": "epochs"
+        },
+        "evidence": {
+         "accepted": {
+          "$slot": "accepted",
+          "optional": true
+         },
+         "evaluation": {
+          "$slot": "evaluation",
+          "optional": true
+         },
+         "kept": {
+          "$state": "kept"
+         },
+         "report": {
+          "$slot": "report"
+         },
+         "selected": {
+          "$slot": "selection",
+          "optional": true,
+          "path": [
+           "count"
+          ]
+         }
+        },
+        "method": "deterministic_v2",
+        "previous": {
+         "$slot": "iteration_settings",
+         "optional": true
+        },
+        "round": {
+         "$state": "round"
+        },
+        "rounds": {
+         "$state": "rounds"
+        },
+        "schema_version": 1
+       }
+      },
+      {
+       "component": "route.failures",
+       "give": {
+        "routing": []
+       },
+       "request": {
+        "enhancers": [
+         {
+          "id": "select.annotated.deterministic-v2",
+          "version": "1.0.0"
+         }
+        ],
+        "paths": {
+         "mine": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        },
+        "report": {
+         "$slot": "report"
+        },
+        "rules": {
+         "attribute.confusion": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "attribute.violation": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.low_ap": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         },
+         "retrieval.miss_at_1": {
+          "component_id": "select.annotated.deterministic-v2",
+          "configuration": {
+           "$step": "settings",
+           "path": [
+            "configuration"
+           ]
+          },
+          "version": "1.0.0"
+         }
+        }
+       },
+       "stop_if": [
+        {
+         "cause": "routing_requires_review",
+         "equals": "needs_review",
+         "path": [
+          "status"
+         ]
+        },
+        {
+         "cause": "no_proxy_failures",
+         "equals": "no_action",
+         "path": [
+          "status"
+         ]
+        }
+       ]
+      }
+     ],
+     "schema_version": 1,
+     "state": {
+      "iteration_settings": {
+       "slot": "iteration_settings",
+       "step": "i1_route_settings"
+      }
+     }
+    },
+    "reason": "a settings Job, then 4 failure kinds routed to mining"
+   }
+  }
+ ]
+}

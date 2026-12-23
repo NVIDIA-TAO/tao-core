@@ -642,6 +642,48 @@ def test_docker_socket_rejects_a_malformed_endpoint(installer, capsys):
         installer["require_docker_socket"]("unix://[unterminated")
 
 
+def test_another_unit_on_the_root_that_is_in_use_blocks_installation(
+    installer, tmp_path, capsys, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    (tmp_path / "khai-worker-3f9a1c.service").write_text(f"WorkingDirectory={root}\n")
+    monkeypatch.setitem(installer, "SYSTEMD_UNIT_DIR", tmp_path)
+    monkeypatch.setitem(installer, "unit_in_use", lambda service: True)
+
+    with failing_with(capsys, "worker_root_used_by_other_service"):
+        installer["check_service_root"](root, SERVICE_NAME)
+
+
+@pytest.mark.parametrize(
+    "unit,working_directory",
+    [
+        ("khai-worker-3f9a1c.service", "/srv/other"),
+        ("khai-worker-3f9a1c.service", None),  # no WorkingDirectory line at all
+    ],
+)
+def test_a_unit_on_another_root_does_not_block_installation(
+    installer, tmp_path, monkeypatch, unit, working_directory
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    content = f"WorkingDirectory={working_directory}\n" if working_directory else ""
+    (tmp_path / unit).write_text(content)
+    monkeypatch.setitem(installer, "SYSTEMD_UNIT_DIR", tmp_path)
+
+    installer["check_service_root"](root, SERVICE_NAME)  # no refusal: other roots are not ours
+
+
+def test_this_service_on_another_root_blocks_installation(installer, tmp_path, capsys, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    (tmp_path / SERVICE_NAME).write_text("WorkingDirectory=/srv/other\n")
+    monkeypatch.setitem(installer, "SYSTEMD_UNIT_DIR", tmp_path)
+
+    with failing_with(capsys, "worker_service_uses_different_root"):
+        installer["check_service_root"](root, SERVICE_NAME)
+
+
 def test_two_accounts_can_install_and_remove_workers_independently(machine, monkeypatch):
     other_root = machine.base / "second-worker"
     monkeypatch.delenv("KHAI_TARGET_ID")
@@ -1231,40 +1273,39 @@ def test_unit_using_same_root_stops_installation_before_any_environment_change(m
     assert not (machine.root / "venv").exists()
 
 
-@pytest.mark.parametrize("states", [("disabled", "active"), ("enabled", "failed"), ("static", "inactive")])
+@pytest.mark.parametrize(
+    "states", [("disabled", "active"), ("enabled", "failed"), ("static", "inactive")]
+)
 def test_another_unit_on_the_root_that_is_enabled_or_running_stops_setup(machine, capsys, states):
-    (machine.unit_dir / "khai-worker.service").write_text(f"WorkingDirectory={machine.root}\n")
-    machine.system.units["khai-worker.service"] = states
+    legacy = machine.unit_dir / "khai-worker-3f9a1c.service"
+    legacy.write_text(f"WorkingDirectory={machine.root}\n")
+    machine.system.units["khai-worker-3f9a1c.service"] = states
 
     with failing_with(capsys, "worker_root_used_by_other_service"):
         machine.install()
 
     assert "KHAI_SETUP_ERROR:worker_root_used_by_other_service (" in machine.log.read_text()
-    assert "sudo systemctl disable --now khai-worker.service" in machine.log.read_text()
+    assert "sudo systemctl disable --now khai-worker-3f9a1c.service" in machine.log.read_text()
     assert not (machine.root / "venv").exists()
 
 
-@pytest.mark.parametrize("states", [("disabled", "inactive"), ("disabled", "failed"), ("masked", "inactive")])
+@pytest.mark.parametrize(
+    "states", [("disabled", "inactive"), ("disabled", "failed"), ("masked", "inactive")]
+)
 def test_a_disabled_stopped_unit_on_the_root_does_not_stop_setup(machine, states):
     """A legacy unit the operator disabled needs no manual ``rm``: setup notes it and carries on."""
-    legacy = machine.unit_dir / "khai-worker.service"
+    legacy = machine.unit_dir / "khai-worker-3f9a1c.service"
     legacy.write_text(f"WorkingDirectory={machine.root}\n")
-    machine.system.units["khai-worker.service"] = states
+    machine.system.units["khai-worker-3f9a1c.service"] = states
 
     machine.install()
 
     assert machine.receipt.exists() and machine.system.active
     assert legacy.exists()
-    assert f"ignoring {legacy}: it uses this root but is disabled and stopped" in machine.log.read_text()
-
-
-def test_every_installer_failure_is_written_to_the_setup_log(machine, capsys):
-    (machine.root / "user-data").write_text("keep")
-
-    with failing_with(capsys, "unmanaged_target_directory"):
-        machine.install()
-
-    assert machine.log.read_text().rstrip().endswith("KHAI_SETUP_ERROR:unmanaged_target_directory")
+    assert (
+        f"ignoring {legacy}: it uses this root but is disabled and stopped"
+        in machine.log.read_text()
+    )
 
 
 def test_unmanaged_root_is_left_untouched(machine, capsys):

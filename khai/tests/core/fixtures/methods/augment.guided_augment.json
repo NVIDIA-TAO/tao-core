@@ -1,0 +1,10 @@
+{
+  "defaults": {},
+  "schema": {
+    "additionalProperties": false,
+    "description": "Generative augmentations chosen from validated root-cause findings (skeleton: no params yet).",
+    "properties": {},
+    "title": "GuidedAugment",
+    "type": "object"
+  }
+}

@@ -9,8 +9,7 @@ import pytest
 import yaml
 
 from khai.core.cv import catalog
-from khai.core.cv.config import load_model, model_schema
-from khai.core.cv.config.models import loader
+from khai.core.cv.config import load_model, loader, model_schema
 from khai.core.cv.defaults import load
 from khai.core.cv.schema.packs import ModelMetadata
 
@@ -62,54 +61,6 @@ def test_invalid_packaged_recipe_fails_before_execution(tmp_path, monkeypatch, r
             load_model("probe-model")
     finally:
         loader._recipe.cache_clear()
-
-
-def test_siglip2_pas_trains_with_its_default_lora_preset_unless_a_request_chooses_full_finetuning():
-    """Both of siglip2-pas's ways to train are presets that set the same settings: ``lora`` (AS's TAO LoRA
-    recipe: 512 samples per step on one GPU, no image augmentation), the default, is part of its defaults;
-    ``full_finetune`` (TAO's full fine-tuning) replaces every one of them."""
-    recipe = loader.model_recipe("siglip2-pas")
-    presets = recipe["presets"]
-
-    assert {name: bool(preset.get("default")) for name, preset in presets.items()} == {
-        "full_finetune": False,
-        "lora": True,
-    }
-    assert recipe["defaults"] == load_model("siglip2-pas", presets["lora"]["config"])
-    assert loader._settings(presets["full_finetune"]["config"]) == loader._settings(presets["lora"]["config"])
-
-    lora = recipe["defaults"]
-    assert lora["peft"]["enabled"] is True
-    for tower in ("vision", "text"):
-        assert {key: lora["peft"][tower][key] for key in ("mode", "num_last_blocks", "rank", "alpha")} == {
-            "mode": "lora",
-            "num_last_blocks": 24,
-            "rank": 64,
-            "alpha": 128,
-        }
-    assert lora["train"]["optim"]["vision_lr"] == pytest.approx(9.13971426614473e-06)
-    assert lora["train"]["optim"]["text_lr"] == pytest.approx(2.9080338560326244e-05)
-    assert lora["train"]["precision"] == "fp16"
-    assert lora["train"]["siglip_loss_mask_mode"] == "attribute_plus_accessory_match_positive"
-    assert lora["dataset"]["train"]["batch_size"] * lora["train"]["accumulation_steps"] == 512
-    assert lora["train"]["num_epochs"] == 5
-    assert lora["dataset"]["augmentation"]["enabled"] is False
-
-    full = load_model("siglip2-pas", presets["full_finetune"]["config"])
-
-    assert full["peft"]["enabled"] is False
-    assert full["train"]["optim"]["vision_lr"] == pytest.approx(1e-6)
-    assert full["train"]["siglip_loss_mask_mode"] == "attribute_plus_accessory_match_ignore"
-    assert (full["dataset"]["train"]["batch_size"], full["train"]["accumulation_steps"]) == (16, 1)
-    assert full["dataset"]["augmentation"]["enabled"] is True
-
-
-def test_siglip2_augmentation_is_on_unless_switched_off():
-    """``dataset.augmentation.enabled`` is a compatible addition: a SigLIP2 configuration that omits it augments."""
-    from khai.core.cv.config.models.siglip2.dataset import SigLIP2AugmentationConfig
-
-    assert SigLIP2AugmentationConfig().enabled is True
-    assert SigLIP2AugmentationConfig(enabled=False).enabled is False
 
 
 def _probe_presets(tmp_path, monkeypatch, presets):
@@ -174,6 +125,24 @@ def test_model_configuration_requires_a_registered_public_id(model_id):
     """Configuration lookup never imports or reads paths supplied as model identifiers."""
     with pytest.raises(ValueError, match="Unknown model configuration"):
         load_model(model_id)
+
+
+def test_merge_keeps_union_fields_whole_and_merges_plain_objects():
+    """A composite field (``anyOf``/``oneOf``/``allOf``/``not``) is a complete document: an override replaces
+    it, never merging keys of another member; plain object fields still merge by key.
+    """
+    schema = {"type": "object",
+              "properties": {"adapters": {"anyOf": [{"$ref": "#/$defs/tower"}, {"type": "null"}]},
+                             "options": {"type": "object"}},
+              "$defs": {"tower": {"type": "object", "properties": {"vision": {"type": "object"},
+                                                                  "text": {"type": "object"}}}}}
+    base = {"adapters": {"vision": {"rank": 64, "alpha": 128}, "text": {"rank": 64, "alpha": 128}},
+            "options": {"a": 1, "b": 2}}
+    merged = loader.merge(base, {"adapters": {"vision": {"rank": 2, "alpha": 8}}, "options": {"b": 3}},
+                          schema)
+    assert merged == {"adapters": {"vision": {"rank": 2, "alpha": 8}}, "options": {"a": 1, "b": 3}}
+    merged = loader.merge(base, {"adapters": {"vision": {"rank": 2, "alpha": 8}}})  # schema-less tower
+    assert merged["adapters"]["text"] == {"rank": 64, "alpha": 128}                 # merges as before
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])

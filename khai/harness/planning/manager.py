@@ -6,13 +6,15 @@
 A plain thread that runs for the gateway's lifetime. Each round (``step``) it reads every
 owner's plans (``PlanBackend.queue``), then:
 
-1. tells the user what they were not told yet, as an automatic chat turn on the chat thread
-   (``[automatic]`` and the item's ``text``, which the backend writes, then its ``raw_error`` if it
-   has one, which the gateway agent's later turns do not read: ``automatic_message``): for CV, that
-   a plan was submitted for execution, that a gear stage of a running plan ended, that a plan waits
-   for the plan agent's decision longer than expected, that a plan ended (with the plan agent's last
-   report, or the raw error of a plan that failed), and what the plan agent did about the user's plan
-   command; a plan's end waits until
+1. tells the user what they were not told yet, in the session (``[automatic]`` and the item's
+   ``text``, which the backend writes, then its ``raw_error`` if it has one, which the gateway
+   agent's later turns do not read: ``automatic_message``): for CV, that a plan was submitted for
+   execution, that a gear stage of a running plan ended, that a plan waits for the plan agent's
+   decision longer than expected, that a plan ended (with the plan agent's last report, or the raw
+   error of a plan that failed), and what the plan agent did about the user's plan command. A
+   submitted/ended-stage/overdue-decision item is appended as a direct notice, with no Intake turn
+   (``DIRECT_NOTICE_EVENTS``); a plan's end and a handled command start an automatic chat turn on
+   the chat thread, so Intake reads them and says what they mean. A plan's end waits until
    the executor is done with the plan, so the message carries the plan agent's final report; a
    session that is busy is tried again next round, and each message is recorded as sent
    (``PlanBackend.reported``), so a restart neither loses nor repeats it (``to_report`` is a
@@ -62,6 +64,12 @@ AUTOMATIC_PREFIX = "[automatic]"
 RAW_ERROR_HEADER = "Raw error:"
 RAW_ERROR_LEFT_OUT = "(The raw error was shown to the user and is left out here.)"
 RAW_ERROR_MAX_CHARS = 16_000  # longer is cut, so the message stays within a chat turn's limit
+
+# The ``to_report`` events delivered as a direct transcript notice (``ChatHost.post_notice``), with
+# no Intake turn: a plan's start, a stage's end and an overdue decision need nobody's reply, so
+# nobody reads them. A plan's end and a handled plan command still start a turn, so Intake reads
+# them and says what they mean.
+DIRECT_NOTICE_EVENTS = frozenset({"submitted", "progress", "decision_overdue"})
 
 
 def automatic_message(item: Mapping[str, Any]) -> str:
@@ -256,7 +264,10 @@ class PlanScheduler:
 
     def _tell(self, item: Mapping[str, Any]) -> None:
         try:
-            self._on_chat_thread(item["owner"], automatic_message(item))
+            if item["event"] in DIRECT_NOTICE_EVENTS:
+                self._notice(item)
+            else:
+                self._on_chat_thread(item["owner"], automatic_message(item))
         except ConflictError:
             log_event(_LOGGER, "plan.report_deferred", level=logging.DEBUG, report=item["event"])
             return
@@ -264,6 +275,20 @@ class PlanScheduler:
             pass  # no such chat session: nobody to tell
         self._backend.reported(item["owner"], item["plan_id"], item["event"], item.get("ref"))
         log_event(_LOGGER, "plan.reported", report=item["event"], ref=item.get("ref"))
+
+    def _notice(self, item: Mapping[str, Any]) -> None:
+        """Deliver ``item`` as a direct notice on the chat thread (no Intake turn): the same
+        ``automatic_message`` an automatic turn carries, appended to the session's history."""
+        if self._host is None or self._chat_loop is None:
+            raise RuntimeError("the plan scheduler is not started")
+        request_id = f"plan-notice-{item['plan_id']}-{item['event']}-{item.get('ref') or 'plan'}"
+        future = asyncio.run_coroutine_threadsafe(
+            self._host.post_notice(
+                item["owner"], automatic_message(item), item["plan_id"], request_id
+            ),
+            self._chat_loop,
+        )
+        future.result(CHAT_CALL_SECONDS)
 
     def _on_chat_thread(self, session_id: str, text: str) -> None:
         if self._host is None or self._chat_loop is None:

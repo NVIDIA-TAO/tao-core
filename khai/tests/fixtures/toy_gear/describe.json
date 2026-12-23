@@ -1,0 +1,585 @@
+{
+ "capabilities": {
+  "gears": {
+   "toy_gear": {
+    "components": {
+     "inspect.pool.remaining": {
+      "kind": "checker",
+      "operation": "profile",
+      "request": {
+       "additionalProperties": false,
+       "description": "The ``checker`` request: the mining pool and the sample ids already trained on.",
+       "properties": {
+        "exclude": {
+         "items": {
+          "items": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "type": "array"
+         },
+         "type": "array"
+        },
+        "pool": {
+         "additionalProperties": false,
+         "description": "An immutable, content-addressed object: ``sha256`` is its identity, ``uri`` a location hint and\n``schema`` its content type (``vocab.ArtifactSchema``). Compare references by ``sha256``. Step requests\nand results carry them; the host's object cache and a Job's staged inputs hold the objects.",
+         "properties": {
+          "schema": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "sha256": {
+           "pattern": "^[a-f0-9]{64}$",
+           "type": "string"
+          },
+          "uri": {
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "schema_version",
+        "pool",
+        "exclude"
+       ],
+       "type": "object"
+      },
+      "result": {
+       "additionalProperties": false,
+       "description": "The ``checker`` result: how many pool samples are unused, and what identifies a sample.",
+       "properties": {
+        "count": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "identity_policy": {
+         "minLength": 1,
+         "type": "string"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "schema_version",
+        "count",
+        "identity_policy"
+       ],
+       "type": "object"
+      },
+      "summary": "Count unused annotated sample identities before proxy diagnosis.",
+      "uses": {
+       "methods": [],
+       "values": [
+        "pool"
+       ]
+      }
+     },
+     "toy.count": {
+      "operation": "profile",
+      "request": {
+       "additionalProperties": false,
+       "properties": {
+        "minimum": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "pool": {
+         "required": [
+          "uri",
+          "sha256",
+          "schema"
+         ],
+         "type": "object"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "schema_version",
+        "pool",
+        "minimum"
+       ],
+       "type": "object"
+      },
+      "result": {
+       "additionalProperties": false,
+       "properties": {
+        "count": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "identity_policy": {
+         "minLength": 1,
+         "type": "string"
+        },
+        "schema_version": {
+         "const": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "schema_version",
+        "count",
+        "identity_policy"
+       ],
+       "type": "object"
+      },
+      "summary": "Count the rows of a dataset role.",
+      "uses": {
+       "methods": [],
+       "values": [
+        "pool"
+       ]
+      }
+     },
+     "toy.result": {
+      "operation": null,
+      "request": {
+       "required": [
+        "schema_version",
+        "run",
+        "results"
+       ],
+       "type": "object"
+      },
+      "result": {
+       "oneOf": [
+        {
+         "additionalProperties": false,
+         "properties": {
+          "result": {
+           "additionalProperties": false,
+           "properties": {
+            "checkpoint": {},
+            "details": {
+             "type": "object"
+            },
+            "metrics": {
+             "type": "object"
+            },
+            "model_id": {
+             "type": "string"
+            },
+            "report": {
+             "type": "string"
+            }
+           },
+           "type": "object"
+          },
+          "schema_version": {
+           "const": 1
+          }
+         },
+         "required": [
+          "schema_version",
+          "result"
+         ],
+         "type": "object"
+        },
+        {
+         "additionalProperties": false,
+         "properties": {
+          "no_result": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "schema_version": {
+           "const": 1
+          }
+         },
+         "required": [
+          "schema_version",
+          "no_result"
+         ],
+         "type": "object"
+        }
+       ],
+       "type": "object"
+      },
+      "summary": "Give the toy stage result of an ended run.",
+      "uses": {
+       "methods": [],
+       "values": []
+      }
+     }
+    },
+    "decisions": {
+     "toy_choice": {
+      "component": "toy.choose",
+      "input_schema": {
+       "additionalProperties": false,
+       "properties": {
+        "schema_version": {
+         "const": 1
+        },
+        "subject": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "schema_version",
+        "subject"
+       ],
+       "type": "object"
+      },
+      "output_schema": {
+       "additionalProperties": false,
+       "properties": {
+        "choice": {
+         "enum": [
+          "left",
+          "right"
+         ],
+         "type": "string"
+        },
+        "schema_version": {
+         "const": 1
+        }
+       },
+       "required": [
+        "schema_version",
+        "choice"
+       ],
+       "type": "object"
+      }
+     }
+    },
+    "gear": {
+     "addresses": [
+      "task"
+     ],
+     "decisions": {
+      "toy_choice": {
+       "answer": {
+        "additionalProperties": false,
+        "properties": {
+         "choice": {
+          "enum": [
+           "left",
+           "right"
+          ],
+          "type": "string"
+         },
+         "schema_version": {
+          "const": 1
+         }
+        },
+        "required": [
+         "schema_version",
+         "choice"
+        ],
+        "type": "object"
+       },
+       "component": "toy.choose",
+       "guide": "Answer left unless the subject says otherwise.",
+       "summary": "Choose one of the subject's two sides."
+      }
+     },
+     "defaults": {
+      "schema": {
+       "additionalProperties": false,
+       "properties": {
+        "checks": {
+         "minimum": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "checks"
+       ],
+       "type": "object"
+      },
+      "values": {
+       "checks": 2
+      }
+     },
+     "guide": "A toy gear: choose it to exercise the engine with no real gear installed.",
+     "name": "toy_gear",
+     "result": {
+      "properties": {
+       "choice": {
+        "type": "string"
+       }
+      },
+      "type": "object"
+     },
+     "state": [
+      "toy_seen"
+     ],
+     "title": "Toy gear",
+     "workflow": "toy_flow"
+    },
+    "steps": {
+     "toy_check": {
+      "build": [
+       {
+        "component": "inspect.pool.remaining",
+        "request": {
+         "exclude": [],
+         "pool": {
+          "$dataset": {
+           "$option": "pool"
+          }
+         },
+         "schema_version": 1
+        }
+       }
+      ],
+      "kind": "checker",
+      "operation": null,
+      "options": {
+       "pool": {
+        "default": "proxy",
+        "type": "role"
+       }
+      },
+      "roles": [
+       "pool"
+      ],
+      "summary": "A toy step: one pool-check Job built from its declaration's build list."
+     },
+     "toy_count": {
+      "build": [
+       {
+        "component": "toy.count",
+        "request": {
+         "minimum": {
+          "$option": "minimum"
+         },
+         "pool": {
+          "$dataset": {
+           "$option": "pool"
+          }
+         },
+         "schema_version": 1
+        }
+       }
+      ],
+      "kind": "checker",
+      "operation": null,
+      "options": {
+       "minimum": {
+        "configurable": true,
+        "default": 1,
+        "type": "integer"
+       },
+       "pool": {
+        "default": "proxy",
+        "type": "role"
+       }
+      },
+      "roles": [
+       "pool"
+      ],
+      "summary": "A toy step: one Job of the gear's own declared component."
+     },
+     "toy_decide": {
+      "build": [
+       {
+        "component": "toy.choose",
+        "request": {
+         "schema_version": 1,
+         "subject": {
+          "$option": "subject"
+         }
+        }
+       }
+      ],
+      "kind": "decision",
+      "operation": null,
+      "options": {
+       "subject": {
+        "default": "sides",
+        "type": "text"
+       }
+      },
+      "summary": "A toy step: one decision of the toy gear, answered by a decide Job."
+     },
+     "toy_layout": {
+      "kind": "checker",
+      "layout": "toy.layout",
+      "operation": null,
+      "options": {
+       "mode": {
+        "configurable": true,
+        "default": "checks",
+        "type": "text"
+       },
+       "pool": {
+        "default": "proxy",
+        "type": "role"
+       }
+      },
+      "roles": [
+       "pool"
+      ],
+      "summary": "A toy step laid out by the toy gear's layout decision."
+     }
+    },
+    "workflows": {
+     "toy_count_flow": {
+      "baseline": [],
+      "description": "Run the step that calls the toy gear's own component.",
+      "final": [
+       {
+        "minimum": {
+         "$setting": "minimum"
+        },
+        "step": "toy_count"
+       }
+      ],
+      "id": "toy_count_flow",
+      "round": [],
+      "rounds": 0,
+      "settings": {
+       "minimum": {
+        "default": 1,
+        "description": "The fewest rows the count accepts",
+        "type": "integer"
+       }
+      },
+      "title": "Toy count flow",
+      "version": 1
+     },
+     "toy_decision_flow": {
+      "baseline": [],
+      "description": "Ask the toy gear's decision, then run the toy step.",
+      "final": [
+       {
+        "step": "toy_decide"
+       },
+       {
+        "step": "toy_check"
+       }
+      ],
+      "id": "toy_decision_flow",
+      "round": [],
+      "rounds": 0,
+      "title": "Toy decision flow",
+      "version": 1
+     },
+     "toy_flow": {
+      "baseline": [],
+      "description": "Run the toy step alone.",
+      "final": [
+       {
+        "step": "toy_check"
+       }
+      ],
+      "id": "toy_flow",
+      "round": [],
+      "rounds": 0,
+      "title": "Toy flow",
+      "version": 1
+     },
+     "toy_layout_flow": {
+      "baseline": [],
+      "description": "Run the step the toy gear lays out.",
+      "final": [
+       {
+        "mode": {
+         "$setting": "mode"
+        },
+        "step": "toy_layout"
+       }
+      ],
+      "id": "toy_layout_flow",
+      "round": [],
+      "rounds": 0,
+      "settings": {
+       "mode": {
+        "default": "checks",
+        "description": "What the layout returns",
+        "type": "string"
+       }
+      },
+      "title": "Toy layout flow",
+      "version": 1
+     },
+     "toy_result_flow": {
+      "baseline": [],
+      "description": "Run the toy step alone; the toy gear's result decision gives the stage result.",
+      "final": [
+       {
+        "step": "toy_check"
+       }
+      ],
+      "id": "toy_result_flow",
+      "result": "toy.result",
+      "round": [],
+      "rounds": 0,
+      "title": "Toy result flow",
+      "version": 1
+     },
+     "toy_story_flow": {
+      "baseline": [],
+      "description": "Ask the toy gear's decision, count the pool with the toy gear's own component and run the step the toy gear lays out; the toy gear's result decision gives the stage result.",
+      "final": [
+       {
+        "step": "toy_decide"
+       },
+       {
+        "minimum": {
+         "$setting": "minimum"
+        },
+        "step": "toy_count"
+       },
+       {
+        "step": "toy_layout"
+       }
+      ],
+      "id": "toy_story_flow",
+      "result": "toy.result",
+      "round": [],
+      "rounds": 0,
+      "settings": {
+       "minimum": {
+        "default": 1,
+        "description": "The fewest rows the count accepts",
+        "type": "integer"
+       }
+      },
+      "title": "Toy story flow",
+      "version": 1
+     }
+    }
+   }
+  },
+  "plugins": {
+   "toy_gear": {
+    "khai_api": {
+     "core": 1,
+     "op": 1
+    }
+   }
+  },
+  "versions": {
+   "cv_contract": 1,
+   "khai_toy_gear": "0.1.0"
+  }
+ },
+ "container_contract": 1,
+ "operation": "khai-op describe",
+ "operations": {
+  "decide": 1,
+  "profile": 1
+ },
+ "schema_version": 1
+}

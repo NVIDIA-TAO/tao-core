@@ -34,8 +34,8 @@ def round_of(step_id: str) -> int | None:
 
 
 def stop_when(path: Sequence[str | int], value: Any, cause: str) -> dict[str, Any]:
-    """A stop condition: stop when the step result's value at ``path`` equals ``value``; ``cause`` is a
-    ``vocab.StopCause`` (its contract stop reason is ``vocab.stop_reason``).
+    """A stop condition: stop when the step result's value at ``path`` equals ``value``; ``cause`` is the
+    engine's own (``vocab.StopCause``) or a gear's text (``runner.results.Stop`` gives its reason).
     """
     return {"path": list(path), "op": Comparison.EQ, "value": value, "reason": cause}
 

@@ -105,7 +105,7 @@ def presign(client: Any, bucket: str, request: PresignRequest) -> PresignedReque
 
     Raises ``storage_presign_failed`` without echoing the request when the SDK refuses it.
     """
-    from botocore.exceptions import BotoCoreError, ClientError
+    from botocore.exceptions import BotoCoreError, ClientError  # optional: s3
 
     expires = datetime.now(timezone.utc) + timedelta(seconds=request.expires_seconds)
     try:

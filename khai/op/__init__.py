@@ -14,7 +14,9 @@ methods, and the deploy stack's compile methods. ``KHAI_STACK`` selects the acti
 - ``datasets``      the reading half of dataset snapshots: formats, indexing, materializing, rows/embeddings
                      (the data stack's services — probe, profile, snapshot, the checks);
 - ``loader``        find, validate and load packs; shared binding source identity;
-- ``plugins``       load and register the stack plug-ins (``registries()``: flows, services, components, analyzers).
+- ``plugins``       load and register the stack plug-ins (``registries()``: flows, services, components, analyzers,
+                     decisions);
+- ``decisions``     a gear's decisions in its image: ``Decision`` / ``DecisionCall`` and the ``decide`` flow.
 
 Contracts, names and defaults are khai.core's (``khai.core.cv``; the pack contract is ``khai.core.cv.schema.packs``);
 the host side is khai.harness (``khai.harness.cv``). ``loader`` and ``tasks`` need no PyTorch; the model stack

@@ -36,8 +36,8 @@ choose_deploy_mode() {
   local answer default=host current=
   if [ -f "$ENV_FILE" ]; then
     load_settings
-    default=${SETTINGS[KHAI_DEPLOY_MODE]:-host}
-    current=${SETTINGS[KHAI_DEPLOY_MODE]:-}
+    default=${SETTING_KHAI_DEPLOY_MODE:-host}
+    current=${SETTING_KHAI_DEPLOY_MODE:-}
   fi
   step "Where should the gateway run?"
   info "Host runs the gateway directly as your Linux account's systemd user service."
@@ -45,7 +45,7 @@ choose_deploy_mode() {
   info "A plain Docker container shares this machine's network."
   while true; do
     ask answer "Gateway deployment (host, openshell, docker)" "$default" "$current"
-    case "${answer,,}" in
+    case "$(printf '%s' "$answer" | awk '{print tolower($0)}')" in
       host) DEPLOY_MODE=host; break ;;
       openshell|y|yes) DEPLOY_MODE=openshell; break ;;
       docker|n|no) DEPLOY_MODE=docker; break ;;

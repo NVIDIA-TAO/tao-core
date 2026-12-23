@@ -3,6 +3,7 @@
 """Runner graph execution: validation, receipts, recovery, control, review and the wall-time budget."""
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -11,12 +12,16 @@ from pathlib import Path
 from threading import Thread
 from unittest.mock import patch
 
+import pytest
 from compute_jobs import CV_IMAGE, NO_CV_IMAGE, ComputeJobs, sleeping
 from harness_cv_support import SIMPLE, deft_runner, local_defaults, revision_operations
 
+from khai.core.contracts.scope import AccessScope
 from khai.core.cv.container import JobState, JobStatus
+from khai.core.cv.run_states import EngineEvent
 from khai.core.cv.schema import ComponentSchemas
 from khai.core.errors import KhaiError
+from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.runner import (
     ComponentDescriptor,
     ComponentRegistry,
@@ -27,9 +32,9 @@ from khai.harness.cv.runner import (
     output_of,
 )
 from khai.harness.cv.runner.engine import RunLimits, RunnerOptions
-from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.operations import OPERATIONS_DIR, Job, OperationClient, job_id
 from khai.harness.cv.runner.run_spec import no_gain_patience, run_revision
+from khai.harness.cv.runner.steps import BoundRunner
 from khai.harness.cv.runner.workspace import (
     WorkspaceProviders,
 )
@@ -156,6 +161,38 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.runner.run(graph)
         self.assertEqual(self.calls, [])
+
+    def test_an_analyze_steps_request_carries_the_round_it_runs_in(self):
+        """The analyzer's stored report is the round's: the host stamps ``iteration`` into the
+        ``AnalysisRequest`` a round step runs — the request may be the baseline evaluation's,
+        which no round produced. A step outside the rounds sends none."""
+        captured = []
+        self.registry.register_function(
+            ComponentDescriptor(id="analyze.toy.referring", version="1", kind="analyzer"),
+            lambda request: captured.append(request) or {"schema_version": 1, "value": 0},
+            ComponentSchemas({"type": "object"}, {"type": "object"}),
+        )
+        graph = {
+            "schema_version": 1,
+            "steps": [
+                {
+                    "id": "i1_gap",
+                    "component": "analyze.toy.referring",
+                    "version": "1",
+                    "input": {"schema_version": 1, "task_profile": "toy.referring"},
+                },
+                {
+                    "id": "gap",
+                    "component": "analyze.toy.referring",
+                    "version": "1",
+                    "input": {"schema_version": 1, "task_profile": "toy.referring"},
+                },
+            ],
+        }
+        run_id = self.runner.create(graph)
+        self.runner.resume(run_id)
+        self.assertEqual(captured[0]["iteration"], 1)
+        self.assertNotIn("iteration", captured[1])
 
     def test_stop_conditions_support_both_metric_directions(self):
         for op, value, expected in (
@@ -693,6 +730,52 @@ class AbandonedCancelTests(RuntimeControlTests):
         self.assertEqual(outcome["status"], "cancelled")
         self.assertEqual(outcome["steps"]["first"]["status"], "cancelled")
         self.assertEqual(jobs["job-1"].state, JobState.CANCELLED)  # the Job's stop was confirmed
+
+
+def test_a_saved_run_event_emits_valid_telemetry(tmp_path):
+    """The runner's ``deft.run_event`` telemetry carries the event's contract type as a plain
+    string: ``EngineEvent`` members are ``Name`` enums, which the telemetry schema refuses as
+    non-scalar attributes."""
+    collected = []
+
+    class Sink:
+        def emit(self, event):
+            collected.append(event)
+
+    recorder = TelemetryRecorder(Sink(), AccessScope(user_id="u", workspace_id="w"))
+    runs = SQLiteRunStore(tmp_path, defaults=local_defaults(), telemetry=recorder)
+    run = runs.create({"status": "running"})
+    runs.save(run, {"event": EngineEvent.STEP_STARTED, "step": "s1"})
+    runs.save(run, {"event": EngineEvent.STEP_COMPLETED, "step": "s1"})
+    assert recorder.failed_events == 0
+    assert [event.attributes["event_type"] for event in collected] == [
+        "StepStarted",
+        "StepCompleted",
+    ]
+
+
+def test_run_key_is_not_visible_until_publication(tmp_path, monkeypatch):
+    """A reader never sees the idempotency key file before its whole run id replaced it: a
+    publication interrupted mid-write leaves ``find`` returning None, and the key still binds
+    one run afterwards."""
+    runs = SQLiteRunStore(tmp_path, defaults=local_defaults())
+    key = 'concurrent-progress'
+
+    def interrupt(source, target):
+        if Path(target) == runs._key(key):
+            assert runs.find(key) is None
+            raise OSError('interrupted key publication')
+        return replace(source, target)
+
+    replace = os.replace
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'replace', interrupt)
+        with pytest.raises(OSError, match='interrupted key publication'):
+            runs.create({}, idempotency_key=key)
+    assert runs.find(key) is None
+    created = runs.create({}, idempotency_key=key)
+    assert runs.find(key) == created
+    assert runs.create({}, idempotency_key=key) == created
 
 
 class OperationTimeoutTests(unittest.TestCase):

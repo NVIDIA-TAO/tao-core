@@ -31,7 +31,12 @@ from khai.core.contracts.jobs import (
     job_handle,
 )
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
+from khai.core.contracts.workers import (
+    WorkerAction,
+    WorkerReply,
+    WorkerRequest,
+    machine_identity,
+)
 from khai.core.errors import CapabilityError, ConflictError, ProviderError, ValidationError
 from khai.integrations.compute.backends._base import TransportComputePlugin
 from khai.integrations.compute.workers.service import WorkerService
@@ -171,7 +176,12 @@ class FakeWorker:
     async def check_readiness(self, spec):
         self._check(spec.key)
         self.calls.append("check_readiness")
-        return {"image": "registry_login_required: log in on the worker"}, 7 * 10**9
+        return (
+            {"image": "registry_login_required: log in on the worker"},
+            7 * 10**9,
+            [{"index": 0, "model": "Fake GPU", "memory_mb": 1024}],
+            None,
+        )
 
 
 def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
@@ -208,6 +218,9 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
         assert await plugin.check_readiness(worker.project_spec) == (
             {"image": "registry_login_required: log in on the worker"},
             7 * 10**9,
+            [{"index": 0, "model": "Fake GPU", "memory_mb": 1024, "shared_memory": False}],
+            None,
+            machine_identity(),
         )
 
     asyncio.run(scenario())

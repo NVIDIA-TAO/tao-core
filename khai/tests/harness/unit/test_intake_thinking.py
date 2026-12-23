@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Intake keeps the server's thinking default at effort high (the default) and turns it off at low; the CV
-agent and the Feedback agent always keep the default."""
+"""Intake keeps the server's thinking default at effort high (the default) and turns it off at low; the
+CV agent and the Feedback agent always keep the default."""
 
 import pytest
 
@@ -13,16 +13,16 @@ from khai.harness.agents.definitions import ExecutionLimits
 from khai.harness.agents.feedback_agent import feedback_agent_definition
 from khai.harness.agents.intake import intake_definition
 
-MODEL = AgentModelConfig(model=ModelRef(provider="p", name="qwen"), max_output_tokens=256)
+MODEL = AgentModelConfig(model=ModelRef(provider="test", name="test"), max_output_tokens=100)
 LIMITS = ExecutionLimits(
     max_model_turns=1,
     max_tool_calls=0,
     max_handoffs=0,
-    max_context_tokens=8192,
-    context_reserve_tokens=512,
-    model_timeout_seconds=10,
-    tool_timeout_seconds=10,
-    invocation_timeout_seconds=10,
+    max_context_tokens=1000,
+    context_reserve_tokens=0,
+    model_timeout_seconds=30,
+    tool_timeout_seconds=30,
+    invocation_timeout_seconds=30,
 )
 
 

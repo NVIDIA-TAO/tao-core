@@ -1,0 +1,395 @@
+{
+ "context": {
+  "schema": "khai.cv.run-context.v1",
+  "sha256": "d4b7c657a17329fa00679eb20a5611f61a4662e7faeb4fd26f4b3c6a1ef7fc5e",
+  "uri": "file:///khai-fixtures/context/run-context.json"
+ },
+ "round_failures": {
+  "max": 2
+ },
+ "schema_version": 1,
+ "steps": [
+  {
+   "component": "evaluate.siglip2-pas",
+   "id": "baseline",
+   "input": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+     "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "dataset_role": "proxy",
+    "round": 0,
+    "schema_version": 1
+   },
+   "part": "baseline",
+   "version": "1.0.0"
+  },
+  {
+   "component": "hpo.propose",
+   "id": "i1_trial",
+   "input": {
+    "base_config": {
+     "$context": "binding.config"
+    },
+    "configuration": {
+     "$context": "configuration"
+    },
+    "default_first": true,
+    "grid_points": 3,
+    "history": [],
+    "method": "random",
+    "model": {
+     "$context": "model"
+    },
+    "sample_attempts": 20,
+    "schema_version": 1,
+    "seed": 0,
+    "space": {
+     "params": {
+      "train.optim.scheduler": {
+       "choices": [
+        "cosine",
+        "constant",
+        "linear"
+       ],
+       "scale": "linear",
+       "type": "string"
+      },
+      "train.optim.text_lr": {
+       "high": 0.001,
+       "low": 1e-06,
+       "scale": "log",
+       "type": "number"
+      },
+      "train.optim.vision_lr": {
+       "high": 0.001,
+       "low": 1e-06,
+       "scale": "log",
+       "type": "number"
+      },
+      "train.optim.warmup_steps": {
+       "high": 1000.0,
+       "low": 0.0,
+       "scale": "linear",
+       "step": 50.0,
+       "type": "integer"
+      },
+      "train.optim.weight_decay": {
+       "high": 0.1,
+       "low": 1e-06,
+       "scale": "log",
+       "type": "number"
+      }
+     }
+    },
+    "trial": 1,
+    "trials": 2
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "train.siglip2-pas",
+   "id": "i1_train",
+   "input": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+     "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+    },
+    "hyperparameters": {
+     "$from": "i1_trial",
+     "path": [
+      "hyperparameters"
+     ]
+    },
+    "schema_version": 1,
+    "training": {
+     "schema": "dataset",
+     "sha256": "dd055362c3e0a0af4710ab23511ecf3e4645c3fbb615e265696b306f4af5d8d0",
+     "uri": "file:///khai-fixtures/data/training"
+    },
+    "validation": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    }
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "evaluate.siglip2-pas",
+   "id": "i1_evaluate",
+   "input": {
+    "checkpoint": {
+     "$from": "i1_train",
+     "path": [
+      "checkpoint"
+     ]
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "dataset_role": "proxy",
+    "round": 1,
+    "schema_version": 1
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "all": [
+      {
+       "op": "gte",
+       "path": [
+        "metrics",
+        "retrieval_map"
+       ],
+       "value": 0.9
+      }
+     ],
+     "reason": "kpi_target_reached"
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "select.checkpoint.best",
+   "id": "i1_best",
+   "input": {
+    "candidate": {
+     "$from": "i1_evaluate",
+     "else": {
+      "$from": "baseline",
+      "path": []
+     },
+     "path": []
+    },
+    "kpi": {
+     "objectives": [
+      {
+       "direction": "maximize",
+       "metric": "retrieval_map",
+       "target": 0.9,
+       "task": "embedding.retrieval.v1"
+      }
+     ]
+    },
+    "previous": {
+     "$from": "baseline",
+     "path": []
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "hpo.propose",
+   "id": "i2_trial",
+   "input": {
+    "base_config": {
+     "$context": "binding.config"
+    },
+    "configuration": {
+     "$context": "configuration"
+    },
+    "default_first": true,
+    "grid_points": 3,
+    "history": [
+     {
+      "evaluation": {
+       "$from": "i1_evaluate",
+       "else": null,
+       "path": []
+      },
+      "hyperparameters": {
+       "$from": "i1_trial",
+       "else": null,
+       "path": [
+        "hyperparameters"
+       ]
+      }
+     }
+    ],
+    "method": "random",
+    "model": {
+     "$context": "model"
+    },
+    "sample_attempts": 20,
+    "schema_version": 1,
+    "seed": 0,
+    "space": {
+     "params": {
+      "train.optim.scheduler": {
+       "choices": [
+        "cosine",
+        "constant",
+        "linear"
+       ],
+       "scale": "linear",
+       "type": "string"
+      },
+      "train.optim.text_lr": {
+       "high": 0.001,
+       "low": 1e-06,
+       "scale": "log",
+       "type": "number"
+      },
+      "train.optim.vision_lr": {
+       "high": 0.001,
+       "low": 1e-06,
+       "scale": "log",
+       "type": "number"
+      },
+      "train.optim.warmup_steps": {
+       "high": 1000.0,
+       "low": 0.0,
+       "scale": "linear",
+       "step": 50.0,
+       "type": "integer"
+      },
+      "train.optim.weight_decay": {
+       "high": 0.1,
+       "low": 1e-06,
+       "scale": "log",
+       "type": "number"
+      }
+     }
+    },
+    "trial": 2,
+    "trials": 2
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "train.siglip2-pas",
+   "id": "i2_train",
+   "input": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "5e227980f16a723aec5767bc4c665a6a4f87e59e4312b853f1ef7da87865818a",
+     "uri": "file:///khai-fixtures/checkpoints/initial.pth"
+    },
+    "hyperparameters": {
+     "$from": "i2_trial",
+     "else": {
+      "$from": "i1_trial",
+      "path": [
+       "hyperparameters"
+      ]
+     },
+     "path": [
+      "hyperparameters"
+     ]
+    },
+    "schema_version": 1,
+    "training": {
+     "schema": "dataset",
+     "sha256": "dd055362c3e0a0af4710ab23511ecf3e4645c3fbb615e265696b306f4af5d8d0",
+     "uri": "file:///khai-fixtures/data/training"
+    },
+    "validation": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    }
+   },
+   "part": "round",
+   "version": "1.0.0"
+  },
+  {
+   "component": "evaluate.siglip2-pas",
+   "id": "i2_evaluate",
+   "input": {
+    "checkpoint": {
+     "$from": "i2_train",
+     "else": {
+      "$from": "i1_train",
+      "path": [
+       "checkpoint"
+      ]
+     },
+     "path": [
+      "checkpoint"
+     ]
+    },
+    "dataset": {
+     "schema": "dataset",
+     "sha256": "da315a06222da9be50d2da4ca042752345748a9032997170ff3c1433254020e5",
+     "uri": "file:///khai-fixtures/data/proxy"
+    },
+    "dataset_role": "proxy",
+    "round": 2,
+    "schema_version": 1
+   },
+   "part": "round",
+   "stop_if": [
+    {
+     "all": [
+      {
+       "op": "gte",
+       "path": [
+        "metrics",
+        "retrieval_map"
+       ],
+       "value": 0.9
+      }
+     ],
+     "reason": "kpi_target_reached"
+    }
+   ],
+   "version": "1.0.0"
+  },
+  {
+   "component": "select.checkpoint.best",
+   "id": "i2_best",
+   "input": {
+    "candidate": {
+     "$from": "i2_evaluate",
+     "else": {
+      "$from": "i1_evaluate",
+      "else": {
+       "$from": "baseline",
+       "path": []
+      },
+      "path": []
+     },
+     "path": []
+    },
+    "kpi": {
+     "objectives": [
+      {
+       "direction": "maximize",
+       "metric": "retrieval_map",
+       "target": 0.9,
+       "task": "embedding.retrieval.v1"
+      }
+     ]
+    },
+    "previous": {
+     "$from": "i1_best",
+     "else": {
+      "$from": "baseline",
+      "path": []
+     },
+     "path": [
+      "evaluation"
+     ]
+    },
+    "schema_version": 1
+   },
+   "part": "round",
+   "version": "1.0.0"
+  }
+ ]
+}

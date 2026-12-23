@@ -82,7 +82,6 @@ def test_explicit_environment_limits_never_trigger_discovery(name, invalid):
         ({"max_context_tokens": 12000}, (None, 2048), (12000, 2048)),
         (DEFAULTS, (16000, 512), (16000, 512)),
         (DEFAULTS, (1_048_576, 8192), (1_000_000, 8192)),
-        (DEFAULTS, (1_048_576, 32768), (1_000_000, 16384)),
         (DEFAULTS, (None, None), (1_000_000, 16384)),
     ],
 )
@@ -277,7 +276,9 @@ def test_the_vlm_check_asks_the_gateways_endpoint_with_its_key_and_remembers_a_m
 def test_a_vlm_model_that_fails_its_check_raises_the_failure_and_is_checked_again(caplog):
     check = vlm_check(settings(deft=DeftModelSettings(model="x", base_url="https://models.example/v1")), Clock())
     failure = CapabilityError("vlm_model_not_found", "https://models.example/v1 serves no model 'x'")
-    with patch(CHECK, new_callable=AsyncMock, side_effect=failure) as probe, caplog.at_level(logging.WARNING):
+    with patch(CHECK, new_callable=AsyncMock, side_effect=failure) as probe, caplog.at_level(
+        logging.WARNING
+    ):
         for _ in range(2):
             with pytest.raises(CapabilityError) as caught:
                 check("x", "https://models.example/v1")

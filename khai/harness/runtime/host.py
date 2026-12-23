@@ -34,6 +34,17 @@ class ChatHost(Protocol):
         """
         ...
 
+    async def post_notice(
+        self, session_id: str, text: str, plan_id: str, request_id: str
+    ) -> None:
+        """Append ``text`` to the session's transcript as a notice about ``plan_id``, with no
+        model call.
+
+        ``request_id`` deduplicates a retried delivery of the same notice.
+        Raises ``NotFoundError`` for an unknown session and ``ConflictError`` while a turn runs.
+        """
+        ...
+
     async def store_agent_run(self, session_id: str, run: AgentRun) -> None:
         """Store an agent run made outside any chat turn as the agent's own invocation.
 

@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Protocol
 
 from khai.core.contracts.compute_projects import ProjectSpec
 from khai.core.contracts.jobs import JobAdmission, JobAdmissionState, JobSpec
-from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
+from khai.core.contracts.workers import (
+    WorkerAction,
+    WorkerGpu,
+    WorkerReply,
+    WorkerRequest,
+    machine_identity,
+)
 from khai.core.errors import ConflictError, ErrorInfo, KhaiError, ProviderError
 from khai.core.interfaces.compute import ComputePort
 from khai.integrations.compute.transport import validate_timeout
@@ -50,9 +56,12 @@ class WorkerExecutor(ComputePort, Protocol):
         source."""
         ...
 
-    async def check_readiness(self, spec: ProjectSpec) -> tuple[dict[str, str], int]:
-        """Check the Project's container could run now: each failed readiness check's reason, and
-        the bytes free on the disk holding the worker's state."""
+    async def check_readiness(
+        self, spec: ProjectSpec
+    ) -> tuple[dict[str, str], int, list[dict], str | None]:
+        """Check the Project's container could run now: each failed readiness check's reason, the
+        bytes free on the disk holding the worker's state, and the worker's GPU inventory with why
+        it could not be probed (``[]`` plus the reason without a driver or a GPU)."""
         ...
 
 
@@ -187,8 +196,16 @@ class WorkerService:
                 tokens, errors = await self.worker.check_mounts(request.project_spec)
                 response.update(mount_tokens=tokens, mount_errors=errors)
             elif action is WorkerAction.CHECK_READINESS:
-                errors, free_bytes = await self.worker.check_readiness(request.project_spec)
-                response.update(readiness_errors=errors, free_bytes=free_bytes)
+                errors, free_bytes, gpus, gpu_probe_error = await self.worker.check_readiness(
+                    request.project_spec
+                )
+                response.update(
+                    readiness_errors=errors,
+                    free_bytes=free_bytes,
+                    gpus=[WorkerGpu(**gpu) for gpu in gpus],
+                    gpu_probe_error=gpu_probe_error,
+                    machine_id=machine_identity(),
+                )
             return WorkerReply(**response)
         except KhaiError as error:
             return WorkerReply(request_id=request.request_id, action=request.action, error=error.info)

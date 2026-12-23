@@ -3,18 +3,20 @@
 """Loop records and their states.
 
 A plan waits in the queue (``queued``) until the plan executor starts it, then runs attempts one
-at a time. An attempt is one teacher run with the gears of one plan
-revision. It has a Data Gear stage and, when the agent asks for it, a Model Gear stage. Each
-stage runs steps. A plan fails (``failed``) when the worker fails its preflight check as a stage
-starts there.
+at a time. An attempt is one model run with the gears of one plan revision. It is a list of
+stages: the first is the gear and workflow of the plan's request, and each later one is a gear the
+plan supervisor chose for what the stage before it left unmet (``next-stage``). A stage is one
+gear's workflow; the loop knows its gear only as text. Each stage runs steps. A plan fails
+(``failed``) when the worker fails its preflight check as a stage starts there.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from khai.harness.cv.targets import Gear
+from khai.core.cv.container import ExecutionPort
+from khai.harness.cv.recipes import Step
 
 SECONDS_PER_HOUR = 3600
 
@@ -23,14 +25,17 @@ class LoopStatus(str, Enum):
     QUEUED = "queued"
     RUNNING = "running"
     AWAITING_DECISION = "awaiting_decision"
+    # ``idle``: a task plan whose stage ended; not terminal — it waits for a follow-up or closes.
+    IDLE = "idle"
     STOPPING = "stopping"
     CANDIDATE_FOUND = "candidate_found"
     EXHAUSTED = "exhausted"
-    COMPLETED = "completed"  # a workflow that judges no candidate (``Workflow.profile``) ran its steps
+    # ``completed``: a task plan closed (by the user, or by its idle timeout).
+    COMPLETED = "completed"
     STOPPED = "stopped"
-    # the plan cannot run on (``reason``: why): its worker failed the preflight check, its host killed a
-    # step's Job, its gap analysis was rate-limited, or a step of a workflow that judges no candidate
-    # failed (that one does not resume)
+    # the plan cannot run (``reason``: why): its worker failed the preflight check, a site input
+    # could not be read, its gap analysis was rate-limited, or a step of a plan that judges no
+    # candidate failed (that one does not resume)
     FAILED = "failed"
 
     @property
@@ -111,7 +116,7 @@ class Plan:
 
 @dataclass(frozen=True)
 class Attempt:
-    """One teacher run of the plan: the revision whose gears it runs (``gears`` is read from that
+    """One model's run of the plan: the revision whose gears it runs (``gears`` is read from that
     revision, not stored with the attempt)."""
 
     plan_id: str
@@ -121,8 +126,9 @@ class Attempt:
     reason: str
 
     @property
-    def model_id(self) -> str:
-        return self.gears["model"]["model_id"]
+    def model_id(self) -> str | None:
+        """The attempt's bound model; ``None`` for a plan whose request names none."""
+        return (self.gears.get("model") or {}).get("model_id")
 
     @property
     def gpu_seconds(self) -> float:
@@ -131,22 +137,60 @@ class Attempt:
 
 @dataclass(frozen=True)
 class Stage:
-    """One gear of one attempt, with the extracted outcome and the agent's judgment of it."""
+    """One stage of one attempt: the ``gear`` it is a session of (its name, as the gear's
+    declaration gives it; an optimize attempt runs a gear once — a task plan's follow-ups may run
+    one again) and the ``workflow`` it runs, with the extracted outcome and the agent's judgment
+    of it. ``position`` is its place in its attempt (1: the stage the plan's request starts);
+    the store keys the stage by it.
+    """
 
     plan_id: str
     attempt: int
-    gear: Gear
+    gear: str
+    workflow: str
     status: StageStatus
     outcome: Mapping[str, Any] | None = None
     judgment: Mapping[str, Any] | None = None
     ended_at: float | None = None  # when it ended and its outcome was extracted
     progress_reported_at: float | None = None  # when the user was told it ended
     decision_overdue_reported_at: float | None = None  # when told its decision is overdue
+    position: int = 1
 
     @property
     def ref(self) -> str:
         """The stage's id within its plan, ``<attempt>/<gear>``."""
-        return f"{self.attempt}/{self.gear.value}"
+        return f"{self.attempt}/{self.gear}"
+
+
+@dataclass(frozen=True)
+class StagePort:
+    """How the stages at one place of an attempt run: the steps of their recipe and the backend
+    their jobs go to, which a stage gets by its name (``backends``: the gear sessions keep one
+    backend per stage name, its sessions filed under that name).
+    """
+
+    steps: tuple[Step, ...]
+    backends: Callable[[str], ExecutionPort]
+
+    @classmethod
+    def shared(cls, steps: tuple[Step, ...], backend: ExecutionPort) -> "StagePort":
+        """A port whose stages all go to ``backend``, whatever their name."""
+        return cls(steps, lambda name: backend)
+
+
+@dataclass(frozen=True)
+class StagePorts:
+    """The stages a plan can run, by their place in an attempt: ``first`` runs the stage the
+    plan's request starts, ``following`` every stage a ``next-stage`` decision adds. No port is
+    chosen by a gear's name; a stage's name only picks its backend within its port.
+    """
+
+    first: StagePort
+    following: StagePort
+
+    def at(self, position: int) -> StagePort:
+        """The port of the stage at ``position`` of its attempt."""
+        return self.first if position == 1 else self.following
 
 
 @dataclass(frozen=True)
@@ -189,19 +233,24 @@ class PlanCommand:
 
 @dataclass(frozen=True)
 class StepRecord:
+    """One step of a stage (``gear``: the stage's; ``position``: the stage's place in its attempt).
+    ``job_id``: the id its job is submitted under, fixed when the step is stored
+    (``<plan>.<attempt>.<stage>.<step>``; a step stored before stages were named after their gears
+    keeps the id of that time), so the backend finds the same job again after a restart or an
+    upgrade.
+    """
+
     plan_id: str
     attempt: int
-    gear: Gear
+    gear: str
     index: int
     name: str
     status: StepStatus
+    job_id: str
     job: Mapping[str, Any] | None = None
     result: Mapping[str, Any] | None = None
     error: str | None = None
     gpu_seconds: float = 0.0
     error_code: str | None = None  # a failed job's error code, when its backend gave one
     error_details: Mapping[str, Any] | None = None  # that error's JSON details (evidence, remediation)
-
-    @property
-    def job_id(self) -> str:
-        return f"{self.plan_id}.{self.attempt}.{self.gear.value}.{self.name}"
+    position: int = 1

@@ -5,7 +5,7 @@
 
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from khai.harness.planning.coordinator import PlanRuntime
 
 MAX_PAGE_SIZE = 200
-PLANS_NOT_IMPLEMENTED = "plans_not_implemented"
+PLANS_UNAVAILABLE = "plans_unavailable"
 
 
 def _summary_view(summary: SessionSummary) -> dict[str, Any]:
@@ -54,10 +54,18 @@ def _session_view(state: SessionState) -> dict[str, Any]:
 
 
 class SessionService:
-    """Serve session CRUD and public history for one configured scope; plans are not implemented."""
+    """Serve session CRUD and public history for one configured scope, and the session's plans
+    through ``plan_actions`` (one khai-cv action call, owner the session id)."""
 
-    def __init__(self, sessions: SessionLifecycle) -> None:
+    def __init__(
+        self,
+        sessions: SessionLifecycle,
+        plan_actions: Callable[[str, str, Mapping[str, Any]], Awaitable[Any]] | None = None,
+        on_plans_changed: Callable[[], None] | None = None,
+    ) -> None:
         self._sessions = sessions
+        self._plan_actions = plan_actions
+        self._on_plans_changed = on_plans_changed
 
     def current_user(self) -> dict[str, Any]:
         """Return the acting user. Placeholder: every request is the one configured user.
@@ -104,18 +112,51 @@ class SessionService:
         await self._sessions.delete(state.key, state.version)
 
     async def plans(self, session_id: str) -> dict[str, Any]:
-        """Fail explicitly: plans are not implemented, so no list can be reported honestly."""
+        """List the session's plans."""
         await self._sessions.restore(session_id)
-        raise _plans_not_implemented()
+        output = await self._plan_action(session_id, "status", {})
+        return {"api_version": API_VERSION, "session_id": session_id, "plans": output["plans"]}
 
     async def plan(self, session_id: str, plan_id: str) -> dict[str, Any]:
-        """Fail explicitly: plans are not implemented."""
+        """One plan's status view: state, targets, stage values and what comes next."""
         await self._sessions.restore(session_id)
-        raise _plans_not_implemented()
+        output = await self._plan_action(session_id, "status", {"plan_id": plan_id})
+        return {"api_version": API_VERSION, "session_id": session_id, "plan": output}
 
+    async def report(self, session_id: str, plan_id: str) -> dict[str, Any]:
+        """The plan's delivery report: its markdown and the record behind it."""
+        await self._sessions.restore(session_id)
+        output = await self._plan_action(session_id, "report", {"plan_id": plan_id})
+        return {"api_version": API_VERSION, "session_id": session_id, **output}
 
-def _plans_not_implemented() -> CapabilityError:
-    return CapabilityError(PLANS_NOT_IMPLEMENTED, "Plans are not implemented yet")
+    async def stop(
+        self, session_id: str, plan_id: str, reason: str, request_id: str
+    ) -> dict[str, Any]:
+        """Post a stop plan command (the same path as a chat stop), then wake the scheduler.
+        A repeated ``request_id`` returns the first response; a reused id with another reason
+        is a conflict."""
+        await self._sessions.restore(session_id)
+        output = await self._plan_action(
+            session_id,
+            "plan-command",
+            {
+                "plan_id": plan_id,
+                "kind": "stop",
+                "text": reason,
+                "idempotency_key": f"rest-{request_id}",
+            },
+        )
+        if self._on_plans_changed is not None:
+            self._on_plans_changed()
+        return {"api_version": API_VERSION, "session_id": session_id, **output}
+
+    async def _plan_action(self, session_id: str, action: str, values: Mapping[str, Any]) -> Any:
+        if self._plan_actions is None:
+            raise CapabilityError(
+                PLANS_UNAVAILABLE,
+                "This gateway has no khai-cv settings (KHAI_WORK_DIR); plans are unavailable",
+            )
+        return await self._plan_actions(session_id, action, values)
 
 
 def plan_progress(runtime: "PlanRuntime | None", session_id: str, now: float | None = None) -> dict[str, Any]:
@@ -136,6 +177,18 @@ def plan_progress(runtime: "PlanRuntime | None", session_id: str, now: float | N
         for item in progress.get("resuming", ())
     ]
     return {"api_version": API_VERSION, "session_id": session_id, "plans": plans}
+
+
+def _queue_place(item: Mapping[str, Any], now: float) -> dict[str, Any]:
+    """A queued plan's ``position`` (1: next to start) of ``queue_length`` and its
+    ``estimated_wait_seconds`` (None: not known), less the time since the scheduler estimated it."""
+    place = {key: item[key] for key in ("position", "queue_length") if key in item}
+    if "estimated_wait_seconds" in item:
+        wait, at = item["estimated_wait_seconds"], item.get("estimated_at")
+        if wait is not None and at is not None:
+            wait = max(0, round(wait - max(0.0, now - at)))
+        place["estimated_wait_seconds"] = wait
+    return place
 
 
 def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> dict[str, Any]:
@@ -173,18 +226,6 @@ def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> di
             else {}
         ),
     }
-
-
-def _queue_place(item: Mapping[str, Any], now: float) -> dict[str, Any]:
-    """A queued plan's ``position`` (1: next to start) of ``queue_length`` and its
-    ``estimated_wait_seconds`` (None: not known), less the time since the scheduler estimated it."""
-    place = {key: item[key] for key in ("position", "queue_length") if key in item}
-    if "estimated_wait_seconds" in item:
-        wait, at = item["estimated_wait_seconds"], item.get("estimated_at")
-        if wait is not None and at is not None:
-            wait = max(0, round(wait - max(0.0, now - at)))
-        place["estimated_wait_seconds"] = wait
-    return place
 
 
 def _execution_fields(item: Mapping[str, Any]) -> dict[str, Any]:

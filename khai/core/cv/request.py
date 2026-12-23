@@ -12,6 +12,7 @@ from typing import Any
 from khai.core.cv import kpi as M
 from khai.core.cv.defaults import load as load_defaults
 from khai.core.cv.schema.request import Request, canonical_role, workflow_id
+from khai.core.cv.schema.workflow import is_single_step, single_step_id
 from khai.core.cv.vocab import Answerer, Role, TargetKind
 from khai.core.cv.workflows.definitions import workflow_names
 
@@ -40,7 +41,7 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
     if custom or workflow in workflow_names().values():  # an unknown workflow is left for the planner
         value["workflow"] = value["workflow"] if custom else workflow
         value[workflow] = settings
-    value["data"] = _canonical_data(value["data"])
+    value["data"] = _canonical_data(value.get("data") or {})
     value["task"] = [value["task"]] if isinstance(value["task"], str) else value["task"]
     value["model"] = _canonical_model(value.get("model") or {}, max_candidates)
     if value.get("kpi") is None:
@@ -59,7 +60,10 @@ def _pop_settings_block(request: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Remove the workflow's settings block (named after its id or one of its aliases; ``{}`` if absent) and
     return the workflow id with it; ``ValueError`` for another workflow's block or for two blocks.
     """
-    custom = request["workflow"]["id"] if isinstance(request["workflow"], dict) else None
+    value = request["workflow"]
+    custom = value.get("id") if isinstance(value, dict) else None
+    if custom is None and is_single_step(value):
+        custom = single_step_id(str(value["step"]))
     names = workflow_names()
     workflow = workflow_id(request)
     blocks = [key for key in request if key in names or key == custom]

@@ -1,0 +1,15 @@
+# The toy system gear: a second gear no file of tao-khai knows. It addresses the system (a
+# deployment limit the task's model misses), so a plan may choose it for a next stage. Its
+# declarations travel in describe.json (the capabilities.gears a khai-op describe of this folder
+# publishes).
+name: toy_system_gear
+title: Toy system gear
+addresses: [system]
+workflow: toy_system_flow
+result:
+  type: object
+  additionalProperties: false
+  required: [fitted]
+  properties:
+    fitted: {type: boolean}
+guide: "A second toy gear: choose it when the task's KPI is met and a deployment limit is not."

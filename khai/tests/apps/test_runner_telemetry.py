@@ -8,7 +8,7 @@ import json
 
 from khai.core.contracts.scope import AccessScope
 from khai.core.cv.defaults import load
-from khai.core.cv.vocab import EngineEvent
+from khai.core.cv.vocab import EngineEvent, event_type
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.runner.workspace import WorkspaceRunStore
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
@@ -35,7 +35,7 @@ def test_native_engine_enums_match_string_events_in_sqlite_export(tmp_path):
             assert sink.health()["rejected_events"] == 0
             for sequence, record in enumerate(exported, 1):
                 event = record["event"]
-                expected = list(EngineEvent)[(sequence - 1) // 2].value
+                expected = event_type(list(EngineEvent)[(sequence - 1) // 2])
                 assert event["event_name"] == "deft.run_event"
                 assert event["attributes"] == {"event_type": expected, "step_id": "first"}
                 assert event["event_id"] == f"deft:{run['id']}:{sequence}"

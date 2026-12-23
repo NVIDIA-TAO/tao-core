@@ -10,22 +10,29 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
-from khai.core.cv.defaults import load, method_params, with_methods
-from khai.core.cv.schema.methods.mining import HybridMiningParams
-from khai.core.cv.schema.mining import Exclusions, ImageMiningRequest, MiningResult, PredictionEvidence
-from khai.core.cv.vocab import Method, Module
+from khai.core.cv.defaults import load
+from khai.core.cv.resolved import method_choice, methods_table
+from khai.core.cv.schema.mining import Exclusions, HybridMiningParams, PredictionEvidence
 
 FIXTURES_ROOT = Path(__file__).resolve().parents[1] / "fixtures"
+METHODS = {
+    "mining.hybrid_mining": json.loads(
+        (FIXTURES_ROOT / "methods" / "mining.hybrid_mining.json").read_text()
+    )
+}
 
 
 def test_method_defaults_preserve_knn_and_validate_hybrid():
     """The new opt-in strategy has complete params without changing the existing default."""
-    assert load()["methods"]["mining"]["default"] == Method.KNN_EMBEDDING
-    values = method_params(Module.MINING, Method.HYBRID_MINING)
+    assert methods_table(load())["mining"]["default"] == "knn_embedding"
+    values = method_choice(load(), "mining", {"method": {"name": "hybrid_mining"}}, methods=METHODS)["params"]
     HybridMiningParams.check(values)
     Draft202012Validator(HybridMiningParams.model_json_schema()).validate(values)
     with pytest.raises(ValueError):
         HybridMiningParams.check({"max_samples": 10})
+    HybridMiningParams.check({**values, "max_samples": None, "exploration_fraction": 0})
+    with pytest.raises(ValueError, match="needs max_samples"):
+        HybridMiningParams.check({**values, "max_samples": None, "exploration_fraction": 0.3})
 
 
 @pytest.mark.parametrize(
@@ -43,63 +50,22 @@ def test_method_defaults_preserve_knn_and_validate_hybrid():
 )
 def test_invalid_hybrid_policy(change):
     """Types, finite bounds and cross-field ordering are checked by core."""
-    values = method_params(Module.MINING, Method.HYBRID_MINING)
+    values = method_choice(load(), "mining", {"method": {"name": "hybrid_mining"}}, methods=METHODS)["params"]
     with pytest.raises(ValueError):
         HybridMiningParams.check(values | change)
 
 
-def test_a_requested_min_similarity_lowers_the_default_floor():
-    """A request's min_similarity below the default floor lowers the floor; a requested floor is kept."""
-    floor = method_params(Module.MINING, Method.HYBRID_MINING)["hard_min_similarity"]
-    lowered = method_params(Module.MINING, Method.HYBRID_MINING, {"min_similarity": floor - 0.4})
-    assert lowered["hard_min_similarity"] == lowered["min_similarity"] == floor - 0.4
-    above = method_params(Module.MINING, Method.HYBRID_MINING, {"min_similarity": floor + 0.1})
-    assert above["hard_min_similarity"] == floor
-    methods = {Module.MINING: {"name": Method.HYBRID_MINING, "params": {"min_similarity": floor - 0.4}}}
-    assert with_methods(load(), methods)["methods"]["mining"]["hybrid_mining"]["hard_min_similarity"] == floor - 0.4
-    with pytest.raises(ValueError):
-        method_params(
-            Module.MINING, Method.HYBRID_MINING, {"min_similarity": floor - 0.4, "hard_min_similarity": floor}
-        )
-
-
-def test_records_roundtrip_and_reject_unsupported_versions_and_bad_identities():
-    """Shared payloads remain JSON-safe, validate evidence ownership and reject unknown versions."""
+def test_shared_records_reject_bad_evidence_and_exclusions():
+    """The shared evidence and exclusions reject non-finite scores, bad identities and unknown keys."""
     evidence = dict(
         uncertainty=0.8, model_id="weights:v1", context_id="prompts:v1", diagnostics={"entropy": 0.8}
     )
-    record = dict(
-        schema_version=1,
-        matches=[
-            dict(
-                sample_id="a",
-                reason="uncertainty_exploration",
-                acquisition_score=0.8,
-                uncertainty=0.8,
-                novelty=0.5,
-            )
-        ],
-        summary={"selected": 1},
-        evidence={"a": evidence},
-    )
-    assert json.loads(MiningResult.parse(record).model_dump_json())["evidence"]["a"] == evidence
-    with pytest.raises(ValueError):
-        MiningResult.parse(record | {"schema_version": 2})
-    with pytest.raises(ValueError, match="selected"):
-        MiningResult.parse(record | {"evidence": {"other": evidence}})
+    assert PredictionEvidence.parse(evidence).model_dump(mode="json") == evidence
     for changed in ({"uncertainty": float("inf")}, {"model_id": " spaced "}, {"context_id": ""}):
         with pytest.raises(ValueError):
             PredictionEvidence.parse(evidence | changed)
     with pytest.raises(ValueError):
         Exclusions.parse({"content_sha256s": ["bad"]})
-    request = ImageMiningRequest.parse(
-        {
-            "schema_version": 1,
-            "pool": [{"identity": {"sample_id": "a"}, "path": "/staged/a.png"}],
-            "failure_queries": [],
-        }
-    )
-    assert request.model_dump(mode="json")["pool"][0]["path"] == "/staged/a.png"
 
 
 def test_contract_imports_need_no_numpy_model_or_worker_runtime():
@@ -115,7 +81,7 @@ class RejectWorkers(importlib.abc.MetaPathFinder):
         if parts[0] in {'numpy', 'torch', 'transformers'} or top2 in {'khai.op', 'khai.harness'}:
             raise AssertionError(fullname)
 sys.meta_path.insert(0, RejectWorkers())
-from khai.core.cv.schema.mining import MiningResult
+from khai.core.cv.schema.mining import MiningScores
 from khai.core.cv.config import ConfigSpec, installed, model_recipe
 with installed(ConfigSpec(name='test', models='test_models')):
     defaults = model_recipe('probe-model')['defaults']

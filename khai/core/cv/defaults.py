@@ -2,28 +2,30 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared deployment defaults for existing CV host and worker callers.
 
-Model experiment defaults live separately in the built-in model configurations
-(``config/models/`` and their ``config/common/`` building blocks).
+Model experiment defaults live separately in each model plug-in's ``config_package``
+(its model-configuration package and ``common`` building blocks).
 ``load(overrides)`` merges and validates deployment settings without starting a runtime.
+
+A gear's own defaults are not here: they are the ``defaults.values`` of its ``gear.yaml``, which
+travel in its image's describe document (``khai.core.cv.workflows.declarations``). A site
+overrides one under ``gears.<gear name>.<key>`` (``GEARS``); the override is kept here as given
+and applied, checked against the gear's own ``defaults.schema``, where the gear's defaults are
+read (``Declarations.gear_defaults``). The keys such a value had here before it moved are refused
+with the key to use instead (``_MOVED``).
 """
 
-import math
 from collections.abc import Mapping
 from copy import deepcopy
 from functools import lru_cache
-from pathlib import Path
 from typing import Any, Literal, Optional
 
-import yaml
 from pydantic import Field, field_validator
 
+from khai.core.cv.schema.code import SandboxPolicy
 from khai.core.cv.schema.common import Document, Fraction, Positive, PositiveFloat, Text
-from khai.core.cv.schema.methods import PARAMS, params_model
 from khai.core.cv.schema.packs import Requirements
-from khai.core.cv.vocab import BudgetPart, Gear, Module, Orientation, Role
+from khai.core.cv.vocab import Orientation
 
-# Read workflow identities only when validating a supplied configuration.
-WORKFLOWS = Path(__file__).resolve().parent / "workflows"
 Seconds = float
 
 
@@ -33,9 +35,9 @@ class Limits(Document):
     candidates: Positive
     event_page: Positive
     graph_steps: Positive
-    student_id_chars: Positive
     report_error_chars: Positive
     report_metrics: Positive
+    top_failures: Positive
 
 
 class Selection(Document):
@@ -52,10 +54,11 @@ class Catalog(Document):
 
 
 class Plan(Document):
-    """The ``planner.plan`` section: the selection policy, and what "already used" means for pool samples."""
+    """The ``planner.plan`` section: what "already used" means for pool samples, and how many days
+    an idle task plan waits for a follow-up before it closes itself (``idle_days``)."""
 
-    selection_policy: Text
     reuse_identity: Text
+    idle_days: int = Field(ge=0)
 
 
 class BindingIdentity(Document):
@@ -75,28 +78,9 @@ class Bindings(Document):
 
 
 class Datasets(Document):
-    """The ``planner.datasets`` section: the files a probe counts as images, and the roles whose embeddings
-    mining compares.
-    """
+    """The ``planner.datasets`` section: the files a probe counts as images."""
 
     image_extensions: list[Text] = Field(min_length=1)
-    embedding_roles: list[Role] = Field(min_length=1)
-
-
-class GearWorkflows(Document):
-    """The ``planner.workflows`` section: the workflow a revision of each gear runs (the checker's branch
-    picks the gear).
-    """
-
-    data_gear: Text
-    model_gear: Text
-    hpo_gear: Text
-
-
-class DeploymentPlanning(Document):
-    """The ``planner.deployment`` section: the share of a revision's GPU budget per part, by gear."""
-
-    budget_splits: dict[Gear, dict[BudgetPart, Fraction]]  # per gear; each split sums to 1
 
 
 class PlanBudget(Document):
@@ -109,8 +93,11 @@ class PlanBudget(Document):
 
 class Planner(Document):
     """The ``planner`` section: the values the host's planner and runner plan with: model selection, the
-    catalog view, the plan's selection policy, binding requirements and identity, dataset probing, each
-    gear's workflow and budget split, and the default plan budget.
+    catalog view, the pool samples' reuse identity, binding requirements and identity, dataset
+    probing, and the default plan budget. The workflow a stage of a gear runs and a gear's budget
+    split are not here: the
+    first is the stage's own, else the gear's ``gear.yaml`` ``workflow``; the second is one of
+    the gear's own defaults.
     """
 
     selection: Selection
@@ -118,8 +105,6 @@ class Planner(Document):
     plan: Plan
     bindings: Bindings
     datasets: Datasets
-    workflows: GearWorkflows
-    deployment: DeploymentPlanning
     budget: PlanBudget
 
 
@@ -131,13 +116,6 @@ class Environment(Document):
     selfcheck_timeout_s: Seconds = Field(gt=0)
     probe_timeout_s: Seconds = Field(gt=0)
     error_tail_chars: Positive
-
-
-class Hpo(Document):
-    """The ``runner.hpo`` section: the trial proposer's grid fan-out and random-sampling attempts."""
-
-    grid_points: int = Field(ge=2)
-    sample_attempts: int = Field(ge=1)
 
 
 class Operations(Document):
@@ -168,7 +146,6 @@ class Runner(Document):
     environment: Environment
     operations: Operations
     engine: Engine
-    hpo: Hpo
 
 
 class Display(Document):
@@ -235,6 +212,22 @@ class Execution(Document):
     timeout_s: Seconds = Field(gt=0)
 
 
+class Retention(Document):
+    """The ``retention`` section: how long an ended Job's folder is kept (``jobs_days``) and the
+    GB (10^9 bytes) of free space the sweep keeps on top of ``min_free_gb`` (``margin_gb``)."""
+
+    jobs_days: int = Field(ge=0)
+    margin_gb: PositiveFloat
+
+
+class Code(Document):
+    """The ``code`` section: agent-written code (``schema.code``) — the sandbox its Jobs run in
+    and how many ``automatic`` bundle runs (read-only analysis, charts) a plan may make on its own."""
+
+    sandbox: SandboxPolicy
+    automatic_runs: int = Field(ge=0)
+
+
 class ContainerRoots(Document):
     """The ``packs.container.roots`` section: the absolute path of each operation-container mount
     (``container.Root``).
@@ -278,92 +271,93 @@ class Defaults(Document):
     display: Display
     runner: Runner
     execution: Execution
+    retention: Retention
+    code: Code
     packs: Packs
-    # Per gear module: ``default`` + each method's params (checked in ``check``)
-    methods: dict[Module, dict[str, Any]]
+    # Per module: the ``default`` method (the site's choice among the module's methods); a site's
+    # ``cv_defaults`` may add each method's param overrides under ``methods.<module>.<method>``.
+    # A module is a name the described images declare (``capabilities.methods``): a site's
+    # override is checked against them where the site's documents are installed.
+    methods: dict[Text, dict[str, Any]]
+    # A site's overrides of a gear's own defaults, by gear name: ``gears.<gear name>.<key>`` replaces
+    # the value of ``<key>`` in the gear's ``gear.yaml`` ``defaults.values``. Empty as shipped.
+    gears: dict[str, dict[str, Any]]
 
 
-# Mappings whose entries an override replaces whole (a budget split is one value: its shares must sum to 1).
-_REPLACED_WHOLE = {("planner", "deployment", "budget_splits")}
-_SUM_TOLERANCE = 1e-9  # float rounding allowed when a budget split's shares add up to 1
+GEARS = "gears"  # the section of a site's overrides of the gears' own defaults
+METHODS = "methods"  # the section of a site's method choices and params overrides
+# Override keys of values that moved to a gear's ``gear.yaml`` defaults: the key each has there.
+_MOVED = {
+    ("limits", "student_id_chars"): "student_id_chars",
+    ("planner", "datasets", "embedding_roles"): "embedding_roles",
+    ("planner", "deployment", "budget_splits"): "budget_splits",
+}
 
 
-def _merge(
-    base: Mapping[str, Any], overrides: Mapping[str, Any] | None, path: tuple[str, ...] = ()
-) -> dict[str, Any]:
-    """``base`` with ``overrides`` applied: mappings merge key by key, except the entries of a
-    ``_REPLACED_WHOLE`` mapping; anything else (lists included) replaces.
+def _merge(base: Mapping[str, Any], overrides: Mapping[str, Any] | None) -> dict[str, Any]:
+    """``base`` with ``overrides`` applied: mappings merge key by key; anything else (lists
+    included) replaces.
     """
     merged = deepcopy(dict(base))
     for key, value in (overrides or {}).items():
-        nested = isinstance(value, dict) and isinstance(merged.get(key), dict) and path not in _REPLACED_WHOLE
-        merged[key] = _merge(merged[key], value, (*path, key)) if nested else deepcopy(value)
+        nested = isinstance(value, dict) and isinstance(merged.get(key), dict)
+        merged[key] = _merge(merged[key], value) if nested else deepcopy(value)
     return merged
 
 
 def check(value: dict[str, Any]) -> dict[str, Any]:
-    """Validate a defaults document and return it: the model, then one budget split per gear,
-    each summing to 1, ``planner.selection.k`` within ``limits.candidates``, every module's methods
-    complete and valid, and each gear naming a predefined workflow. ``ValueError`` names the first
-    problem.
+    """Validate a defaults document and return it: the model, then ``planner.selection.k``
+    within ``limits.candidates`` and every module's methods complete and valid. ``ValueError``
+    names the first problem. A ``gears`` override is checked against its gear's
+    ``defaults.schema`` where the gear's documents are installed, not here.
     """
     Defaults.check(value, "khai.op defaults")
-    _check_budget_splits(value["planner"]["deployment"]["budget_splits"], value["planner"]["workflows"])
     if value["planner"]["selection"]["k"] > value["limits"]["candidates"]:
         raise ValueError("CV defaults: planner.selection.k exceeds limits.candidates")
     _check_methods(value["methods"])
-    _check_workflow_names(value["planner"])
+    _check_method_keys(value)
     return value
 
 
-def _check_workflow_names(planner: Mapping[str, Any]) -> None:
-    """Each gear names a predefined workflow of that gear (its folder is the gear); ``ValueError`` naming
-    the unknown or mismatched ones.
-    """
-    known = {
-        yaml.safe_load(path.read_text())["id"]: path.parent.name
-        for gear in ("common", *Gear.values())
-        for path in WORKFLOWS.glob(f"{gear}/*.yaml")
-    }
-    for gear, name in planner["workflows"].items():
-        if name is None:
-            continue
-        if name not in known:
-            raise ValueError(
-                f"khai.op defaults: unknown workflow {name!r}; predefined: {sorted(known)}"
-            )
-        if known[name] != gear:
-            raise ValueError(f"khai.op defaults: workflow {name!r} is not a {gear} workflow")
-
-
 def _check_methods(methods: Mapping[str, Mapping[str, Any]]) -> None:
-    """Every module has a known ``default`` method and values for exactly the methods khai.core knows, each
-    valid; ``ValueError`` naming the first module or method that is not.
+    """Every module of ``methods`` is a mapping whose ``default``, when given, names a method and
+    whose other keys give a method's params as a mapping; ``ValueError`` naming the first module
+    or method that is not. tao-khai ships no module: a module's default method is its gear's
+    (``gear.yaml`` ``methods``), and a site names another here or under
+    ``gears.<gear name>.methods.<module>``. The modules, their methods and the params contracts
+    live in the stack plug-ins (``capabilities.methods`` of ``khai-op describe``): this checks the
+    shape only. Whether a module is one a described image declares is checked where the site's
+    documents are installed, and a method's effective params against its described schema when
+    they resolve (``resolved.method_choice``).
     """
-    for module, known in PARAMS.items():
-        entry = dict(methods.get(module.value, {}))
-        default = entry.pop("default", None)
-        if default not in known:
-            raise ValueError(
-                f"khai.op defaults: methods.{module.value}.default must be one of {sorted(known)}"
-            )
-        if set(entry) != set(known):
-            raise ValueError(
-                f"khai.op defaults: methods.{module.value} must give params for exactly {sorted(known)}"
-            )
+    for module, entry in methods.items():
+        default = entry.get("default") if isinstance(entry, Mapping) else None
+        if not isinstance(entry, Mapping) or (
+            "default" in entry and (not isinstance(default, str) or not default)
+        ):
+            raise ValueError(f"khai.op defaults: methods.{module}.default must name a method")
         for name, values in entry.items():
-            known[name].check(values, f"khai.op defaults: methods.{module.value}.{name}")
+            if name != "default" and not isinstance(values, Mapping):
+                raise ValueError(
+                    f"khai.op defaults: methods.{module}.{name} must give params as a mapping"
+                )
 
 
-def _check_budget_splits(splits: Mapping[str, Mapping[str, float]], workflows: Mapping[str, Any]) -> None:
-    """One split per gear that names a workflow, each summing to 1; ``ValueError`` otherwise."""
-    gears = {gear for gear in Gear.values() if workflows.get(gear)}
-    if set(splits) != gears:
-        raise ValueError(f"khai.op defaults: budget splits are given for exactly the gears {sorted(gears)}")
-    for gear, split in splits.items():
-        total = sum(split.values())
-        if not math.isclose(total, 1, rel_tol=0, abs_tol=_SUM_TOLERANCE):
-            raise ValueError(f"khai.op defaults: budget split for {gear} sums to {total}, not 1")
+def _check_method_keys(value: Mapping[str, Any]) -> None:
+    """A site names a module's default method under one key: ``methods.<module>.default`` or
+    ``gears.<gear name>.methods.<module>``. ``ValueError`` naming both keys when it gives both
+    with different methods (the same method twice is accepted).
+    """
+    for gear, given in value[GEARS].items():
+        chosen = given.get(METHODS) if isinstance(given, Mapping) else None
+        for module, name in (chosen.items() if isinstance(chosen, Mapping) else ()):
+            other = (value["methods"].get(module) or {}).get("default")
+            if other is not None and other != name:
+                raise ValueError(
+                    f"CV defaults: module {module} has two default methods:"
+                    f" cv_defaults.{METHODS}.{module}.default says {other!r} and"
+                    f" cv_defaults.{GEARS}.{gear}.{METHODS}.{module} says {name!r}; keep one"
+                )
 
 
 @lru_cache(maxsize=1)
@@ -373,57 +367,41 @@ def _shipped() -> dict[str, Any]:
 
 
 def load(overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The khai.op defaults (a fresh copy), with ``overrides`` merged in and validated."""
-    return check(_merge(_shipped(), overrides)) if overrides else deepcopy(_shipped())
-
-
-def default_method(module: Module | str, overrides: Mapping[str, Any] | None = None) -> str:
-    """The method a module uses when the plan names none."""
-    return load(overrides)["methods"][Module(module).value]["default"]
-
-
-def method_params(module: Module | str, name: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Method ``name``'s params: its shipped deployment defaults values with ``params`` (a request's
-    ``MethodSpec.params``) on top, validated against its khai.core model; ``ValueError`` for a method
-    khai.core doesn't know or for invalid params.
+    """The khai.op defaults (a fresh copy), with ``overrides`` merged in and validated.
+    ``ValueError`` for an override of a value that moved to a gear's own defaults, naming the key
+    to use (``gears.<gear name>.<key>``).
     """
-    model = params_model(module, name)
-    if model is None:
-        raise ValueError(
-            f"No params contract for method {name!r} of module {Module(module).value}"
-            " (khai.core.cv.schema.methods)"
-        )
-    base = load()["methods"][Module(module).value][name]
-    merged = _merge(base, _with_floor(base, params))
-    return model.check(merged, f"params of {Module(module).value}.{name}")
+    if not overrides:
+        return deepcopy(_shipped())
+    _refuse_moved(overrides)
+    return check(_merge(_shipped(), overrides))
 
 
-def _with_floor(base: Mapping[str, Any], params: Mapping[str, Any] | None) -> dict[str, Any]:
-    """``params`` with a requested ``min_similarity`` below ``base``'s ``hard_min_similarity`` lowering that
-    floor too, unless the request sets the floor itself."""
-    params = dict(params or {})
-    requested = params.get("min_similarity")
-    if isinstance(requested, (int, float)) and "hard_min_similarity" in base:
-        params.setdefault("hard_min_similarity", min(requested, base["hard_min_similarity"]))
-    return params
+def _given(overrides: Mapping[str, Any], path: tuple[str, ...]) -> Any:
+    """What ``overrides`` gives at ``path``; ``None`` when it gives nothing there."""
+    value: Any = overrides
+    for key in path:
+        if not isinstance(value, Mapping) or key not in value:
+            return None
+        value = value[key]
+    return value
 
 
-def with_methods(defaults: Mapping[str, Any], methods: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """``defaults`` with each of ``methods`` (``{module: {name, params}}``: a request's choices) as its
-    module's method, its params over the method's own, validated; what a run's steps and Jobs resolve
-    their decision values from."""
-    overrides = {
-        "methods": {
-            Module(module).value: {
-                "default": spec["name"],
-                spec["name"]: _with_floor(
-                    defaults["methods"][Module(module).value].get(spec["name"], {}), spec.get("params")
-                ),
-            }
-            for module, spec in methods.items()
-        }
-    }
-    return check(_merge(defaults, overrides)) if methods else deepcopy(dict(defaults))
+def _refuse_moved(overrides: Mapping[str, Any]) -> None:
+    """``ValueError`` when ``overrides`` names a value that is a gear's own default now (a key
+    of ``_MOVED``). The message names the key to use instead.
+    """
+    for path, key in _MOVED.items():
+        if _given(overrides, path) is not None:
+            raise ValueError(_moved(".".join(path), f"{GEARS}.<gear name>.{key}"))
+
+
+def _moved(old: str, key: str) -> str:
+    """The refusal of the override key ``old``, naming the ``key`` that replaces it."""
+    return (
+        f"CV defaults: {old} is not a value of this document: it is a gear's own default"
+        f" (gear.yaml defaults). Override it under {key}"
+    )
 
 
 def default_values() -> dict[str, Any]:
@@ -434,9 +412,9 @@ def default_values() -> dict[str, Any]:
             "candidates": 10,
             "event_page": 1000,
             "graph_steps": 256,
-            "student_id_chars": 48,
             "report_error_chars": 500,
             "report_metrics": 32,
+            "top_failures": 15,
         },
         "planner": {
             "selection": {"k": 3, "orientation": "metric"},
@@ -444,10 +422,7 @@ def default_values() -> dict[str, Any]:
                 "fit_evidence": "Registered task and annotation format support; "
                 "customer-data accuracy is unmeasured."
             },
-            "plan": {
-                "selection_policy": "best_proxy_then_one_final_benchmark",
-                "reuse_identity": "sample_id",
-            },
+            "plan": {"reuse_identity": "sample_id", "idle_days": 14},
             "bindings": {
                 "requirements": {"device": "cuda", "modules": ["torch"]},
                 "identity": {
@@ -457,19 +432,10 @@ def default_values() -> dict[str, Any]:
             },
             "datasets": {
                 "image_extensions": [".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"],
-                "embedding_roles": ["proxy", "mining_pool"],
             },
-            "workflows": {"data_gear": "deft_mining", "model_gear": "compress", "hpo_gear": "hpo"},
             # a plan's GPU-hour budget and maximum runtime (100 hours) when neither the request nor the
             # site's task defaults give them
             "budget": {"gpu_hours": 200, "wall_clock_s": 360000},
-            "deployment": {
-                "budget_splits": {
-                    "data_gear": {"teacher": 0.9, "reserve": 0.1},
-                    "model_gear": {"search": 0.6, "distill": 0.25, "reserve": 0.15},
-                    "hpo_gear": {"search": 0.9, "reserve": 0.1},
-                }
-            },
         },
         "display": {"digest_chars": 12, "seconds_decimals": 3},
         "runner": {
@@ -483,9 +449,14 @@ def default_values() -> dict[str, Any]:
                 "terminate_grace_s": 5,
                 "decision_timeout_s": 3600,
             },
-            "hpo": {"grid_points": 3, "sample_attempts": 20},
         },
         "execution": {"poll_s": 1, "timeout_s": 86400},
+        "retention": {"jobs_days": 7, "margin_gb": 20},
+        "code": {
+            "sandbox": {"network": False, "credentials": False, "benchmark": False,
+                        "time_s": 1800, "memory_mb": 16384, "gpus": 0},
+            "automatic_runs": 5,
+        },
         "packs": {
             "container": {
                 "roots": {
@@ -513,134 +484,6 @@ def default_values() -> dict[str, Any]:
                 "retrieval": {"block_scores": 8_388_608},
             },
         },
-        "methods": {
-            "gap_analysis": {
-                "default": "task_metrics",
-                "task_metrics": {"minimum_support": 1, "hardness_threshold": 0.0},
-                "astra_attribute": {
-                    "selection": "budget",
-                    "minimum_support": 20,
-                    "weak_group_count": 4,
-                    "target_rows": 4096,
-                    "rows_per_group": 256,
-                    "candidate_groups": 30,
-                    "samples_per_group": 20,
-                    "min_confirm": 0.2,
-                    "prior_strength": 5.0,
-                    "attribute_prior_strength": 0.0,
-                    "max_groups_per_attribute": 0,
-                    "excluded_attributes": [],
-                    "verify": True,
-                    "max_calls": 800,
-                    "workers": 8,
-                    "model": "azure/openai/gpt-6-astra",
-                    "base_url": "https://inference-api.nvidia.com/v1",
-                    "api_key_env": "NVIDIA_API_KEY",
-                    "max_output_tokens": 1024,
-                    "timeout_s": 180.0,
-                    "image_side": 512,
-                },
-                "deterministic_v2": {"gap_fraction": 0.25, "max_gap_queries": 10000, "evidence_depth": 20},
-            },
-            "mining": {
-                "default": "knn_embedding",
-                "hybrid_mining": {
-                    "max_samples": None,  # no limit: retrieval only (exploration needs a budget)
-                    "neighbors_per_query": 25,
-                    "candidate_multiplier": 10,
-                    "min_similarity": 0.8,
-                    "hard_min_similarity": 0.6,
-                    "similarity_step": 0.05,
-                    "duplicate_similarity": 0.995,
-                    "exploration_fraction": 0.0,  # > 0 needs the model config's prompt bank
-                    "diversity_weight": 0.2,
-                    "chunk_size": 256,
-                },
-                "knn_embedding": {
-                    "top_k": 25,
-                    "max_samples": None,  # no limit
-                    "similarity_threshold": -1.0,  # no cutoff: the top_k nearest per query (cosine is >= -1)
-                    "chunk_size": 512,
-                },
-                "deterministic_v2": {"neighbors_per_query": 25, "max_samples": None},
-            },
-            "auto_labeling": {"default": "model_pseudo_label", "model_pseudo_label": {"min_confidence": 0.5}},
-            "synthetic": {"default": "copy_paste", "copy_paste": {"objects_per_image": 3}},
-            "augment": {
-                "default": "guided_augment",
-                "guided_augment": {
-                    "policy": "fix",
-                    "seed": 1,
-                    "workers": 16,
-                    "verify": "endpoint",
-                    "vary_person": True,
-                    "outfit_from_pool": True,
-                    "garment_cues": True,
-                    "min_pool_height": 120,
-                    "min_color_share": 0.01,
-                    "max_targets": 5,
-                    "samples_per_target": 200,
-                    "max_samples_per_target": 20000,
-                    "edit_urls": [],
-                    "generate_urls": [],
-                    "verify_urls": [],
-                    "allowed_hosts": [],
-                    "edit_token_env": "DATAGEN_EDIT_TOKEN",
-                    "generate_token_env": "DATAGEN_GENERATE_TOKEN",
-                    "verify_token_env": "DATAGEN_VERIFY_TOKEN",
-                    "allow_image_egress": False,
-                    "generate_steps": 9,
-                    "generate_guidance": 0.0,
-                    "generate_size": "576x1024",
-                    "timeout_s": 900.0,
-                    "retries": 3,
-                },
-            },
-            "verify": {"default": "vlm_verify", "vlm_verify": {}},
-            "nas": {
-                "default": "catalog_variant",
-                "catalog_variant": {},
-                "weight_sharing": {},
-                "agentic_edit": {},
-            },
-            "distill": {"default": "logit_kd", "logit_kd": {"temperature": 4.0, "kd_weight": 0.5}},
-            "quantize": {
-                "default": "ptq_int8",
-                "ptq_fp16": {"keep_fp32": []},
-                "ptq_int8": {
-                    "calibration_samples": 512,
-                    "algorithm": "max",
-                    "exclude": [],
-                    "per_channel_weights": True,
-                },
-                "mixed_precision": {
-                    "calibration_samples": 512,
-                    "algorithm": "max",
-                    "exclude": [],
-                    "per_channel_weights": True,
-                    "keep_fp16": [],
-                    "sensitive_layers": 4,
-                },
-                "qkd": {},
-            },
-            "compile": {
-                "default": "tensorrt",
-                "tensorrt": {
-                    "workspace_mb": 8192,
-                    "optimization_level": 3,
-                    "batch": {"min": 1, "opt": 8, "max": 32},
-                    "hardware_compatibility": "none",
-                    "timing_cache": True,
-                    "strict_precision": True,
-                },
-            },
-            "measure": {
-                "default": "trt_latency",
-                "local_gpu": {"warmup_runs": 10, "timed_runs": 100},
-                "trt_latency": {
-                    "warmup_runs": 10, "timed_runs": 100, "batch": 1, "use_samples": False, "combine": "sum",
-                },
-                "trt_accuracy": {"batch": 32},
-            },
-        },
+        "methods": {},
+        "gears": {},
     }

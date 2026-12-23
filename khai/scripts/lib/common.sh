@@ -57,6 +57,8 @@ ask_secret() {
   local _prompt_reply _prompt_hint=""
   if [ "${4:-}" = keep ]; then
     _prompt_hint=" (skip to keep the current value)"
+  elif [ -n "$3" ]; then
+    _prompt_hint=" (Enter keeps the current value)"
   fi
   read -r -s -p "$2$_prompt_hint: " _prompt_reply || fail "no answer for: $2"
   printf '\n' >&2
@@ -109,11 +111,51 @@ env_value() {
   esac
 }
 
-# read_env_file FILE ARRAY: load the KEY=VALUE lines of FILE into the associative ARRAY.
+# A settings store is a set of variables named <PREFIX><KEY>: bash 3.2 (macOS' /bin/bash) has no
+# associative arrays or namerefs, so each setting is a variable of its own and KEY must be a
+# shell identifier, as every .env name is.
+
+# env_put PREFIX KEY VALUE: store VALUE for KEY under PREFIX; an invalid KEY is an error, never
+# silently dropped.
+env_put() {
+  case "$2" in
+    [!A-Za-z_]* | *[!A-Za-z0-9_]* | '') fail "$2 is not a valid setting name" ;;
+  esac
+  printf -v "$1$2" '%s' "$3"
+}
+
+# env_of PREFIX KEY: print the stored value, empty for an unset key.
+env_of() {
+  eval 'printf %s "${'"$1$2"':-}"'
+}
+
+# env_has PREFIX KEY: whether the key was stored, empty or not.
+env_has() {
+  eval "[ -n \"\${$1$2+x}\" ]"
+}
+
+# env_keys PREFIX: the stored keys, one per line, sorted.
+env_keys() {
+  local _env_name
+  for _env_name in $(compgen -v "$1"); do
+    printf '%s\n' "${_env_name#$1}"
+  done
+}
+
+# array_append ARRAY VALUE ...: append the VALUEs to the named array (a nameref would need bash
+# 4.3); the caller's literal array name is expanded by eval, each value quoted as one word.
+array_append() {
+  local _array_name=$1 _value
+  shift
+  for _value in "$@"; do
+    eval "$_array_name"+='("$_value")'
+  done
+}
+
+# read_env_file FILE PREFIX: load the KEY=VALUE lines of FILE into the variables named PREFIX<KEY>.
 # Blank lines and comments are skipped.
 read_env_file() {
   local file=$1 line key
-  local -n settings=$2
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line#"${line%%[![:space:]]*}"}
     case "$line" in
@@ -121,7 +163,7 @@ read_env_file() {
     esac
     if [[ $line =~ ^(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
       key=${BASH_REMATCH[2]}
-      settings[$key]=$(env_value "${line#*=}")
+      env_put "$2" "$key" "$(env_value "${line#*=}")"
     else
       fail "invalid setting in $file"
     fi
@@ -133,37 +175,52 @@ is_model_key() {
   [[ $1 == HF_TOKEN || $1 == NGC_API_KEY || $1 == KHAI_LLM_API_KEY || $1 == KHAI_DEFT_API_KEY || $1 == KHAI_VLM_API_KEY || $1 == "$2" ]]
 }
 
+# env_set NAME: whether the process environment variable NAME is set (bash 3.2 has no [[ -v ]]).
+env_set() {
+  eval "[ -n \"\${$1+x}\" ]"
+}
+
+# env_value_of NAME: the process environment variable NAME's value.
+env_value_of() {
+  eval "printf %s \"\${$1}\""
+}
+
+# stage_model_credentials PREFIX [gateway]: move the inference keys stored under PREFIX into a
+# credentials file only this account can read, and point PREFIX's KHAI_MODEL_CREDENTIALS_FILE at it.
+# With `gateway`, keys also present in the process environment win over the stored ones, and the
+# credentials file named in the store supplies any it lacks (the gateway reads the file itself).
 stage_model_credentials() {
-  local -n profile=$1
-  local harness_key=${profile[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY} key dir
+  local harness_key=$(env_of "$1" KHAI_LLM_API_KEY_ENV) key dir
+  harness_key=${harness_key:-KHAI_LLM_API_KEY}
   [[ $harness_key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "invalid harness credential variable"
-  if [ "$harness_key" != KHAI_LLM_API_KEY ]; then unset 'profile[KHAI_LLM_API_KEY]'; fi
+  if [ "$harness_key" != KHAI_LLM_API_KEY ]; then unset "${1}KHAI_LLM_API_KEY"; fi
   local names=("$harness_key" KHAI_DEFT_API_KEY KHAI_VLM_API_KEY HF_TOKEN NGC_API_KEY)
   if [ "${2:-}" = gateway ]; then
-    local changed=false existing=${profile[KHAI_MODEL_CREDENTIALS_FILE]:-}
+    local changed=false existing=$(env_of "$1" KHAI_MODEL_CREDENTIALS_FILE)
     for key in "${names[@]}"; do
-      if [[ -v $key ]]; then
-        profile[$key]=${!key}
+      if env_set "$key"; then
+        env_put "$1" "$key" "$(env_value_of "$key")"
         changed=true
-      elif [ -n "${profile[$key]:-}" ]; then
+      elif [ -n "$(env_of "$1" "$key")" ]; then
         changed=true
       fi
     done
     [ "$changed" = true ] || return 0
     if [ -n "$existing" ]; then
       [ -r "$existing" ] || fail "inference credentials unavailable; supply them again before starting"
-      local -A saved_keys=()
-      read_env_file "$existing" saved_keys
+      read_env_file "$existing" SAVED_
       for key in "${names[@]}"; do
-        if [[ ! -v profile[$key] && -v saved_keys[$key] ]]; then profile[$key]=${saved_keys[$key]}; fi
+        if ! env_has "$1" "$key" && env_has SAVED_ "$key"; then env_put "$1" "$key" "$(env_of SAVED_ "$key")"; fi
       done
     fi
-    profile[KHAI_MODEL_CREDENTIALS_FILE]=
+    env_put "$1" KHAI_MODEL_CREDENTIALS_FILE ""
   fi
   local has_key=false
   for key in "${names[@]}"; do
-    if [[ ${profile[$key]:-} == *[[:cntrl:]]* ]]; then fail "invalid control character in inference credential"; fi
-    if [ -n "${profile[$key]:-}" ]; then has_key=true; fi
+    case "$(env_of "$1" "$key")" in
+      *[[:cntrl:]]*) fail "invalid control character in inference credential" ;;
+    esac
+    if [ -n "$(env_of "$1" "$key")" ]; then has_key=true; fi
   done
   [ "$has_key" = true ] || return 0
   local temp_root=${TMPDIR:-/tmp}
@@ -172,18 +229,18 @@ stage_model_credentials() {
   (
     umask 077
     for key in "${names[@]}"; do
-      [ -z "${profile[$key]:-}" ] || printf '%s="%s"\n' "$key" "${profile[$key]}"
+      [ -z "$(env_of "$1" "$key")" ] || printf '%s="%s"\n' "$key" "$(env_of "$1" "$key")"
     done >"$dir/credentials"
   )
-  profile[KHAI_MODEL_CREDENTIALS_FILE]=$dir/credentials
-  for key in "${names[@]}"; do unset 'profile[$key]'; done
+  env_put "$1" KHAI_MODEL_CREDENTIALS_FILE "$dir/credentials"
+  for key in "${names[@]}"; do unset "${1}${key}"; done
 }
 
 # The container keeps its workspace mount across reboots. An ephemeral credential-file
 # mount would prevent even a migrated gateway from starting after the host clears /dev/shm.
 prepare_gateway_credentials() {
-  stage_model_credentials SETTINGS gateway
-  local source=${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]:-} work=${SETTINGS[KHAI_WORK_DIR]:-} staged
+  stage_model_credentials SETTING_ gateway
+  local source=$(env_of SETTING_ KHAI_MODEL_CREDENTIALS_FILE) work=$(env_of SETTING_ KHAI_WORK_DIR) staged
   if [ -z "$source" ] || [ -z "$work" ]; then return; fi
   staged=$(mktemp "$work/.bootstrap-credentials.XXXXXXXX")
   if ! cat "$source" >"$staged"; then
@@ -192,7 +249,7 @@ prepare_gateway_credentials() {
   fi
   if [[ $EUID = 0 && $GATEWAY_UID != 0 ]]; then chown "$GATEWAY_UID" "$staged"; fi
   mv -f "$staged" "$work/.gateway-bootstrap.env"
-  SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]=$work/.gateway-bootstrap.env
+  env_put SETTING_ KHAI_MODEL_CREDENTIALS_FILE "$work/.gateway-bootstrap.env"
 }
 
 # Read launcher ports or onboarding defaults from the same YAML as the gateway.
@@ -236,30 +293,31 @@ except (AttributeError, ValueError, TypeError, yaml.YAMLError):
   docker run --rm -i --network none --entrypoint python "$IMAGE_TAG" -c "$script" "$1"
 }
 
-# Load .env into the global associative array SETTINGS.
+# Load .env into the SETTING_<KEY> variables.
 load_settings() {
   [ -f "$ENV_FILE" ] || fail "$ENV_FILE not found; run ./onboarding.sh first"
-  declare -gA SETTINGS=()
-  read_env_file "$ENV_FILE" SETTINGS
-  local config=${SETTINGS[KHAI_WORK_DIR]:-}/config.yaml
+  read_env_file "$ENV_FILE" SETTING_
+  local config=$(env_of SETTING_ KHAI_WORK_DIR)/config.yaml
   if [ -f "$config" ]; then
     local network key value
     network=$(workspace_settings systemconfig <"$config") || fail "cannot read network settings from $config"
     while IFS='=' read -r key value; do
       case "$key" in
-        KHAI_GATEWAY_PORT|KHAI_WORKER_LISTENER_ADDRESS|KHAI_WORKER_LISTENER_PORT) SETTINGS[$key]=$value ;;
+        KHAI_GATEWAY_PORT|KHAI_WORKER_LISTENER_ADDRESS|KHAI_WORKER_LISTENER_PORT) env_put SETTING_ "$key" "$value" ;;
       esac
-    done <<<"$network"
+    done <<SETTINGS_END
+$network
+SETTINGS_END
   fi
-  if [ -f "${SETTINGS[KHAI_WORK_DIR]:-}/config.yaml" ] && [ ! -r "${SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]:-}" ]; then
-    SETTINGS[KHAI_MODEL_CREDENTIALS_FILE]=
+  if [ -f "$(env_of SETTING_ KHAI_WORK_DIR)/config.yaml" ] && [ ! -r "$(env_of SETTING_ KHAI_MODEL_CREDENTIALS_FILE)" ]; then
+    env_put SETTING_ KHAI_MODEL_CREDENTIALS_FILE ""
   fi
 }
 
-# setting KEY: print a required value from SETTINGS.
+# setting KEY: print a required value from the SETTING_<KEY> variables.
 setting() {
-  [ -n "${SETTINGS[$1]:-}" ] || fail "$1 is not set in $ENV_FILE; run ./onboarding.sh again"
-  printf '%s' "${SETTINGS[$1]}"
+  [ -n "$(env_of SETTING_ "$1")" ] || fail "$1 is not set in $ENV_FILE; run ./onboarding.sh again"
+  env_of SETTING_ "$1"
 }
 
 # A relative path in .env is relative to this folder (khai/).
@@ -346,7 +404,7 @@ write_site_file() {
     "data": {"backend": "local", "root": "data"},
     "models": {"backend": "local", "root": "models"}
   },
-  "data_gear": {"execution": {"container_user": "$GATEWAY_UID:$2"}}
+  "gears": {"data": {"execution": {"container_user": "$GATEWAY_UID:$2"}}}
 }
 EOF
   info "Wrote $1 (README, Working folder)."
@@ -394,10 +452,10 @@ is_deploy_setting() {
 # gateway_env_args ARRAY: append `--env KEY=VALUE` for every gateway setting in SETTINGS.
 gateway_env_args() {
   local key
-  local -n arguments=$1
-  for key in "${!SETTINGS[@]}"; do
-    if ! is_deploy_setting "$key" && ! is_model_key "$key" "${SETTINGS[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}"; then
-      arguments+=(--env "$key=${SETTINGS[$key]}")
+  local api_key_env=$(env_of SETTING_ KHAI_LLM_API_KEY_ENV)
+  for key in $(env_keys SETTING_); do
+    if ! is_deploy_setting "$key" && ! is_model_key "$key" "${api_key_env:-KHAI_LLM_API_KEY}"; then
+      array_append "$1" --env "$key=$(env_of SETTING_ "$key")"
     fi
   done
 }
@@ -407,9 +465,10 @@ gateway_env_args() {
 write_gateway_env_file() {
   local key
   (umask 077 && : >"$1")
-  for key in "${!SETTINGS[@]}"; do
-    if ! is_deploy_setting "$key" && ! is_model_key "$key" "${SETTINGS[KHAI_LLM_API_KEY_ENV]:-KHAI_LLM_API_KEY}"; then
-      printf '%s=%s\n' "$key" "${SETTINGS[$key]}" >>"$1"
+  local api_key_env=$(env_of SETTING_ KHAI_LLM_API_KEY_ENV)
+  for key in $(env_keys SETTING_); do
+    if ! is_deploy_setting "$key" && ! is_model_key "$key" "${api_key_env:-KHAI_LLM_API_KEY}"; then
+      printf '%s=%s\n' "$key" "$(env_of SETTING_ "$key")" >>"$1"
     fi
   done
 }
@@ -464,9 +523,9 @@ gateway_log_dir() {
   printf '%s/logs/gateway' "$1"
 }
 
-# utc_now: the current time in the format of the log names (a bash builtin, no `date`).
+# utc_now: the current time in the format of the log names.
 utc_now() {
-  TZ=UTC0 printf '%(%Y%m%dT%H%M%SZ)T' -1
+  TZ=UTC0 date +%Y%m%dT%H%M%SZ
 }
 
 # gateway_script: the script that starts the gateway in the image, run as
@@ -498,9 +557,9 @@ newest_gateway_log() {
   local logs name
   [ -n "$1" ] || return 0
   logs=("$1"/[0-9]*Z.log)
-  [ -e "${logs[-1]}" ] || return 0
-  name=${logs[-1]##*/}
-  [[ ${name%.log} < ${2:-} ]] || printf '%s' "${logs[-1]}"
+  [ -e "${logs[$((${#logs[@]} - 1))]}" ] || return 0
+  name=${logs[$((${#logs[@]} - 1))]##*/}
+  [[ ${name%.log} < ${2:-} ]] || printf '%s' "${logs[$((${#logs[@]} - 1))]}"
 }
 
 # show_gateway_log LOG: the last lines of the gateway's log LOG and where the whole log is.

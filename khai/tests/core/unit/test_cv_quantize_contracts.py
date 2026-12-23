@@ -1,23 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Model Gear phase 1 contracts (KHAI-399): export.json, the quantizer / exporter / fitter components,
-the quantize method params and the ``quantize`` workflow.
+"""Model Gear phase 1 contracts (KHAI-399): export.json, the exporter component and the
+``quantize`` workflow. The quantizer's request and result classes are the model stack's
+(its own repository holds them).
 """
 
 from copy import deepcopy
 
 import pytest
 
-from khai.core.cv.schema import SCHEMAS, PackJob, PackResult, kind_schemas
-from khai.core.cv.schema.components import Exported, ExportRequest, Fitted, Quantized, QuantizeRequest
+from khai.core.cv.schema import SCHEMAS, PackJob, PackResult
+from khai.core.cv.schema.components import Exported
 from khai.core.cv.schema.export import (
     EXPORT_SCHEMA,
     ExportMetadata,
     parse_export_metadata,
+    read_export,
 )
-from khai.core.cv.schema.methods import params_model
 from khai.core.cv.schema.request import canonical_role
-from khai.core.cv.vocab import Module, Role, StopCause, stop_reason
+from khai.core.cv.vocab import Role
+from khai.core.cv.workflows.declarations import declarations
 from khai.core.cv.workflows.definitions import predefined_workflows
 from khai.core.cv.workflows.steps import step_gives, step_needs, step_roles, step_type
 from khai.core.cv.workflows.validate import check_workflow
@@ -27,7 +29,6 @@ SHA = "a" * 64
 QSHA = "b" * 64
 REF = {"uri": "cache://x", "sha256": SHA, "schema": "model-checkpoint"}
 QREF = {"uri": "cache://q", "sha256": QSHA, "schema": "model-checkpoint-quantized"}
-DATA = {"uri": "cache://d", "sha256": "c" * 64, "schema": "khai.dataset.v1"}
 CALIBRATION = {"dataset": "c" * 64, "role": "calibration", "samples": 512, "algorithm": "max"}
 
 
@@ -41,7 +42,7 @@ EXPORT = {
     "model": "siglip2-pas",
     "format": "onnx",
     "opset_version": 17,
-    "batch_size": -1,
+    "dimensions": {"batch": {"min": 1, "opt": 8, "max": 32}},
     "source": QSHA,
     "producer": {
         "package": "khai-pytorch",
@@ -118,6 +119,11 @@ def test_a_quantized_two_tower_export_is_valid_in_the_model_and_its_published_sc
     assert SCHEMAS["export-metadata.v1"] is ExportMetadata
 
 
+def test_the_current_shape_round_trips_through_the_wire_document():
+    parsed = parse_export_metadata(EXPORT)
+    assert parse_export_metadata(parsed.model_dump(mode="json", by_alias=True)) == parsed
+
+
 def test_an_unquantized_export_has_no_quantization_and_comes_from_any_checkpoint():
     document = {**_with(("source",), SHA), "quantization": None}
     assert parse_export_metadata(document).quantization is None
@@ -137,7 +143,9 @@ def test_an_unquantized_export_has_no_quantization_and_comes_from_any_checkpoint
         (("graphs", 1, "preprocess", 0, "tokenizer"), "vocab", "not among the sidecars"),
         (("opset_version",), 12, "needs opset 13"),
         (("source",), SHA, "from its quantized checkpoint"),
-        (("batch_size",), 0, "dynamic"),
+        (("dimensions",), {}, "named dimensions must match"),
+        (("dimensions", "batch", "opt"), 40, "min <= opt <= max"),
+        (("dimensions", "seq"), {"min": 1, "opt": 8, "max": 32}, "named dimensions must match"),
         (("quantization", "calibration"), None, "calibration"),
         (("quantization", "explicit"), False, "explicit"),
         (("quantization", "precision"), "fp16", "not calibrated"),
@@ -150,46 +158,69 @@ def test_export_metadata_rejects_inconsistent_documents(path, value, match):
         parse_export_metadata(_with(path, value))
 
 
+def test_a_plugin_sidecar_must_be_a_sidecars_entry():
+    plugin = {"name": "trt_ops", "version": "1.0", "sidecar": "lib/trt_ops.so"}
+    with pytest.raises(ValueError, match="not among the sidecars"):
+        parse_export_metadata(_with(("plugins",), [plugin]))
+    document = _with(("sidecars",), [*_files(), _file("lib/trt_ops.so", "2")])
+    document["plugins"] = [plugin]
+    assert parse_export_metadata(document).plugins[0].name == "trt_ops"
+
+
+def _files():
+    return [deepcopy(entry) for entry in EXPORT["sidecars"]]
+
+
 def test_export_metadata_of_another_schema_is_rejected():
-    for schema in ("khai.export.v2", None):
+    for schema in ("khai.export.v3", None):
         with pytest.raises(ValueError, match="Unsupported export metadata schema"):
             parse_export_metadata({**EXPORT, "schema": schema})
     with pytest.raises(ValueError, match="Unsupported export metadata schema"):
         parse_export_metadata([EXPORT])
 
 
-def test_a_quantize_request_calibrates_int8_and_fp8_only():
-    base = {"schema_version": 1, "model": "siglip2-pas", "pack": "", "config": {}, "checkpoint": REF}
-    calibrated = {**base, "precision": "int8", "calibration": DATA, "calibration_role": "calibration"}
-    QuantizeRequest.check(calibrated)
-    validate_json(calibrated, kind_schemas("quantizer")[0])
-    QuantizeRequest.check({**base, "precision": "fp16"})
-    with pytest.raises(ValueError, match="needs calibration"):
-        QuantizeRequest.check({**base, "precision": "fp8"})
-    with pytest.raises(ValueError, match="not calibrated"):
-        QuantizeRequest.check({**calibrated, "precision": "fp16"})
+def test_read_export_upgrades_a_static_batch_size_document():
+    """A ``khai.export.v1`` document in the released batch-size form (a ``batch_size``, no named
+    ``dimensions``) is found by its fields and upgrades."""
+    document = deepcopy(EXPORT)
+    document["batch_size"] = 4
+    del document["dimensions"]
+    for graph in document["graphs"]:
+        for tensor in (*graph["inputs"], *graph["outputs"]):
+            tensor["shape"][0] = 4
+
+    upgraded = read_export(document)
+
+    assert upgraded.schema_ == EXPORT_SCHEMA
+    assert upgraded.dimensions == {}
+    assert upgraded.graphs[0].inputs[0].shape[0] == 4
 
 
-def test_a_quantized_result_reports_its_calibration_exactly_for_int8_and_fp8():
-    result = {
-        "schema_version": 1,
-        "checkpoint": QREF,
-        "precision": "int8",
-        "method": "ptq_int8",
-        "excluded": ["text_model.*"],
-        "calibration": CALIBRATION,
-        "provenance": {},
-    }
-    Quantized.check(result)
-    validate_json(result, kind_schemas("quantizer")[1])
-    with pytest.raises(ValueError, match="calibration"):
-        Quantized.check({**result, "calibration": None})
-    with pytest.raises(ValueError, match="calibration"):
-        Quantized.check({**result, "precision": "fp16", "method": "ptq_fp16"})
+def test_read_export_upgrades_a_dynamic_batch_size_document():
+    document = deepcopy(EXPORT)
+    document["batch_size"] = -1
+    del document["dimensions"]
+
+    upgraded = read_export(document)
+
+    assert upgraded.dimensions["batch"].model_dump() == {"min": 1, "opt": 8, "max": 32}
+    assert all(
+        tensor.shape[0] == "batch"
+        for graph in upgraded.graphs
+        for tensor in (*graph.inputs, *graph.outputs)
+    )
+
+
+def test_read_export_rejects_a_newer_schema():
+    with pytest.raises(ValueError, match="Unsupported export metadata schema"):
+        read_export({**EXPORT, "schema": "khai.export.v3"})
+    with pytest.raises(ValueError, match="Unsupported export metadata schema"):
+        read_export([EXPORT])
 
 
 def test_the_exporter_takes_a_checkpoint_and_returns_export_json_with_its_files():
-    ExportRequest.check({"schema_version": 1, "checkpoint": QREF})
+    schema = declarations().components()["model.export"]["request"]
+    validate_json({"schema_version": 1, "checkpoint": QREF}, schema)
     metadata = {**REF, "schema": "model-export-metadata"}
     Exported.check(
         {
@@ -201,59 +232,7 @@ def test_the_exporter_takes_a_checkpoint_and_returns_export_json_with_its_files(
     )
     with pytest.raises(ValueError):
         Exported.check({"schema_version": 1, "metadata": metadata, "files": [], "provenance": {}})
-    assert kind_schemas("exporter")[0]["properties"]["checkpoint"]
-
-
-def test_a_fit_records_every_rung_and_names_the_model_it_kept():
-    rungs = [
-        {
-            "action": "int8",
-            "precision": "int8",
-            "checkpoint": QREF,
-            "metrics": {"map": 0.73},
-            "drop": {"map": 0.02},
-            "holds": False,
-            "reason": "map dropped 0.02 > 0.01",
-        },
-        {
-            "action": "fp16",
-            "precision": "fp16",
-            "checkpoint": QREF,
-            "metrics": {"map": 0.749},
-            "drop": {"map": 0.0},
-            "holds": True,
-        },
-    ]
-    fitted = {
-        "schema_version": 1,
-        "action": "fp16",
-        "holds": True,
-        "model": QREF,
-        "baseline": {"map": 0.749},
-        "max_drop": 0.01,
-        "rungs": rungs,
-    }
-    Fitted.check(fitted)
-    Fitted.check({**fitted, "action": "stop", "holds": False, "model": None})
-    with pytest.raises(ValueError, match="names its model"):
-        Fitted.check({**fitted, "model": None})
-
-
-def test_int8_params_take_several_calibration_algorithms_and_exclusions():
-    model = params_model(Module.QUANTIZE, "ptq_int8")
-    model.check({"calibration_samples": 256, "algorithm": "entropy", "exclude": ["*layer_norm*"]})
-    model.check({"calibration_samples": 256, "algorithm": "percentile", "percentile": 99.99})
-    model.check({"calibration_samples": 256, "algorithm": "smoothquant", "alpha": 0.5})
-    with pytest.raises(ValueError, match="percentile"):
-        model.check({"calibration_samples": 256, "algorithm": "percentile"})
-    with pytest.raises(ValueError, match="alpha"):
-        model.check({"calibration_samples": 256, "algorithm": "max", "alpha": 0.5})
-    with pytest.raises(ValueError):
-        model.check({"calibration_samples": 256, "algorithm": "awq"})
-    mixed = params_model(Module.QUANTIZE, "mixed_precision")
-    mixed.check({"calibration_samples": 256, "keep_fp16": ["vision_model.head.*"]})
-    with pytest.raises(ValueError, match="keep_fp16 or sensitive_layers"):
-        mixed.check({"calibration_samples": 256})
+    assert schema["properties"]["checkpoint"]
 
 
 def test_the_quantize_workflow_scores_fits_then_exports_without_a_deployment():
@@ -282,9 +261,8 @@ def test_compress_still_fits_against_its_deployment():
     assert "deployment" in compress["required_settings"]
 
 
-def test_calibration_is_a_dataset_role_and_a_failed_fit_stops_with_no_gain():
+def test_calibration_is_a_dataset_role():
     assert canonical_role("calib") == Role.CALIBRATION.value
-    assert stop_reason(StopCause.ACCURACY_DROP_EXCEEDED) == "no_gain"
 
 
 def test_a_quantize_job_carries_calibration_data_and_its_result_the_quantization_file():

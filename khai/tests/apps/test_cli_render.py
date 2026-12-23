@@ -98,7 +98,6 @@ class RendererTests(unittest.TestCase):
             self.assertEqual(renderer.read_line(), "hi")
         self.assertEqual((seen, renderer.prompt_open), ([True], False))
 
-
     def test_lines_waiting_after_a_line_are_the_same_pasted_message(self):
         renderer, _, _ = plain()
         prompts = []

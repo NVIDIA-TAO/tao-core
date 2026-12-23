@@ -96,7 +96,11 @@ def test_the_endpoints_retry_after_is_waited_instead_of_the_backoff():
     assert calls.run() == "turn"
     assert calls.sleeps == [7.0]
     notice = calls.notices[0]
-    assert (notice.wait, notice.delay_seconds, notice.provider_code) == ("retry_after", 7.0, "rate_limit_exceeded")
+    assert (notice.wait, notice.delay_seconds, notice.provider_code) == (
+        "retry_after",
+        7.0,
+        "rate_limit_exceeded",
+    )
     assert notice.fields == {
         "retry": 1,
         "max_retries": 5,
@@ -116,7 +120,12 @@ def test_after_max_retries_the_last_failure_is_raised_and_reported_as_exhausted(
     assert calls.count == 6
     assert calls.sleeps == [1.5, 3.0, 6.0, 12.0, 24.0]
     last = calls.notices[-1]
-    assert (last.retry, last.exhausted, last.reason, last.delay_seconds) == (5, True, "no retries left after 5", None)
+    assert (last.retry, last.exhausted, last.reason, last.delay_seconds) == (
+        5,
+        True,
+        "no retries left after 5",
+        None,
+    )
 
 
 def test_a_retry_after_longer_than_the_policy_allows_ends_the_retries_at_once():

@@ -128,7 +128,7 @@ def test_explicit_binding_roles_settings_and_unknown_usage(config, model_request
     assert turn.effective_model.name == "reported-resolved-model"
     assert turn.effective_model.endpoint_ref is None
     assert turn.effective_reasoning_effort is None
-    assert turn.usage.total_tokens is None
+    assert (turn.usage.input_tokens, turn.usage.output_tokens) == (None, None)
 
 
 def test_tools_and_structured_failure_are_preserved(config, model_request) -> None:
@@ -168,6 +168,23 @@ def test_tools_and_structured_failure_are_preserved(config, model_request) -> No
     assert payload["messages"][-1]["tool_call_id"] == call.call_id
 
 
+def test_tool_choice_is_sent_verbatim(config, model_request) -> None:
+    captured = []
+    forced = {"type": "function", "function": {"name": "cv_agent"}}
+    request = replace(model_request, tool_choice=forced)
+
+    def handle(submitted):
+        captured.append(json.loads(submitted.content))
+        return httpx.Response(200, json=_completion())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            await OpenAICompatibleProvider(config, client).generate(request)
+
+    asyncio.run(run())
+    assert captured[0]["tool_choice"] == forced
+
+
 def test_legacy_output_token_parameter_is_explicit(config, model_request) -> None:
     captured = []
 
@@ -191,23 +208,82 @@ def test_legacy_output_token_parameter_is_explicit(config, model_request) -> Non
 
 
 @pytest.mark.parametrize("arguments", ["{", "", "null", "[]", '{"x":1,"x":2}', '{"x":NaN}'])
-def test_malformed_tool_arguments_remain_correlated(config, model_request, arguments) -> None:
+def test_malformed_tool_arguments_get_one_corrective_turn(config, model_request, arguments) -> None:
+    """Invalid arguments are returned to the model once; still invalid fails llm_tool_call_invalid."""
     response = _completion(
         {"role": "assistant", "content": None, "tool_calls": [_tool_call(arguments)]}, "tool_calls"
     )
-    turn = asyncio.run(_generate(config, model_request, response))
+    captured = []
+
+    def handle(submitted: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(submitted.content))
+        return httpx.Response(200, json=response)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            await OpenAICompatibleProvider(config, client).generate(model_request)
+
+    with pytest.raises(ProviderError) as failure:
+        asyncio.run(run())
+    assert failure.value.code == "llm_tool_call_invalid"
+    assert failure.value.detail["tool"] == "lookup"
+    assert len(captured) == 2
+    correction = captured[1]["messages"][-2:]
+    assert correction[0]["role"] == "assistant"
+    assert correction[0]["tool_calls"][0]["function"]["arguments"] == arguments
+    assert correction[1]["role"] == "tool"
+    assert correction[1]["tool_call_id"] == "call-1"
+
+
+def test_corrective_turn_accepts_the_fixed_call(config, model_request) -> None:
+    responses = iter(
+        [
+            _completion(
+                {"role": "assistant", "tool_calls": [_tool_call("{")], "content": None}, "tool_calls"
+            ),
+            _completion(
+                {"role": "assistant", "tool_calls": [_tool_call('{"x":1}')], "content": None},
+                "tool_calls",
+            ),
+        ]
+    )
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=next(responses)))
+        ) as client:
+            return await OpenAICompatibleProvider(config, client).generate(model_request)
+
+    turn = asyncio.run(run())
     assert turn.finish_reason is FinishReason.TOOL_USE
-    assert turn.tool_calls[0].call_id == "call-1"
-    assert turn.tool_calls[0].arguments is None
-    assert turn.tool_calls[0].raw_arguments == arguments
+    assert turn.tool_calls[0].arguments == {"x": 1}
 
 
-def test_partial_tool_call_is_never_executable_even_when_json_parses(config, model_request) -> None:
+def test_schema_violating_tool_arguments_are_corrected_then_refused(config, model_request) -> None:
+    tool = ToolDefinition(
+        name="lookup",
+        version="1",
+        description="Lookup",
+        input_schema={"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]},
+    )
+    request = replace(model_request, tools=(tool,))
+    response = _completion(
+        {"role": "assistant", "tool_calls": [_tool_call('{"x":"high"}')], "content": None},
+        "tool_calls",
+    )
+    with pytest.raises(ProviderError) as failure:
+        asyncio.run(_generate(config, request, response))
+    assert failure.value.code == "llm_tool_call_invalid"
+    assert "x" in failure.value.detail["error"]
+
+
+def test_partial_tool_call_is_never_executable_and_gets_one_correction(
+    config, model_request
+) -> None:
     response = _completion({"role": "assistant", "tool_calls": [_tool_call("{}")], "content": None}, "length")
-    turn = asyncio.run(_generate(config, model_request, response))
-    assert turn.provider_finish_reason == "length"
-    assert turn.tool_calls[0].parse_error == "incomplete_arguments"
-    assert turn.tool_calls[0].arguments is None
+    with pytest.raises(ProviderError) as failure:
+        asyncio.run(_generate(config, model_request, response))
+    assert failure.value.code == "llm_tool_call_invalid"
 
 
 def test_completed_tool_arguments_and_reported_usage(config, model_request) -> None:
@@ -223,7 +299,7 @@ def test_completed_tool_arguments_and_reported_usage(config, model_request) -> N
     response["reasoning_effort"] = "low"
     turn = asyncio.run(_generate(config, model_request, response))
     assert turn.tool_calls[0].arguments == {"x": 1}
-    assert turn.usage.total_tokens == 29
+    assert turn.usage.input_tokens + turn.usage.output_tokens == 29
     assert turn.usage.cached_input_tokens == 4
     assert turn.usage.reasoning_output_tokens == 3
     assert turn.effective_reasoning_effort is None
@@ -354,22 +430,128 @@ def test_a_thinking_setting_is_sent_as_the_chat_templates_enable_thinking(
     assert captured[0]["chat_template_kwargs"] == {"enable_thinking": thinking}
 
 
-@pytest.mark.parametrize("field", ["reasoning_content", "thinking", "reasoning"])
-def test_the_models_reasoning_is_accepted_and_dropped(config, model_request, field) -> None:
-    response = _completion({"role": "assistant", "content": "answer", field: "private-reasoning"})
-    turn = asyncio.run(_generate(config, model_request, response))
-    assert turn.text == "answer"
-    assert "private-reasoning" not in repr(turn)
-
-
-def test_legacy_function_calls_are_not_silently_discarded(config, model_request) -> None:
-    response = _completion({"role": "assistant", "content": "answer", "function_call": "private-replay-data"})
+def test_unsupported_legacy_function_calls_are_refused(config, model_request) -> None:
+    response = _completion(
+        {"role": "assistant", "content": "answer", "function_call": {"name": "lookup"}}
+    )
     with pytest.raises(CapabilityError) as failure:
         asyncio.run(_generate(config, model_request, response))
+    assert failure.value.code == "unsupported_legacy_function"
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "thinking", "reasoning"])
+def test_reasoning_fields_are_dropped_by_default(config, model_request, field) -> None:
+    """History is sent without provider reasoning instead of failing (QAA-208/211)."""
+    response = _completion(
+        {"role": "assistant", "content": "answer", field: "private-replay-data"}
+    )
+    turn = asyncio.run(_generate(config, model_request, response))
+    assert turn.text == "answer"
+    assert "private-replay-data" not in turn.text
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "thinking", "reasoning"])
+def test_required_replay_refuses_reasoning_fields(config, model_request, field) -> None:
+    strict = replace(config, requires_reasoning_replay=True)
+    response = _completion(
+        {"role": "assistant", "content": "answer", field: "private-replay-data"}
+    )
+    with pytest.raises(CapabilityError) as failure:
+        asyncio.run(_generate(strict, model_request, response))
+    assert failure.value.code == "unsupported_reasoning_payload"
     assert "private-replay-data" not in str(failure.value)
 
 
-def test_bound_continuation_is_rejected_before_dispatch(config, model_request) -> None:
+def test_think_blocks_never_reach_the_reply_or_stored_message(config, model_request) -> None:
+    response = _completion(
+        {
+            "role": "assistant",
+            "content": "<think>private step one\nstep two</think>answer<think>tail",
+        }
+    )
+    turn = asyncio.run(_generate(config, model_request, response))
+    assert turn.text == "answer"
+    assert "<think>" not in turn.as_message().content
+    assert "private step" not in turn.as_message().content
+
+
+def test_a_written_tool_call_becomes_the_call_when_it_matches_a_declared_tool(
+    config, model_request
+) -> None:
+    """Models that write calls as text (`{"name","arguments"}` or <tool_call>) still run them."""
+    tool = ToolDefinition(
+        name="lookup",
+        version="1",
+        description="Lookup",
+        input_schema={"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]},
+    )
+    request = replace(model_request, tools=(tool,))
+    for content in (
+        '{"name":"lookup","arguments":{"x":1}}',
+        '<tool_call>{"name": "lookup", "arguments": {"x": 1}}</tool_call>',
+        '[{"name":"lookup","arguments":"{\\"x\\":1}"}]',
+    ):
+        turn = asyncio.run(
+            _generate(config, request, _completion({"role": "assistant", "content": content}))
+        )
+        assert turn.finish_reason is FinishReason.TOOL_USE, content
+        assert turn.tool_calls[0].name == "lookup"
+        assert turn.tool_calls[0].arguments == {"x": 1}
+        assert turn.text == ""
+
+
+def test_text_looking_like_a_call_but_invalid_stays_text(config, model_request) -> None:
+    """Undeclared names, schema-violating or unparseable written calls are text, never calls."""
+    tool = ToolDefinition(
+        name="lookup",
+        version="1",
+        description="Lookup",
+        input_schema={"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]},
+    )
+    request = replace(model_request, tools=(tool,))
+    for content in (
+        '{"name":"other_tool","arguments":{"x":1}}',
+        '{"name":"lookup","arguments":{"x":"high"}}',
+        '{"name":"lookup","arguments":',
+        'let me think... {"name":"lookup","arguments":{"x":1}}',
+        '{"name":"lookup","arguments":{"x":1}} extra text',
+    ):
+        turn = asyncio.run(
+            _generate(config, request, _completion({"role": "assistant", "content": content}))
+        )
+        assert turn.finish_reason is FinishReason.END_TURN, content
+        assert turn.tool_calls == ()
+        assert turn.text == content
+
+
+def test_written_calls_without_declared_tools_stay_text(config, model_request) -> None:
+    turn = asyncio.run(
+        _generate(
+            config,
+            model_request,
+            _completion({"role": "assistant", "content": '{"name":"lookup","arguments":{"x":1}}'}),
+        )
+    )
+    assert turn.finish_reason is FinishReason.END_TURN
+    assert turn.tool_calls == ()
+
+
+def test_bound_continuation_is_sent_without_replay_by_default(config, model_request) -> None:
+    messages = model_request.messages + (
+        Message(
+            role=Role.ASSISTANT,
+            content="prior",
+            continuation=ProviderContinuation(model=config.model, payload={"opaque": "state"}),
+        ),
+    )
+    turn = asyncio.run(
+        _generate(config, replace(model_request, messages=messages), _completion())
+    )
+    assert turn.text == "Finished"
+
+
+def test_bound_continuation_is_rejected_when_replay_is_required(config, model_request) -> None:
+    strict = replace(config, requires_reasoning_replay=True)
     messages = model_request.messages + (
         Message(
             role=Role.ASSISTANT,
@@ -378,7 +560,9 @@ def test_bound_continuation_is_rejected_before_dispatch(config, model_request) -
         ),
     )
     with pytest.raises(CapabilityError) as failure:
-        asyncio.run(OpenAICompatibleProvider(config).generate(replace(model_request, messages=messages)))
+        asyncio.run(
+            OpenAICompatibleProvider(strict).generate(replace(model_request, messages=messages))
+        )
     assert failure.value.code == "unsupported_continuation"
 
 
@@ -475,7 +659,6 @@ def test_invalid_wire_json_is_safely_rejected(config, model_request, body) -> No
         {"role": "assistant", "tool_calls": [1]},
         {"role": "assistant", "tool_calls": "wrong"},
         {"role": "assistant", "tool_calls": [{"type": "custom"}]},
-        {"role": "assistant", "tool_calls": [{"type": "function", "function": None}]},
         {"role": "assistant", "tool_calls": [_tool_call()], "refusal": "No"},
     ],
 )
@@ -485,13 +668,27 @@ def test_invalid_tool_protocol_is_rejected(config, model_request, message) -> No
     assert failure.value.code == "invalid_provider_response"
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "assistant", "tool_calls": [{"type": "function", "function": None}]},
+        {"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": "lookup"}}]},
+        {"role": "assistant", "tool_calls": [{"id": "call-1", "type": "function"}]},
+    ],
+)
+def test_malformed_tool_call_records_are_corrected_then_refused(config, model_request, message) -> None:
+    with pytest.raises(ProviderError) as failure:
+        asyncio.run(_generate(config, model_request, _completion(message, "tool_calls")))
+    assert failure.value.code == "llm_tool_call_invalid"
+
+
 @pytest.mark.parametrize("usage", [[], {"prompt_tokens_details": []}, {"completion_tokens": True}])
 def test_invalid_usage_is_not_reported_as_known(config, model_request, usage) -> None:
     document = _completion()
     document["usage"] = usage
     turn = asyncio.run(_generate(config, model_request, document))
     assert turn.text == "Finished"
-    assert turn.usage.total_tokens is None
+    assert (turn.usage.input_tokens, turn.usage.output_tokens) == (None, None)
 
 
 class _BlockedResponse(httpx.AsyncByteStream):

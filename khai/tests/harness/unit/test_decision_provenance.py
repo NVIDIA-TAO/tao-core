@@ -12,7 +12,17 @@ from harness_support import SCENARIO, TASK_PROFILES, Harness, judgment
 from khai.core.errors import ValidationError
 from khai.harness.agents.decision_provenance import disclosure, summarize
 from khai.harness.cv.execution.fake import ScriptedExecution
-from khai.harness.cv.gear_session import GearSessions, SessionState
+from khai.harness.cv.sessions.records import SessionRecords, SessionState
+from khai.harness.cv.sessions.sessions import GearSessions
+
+
+def _sessions_at(folder):
+    """A GearSessions with only its record store and drive/run seams set (the driver is scripted)."""
+    sessions = GearSessions.__new__(GearSessions)
+    sessions._sessions = folder
+    sessions._records = SessionRecords(folder, "gear")
+    sessions._site = None
+    return sessions
 
 PROVENANCE = {
     "schema_version": 1,
@@ -24,8 +34,7 @@ PROVENANCE = {
 
 
 def test_session_saves_fallback_reason_and_recovers_it_with_legacy_answers(tmp_path):
-    sessions = GearSessions.__new__(GearSessions)
-    sessions._sessions = tmp_path
+    sessions = _sessions_at(tmp_path)
     accepted, resumed = [], []
     sessions._runner = lambda *args: (
         SimpleNamespace(
@@ -45,8 +54,7 @@ def test_session_saves_fallback_reason_and_recovers_it_with_legacy_answers(tmp_p
         },
     )
     sessions.answer_decision("job", "routing", {"route": "mine"}, "default", PROVENANCE)
-    reopened = GearSessions.__new__(GearSessions)
-    reopened._sessions = tmp_path
+    reopened = _sessions_at(tmp_path)
     reopened._run_of = lambda record: None
     history = reopened.decision_history("job")
     assert history[-1]["provenance"] == PROVENANCE
@@ -156,7 +164,7 @@ def test_report_io_failure_cannot_invalidate_an_accepted_decision_receipt(tmp_pa
     def unavailable_report(*args):
         raise OSError("report disk unavailable")
 
-    monkeypatch.setattr(harness.service, "_write_record", unavailable_report)
+    monkeypatch.setattr(harness.service._run_records, "write", unavailable_report)
     decision = {"step": "routing1", "answer": {}, "answered_by": "default", "provenance": PROVENANCE}
     accepted = harness.service.answer_decision("same-request", plan_id, decision)
     assert harness.service.answer_decision("same-request", plan_id, decision) == accepted
@@ -164,8 +172,7 @@ def test_report_io_failure_cannot_invalidate_an_accepted_decision_receipt(tmp_pa
 
 
 def test_engine_acceptance_recovers_provenance_after_session_receipt_write_failure(tmp_path, monkeypatch):
-    sessions = GearSessions.__new__(GearSessions)
-    sessions._sessions = tmp_path
+    sessions = _sessions_at(tmp_path)
     sessions._save(
         "job",
         {
@@ -199,8 +206,7 @@ def test_engine_acceptance_recovers_provenance_after_session_receipt_write_failu
             sessions.answer_decision("job", "routing", {"route": "mine"}, "default", PROVENANCE)
     assert effects == [{"route": "mine"}] and resumed == []
     # A reopened session reads the authoritative engine receipt before advancing work.
-    reopened = GearSessions.__new__(GearSessions)
-    reopened._sessions = tmp_path
+    reopened = _sessions_at(tmp_path)
     reopened._run_of = lambda record: run
     reopened._drive = resumed.append
     assert reopened.decision_history("job")[0]["provenance"] == PROVENANCE

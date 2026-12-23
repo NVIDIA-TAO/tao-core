@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 
 if TYPE_CHECKING:
-    import httpx
+    import httpx  # optional: openai
 
 # The check's request: what the Astra gap analysis sends its VLM, cut to its shape (one user message
 # with a text and an image, through the Responses API), with a 32x32 gray PNG and the API's smallest
@@ -357,7 +357,7 @@ def _httpx() -> Any:
     """The optional HTTP dependency; ``provider_dependency_unavailable`` without it."""
     failure = None
     try:
-        import httpx
+        import httpx  # optional: openai
     except ImportError:
         failure = ProviderError(
             "provider_dependency_unavailable", "Install khai[openai] for model discovery"

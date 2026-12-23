@@ -3,7 +3,7 @@
 
 """Agent tasks: a component asks an agent for one typed result and gets it back, like a function call.
 
-A gear session (``cv/data_gear.py``) uses them for the decisions its run parks on, and a workflow step
+A gear session (``cv/sessions/sessions.py``) uses them for the decisions its run parks on, and a workflow step
 can use them for work that needs language understanding. The caller keeps control: it sends the
 task's request and the JSON Schema of the result, and always gets a result back, from the agent or
 the task's ``default`` when the agent is not configured, fails, times out or keeps answering outside

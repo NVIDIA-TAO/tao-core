@@ -1,0 +1,97 @@
+{
+ "capabilities": {
+  "catalog": {},
+  "configurations": {},
+  "exit_codes": {},
+  "gears": {
+   "deploy": {
+    "components": {},
+    "decisions": {},
+    "gear": {
+     "name": "deploy",
+     "title": "Toy Deploy Gear"
+    },
+    "slots": {
+     "engine": "toy-deploy/engine@1"
+    },
+    "steps": {
+     "compile": {
+      "gives": [
+       "engine"
+      ],
+      "kind": "compiler",
+      "needs": [
+       "checkpoint"
+      ],
+      "operation": "compile",
+      "summary": "Toy compile step"
+     }
+    },
+    "workflows": {}
+   }
+  },
+  "job_states": {},
+  "methods": {},
+  "metrics": {
+   "toy_latency_ms": {
+    "definition": {
+     "aggregation": "median",
+     "bounds": [
+      0,
+      null
+     ],
+     "concern": "system",
+     "description": "Toy latency.",
+     "direction": "minimize",
+     "id": "toy_latency_ms",
+     "unit": "ms"
+    },
+    "sha256": "ad4ef4b366b347c313bdfe268febf34df2031122665620c1ddc6bf6b84890e97"
+   }
+  },
+  "models": [],
+  "payload_type": "khai.cv.op.v1",
+  "plugins": {
+   "deploy": {
+    "khai_api": {
+     "core": 1,
+     "op": 1
+    }
+   }
+  },
+  "provides": {},
+  "scorer_bundles": {},
+  "scorer_runtime": {
+   "api": 1,
+   "numpy": "2.5.1",
+   "python": "3.12.9"
+  },
+  "scoring": {},
+  "slots": {},
+  "stacks": {
+   "deploy": {
+    "compile": []
+   }
+  },
+  "task_analyzers": {},
+  "tasks": {},
+  "versions": {
+   "cv_contract": 1,
+   "khai.core": "0.0.0"
+  }
+ },
+ "container_contract": 1,
+ "domain": "cv",
+ "entrypoint": "khai-op",
+ "operations": {
+  "compile": 1,
+  "evaluate_predictions": 2
+ },
+ "verbs": {
+  "check": "khai-op check -> JSON array of CheckResult; exit 0 ready, 40 not ready",
+  "describe": "khai-op describe -> the Describe document",
+  "idle": "khai-op idle [--heartbeat FILE] -> the Project container's startup command",
+  "run": "khai-op run --job <dir>/job.json --inputs <dir>/inputs --outputs <dir>/outputs"
+ },
+ "version": "0.0.0"
+}

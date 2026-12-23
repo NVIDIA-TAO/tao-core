@@ -14,15 +14,20 @@ from khai.core.cv.container import JobState
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ProviderError, ValidationError
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.data_gear import DataGearSessions
 from khai.harness.cv.gear_models import prepare_models
-from khai.harness.cv.gear_session import GearSite, _preparation_phase
 from khai.harness.cv.loop.session import GearExecution
 from khai.harness.cv.planner.feasibility import teacher_issues
-from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings, starting_checkpoint
+from khai.harness.cv.registries.bindings import (
+    BindingCatalog,
+    catalog_bindings,
+    starting_checkpoint,
+)
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
-from khai.harness.cv.runner.operations import OPERATIONS_DIR, job_id
+from khai.harness.cv.runner.job_client import OPERATIONS_DIR, job_id
 from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.cv.sessions import driver
+from khai.harness.cv.sessions.sessions import GearSessions, _preparation_phase
+from khai.harness.cv.site.site import ExecutionSite
 from khai.harness.cv.stores import Stores
 from khai.integrations.model_sources.base import Release, ReleaseFile
 from khai.integrations.model_sources.ngc import NgcSource
@@ -141,7 +146,9 @@ def test_a_checkpoint_beside_its_training_spec_is_the_releases_pth_file(tmp_path
     assert providers.artifacts.path(prepared["checkpoint"]).read_bytes() == CHECKPOINT_BYTES
 
 
-def test_a_teacher_checkpoint_from_ngc_without_its_key_fails_before_it_is_downloaded(tmp_path, monkeypatch):
+def test_a_teacher_checkpoint_from_ngc_without_its_key_fails_before_it_is_downloaded(
+    tmp_path, monkeypatch
+):
     monkeypatch.delenv("NGC_API_KEY", raising=False)  # onboarding skipped it
     context = site(tmp_path)
     providers = WorkspaceProviders(tmp_path / "runner", defaults=context.defaults)
@@ -204,12 +211,17 @@ def test_a_failed_session_keeps_its_error_details_and_its_evidence_lists_the_rel
     context = site(tmp_path)
     source = Source({CHECKPOINT: {"best.pth": b"1", "last.pth": b"2", "experiment.yaml": b"spec"}})
     models = store(context, {"ngc": source})
-    sessions = DataGearSessions(GearSite(context, tmp_path / "gears", model_store=models))
+    sessions = GearSessions(
+        ExecutionSite(context, tmp_path / "gears", model_store=models), "data_gear"
+    )
     preparing = {"uri": CHECKPOINT, "bytes": 6, "total": 6}
     sessions._save("j1", {"job": {"plan_id": "p"}, "state": "running", "preparing": preparing})
-    monkeypatch.setattr(sessions, "_run", lambda job_id, record: models.ensure(CHECKPOINT, quiet).file(None))
+    monkeypatch.setattr(
+        sessions, "_run", lambda job_id, record: models.ensure(CHECKPOINT, quiet).file(None)
+    )
 
-    sessions._advance("j1")  # two .pth files and no file named: model_source_missing
+    # two .pth files and no file named: model_source_missing (advanced directly: _drive is a thread)
+    driver.advance(sessions._records, sessions._site, "j1", sessions._run)
 
     status = sessions.status("j1")
     assert (status.state, status.error_code) == (JobState.FAILED, "model_source_missing")
@@ -240,7 +252,9 @@ def test_a_failed_session_keeps_its_error_details_and_its_evidence_lists_the_rel
     assert (needed["uri"], needed["held"], needed["file_count"]) == (CHECKPOINT, True, 3)
 
 
-def test_a_failed_steps_evidence_has_its_jobs_result_log_progress_and_journal_record(tmp_path, monkeypatch):
+def test_a_failed_steps_evidence_has_its_jobs_result_log_progress_and_journal_record(
+    tmp_path, monkeypatch
+):
     """A failed step's latest Job comes with what this host keeps of it: its result.json error, the end
     of its operation.log, its last progress line and the compute journal's record (no worker asked)."""
 
@@ -249,8 +263,8 @@ def test_a_failed_steps_evidence_has_its_jobs_result_log_progress_and_journal_re
             return [{"job_id": job, "state": "failed", "exit_code": 137}] if plan_id == "p" else []
 
     execution = GearExecution({"pytorch": "cv@sha256:" + "a" * 64}, "pytorch", root=tmp_path / "compute")
-    gear_site = GearSite(site(tmp_path), tmp_path / "gears", Journal(), execution)
-    sessions = DataGearSessions(gear_site)
+    gear_site = ExecutionSite(site(tmp_path), tmp_path / "gears", Journal(), execution)
+    sessions = GearSessions(gear_site, "data_gear")
     request = {"plan_id": "p", "project_id": "r1", "step_id": "i1_select", "idempotency_key": "k" * 40}
     job = job_id(request)
     operations = gear_site.providers.work / "run-1" / OPERATIONS_DIR
@@ -265,8 +279,12 @@ def test_a_failed_steps_evidence_has_its_jobs_result_log_progress_and_journal_re
         "error": {"code": "operation_failed", "message": "HTTP 400: token=abc12345"},
     }
     (folder / "outputs" / "result.json").write_text(json.dumps(failure))
-    (folder / "outputs" / "operation.log").write_text("".join(f"line {number}\n" for number in range(1, 41)))
-    (folder / "progress.jsonl").write_text('{"phase": "mine", "step": 1}\n{"phase": "mine", "step": 2}\n')
+    (folder / "outputs" / "operation.log").write_text(
+        "".join(f"line {number}\n" for number in range(1, 41))
+    )
+    (folder / "progress.jsonl").write_text(
+        '{"phase": "mine", "step": 1}\n{"phase": "mine", "step": 2}\n'
+    )
     failed = {
         "status": "failed",
         "attempt": 0,
@@ -291,25 +309,35 @@ def test_a_failed_steps_evidence_has_its_jobs_result_log_progress_and_journal_re
     assert found["progress"] == {"phase": "mine", "step": 2}
     assert (found["journal"]["state"], found["journal"]["exit_code"]) == ("failed", 137)
     # A site that runs no Jobs has no Job evidence.
-    plain = DataGearSessions(GearSite(site(tmp_path), tmp_path / "plain"))
+    plain = GearSessions(ExecutionSite(site(tmp_path), tmp_path / "plain", compute=None), "a_gear")
     plain._save("j1", {"job": {"plan_id": "p"}, "state": "failed", "run_id": "run-1", "spec": {}})
     monkeypatch.setattr(plain, "_run_of", lambda record: run)
     assert plain.evidence("j1")["failed_steps"][0]["jobs"] == []
 
 
 def test_a_cancel_survives_the_drivers_record_saves(tmp_path):
-    sessions = DataGearSessions(GearSite(site(tmp_path), tmp_path / "gears", compute=None))
+    sessions = GearSessions(ExecutionSite(site(tmp_path), tmp_path / "gears", compute=None), "a_gear")
     sessions._save("j1", {"job": {}, "state": "running"})
     sessions.cancel("j1")  # the user's cancel, from another thread
     sessions._save("j1", {"job": {}, "state": "running", "preparing": {"uri": WEIGHTS}})  # the driver
-    assert sessions._cancel_control("j1").requested()
+    assert sessions._records.cancel_control("j1").requested()
+
+
+def test_changing_a_catalog_source_keeps_the_binding_identity(tmp_path):
+    binding = site(tmp_path).host("pas").binding
+    sources = {**binding.spec.sources, "checkpoint": {"source": "ngc://org/m:v9"}}
+    assert replace(binding, spec=replace(binding.spec, sources=sources)).fingerprint == binding.fingerprint
+    renamed = {**binding.spec.manifest, "title": "another model"}
+    assert replace(binding, spec=replace(binding.spec, manifest=renamed)).fingerprint != binding.fingerprint
 
 
 def catalog_hosts():
     """Every model of the catalog, bound with its default configuration."""
     defaults = load_cv_defaults()
     models = ModelRegistry(catalog_specs(), defaults=defaults)
-    context = CvContext(BindingCatalog(models, catalog_bindings(models), defaults=defaults), defaults=defaults)
+    context = CvContext(
+        BindingCatalog(models, catalog_bindings(models), defaults=defaults), defaults=defaults
+    )
     return [context.host(model).binding for model in sorted(models.ids())]
 
 
@@ -327,11 +355,3 @@ def test_a_runtime_setting_is_in_the_configuration_and_changing_it_keeps_the_bin
         node[leaf] = node[leaf] + 1
         assert replace(binding, config=changed).fingerprint == binding.fingerprint, path
     assert replace(binding, config={**binding.config, "added": 1}).fingerprint != binding.fingerprint
-
-
-def test_changing_a_catalog_source_keeps_the_binding_identity(tmp_path):
-    binding = site(tmp_path).host("pas").binding
-    sources = {**binding.spec.sources, "checkpoint": {"source": "ngc://org/m:v9"}}
-    assert replace(binding, spec=replace(binding.spec, sources=sources)).fingerprint == binding.fingerprint
-    renamed = {**binding.spec.manifest, "title": "another model"}
-    assert replace(binding, spec=replace(binding.spec, manifest=renamed)).fingerprint != binding.fingerprint

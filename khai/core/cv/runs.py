@@ -35,7 +35,7 @@ FILES = {
     " continue_run writes; the runner writes its heartbeat",
     f"{_RUN}/{LOCK_FILE}": "one runner process per run",
     f"{_RUN}/{RESULT_FILE}": "the host's run result as JSON with the CV payload (terminal)",
-    f"{_RUN}/{REPORTS_DIR}/<name>.json": "reports (``REPORTS``: manifest, root cause, search)",
+    f"{_RUN}/{REPORTS_DIR}/<name>.json": "reports a gear's steps write (none is tao-khai's)",
     f"{OBJECTS_DIR}/<sha256>": "local scratch / cache of objects by sha256, verified on read"
     " (shared data is the Storage Controller's)",
     f"{WORK_DIR}/<run_id>/": "runner-private step workspaces (not part of the contract)",
@@ -79,9 +79,6 @@ class RunStatus(str, Enum):
     CANCELLED = "cancelled"  # confirmed stopped
 
 
-# runs/<run_id>/reports/<name>.json -> its schema (``khai.core.cv.schema.SCHEMAS``)
-REPORTS = {"manifest": "run-manifest.v1", "rootcause": "root-cause-report.v1", "search": "search-report.v1"}
-
 __all__ = [
     "CONTROL_FILE",
     "EVENTS_FILE",
@@ -93,7 +90,6 @@ __all__ = [
     "OBJECTS_DIR",
     "OPERATION_LOG_FILE",
     "RECEIPT_FILE",
-    "REPORTS",
     "REPORTS_DIR",
     "RESULT_FILE",
     "RUNS_DIR",

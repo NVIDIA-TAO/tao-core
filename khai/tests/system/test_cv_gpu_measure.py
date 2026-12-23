@@ -22,9 +22,9 @@ from khai.core.cv.vocab import Answerer
 from khai.harness.cv.registries.models import BindingRequest, ModelSpec
 from khai.harness.cv.registries.workflows import WorkflowRegistry, load_workflow
 from khai.harness.cv.runner import build, default_models, default_registry, register_model
-from khai.harness.cv.runner.gears import BoundRunner, RunInputs
-from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.results import ResultScope, run_result
+from khai.harness.cv.runner.steps import BoundRunner, RunInputs
+from khai.harness.cv.runner.steps.checker import resolve_kpi
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 
 pytestmark = [pytest.mark.integration, pytest.mark.gpu]

@@ -3,8 +3,8 @@
 
 """On-demand GPU smoke test of the gear containers, run by the gateway against one registered worker.
 
-It takes the path a gear session takes, with the gear session's own code (khai.harness ``GearSite``)
-over the khai-cv config's gear execution (``data_gear.execution``) and site stores:
+It takes the path a gear session takes, with the gear session's own code (khai.harness ``ExecutionSite``)
+over the khai-cv config's gear execution (``gears.data.execution``) and site stores:
 
 1. download one NGC model file into the site's models store;
 2. check how the worker gets the site's files: the mount check, and on a worker that shares none of
@@ -52,9 +52,17 @@ from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.container import Stage
 from khai.core.cv.vocab import Operation
 from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError, ValidationError
-from khai.harness.cv.gear_session import SHARE_BY_MOUNTS, SHARE_BY_TRANSFERS, GearSite, SessionState
+from khai.harness.cv.sessions.records import SessionState
+from khai.harness.cv.site.files import SHARE_BY_MOUNTS, SHARE_BY_TRANSFERS
+from khai.harness.cv.site.site import ExecutionSite
 from khai.harness.cv.runner.operations import DatasetOperations, OperationScope
 
+from khai.harness.cv.loop import session
+from khai.harness.cv.loop.session import SessionConfig, gear_site
+from khai.integrations.storage.s3_endpoints import S3Endpoint
+from khai.integrations.storage.s3_urls import normalize_endpoint_url
+
+from khai.apps.bootstrap.providers import provider_module
 from khai.apps.config.gpu_smoke import GpuSmokeConfig
 
 if TYPE_CHECKING:
@@ -220,8 +228,6 @@ class _Run:
 
 def _registered_endpoint(storage: "S3StorageConfig"):
     """The gateway-held credentials of the requested storage's endpoint."""
-    from khai.integrations.storage.s3_endpoints import S3Endpoint
-
     return S3Endpoint(
         endpoint_url=storage.endpoint_url,
         access_key_id=storage.access_key_id,
@@ -233,8 +239,6 @@ def _registered_endpoint(storage: "S3StorageConfig"):
 
 def _transfers_url(storage: "S3StorageConfig", run_id: str) -> str:
     """The path-style object URL prefix of a run's transfers check in the requested bucket."""
-    from khai.integrations.storage.s3_urls import normalize_endpoint_url
-
     return f"{normalize_endpoint_url(storage.endpoint_url)}/{storage.bucket}/khai-gpu-smoke/{run_id}/"
 
 
@@ -312,12 +316,9 @@ class GpuSmokeRunner:
 
     def _gear_site(
         self, registration: WorkerRegistration, wait_seconds: float, loop: asyncio.AbstractEventLoop
-    ) -> GearSite:
+    ) -> ExecutionSite:
         """The gear site of the khai-cv config, over a ComputeController of the registered worker on
         ``loop``, whose journals are in ``state_dir``. Blocking file I/O: run it in a thread."""
-        from khai.harness.cv.loop.session import SessionConfig, gear_site, load_site
-        from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
-
         if self._cv is None or not Path(self._cv.config_path).is_file():
             raise CapabilityError(
                 "gpu_smoke_needs_gear_site",
@@ -325,13 +326,14 @@ class GpuSmokeRunner:
                 " whose site.json declares the stores",
             )
         config = SessionConfig.load(Path(self._cv.config_path), self._cv.work_dir)
-        timings = ComputeTimings(
+        registered = provider_module("compute", "registered")
+        timings = registered.ComputeTimings(
             poll_seconds=self._timings.poll_seconds,
             project_ready_seconds=self._timings.project_ready_seconds,
             worker_wait_seconds=wait_seconds,
             submit_seconds=self._timings.job_seconds,
         )
-        compute = RegisteredCompute.on_listener(
+        compute = registered.RegisteredCompute.on_listener(
             self._listener,
             self._state_dir / "journal",
             registration.worker_id,
@@ -342,7 +344,7 @@ class GpuSmokeRunner:
         )
         compute.start(loop)
         return gear_site(
-            config, load_site(config.site), compute, self._cv.model_store, telemetry=self._cv.telemetry
+            config, session.load_site(config.site, bindings=False), compute, self._cv.model_store, telemetry=self._cv.telemetry
         )
 
     async def _registered_worker(
@@ -510,7 +512,7 @@ def _sha256sums(text: str) -> dict[str, str]:
 class _Workflow:
     """One run against one worker, on the gear site over its own ComputeController."""
 
-    def __init__(self, run: _Run, site: GearSite) -> None:
+    def __init__(self, run: _Run, site: ExecutionSite) -> None:
         self.run_ = run
         self.site = site
         self._opening: asyncio.Future | None = None  # the thread opening the containers
@@ -532,7 +534,7 @@ class _Workflow:
             succeeded = True
             return GpuSmokeResult(
                 worker_id=run.registration.worker_id,
-                sharing=self.site.sharing,
+                sharing=self.site.files.mode,
                 model_files={str(path): sha256 for path, sha256 in model_files.items()},
                 images=tuple(site.execution.images),
                 fractal=fractal,
@@ -571,7 +573,7 @@ class _Workflow:
         run.report(f"opening a container of each gear image (the worker pulls those it lacks): {images}")
         self._opening = asyncio.ensure_future(asyncio.to_thread(site.open, PLAN_ID, run.run_id))
         self.site = await asyncio.shield(self._opening)
-        if self.site.sharing == SHARE_BY_MOUNTS:
+        if self.site.files.mode == SHARE_BY_MOUNTS:
             run.report("the worker shares every gear folder with the gateway: the containers mount them as they are")
         else:
             url = site.execution.transfers_url
@@ -594,7 +596,7 @@ class _Workflow:
 
     async def _check_model_files(self, controller: Any, image_key: str, files: dict[Path, str]) -> None:
         """The container of ``image_key`` hashes every model file where it sees the models store (over
-        S3, once the worker downloaded them: ``GearSite.deliver``)."""
+        S3, once the worker downloaded them: ``ExecutionSite.deliver``)."""
         site = self.site
         project = site.project(self.run_.plan_project, image_key)
         await asyncio.to_thread(site.deliver, project, [str(path) for path in files])
@@ -625,7 +627,7 @@ class _Workflow:
         run, site = self.run_, self.site
         folder = site.context.stores.data / SMOKE_FOLDER / run.run_id
         await asyncio.to_thread(_write_images, folder / "images", SMOKE_IMAGES)
-        image_key = site.execution.key_for(Operation.PROBE.value)
+        image_key = self._image_for(Operation.PROBE.value)
         run.report(f"probing the {SMOKE_IMAGES} images of {folder} with khai-op in a {image_key} container")
         scope = OperationScope(PLAN_ID, SMOKE_REVISION, run.run_id, Stage.PLANNING)
         report = await asyncio.to_thread(DatasetOperations(site.client(site.providers), scope).probe, str(folder))
@@ -638,15 +640,21 @@ class _Workflow:
             )
         run.report(f"khai-op found the {seen} images ({report.get('format')}); its report reached the gateway")
 
+    def _image_for(self, operation: str) -> str:
+        """The image a packless ``operation`` Job runs in, chosen as a plan's Jobs are
+        (``Offers.image_for`` over the images' describe documents, fetched when missing)."""
+        offers = self.site.offers(PLAN_ID, self.run_.run_id)
+        return offers.image_for({"operation": operation, "payload": {"operation": operation}})
+
     async def _render(self, controller: Any) -> tuple[Path, _LocalCopy]:
         """The fractal rendered on the GPU by the image that trains, read by the gateway from the Job
         folders where the container wrote it (over S3, uploaded by the worker after the Job and
         downloaded by the gateway)."""
         run, site = self.run_, self.site
-        image_key = site.execution.key_for(Operation.TRAIN.value)
+        image_key = self._image_for("train")  # the image that trains (tao-pytorch's), by its describe
         folder = PurePosixPath(SMOKE_FOLDER) / run.run_id / "fractal.png"
         inside, outside = site.jobs_root / folder, site.jobs / folder
-        url = site.url_of(outside) if site.sharing == SHARE_BY_TRANSFERS else None
+        url = site.url_of(outside) if site.files.mode == SHARE_BY_TRANSFERS else None
         uploads = () if url is None else (ObjectTransfer(direction=TransferDirection.UPLOAD, url=url),)
         argv = ("python", "-c", FRACTAL_SCRIPT, str(inside))
         run.report(f"rendering a fractal on the GPU in the {image_key} container")

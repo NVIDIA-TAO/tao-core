@@ -30,7 +30,6 @@ from khai.core.cv.container import (
 from khai.core.cv.payloads import OPERATION_TYPE
 from khai.core.cv.schema import CONTRACT_VERSION as CV_CONTRACT
 from khai.core.cv.schema.packs import WORKER_MODULE, PackResult
-from khai.core.cv.vocab import ComponentId
 from khai.op.jobs.jobs import JobArtifacts
 
 pytestmark = pytest.mark.integration
@@ -122,15 +121,15 @@ class KhaiOpContractTests(unittest.TestCase):
         values = job_values({"planner": {"plan": {"reuse_identity": "image_id"}},
                              "methods": {"quantize": {"default": "qkd"}}})
         pool = {"schema_version": 1, "pool": self.datasets["mining_pool"], "exclude": []}
-        code, result, outputs = self.component_job(ComponentId.POOL_CHECKER, pool, values)
+        code, result, outputs = self.component_job("inspect.pool.remaining", pool, values)
         self.assertEqual(code, Exit.SUCCEEDED, result)
         report = json.loads((outputs / result["report"]).read_text())
         self.assertEqual(report["identity_policy"], "image_id")
-        code, result, _ = self.component_job(ComponentId.QUANTIZER, {}, values)
+        code, result, _ = self.component_job("student.quantize", {}, values)
         self.assertEqual((code, result["error"]["code"]), (Exit.NOT_IMPLEMENTED, "not_implemented"))
         # the Job's method, not the image default:
         self.assertIn("qkd", result["error"]["message"])
-        for component, request in ((ComponentId.POOL_CHECKER, pool), (ComponentId.QUANTIZER, {})):
+        for component, request in (("inspect.pool.remaining", pool), ("student.quantize", {})):
             with self.subTest(component=component):
                 # no decision values: no fallback
                 code, result, _ = self.component_job(component, request, {})

@@ -13,6 +13,7 @@ This module is the single source of worker defaults. The installer composes
 their ``worker.json`` here so they cannot drift apart.
 """
 
+import ipaddress
 import re
 from collections.abc import Mapping
 from pathlib import PurePosixPath
@@ -68,8 +69,6 @@ def _reachable_address(value: str) -> str:
     ``ipaddress`` is standard library, but keeping the rule here as an explicit check lets the
     error name the variable the operator set.
     """
-    import ipaddress
-
     try:
         address = ipaddress.ip_address(value)
     except ValueError:

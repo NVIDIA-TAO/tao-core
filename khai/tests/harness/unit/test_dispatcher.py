@@ -330,12 +330,16 @@ def test_saved_result_contract_validates_without_the_original_handler():
     async def never(args, trusted):
         pytest.fail("Recovery must not call a handler")
 
-    original = dispatcher(
-        never, output_schema={"type": "object", "required": ["answer"]}, max_output_bytes=512
-    )
-    saved = original.result_contract(context().allowed_tools, "echo")
-    assert saved["definition"]["version"] == "1"
-    assert original.result_contract(context().allowed_tools, "not_allowed") is None
+    saved = {
+        "definition": ToolDefinition(
+            name="echo",
+            version="1",
+            description="Echo",
+            input_schema={"type": "object"},
+            output_schema={"type": "object", "required": ["answer"]},
+        ).to_dict(),
+        "max_output_bytes": 512,
+    }
     changed = dispatcher(never, output_schema={"type": "object", "required": ["different"]})
     changed.require_saved_result(ToolResult.succeeded("c", {"answer": 1}), saved)
     with pytest.raises(ValidationError):
