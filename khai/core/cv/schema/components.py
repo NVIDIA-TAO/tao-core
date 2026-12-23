@@ -38,6 +38,7 @@ from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import HyperparameterSpace, SelectionPolicy
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import (
+    ArtifactSchema,
     Branch,
     ComponentKind,
     Disposition,
@@ -572,7 +573,8 @@ class Exported(Versioned):
 
 class CompileRequest(Versioned):
     """The ``compiler`` request: build an engine for ``deployment`` from each graph of the export (every
-    graph, or those ``graphs`` names), reusing ``timing_cache`` when given.
+    graph, or those ``graphs`` names), reusing ``timing_cache`` when given, with the TensorRT plugin
+    libraries ``plugins`` loaded (the custom layers the graphs' plugin nodes name).
     """
 
     model: Text
@@ -580,12 +582,14 @@ class CompileRequest(Versioned):
     deployment: Deployment
     graphs: list[Identifier] = []  # empty: every graph of export.json
     timing_cache: Optional[Ref] = None
+    plugins: list[Ref] = []  # TRT_PLUGIN_LIBRARY objects, loaded in this order before the build
 
     @model_validator(mode="after")
     def _unique_graphs(self) -> "CompileRequest":
-        """A graph is named once."""
+        """A graph is named once and the plugin libraries are a set of plugin libraries."""
         if len(self.graphs) != len(set(self.graphs)):
             raise ValueError("a graph is named once")
+        _plugin_libraries(self.plugins)
         return self
 
 
@@ -601,8 +605,9 @@ class CompiledEngine(Document):
 
 class Compiled(Versioned):
     """The ``compiler`` result: one engine per graph, the checkpoint the export came from (what measurements
-    and scores of the engines name), their precision, the hardware they were built on (and run on only) and
-    the timing cache after the build, for the next build to reuse.
+    and scores of the engines name), their precision, the hardware they were built on (and run on only),
+    the timing cache after the build, for the next build to reuse, and the plugin libraries the engines
+    were built with, which whoever loads them loads first, in this order.
     """
 
     engines: list[CompiledEngine] = Field(min_length=1)
@@ -610,15 +615,28 @@ class Compiled(Versioned):
     precision: Precision
     hardware: HardwareProfile
     timing_cache: Optional[Ref] = None
+    plugins: list[Ref] = []  # TRT_PLUGIN_LIBRARY objects, as the request gave them
     provenance: Object
 
     @model_validator(mode="after")
     def _one_engine_per_graph(self) -> "Compiled":
-        """Each graph has one engine."""
+        """Each graph has one engine and the plugin libraries are a set of plugin libraries."""
         graphs = [entry.graph for entry in self.engines]
         if len(graphs) != len(set(graphs)):
             raise ValueError("each graph has one engine")
+        _plugin_libraries(self.plugins)
         return self
+
+
+def _plugin_libraries(libraries: list[Ref]) -> None:
+    """``ValueError`` unless every library is a ``TRT_PLUGIN_LIBRARY`` object, each given once."""
+    for library in libraries:
+        if library.schema_ != ArtifactSchema.TRT_PLUGIN_LIBRARY.value:
+            wanted = ArtifactSchema.TRT_PLUGIN_LIBRARY.value
+            raise ValueError(f"a plugin library is a {wanted} object, not {library.schema_}")
+    digests = [library.sha256 for library in libraries]
+    if len(digests) != len(set(digests)):
+        raise ValueError("a plugin library is given once")
 
 
 def _samples_with_role(dataset: Optional[Ref], role: Optional[Role]) -> None:

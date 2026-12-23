@@ -101,12 +101,14 @@ Additional implemented modules:
   operation (tao-pytorch) and whatever runs the ONNX graphs later.
 - `cv/schema/deploy.py`: the deploy worker's contracts: `HardwareProfile` (GPU, compute capability,
   driver, CUDA, TensorRT, x86_64 / aarch64, discrete / Jetson), `engine.json` (`khai.engine.v1`: the export
-  an engine was built from by digest, the strongly typed build, typed I/O with each dynamic input's
-  optimization profile, layers by precision, timing cache) and the `Measurement` / `MeasureTarget` a
-  deployment check reports.
+  an engine was built from by digest, the strongly typed build and its auxiliary streams, the TensorRT
+  plugin libraries it needs with the plugins each registers, typed I/O with each dynamic input's
+  optimization profile, layers by precision and plugin layers by type, timing cache) and the
+  `Measurement` / `MeasureTarget` a deployment check reports.
 - `cv/schema/components.py` quantizer / exporter / fitter / compiler: typed `QuantizeRequest`/`Quantized`,
   `ExportRequest`/`Exported`, `Fitted` with its `FitRung` history and `CompileRequest`/`Compiled` (one
-  engine per exported graph); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
+  engine per exported graph; the plugin libraries, `trt-plugin-library` objects, that the build loads and
+  that whoever loads the engines loads first); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
   deployment checker's and student evaluator's requests on engines, bound to their kinds once the deploy
   stack's `measure.trt_latency` / `trt_accuracy` are built (the kinds take `GearRequest` until then, which
   the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
