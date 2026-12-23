@@ -62,7 +62,8 @@ khai gateway serve
 ```
 
 - The gateway starts Relay at startup, and once more for each new endpoint set with `/model`. It stops
-  them when it stops. The harness calls go through Relay with the trace headers on.
+  them when it stops, and waits up to 15 s for their last export. The harness calls go through Relay
+  with the trace headers on.
 - Relay's files are in `nemo-relay/` beside the chat database (`~/.khai/nemo-relay/` by default),
   readable by their owner only: `plugins.toml` (written by the gateway; it names the credential's
   variable, not its value), `relay.log`, and `logs/events.jsonl`, which
@@ -270,5 +271,11 @@ variable. With `enable_full_payloads = true` the spans carry the prompts and res
 - **`KHAI_NEMO_RELAY` covers the harness endpoint only**, and its Relay listens on `127.0.0.1`.
   Leave `KHAI_LLM_BASE_URL` at the real endpoint: pointed at another Relay, the calls pass through
   two.
+- **A session's root span is exported when Relay stops.** Relay opens one root span per
+  `x-nemo-relay-session-id`, named `gateway`, with the session id and the service name, and ends it
+  only when the process stops. The turn and model-call spans inside it are exported as they end. While
+  Relay runs, an OTLP backend shows the calls and their tokens, but the trace has no name, session or
+  service yet, and a sessions view stays empty. Stop the gateway (or your own Relay) with Ctrl-C or
+  `SIGTERM` so Relay sends the root spans; a Relay killed outright loses them.
 - KHAI does not check that the base URL is a Relay gateway, and adds no Relay hooks (Relay has
   hooks for Claude Code, Codex and Pi only); turns and tool calls are not Relay scopes.

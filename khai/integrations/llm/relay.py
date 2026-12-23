@@ -31,7 +31,9 @@ _LOGGER = logging.getLogger(__name__)
 
 AUTHORIZATION_ENV = "AURA_OTLP_AUTHORIZATION"
 START_TIMEOUT_SECONDS = 15.0
-STOP_TIMEOUT_SECONDS = 5.0
+# Relay sends a session's root span (its name, session id and service) only when it stops, so give
+# its last OTLP export time to finish before the process is killed.
+STOP_TIMEOUT_SECONDS = 15.0
 CHECK_TIMEOUT_SECONDS = 5.0
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
@@ -166,12 +168,11 @@ class NemoRelay:
             return base_url
 
     def close(self) -> None:
-        """Stop every gateway this object started."""
+        """Stop every gateway this object started: all at once, so they share one wait."""
         with self._lock:
             self._closed = True
             gateways, self._gateways = list(self._gateways.values()), {}
-        for process, _ in gateways:
-            _stop(process)
+        _stop(*(process for process, _ in gateways))
 
     def _plugin_file(self, environment: Mapping[str, str], otlp: str | None, service_name: str) -> Path:
         """Write the plugin configuration once, owner-only, and say whether spans can be exported."""
@@ -247,12 +248,16 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-def _stop(process: subprocess.Popen) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=STOP_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+def _stop(*processes: subprocess.Popen) -> None:
+    """Ask each process to stop (Relay then flushes its exports), and kill any still running after
+    ``STOP_TIMEOUT_SECONDS``."""
+    running = [process for process in processes if process.poll() is None]
+    for process in running:
+        process.terminate()
+    deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
+    for process in running:
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()

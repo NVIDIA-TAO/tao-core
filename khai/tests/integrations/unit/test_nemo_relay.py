@@ -7,12 +7,15 @@ import http.server
 import json
 import logging
 import socket
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from khai.integrations.llm import relay
 from khai.integrations.llm.relay import (
     AUTHORIZATION_ENV,
     NemoRelay,
@@ -215,3 +218,25 @@ def test_credential_check_tells_a_refused_key_from_other_answers():
         probe.bind(("127.0.0.1", 0))
         closed = probe.getsockname()[1]
     assert check_credential(f"http://127.0.0.1:{closed}/v1/traces", "Basic good", timeout=2) == "unreachable"
+
+
+def test_gateways_stop_together_and_a_stuck_one_is_killed(monkeypatch):
+    """Every Relay gets SIGTERM at once (each flushes its exports), and one wait bounds them all."""
+    monkeypatch.setattr(relay, "STOP_TIMEOUT_SECONDS", 1.0)
+    stuck = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print(flush=True); time.sleep(60)"
+    )
+    processes = [
+        subprocess.Popen([sys.executable, "-c", stuck], stdout=subprocess.PIPE) for _ in range(3)
+    ]
+    for process in processes:
+        process.stdout.readline()  # the handler is set
+    gentle = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    started = time.monotonic()
+    relay._stop(*processes, gentle)
+    assert time.monotonic() - started < 3  # one shared wait, not one per process
+    assert gentle.returncode == -15  # stopped by SIGTERM
+    assert all(process.returncode == -9 for process in processes)  # killed after the wait
+    for process in processes:
+        process.stdout.close()
