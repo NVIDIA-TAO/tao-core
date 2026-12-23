@@ -121,7 +121,8 @@ replaced by placeholders. Run it in the pytorch image on the default bridge netw
 - Not run here: generation against live endpoints (no SDG service on this host). The real
   result in `examples/result.json` comes from KHAI's own end-to-end run: a Job on namespace
   `round-2` with three causes, which accepted 350 of 500 candidates (pass rate 0.70, verifier
-  pass rate 0.71) and gave 1,050 rows.
+  pass rate 0.71) and gave 1,050 rows. In those runs a 500-candidate Job took 4 to 11 minutes,
+  depending on the generator service, so use `--detach` and `wait`.
 
 The deep reference for the generator itself is the `pas-sdg` skill in tao-pytorch
 (`khai_pytorch/skills/pas-sdg/SKILL.md`, also in the image under
