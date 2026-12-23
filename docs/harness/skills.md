@@ -33,6 +33,13 @@ files and `__pycache__` are skipped.
   binding's `implementation_version`, so changing any skill changes the fingerprint of every agent
   that can load skills.
 
+**Workflow skills.** A workflow's procedures are one skill, `khai/skills/<workflow>/`: its
+`SKILL.md` is the meta skill (what the workflow does and which op to load before each step), and each
+op it runs has a folder `<op>/SKILL.md`. Only top-level folders are skills, so an op's `SKILL.md` is
+one of the workflow skill's files: the agent reads it with `skill_load(name="<workflow>",
+file="<op>/SKILL.md")`, front matter included, and the loader does not check that front matter.
+`khai/skills/README.md` tells contributors how to add one.
+
 The factory registers the `skill_load` binding and gives each agent its skills. The plan supervisor
 (`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
 every wake-up and names five skills (`SKILLS`):

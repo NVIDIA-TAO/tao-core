@@ -129,6 +129,20 @@ def test_skill_load_returns_the_instructions_and_file_names_or_one_file(tmp_path
     assert one.to_dict()["output"] == {"skill": "mining", "file": "reference/methods.md", "content": "knn"}
 
 
+def test_a_workflow_skill_serves_each_op_skill_as_one_of_its_files(tmp_path):
+    op = "---\nname: mine\ndescription: Before a mine step.\n---\n\nMine the pool.\n"
+    write_skill(tmp_path, "deft", body="Before a mine step, load mine/SKILL.md.",
+                files={"mine/SKILL.md": op, "train/SKILL.md": "Train.", "train/round.json": "{}"})
+    skills = load_skills(tmp_path)
+
+    whole = load(skills, name="deft")
+    mine = load(skills, name="deft", file="mine/SKILL.md")
+
+    assert list(skills.skills) == ["deft"]  # an op folder is not a skill of its own
+    assert whole.to_dict()["output"]["files"] == ["mine/SKILL.md", "train/SKILL.md", "train/round.json"]
+    assert mine.to_dict()["output"] == {"skill": "deft", "file": "mine/SKILL.md", "content": op}
+
+
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
