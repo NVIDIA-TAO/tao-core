@@ -3,18 +3,23 @@
 These are portable [Agent Skills](https://agentskills.io/specification) for KHAI's DEFT
 data-gear loop. They teach an agent in any harness (Claude Code, Codex, an agent SDK or your
 own loop) what DEFT is, what each op does, which gear container runs it, and when to stop.
-`deft/scripts/deft.py` runs each step without the KHAI gateway.
+`scripts/deft.py` runs each step without the KHAI gateway.
 
-They complement `khai/skills/deft-loop`, which is the KHAI plan supervisor's own skill for
-writing workflow segments. The gateway does not load the skills in this folder.
+They live in `khai/skills/`, next to the skills of KHAI's own agents. `deft-loop` there is the
+KHAI plan supervisor's skill for writing workflow segments; it is not part of this set. The
+gateway loads every folder in `khai/skills/` at start-up, so these files follow its rules too
+(UTF-8 text, at most 32 KiB a file), but no KHAI agent names these skills.
 
 ## Layout
 
 ```
-skills/
+khai/skills/
   deft/                     master skill: what DEFT is, the loop, the ops and their containers, stop rules, how to run it
     SKILL.md
-    scripts/deft.py         runs each step: stdlib Python on the host, KHAI's own code inside the pytorch image
+    README.md               this file
+    scripts/deft.py         the commands an agent runs: stdlib Python on the host
+    scripts/jobs.py         deft.py's work folder and containers (docker run, wait, collect)
+    scripts/in_image.py     KHAI's own code, which deft.py runs inside the pytorch image
     scripts/images.json     the pinned gear images (a copy of khai/apps/config/khai-cv.json data_gear.execution)
     references/             job-contract.md (khai-op run), data-contract.md (references, bundles, rows, roles)
     examples/               deft.json, binding.json, run-log.md (a real two-round run)
@@ -46,16 +51,25 @@ An op skill's file is `deft-<op>/SKILL.md`, for example `deft-mine/SKILL.md` and
 
 ## Install
 
-Keep the folders together: the op skills run `../deft/scripts/deft.py` and link to
-`../deft/references/`.
+Keep the nine folders together: the op skills run `../deft/scripts/deft.py` and link to
+`../deft/references/`. Name them one by one, because a `deft*` pattern also matches KHAI's
+`deft-loop`.
 
 - **Claude Code:** copy or link each folder into `.claude/skills/` (one project) or
-  `~/.claude/skills/` (every project): `ln -s "$PWD"/skills/deft* ~/.claude/skills/`.
-- **Codex:** link them into `.agents/skills/` (one repository) or `~/.agents/skills/`. Older
-  Codex releases read `~/.codex/skills/`.
+  `~/.claude/skills/` (every project). From the repository root:
+
+  ```
+  mkdir -p ~/.claude/skills
+  for name in deft deft-data deft-evaluate deft-analyze deft-route deft-mine deft-generate deft-train deft-keep-best; do
+    ln -s "$PWD/khai/skills/$name" ~/.claude/skills/
+  done
+  ```
+
+- **Codex:** link them the same way into `.agents/skills/` (one repository) or
+  `~/.agents/skills/`. Older Codex releases read `~/.codex/skills/`.
 - **Other harnesses:** at start-up, read each `SKILL.md`'s front matter (`name`,
   `description`) into the agent's list of skills. When one applies, give the agent the body.
-  The agent needs a shell tool with `docker` and `python3`, and read access to this folder.
+  The agent needs a shell tool with `docker` and `python3`, and read access to these folders.
   Without skill support, put `deft/SKILL.md` in the system prompt and let the agent read the
   op skills as files.
 
@@ -63,7 +77,7 @@ Keep the folders together: the op skills run `../deft/scripts/deft.py` and link 
 
 - Docker with the NVIDIA Container Toolkit, and a GPU for evaluate, mine and train.
 - Python 3.10+ on the host.
-- The images pulled: `docker pull` each digest in `deft/scripts/images.json`.
+- The images pulled: `docker pull` each digest in `scripts/images.json`.
 - A data root holding the datasets and the PAS vocab folder.
 - A models root holding the model's Hugging Face snapshot (siglip2:
   `hf/google/siglip2-so400m-patch16-256/<revision>`), and PeopleNet for SDG.
@@ -73,23 +87,26 @@ Keep the folders together: the op skills run `../deft/scripts/deft.py` and link 
 
 ## Keeping it current
 
-- `deft/scripts/images.json` must equal `data_gear.execution` in
+- `scripts/images.json` must equal `data_gear.execution` in
   `khai/apps/config/khai-cv.json`. When the gear images are bumped, copy the new pins.
 - `khai/tests/checks/test_deft_skills.py` fails on drift. It checks:
+  - that KHAI's skill loader accepts every skill (front matter, UTF-8, at most 32 KiB a file);
   - the pins;
   - that every op skill names its op's container;
-  - every skill's front matter;
   - that every file a skill names exists;
-  - that deft.py's in-image code still builds valid Jobs, and makes KHAI's keep-best and KPI
-    decisions, with the current `khai` contracts;
+  - that deft.py runs as a script (it imports jobs.py from its own folder);
+  - that in_image.py still builds valid Jobs, and makes KHAI's keep-best and KPI decisions,
+    with the current `khai` contracts;
   - that each Job gets GPUs only when its op uses them, and a network only when its method
     names an endpoint.
+- A file over 32 KiB stops the gateway from starting. That is why deft.py is three files:
+  split a script before it grows past the limit.
 - The method params and defaults in the op skills come from `khai/core/cv/defaults.py` and the
   images' `khai-op describe`. Update the tables when those change.
 
 ## Examples
 
-The examples come from a real run (`deft/examples/run-log.md`) and were changed in two ways:
+The examples come from a real run (`examples/run-log.md`) and were changed in two ways:
 
 - **Shortened:** lists longer than four items keep their first three, followed by a
   `"... N more, M in all"` marker. Maps longer than 30 entries keep their first three, followed
@@ -109,3 +126,8 @@ PAS set: setup, baseline, two rounds, and a benchmark score.
 
 Every op ran as a real Job, except generate against live services. That Job was checked up to
 its endpoint preflight (deft-generate, "Validated here").
+
+That run used deft.py as one file. When the skills moved into `khai/skills/`, it was split into
+`deft.py`, `jobs.py` and `in_image.py`. In the same work folder, the split scripts reran
+keep-best, route, check-disjoint and the round-2 evaluate. Each gave the same result document as
+the first run; the evaluate Job had the same job.json apart from its key, and the same metrics.

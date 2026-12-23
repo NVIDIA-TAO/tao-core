@@ -1,25 +1,31 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The portable DEFT skills at the repository root (``skills/``): Agent Skills that run the DEFT loop
-outside the gateway with ``skills/deft/scripts/deft.py``. Checks that each skill folder is a valid
-skill, that the pinned images match KHAI's ``khai-cv.json``, that every file a skill names exists, and
-that deft.py's in-image code still builds Jobs and host decisions with the current KHAI contracts."""
+"""The portable DEFT skills in ``khai/skills/``: ``deft`` and its op skills, Agent Skills that run the
+DEFT loop outside the gateway with ``deft/scripts/deft.py``. No KHAI agent names them. Checks that
+KHAI's skill loader accepts them, that the pinned images match KHAI's ``khai-cv.json``, that every
+file a skill names exists, that deft.py runs as a script, and that its in-image code
+(``in_image.py``) still builds Jobs and host decisions with the current KHAI contracts."""
 import hashlib
 import importlib.util
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
-ROOT = Path(__file__).resolve().parents[3]
-SKILLS = ROOT / "skills"
-SCRIPT = SKILLS / "deft" / "scripts" / "deft.py"
-PINS = SKILLS / "deft" / "scripts" / "images.json"
-CV_CONFIG = ROOT / "khai" / "apps" / "config" / "khai-cv.json"
-NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+from khai.harness.skills import load_skills
+
+KHAI = Path(__file__).resolve().parents[2]
+SKILLS = KHAI / "skills"
+SCRIPTS = SKILLS / "deft" / "scripts"
+PINS = SCRIPTS / "images.json"
+CV_CONFIG = KHAI / "apps" / "config" / "khai-cv.json"
+# The DEFT skill set. The folder's other skills, deft-loop among them, are KHAI's agents' own.
+DEFT = ("deft", "deft-data", "deft-evaluate", "deft-analyze", "deft-route", "deft-mine", "deft-generate",
+        "deft-train", "deft-keep-best")
 # The ops each op skill documents; its "**Container:**" line must name their image.
 SKILL_OPERATIONS = {
     "deft-data": ("probe", "snapshot", "check_disjoint"),
@@ -32,39 +38,27 @@ SKILL_OPERATIONS = {
 NAMED_FILE = re.compile(r"`((?:\.\./|examples/|references/|scripts/)[\w./-]+\.(?:md|json|py))`")
 
 
-def _skills():
-    return sorted(path.parent for path in SKILLS.glob("*/SKILL.md"))
-
-
-def _front_matter(path):
-    text = path.read_text(encoding="utf-8")
-    assert text.startswith("---\n"), f"{path} must open with YAML front matter"
-    head, body = text[4:].split("\n---\n", 1)
-    return yaml.safe_load(head), body
-
-
-def _deft():
-    spec = importlib.util.spec_from_file_location("deft_skill_script", SCRIPT)
+def _script(name):
+    """``jobs.py`` or ``in_image.py`` of the deft skill as a module: neither imports from its folder."""
+    spec = importlib.util.spec_from_file_location(f"deft_skill_{name}", SCRIPTS / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def test_every_skill_folder_is_an_agent_skill():
-    skills = _skills()
-    assert {path.name for path in skills} >= {"deft", "deft-route", "deft-keep-best", *SKILL_OPERATIONS}
-    for folder in skills:
-        meta, body = _front_matter(folder / "SKILL.md")
-        assert meta["name"] == folder.name and len(meta["name"]) <= 64 and NAME.fullmatch(meta["name"])
-        assert 1 <= len(meta["description"].strip()) <= 1024, folder.name
-        assert body.strip(), folder.name
+def test_khai_s_skill_loader_accepts_every_deft_skill():
+    """The gateway loads every folder in khai/skills/ at start-up and does not start if one is invalid:
+    front matter whose name is not the folder's (lowercase letters, digits and hyphens, at most 64) or
+    whose description is not 1 to 1,024 characters, empty instructions, or a file that is not UTF-8
+    text of at most 32 KiB. These are the Agent Skills rules, plus the size limit."""
+    assert set(DEFT) <= set(load_skills(SKILLS).skills)
 
 
 def test_the_pinned_images_are_the_gateway_s():
     pins = json.loads(PINS.read_text())
     config = json.loads(CV_CONFIG.read_text())["data_gear"]["execution"]
     for key in ("images", "operation_images", "default_image"):
-        assert pins[key] == config[key], f"skills/deft/scripts/images.json {key} differs from khai-cv.json"
+        assert pins[key] == config[key], f"deft/scripts/images.json {key} differs from khai-cv.json"
 
 
 def test_each_op_skill_names_the_container_its_ops_run_in():
@@ -78,10 +72,10 @@ def test_each_op_skill_names_the_container_its_ops_run_in():
 
 
 def test_every_file_a_skill_names_exists_and_every_example_parses():
-    for folder in _skills():
+    for folder in (SKILLS / name for name in DEFT):
         for path in folder.rglob("*.md"):
             for name in NAMED_FILE.findall(path.read_text()):
-                assert (path.parent / name).is_file(), f"{path.relative_to(ROOT)} names {name}"
+                assert (path.parent / name).is_file(), f"{path.relative_to(SKILLS)} names {name}"
         for example in folder.glob("examples/*.json"):
             json.loads(example.read_text())
 
@@ -95,7 +89,7 @@ def _put(cas, data, schema):
 @pytest.fixture(name="work")
 def _work(tmp_path):
     """A work folder as ``deft.py init`` leaves it, with a one-row proxy snapshot in ``cas/``."""
-    deft = _deft()
+    in_image = _script("in_image")
     cas = tmp_path / "cas"
     cas.mkdir()
     settings = {
@@ -108,7 +102,7 @@ def _work(tmp_path):
         "kpi": {"objectives": [{"metric": "retrieval_map", "target": 0.7}]},
     }
     (tmp_path / "deft.json").write_text(json.dumps(settings))
-    deft.in_bind(tmp_path, SimpleNamespace())
+    in_image.in_bind(tmp_path, SimpleNamespace())
     rows = _put(cas, b'{"sample_id": "q1", "file_name": "a.jpg", "identity": "p1"}\n', "dataset-file")
     image = _put(cas, b"not really a jpeg", "dataset-file")
     bundle = {"schema_version": 1, "role": "proxy", "format": "retrieval.identities",
@@ -120,14 +114,14 @@ def _work(tmp_path):
         "predictions": _put(cas, b"[]", "model-predictions"),
         "embeddings": _put(cas, b"vectors", "model-embeddings"),
     }
-    return SimpleNamespace(deft=deft, path=tmp_path, refs=refs)
+    return SimpleNamespace(in_image=in_image, jobs=_script("jobs"), path=tmp_path, refs=refs)
 
 
 def _prepare(work, step, spec):
     folder = work.path / "jobs" / step
     folder.mkdir(parents=True)
     (folder / "spec.json").write_text(json.dumps(spec))
-    answer = work.deft.in_prepare(work.path, SimpleNamespace(step=step))
+    answer = work.in_image.in_prepare(work.path, SimpleNamespace(step=step))
     job = json.loads((folder / "job.json").read_text()) if (folder / "job.json").is_file() else None
     return answer, job
 
@@ -206,7 +200,7 @@ def test_a_generate_job_is_packless_and_names_its_endpoints_and_key_variables(wo
     assert answer == {"inputs": 0}
     assert (payload["model"], payload["pack"], payload["checkpoint"]) == ("", "", "")
     assert method["params"]["detector"] == "/khai/models/peoplenet.onnx" and method["params"]["count"] == 100
-    names, urls = work.deft.endpoints(method)
+    names, urls = work.jobs.endpoints(method)
     assert names == ["KHAI_SDG_API_KEY"] and len(urls) == 2
 
 
@@ -228,7 +222,7 @@ def _evaluation(work, name, value, dataset=None):
 
 def _keep_best(work):
     step = SimpleNamespace(step="best", previous="previous", candidate="candidate")
-    return work.deft.in_keep_best(work.path, step)
+    return work.in_image.in_keep_best(work.path, step)
 
 
 @pytest.mark.parametrize(("candidate", "accepted", "met"), [(0.6, True, False), (0.5, False, False),
@@ -246,7 +240,7 @@ def test_the_kpi_holds_in_task_guards_and_leaves_system_guards_to_the_model_gear
     settings["kpi"]["guards"] = [{"metric": "recall_at_1", "min": least},  # task: the objectives'
                                  {"task": "system", "metric": "latency_ms", "max": 5.0}]
     (work.path / "deft.json").write_text(json.dumps(settings))
-    work.deft.in_bind(work.path, SimpleNamespace())
+    work.in_image.in_bind(work.path, SimpleNamespace())
     _evaluation(work, "previous", 0.5)
     _evaluation(work, "candidate", 0.8)
     assert _keep_best(work)["kpi_met"] is met
@@ -271,21 +265,24 @@ def test_a_job_gets_gpus_if_its_op_uses_them_and_a_network_if_its_method_names_a
         work, monkeypatch, operation, methods, gpus, network):
     calls = []
     started = SimpleNamespace(returncode=0)
-    monkeypatch.setattr(work.deft, "docker", lambda *argv, **_: calls.append(argv) or started)
+    monkeypatch.setattr(work.jobs, "docker", lambda *argv, **_: calls.append(argv) or started)
     settings = {**json.loads((work.path / "deft.json").read_text()), "gpus": "0,1",
                 "images": {"pytorch": "p@sha256:1", "data_services": "d@sha256:2"},
                 "operation_images": {"analyze": "data_services"}}
     (work.path / "jobs" / "step").mkdir(parents=True)
     job = {"operation": operation, "payload": {"options": {"methods": methods}}}
     (work.path / "jobs" / "step" / "job.json").write_text(json.dumps(job))
-    work.deft.start(work.path, settings, "step", True)
+    work.jobs.start(work.path, settings, "step", True)
     argv = calls[0]
     assert ("--gpus" in argv) is gpus and ("CUDA_VISIBLE_DEVICES=0,1" in argv) is gpus
     assert ("host.docker.internal:host-gateway" in argv) is network and ("none" in argv) is not network
 
 
-def test_the_command_line_offers_every_step_of_the_loop():
-    commands = _deft().parser()._subparsers._group_actions[0].choices
+def test_deft_py_runs_from_any_folder_and_offers_every_step_of_the_loop(tmp_path):
+    """deft.py imports jobs.py from its own folder, as Python runs a script, wherever it is run from."""
+    process = subprocess.run([sys.executable, str(SCRIPTS / "deft.py"), "-h"], cwd=tmp_path,
+                             capture_output=True, text=True, check=True)
+    commands = set(re.search(r"\{([a-z,-]+)\}", process.stdout).group(1).split(","))
     steps = {"init", "checkpoint", "data", "check-disjoint", "evaluate", "analyze", "route", "mine",
              "generate", "train", "keep-best"}
-    assert set(commands) >= steps | {"run", "wait", "cancel", "show", "usage"}
+    assert commands >= steps | {"run", "wait", "cancel", "show", "usage"}

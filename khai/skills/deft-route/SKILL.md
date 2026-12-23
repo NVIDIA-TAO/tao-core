@@ -74,8 +74,8 @@ has no `--detach`: it takes a few seconds.
 Without deft.py, a harness must call KHAI's router itself (the `khai` package with the `apps`
 extra, or inside the pytorch image):
 `khai.harness.cv.runner.gears.data_gear.decisions.routing.FailureRouter(registry).invoke_with_context(request, context)`,
-with the request `{report, rules, paths, advice, ask: false}`. `deft.py` `in_route` shows how
-to build the request.
+with the request `{report, rules, paths, advice, ask: false}`. `in_route` in
+`../deft/scripts/in_image.py` shows how to build the request.
 
 ## Real run (small PAS set, `astra_attribute` with `verify: false`)
 

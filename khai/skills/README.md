@@ -21,3 +21,8 @@ The procedure.
 
 The gateway reads this folder at start-up and refuses to start if a skill is invalid. Files must be
 UTF-8 text of at most 32 KiB. See `../../docs/harness/skills.md`.
+
+`deft` and its op skills (`deft-data`, `deft-evaluate`, `deft-analyze`, `deft-route`, `deft-mine`,
+`deft-generate`, `deft-train`, `deft-keep-best`) are a portable set for other agent harnesses, such
+as Claude Code or Codex: they run the DEFT loop outside the gateway. No KHAI agent names them;
+`deft-loop` is the plan supervisor's own skill. See `deft/README.md`.

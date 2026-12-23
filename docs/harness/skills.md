@@ -51,6 +51,15 @@ standard library, bash tools, no network, the datasets read-only, a working fold
 its limits and how to work in it. A long script result is summarized like any other long result
 (below), so the skill tells the agent to keep long output in a file and print only what it needs.
 
+The bundle also holds a portable DEFT skill set: `deft` and its op skills `deft-data`,
+`deft-evaluate`, `deft-analyze`, `deft-route`, `deft-mine`, `deft-generate`, `deft-train` and
+`deft-keep-best`. Other agent harnesses (Claude Code, Codex) use them to run the DEFT loop outside
+the gateway, with `deft/scripts/deft.py` (`khai/skills/deft/README.md`). No agent definition names
+them, so they are in no agent's index. Like any skill in the bundle, `skill_load` still serves them
+by name, its refusal of an unknown name lists them, and their files count in `Skills.digest`.
+`khai/tests/checks/test_deft_skills.py` checks that the loader accepts them and that they still match
+KHAI's contracts.
+
 ## Long tool results and skills in a run's context
 
 `context/tool_results.py`. Every request carries the run's tool exchange so far, with two rules

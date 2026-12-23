@@ -23,7 +23,7 @@ folder are its settings, and each op skill's `examples/` holds its Jobs and resu
 ## Commands
 
 ```
-export DEFT=skills/deft/scripts/deft.py DEFT_WORK=/srv/deft/work
+export DEFT=khai/skills/deft/scripts/deft.py DEFT_WORK=/srv/deft/work
 python3 $DEFT init --data /srv/khai/data --models /srv/khai/models \
   --config '{"model": {"snapshot": "/khai/models/hf/google/siglip2-so400m-patch16-256/<revision>"},
              "gap_options": {"vocab_dir": "/khai/data/pas-v3.1-light/vocab"}}' \

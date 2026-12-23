@@ -87,8 +87,10 @@ Check after every keep-best and every route step, in this order.
 Requirements: Python 3.10+, Docker with the NVIDIA Container Toolkit, the two images pulled, a
 data root (mounted read-only at `/khai/data`), a models root (mounted read-only at
 `/khai/models`) holding the model's Hugging Face snapshot, and a start checkpoint file. deft.py
-uses only the Python standard library on the host. It runs KHAI's own code inside the pytorch
-image (with `--network none`), so a job.json built by deft.py is the same job.json KHAI builds.
+uses only the Python standard library on the host, with `scripts/jobs.py` for the work folder
+and the containers. It runs KHAI's own code (`scripts/in_image.py`) inside the pytorch image
+(with `--network none`), so a job.json built by deft.py is the same job.json KHAI builds. Keep
+the three scripts together.
 
 ```
 export DEFT=<skills folder>/deft/scripts/deft.py DEFT_WORK=$PWD/work   # every command reads $DEFT_WORK
@@ -177,6 +179,10 @@ results/<step>.json  each step's result document
   roles, selections and generated datasets.
 - `examples/`: `deft.json` and `binding.json` from a real siglip2-pas run, and `run-log.md`
   (the commands and results of two real rounds on a small PAS set).
+- `scripts/`: `deft.py` (the commands), `jobs.py` (the work folder; `docker run`, wait and
+  collect), `in_image.py` (KHAI's code that builds each Job and makes the route, accumulate and
+  keep-best decisions), `images.json` (the pinned images).
+- `README.md`: the set's layout, how to install it in a harness, and how it is kept current.
 - KHAI sources (tao-core `khai/`): `harness/cv/segments.py` (how a round compiles),
   `harness/cv/runner/operations.py` (Job building), `harness/cv/runner/gears/data_gear/`
   (routing and accumulation), `core/cv/defaults.py` (method defaults),
