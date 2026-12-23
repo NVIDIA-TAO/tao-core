@@ -27,7 +27,7 @@ from khai.harness.tools.registry import ToolContext
 from khai.apps.bootstrap import factory
 from khai.apps.bootstrap.factory import _Agents, _AgentSettings, _build_agents, _log_paths, _plan_runtime
 from khai.apps.config.cv import BUILTIN_CV_CONFIG, PlanRuntimeSettings
-from khai.apps.config.llm import DeftModelSettings, LLMSettings
+from khai.apps.config.llm import DeftModelSettings, LLMSettings, NemoRelaySettings
 from khai.integrations.sandbox import LocalSandbox
 
 
@@ -312,3 +312,76 @@ class PlanWiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_trace_headers_reach_both_the_harness_and_the_deft_provider(tmp_path, monkeypatch, traced):
+    """KHAI_LLM_TRACE_HEADERS reaches the chat provider and the DEFT provider built from it (plan
+    supervisor), so one tracing gateway sees each agent model call's correlation."""
+    built = []
+    from khai.integrations.llm import openai
+
+    real = openai.OpenAICompatibleProvider
+
+    def capture(config, *args, **kwargs):
+        built.append(config)
+        return real(config, *args, **kwargs)
+
+    monkeypatch.setattr(openai, "OpenAICompatibleProvider", capture)
+    monkeypatch.setenv("KHAI_LLM_API_KEY", "chat-key")
+    llm = LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        deft=DeftModelSettings(model="vision", base_url="https://deft.example/v1"), trace_headers=traced,
+    )
+    settings = _AgentSettings(
+        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+    )
+    _build_agents(settings, RetrievalPorts())
+    assert [(config.use_responses, config.trace_headers) for config in built] == [(False, traced), (True, traced)]
+
+
+class _Relay:
+    def __init__(self, url):
+        self.url, self.calls = url, []
+
+    def route(self, upstream, **options):
+        self.calls.append((upstream, options))
+        return self.url
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_nemo_relay_routes_the_harness_and_leaves_deft_direct(tmp_path, monkeypatch, running):
+    """KHAI_NEMO_RELAY sends the harness provider to the Relay gateway started for KHAI_LLM_BASE_URL,
+    with the correlation headers; the DEFT provider keeps its own endpoint and no headers. When Relay
+    does not run, the harness calls its endpoint directly."""
+    built = []
+    from khai.integrations.llm import openai
+
+    real = openai.OpenAICompatibleProvider
+
+    def capture(config, *args, **kwargs):
+        built.append(config)
+        return real(config, *args, **kwargs)
+
+    monkeypatch.setattr(openai, "OpenAICompatibleProvider", capture)
+    monkeypatch.setenv("KHAI_LLM_API_KEY", "chat-key")
+    llm = LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        deft=DeftModelSettings(model="vision", base_url="https://deft.example/v1"),
+        nemo_relay=NemoRelaySettings(otlp_endpoint="https://traces.example/v1/traces"),
+    )
+    relay = _Relay("http://127.0.0.1:41234/v1" if running else None)
+    settings = _AgentSettings(
+        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+        relay=relay,
+    )
+    _build_agents(settings, RetrievalPorts())
+    assert relay.calls == [("https://chat.example/v1", {
+        "binary": "nemo-relay", "otlp_endpoint": "https://traces.example/v1/traces", "service_name": "khai",
+    })]
+    chat, plan = built
+    if running:
+        assert (chat.base_url, chat.allow_http, chat.trace_headers) == ("http://127.0.0.1:41234/v1", True, True)
+    else:
+        assert (chat.base_url, chat.allow_http, chat.trace_headers) == ("https://chat.example/v1", False, False)
+    assert (plan.base_url, plan.trace_headers) == ("https://deft.example/v1", False)

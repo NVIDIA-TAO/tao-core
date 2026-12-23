@@ -60,6 +60,15 @@ class TelemetryRecorder:
         finally:
             self._attributes.reset(token)
 
+    def context(self) -> tuple[dict[str, str], dict[str, Any]]:
+        """Copies of the correlation IDs and contextual labels bound for the current task.
+
+        The labels are the safe categorical attributes ``bind_attributes`` set (``purpose``,
+        ``agent_name``, ``agent_version``, ``task_name`` from ``observe``). Neither copy contains
+        content, and changing a copy changes nothing bound.
+        """
+        return dict(self._correlation.get()), dict(self._attributes.get())
+
     @contextmanager
     def collect_model_usage(self) -> Iterator["ModelUsageTotals"]:
         """Collect provider ``llm.call`` facts for the current turn and its awaited work.
