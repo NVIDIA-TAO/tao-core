@@ -1,0 +1,59 @@
+{
+ "work_id": "82617f16",
+ "plan_id": "deft-82617f16",
+ "images": {
+  "data_services": "ghcr.io/nvidia-tao/khai-data-services@sha256:f2ab2e1d70e833bb9493705f9a74383b654496917a9886a8f5b586d42a60ac94",
+  "deploy": "ghcr.io/nvidia-tao/khai-deploy@sha256:a5afc822b8662b64a299d3a12ae50bdf5fd6573c49727d273c9afa74dceb07a8",
+  "pytorch": "ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553"
+ },
+ "operation_images": {
+  "analyze": "data_services",
+  "check_disjoint": "data_services",
+  "check_embeddings": "data_services",
+  "compile": "deploy",
+  "distill": "pytorch",
+  "evaluate": "pytorch",
+  "export": "pytorch",
+  "generate": "pytorch",
+  "measure": "deploy",
+  "mine": "pytorch",
+  "predict": "pytorch",
+  "probe": "data_services",
+  "profile": "data_services",
+  "pseudo_label": "pytorch",
+  "quantize": "pytorch",
+  "snapshot": "data_services",
+  "train": "pytorch"
+ },
+ "default_image": "pytorch",
+ "data": "/srv/khai/data",
+ "models": "/srv/khai/models",
+ "user": "1000:1000",
+ "gpus": "0",
+ "shm_size": "8g",
+ "model": "siglip2-pas",
+ "config": {
+  "model": {
+   "snapshot": "/khai/models/hf/google/siglip2-so400m-patch16-256/e8708ab72d125807e45b36fb7d4e0aacbb59f379"
+  },
+  "gap_options": {
+   "vocab_dir": "/khai/data/pas-v3.1-light/vocab"
+  }
+ },
+ "methods": {
+  "gap_analysis": {
+   "name": "astra_attribute",
+   "params": {
+    "verify": false
+   }
+  }
+ },
+ "kpi": {
+  "objectives": [
+   {
+    "metric": "retrieval_map",
+    "target": 0.95
+   }
+  ]
+ }
+}

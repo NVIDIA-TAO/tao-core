@@ -1,0 +1,28 @@
+{
+ "operation": "snapshot",
+ "payload_type": "khai.cv.op.v1",
+ "payload": {
+  "checkpoint": "",
+  "config": {},
+  "contract_version": 1,
+  "model": "",
+  "op_key": "92d3eee72b0b53d1f876966612cc6972c3bed17260763fc19bfeede61c1181a1",
+  "operation": "snapshot",
+  "options": {
+   "format": "retrieval.identities",
+   "listing": "f9d9a461c9c3a763399612a1e274670dc2de4b57aa11865c522049c3e81ff6b8",
+   "location": "/khai/data/pas-v3.1-light/px",
+   "role": "proxy"
+  },
+  "output": ".",
+  "pack": ""
+ },
+ "plan_id": "deft-82617f16",
+ "project_id": "r1",
+ "run_id": "manual",
+ "step_id": "data-proxy",
+ "stage": "planning",
+ "idempotency_key": "92d3eee72b0b53d1f876966612cc6972c3bed17260763fc19bfeede61c1181a1",
+ "inputs": [],
+ "output_namespace": "operations/92d3eee72b0b53d1f876966612cc6972c3bed17260763fc19bfeede61c1181a1"
+}

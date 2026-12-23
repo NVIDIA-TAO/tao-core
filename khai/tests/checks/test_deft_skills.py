@@ -1,0 +1,291 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The portable DEFT skills at the repository root (``skills/``): Agent Skills that run the DEFT loop
+outside the gateway with ``skills/deft/scripts/deft.py``. Checks that each skill folder is a valid
+skill, that the pinned images match KHAI's ``khai-cv.json``, that every file a skill names exists, and
+that deft.py's in-image code still builds Jobs and host decisions with the current KHAI contracts."""
+import hashlib
+import importlib.util
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[3]
+SKILLS = ROOT / "skills"
+SCRIPT = SKILLS / "deft" / "scripts" / "deft.py"
+PINS = SKILLS / "deft" / "scripts" / "images.json"
+CV_CONFIG = ROOT / "khai" / "apps" / "config" / "khai-cv.json"
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# The ops each op skill documents; its "**Container:**" line must name their image.
+SKILL_OPERATIONS = {
+    "deft-data": ("probe", "snapshot", "check_disjoint"),
+    "deft-evaluate": ("evaluate",),
+    "deft-analyze": ("analyze",),
+    "deft-mine": ("mine",),
+    "deft-generate": ("generate",),
+    "deft-train": ("train",),
+}
+NAMED_FILE = re.compile(r"`((?:\.\./|examples/|references/|scripts/)[\w./-]+\.(?:md|json|py))`")
+
+
+def _skills():
+    return sorted(path.parent for path in SKILLS.glob("*/SKILL.md"))
+
+
+def _front_matter(path):
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("---\n"), f"{path} must open with YAML front matter"
+    head, body = text[4:].split("\n---\n", 1)
+    return yaml.safe_load(head), body
+
+
+def _deft():
+    spec = importlib.util.spec_from_file_location("deft_skill_script", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_every_skill_folder_is_an_agent_skill():
+    skills = _skills()
+    assert {path.name for path in skills} >= {"deft", "deft-route", "deft-keep-best", *SKILL_OPERATIONS}
+    for folder in skills:
+        meta, body = _front_matter(folder / "SKILL.md")
+        assert meta["name"] == folder.name and len(meta["name"]) <= 64 and NAME.fullmatch(meta["name"])
+        assert 1 <= len(meta["description"].strip()) <= 1024, folder.name
+        assert body.strip(), folder.name
+
+
+def test_the_pinned_images_are_the_gateway_s():
+    pins = json.loads(PINS.read_text())
+    config = json.loads(CV_CONFIG.read_text())["data_gear"]["execution"]
+    for key in ("images", "operation_images", "default_image"):
+        assert pins[key] == config[key], f"skills/deft/scripts/images.json {key} differs from khai-cv.json"
+
+
+def test_each_op_skill_names_the_container_its_ops_run_in():
+    pins = json.loads(PINS.read_text())
+    for skill, operations in SKILL_OPERATIONS.items():
+        text = (SKILLS / skill / "SKILL.md").read_text()
+        stated = re.search(r"\*\*Container:\*\* (\w+)", text).group(1)
+        for operation in operations:
+            image = pins["operation_images"].get(operation, pins["default_image"])
+            assert image == stated, (skill, operation)
+
+
+def test_every_file_a_skill_names_exists_and_every_example_parses():
+    for folder in _skills():
+        for path in folder.rglob("*.md"):
+            for name in NAMED_FILE.findall(path.read_text()):
+                assert (path.parent / name).is_file(), f"{path.relative_to(ROOT)} names {name}"
+        for example in folder.glob("examples/*.json"):
+            json.loads(example.read_text())
+
+
+def _put(cas, data, schema):
+    digest = hashlib.sha256(data).hexdigest()
+    (cas / digest).write_bytes(data)
+    return {"uri": f"file:///khai/jobs/cas/{digest}", "sha256": digest, "schema": schema}
+
+
+@pytest.fixture(name="work")
+def _work(tmp_path):
+    """A work folder as ``deft.py init`` leaves it, with a one-row proxy snapshot in ``cas/``."""
+    deft = _deft()
+    cas = tmp_path / "cas"
+    cas.mkdir()
+    settings = {
+        "work_id": "t", "plan_id": "deft-t", "images": {}, "operation_images": {},
+        "default_image": "pytorch", "data": str(tmp_path), "models": None, "user": "1000:1000",
+        "gpus": "none", "shm_size": "8g", "model": "siglip2-pas",
+        "config": {"model": {"snapshot": "/khai/models/hf/siglip2"},
+                   "gap_options": {"vocab_dir": "/khai/data/vocab"}},
+        "methods": {"gap_analysis": {"name": "astra_attribute", "params": {"verify": False}}},
+        "kpi": {"objectives": [{"metric": "retrieval_map", "target": 0.7}]},
+    }
+    (tmp_path / "deft.json").write_text(json.dumps(settings))
+    deft.in_bind(tmp_path, SimpleNamespace())
+    rows = _put(cas, b'{"sample_id": "q1", "file_name": "a.jpg", "identity": "p1"}\n', "dataset-file")
+    image = _put(cas, b"not really a jpeg", "dataset-file")
+    bundle = {"schema_version": 1, "role": "proxy", "format": "retrieval.identities",
+              "manifest": "annotations.jsonl", "files": {"annotations.jsonl": rows, "images/a.jpg": image}}
+    refs = {
+        "checkpoint": _put(cas, b"weights", "model-checkpoint"),
+        "rows": rows,
+        "proxy": _put(cas, json.dumps(bundle).encode(), "khai.dataset.v1"),
+        "predictions": _put(cas, b"[]", "model-predictions"),
+        "embeddings": _put(cas, b"vectors", "model-embeddings"),
+    }
+    return SimpleNamespace(deft=deft, path=tmp_path, refs=refs)
+
+
+def _prepare(work, step, spec):
+    folder = work.path / "jobs" / step
+    folder.mkdir(parents=True)
+    (folder / "spec.json").write_text(json.dumps(spec))
+    answer = work.deft.in_prepare(work.path, SimpleNamespace(step=step))
+    job = json.loads((folder / "job.json").read_text()) if (folder / "job.json").is_file() else None
+    return answer, job
+
+
+def test_a_probe_job_carries_the_decision_values_it_needs(work):
+    spec = {"operation": "probe", "stage": "planning",
+            "options": {"uri": "/khai/data/proxy", "call_id": "cmd_1"}}
+    answer, job = _prepare(work, "data-proxy-probe", spec)
+    assert answer == {"inputs": 0}
+    assert job["stage"] == "planning" and job["payload"]["model"] == ""
+    assert job["payload"]["options"]["datasets"]["image_extensions"]
+    assert job["idempotency_key"] == job["payload"]["op_key"]
+
+
+def test_an_evaluate_job_stages_the_bundle_and_every_file_in_it(work):
+    request = {"schema_version": 1, "checkpoint": work.refs["checkpoint"], "dataset": work.refs["proxy"],
+               "dataset_role": "proxy"}
+    spec = {"operation": "evaluate", "component": "evaluate.siglip2-pas", "request": request}
+    answer, job = _prepare(work, "baseline", spec)
+    payload = job["payload"]
+    binding = json.loads((work.path / "binding.json").read_text())
+    assert answer == {"inputs": 4}
+    assert payload["options"]["component"] == "evaluate.siglip2-pas" and payload["pack"] == "siglip2-pas"
+    assert payload["checkpoint"] == work.refs["checkpoint"]["sha256"]
+    assert payload["config"]["model"]["snapshot"] == "/khai/models/hf/siglip2"
+    assert payload["scoring"]["retrieval"]["block_scores"] > 0
+    assert payload["options"]["binding_digest"] == binding["fingerprint"]
+
+
+def test_an_analyze_job_takes_the_round_history_and_the_step_s_params(work):
+    context = {"dataset_role": "proxy", "protocol": "khai-retrieval-cosine-map.v2",
+               "checkpoint": work.refs["checkpoint"], "dataset": work.refs["rows"],
+               "predictions": work.refs["predictions"], "embeddings": work.refs["embeddings"],
+               "snapshot": work.refs["proxy"]}
+    request = {"schema_version": 1, "task_profile": "embedding.retrieval.v1",
+               "options": {"vocab_dir": "/khai/data/vocab"}, "context": context}
+    spec = {"operation": "analyze", "component": "analyze.siglip2-pas.retrieval", "request": request,
+            "history": {"round": 2, "pool_used": 0.25},
+            "methods": {"gap_analysis": {"name": None, "params": {"workers": 2}}}}
+    _, job = _prepare(work, "round-2-gap", spec)
+    payload = job["payload"]
+    method = payload["options"]["methods"]["gap_analysis"]
+    assert (payload["model"], payload["pack"], payload["config"]) == ("siglip2-pas", "", {})
+    assert method["name"] == "astra_attribute" and method["params"]["verify"] is False
+    assert method["params"]["workers"] == 2 and method["params"]["minimum_support"] == 20
+    options = payload["options"]["request"]["options"]
+    assert options == {"vocab_dir": "/khai/data/vocab", "round": 2, "pool_used": 0.25}
+
+
+def _routing(component):
+    decision = {"failure_id": "f1", "disposition": "propose", "reason_code": "ADVISED_GENERATE",
+                "component": {"component_id": component, "version": "1.0.0", "configuration": {}},
+                "selectors": {}, "query_sample_ids": ["q1"]}
+    choice = {"actions": ["generate"], "share": 1.0, "reason": "test",
+              "causes": [{"cause": "RC-01", "name": "bottom color=grey", "failures": 1}]}
+    return {"schema_version": 1, "task_profile": "embedding.retrieval.v1", "report_digest": "0" * 64,
+            "rules_digest": "0" * 64, "status": "proposed", "decisions": [decision], "choice": choice}
+
+
+SDG = {"name": "zimage_t2i_v2", "params": {
+    "generator": {"base_url": "http://generator.example/v1", "model": "m", "api_key_env": "KHAI_SDG_API_KEY"},
+    "verifier": {"base_url": "http://verifier.example"}, "vocab_dir": "/khai/data/vocab",
+    "detector": "/khai/models/peoplenet.onnx"}}
+
+
+def _generate(routing, namespace, methods):
+    return {"operation": "generate", "component": "generate.synthetic", "methods": methods,
+            "request": {"schema_version": 1, "routing": routing, "namespace": namespace}}
+
+
+def test_a_generate_job_is_packless_and_names_its_endpoints_and_key_variables(work):
+    answer, job = _prepare(work, "round-2-generate",
+                           _generate(_routing("generate.synthetic"), "round-2", {"synthetic": SDG}))
+    payload = job["payload"]
+    method = payload["options"]["methods"]["synthetic"]
+    assert answer == {"inputs": 0}
+    assert (payload["model"], payload["pack"], payload["checkpoint"]) == ("", "", "")
+    assert method["params"]["detector"] == "/khai/models/peoplenet.onnx" and method["params"]["count"] == 100
+    names, urls = work.deft.endpoints(method)
+    assert names == ["KHAI_SDG_API_KEY"] and len(urls) == 2
+
+
+def test_a_generate_step_the_routing_sends_nothing_gets_khai_s_empty_result(work):
+    answer, job = _prepare(work, "round-1-generate", _generate(_routing("mine.siglip2-pas"), "round-1", {}))
+    empty = json.loads((work.path / "results" / "round-1-generate.json").read_text())
+    assert answer["unrouted"] is True and job is None
+    assert (empty["count"], empty["sample_ids"], empty["dataset"]) == (0, [], None)
+
+
+def _evaluation(work, name, value, dataset=None):
+    document = {"metrics": {"retrieval_map": value, "recall_at_1": value, "recall_at_5": value},
+                "protocol": "khai-retrieval-cosine-map.v2",
+                "provenance": {"dataset": dataset or work.refs["proxy"], "dataset_role": "proxy",
+                               "binding_digest": "b", "checkpoint": work.refs["checkpoint"]}}
+    (work.path / "results").mkdir(exist_ok=True)
+    (work.path / "results" / f"{name}.json").write_text(json.dumps(document))
+
+
+def _keep_best(work):
+    step = SimpleNamespace(step="best", previous="previous", candidate="candidate")
+    return work.deft.in_keep_best(work.path, step)
+
+
+@pytest.mark.parametrize(("candidate", "accepted", "met"), [(0.6, True, False), (0.5, False, False),
+                                                            (0.8, True, True)])
+def test_keep_best_keeps_only_a_strictly_better_candidate_and_reports_the_kpi(work, candidate, accepted, met):
+    _evaluation(work, "previous", 0.5)
+    _evaluation(work, "candidate", candidate)
+    answer = _keep_best(work)
+    assert (answer["accepted"], answer["kpi_met"]) == (accepted, met)
+
+
+@pytest.mark.parametrize(("least", "met"), [(0.6, True), (0.9, False)])
+def test_the_kpi_holds_in_task_guards_and_leaves_system_guards_to_the_model_gear(work, least, met):
+    settings = json.loads((work.path / "deft.json").read_text())
+    settings["kpi"]["guards"] = [{"metric": "recall_at_1", "min": least},  # task: the objectives'
+                                 {"task": "system", "metric": "latency_ms", "max": 5.0}]
+    (work.path / "deft.json").write_text(json.dumps(settings))
+    work.deft.in_bind(work.path, SimpleNamespace())
+    _evaluation(work, "previous", 0.5)
+    _evaluation(work, "candidate", 0.8)
+    assert _keep_best(work)["kpi_met"] is met
+
+
+def test_keep_best_refuses_evaluations_of_other_data(work):
+    _evaluation(work, "previous", 0.5)
+    _evaluation(work, "candidate", 0.9, dataset=work.refs["rows"])
+    with pytest.raises(ValueError, match="matching dataset"):
+        _keep_best(work)
+
+
+ASTRA = {"name": "astra_attribute", "params": {"verify": False, "base_url": "https://vlm.example/v1"}}
+
+
+@pytest.mark.parametrize(("operation", "methods", "gpus", "network"), [
+    ("mine", {"gap_analysis": ASTRA}, True, False),  # mine carries the analysis params but calls nothing
+    ("generate", {"synthetic": SDG}, False, True),  # SDG calls its services and uses no GPU
+    ("analyze", {"gap_analysis": ASTRA}, False, True),  # a data_services op; astra names its VLM
+])
+def test_a_job_gets_gpus_if_its_op_uses_them_and_a_network_if_its_method_names_an_endpoint(
+        work, monkeypatch, operation, methods, gpus, network):
+    calls = []
+    started = SimpleNamespace(returncode=0)
+    monkeypatch.setattr(work.deft, "docker", lambda *argv, **_: calls.append(argv) or started)
+    settings = {**json.loads((work.path / "deft.json").read_text()), "gpus": "0,1",
+                "images": {"pytorch": "p@sha256:1", "data_services": "d@sha256:2"},
+                "operation_images": {"analyze": "data_services"}}
+    (work.path / "jobs" / "step").mkdir(parents=True)
+    job = {"operation": operation, "payload": {"options": {"methods": methods}}}
+    (work.path / "jobs" / "step" / "job.json").write_text(json.dumps(job))
+    work.deft.start(work.path, settings, "step", True)
+    argv = calls[0]
+    assert ("--gpus" in argv) is gpus and ("CUDA_VISIBLE_DEVICES=0,1" in argv) is gpus
+    assert ("host.docker.internal:host-gateway" in argv) is network and ("none" in argv) is not network
+
+
+def test_the_command_line_offers_every_step_of_the_loop():
+    commands = _deft().parser()._subparsers._group_actions[0].choices
+    steps = {"init", "checkpoint", "data", "check-disjoint", "evaluate", "analyze", "route", "mine",
+             "generate", "train", "keep-best"}
+    assert set(commands) >= steps | {"run", "wait", "cancel", "show", "usage"}

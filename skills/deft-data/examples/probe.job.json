@@ -1,0 +1,37 @@
+{
+ "operation": "probe",
+ "payload_type": "khai.cv.op.v1",
+ "payload": {
+  "checkpoint": "",
+  "config": {},
+  "contract_version": 1,
+  "model": "",
+  "op_key": "ee84601b6c3fa3512f86e20daec5751bc541e76f57ad9c37c1b5bf1b075ae7a0",
+  "operation": "probe",
+  "options": {
+   "call_id": "cmd_3c0e25d552334c71a3d05fb42b8e0640",
+   "datasets": {
+    "image_extensions": [
+     ".jpg",
+     ".jpeg",
+     ".png",
+     ".bmp",
+     ".tif",
+     ".tiff",
+     ".webp"
+    ]
+   },
+   "uri": "/khai/data/pas-v3.1-light/px"
+  },
+  "output": ".",
+  "pack": ""
+ },
+ "plan_id": "deft-82617f16",
+ "project_id": "r1",
+ "run_id": "manual",
+ "step_id": "data-proxy-probe",
+ "stage": "planning",
+ "idempotency_key": "ee84601b6c3fa3512f86e20daec5751bc541e76f57ad9c37c1b5bf1b075ae7a0",
+ "inputs": [],
+ "output_namespace": "operations/ee84601b6c3fa3512f86e20daec5751bc541e76f57ad9c37c1b5bf1b075ae7a0"
+}

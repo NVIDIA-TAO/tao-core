@@ -1,0 +1,75 @@
+{
+ "count": 5425,
+ "pool": {
+  "schema": "khai.dataset.v1",
+  "sha256": "68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09",
+  "uri": "file:///khai/jobs/jobs/data-mining-pool/outputs/objects/68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09"
+ },
+ "provenance": {
+  "binding_digest": "f1a1c0ef1c7781307fdd18f1bdde214b96847d764baa5df991e34834923e9de1",
+  "checkpoint": {
+   "schema": "model-checkpoint",
+   "sha256": "7d06d835c9c9eddfcb0a7707e6f183f1ed364f1883f806061dcfd1a6d7a2f443",
+   "uri": "file:///khai/jobs/jobs/round-1-train/outputs/objects/7d06d835c9c9eddfcb0a7707e6f183f1ed364f1883f806061dcfd1a6d7a2f443"
+  },
+  "dataset": {
+   "schema": "khai.dataset.v1",
+   "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+   "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+  },
+  "dataset_role": "proxy",
+  "embedding_space": "siglip2.siglip2-so400m-patch16-256.image_text.v2",
+  "environment": {
+   "schema": "execution-environment.v1",
+   "sha256": "c8cd9aba70ccfe90bf88a39ec7a7999752a358f42014c8e2e39d37808975766f",
+   "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/c8cd9aba70ccfe90bf88a39ec7a7999752a358f42014c8e2e39d37808975766f"
+  },
+  "excluded_sample_ids": [
+   "train-1000098",
+   "train-1000099",
+   "train-1000692",
+   "... 5903 more, 5906 in all"
+  ],
+  "log": {
+   "schema": "model-operation.log",
+   "sha256": "fd77b15321a8a152e069054f55d7ed890fdabfabef85a85603af657f90929c66",
+   "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/fd77b15321a8a152e069054f55d7ed890fdabfabef85a85603af657f90929c66"
+  },
+  "method": null,
+  "policy": {
+   "chunk_size": 512,
+   "max_samples": null,
+   "similarity_threshold": -1.0,
+   "top_k": 25
+  },
+  "query_sample_ids": [
+   "val-query-1003",
+   "val-query-10189",
+   "val-query-10190",
+   "... 611 more, 614 in all"
+  ],
+  "report": {
+   "schema": "json.v1",
+   "sha256": "e1aeadd47f528d8cbda622874c367158b5a51c99d0bb97dc9597ec1cc48afd15",
+   "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/e1aeadd47f528d8cbda622874c367158b5a51c99d0bb97dc9597ec1cc48afd15"
+  },
+  "sample_count": 2240,
+  "selection": {
+   "schema": "json.v1",
+   "sha256": "560f4f162237850327e5631e533ca52bafb95c75fe3b6e745db9f0d2741588ef",
+   "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/560f4f162237850327e5631e533ca52bafb95c75fe3b6e745db9f0d2741588ef"
+  }
+ },
+ "sample_ids": [
+  "train-815310",
+  "train-815311",
+  "train-1061352",
+  "... 5422 more, 5425 in all"
+ ],
+ "schema_version": 1,
+ "training_manifest": {
+  "schema": "training-samples.jsonl",
+  "sha256": "efaecfa634b1faf01f9a1b37161700bd4ff5308984ab293d98f44e3e7b26791c",
+  "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/efaecfa634b1faf01f9a1b37161700bd4ff5308984ab293d98f44e3e7b26791c"
+ }
+}

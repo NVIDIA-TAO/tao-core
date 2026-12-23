@@ -1,0 +1,72 @@
+{
+ "count": 1050,
+ "dataset": {
+  "schema": "khai.dataset.v1",
+  "sha256": "43b2a7174b79e63e2fc3545f60f3b61296379fb9d8db730a518b2218ea66fdb7",
+  "uri": "file:///khai/jobs/plan-9567acc57d4b.r1.21e7bc53d38b9e575895ef8266797cc1/outputs/objects/43b2a7174b79e63e2fc3545f60f3b61296379fb9d8db730a518b2218ea66fdb7"
+ },
+ "provenance": {
+  "causes": [
+   "RC-05",
+   "RC-16",
+   "RC-15"
+  ],
+  "excluded": [],
+  "run": {
+   "attempts": 500,
+   "images": 350,
+   "pass_rate": 0.7,
+   "per_target": [
+    {
+     "accepted": 167,
+     "attempts": 250,
+     "main_drop_reason": "target_not_seen (read as 'black' 24x) [65/83]",
+     "slot": "C",
+     "value": "green"
+    },
+    {
+     "accepted": 350,
+     "attempts": 500,
+     "main_drop_reason": "only_1_of_2_targets [112/150]",
+     "slot": "B",
+     "value": "grey"
+    },
+    {
+     "accepted": 183,
+     "attempts": 250,
+     "main_drop_reason": "target_not_seen (read as 'black' 33x) [54/67]",
+     "slot": "C",
+     "value": "grey"
+    }
+   ],
+   "verified": 493,
+   "verifier_pass_rate": 0.7099
+  },
+  "seed": 20699394,
+  "targets": [
+   {
+    "cause": "RC-05",
+    "name": "bottom color=grey",
+    "slot": "B"
+   },
+   {
+    "cause": "RC-16",
+    "name": "shoe color=grey",
+    "slot": "C"
+   },
+   {
+    "cause": "RC-15",
+    "name": "shoe color=green",
+    "slot": "C"
+   }
+  ],
+  "unsupported": []
+ },
+ "sample_ids": [
+  "p_vtlesdgv2_round-2_0000000_e",
+  "p_vtlesdgv2_round-2_0000000_m",
+  "p_vtlesdgv2_round-2_0000000_h",
+  "... 1047 more, 1050 in all"
+ ],
+ "schema_version": 1
+}
