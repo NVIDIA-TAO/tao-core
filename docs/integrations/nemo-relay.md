@@ -117,18 +117,21 @@ Run Relay yourself to record the DEFT and SDG endpoints too, or to share one Rel
    ```
 
    Use `gateway start`, not `daemon` (the multi-user daemon does not pass model calls through).
+   `gateway start` listens on a loopback address only: Relay 1.0.0 refuses any other `--bind`
+   (`explicit Relay gateways require a loopback bind address`).
    Event files hold prompts and responses: protect them like the chat database.
 2. Point KHAI at the gateway. Keep the `/v1` path; the API keys stay KHAI's own, and the gateway
    forwards the `Authorization` header when Relay authentication is off.
 
    ```sh
    KHAI_LLM_BASE_URL=http://127.0.0.1:4040/v1     # Intake, CV agent, Feedback
-   KHAI_DEFT_BASE_URL=http://<address>:4040/v1    # plan supervisor and the gap-analysis VLM
+   KHAI_DEFT_BASE_URL=http://127.0.0.1:4040/v1    # plan supervisor and the gap-analysis VLM
    KHAI_LLM_TRACE_HEADERS=true                    # optional: the correlation headers above
    ```
 
-   Both base URLs are also changed with `/model`. A plain-http URL works unless
-   `KHAI_LLM_ALLOW_HTTP=false` (harness profile only).
+   The gear containers call the DEFT URL too, which needs a port forward on Linux
+   ([Limitations](#limitations)). Both base URLs are also changed with `/model`. A plain-http
+   URL works unless `KHAI_LLM_ALLOW_HTTP=false` (harness profile only).
 3. Restart the gateway. `KHAI_LLM_TRACE_HEADERS` is read at each start from the environment or
    `.env` and never saved to `config.yaml`; it is off by default.
 
@@ -264,10 +267,20 @@ variable. With `enable_full_payloads = true` the spans carry the prompts and res
   `KHAI_SDG_VERIFIER_BASE_URL`) call their own endpoints; point those at Relay too to record them.
   Startup limit discovery (`/models`) and the VLM model check carry no trace headers.
 - **The gear containers must reach the gateway.** For a worker on the same machine a
-  `localhost`/`127.0.0.1` DEFT URL is rewritten to the containers' host-gateway alias, which a
-  Relay gateway bound only to `127.0.0.1` does not accept: bind it to an address the containers
-  reach, or run a Relay gateway on the worker machine. A remote worker needs an address it can
-  reach. In an OpenShell deployment the gateway's address also needs an egress rule.
+  `localhost`/`127.0.0.1` DEFT URL is rewritten to the containers' host-gateway alias
+  (`host.docker.internal`, same port). On a Linux host that alias is the Docker bridge address,
+  not loopback, and a Relay gateway listens on loopback only. Forward the port from the bridge
+  address to the gateway, listening on that address alone:
+
+  ```sh
+  ip -4 addr show docker0          # the bridge address, often 172.17.0.1
+  socat TCP-LISTEN:4040,bind=172.17.0.1,reuseaddr,fork TCP:127.0.0.1:4040
+  ```
+
+  Never listen on `0.0.0.0`: anyone who reaches the port can send model calls through your Relay
+  and into its exporter. A remote worker reaches no loopback or bridge address of this machine:
+  leave its DEFT calls direct, or give it a forward it alone can reach (a firewall rule). In an
+  OpenShell deployment the gateway's address also needs an egress rule.
 - **`KHAI_NEMO_RELAY` covers the harness endpoint only**, and its Relay listens on `127.0.0.1`.
   Leave `KHAI_LLM_BASE_URL` at the real endpoint: pointed at another Relay, the calls pass through
   two.
