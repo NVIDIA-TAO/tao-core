@@ -52,6 +52,7 @@ def a_command(command_id, plan_id="plan-1", **changes):
 def test_everything_that_is_saved_of_a_plan_can_be_read_back(store):
     plan = a_plan(
         settings={"toy-train/train": {"epochs": 3}},
+        prepared={"models": {"toy-net": "/models/toy-net"}},
         decision=Decision(SUPERVISOR, "enough", PlanStatus.EXHAUSTED, score=False, note="try more data"),
         delivery={"file": "model.bin"},
         parent_plan_id="plan-0",

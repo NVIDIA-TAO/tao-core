@@ -126,13 +126,12 @@ from khai.core.interfaces.telemetry import ModelUsageReader
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
+from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.documents import plain
 from khai.harness.cv.errors import fail
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
-from khai.harness.cv.loop import plan_index, root_cause_report, run_record
-from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
+from khai.harness.cv.loop import plan_index
 from khai.harness.cv.loop.records import (
     DEFAULT_OWNER,
     SECONDS_PER_HOUR,
@@ -150,9 +149,20 @@ from khai.harness.cv.loop.records import (
 )
 from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
 from khai.harness.cv.methods import plan_methods
+from khai.harness.cv.plan.changes import changed_task
+from khai.harness.cv.plan.request import (
+    DEFT_PROFILE_CHANGED,
+    deft_change,
+    deft_change_text,
+    refuse_changed_checkpoint,
+    with_proposed_gpu,
+)
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
 from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, Workflow, resolve_workflow
+from khai.harness.cv.report import record as run_record
+from khai.harness.cv.report import root_causes as root_cause_report
+from khai.harness.cv.report.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.runner.mining import mining_method
 from khai.harness.cv.runner.operations import killed_job
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
@@ -180,10 +190,6 @@ from khai.harness.runs.supervisor import (
 from khai.harness.workflow.plans import trace as request_trace
 
 QUEUED_REASON = "waiting for the plan executor"
-# A proposal made with another DEFT VLM than /model deft names now: refused at approval, flagged when shown.
-DEFT_PROFILE_CHANGED = "deft_profile_changed"
-# A proposal whose own checkpoint file changed since it was shown (another sha256): refused at approval.
-CHECKPOINT_CHANGED = "checkpoint_changed"
 # How many of the plans that most recently ran to their end give the typical run time a queued plan is
 # expected to take (their median), for the queue's wait estimates.
 TYPICAL_PLAN_SAMPLE = 20
@@ -369,10 +375,6 @@ _STAGE_REF = {
     "stage": {"enum": [gear.value for gear in JUDGED_GEARS]},
 }
 ARGUMENTS_MESSAGE = "The arguments do not match the tool schema"
-# A partial TaskSpec: only the fields the user changed. The new task is checked in full later.
-CHANGE_SCHEMA = {"type": "object", "minProperties": 1}
-# A change that gives one of these request blocks replaces it whole; any other block is merged.
-REPLACED_BLOCKS = ("data", "model", "task", "workflow")
 
 JUDGMENT_SCHEMA = {
     "type": "object",
@@ -1205,17 +1207,17 @@ class CvService:
     def proposal(self) -> dict[str, Any]:
         """This owner's plan proposal waiting for approval (its draft and when it was proposed),
         or ``{"proposal": None}``. A proposal made with another DEFT profile than the gateway's now
-        (``/model`` → ``deft vlm``, ``_deft_profile_change``) gets a ``deft_profile_changed`` warning in
+        (``/model`` → ``deft vlm``, ``deft_change``) gets a ``deft_profile_changed`` warning in
         its ``summary.warnings``, naming both: it cannot be approved until it is proposed again."""
         stored = self._store.proposal(self._owner)
         if stored is None:
             return {"proposal": None}
         draft = stored.draft
-        change = self._deft_profile_change(draft["summary"])
+        change = deft_change(self._ports.context, draft["summary"])
         if change is not None:
             # Made before /model deft changed: show it as stale, so it is proposed again before approval.
             summary = draft["summary"]
-            stale = {"code": DEFT_PROFILE_CHANGED, "message": _deft_change_text(change), "details": change}
+            stale = {"code": DEFT_PROFILE_CHANGED, "message": deft_change_text(change), "details": change}
             draft = {**draft, "summary": {**summary, "warnings": [*(summary.get("warnings") or ()), stale]}}
         return {"proposal": {**draft, "proposed_at": _timestamp(stored.created_at)}}
 
@@ -1436,7 +1438,7 @@ class CvService:
         header = PlanHeader(plan_id=plan_id, compiled_at=_timestamp(now), replan=replan, trace=trace)
         spec = self._compiler.compile(task, expected_digest, header)
         if approved is not None:
-            _refuse_changed_checkpoint(approved.draft, spec)
+            refuse_changed_checkpoint(approved.draft, spec)
         plan = Plan(
             plan_id=header.plan_id,
             spec=spec,
@@ -1588,28 +1590,17 @@ class CvService:
         stored = self._store.proposal(self._owner)
         if stored is None:
             raise NotFoundError("no_proposal", "There is no plan proposal to approve", {})
-        change = self._deft_profile_change(stored.draft["summary"])
+        change = deft_change(self._ports.context, stored.draft["summary"])
         if change is not None:
-            raise ConflictError(DEFT_PROFILE_CHANGED, _deft_change_text(change), change)
+            raise ConflictError(DEFT_PROFILE_CHANGED, deft_change_text(change), change)
         created = self._create_plan(
-            _with_proposed_gpu(stored), stored.digest, approved=stored, user_prompts=user_prompts
+            with_proposed_gpu(stored.task, stored.draft),
+            stored.digest,
+            approved=stored,
+            user_prompts=user_prompts,
         )
         self._store.delete_proposal(self._owner)
         return created
-
-    def _deft_profile_change(self, summary: Mapping[str, Any]) -> dict[str, Any] | None:
-        """The DEFT VLM a proposal was made with (``summary.deft_model``, ``summary.deft_base_url``) and the
-        gateway's now (``CvContext.vlm_endpoint``: ``/model`` → ``deft vlm``), ``{"proposed", "current"}``
-        each ``{model, base_url}``, when they differ (a trailing slash of the URL does not count); else
-        None."""
-        current = self._ports.context.vlm_endpoint or {}
-        proposed = {"model": summary.get("deft_model"), "base_url": summary.get("deft_base_url")}
-        now = {"model": current.get("model"), "base_url": current.get("base_url")}
-        if proposed["model"] == now["model"] and (
-            str(proposed["base_url"] or "").rstrip("/") == str(now["base_url"] or "").rstrip("/")
-        ):
-            return None
-        return {"proposed": proposed, "current": now}
 
     def _start(self, plan: Plan, executor: str) -> dict[str, Any]:
         if plan.status is not LoopStatus.QUEUED:
@@ -1887,7 +1878,6 @@ class CvService:
             ) from None
 
     def _replan(self, old: Plan, change: Any, reason: str) -> dict[str, Any]:
-        require_schema(CHANGE_SCHEMA, change, "invalid_change", ARGUMENTS_MESSAGE)
         replaced_by = self._store.replaced_by(old.plan_id)
         if replaced_by is not None:
             raise ConflictError(
@@ -1895,19 +1885,9 @@ class CvService:
                 f"Plan {old.plan_id} was already replaced by {replaced_by}",
                 {"replaced_by": replaced_by},
             )
-        task = dict(old.spec["source_task"])
-        budget = change.get("budget")
-        if _default_runtime(old) and not (isinstance(budget, Mapping) and "wall_clock_s" in budget):
-            # a default maximum runtime stays a default: the new plan gets the one configured now
-            task["budget"] = {key: value for key, value in task["budget"].items() if key != "wall_clock_s"}
-        if "workflow" in change:
-            task.pop(workflow_id(task))  # the old workflow's settings go with it
-        for block in REPLACED_BLOCKS:
-            if block in change:
-                task.pop(block, None)
-        if DATA_ROOT_FIELD in change:
-            task.pop("data")  # new data replaces every dataset
-        created = self._create_plan(merged(task, change), None, Replan(old.plan_id, reason))
+        # a default maximum runtime stays a default: the new plan gets the one configured now
+        task = changed_task(old.spec["source_task"], change, _default_runtime(old))
+        created = self._create_plan(task, None, Replan(old.plan_id, reason))
         parent_status = old.status
         if not old.status.terminal or _waits_to_resume(old):
             stopped = self._stop(old, f"replanned as {created['plan_id']}: {reason}")
@@ -3742,33 +3722,6 @@ def _gpu_devices(task: Mapping[str, Any]) -> tuple[int, ...] | None:
     return tuple(devices) if devices else None
 
 
-def _refuse_changed_checkpoint(draft: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
-    """Refuse to create an approved plan whose own checkpoint file (``summary.start_checkpoint``) is no
-    longer the one its proposal showed: its sha256 changed since (``checkpoint_changed``; propose again).
-    """
-    shown = (draft.get("summary") or {}).get("start_checkpoint")
-    pinned = spec["gears"]["model"]["checkpoint"]
-    if shown is not None and shown["sha256"] != pinned["sha256"]:
-        now = {"uri": pinned["uri"], "sha256": pinned["sha256"]}
-        raise ConflictError(
-            CHECKPOINT_CHANGED,
-            f"The checkpoint {pinned['uri']} changed since the plan was proposed (its sha256 was"
-            f" {shown['sha256']}, it is {pinned['sha256']}); propose the plan again",
-            {"proposed": dict(shown), "now": now},
-        )
-
-
-def _with_proposed_gpu(proposal: Proposal) -> Any:
-    """The proposal's task with the GPU type its draft gave it (``PlanCompiler``'s default: the first
-    registered worker's), so the plan runs on the GPU the user approved even when the workers registered
-    since changed which one is first. Compiling it checks that a registered worker still has it
-    (``gpu_type_unavailable`` otherwise)."""
-    task, proposed = proposal.task, (proposal.draft.get("task") or {}).get("gpu_type")
-    if isinstance(task, Mapping) and proposed is not None and task.get("gpu_type") is None:
-        return {**task, "gpu_type": proposed}
-    return task
-
-
 def _draft_tasks(draft: Mapping[str, Any]) -> tuple[Any, Any]:
     """A ``task.drafted`` line's task as completed and as given."""
     return draft["fields"].get("completed"), draft["fields"].get("task")
@@ -4028,21 +3981,6 @@ def _killed_failure(steps: list[StepRecord]) -> str | None:
 def _waits_to_resume(plan: Plan) -> bool:
     """Whether ``plan`` failed and the plan scheduler resumes it by itself."""
     return plan.status is LoopStatus.FAILED and plan.auto_resume_at is not None
-
-
-def _deft_change_text(change: Mapping[str, Mapping[str, Any]]) -> str:
-    """Why a proposal cannot be approved as it is (``CvService._deft_profile_change``)."""
-
-    def named(profile: Mapping[str, Any]) -> str:
-        if not profile.get("model"):
-            return "none"
-        return f"{profile['model']} at {profile.get('base_url') or 'no URL'}"
-
-    return (
-        f"The DEFT VLM changed since this plan was proposed (proposed with {named(change['proposed'])};"
-        f" /model deft is now {named(change['current'])}). Propose the plan again, so it uses the"
-        " current DEFT VLM, and show the new proposal before approval."
-    )
 
 
 def _same_profile(recorded: Mapping[str, Any], current: Mapping[str, Any]) -> bool:

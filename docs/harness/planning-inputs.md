@@ -35,7 +35,8 @@
 - `summary.execution_constraints` records approval facts: the GPU-hour budget, counted as active-Job
   elapsed time times the GPUs the plan's containers get (`multiplied_by_gpu_count: true`, with
   `gpu_count` and its `gpu_count_basis`: `gpu_count`, `gpu_devices`, or `every_gpu_of_worker`, which
-  counts the GPUs of the worker a gear session starts on), the maximum runtime (`runtime`: counted from the plan's start, whose it is,
+  counts the GPUs of the worker a gear session starts on; on the workflow engine `gpus_of_first_worker` instead, a
+  number that the proposal fixes for every step), the maximum runtime (`runtime`: counted from the plan's start, whose it is,
   `source` `request` or `default`), stop latency, maximum rounds/early stopping and conditional Model
   Gear delivery. `summary.warnings` lists what the user is told before approving that does not block
   the plan; the gateway shows each one before the reply (`proposal_warnings`). `summary.synthetic_data`

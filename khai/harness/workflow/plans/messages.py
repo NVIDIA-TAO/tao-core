@@ -7,7 +7,7 @@ the chat and then has it marked (``PlanStore.tell``), so a restart neither loses
 item names its plan, the ``event``, a ``ref`` that tells two events of the same kind apart, and the ``text``.
 """
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 from khai.core.workflow.names import PlanStatus, RunState, StepState
@@ -33,13 +33,14 @@ class Messages:
         for plan in self.store.plans(statuses=_RUNNING):
             if plan.started_at is not None:
                 told = self.store.told(plan.plan_id)
-                items += [one for one in self._of(plan) if (one["event"], one["ref"]) not in told]
+                items += [one for one in self._of(plan, told) if (one["event"], one["ref"]) not in told]
         items += [self._handled(command) for command in self.store.answers_to_tell()]
         return items + [self._ended(plan) for plan in self.store.ends_to_tell()]
 
     # ---- a plan that runs --------------------------------------------------------------------------------
-    def _of(self, plan: Plan) -> Iterator[dict[str, Any]]:
-        """Everything there is to say about a plan that runs, told already or not."""
+    def _of(self, plan: Plan, told: Collection[tuple[str, str]]) -> Iterator[dict[str, Any]]:
+        """Everything there is to say about a plan that runs, told already or not. Only for the rounds and the
+        gears, whose results take a while to read, what the user was ``told`` is left out here."""
         facts = self.parts.facts(plan)
         started = (
             f"Plan {plan.plan_id} was submitted for execution. You will hear when a round ends, when the plan"
@@ -48,7 +49,7 @@ class Messages:
         more = self.parts.domain(plan.plan_id).started_text(facts)
         yield _item(plan, "submitted", "", _joined(started, more))
         for run in facts.runs:
-            yield from self._progress(facts, run)
+            yield from self._progress(facts, run, told)
         if plan.retry_at is not None:
             yield self._waiting(facts)
         elif plan.status is PlanStatus.RUNNING:
@@ -66,15 +67,18 @@ class Messages:
                     " It keeps waiting. The user can stop or change it.",
                 )
 
-    def _progress(self, facts: PlanFacts, run: RunRecord) -> Iterator[dict[str, Any]]:
+    def _progress(
+        self, facts: PlanFacts, run: RunRecord, told: Collection[tuple[str, str]]
+    ) -> Iterator[dict[str, Any]]:
         """What each round of a gear has brought, and then the gear itself."""
-        plan, domain = facts.plan, self.parts.domain(facts.plan.plan_id)
-        for round in self.parts.engine.store.rounds(run.run_id):
-            if round.state != OPEN:
-                text = domain.progress_text(facts, run, round)
-                yield _progress(plan, f"{run.number}/r{round.round}", text)
+        plan, rounds = facts.plan, self.parts.engine.store.rounds(run.run_id)
+        news = {f"{run.number}/r{round.round}": round for round in rounds if round.state != OPEN}
         if run.part == MAIN and run.state in RUN_OVER:
-            yield _progress(plan, f"{run.number}", domain.progress_text(facts, run, None))
+            news[f"{run.number}"] = None
+        for ref, round in news.items():
+            if ("progress", ref) not in told:
+                text = self.parts.domain(plan.plan_id).progress_text(facts, run, round)
+                yield _item(plan, "progress", ref, f"Progress on plan {plan.plan_id}: {text}.")
 
     def _waiting(self, facts: PlanFacts) -> dict[str, Any]:
         """The plan waits until a problem is solved. The user hears it once for each step that failed."""
@@ -172,10 +176,6 @@ def _failures(run: RunRecord) -> list[dict[str, Any]]:
 
 def _place(run: RunRecord, step: str, round: int) -> str:
     return f"{run.number}/{step}/r{round}"
-
-
-def _progress(plan: Plan, ref: str, text: str) -> dict[str, Any]:
-    return _item(plan, "progress", ref, f"Progress on plan {plan.plan_id}: {text}.")
 
 
 def _joined(*parts: str) -> str:

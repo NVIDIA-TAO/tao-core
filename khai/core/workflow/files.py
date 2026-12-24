@@ -435,6 +435,11 @@ class LockedWorkflow:
         """Every step outside the loop and outside ``final``, in the order of the file."""
         return tuple(step for step in self.steps if isinstance(step, LockedStep))
 
+    @property
+    def every_step(self) -> tuple[LockedStep, ...]:
+        """The steps outside the loop, those of one round, and those of ``final``."""
+        return (*self.before_loop, *(self.loop.steps if self.loop else ()), *self.final)
+
 
 def parse_lock(document: Any) -> LockedWorkflow:
     """The compiled file in ``document``. ``ValidationError`` (``invalid_workflow_lock``) when it is not one

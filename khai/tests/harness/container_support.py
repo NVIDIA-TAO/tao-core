@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -515,7 +515,7 @@ class Bench(Site):
         self.port = self.listener.bound_port
 
     def _engine(self) -> WorkflowEngine:
-        self.store = WorkflowStore(self.folder / "engine.sqlite")
+        self.store = WorkflowStore(self.folder / "engine.sqlite", clock=self.clock)
         moves = (self.bucket.uploads, self.bucket.downloads) if self.storage else (None, None)
         self.computes = WorkerComputes(
             self.listener, self.folder / "state" / "journals", None, TIMINGS, *moves
@@ -538,8 +538,13 @@ class Bench(Site):
             self.computes,
             options=self.options,
             clock=self.clock,
+            earlier_plans=lambda plan_id: self.earlier_plans(plan_id),
             holds=self.objects.holds,
         )
+
+    def earlier_plans(self, plan_id: str) -> Sequence[str]:
+        """The plans whose results a plan may use besides its own."""
+        return ()
 
     def tasks(self) -> dict[str, Any]:
         """What the containers of this site can run, by the word on a step card."""

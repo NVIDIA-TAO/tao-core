@@ -34,7 +34,8 @@ from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import ArtifactSchema, ErrorCode, Gear, RunState
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import GearSessions, SessionCancel, SessionState
-from khai.harness.cv.recipes import StageInputs, Step, StepOutput, sealed
+from khai.harness.cv.plan.data import sealed
+from khai.harness.cv.recipes import StageInputs, Step, StepOutput
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.workspace import WorkspaceProviders

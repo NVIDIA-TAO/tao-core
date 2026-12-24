@@ -17,12 +17,13 @@ from khai.harness.workflow.plans.service import PlanService
 def driven(bench):
     """The gateway with its driver."""
     driver = PlanDriver(bench.work, tick_seconds=0.01)
-    bench.service = PlanService(bench.parts, changed=driver.wake)
+    bench.service, bench.driven = PlanService(bench.parts, changed=driver.wake), True
     driver.start()
     try:
         yield driver
     finally:
         driver.stop(timeout=10)
+        bench.driven = False
 
 
 @pytest.fixture
@@ -104,7 +105,7 @@ def test_an_error_in_khai_holds_up_only_its_own_plan_and_the_user_hears_of_it(ma
         bench.site["broken"] = None
         bench.service.resume(ANNA, bench.key(), plan_id)
         ends_as(bench, plan_id, "candidate_found")
-        assert driver._errors == {}
+        until(lambda: driver._errors == {}, "the driver counts from the start again")
 
 
 def test_a_stop_by_the_user_does_not_wait_for_the_next_look(made):

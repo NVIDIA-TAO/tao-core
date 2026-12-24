@@ -14,7 +14,7 @@ do. It completes the file with what no card and no supervisor can know, and refu
 - what a file has made with GPU time is handed on: its best model, or its rows
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from typing import Any
 
 from khai.core.cv.config.tuning import as_config
@@ -28,7 +28,7 @@ from khai.core.workflow.cards import NO_NETWORK, VALUE_TYPES, StepCard
 from khai.core.workflow.references import references, whole
 from khai.harness.cv.contracts import OPERATION_USES, contract
 from khai.harness.cv.deft.steps import KEEP_BEST, ROUTE
-from khai.harness.cv.formats import EVALUATION, GENERATED, ROWS, SELECTION, formats
+from khai.harness.cv.formats import CHECKPOINT, EVALUATION, GENERATED, ROWS, SELECTION, formats
 from khai.harness.cv.methods import called_servers, missing_servers
 from khai.harness.cv.mining import KNN, KNN_POLICY
 from khai.harness.cv.registries.models import ModelBinding
@@ -48,12 +48,24 @@ _BOUNDS = {"minimum": "min", "maximum": "max", "enum": "enum"}  # JSON Schema's 
 class CvKit:
     """The kit for one approved plan. ``binding``: its model with all settings, for the number of GPUs that it
     gets. ``methods``: its methods, ``{module: {name, params}}``, where ``params`` are the ones that the plan
-    itself says. ``defaults``: the CV defaults of the site, for everything else."""
+    itself says. ``defaults``: the CV defaults of the site, for everything else.
+
+    What the plan may narrow: ``kinds``, the kinds of failure that are mined for (None: every kind that the
+    model's analysis knows); ``only_kinds``, the kinds that it is about, so that all others are left out;
+    ``scores_model``: False when the user wants no score of the model that the plan trains."""
 
     def __init__(
-        self, defaults: Mapping[str, Any], binding: ModelBinding, methods: Mapping[str, Mapping[str, Any]]
+        self,
+        defaults: Mapping[str, Any],
+        binding: ModelBinding,
+        methods: Mapping[str, Mapping[str, Any]],
+        *,
+        kinds: Collection[str] | None = None,
+        only_kinds: Collection[str] | None = None,
+        scores_model: bool = True,
     ) -> None:
-        self.binding, self.methods = binding, methods
+        self.binding, self.methods, self.scores_model = binding, methods, scores_model
+        self.kinds, self.only_kinds = kinds, only_kinds
         self.defaults = with_methods(defaults, methods)
         self.config = dict(binding.config)  # one object for all steps: the compiled file has it once
 
@@ -95,7 +107,7 @@ class CvKit:
                 self._complete_route(step, draft)
         found += _wrong_routes(draft)
         found += data_problems(draft, approved)
-        found += _lost_results(draft, approved)
+        found += _lost_results(draft, approved, self.scores_model)
         return found
 
     def _complete_job(self, step: DraftStep) -> Iterator[str]:
@@ -185,8 +197,10 @@ class CvKit:
         )
         entry = self.defaults["methods"][Module.SYNTHETIC.value]
         groups = entry[entry["default"]].get("groups") or [] if generates else []
-        kinds = list(self.binding.spec.failure_kinds)
-        step.settings.update(kinds=kinds, generate=generates, groups=list(groups))
+        kinds = self.binding.spec.failure_kinds if self.kinds is None else self.kinds
+        step.settings.update(kinds=list(kinds), generate=generates, groups=list(groups))
+        if self.only_kinds is not None:
+            step.settings["only_kinds"] = list(self.only_kinds)
 
 
 def _rule(schema: Mapping[str, Any], required: bool) -> dict[str, Any]:
@@ -223,11 +237,11 @@ def _wrong_routes(draft: Draft) -> Iterator[str]:
 
 
 # ---- what the file hands on --------------------------------------------------------------------------------
-def _lost_results(draft: Draft, approved: Approved) -> Iterator[str]:
+def _lost_results(draft: Draft, approved: Approved, scores_model: bool) -> Iterator[str]:
     """What the file makes with GPU time, but does not hand on or does not score."""
     done, kinds = {step.operation for step in draft.steps}, set(draft.delivers.values())
     if Operation.TRAIN in done:
-        yield from _lost_model(draft, approved)
+        yield from _lost_model(draft, approved, scores_model)
         return
     for operation, (form, does) in _ROWS_OF.items():
         if operation in done and not kinds & {form, ROWS}:
@@ -236,36 +250,43 @@ def _lost_results(draft: Draft, approved: Approved) -> Iterator[str]:
             yield f"deliver: {step.name} {does} rows and nothing trains on them, so hand them on{_add(line)}"
 
 
-def _lost_model(draft: Draft, approved: Approved) -> Iterator[str]:
-    """A file that trains hands on its best model. With a test set, ``final:`` scores that model."""
+def _lost_model(draft: Draft, approved: Approved, scores_model: bool) -> Iterator[str]:
+    """A file that trains hands on its best model, with its score unless the user wants none. With a test set,
+    ``final:`` scores that model."""
     best = draft.deliver.get(BEST)
     if best is None:
-        found = _best_so_far(draft)
+        found = _best_so_far(draft, scores_model)
         line = _add(f"{BEST}: {found}" if found else "")
         yield f"deliver: a file that trains hands on its best model{line}"
         return
     if BEST not in draft.delivers:
         return  # the compile step has said what is wrong with the line
-    if draft.delivers[BEST] != EVALUATION:
-        yield f"deliver.{BEST}: takes {EVALUATION}, but {best} is {draft.delivers[BEST]}"
+    kind = draft.delivers[BEST]
+    if kind != EVALUATION and (scores_model or kind != CHECKPOINT):
+        yield f"deliver.{BEST}: takes {EVALUATION}, but {best} is {kind}"
         return
     if Role.BENCHMARK not in (approved.values.get(DATA) or {}):
         return
-    model = _model_of(draft, best)
+    model = _model_of(draft, best) if kind == EVALUATION else _same_model(draft, best)
     scored = [_same_model(draft, _checkpoint(step)) for step in draft.steps if step.part is Part.FINAL]
     if model not in scored:
         yield f"final: must score the model that is handed on as {BEST}. Its checkpoint is {model}"
 
 
-def _best_so_far(draft: Draft) -> str | None:
-    """Where the file keeps its best model: a value that the loop carries, or the result of a step."""
+def _best_so_far(draft: Draft, scores_model: bool) -> str | None:
+    """Where the file has its best model: a value that the loop carries, or the result of a step."""
     keeps = {step.id: step for step in draft.steps if step.task.get("function") == KEEP_BEST}
     for name, rule in (draft.loop.variables if draft.loop else {}).items():
         if any(one.path[0] in keeps for one in references(rule["next"])):
             if draft.variables.get(name) == EVALUATION:
                 return f"${{vars.{name}}}"
-    outside = [step for step in keeps.values() if step.part is Part.MAIN]
-    return _output(outside[-1], EVALUATION) if outside else None
+    outside = [step for step in draft.steps if step.part is Part.MAIN]
+    kept = [_output(step, EVALUATION) for step in outside if step.id in keeps]
+    trained = [_output(step, CHECKPOINT) for step in outside if step.operation == Operation.TRAIN]
+    scores = [step for step in outside if step.operation == Operation.EVALUATE]
+    scored = [_output(step, EVALUATION) for step in scores if _checkpoint(step) in trained]
+    found = kept or scored or ([] if scores_model else trained)
+    return found[-1] if found else None
 
 
 def _checkpoint(step: DraftStep) -> Any:

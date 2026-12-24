@@ -3,14 +3,16 @@
 """What KHAI does for a plan by itself, from the first gear to the delivery, and after any trouble."""
 
 import json
+import threading
+import time
 
 import pytest
 from compile_support import MODEL, inner, workflow
 from plan_support import ANNA, PlanBench, score, scores, trains
-from workflow_support import fails, runs
+from workflow_support import WAIT, fails, runs, until
 
-from khai.core.errors import ConflictError
-from khai.core.workflow.names import Cause, CommandKind, StepState
+from khai.core.errors import ConflictError, ProviderError, ValidationError
+from khai.core.workflow.names import Cause, CommandKind, Reason, StepState
 
 
 @pytest.fixture
@@ -76,11 +78,15 @@ def test_the_supervisor_is_asked_for_the_next_gear_which_builds_on_the_first(gat
 
 
 def test_a_plan_that_has_met_its_target_ends_without_another_gear(gateway):
-    bench = gateway(**scores(0.5, 0.95))
-    plan_id = bench.start(gears=["data", "more"])
+    # the score that meets it takes the whole budget as well, but that is not why the plan ends
+    bench = gateway(baseline=score(0.95, seconds=1800))
+    plan_id = bench.start(gears=["data", "more"], gpu_hours=1.0)
     bench.run(plan_id)
     bench.carry_on(plan_id)
     assert bench.status(plan_id) == "candidate_found"
+    assert bench.view(plan_id)["budget"]["gpu_hours_used"] == 1.0
+    assert bench.reason(plan_id).startswith("the gear data has ended (target_met), and no other gear is left")
+    assert bench.store.plan(plan_id).decision.limit is None
 
 
 def test_the_report_of_a_running_plan_follows_its_rounds(gateway):
@@ -99,6 +105,181 @@ def test_the_report_of_a_running_plan_follows_its_rounds(gateway):
         assert not report.exists()  # nothing new, so it is not written again
         trains(program)
     assert bench.status(plan_id) == "exhausted"
+
+
+def test_a_report_that_is_still_being_written_never_takes_the_place_of_the_last_one(gateway):
+    bench = gateway(**{**scores(0.5, 0.7, 0.8), "rounds.train#2": runs})
+    plan_id = bench.start()
+    bench.run(plan_id)
+    begun, go_on, written = threading.Event(), threading.Event(), []
+    report, deliver = bench.domain.report, bench.domain.deliver
+
+    def slow_report(facts):
+        begun.set()
+        assert go_on.wait(WAIT)
+        report(facts)
+        written.append("report")
+
+    def last_report(facts, verdict):
+        written.append("delivery")
+        bench.work.refresh_reports()  # another round has ended, but the plan is about to end
+        return deliver(facts, verdict)
+
+    bench.domain.report, bench.domain.deliver = slow_report, last_report
+    with bench.background(plan_id):
+        program = bench.programs.program("rounds.train#2")
+        writer = threading.Thread(target=bench.work.refresh_reports, daemon=True)
+        writer.start()
+        assert begun.wait(WAIT)
+        trains(program)
+        until(lambda: "best_on_test" in bench.programs.names(), "the plan comes to its end")
+        time.sleep(0.05)  # enough for a delivery that does not wait
+        assert written == []
+        go_on.set()
+    writer.join(WAIT)
+    assert written == ["report", "delivery"]
+    assert bench.status(plan_id) == "exhausted"
+
+
+# ---- what a gear needs before it can run -------------------------------------------------------------------
+def queued(bench, prepare, **task):
+    """A plan that has just left the queue, on a site where ``prepare`` gets what each gear needs."""
+    bench.site["prepare"] = prepare
+    plan_id = bench.approve(**task)
+    bench.service.start(ANNA, plan_id, "executor-1")
+    return plan_id
+
+
+def test_what_a_gear_needs_is_there_before_the_supervisor_is_woken(gateway):
+    seen = []
+
+    def prepare(facts, report):
+        report("the model: 1 of 2 GB")
+        seen.append((bench.view(plan_id)["next"], bench.reason(plan_id), len(facts.runs)))
+        return {"device": f"L4, ready for gear {len(facts.runs) + 1}"}
+
+    bench = gateway(**scores(0.5, 0.7))
+    plan_id = queued(bench, prepare, gears=["data", "more"])
+    assert (bench.status(plan_id), bench.reason(plan_id)) == ("running", "KHAI gets what the next gear needs")
+    with pytest.raises(ConflictError) as refused:
+        bench.compile(plan_id)
+    assert refused.value.code == "no_decision_due"
+
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "awaiting_decision"
+    assert bench.view(plan_id)["plan_values"]["device"] == "L4, ready for gear 1"
+    bench.run(plan_id)
+    bench.carry_on(plan_id)
+    assert bench.view(plan_id)["plan_values"]["device"] == "L4, ready for gear 2"
+    bench.run(plan_id, "more")
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "exhausted"
+    assert seen == [("wait", "the model: 1 of 2 GB", 0), ("wait", "the model: 1 of 2 GB", 1)]
+
+
+def test_a_source_that_does_not_answer_is_tried_again_and_the_user_hears_of_it_once(gateway):
+    tries = []
+
+    def prepare(facts, report):
+        tries.append(bench.clock.now)
+        if len(tries) < 4:
+            raise ProviderError("source_unavailable", "the model server does not answer")
+        return {}
+
+    bench = gateway()
+    plan_id = queued(bench, prepare)
+    pauses, told = [], []
+    for _ in range(3):
+        bench.carry_on(plan_id)
+        plan = bench.store.plan(plan_id)
+        assert plan.status.value == "running" and "the model server does not answer" in plan.reason
+        pauses.append(plan.retry_at - bench.clock.now)
+        told += bench.told(plan_id)
+        assert bench.work.due() == []
+        bench.clock.now = plan.retry_at
+    assert pauses == [60, 300, 900]
+    assert [event for event, _ in told] == ["submitted", "waiting"]
+    assert "the model server does not answer" in told[1][1]
+    bench.carry_on(plan_id)
+    assert (bench.status(plan_id), bench.store.plan(plan_id).retry_at) == ("awaiting_decision", None)
+
+
+def test_the_user_can_have_the_source_asked_at_once(gateway):
+    answers = [ProviderError("source_unavailable", "no answer"), None]
+
+    def prepare(facts, report):
+        if (error := answers.pop(0)) is not None:
+            raise error
+        return {}
+
+    bench = gateway()
+    plan_id = queued(bench, prepare)
+    bench.carry_on(plan_id)
+    assert bench.work.due() == []
+    assert bench.service.resume(ANNA, bench.key(), plan_id)["status"] == "running"
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "awaiting_decision"
+
+
+def test_a_plan_whose_model_does_not_exist_has_failed_until_the_user_resumes_it(gateway):
+    def missing(facts, report):
+        raise ValidationError("model_source_missing", "the server has no such model")
+
+    bench = gateway()
+    plan_id = queued(bench, missing)
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "failed"
+    assert bench.reason(plan_id).endswith("the server has no such model")
+    bench.site["prepare"] = None
+    assert bench.service.resume(ANNA, bench.key(), plan_id)["status"] == "running"
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "awaiting_decision"
+
+
+def test_a_stop_by_the_user_ends_the_preparation(gateway):
+    def prepare(facts, report):
+        report("the model: 1 of 2 GB")
+        stop(bench, facts.plan.plan_id)
+        report("the model: 2 of 2 GB")
+        raise AssertionError("the work goes on after the stop")
+
+    bench = gateway()
+    plan_id = queued(bench, prepare)
+    bench.carry_on(plan_id)
+    assert (bench.status(plan_id), bench.reason(plan_id)) == ("stopped", "the user stopped it")
+
+
+def test_a_preparation_ends_with_the_time_of_the_plan(gateway):
+    def prepare(facts, report):
+        bench.clock.now += 3600
+        report("the model: 1 of 2 GB")
+        raise AssertionError("the work goes on after the plan's time")
+
+    bench = gateway()
+    plan_id = queued(bench, prepare, hours=1.0)
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "exhausted"
+    assert bench.reason(plan_id).startswith("the time is up")
+
+
+def test_a_gateway_that_closes_prepares_again_after_its_restart(gateway):
+    calls = []
+
+    def prepare(facts, report):
+        calls.append(len(calls))
+        if len(calls) == 1:
+            bench.engine.close()
+        report("the model: 1 of 2 GB")
+        return {}
+
+    bench = gateway()
+    plan_id = queued(bench, prepare)
+    bench.carry_on(plan_id)
+    assert (bench.status(plan_id), calls) == ("running", [0])
+    bench.restart()
+    assert bench.work.due() == [plan_id]
+    bench.carry_on(plan_id)
+    assert (bench.status(plan_id), calls) == ("awaiting_decision", [0, 1])
 
 
 # ---- a step that fails -------------------------------------------------------------------------------------
@@ -298,6 +479,7 @@ def test_a_used_up_budget_ends_the_plan_but_the_test_set_has_its_own(gateway):
     bench.carry_on(plan_id)
     assert bench.status(plan_id) == "exhausted"
     assert bench.reason(plan_id).startswith("the GPU budget is used up: ")
+    assert bench.store.plan(plan_id).decision.limit is Reason.BUDGET
     assert bench.view(plan_id)["budget"]["gpu_hours_used"] == 1.0
     assert (bench.delivery(plan_id)["best"], bench.delivery(plan_id)["test"]) == (0.7, 0.7)
 
@@ -318,6 +500,7 @@ def test_a_plan_whose_time_is_up_while_it_waits_ends_with_what_it_has(gateway, a
     assert bench.status(plan_id) == "exhausted"
     whom = "the user's answer" if asked else "a decision"
     assert bench.reason(plan_id).startswith(f"the time is up while it waited for {whom}")
+    assert bench.store.plan(plan_id).decision.limit is Reason.WALL_CLOCK
     assert (bench.delivery(plan_id)["best"], bench.delivery(plan_id)["test"]) == (0.7, None)
 
 
@@ -417,6 +600,7 @@ def test_a_smaller_plan_takes_over_and_repeats_nothing(gateway):
     assert (bench.status(plan_id), program.state) == ("stopped", StepState.CANCELLED)
 
     bench.service.start(ANNA, new_id, "executor-1")
+    bench.carry_on(new_id)
     bench.run(new_id)
     bench.carry_on(new_id)
     assert bench.status(new_id) == "exhausted"

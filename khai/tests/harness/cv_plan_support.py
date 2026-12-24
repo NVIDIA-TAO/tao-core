@@ -93,12 +93,13 @@ class CvPlan:
     models: ModelRegistry
     offer: Offer
     defaults: Mapping[str, Any]
+    narrows: Mapping[str, Any] = field(default_factory=dict)
     services: Services = field(default_factory=lambda: Services(SERVERS))
 
     @property
     def kit(self) -> CvKit:
         """The kit of the plan."""
-        return CvKit(self.defaults, self.binding, self.methods)
+        return CvKit(self.defaults, self.binding, self.methods, **self.narrows)
 
     @property
     def complete_defaults(self) -> dict[str, Any]:
@@ -125,11 +126,12 @@ def cv_plan(
     config: Mapping[str, Any] | None = None,
     offer: Mapping[str, Any] | None = None,
     values: Mapping[str, Any] | None = None,
+    narrows: Mapping[str, Any] | None = None,
     **changes: Any,
 ) -> CvPlan:
     """A Data Gear plan. ``chosen``: its methods (``methods``); ``roles``: the folders that it has; ``config``
-    changes the model's settings, ``offer`` the site, ``values`` single plan values and ``changes`` anything
-    else of what is approved."""
+    changes the model's settings, ``offer`` the site, ``values`` single plan values, ``narrows`` what the plan
+    leaves out of the usual work (``CvKit``) and ``changes`` anything else of what is approved."""
     models, defaults = default_models(), load()
     chosen = methods() if chosen is None else chosen
     binding = models.bind(BindingRequest(MODEL))
@@ -165,7 +167,13 @@ def cv_plan(
         workers=(worker("w1", *[RTX] * gpus),),
     )
     return CvPlan(
-        replace(approved, **changes), chosen, binding, models, replace(site, **(offer or {})), defaults
+        replace(approved, **changes),
+        chosen,
+        binding,
+        models,
+        replace(site, **(offer or {})),
+        defaults,
+        narrows or {},
     )
 
 

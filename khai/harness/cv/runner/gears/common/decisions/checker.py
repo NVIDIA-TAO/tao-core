@@ -52,9 +52,9 @@ from khai.core.cv.vocab import (
 )
 from khai.harness.cv.documents import SCHEMA_VERSION, plain
 from khai.harness.cv.errors import DecisionAsk, fail
-from khai.harness.cv.registries import default_tasks
 from khai.harness.cv.runner.gears.common.decisions.checkpoints import register_checkpoint_selector
 from khai.harness.cv.runner.gears.common.decisions.parking import Question, decide
+from khai.harness.cv.targets import resolve_kpi  # noqa: F401 - its name here is older
 
 QUESTION = "After this evaluation, which gear runs next (or does the plan stop)?"
 
@@ -92,60 +92,6 @@ class Comparator:
     def stop_op(self):
         """Graph stop-condition operator that means "target reached"."""
         return Comparison.GTE if self.maximize else Comparison.LTE
-
-
-def _number(value, bounds, what):
-    """``ValueError`` naming ``what`` unless ``value`` is a number within ``bounds`` (``[low, high]``,
-    ``None`` for an open end).
-    """
-    low, high = bounds or (None, None)
-    if (
-        type(value) not in (int, float)
-        or (low is not None and value < low)
-        or (high is not None and value > high)
-    ):
-        raise ValueError(
-            f"{what} must be a number within the metric bounds {list(bounds or (None, None))}"
-        )
-
-
-def resolve_kpi(binding, kpi=None):
-    """The run's KPI on this model: objectives with task, direction and checked targets, plus guards.
-
-    Without a KPI the primary metric is the only objective (ranking only, no target). Objectives must
-    name metrics of the model's task profile (``binding.profile``); in phase 1 the evaluator reports that
-    task only. ``ValueError`` for an objective on another task, a metric the model does not report, a
-    direction against the task profile, a target outside the metric's bounds or a repeated metric.
-    """
-    spec, profile, tasks = binding.spec, binding.profile, default_tasks()
-    resolved = []
-    for goal in M.objectives(kpi) or [{"metric": spec.metric["id"]}]:
-        task = goal.get("task", profile)
-        if task != profile:
-            raise ValueError(
-                f"KPI objective {task}/{goal['metric']}: model {binding.model} is evaluated on "
-                f"{profile} "
-                "(objectives on its other tasks need the multi-task evaluator output, manifest v2)"
-            )
-        declared = tasks.metric(profile, goal["metric"])
-        if declared is None or goal["metric"] not in spec.metrics:
-            raise ValueError(
-                f"KPI metric {goal['metric']} is not reported for {profile}; "
-                f"use one of {list(spec.metrics)}"
-            )
-        if goal.get("direction", declared["direction"]) != declared["direction"]:
-            raise ValueError(
-                f"KPI metric {goal['metric']} is {declared['direction']}d by the task profile"
-            )
-        objective = {"task": profile, "metric": goal["metric"], "direction": declared["direction"]}
-        if goal.get("target") is not None:
-            _number(goal["target"], declared.get("bounds"), f"KPI target for {goal['metric']}")
-            objective["target"] = goal["target"]
-        resolved.append(objective)
-    if len({o["metric"] for o in resolved}) != len(resolved):
-        raise ValueError("Each KPI metric may appear once")
-    guards = deepcopy((kpi or {}).get("guards") or [])
-    return {"objectives": resolved, **({"guards": guards} if guards else {})}
 
 
 def kpi_stop(kpi):

@@ -1,0 +1,171 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The rounds of a workflow run for the plan's report (``khai.harness.cv.report.rounds.RunRounds``).
+
+The runs are real ones of the engine, with KHAI's own steps and a made-up model (``worker_image``): its score
+is 0.5, and 0.01 more for each row that it was trained on. The model fails on three queries: two of the group
+``accessory=black hat``, which the analysis always advises to mine for, and one of ``accessory=black bag``,
+for which it advises to generate from the second round on.
+"""
+
+from dataclasses import replace
+
+import pytest
+import yaml
+from cv_bench_support import BAGS, HATS, machine
+from cv_plan_support import inner, workflow_file
+from workflow_support import RTX
+
+from khai.core.workflow.names import RunState
+from khai.harness.cv.report.rounds import RunRounds
+
+SMALL = ("proxy", "mining_pool")  # the data of a plan without a test set
+MINING_LOOP = ("deft", "benchmark", "generate")  # its workflow file
+
+
+def rounds_of(site, run):
+    return RunRounds(site.store, site.objects).of(run)
+
+
+def test_each_round_of_the_loop_with_what_it_found_did_and_brought(cv_site):
+    site = cv_site()
+    plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})
+    run = site.drive(plan, workflow_file())
+    first, second = rounds_of(site, run)
+    assert (first["iteration"], second["iteration"]) == (1, 2)
+
+    # round 1 mines for all failures; round 2 generates for the bags and mines for the hats
+    shown = ("choice", "choice_causes", "seeds", "selected", "generated", "epochs")
+    assert [[one["action"][name] for name in shown] for one in (first, second)] == [
+        [["mine"], [], 3, 3, 0, 3],
+        [["mine", "generate"], ["accessory=black bag"], 2, 3, 2, 3],
+    ]
+    # every round trains on the rows of all rounds so far
+    shown = ("training_rows", "trained_rows", "trained_synthetic")
+    assert [[one["action"][name] for name in shown] for one in (first, second)] == [[3, 3, 0], [6, 8, 2]]
+    assert first["action"]["generation_seconds"] is None and second["action"]["generation_seconds"] > 0
+    assert (first["action"]["method"], first["action"]["top_k"]) == ("knn_embedding", 25)
+
+    # each round starts from the best model so far
+    metric = "retrieval_map"
+    scores = [
+        [one["effect"][name][metric] for name in ("metric_before", "metric_after")] for one in (first, second)
+    ]
+    assert scores == [[0.5, 0.53], [0.53, 0.58]]
+    assert first["effect"]["map_change"] == {"change": pytest.approx(0.03), "ci95": 0.0, "of": 6}
+    assert [one["effect"]["kept"] for one in (first, second)] == [True, True]
+    assert first["effect"]["miss_at_1_before"] == {"missed": 3, "of": 6}
+
+    # the failure groups, as they were before and after the round
+    hats, bags = first["root_causes"]["failures"]
+    assert (hats["group"], hats["failing"], hats["of"], hats["examples"]) == (
+        "accessory=black hat",
+        2,
+        6,
+        ["q1", "q2"],
+    )
+    assert bags["group_map"] == {"before": 0.5, "after": 0.53, "of": 1}
+    assert first["root_causes"]["analyzed_queries"] == 6
+
+    # the rounds used no more GPU time than the run, which also scored the start model
+    used = sum(one["cost"]["gpu_hours"] for one in (first, second)) * 3600
+    assert 0 < used < site.store.gpu_seconds("plan-7f3a91")
+
+
+def test_why_the_loop_ended_with_a_round(cv_site):
+    site = cv_site(model={"gain": -0.01})
+    run = site.drive(site.plan(roles=SMALL, chosen=site.methods()), workflow_file(*MINING_LOOP))
+    (only,) = rounds_of(site, run)
+    assert (only["effect"]["kept"], only["effect"]["check"]["cause"]) == (False, "no_gain")
+    assert only["action"]["generated"] is None  # the file has no step that generates
+
+
+def test_a_kind_of_failure_that_no_rule_covers_is_named(cv_site):
+    site = cv_site(model={"groups": [HATS, {**BAGS, "kind": "nobody.knows"}]})
+    run = site.drive(site.plan(roles=SMALL, chosen=site.methods()), workflow_file(*MINING_LOOP))
+    assert run.reason == "needs_review"
+    (only,) = rounds_of(site, run)
+    assert only["effect"]["check"] == {
+        "cause": "needs_review",
+        "reasons": ["no rule for the failures of the kind nobody.knows"],
+    }
+
+
+def test_a_round_that_was_cut_short_shows_what_was_done_in_it(cv_site):
+    site = cv_site()
+    site.docker().failures = {"rounds.train.r2": [{"code": "op_failed", "message": "out of memory"}]}
+    run = site.drive(site.plan(roles=SMALL, chosen=site.methods()), workflow_file(*MINING_LOOP))
+    assert run.state is RunState.ATTENTION
+    first, second = rounds_of(site, run)
+    assert (first["effect"]["kept"], second["effect"]["kept"]) == (True, None)
+    assert (second["action"]["selected"], second["action"]["trained_rows"]) == (3, None)
+    assert (second["effect"]["metric_before"]["retrieval_map"], second["effect"]["metric_after"]) == (
+        0.53,
+        {},
+    )
+    # while the run goes on, only the rounds that are over are shown
+    assert rounds_of(site, replace(run, state=RunState.RUNNING)) == [first]
+
+
+def test_a_round_that_ran_with_an_earlier_workflow_file(cv_site):
+    """The supervisor gave the mining step another name in the middle of the run."""
+    site = cv_site()
+    site.docker().failures = {"rounds.train.r2": [{"code": "op_failed", "message": "out of memory"}]}
+    plan, document = site.plan(roles=SMALL, chosen=site.methods()), workflow_file(*MINING_LOOP)
+    run = site.drive(plan, document)
+    before = rounds_of(site, run)
+    inner(document, "mine")["id"] = "pick"
+    inner(document, "collect")["inputs"]["mined"] = "${steps.pick.outputs.selection}"
+    site.engine.change(run.run_id, yaml.safe_dump(document), plan.compile(document).document, "another name")
+    run = site.engine.advance(run.run_id)
+    assert (run.state, run.version) == (RunState.ENDED, 2)
+    first, second = rounds_of(site, run)
+    assert first == before[0]
+    assert [one["action"]["selected"] for one in (first, second)] == [3, 3]
+    assert second["effect"]["metric_after"]["retrieval_map"] == 0.56
+
+
+def test_a_file_that_trains_without_a_loop_has_one_round(cv_site):
+    site = cv_site(machine("w1", RTX, RTX))
+    plan = site.plan(roles=("proxy", "training", "benchmark"), gpus=2)
+    run = site.drive(plan, workflow_file("train-only"))
+    (only,) = rounds_of(site, run)
+    action, effect = only["action"], only["effect"]
+    assert (action["trained_rows"], action["trained_synthetic"], action["selected"]) == (5, 0, None)
+    assert (effect["metric_before"]["retrieval_map"], effect["metric_after"]["retrieval_map"]) == (0.5, 0.55)
+    assert effect["kept"] is True
+    # the score of the start model is no part of the round
+    used = {one.key.step: one.gpu_seconds for one in site.store.tries(run.run_id)}
+    assert only["cost"]["gpu_hours"] * 3600 == pytest.approx(used["train"] + used["evaluate"])
+
+
+def test_a_file_that_only_mines_has_one_round_without_a_new_model(cv_site):
+    site = cv_site()
+    run = site.drive(site.plan(chosen=site.methods()), workflow_file("mining-only"))
+    (only,) = rounds_of(site, run)
+    assert (only["action"]["selected"], only["action"]["trained_rows"]) == (3, None)
+    assert (only["effect"]["metric_before"]["retrieval_map"], only["effect"]["metric_after"]) == (0.5, {})
+    assert [one["group"] for one in only["root_causes"]["failures"]] == [
+        "accessory=black hat",
+        "accessory=black bag",
+    ]
+
+
+@pytest.mark.parametrize("name", ["score-only", "gap-only"])
+def test_a_file_that_only_looks_at_a_model_has_no_round(cv_site, name):
+    site = cv_site()
+    assert rounds_of(site, site.drive(site.plan(roles=("proxy",)), workflow_file(name))) == []
+
+
+def test_the_methods_that_a_run_has_used(cv_site):
+    """A plan may have a method for synthetic data that no round needed. Then nothing went to its servers."""
+    site = cv_site()
+    plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"rounds": 1})
+    run = site.drive(plan, workflow_file())
+    used = RunRounds(site.store, site.objects).methods(run)
+    assert {module: one["name"] for module, one in used.items()} == {
+        "gap_analysis": "astra_attribute",
+        "mining": "knn_embedding",
+    }
+    assert used["gap_analysis"]["params"]["model"] == "a-vision-model"
+    assert used["mining"]["params"]["top_k"] == 25

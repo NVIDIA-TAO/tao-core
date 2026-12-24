@@ -33,9 +33,8 @@ from khai.core.cv.schema.packs import (
 )
 from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import FINAL_BENCHMARK_STEP, Method, Role, SearchMethod
-from khai.harness.cv.plan.data import location
+from khai.harness.cv.plan.data import location, sealed
 from khai.harness.cv.registries.bindings import HostBinding
-from khai.harness.cv.registries.workflows import Workflow
 from khai.harness.cv.schema import TEXT_SCHEMA, merged, require_schema
 from khai.harness.cv.targets import Gear
 
@@ -111,22 +110,6 @@ def pack_dataset(dataset: Any) -> dict[str, str]:
     """
     uri = location(dataset)
     return {"manifest": f"{uri}/{DATASET_MANIFEST_FILE}", "images": f"{uri}/{IMAGES_DIR}"}
-
-
-def sealed(dataset: Any) -> bool:
-    return isinstance(dataset, Mapping) and bool(dataset.get("sealed"))
-
-
-def held_out(role: str, dataset: Any) -> bool:
-    """A sealed role (the benchmark): never in the Data Gear's session request, only held out from mining."""
-    return role == Role.BENCHMARK.value or sealed(dataset)
-
-
-def staged_role(workflow: Workflow, role: str, dataset: Any) -> bool:
-    """Whether a Data Gear session of ``workflow`` stages ``role``: one the workflow reads or accepts, or a
-    held-out role (no role of the run may share samples with it). A role the workflow never reads is not
-    staged, so it is neither snapshot nor checked against the others."""
-    return role in {*workflow.dataset_roles, *workflow.optional_roles} or held_out(role, dataset)
 
 
 @dataclass(frozen=True)

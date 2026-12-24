@@ -8,8 +8,7 @@ program in the container (``khai-op``). Only the model is made up (``worker_imag
 """
 
 import pytest
-from container_support import benches
-from cv_bench_support import HATS, KEYS, CvBench, machine
+from cv_bench_support import HATS, machine
 from cv_plan_support import workflow_file
 from workflow_support import RTX
 
@@ -17,15 +16,6 @@ from khai.core.workflow.names import RunState
 
 SMALL = ("proxy", "mining_pool")  # the data of a plan without a test set
 MINING_LOOP = ("deft", "benchmark", "generate")  # its workflow file
-
-
-@pytest.fixture
-def cv_site(tmp_path, monkeypatch):
-    """Makes sites that run CV workflow files (``CvBench``)."""
-    for name in KEYS:
-        monkeypatch.setenv(name, f"the value of {name}")
-    with benches(tmp_path, CvBench, machine) as make:
-        yield make
 
 
 def failures(site):
@@ -72,7 +62,7 @@ def test_the_whole_loop_mines_generates_and_trains_on_the_rows_of_all_rounds(cv_
 
     # the gap analysis remembers the rounds, and what part of the pool they had used
     ledger = site.objects.read_json(run.delivered["ledger"])
-    assert ledger["rounds"] == [{"round": 1, "pool_used": 0.0}, {"round": 2, "pool_used": 0.25}]
+    assert [(one["round"], one["pool_used"]) for one in ledger["rounds"]] == [(1, 0.0), (2, 0.25)]
 
     # the test set: both models, and only after the loop
     assert site.engine.score("run-1").state is RunState.ENDED, failures(site)

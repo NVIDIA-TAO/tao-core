@@ -112,6 +112,7 @@ def test_a_repeated_call_gets_the_first_answer_and_does_nothing_again(bench):
 
     plan_id = created["plan_id"]
     bench.service.start(ANNA, plan_id, "executor-1")
+    bench.carry_on(plan_id)
     version = bench.service.compile(ANNA, "call-3", plan_id, "data", bench.file(plan_id))
     assert bench.service.compile(ANNA, "call-3", plan_id, "data", bench.file(plan_id)) == version
     assert len(bench.store.files(plan_id)) == 1
@@ -197,8 +198,25 @@ def test_a_right_file_and_a_resume_give_new_tries(bench):
     assert bench.status(plan_id) == "failed"
 
     bench.clock.now += 1
-    assert bench.service.resume(ANNA, bench.key(), plan_id)["status"] == "awaiting_decision"
+    assert bench.service.resume(ANNA, bench.key(), plan_id)["status"] == "running"
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "awaiting_decision"
     assert bench.compile(plan_id, document=wrong_file())["tries_left"] == 2
+
+
+def test_a_repair_that_was_wrong_too_often_can_be_tried_again_after_a_resume(bench):
+    bench.programs.plays["baseline"] = fails()
+    plan_id = bench.start()
+    bench.run(plan_id)
+    bench.carry_on(plan_id)
+    for _ in range(3):
+        bench.compile(plan_id, document=wrong_file())
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "failed"
+
+    bench.clock.now += 1
+    assert bench.service.resume(ANNA, bench.key(), plan_id)["status"] == "awaiting_decision"
+    assert bench.compile(plan_id)["version"] == 2  # the failed step still waits for its repair
 
 
 def test_only_a_file_that_was_checked_last_can_run(bench):
@@ -252,7 +270,10 @@ def test_a_supervisor_that_never_decides_ends_the_plan(bench):
     bench.service.record_run(ANNA, plan_id, {"agent": "supervisor", "report": "I cannot do it"})
     bench.work.carry_on(plan_id)
     assert bench.status(plan_id) == "failed"
-    assert "I cannot do it" in bench.reason(plan_id)
+    assert bench.reason(plan_id) == (
+        "the plan waits for the plan supervisor, which decides nothing: it needs the workflow file of its"
+        " first gear\nIt said: I cannot do it"
+    )
 
 
 def test_reports_from_before_the_last_decision_do_not_count_as_idle(bench):
@@ -390,6 +411,18 @@ def test_a_second_change_is_made_to_the_proposal_that_waits(bench):
     assert (shown["task"]["rounds"], shown["task"]["target"]) == (5, 0.8)
     other = bench.start(target=0.7)
     assert bench.service.replan(ANNA, bench.key(), other, {"rounds": 3}, "more")["task"]["target"] == 0.7
+
+
+def test_a_value_that_khai_had_added_is_still_not_the_users_after_a_change(bench):
+    plan_id = bench.start(target=0.8)
+    smaller = bench.service.replan(ANNA, bench.key(), plan_id, {"rounds": 1}, "one round is enough")
+    assert bench.store.plan(smaller["plan_id"]).spec["defaults_applied"] == ["gears", "gpu_hours", "hours"]
+
+    other = bench.start(target=0.7)
+    shown = bench.service.replan(ANNA, bench.key(), other, {"rounds": 5}, "more rounds")
+    assert shown["defaults_applied"] == ["gears", "gpu_hours", "hours"]
+    shown = bench.service.replan(ANNA, bench.key(), other, {"gpu_hours": 12.0}, "and more hours")
+    assert shown["defaults_applied"] == ["gears", "hours"]
 
 
 def test_a_change_of_a_plan_that_has_ended_is_a_new_plan_to_approve(bench):

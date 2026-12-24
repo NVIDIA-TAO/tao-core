@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""A CV plan that the user changes: the new request, and when the user has to approve it again."""
+
+import pytest
+from cv_plan_support import MODEL, endpoint
+from cv_request_support import cv_request
+
+from khai.core.errors import ValidationError
+from khai.harness.cv.methods import IMAGE_CHECKER, IMAGE_GENERATOR
+
+SECOND = {"id": "siglip2-pas-b", "model": MODEL}
+LATENCY = {"task": "system", "metric": "latency_ms", "max": 40}
+
+
+def changed(desk, change, **before):
+    """The approved plan of a request, and the draft of the request with ``change`` in it."""
+    plan = desk.plan(**before)
+    task = desk.requests.changed(desk.requests.draft(cv_request(desk.data, **before)), change)
+    return plan.spec, desk.requests.draft(task)
+
+
+def reasons(desk, change, **before):
+    """Why the user has to approve a change."""
+    return desk.requests.costs_more(*changed(desk, change, **before))
+
+
+# ---- the new request ---------------------------------------------------------------------------------------
+def test_a_change_only_touches_what_it_names(desk):
+    draft = desk.draft(deft_mining={"iterations": 3, "epochs": 2})
+    task = desk.requests.changed(draft, {"deft_mining": {"iterations": 1}})
+    assert task["deft_mining"] == {**draft["task"]["deft_mining"], "iterations": 1, "epochs": 2}
+    assert task["data"] == draft["task"]["data"]
+    assert draft["task"]["deft_mining"]["iterations"] == 3  # the draft itself stays as it is
+
+
+def test_new_data_and_a_new_model_take_the_whole_place_of_the_old_ones(desk):
+    draft = desk.draft()
+    task = desk.requests.changed(draft, {"data_root": "/data/other", "model": {"id": MODEL}})
+    assert "data" not in task and task["data_root"] == "/data/other"
+    assert task["model"] == {"id": MODEL}
+
+
+def test_the_settings_of_the_old_work_go_with_it(desk):
+    task = desk.requests.changed(desk.draft(), {"workflow": {"intent": {"analyze": True}}})
+    assert "deft_mining" not in task
+    assert task["workflow"] == {"intent": {"analyze": True}}
+
+
+def test_a_run_time_that_khai_had_added_is_not_taken_for_the_users(desk):
+    added = desk.requests.changed(desk.draft(), {"budget": {"gpu_hours": 3}})
+    assert added["budget"] == {"gpu_hours": 3}
+    own = desk.requests.changed(desk.draft(budget={"wall_clock_s": 7200}), {"budget": {"gpu_hours": 3}})
+    assert own["budget"] == {"gpu_hours": 3, "wall_clock_s": 7200}
+    given = desk.requests.changed(desk.draft(), {"budget": {"wall_clock_s": 3600}})
+    assert given["budget"]["wall_clock_s"] == 3600
+
+
+@pytest.mark.parametrize("change", [{}, "one round", None])
+def test_a_change_that_says_nothing_is_refused(desk, change):
+    with pytest.raises(ValidationError) as refused:
+        desk.requests.changed(desk.draft(), change)
+    assert refused.value.code == "invalid_change"
+
+
+# ---- a change that goes on at once -------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"deft_mining": {"iterations": 1}},
+        {"budget": {"gpu_hours": 2}},
+        {"budget": {"wall_clock_s": 3600}},
+        {"kpi": {"objectives": [{"target": 0.8}]}},
+        {"deft_mining": {"epochs": 1}},
+        {"decisions": {"no_gain_patience": 1}},
+        {"gpu_count": 1},
+    ],
+    ids=["rounds", "GPU-hours", "time", "easier target", "epochs", "patience", "GPUs"],
+)
+def test_a_change_that_only_makes_the_plan_smaller_needs_no_approval(desk, change):
+    before = {"deft_mining": {"epochs": 2}, "decisions": {"no_gain_patience": 2}, "gpu_count": 2}
+    assert reasons(desk, change, **before) == []
+
+
+def test_a_plan_with_a_target_less_needs_no_approval(desk):
+    both = {"objectives": [{"target": 0.85}], "guards": [LATENCY]}
+    assert reasons(desk, {"kpi": {"guards": []}}, kpi=both) == []
+
+
+# ---- a change that the user approves -----------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"budget": {"gpu_hours": 7.5}}, "the GPU budget goes from 5 to 7.5 GPU-hours"),
+        ({"budget": {"wall_clock_s": 14_400}}, "the longest run time goes from 2 hours to 4 hours"),
+        ({"deft_mining": {"iterations": 4}}, "the number of rounds goes from 2 to 4"),
+        ({"deft_mining": {"epochs": 3}}, "the number of epochs of each training goes from 2 to 3"),
+        (
+            {"decisions": {"no_gain_patience": 2}},
+            "the number of rounds in a row that may bring no better model goes from 1 to 2",
+        ),
+        ({"gpu_count": 2}, "the number of GPUs for each step goes from 1 to 2"),
+        ({"kpi": {"objectives": [{"target": 0.9}]}}, "the target for retrieval_map goes from 0.85 to 0.9"),
+        ({"kpi": {"guards": [LATENCY]}}, "a new target: latency_ms has to be 40 or less"),
+        ({"methods": {"gap_analysis": {"name": "task_metrics"}}}, "methods.gap_analysis.name changes from"),
+        ({"deft_mining": {"routed_kinds": ["attribute.violation"]}}, "deft_mining.routed_kinds changes from"),
+        ({"deployment": {"device": "thor"}}, "deployment.device changes from orin to thor"),
+    ],
+)
+def test_a_change_that_can_cost_more_or_does_something_new_says_what_it_is(desk, change, why):
+    before = {"budget": {"wall_clock_s": 7200}, "deft_mining": {"epochs": 2}, "gpu_count": 1}
+    found = reasons(desk, change, **before)
+    assert found and found[0].startswith(why), found
+
+
+def test_a_harder_limit_for_the_speed_is_a_harder_target(desk):
+    kpi = {"objectives": [{"target": 0.85}], "guards": [LATENCY]}
+    faster = {"kpi": {"guards": [{**LATENCY, "max": 30}]}}
+    slower = {"kpi": {"guards": [{**LATENCY, "max": 50}]}}
+    assert reasons(desk, faster, kpi=kpi) == ["the target for latency_ms goes from 40 to 30"]
+    assert reasons(desk, slower, kpi=kpi) == []
+
+
+def test_epochs_that_the_model_decides_may_be_more(desk):
+    assert reasons(desk, {"deft_mining": {"epochs": 1}}) == [
+        "the number of epochs of each training goes from as many as the model says to 1"
+    ]
+
+
+def test_another_model_has_to_be_approved(desk):
+    desk.change(bindings=[SECOND])
+    more = {"model": {"candidates": [MODEL, SECOND["id"]], "max_candidates": 2}}
+    found = reasons(desk, more)
+    assert found[0] == "the number of models to try goes from 1 to 2"
+    assert any(line.startswith("model.candidates changes from") for line in found)
+
+
+def test_other_data_has_to_be_approved(desk):
+    roles = ("proxy", "mining_pool")
+    other = {"proxy": str(desk.data / "proxy"), "mining_pool": str(desk.data / "training")}
+    [why] = reasons(desk, {"data": other}, roles=roles)
+    assert why == f"data.mining_pool.uri changes from {desk.data}/mining_pool to {desk.data}/training"
+
+
+def test_other_work_says_only_what_it_does_besides(desk):
+    """Neither the training that it does not do any more, nor the servers that it does not call."""
+    settings = {"deft_mining": {"epochs": 2}}
+    analyze = {"workflow": {"intent": {"analyze": True}}}
+    [why] = reasons(desk, analyze, **settings)
+    assert why.startswith("the work changes from DEFT loop")
+
+    score = {"workflow": {"intent": {"evaluate": True}}}
+    [why, server] = reasons(desk, analyze, **score)
+    assert why.startswith("the work changes from")
+    assert server == "the server vision_model changes from none to a-vision-model at http://vision.example/v1"
+
+
+def test_a_server_that_the_site_has_changed_has_to_be_approved(desk):
+    plan = desk.plan()
+    draft = desk.requests.draft(cv_request(desk.data))
+    task = desk.requests.changed(draft, {"deft_mining": {"iterations": 1}})
+    newer = {**endpoint(IMAGE_GENERATOR), "model": "a-newer-one"}
+    desk.change(sdg_endpoint={"generator": newer, "verifier": endpoint(IMAGE_CHECKER)})
+    assert desk.requests.costs_more(plan.spec, desk.requests.draft(task)) == [
+        "the server image_generator changes from an-image-model at http://draw.example/v1 to a-newer-one at"
+        " http://draw.example/v1"
+    ]

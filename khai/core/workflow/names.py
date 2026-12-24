@@ -118,8 +118,9 @@ _OUTSIDE = frozenset({Cause.WORKER_LOST, Cause.WORKER_NOT_READY, Cause.IMAGE_PUL
 class PlanStatus(_Name):
     """Where a plan is.
 
-    ``QUEUED``: approved, not started. ``RUNNING``: a workflow runs, or waits for a problem outside KHAI to be
-    fixed, or the test set is scored. ``AWAITING_DECISION``: the plan supervisor has to act.
+    ``QUEUED``: approved, not started. ``RUNNING``: KHAI works on it. It gets what the next gear needs, drives
+    a workflow or scores the test set, or it waits for a problem outside KHAI to be fixed.
+    ``AWAITING_DECISION``: the plan supervisor has to act.
     ``AWAITING_ANSWER``: the user has to answer a question. ``STOPPING``: running steps are being stopped.
 
     The others are the ways to end. ``CANDIDATE_FOUND``: the target is met. ``EXHAUSTED``: it is not, and

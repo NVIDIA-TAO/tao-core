@@ -163,6 +163,7 @@ def astra_endpoint(defaults: Mapping[str, Any], methods: Mapping[str, Any]) -> M
 __all__ = [
     "IMAGE_CHECKER",
     "IMAGE_GENERATOR",
+    "NEEDED_SERVERS",
     "SERVERS",
     "VISION_MODEL",
     "VOCABULARY_METHODS",

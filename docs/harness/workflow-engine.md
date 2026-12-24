@@ -113,8 +113,9 @@ A run is `ready`, `running`, `attention` (it stands still until someone decides)
 - **The budget counts every GPU** (`budget.py`): GPUs × the time the program runs, over all gears and workers. A
   step without a GPU costs nothing. No round starts that would not fit, going by the last one.
 - **The same work is done once** (`fingerprints.py`): a saved result is taken when nothing that made it has
-  changed. Files count by their content, not by their address. A card can limit this to the same plan or switch
-  it off (`reuse`).
+  changed. Files count by their content, not by their address; a file that lists other files, such as a data set, is
+  stored with KHAI's own addresses in it for that (`ObjectStore.located`). A card can limit this to the same plan or
+  switch it off (`reuse`).
 - **One driver for each run**, by a file lock.
 
 The database (`store.py` and `schema.py`, SQLite, schema version 1) has the runs, the versions of their files, every try

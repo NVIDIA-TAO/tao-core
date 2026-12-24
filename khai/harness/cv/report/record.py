@@ -33,8 +33,11 @@ from khai.core.cv.vocab import Operation
 # that generated's verifier pass rate (``verifier_pass_rate`` of ``verifier_judged``) and generation time;
 # v0.8 a round may mine and generate: its ``choice`` names the steps that got failures (``actions``, was one
 # ``action``); v0.9 the test set's score (``final.test``); v0.10 the delivered model file's size
-# (``final.model.size_bytes``; an older record has none)
-SCHEMA_VERSION = "khai.run-record.v0.10"
+# (``final.model.size_bytes``; an older record has none); v0.11 the stop case says why the rounds ended
+# (``ROUNDS_ENDED``) and what went wrong in a plan that failed (``problem``), the plan's targets besides the
+# KPI (``header.other_targets``), which checkpoint a gap analysis looked at, and the test set may have no
+# score of the start checkpoint (``baseline`` None)
+SCHEMA_VERSION = "khai.run-record.v0.11"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -96,18 +99,31 @@ ONE_RUN = "one training run per round"
 SCORE_COLUMNS = 4  # tuning-set metrics the report's table of rounds shows, the KPI first
 METRIC_LABELS = {"retrieval_map": "mAP", "recall_at_1": "rank-1", "recall_at_5": "rank-5"}  # its column names
 
+# Why the rounds of a plan ended, as the workflow engine says it (in older records all are ``teachers_tried``)
+ROUNDS_ENDED = {
+    "max_rounds": "stop when every round of the plan has run",
+    "no_gain": "stop when as many rounds in a row as the plan allows brought no better model",
+    "no_failures": "stop when the gap analysis finds nothing left to fix",
+    "needs_review": "stop when no rule says what to do with a kind of failure: a person has to look",
+    "no_data_left": "stop when a round finds no new row to train on",
+}
 # How each stop case is decided (``stop_case``) and what it says.
 STOP_RULES = {
+    **ROUNDS_ENDED,
     "target_met": "stop when a candidate meets every target",
     "teachers_tried": "stop when every allowed teacher was tried without meeting the targets",
     "budget": "stop when the GPU-hours are used",
     "wall_time": "stop when the plan's maximum runtime is used",
     "user_stop": "stop when the user asks",
+    "supervisor": "stop when the plan supervisor ends the plan with the best model so far",
     "worker_failed": "stop when the worker fails its check before a gear runs",
+    "not_repaired": "stop when something fails that neither KHAI nor the plan supervisor can repair",
     "step_failed": "stop when a step fails in a workflow that judges no candidate (it does not resume)",
     "completed": "stop when the workflow's steps have run (it judges no candidate)",
     "running": "the plan is still running",
 }
+
+STEP_STOPS = "stop when a step of the workflow says so"  # with a reason that is not in the list above
 
 VOCABULARY = {
     "data_roles": {
@@ -188,13 +204,16 @@ def data_of(data: Mapping[str, Any], skipped: set[str]) -> dict[str, Any]:
 def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     """The run record of ``plan``: a mapping the loop service assembles from its store, with
     ``plan_id``, ``status``, ``resumable`` (whether ``resume_plan`` takes it), ``reason`` (the plan
-    supervisor's words), ``generated_at``, ``data``
+    supervisor's words), ``problem`` (what went wrong, for a plan that failed), ``generated_at``, ``data``
     (the request's datasets by role), ``kpi`` (``metric``, ``target``, ``direction``, judged ``value``,
     ``met``; ``target`` and ``met`` None when the plan was given no target: it reports what it measured),
+    ``other_targets`` (the plan's targets besides the KPI, judged in the same way; none when not given),
     ``budget`` (``gpu_hours``, ``gpu_hours_used``, ``max_teachers``, ``teachers_used`` and, when the plan
     records them, the GPUs its GPU-hours count, ``gpu_count`` and ``gpu_count_basis``, and its maximum
     runtime, ``wall_clock_s``),
-    ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``), ``delivered``
+    ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``), ``stop`` (the stop
+    case, such as a name in ``STOP_RULES``, when the one who ran the plan knows it; else ``stop_case`` finds
+    it from the status and the budget), ``delivered``
     (the model card, or None while the plan runs), ``unjudged`` (the workflow judges no candidate: it
     keeps what it trained, ``Workflow.profile``), ``trains`` (the workflow has a training step; True
     when not given), ``planning_model`` (its ``calls`` and tokens tagged
@@ -216,7 +235,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     causes = _causes(rounds)
     base, unexplained = _failure_base(rounds)
     kpi, budget = plan["kpi"], plan["budget"]
-    case = stop_case(plan["status"], bool(kpi["met"]), budget)
+    case = plan.get("stop") or stop_case(plan["status"], bool(kpi["met"]), budget)
     if case == "worker_failed" and not plan["resumable"]:  # a failed workflow step: nothing to resume
         case = "step_failed"
     unjudged = bool(plan.get("unjudged"))
@@ -245,11 +264,13 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             "status": plan["status"],
             "stop": {
                 "case": case,
-                "rule": STOP_RULES[case],
-                "observed": _observed(case, budget),
+                "rule": STOP_RULES.get(case, STEP_STOPS),
+                "observed": _observed(case, budget, rounds),
+                "problem": plan.get("problem"),
                 "planner_note": plan.get("reason"),
             },
             "target_met": kpi["met"],
+            "other_targets": [dict(one) for one in plan.get("other_targets") or ()],
             "headline": {
                 "metric": kpi["metric"],
                 "data_role": TUNING,
@@ -295,7 +316,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         "root_causes": causes,
         "unexplained_share": unexplained,
         "iterations": {r["key"]: {**_iteration(r, kpi["metric"]), **_aim(r, route)} for r in rounds},
-        "next_actions": _next_actions(case, causes, rounds),
+        "next_actions": _next_actions(case, causes, rounds, loop=outcome is None),
         "do_not_retry": [
             {
                 "cause": key,
@@ -446,21 +467,25 @@ def render(record: Mapping[str, Any]) -> str:
     """``report.md`` from the record alone: the first screen, then the detail."""
     header, final = record["header"], record["final"]
     headline, stop = header["headline"], header["stop"]
-    verdicts = {True: "reached the target", False: "short of the target", None: "no target given"}
-    verdict = verdicts[header["target_met"]]
     lines = [
-        f"# KHAI run {header['run_id']}: {verdict}",
+        f"# KHAI run {header['run_id']}: {_standing(header)}",
         "",
         f"_Record {header['record_state']}, {header['generated_at']}._",
         "",
         f"- **Why it stopped:** {stop['case'].replace('_', ' ')} ({stop['rule']}; {stop['observed']})",
+        *([f"- **What went wrong:** {_nested(stop['problem'])}"] if stop.get("problem") else []),
         f"- **{headline['metric']} on the tuning set:** {_fmt(headline['start'])} → {_fmt(headline['end'])}"
         f"{_change_text(headline['change'])}; target {_goal(headline)}"
-        + (f", short by {_fmt(headline['gap'])}" if header["target_met"] is False else ""),
+        + (f", short by {_fmt(headline['gap'])}" if headline["gap"] else ""),
         *(
             [f"- **Change from the baseline:** {_change_pair(headline)}"]
             if headline.get("absolute_change") is not None
             else []
+        ),
+        *(
+            f"- **{one['metric']}:** {'not measured' if one['value'] is None else _fmt(one['value'])}; "
+            f"target {_goal(one)}"
+            for one in header.get("other_targets") or ()
         ),
         f"- **Test set:** {header['test_set']}",
         f"- **Model to use:** {_model_text(final, stop['case'])}",
@@ -730,6 +755,16 @@ def _failure_base(rounds: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] |
     return None, None
 
 
+def _standing(header: Mapping[str, Any]) -> str:
+    """How the plan stands with its targets, for the title of the report."""
+    met = [header["target_met"], *(one["met"] for one in header.get("other_targets") or ())]
+    if False not in met:
+        return "reached the target" if True in met else "no target given"
+    if header["target_met"] is not False:
+        return "not every target is reached"
+    return "not measured against the target" if header["headline"]["end"] is None else "short of the target"
+
+
 def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
     effect, action = record["effect"], record["action"]
     before, after = _metric(effect["metric_before"], metric), _metric(effect["metric_after"], metric)
@@ -776,9 +811,9 @@ def _added(action: Mapping[str, Any]) -> int | None:
 
 def _aim(record: Mapping[str, Any], route: Mapping[str, str]) -> dict[str, Any]:
     """What a round aimed at and how: the failure groups it generated images for when its router sent it
-    some, and the failed searches of the others when it also mined; else ``route`` (mining every failed
-    search, or training on the user's training set); with the router's ``choice`` (actions, share,
-    reason) when it made one."""
+    some, and the failed searches of the others when it also mined; the user's training set when it trained
+    without rows of its own; else ``route`` (mining every failed search, or training on the user's training
+    set); with the router's ``choice`` (actions, share, reason) when it made one."""
     action = record["action"]
     actions = action.get("choice")
     made = ", ".join(action.get("choice_causes") or [])
@@ -790,7 +825,8 @@ def _aim(record: Mapping[str, Any], route: Mapping[str, str]) -> dict[str, Any]:
     elif actions and GENERATE in actions:
         aim = {"aimed_at": made, "how": GENERATED}
     else:
-        aim = dict(route)
+        own_rows = action.get("selected") is not None or action.get("generated") is not None
+        aim = dict(TRAINED if action.get("trained_rows") is not None and not own_rows else route)
     if actions is not None:
         aim["choice"] = {
             "actions": actions,
@@ -822,8 +858,11 @@ def _hours(record: Mapping[str, Any]) -> float | None:
     """The round's GPU-hours as the plan's budget counts them: the hours its GPU Jobs ran
     (``cost.execution_seconds``) times the GPUs the budget counts (``cost.gpus``; 1 for a round of a
     plan whose budget counts none). None for a round recorded before its Jobs' run time was kept: its
-    ``gpu_seconds`` alone are the GPUs each Job used, not those the budget counts."""
+    ``gpu_seconds`` alone are the GPUs each Job used, not those the budget counts. A round of the workflow
+    engine says its ``gpu_hours`` itself."""
     cost = record.get("cost") or {}
+    if "gpu_hours" in cost:
+        return cost["gpu_hours"]
     seconds = cost.get("execution_seconds")
     return seconds * (cost.get("gpus") or 1) / 3600 if seconds is not None else None
 
@@ -875,7 +914,7 @@ def _outcome(
     return {
         "workflow": {"id": workflow["id"], "title": workflow["title"], "steps": list(workflow["steps"])},
         "evaluation": _evaluation(given.get("metrics") or {}, kpi, checkpoint),
-        "gap_analysis": _gap_analysis(given.get("gap_report"), files.get("gap_report")),
+        "gap_analysis": _gap_analysis(given.get("gap_report"), files.get("gap_report"), card, checkpoint),
         "mining": _mining((card or {}).get("mined"), rounds),
     }
 
@@ -897,10 +936,13 @@ def _evaluation(
     }
 
 
-def _gap_analysis(report: Any, file: str | None) -> dict[str, Any] | None:
+def _gap_analysis(
+    report: Any, file: str | None, card: Mapping[str, Any] | None = None, delivered: str | None = None
+) -> dict[str, Any] | None:
     """A summary of the delivered gap analysis (the analyzer's result, ``gap_report.json``): the samples it
-    analysed and how many have a failure, the analyzer, its failure groups per kind and the first
-    ``TOP_FAILURES`` by its rank, and its limitations; None without one."""
+    analysed and how many have a failure, whose failures they are (``checkpoint``: ``START``, or the
+    ``delivered`` round; None when the report does not say, or while the plan runs), the analyzer, its failure
+    groups per kind and the first ``TOP_FAILURES`` by its rank, and its limitations; None without one."""
     if not isinstance(report, Mapping):
         return None
     nested, provenance = _mapping(report.get("gap_report")), _mapping(report.get("provenance"))
@@ -911,10 +953,13 @@ def _gap_analysis(report: Any, file: str | None) -> dict[str, Any] | None:
     analyzed = report.get("sample_count")
     # As in the rounds: a hardness threshold counts another population than the failure groups.
     failed = nested.get("bad_sample_count") if not nested.get("threshold") else None
-    role = _mapping(report.get("context")).get("dataset_role")
+    context = _mapping(report.get("context"))
+    role, analyzed_model = context.get("dataset_role"), _mapping(context.get("checkpoint")).get("sha256")
+    known = card is not None and analyzed_model is not None
     return {
         "file": file,
         "data_role": ROLES[role]["role"] if role in ROLES else TUNING,
+        "checkpoint": (delivered if analyzed_model == card.get("sha256") else START) if known else None,
         "analyzer": nested.get("analyzer") or provenance.get("analyzer"),
         "analyzer_version": nested.get("analyzer_version") or provenance.get("analyzer_version"),
         "model": nested.get("model"),
@@ -1019,8 +1064,9 @@ def _final(
 
 def _test(test: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """``final.test``: a scored benchmark's ``metric`` with the ``winner``'s and the ``baseline``'s score
-    on it, their ``change`` (winner minus baseline), how many queries it averages (``of``), the scored
-    ``checkpoint`` and its ``gpu_hours``, as the test role (``data_role``); a failed one's ``reason``;
+    on it (None: that one was not scored), their ``change`` (winner minus baseline), how many queries it
+    averages (``of``), the scored ``checkpoint`` and its ``gpu_hours``, as the test role (``data_role``); a
+    failed one's ``reason``;
     None when it was not scored (``header.test_set`` says why)."""
     if test is None or test.get("status") not in (SCORED, FAILED):
         return None
@@ -1032,8 +1078,8 @@ def _test(test: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "dataset": "benchmark",
         "metric": test["metric"],
         "winner": test["winner"],
-        "baseline": test["baseline"],
-        "change": test["winner"] - test["baseline"],
+        "baseline": test.get("baseline"),
+        "change": changes(test.get("baseline"), test["winner"])["absolute_change"],
         "of": test.get("of"),
         "checkpoint": test.get("checkpoint"),
         "gpu_hours": test.get("gpu_hours"),
@@ -1045,12 +1091,14 @@ def test_set(test: Mapping[str, Any] | None) -> str:
     failed or was not scored, or that it is being scored (None: ``TEST_NOT_RECORDED``)."""
     status = (test or {}).get("status")
     if status == SCORED:
-        change, of = test["winner"] - test["baseline"], test.get("of")
+        winner, baseline, of = test["winner"], test.get("baseline"), test.get("of")
         queries = f", {_fmt(of)} queries" if of is not None else ""
+        start = "the baseline has no score on it"
+        if baseline is not None:
+            start = f"baseline {_fmt(float(baseline))}, change {_signed(winner - baseline)}"
         return (
-            f"{test['metric']} {_fmt(float(test['winner']))} on the held-out benchmark{queries}, independent"
-            f" of tuning (scored once, after the final checkpoint was chosen); baseline"
-            f" {_fmt(float(test['baseline']))}, change {_signed(change)}"
+            f"{test['metric']} {_fmt(float(winner))} on the held-out benchmark{queries}, independent of"
+            f" tuning (scored once, after the final checkpoint was chosen); {start}"
         )
     if status == FAILED:
         return f"failed: {test.get('reason') or 'no reason recorded'}"
@@ -1071,23 +1119,36 @@ def _test_set(test: Mapping[str, Any] | None, given: bool, case: str) -> str:
     return test_set(test)
 
 
-def _observed(case: str, budget: Mapping[str, Any]) -> str:
+def _observed(case: str, budget: Mapping[str, Any], rounds: Sequence[Mapping[str, Any]]) -> str:
     used = f"{budget['gpu_hours_used']:.2f} of {budget['gpu_hours']} GPU-hours used"
     if case == "teachers_tried":
         return f"{budget['teachers_used']} of {budget['max_teachers']} teachers tried; {used}"
+    if case in ROUNDS_ENDED:
+        ran = f"{len(rounds)} round{'' if len(rounds) == 1 else 's'} ran"
+        return "; ".join([*_review(case, rounds), ran, used])
     return used
 
 
+def _review(case: str, rounds: Sequence[Mapping[str, Any]]) -> list[str]:
+    """What a person has to look at, in the words of the last round."""
+    if case != "needs_review" or not rounds:
+        return []
+    return list(rounds[-1]["effect"]["check"].get("reasons") or ())
+
+
 def _next_actions(
-    case: str, causes: Mapping[str, Mapping[str, Any]], rounds: Sequence[Mapping[str, Any]]
+    case: str,
+    causes: Mapping[str, Mapping[str, Any]],
+    rounds: Sequence[Mapping[str, Any]],
+    loop: bool = True,
 ) -> list[dict[str, Any]]:
-    """Next steps from the stop case and the causes' statuses (rules, in this order)."""
+    """Next steps from the stop case and the causes' statuses (rules, in this order). ``loop``: the plan runs
+    the DEFT loop, which can have more rounds."""
     if case in ("target_met", "completed", "running"):
         return []
-    if case == "worker_failed":
-        return [
-            {"who": "you", "what": "fix the worker, then ask KHAI to resume the plan", "from_cause": None}
-        ]
+    if case in ("worker_failed", "not_repaired"):
+        what = "the worker" if case == "worker_failed" else "what the error names"
+        return [{"who": "you", "what": f"fix {what}, then ask KHAI to resume the plan", "from_cause": None}]
     if case == "step_failed":
         return [
             {
@@ -1099,8 +1160,9 @@ def _next_actions(
     hours = [h for h in (_hours(r) for r in rounds) if h is not None]
     per_round = sum(hours) / len(hours) if hours else None
     actions = []
+    another_helps = case == "max_rounds" or case not in ROUNDS_ENDED
     for key, cause in list(causes.items())[:TOP_CAUSES]:
-        if cause["status"] == "open":
+        if cause["status"] == "open" and another_helps:
             actions.append(
                 {
                     "who": "KHAI",
@@ -1119,6 +1181,17 @@ def _next_actions(
         actions.append({"who": "you", "what": "allow a longer maximum runtime", "from_cause": None})
     if case == "teachers_tried":
         actions.append({"who": "you", "what": "allow another teacher or more rounds", "from_cause": None})
+    if case in ROUNDS_ENDED:
+        look = "; ".join(_review(case, rounds)) or "a kind of failure that no rule covers"
+        more = "allow more rounds" if loop else "train longer or on more data, or run the DEFT loop"
+        what = {
+            "max_rounds": more,
+            "no_gain": "add other images to the data pool, or allow another model",
+            "no_failures": "check the target and the tuning set: the gap analysis finds nothing left to fix",
+            "needs_review": f"look at the failures in the gap report: {look}",
+            "no_data_left": "add new images to the data pool",
+        }[case]
+        actions.insert(0, {"who": "you", "what": what, "from_cause": None})
     return actions
 
 
@@ -1126,6 +1199,11 @@ def _fmt(value: Any) -> str:
     if isinstance(value, float):
         return f"{value:.3f}" if abs(value) < 100 else f"{value:,.0f}"
     return "n/a" if value is None else f"{value:,}" if isinstance(value, int) else str(value)
+
+
+def _nested(text: str) -> str:
+    """A text of one or more lines as one item of a list: the lines after the first are indented."""
+    return text.replace("\n", "\n  ")
 
 
 def _tokens(usage: Mapping[str, Any] | None) -> str:
@@ -1210,7 +1288,7 @@ def _outcome_lines(record: Mapping[str, Any]) -> list[str]:
     if outcome["evaluation"]:
         lines += _evaluation_lines(outcome["evaluation"], record)
     if outcome["gap_analysis"]:
-        lines += _gap_lines(outcome["gap_analysis"])
+        lines += _gap_lines(outcome["gap_analysis"], (record["final"] or {}).get("checkpoints") or {})
     elif final and "analyze" in workflow["steps"]:
         lines += ["", "### Gap analysis", "", "No gap report was delivered."]
     if outcome["mining"]:
@@ -1253,9 +1331,13 @@ def _evaluation_lines(evaluation: Mapping[str, Any], record: Mapping[str, Any]) 
     return lines
 
 
-def _gap_lines(gap: Mapping[str, Any]) -> list[str]:
+def _gap_lines(gap: Mapping[str, Any], checkpoints: Mapping[str, Any]) -> list[str]:
     analyzer = " ".join(str(part) for part in (_short(gap["analyzer"]), gap["analyzer_version"]) if part)
     found = f"{_fmt(gap['analyzed'])} {gap['data_role']}-set samples analysed"
+    checkpoint = gap.get("checkpoint")
+    if checkpoint is not None and checkpoints.get("delivered") != START:  # the plan has more than one
+        whose = "the start checkpoint" if checkpoint == START else f"the checkpoint of round {checkpoint}"
+        found += f", as scored with {whose}"
     if gap["failed"] is not None:
         found += f"; {_fmt(gap['failed'])} have at least one failure ({_pct(gap['failed_share'])})"
     groups, kinds = gap["failure_groups"], len(gap["by_kind"])

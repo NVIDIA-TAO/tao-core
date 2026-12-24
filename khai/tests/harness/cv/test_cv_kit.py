@@ -224,6 +224,12 @@ def test_the_router_knows_whether_the_file_generates():
     assert route == {"kinds": kinds, "generate": False, "groups": []}
 
 
+def test_a_plan_can_be_about_some_kinds_of_failure_only():
+    narrows = {"kinds": ["retrieval.low_ap"], "only_kinds": ["retrieval.low_ap"]}
+    route = compiled(loop(), narrows=narrows)["route"]["with"]
+    assert route == {**narrows, "generate": False, "groups": []}
+
+
 @pytest.mark.parametrize("id, wrong, right", [("mine", "generate", "mine"), ("generate", "mine", "generate")])
 def test_a_step_reads_the_failures_that_were_sent_to_it(id, wrong, right):
     given = f"${{steps.route.outputs.to_{wrong}}}"
@@ -296,6 +302,40 @@ def test_the_best_model_comes_with_its_score():
     document["deliver"]["best"] = "${vars.best.checkpoint}"
     assert cv_plan().problems(document) == [
         "deliver.best: takes khai.evaluation, but ${vars.best.checkpoint} is model-checkpoint"
+    ]
+
+
+def test_a_plan_whose_new_model_needs_no_score_hands_on_the_model_itself():
+    """The user asked for a training and nothing else."""
+    document = workflow_file("train-only", "evaluate", "keep")
+    model = "${steps.train.outputs.checkpoint}"
+    inner(document, "best-on-benchmark")["inputs"]["checkpoint"] = model
+    del document["deliver"]["best"]
+    shape = {"roles": ("proxy", "training", "benchmark"), "rounds": None}
+    plan, unscored = cv_plan(**shape), cv_plan(**shape, narrows={"scores_model": False})
+    missing = "deliver: a file that trains hands on its best model"
+    assert plan.problems(document) == [missing]
+    assert unscored.problems(document) == [f"{missing}. Add this line:  best: {model}"]
+
+    document["deliver"]["best"] = model
+    assert plan.problems(document) == [
+        f"deliver.best: takes khai.evaluation, but {model} is model-checkpoint"
+    ]
+    assert unscored.compile(document).document["delivers"]["best"] == "model-checkpoint"
+    inner(document, "best-on-benchmark")["inputs"]["checkpoint"] = "${plan.start_checkpoint}"
+    assert unscored.problems(document) == [
+        f"final: must score the model that is handed on as best. Its checkpoint is {model}"
+    ]
+
+
+def test_a_trained_model_that_was_only_scored_is_found():
+    document = workflow_file("train-only", "keep")
+    del document["deliver"]["best"]
+    inner(document, "best-on-benchmark")["inputs"]["checkpoint"] = "${steps.train.outputs.checkpoint}"
+    plan = cv_plan(roles=("proxy", "training", "benchmark"), rounds=None)
+    assert plan.problems(document) == [
+        "deliver: a file that trains hands on its best model."
+        " Add this line:  best: ${steps.evaluate.outputs.evaluation}"
     ]
 
 

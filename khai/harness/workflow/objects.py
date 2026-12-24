@@ -141,11 +141,17 @@ class ObjectStore:
 
     def located(self, value: Any) -> Any:
         """``value`` with the place of each stored file in this store: a program names a file by the place
-        where it saw it. ``ValueError`` for a file that the store does not hold."""
+        where it saw it. A container is stored again with the places of its files here. So the same data
+        always has the same checksum, and what was made with it can be used again. ``ValueError`` for a file
+        that the store does not hold."""
         if is_artifact(value):
             held = self.held(str(value["sha256"]), value["schema"])
             if held is None:
                 raise ValueError(f"it names the file {value['sha256']}, which KHAI does not have")
+            if held["schema"] in self.CONTAINERS:
+                named = self.read_json(held)
+                placed = self.located(named)
+                held = held if placed == named else self.put_json(placed, held["schema"])
             return {**value, **held}
         if isinstance(value, Mapping):
             return {name: self.located(child) for name, child in value.items()}

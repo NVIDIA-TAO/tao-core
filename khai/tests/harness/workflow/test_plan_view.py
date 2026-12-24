@@ -36,6 +36,8 @@ def test_the_status_says_who_has_to_act_next(gateway):
     seen = [bench.view(plan_id)["next"]]
     bench.service.start(ANNA, plan_id, "executor-1")
     seen.append(bench.view(plan_id)["next"])
+    bench.carry_on(plan_id)
+    seen.append(bench.view(plan_id)["next"])
     change = bench.service.post_command(ANNA, bench.key(), plan_id, CommandKind.CHANGE, "hurry")
     seen.append(bench.view(plan_id)["next"])
     report = {"agent": "supervisor", "report": "I do", "command_id": change["command_id"]}
@@ -44,11 +46,12 @@ def test_the_status_says_who_has_to_act_next(gateway):
     seen.append(bench.view(plan_id)["next"])
     bench.carry_on(plan_id)
     seen.append(bench.view(plan_id)["next"])
-    assert seen == ["queued", "decide", "command", "wait", "done"]
+    assert seen == ["queued", "wait", "decide", "command", "wait", "done"]
 
 
 def test_a_decision_comes_with_the_facts_it_needs(gateway):
     bench = gateway(**scores(0.5, 0.7))
+    bench.site["change"] = ["Give the step train the file's epochs."]
     plan_id = bench.start(gears=["data", "more"], gpu_hours=2.0, hours=3.0)
     bench.run(plan_id)
     assert "standing" not in bench.view(plan_id)  # nothing to decide while a gear runs
@@ -64,6 +67,7 @@ def test_a_decision_comes_with_the_facts_it_needs(gateway):
         "skill": "toy",
         "start_from": "workflow.yaml",
         "leave_out": (),
+        "change": ("Give the step train the file's epochs.",),
         "why": "the target is not met",
     }
     assert view["plan_values"]["rounds"] == 2

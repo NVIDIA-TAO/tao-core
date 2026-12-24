@@ -82,9 +82,9 @@ def ledger(rules, status="open", **advice):
     return rules.objects.put_json({"schema_version": "khai.root-cause-ledger.v1", "causes": causes})
 
 
-def routed(rules, gaps, *, generate=True, groups=(HATS, BAGS)):
+def routed(rules, gaps, *, generate=True, groups=(HATS, BAGS), **more):
     """The routing of a report."""
-    settings = {"kinds": [KIND], "generate": generate, "groups": list(groups)}
+    settings = {"kinds": [KIND], "generate": generate, "groups": list(groups), **more}
     given = rules.run(ROUTE, {"gaps": gaps}, settings, {"miner": "mine.a-model"})
     for name in ("to_mine", "to_generate"):
         if given[name] is not None:
@@ -138,6 +138,13 @@ def test_a_failure_of_an_unknown_kind_goes_to_a_person(rules):
     assert given["status"] == "needs_review"
     given = routed(rules, report(("?", 1, "nobody.knows")))
     assert (given["status"], given["to_mine"], given["to_generate"]) == ("needs_review", None, None)
+
+
+def test_a_plan_about_one_kind_of_failure_leaves_the_others_out(rules):
+    others = ("?", 1, "nobody.knows")
+    given = routed(rules, report((HATS, 2), others), only_kinds=[KIND])
+    assert given["status"] == "proposed" and sent(given["to_mine"]) == {"F-1": "mine.a-model"}
+    assert routed(rules, report(others), only_kinds=[KIND])["status"] == "no_action"
 
 
 def test_no_failure_is_nothing_to_do(rules):

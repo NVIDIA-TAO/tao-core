@@ -14,7 +14,7 @@ from enum import Enum
 from typing import Any
 
 from khai.core.errors import NotFoundError
-from khai.core.workflow.names import CommandKind, PlanStatus
+from khai.core.workflow.names import CommandKind, PlanStatus, Reason
 from khai.harness.workflow.plans.records import (
     AgentReport,
     Decision,
@@ -308,12 +308,17 @@ def _fields(row: sqlite3.Row, *json_columns: str) -> dict[str, Any]:
 
 
 def _plan(row: sqlite3.Row) -> Plan:
-    one = _fields(row, "spec", "limits", "settings", "decision", "delivery")
+    one = _fields(row, "spec", "limits", "settings", "prepared", "decision", "delivery")
     one["status"], one["limits"] = PlanStatus(one["status"]), PlanLimits(**one["limits"])
     if one["decision"] is not None:
-        status = one["decision"]["status"]
-        one["decision"] = Decision(**{**one["decision"], "status": PlanStatus(status) if status else None})
+        one["decision"] = _decision(one["decision"])
     return Plan(**one)
+
+
+def _decision(saved: Mapping[str, Any]) -> Decision:
+    status, limit = saved["status"], saved.get("limit")
+    names = {"status": PlanStatus(status) if status else None, "limit": Reason(limit) if limit else None}
+    return Decision(**{**saved, **names})
 
 
 def _command(row: sqlite3.Row) -> PlanCommand:

@@ -137,6 +137,16 @@ class Teachers:
             draft["data_gear"] = {CONFIG_FIELD: config}
         return draft
 
+    def next_draft(self, key: str, task: Mapping[str, Any]) -> dict[str, Any]:
+        """The draft of a later teacher, which starts from its own checkpoint: with the settings of the preset
+        that the request names, when this teacher has it too, else of its own default one."""
+        presets, draft = self._presets(key), default_draft(key)
+        default = next((name for name, preset in presets.items() if preset.get("default")), None)
+        preset = presets.get(task.get("model", {}).get(PRESET_FIELD)) or presets.get(default)
+        if preset:
+            draft["data_gear"] = {CONFIG_FIELD: deepcopy(preset["config"])}
+        return draft
+
     def preset(self, task: Mapping[str, Any]) -> str | None:
         """The preset of the first teacher the task runs: the one it names, else the teacher's default
         preset; ``None`` when the teacher's model has no presets."""

@@ -19,6 +19,7 @@ from cv_plan_support import MODEL, workflow_file
 
 from khai.core.cv.container import Stage
 from khai.core.cv.vocab import Operation, RunState, operation_component
+from khai.harness.cv.formats import DATASET
 from khai.harness.cv.kit import BEST
 from khai.harness.cv.mining import mining_configuration
 from khai.harness.cv.registries.models import BindingRequest
@@ -158,9 +159,21 @@ def cleaned(value):
     return {name: child for name, child in value.items() if name != "generated" or child}
 
 
+def as_stored(site, value):
+    """``value`` with each data set as KHAI stores it now: with the places of its files in KHAI's own store.
+    The old runner hands on the one of the Job, whose checksum is another one for the same files."""
+    if isinstance(value, dict) and value.get("schema") == DATASET:
+        return site.objects.located({"uri": "", **value})  # the list of a Job's inputs has no places
+    if isinstance(value, dict):
+        return {name: as_stored(site, child) for name, child in value.items()}
+    return [as_stored(site, child) for child in value] if isinstance(value, list) else value
+
+
 def comparable(site, job):
     """What a Job does, with the site's folders as the container sees them."""
-    text = json.dumps(cleaned({name: job[name] for name in ("payload_type", "payload", "stage", "inputs")}))
+    job = as_stored(site, {name: job[name] for name in ("payload_type", "payload", "stage", "inputs")})
+    job["inputs"].sort(key=lambda one: one["sha256"])
+    text = json.dumps(cleaned(job))
     for folder, inside in ((site.data, "/khai/data"), (site.models, "/khai/models")):
         text = text.replace(str(folder), inside)
     return json.loads(text)

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from khai.core.workflow.names import CommandKind, PlanStatus
+from khai.core.workflow.names import CommandKind, PlanStatus, Reason
 
 SECONDS_PER_HOUR = 3600.0
 CODE, SUPERVISOR, USER = "code", "supervisor", "user"  # who ended a plan
@@ -42,7 +42,8 @@ class Decision:
 
     ``by``: who ended it (``code``, ``supervisor``, ``user``), and ``reason`` why. ``status``: what the plan
     will be then; None: what its results say. ``score``: whether the test set may be scored. ``note``: the
-    supervisor's words for the report.
+    supervisor's words for the report. ``limit``: the budget or the time, when only that kept the plan from
+    going on.
     """
 
     by: str
@@ -50,6 +51,7 @@ class Decision:
     status: PlanStatus | None = None
     score: bool = True
     note: str = ""
+    limit: Reason | None = None
 
 
 @dataclass(frozen=True)
@@ -57,9 +59,10 @@ class Plan:
     """One approved plan.
 
     ``spec``: what was approved, as its domain writes it. ``settings``: the settings of single steps that the
-    user agreed to since, by step card. ``since``: when it got its status. ``retry_at``: when KHAI tries a
-    step again that failed for a reason outside KHAI. ``lost_seconds``: how long the plan stood still as a
-    failed one, which its time limit does not count.
+    user agreed to since, by step card. ``prepared``: what KHAI got for the gears that may run next, such as
+    where the files of a model are. ``since``: when it got its status. ``retry_at``: when KHAI tries again
+    what failed for a reason outside KHAI. ``lost_seconds``: how long the plan stood still as a failed one,
+    which its time limit does not count.
     """
 
     plan_id: str
@@ -71,6 +74,7 @@ class Plan:
     created_at: float
     since: float
     settings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    prepared: Mapping[str, Any] = field(default_factory=dict)
     parent_plan_id: str | None = None
     decision: Decision | None = None
     delivery: Mapping[str, Any] | None = None

@@ -51,10 +51,10 @@ from typing import Any
 
 from khai.core.cv.schema import workflow_id
 from khai.core.errors import KhaiError, ValidationError
-from khai.harness.cv.loop import run_record
-from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.loop.records import Plan, Stage
 from khai.harness.cv.registries.workflows import resolve_workflow
+from khai.harness.cv.report import record as run_record
+from khai.harness.cv.report.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.targets import ACCURACY, targets
 from khai.harness.masking import masked_json
 from khai.harness.workflow.plans import trace as request_trace
@@ -203,8 +203,9 @@ COLUMNS = (
     Column(
         "stop_case",
         "TEXT",
-        "why it stopped: target_met, teachers_tried, budget, wall_time, user_stop, worker_failed,"
-        " step_failed, completed (a workflow that judges no candidate ran its steps) or running",
+        "why it stopped: target_met, max_rounds, no_gain, no_failures, needs_review, no_data_left,"
+        " teachers_tried, budget, wall_time, user_stop, supervisor, worker_failed, not_repaired, step_failed,"
+        " completed (a workflow that judges no candidate ran its steps) or running",
     ),
     Column("record_state", "TEXT", "running or final: whether its results are final"),
     Column("rounds", "INTEGER", "how many DEFT (Data Gear) rounds it ran"),

@@ -40,7 +40,6 @@ from khai.harness.cv.data_gear import DATA_GEAR_STEPS
 from khai.harness.cv.execution.fake import ScriptedBenchmark, ScriptedExecution
 from khai.harness.cv.execution.model_gear import UNAVAILABLE_REASON, UnavailableModelGear
 from khai.harness.cv.loop.records import DEFAULT_OWNER, LoopStatus, Stage, StageStatus
-from khai.harness.cv.loop.run_record import TEST_NOT_GIVEN, TEST_SCORING
 from khai.harness.cv.loop.service import (
     DECISION_OVERDUE_SECONDS,
     LEASE_SECONDS,
@@ -52,6 +51,7 @@ from khai.harness.cv.loop.service import (
     _overdue_summary,
 )
 from khai.harness.cv.recipes import STAGES
+from khai.harness.cv.report.record import TEST_NOT_GIVEN, TEST_SCORING
 from khai.harness.cv.runner.report import iteration_records
 from khai.harness.cv.targets import Gear
 from khai.harness.logs import CorrelationFilter, JsonFormatter, TextFormatter, log_event

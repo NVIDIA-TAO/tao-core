@@ -34,12 +34,13 @@ def route(store: ObjectStore, call: RuleCall) -> dict[str, Any]:
     ``to_mine`` and ``to_generate`` are the routing, and empty when it sends nothing there.
 
     ``request.miner``: the component that mines for the model. Settings: ``kinds``, the kinds of failure that
-    may be mined for; ``generate``, whether the file has a step that generates; ``groups``, the failure groups
-    that it can generate for."""
+    may be mined for; ``only_kinds``, the kinds that the plan is about, so that all others are left out (none:
+    it is about every kind); ``generate``, whether the file has a step that generates; ``groups``, the failure
+    groups that it can generate for."""
     report, miner = call.inputs["gaps"], _component(call.request["miner"])
     rules = {kind: miner for kind in call.settings["kinds"]}
     check_routing(report, rules)
-    routing = route_by_kind(report, rules)
+    routing = route_by_kind(report, rules, call.settings.get("only_kinds"))
     generator = _component(ComponentId.GENERATOR.value) if call.settings["generate"] else None
     if generator:
         ledger = (report.get("provenance") or {}).get("ledger")

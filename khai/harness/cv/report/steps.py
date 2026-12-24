@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""What the steps of a workflow run gave, found by what they do.
+
+The names of the steps are chosen by whoever wrote the workflow file. So a report never looks for a name. It
+asks for the step that mines, or the one that trains.
+"""
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from khai.core.workflow.files import LockedStep, parse_lock
+from khai.harness.workflow.store import RunRecord, TryRecord, WorkflowStore
+
+
+def run_steps(store: WorkflowStore, run: RunRecord) -> dict[str, LockedStep]:
+    """Every step of the run by its full name, also the ones that only an earlier version of the workflow
+    had."""
+    versions = range(1, run.version + 1)
+    files = [parse_lock(store.lock_document(run.run_id, version)) for version in versions]
+    return {step.name: step for file in files for step in file.every_step}
+
+
+def work_of(step: LockedStep) -> str | None:
+    """What a step does: the rule of KHAI that it calls, or the operation of its Job."""
+    return step.task.get("function") or (step.task.get("job") or {}).get("operation")
+
+
+def settings_of(record: TryRecord | None) -> Mapping[str, Any]:
+    """The settings that a try ran with."""
+    return {} if record is None else (record.request or {}).get("with") or {}
+
+
+class Tries:
+    """Some tries of a run, such as those of one round. ``steps``: every step of the run (``run_steps``)."""
+
+    def __init__(self, tries: Sequence[TryRecord], steps: Mapping[str, LockedStep]) -> None:
+        self.tries, self._steps = tries, steps
+
+    def all(self, work: str) -> list[TryRecord]:
+        """Every try of a step that does ``work``."""
+        return [one for one in self.tries if work_of(self._steps[one.key.step]) == work]
+
+    def last(self, work: str) -> TryRecord | None:
+        """The newest of them that has a result."""
+        return next((one for one in reversed(self.all(work)) if one.outputs is not None), None)
+
+    def output(self, work: str, name: str) -> Any:
+        """What that one gave as ``name``."""
+        record = self.last(work)
+        return None if record is None else record.outputs.get(name)
+
+    def given(self, work: str, name: str) -> Any:
+        """What that one got as its input ``name``."""
+        record = self.last(work)
+        return None if record is None else (record.request or {}).get("inputs", {}).get(name)
+
+
+__all__ = ["Tries", "run_steps", "settings_of", "work_of"]

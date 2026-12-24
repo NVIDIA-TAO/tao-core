@@ -6,8 +6,9 @@ A plan goes this way:
 
 1. An agent proposes it (``propose``) and the user approves exactly what was shown (``approve``). It waits in
    the queue until the plan threads start it (``start``).
-2. The plan supervisor is woken for each gear. It writes the gear's workflow file, has it checked
-   (``compile``) and starts it (``run``). KHAI drives the run (``khai.harness.workflow.plans.work``).
+2. For each gear, KHAI first gets what it needs on this site, then the plan supervisor is woken. It writes the
+   gear's workflow file, has it checked (``compile``) and starts it (``run``). KHAI drives the run
+   (``khai.harness.workflow.plans.work``).
 3. When a step fails in a way that KHAI cannot solve, the supervisor is woken again. It tries the step again
    or changes the file (``compile``, ``run``), ends the gear (``cancel``), ends the plan (``finish``) or asks
    the user (``ask``).
@@ -34,7 +35,7 @@ from khai.harness.workflow.compile import compile_workflow, settings_problems
 from khai.harness.workflow.documents import read_yaml
 from khai.harness.workflow.engine import WORKFLOW_FILE
 from khai.harness.workflow.plans.domain import Header, NewPlan, PlanFacts
-from khai.harness.workflow.plans.parts import RUN_OVER, PlanParts
+from khai.harness.workflow.plans.parts import PREPARING, RUN_OVER, PlanParts
 from khai.harness.workflow.plans.record import Source, new_prompts, write_record
 from khai.harness.workflow.plans.records import (
     CODE,
@@ -174,7 +175,7 @@ class PlanService:
             self._refuse_replaced(plan)
             domain, waiting = self.parts.domain(None), self.store.proposal(owner)
             on_top = waiting is not None and (waiting.replaces or {}).get("plan_id") == plan_id
-            task = domain.changed(waiting.draft["task"] if on_top else plan.spec["source_task"], change)
+            task = domain.changed(waiting.draft if on_top else _as_draft(plan.spec), change)
             draft = domain.draft(task)
             why = list(domain.costs_more(plan.spec, draft))
             if plan.status.ended:
@@ -310,14 +311,16 @@ class PlanService:
 
     def _go_on(self, plan: Plan) -> PlanStatus:
         """Bring a failed plan back. A step that failed runs again, because the user may have solved the
-        problem. After any other failure the supervisor decides again."""
+        problem. When the supervisor could not repair it, the supervisor decides again. Between two gears,
+        KHAI gets ready for the next one again."""
         last, now = next(reversed(self.engine.store.runs(plan.plan_id)), None), self.store.clock()
-        given_up = plan.decision is not None and plan.decision.by == SUPERVISOR
-        again = given_up and last is not None and last.state is RunState.ATTENTION
-        if again:
-            self.engine.retry(last.run_id, repair=False)
+        status = PlanStatus.RUNNING
+        if last is not None and last.state is RunState.ATTENTION:
+            if plan.decision is not None and plan.decision.by == SUPERVISOR:
+                self.engine.retry(last.run_id, repair=False)
+            else:
+                status = PlanStatus.AWAITING_DECISION
         self.store.forget_told(plan.plan_id, "ended")
-        status = PlanStatus.RUNNING if again else PlanStatus.AWAITING_DECISION
         return self.store.update(
             plan.plan_id,
             status=status,
@@ -484,7 +487,8 @@ class PlanService:
 
     # ---- the plan threads ----------------------------------------------------------------------------------
     def start(self, owner: str, plan_id: str, executor: str) -> dict[str, Any]:
-        """Start a queued plan; it belongs to ``executor`` now."""
+        """Start a queued plan; it belongs to ``executor`` now. KHAI gets ready for its first gear, and then
+        the supervisor is woken."""
         with self.store.transaction():
             plan = self.owned(owner, plan_id)
             if plan.status is not PlanStatus.QUEUED:
@@ -496,13 +500,14 @@ class PlanService:
             now = self.store.clock()
             plan = self.store.update(
                 plan_id,
-                status=PlanStatus.AWAITING_DECISION,
-                reason="it needs the workflow file of its first gear",
+                status=PlanStatus.RUNNING,
+                reason=PREPARING,
                 started_at=now,
                 executor_id=executor,
                 lease_until=now + self.parts.options.lease_seconds,
             )
         log_event(_LOGGER, "plan.started", plan_id=plan_id, session_id=owner, executor=executor)
+        self.changed()
         return {"plan_id": plan_id, "status": plan.status.value}
 
     def lease(self, owner: str, plan_id: str, executor: str) -> Plan:
@@ -533,7 +538,8 @@ class PlanService:
                 most = self.parts.options.idle_reports
                 said = [one for one in self.store.reports(plan_id, most) if one.created_at >= plan.since]
                 if len([one for one in said if one.command_id is None]) >= most:
-                    self._fail(plan, f"the plan supervisor decided nothing. It said: {report.report}")
+                    waits = f"the plan waits for the plan supervisor, which decides nothing: {plan.reason}"
+                    self._fail(plan, f"{waits}\nIt said: {report.report}")
         self.changed()
         return {"plan_id": plan_id, "stored": True}
 
@@ -738,6 +744,11 @@ class PlanService:
             gear = choices[0].gear
         approved, kit = self.parts.domain(facts.plan.plan_id).approved(facts, gear)
         return settings_problems(settings, approved, self.parts.offer(), kit)
+
+
+def _as_draft(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """The request that a plan came from, as its draft had it."""
+    return {"task": spec["source_task"], "defaults_applied": spec["defaults_applied"]}
 
 
 def _new_id() -> str:

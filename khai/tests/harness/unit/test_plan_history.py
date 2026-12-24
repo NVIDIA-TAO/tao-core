@@ -42,10 +42,11 @@ from khai.harness.agents.plan_observations import (
     fallback_observation,
     plan_observations_binding,
 )
-from khai.harness.cv.loop import plan_index, run_record
+from khai.harness.cv.loop import plan_index
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.plan_index import PlanDocuments, PlanIndex, index_path, plan_facts, run_query
 from khai.harness.cv.loop.store import LoopStore
+from khai.harness.cv.report import record as run_record
 from khai.harness.tools.registry import ToolContext, ToolEffect
 
 SQL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")

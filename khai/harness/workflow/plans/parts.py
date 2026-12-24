@@ -12,9 +12,16 @@ from khai.harness.workflow.engine import WorkflowEngine
 from khai.harness.workflow.plans.domain import GearChoice, PlanDomain, PlanFacts
 from khai.harness.workflow.plans.records import USER, Decision, Plan
 from khai.harness.workflow.plans.store import PlanStore
-from khai.harness.workflow.store import RunLimits
+from khai.harness.workflow.store import RunLimits, WorkflowStore
 
 RUN_OVER = (RunState.ENDED, RunState.CANCELLED)
+PREPARING = "KHAI gets what the next gear needs"  # why a plan runs while no gear does
+
+
+def used_gpu_seconds(store: WorkflowStore, plan: Plan) -> float:
+    """The GPU time that counts against the budget of ``plan``: what its steps have used so far, and what was
+    used before it began."""
+    return plan.limits.gpu_seconds_before + store.gpu_seconds(plan.plan_id)
 
 
 @dataclass(frozen=True)
@@ -69,7 +76,7 @@ class PlanParts:
 
     def gpu_seconds(self, plan: Plan) -> float:
         """The GPU time that counts against the plan's budget."""
-        return plan.limits.gpu_seconds_before + self.engine.store.gpu_seconds(plan.plan_id)
+        return used_gpu_seconds(self.engine.store, plan)
 
     def used_up(self, plan: Plan) -> Reason | None:
         """The limit that leaves no room for another gear, if one does."""
@@ -100,4 +107,4 @@ class PlanParts:
             )
 
 
-__all__ = ["PlanOptions", "PlanParts", "RUN_OVER"]
+__all__ = ["PREPARING", "PlanOptions", "PlanParts", "RUN_OVER", "used_gpu_seconds"]

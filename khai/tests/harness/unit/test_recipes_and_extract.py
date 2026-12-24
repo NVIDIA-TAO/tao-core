@@ -114,7 +114,8 @@ def test_targets_follow_the_kpi_objectives_and_guards():
         "guards": [
             {"task": "system", "metric": "latency_ms", "max": 20},
             {"task": "system", "metric": "memory_mb", "max": 512},
-            {"metric": "fps", "min": 30},
+            {"metric": "fps", "min": 30, "max": 60},
+            {"metric": "recall", "min": 0.8},
         ],
     }
 
@@ -123,7 +124,10 @@ def test_targets_follow_the_kpi_objectives_and_guards():
         "pixel_accuracy": {"metric": "pixel_accuracy", "target": 0.95, "direction": "maximize"},
         "latency": {"metric": "latency_ms", "target": 20, "direction": "minimize"},
         "memory": {"metric": "memory_mb", "target": 512, "direction": "minimize"},
-        "fps": {"metric": "fps", "target": 30, "direction": "maximize"},
+        # a limit with two sides is two targets
+        "fps": {"metric": "fps", "target": 60, "direction": "minimize"},
+        "fps_min": {"metric": "fps", "target": 30, "direction": "maximize"},
+        "recall": {"metric": "recall", "target": 0.8, "direction": "maximize"},
     }
 
 

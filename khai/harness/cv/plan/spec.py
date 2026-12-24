@@ -1,0 +1,151 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""What a checked CV request asks for.
+
+A request names a workflow: a predefined one, such as ``deft_mining``, or one that KHAI composed from what the
+user wants. The workflow engine does not run this document. It says what the plan does (its steps), how often
+(its rounds), and what the plan delivers. From that KHAI picks the ready workflow file of a gear, its plan
+values and the way the plan is judged.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from khai.core.cv.schema import workflow_id
+from khai.core.cv.vocab import Slot
+from khai.core.workflow.names import PlanStatus
+from khai.harness.cv.registries.workflows import (
+    CHECKPOINT,
+    PlanProfile,
+    Workflow,
+    WorkflowRegistry,
+    resolve,
+    resolve_workflow,
+)
+from khai.harness.cv.targets import targets
+
+PATIENCE = "no_gain_patience"  # under ``decisions``: how many rounds in a row may bring no better model
+SERVERS = "servers"  # in the limits that the user sees: the servers that the work calls
+NEXT_MODEL = "propose"  # the action that only the DEFT loop has, in a plan profile (``Workflow.profile``)
+
+
+@dataclass(frozen=True)
+class PlannedWork:
+    """The work of a request. ``task``: the complete request. ``gears``: its settings for its first model
+    (``khai.harness.cv.gears``). ``constraints``: what the user is shown about its limits. ``max_models``: how
+    many models it may try, one after the other."""
+
+    task: Mapping[str, Any]
+    gears: Mapping[str, Any]
+    constraints: Mapping[str, Any]
+    max_models: int
+    workflow: Workflow
+
+    @classmethod
+    def of_plan(cls, spec: Mapping[str, Any], workflows: WorkflowRegistry) -> "PlannedWork":
+        """The work of an approved plan."""
+        workflow = resolve_workflow(spec["source_task"]["workflow"], workflows)
+        most = spec["scope"]["max_teachers"]
+        return cls(spec["source_task"], spec["gears"], spec["execution_constraints"], most, workflow)
+
+    @classmethod
+    def of_draft(cls, draft: Mapping[str, Any], workflows: WorkflowRegistry) -> "PlannedWork":
+        """The work of a request that is not approved yet."""
+        summary, workflow = draft["summary"], resolve_workflow(draft["task"]["workflow"], workflows)
+        most = summary["loop"]["max_teachers"]
+        return cls(draft["task"], draft["first_gears"], summary["execution_constraints"], most, workflow)
+
+    # ---- what it does ------------------------------------------------------------------------------------
+    @property
+    def profile(self) -> PlanProfile:
+        """What the plan needs, delivers and may end as."""
+        return self.workflow.profile()
+
+    def does(self, *kinds: str) -> bool:
+        """Whether the work has a step of each of these kinds."""
+        return set(kinds) <= {step["step"] for step in self.workflow.steps()}
+
+    @property
+    def is_loop(self) -> bool:
+        """Whether it is the DEFT loop: rounds that mine and train."""
+        return NEXT_MODEL in self.profile.actions
+
+    @property
+    def is_judged(self) -> bool:
+        """Whether its result is judged against the target. Any other work ends when its steps have run."""
+        return PlanStatus.CANDIDATE_FOUND.value in self.profile.ends_as
+
+    @property
+    def trains(self) -> bool:
+        """Whether it makes a model."""
+        return CHECKPOINT in self.profile.delivers
+
+    @property
+    def scores_model(self) -> bool:
+        """Whether the user wants to know how good the trained model is."""
+        scored = any(
+            step["step"] == "evaluate" and step.get("of") == Slot.CANDIDATE for step in self.workflow.round
+        )
+        return scored or self.does("keep_best")
+
+    @property
+    def scores_start(self) -> bool:
+        """Whether it scores the model that it starts from."""
+        return any(step["step"] == "evaluate" for step in self.workflow.baseline)
+
+    # ---- its settings --------------------------------------------------------------------------------------
+    @property
+    def settings(self) -> Mapping[str, Any]:
+        """The settings of its workflow that the request has."""
+        return self.task.get(workflow_id(self.task)) or {}
+
+    @property
+    def rounds(self) -> int:
+        """How many rounds it may run."""
+        return self.workflow.rounds(self.settings)
+
+    @property
+    def epochs(self) -> int | None:
+        """The epochs of each training. None: as many as the model says itself."""
+        return self._option("train", "epochs")
+
+    @property
+    def kinds(self) -> list[str] | None:
+        """The kinds of failure that it mines for. None: every kind that the gap analysis knows."""
+        return self._option("route", "routed_kinds")
+
+    @property
+    def only_kinds(self) -> list[str] | None:
+        """The kinds of failure that it is about, so that all others are left out. None: all."""
+        return self._option("route", "only_kinds")
+
+    def _option(self, kind: str, name: str) -> Any:
+        """The value of an option of the first step of a kind; None without one."""
+        step = next((one for one in self.workflow.steps() if one["step"] == kind), {})
+        return resolve(step.get(name), self.settings, self.workflow.settings)
+
+    @property
+    def patience(self) -> int:
+        """After how many rounds in a row without a better model the loop stops."""
+        return (self.gears.get("decisions") or {}).get(PATIENCE, 1)
+
+    # ---- its targets and limits ----------------------------------------------------------------------------
+    @property
+    def targets(self) -> dict[str, dict[str, Any]]:
+        """Its targets by name, the accuracy first (``khai.harness.cv.targets``)."""
+        return targets(self.gears)
+
+    @property
+    def gpus(self) -> int:
+        """How many GPUs each step that needs one gets, and that the budget counts."""
+        return self.constraints["budget"].get("gpu_count") or 1
+
+    @property
+    def gpu_devices(self) -> tuple[int, ...] | None:
+        """The GPUs that the user named, by their index on the worker."""
+        named = self.task.get("gpu_devices")
+        return tuple(named) if named else None
+
+
+__all__ = ["PATIENCE", "PlannedWork", "SERVERS"]

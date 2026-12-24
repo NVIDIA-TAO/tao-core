@@ -7,7 +7,7 @@ request for its work looks like, which gear a plan may run next, how good a resu
 The one for CV is ``khai.harness.cv.plan``.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -66,13 +66,14 @@ class PlanFacts:
 class GearChoice:
     """A gear that may run next. ``gear``: its name in the workflow file; ``data-2`` is the second run of the
     gear ``data``. ``skill``: the skill that says how it works. ``start_from``: the ready file in the folder
-    of that skill. ``leave_out``: the steps of the file that this plan has no use for. ``why``: when to choose
-    this gear."""
+    of that skill. ``leave_out``: the steps of the file that this plan has no use for. ``change``: what else
+    to change in the file, each change in one sentence. ``why``: when to choose this gear."""
 
     gear: str
     skill: str
     start_from: str
     leave_out: tuple[str, ...] = ()
+    change: tuple[str, ...] = ()
     why: str = ""
 
 
@@ -107,8 +108,9 @@ class PlanDomain(Protocol):
         """The plan of a proposal, exactly as it was shown."""
         ...
 
-    def changed(self, task: Mapping[str, Any], change: Mapping[str, Any]) -> Any:
-        """The complete request ``task`` with the user's change in it."""
+    def changed(self, draft: Mapping[str, Any], change: Mapping[str, Any]) -> Any:
+        """The request of ``draft`` with the user's change in it. ``draft`` has the complete request
+        (``task``) and says what of it KHAI had added (``defaults_applied``)."""
         ...
 
     def costs_more(self, spec: Mapping[str, Any], draft: Mapping[str, Any]) -> list[str]:
@@ -123,6 +125,16 @@ class PlanDomain(Protocol):
     # ---- a plan, while it runs ---------------------------------------------------------------------------
     def choices(self, facts: PlanFacts) -> Sequence[GearChoice]:
         """The gears that may run next; none: the plan is done."""
+        ...
+
+    def prepare(self, facts: PlanFacts, report: Callable[[str], None]) -> Mapping[str, Any]:
+        """Get what the gears that may run next need on this site, such as the files of a model. What it
+        returns is kept as the plan's ``prepared``, in the place of what was there. It is called before each
+        gear, and again after a restart, so it has to skip what is there already.
+
+        It can take long: ``report`` tells people how far it is, in a few words, and raises when the work has
+        to stop. A ``ProviderError`` is a problem outside KHAI, so KHAI tries again later. With any other
+        ``KhaiError`` the plan has failed, until the user resumes it."""
         ...
 
     def approved(self, facts: PlanFacts, gear: str) -> tuple[Approved, Kit]:

@@ -9,7 +9,7 @@ round reaches. Everything between the user's approval and the delivery is KHAI's
 
 import json
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -134,9 +134,10 @@ class ToyDomain:
         limits = PlanLimits(task["gpu_hours"] * 3600, hours and hours * 3600, 3600.0)
         return NewPlan(spec, limits, {"server": self.site.get("server", "one")})
 
-    def changed(self, task: Mapping[str, Any], change: Mapping[str, Any]) -> Any:
-        """The request with the change."""
-        return {**task, **change}
+    def changed(self, draft: Mapping[str, Any], change: Mapping[str, Any]) -> Any:
+        """The request with the change. What KHAI had added is left to the defaults again."""
+        given = {name: one for name, one in draft["task"].items() if name not in draft["defaults_applied"]}
+        return {**given, **change}
 
     def costs_more(self, spec: Mapping[str, Any], draft: Mapping[str, Any]) -> list[str]:
         """More rounds, more hours or another gear."""
@@ -159,12 +160,22 @@ class ToyDomain:
             return []
         done = {run.gear for run in facts.runs}
         left = [gear for gear in self._task(facts)["gears"] if gear not in done]
-        return [GearChoice(gear, "toy", "workflow.yaml", why="the target is not met") for gear in left]
+        change = tuple(self.site.get("change", ()))
+        return [
+            GearChoice(gear, "toy", "workflow.yaml", change=change, why="the target is not met")
+            for gear in left
+        ]
+
+    def prepare(self, facts: PlanFacts, report: Callable[[str], None]) -> Mapping[str, Any]:
+        """What the test does in its place (``site["prepare"]``); without that, a gear needs nothing."""
+        play = self.site.get("prepare")
+        return play(facts, report) if play else {}
 
     def approved(self, facts: PlanFacts, gear: str) -> tuple[Any, ToyKit]:
         """What the plan allows a gear."""
         task, plan = self._task(facts), facts.plan
         values = {**PLAN.values, "target": {"value": task["target"]}, "rounds": task["rounds"]}
+        values |= plan.prepared
         gears = {run.gear: {"best": "toy.score", "rows": "toy.rows"} for run in facts.runs}
         return (
             replace(
@@ -249,7 +260,8 @@ class ToyDomain:
 
 class PlanBench:
     """The plans of a gateway: its folder, its workers and its programs. ``restart`` closes everything and
-    opens it again on the same folder. The clock stands still until a test moves it."""
+    opens it again on the same folder. The clock stands still until a test moves it. ``driven``: a
+    ``PlanDriver`` does the work; without one, the test calls ``carry_on``."""
 
     def __init__(
         self, folder: Path, *, options: PlanOptions = PlanOptions(), clock: Any = None, **plays: Any
@@ -258,7 +270,7 @@ class PlanBench:
         self.programs = Programs(**{**PLAYS, **plays})
         self.workers = Workers(worker("w1", RTX, RTX), worker("w2", RTX, RTX))
         self.site: dict[str, Any] = {}
-        self.calls = 0
+        self.calls, self.driven = 0, False
         self._open()
 
     def _open(self) -> None:
@@ -307,6 +319,9 @@ class PlanBench:
         """An approved plan that has started, and waits for its first file."""
         plan_id = self.approve(owner, **task)
         self.service.start(owner, plan_id, "executor-1")
+        if not self.driven:
+            self.carry_on(plan_id)
+        until(lambda: self.status(plan_id) != "running", "the plan waits for its first file")
         return plan_id
 
     def file(self, plan_id: str, gear: str = "data", document: Mapping[str, Any] | None = None) -> str:

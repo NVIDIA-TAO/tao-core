@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 from harness_support import LATENCY_GUARD, MODEL_A, Harness, judgment, scenario, task
 
-from khai.harness.cv.loop import run_record
 from khai.harness.cv.loop.store import LoopStore
+from khai.harness.cv.report import record as run_record
 
 DATA = {
     "proxy": {"uri": "/data/pas/proxy/"},
@@ -437,6 +437,119 @@ def test_the_stop_case_comes_from_the_plan_status_and_the_budget(status, met, us
     assert run_record.stop_case(status, met, budget) == case
 
 
+@pytest.mark.parametrize(
+    ("case", "observed", "first", "goes_on"),
+    [
+        ("max_rounds", "1 round ran; 1.20 of 2 GPU-hours used", "allow more rounds", True),
+        (
+            "no_gain",
+            "1 round ran; 1.20 of 2 GPU-hours used",
+            "add other images to the data pool, or allow another model",
+            False,
+        ),
+        (
+            "no_failures",
+            "1 round ran; 1.20 of 2 GPU-hours used",
+            "check the target and the tuning set: the gap analysis finds nothing left to fix",
+            False,
+        ),
+        (
+            "needs_review",
+            "no rule for the failures of the kind new.kind; 1 round ran; 1.20 of 2 GPU-hours used",
+            "look at the failures in the gap report: no rule for the failures of the kind new.kind",
+            False,
+        ),
+        (
+            "no_data_left",
+            "1 round ran; 1.20 of 2 GPU-hours used",
+            "add new images to the data pool",
+            False,
+        ),
+        ("supervisor", "1.20 of 2 GPU-hours used", "another round on top outer type=shirt", True),
+    ],
+)
+def test_the_workflow_engine_says_itself_why_a_plan_stopped(case, observed, first, goes_on):
+    """Every one of these was ``teachers_tried`` before. KHAI offers another round only where it can help."""
+    ran = _round(1, [_group(*SHIRT, 20, 0.1, 0.11)], 0.60, 0.62)
+    ran["effect"]["check"] = {"cause": case, "reasons": ["no rule for the failures of the kind new.kind"]}
+    record = run_record.build({**_plan([ran]), "stop": case}, run_record.FINAL)
+
+    stop, actions = record["header"]["stop"], [action["what"] for action in record["next_actions"]]
+    assert (stop["case"], stop["rule"], stop["observed"]) == (case, run_record.STOP_RULES[case], observed)
+    assert actions[0] == first
+    assert ("another round on top outer type=shirt" in actions) is goes_on
+    assert f"- **Why it stopped:** {case.replace('_', ' ')} (" in run_record.render(record)
+
+
+def test_a_plan_that_could_not_be_repaired_can_be_resumed():
+    problem = "baseline: no image could be read (program_error)"
+    failed = {**_plan([], status="failed", value=None, card=False), "stop": "not_repaired"}
+    record = run_record.build({**failed, "problem": problem}, run_record.FINAL)
+    assert [one["what"] for one in record["next_actions"]] == [
+        "fix what the error names, then ask KHAI to resume the plan"
+    ]
+    assert record["resume"] == {"possible": True, "how": "ask KHAI to resume plan-1"}
+    assert record["header"]["stop"]["problem"] == problem
+    assert f"- **What went wrong:** {problem}" in run_record.render(record).splitlines()
+
+
+def test_a_problem_of_several_lines_stays_one_item_of_the_report():
+    failed = {**_plan([], status="failed", value=None, card=False), "stop": "not_repaired"}
+    problem = "the file was wrong too often. The last problems:\n- no step scores\n- no such output"
+    lines = run_record.render(run_record.build({**failed, "problem": problem}, run_record.FINAL)).splitlines()
+    first = lines.index("- **What went wrong:** the file was wrong too often. The last problems:")
+    assert lines[first + 1 : first + 3] == ["  - no step scores", "  - no such output"]
+
+
+SPEED = {"metric": "latency_ms", "target": 40, "direction": "minimize"}
+MET, NO_GOAL = {"value": 0.95, "met": True}, {"target": None, "met": None}
+
+
+@pytest.mark.parametrize(
+    ("kpi", "others", "title"),
+    [
+        (MET, [], "reached the target"),
+        ({}, [], "short of the target"),
+        ({"value": None}, [], "not measured against the target"),
+        (NO_GOAL, [], "no target given"),
+        (MET, [{**SPEED, "value": 31.5, "met": True}], "reached the target"),
+        (MET, [{**SPEED, "value": None, "met": False}], "not every target is reached"),
+        (NO_GOAL, [{**SPEED, "value": 31.5, "met": True}], "reached the target"),
+    ],
+    ids=["met", "missed", "not measured", "none", "all met", "one not measured", "only another one"],
+)
+def test_the_title_says_how_the_plan_stands_with_all_its_targets(kpi, others, title):
+    plan = _plan([_round(1, [], 0.60, 0.62)])
+    plan = {**plan, "kpi": {**plan["kpi"], **kpi}, "other_targets": others, "stop": "max_rounds"}
+    report = run_record.render(run_record.build(plan, run_record.FINAL)).splitlines()
+    assert report[0] == f"# KHAI run plan-1: {title}"
+    assert not any("short by n/a" in line for line in report)
+    shown = [line for line in report if line.startswith("- **latency_ms:**")]
+    values = ["not measured" if one["value"] is None else "31.500" for one in others]
+    assert shown == [f"- **latency_ms:** {value}; target ≤ 40" for value in values]
+
+
+def test_a_plan_without_a_problem_says_nothing_of_one():
+    record = run_record.build(_plan([_round(1, [], 0.60, 0.62)]), run_record.FINAL)
+    assert record["header"]["stop"]["problem"] is None
+    assert "What went wrong" not in run_record.render(record)
+
+
+def test_a_step_card_can_stop_a_plan_for_a_reason_of_its_own():
+    """A skill that is added later may bring a stop rule that this report has never heard of."""
+    ran = _round(1, [], 0.60, 0.62)
+    record = run_record.build({**_plan([ran]), "stop": "license_expired"}, run_record.FINAL)
+    stop = record["header"]["stop"]
+    assert (stop["case"], stop["rule"]) == ("license_expired", run_record.STEP_STOPS)
+    assert "- **Why it stopped:** license expired (" in run_record.render(record)
+
+
+def test_a_round_of_the_workflow_engine_says_its_gpu_hours_itself():
+    ran = {**_round(1, [], 0.60, 0.62), "cost": {"gpu_hours": 0.75}}
+    record = run_record.build(_plan([ran]), run_record.FINAL)
+    assert record["cost"]["gpu_hours_by_round"] == {"r1": 0.75}
+
+
 def test_failure_shares_use_the_analyzers_population_even_without_retrieval_metrics():
     segmentation = _round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)
     del segmentation["effect"]["miss_at_1_before"]
@@ -610,6 +723,23 @@ def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_
     assert round_["how"] == "trained on the user's training set"  # not a search of the data pool
 
 
+def test_a_training_on_the_users_own_rows_is_no_round_of_the_loop():
+    """It trains, and keeps its model only when that is the better one. It searched for no failure, and it
+    cannot have more rounds."""
+    trained = _round(1, [], 0.60, 0.62)
+    trained["action"] = {"selected": None, "generated": None, "trained_rows": 5_000, "trained_synthetic": 0}
+    work = {"id": "user_train", "title": "Training (composed)", "steps": ["evaluate", "train", "keep_best"]}
+    plan = {**_plan([trained]), "stop": "max_rounds", "outcome": {"workflow": work, "metrics": {}}}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    (round_,) = record["iterations"].values()
+    assert (round_["aimed_at"], round_["training_set"]) == ("the whole training set", 5_000)
+    assert [one["what"] for one in record["next_actions"]] == [
+        "train longer or on more data, or run the DEFT loop"
+    ]
+
+
 # --- the KPI's change from the baseline (US-032)
 
 
@@ -715,6 +845,24 @@ def _single(workflow=GAP_ANALYSIS, rounds=(), metrics=None, gap_report=None, fil
     }
     plan["outcome"] = {"workflow": workflow, "metrics": metrics or {}, "gap_report": gap_report}
     return plan
+
+
+@pytest.mark.parametrize(
+    ("trains", "analysed", "whose"),
+    [
+        (True, "ab12", ", as scored with the checkpoint of round r1"),
+        (True, "00ff", ", as scored with the start checkpoint"),
+        (False, "00ff", ""),  # the plan has only that one
+    ],
+    ids=["trained model", "start model", "no training"],
+)
+def test_a_gap_analysis_beside_a_training_says_whose_failures_it_lists(trains, analysed, whose):
+    gaps = {"sample_count": 5, "failures": [], "context": {"checkpoint": {"sha256": analysed}}}
+    rounds = [_round(1, [], 0.60, 0.62)] if trains else []
+    plan = {**_single(rounds=rounds, gap_report=gaps), "trains": trains}
+    plan["delivered"]["sha256"] = "ab12" if trains else None
+    report = run_record.render(run_record.build(plan, run_record.FINAL))
+    assert f"5 tuning-set samples analysed{whose}. The analyzer found no failure." in report
 
 
 def test_the_outcome_of_a_gap_analysis_summarizes_the_analyzers_report():
@@ -910,7 +1058,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.10"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.11"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
@@ -992,6 +1140,18 @@ def test_a_scored_benchmark_is_the_records_test_set_apart_from_the_tuning_kpi():
     lines = run_record.render(record).splitlines()
     assert f"- **Test set:** {header['test_set']}" in lines
     assert "- **retrieval_map on the tuning set:** 0.600 → 0.620" in "\n".join(lines)
+
+
+def test_a_test_set_that_only_scored_the_final_model_has_no_change():
+    test = {**SCORED, "baseline": None}
+    record = run_record.build({**_plan([_round(1, [], 0.60, 0.62)]), "test": test}, run_record.FINAL)
+    found = record["final"]["test"]
+    assert (found["winner"], found["baseline"], found["change"]) == (0.66, None, None)
+    assert record["header"]["test_set"] == (
+        "retrieval_map 0.660 on the held-out benchmark, 500 queries, independent of tuning (scored once,"
+        " after the final checkpoint was chosen); the baseline has no score on it"
+    )
+    assert f"- **Test set:** {record['header']['test_set']}" in run_record.render(record).splitlines()
 
 
 @pytest.mark.parametrize(

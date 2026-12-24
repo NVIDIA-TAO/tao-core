@@ -37,6 +37,7 @@ def test_a_plan_tells_its_start_its_rounds_and_its_end_each_once(gateway):
     assert (event, others) == ("submitted", [])
     assert "submitted for execution" in text and "It runs on the test's own workers." in text
 
+    bench.carry_on(plan_id)
     bench.run(plan_id)
     with bench.background(plan_id):
         program = bench.programs.program("rounds.train#2")
@@ -47,6 +48,20 @@ def test_a_plan_tells_its_start_its_rounds_and_its_end_each_once(gateway):
         trains(program)
     assert bench.told(plan_id) == [("ended", f"Plan {plan_id} is candidate_found: best 0.95, test 0.7.")]
     assert bench.told(plan_id) == []
+
+
+def test_the_results_of_a_round_are_read_once(gateway):
+    bench = gateway(**{**scores(0.5, 0.7, 0.95), "rounds.train#2": runs})
+    plan_id = bench.start()
+    bench.run(plan_id)
+    read, text = [], bench.domain.progress_text
+    bench.domain.progress_text = lambda facts, run, round: read.append(round.round) or text(facts, run, round)
+    with bench.background(plan_id):
+        program = bench.programs.program("rounds.train#2")
+        for _ in range(3):  # the plan scheduler asks every few seconds
+            bench.told(plan_id)
+        trains(program)
+    assert read == [1]
 
 
 def test_a_restart_repeats_nothing(gateway):

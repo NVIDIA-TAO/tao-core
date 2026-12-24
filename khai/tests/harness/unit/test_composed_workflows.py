@@ -18,8 +18,9 @@ from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.execution.fake import ScriptedExecution
 from khai.harness.cv.gear_session import SessionState
 from khai.harness.cv.loop.service import _deliver_files
+from khai.harness.cv.plan.data import staged_role
 from khai.harness.cv.planner.compose import compose
-from khai.harness.cv.recipes import StageInputs, staged_role
+from khai.harness.cv.recipes import StageInputs
 from khai.harness.cv.registries.workflows import PlanProfile, resolve_workflow
 from khai.harness.cv.runner.results import ResultScope, run_result, training_of
 from khai.harness.cv.task import PlanCompiler

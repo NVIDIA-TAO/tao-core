@@ -301,6 +301,16 @@ class Clock:
         return self.now
 
 
+class RunningClock:
+    """The real time. A test can put it ``ahead``."""
+
+    def __init__(self) -> None:
+        self.ahead = 0.0
+
+    def __call__(self) -> float:
+        return time.time() + self.ahead
+
+
 class Site:
     """A gateway with an engine: its folder, its workers and its programs. ``restart`` closes the engine and
     starts a new one on the same folder, workers and programs."""

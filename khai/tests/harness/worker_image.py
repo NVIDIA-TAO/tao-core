@@ -14,7 +14,8 @@ A model is a JSON file here: what it scores, and where it fails.
 
 ``rows``: how many rows it was trained on; its score is ``base + gain * rows``. ``groups``: its groups of
 failures, each with the action that the gap analysis advises from the second round on (in the first one it
-always advises to mine). ``mines``: how many rows a mining run picks.
+always advises to mine). ``mines``: how many rows a mining run picks. ``ledger``: what the gap analysis
+writes in the place of its ledger.
 
 A Job is a process of its own, with its own environment, as in a container: ``starter().start`` starts one
 quickly, and ``python worker_image.py run --job …`` does the same.
@@ -132,7 +133,19 @@ class Work:
             raise ValueError("Only the final score may read the test set")
         data, rows, _ = dataset_rows(self.artifacts, request["dataset"], role)
         score = round(min(1.0, weights["base"] + weights["gain"] * weights["rows"]), 6)
-        predictions = self.artifacts.put_json({"failures": weights["groups"]}, ArtifactSchema.PREDICTIONS)
+        failed = {query for group in weights["groups"] for query in group["queries"]}
+        queries = [
+            {
+                "sample_id": key,
+                "identity": row["identity"],
+                "evaluable": True,
+                "average_precision": score,
+                "recall_at_1": key not in failed,
+                "nearest_identity": "someone else" if key in failed else row["identity"],
+            }
+            for key, row in rows.items()
+        ]
+        predictions = self.artifacts.put_json(queries, ArtifactSchema.PREDICTIONS)
         embeddings = self.artifacts.put_json({"vectors of": weights}, ArtifactSchema.EMBEDDINGS)
         result = {
             "schema_version": 1,
@@ -172,8 +185,8 @@ class Work:
     def analyze(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """The groups of failures that the model has, and what the ledger remembers of the rounds before."""
         method, options = self.resolved.method(Module.GAP_ANALYSIS), request.get("options") or {}
-        groups = self.artifacts.read_json(request["context"]["predictions"])["failures"]
-        rows = read_jsonl(self.artifacts.path(request["context"]["dataset"]))
+        weights = self.artifacts.read_json(request["context"]["checkpoint"])
+        groups, rows = weights["groups"], read_jsonl(self.artifacts.path(request["context"]["dataset"]))
         failures = [
             {
                 "id": f"F-{rank}",
@@ -197,17 +210,30 @@ class Work:
             before = options.get("previous_ledger")
             earlier = self.artifacts.read_json(before)["rounds"] if before else []
             advice = {group["name"]: group["advice"] if earlier else Operation.MINE for group in groups}
-            seen = {"round": options.get("round"), "pool_used": options.get("pool_used")}
+            rates = {failure["slice"]: failure["affected_fraction"] for failure in failures}
+            seen = {"round": options.get("round", 1), "pool_used": options.get("pool_used"), "rates": rates}
+            rounds = [*earlier, seen]
             causes = {
                 f"RC-{rank:02}": {
                     "name": group["name"],
                     "status": "open",
+                    "attempts": [
+                        {"round": one["round"], "model_error_rate": one["rates"][group["name"]]}
+                        for one in rounds
+                        if group["name"] in one["rates"]
+                    ],
                     "suggestion": {"action": advice[group["name"]], "reason": "-", "source": "llm"},
                 }
                 for rank, group in enumerate(groups, 1)
             }
-            ledger = {"schema_version": "khai.root-cause-ledger.v1", "causes": causes}
-            provenance["ledger"] = self.artifacts.put_json({**ledger, "rounds": [*earlier, seen]})
+            ledger = {
+                "schema_version": "khai.root-cause-ledger.v1",
+                "latest_round": seen["round"],
+                "summary": {"found": len(causes)},
+                "causes": causes,
+                "rounds": rounds,
+            }
+            provenance["ledger"] = self.artifacts.put_json(weights.get("ledger", ledger))
         return {
             "schema_version": 1,
             "task_profile": request["task_profile"],

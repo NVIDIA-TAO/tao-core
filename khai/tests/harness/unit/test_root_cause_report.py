@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from khai.harness.cv.loop import root_cause_report as report
+from khai.harness.cv.report import root_causes as report
 
 
 def _attempt(round_number, rate):

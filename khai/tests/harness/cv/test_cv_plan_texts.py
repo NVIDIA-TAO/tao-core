@@ -1,0 +1,243 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""What the user reads in the chat about a round, a gear and the end of a CV plan."""
+
+import pytest
+
+from khai.core.workflow.names import PlanStatus
+from khai.harness.cv.plan.texts import ended_text, gear_text, round_text, why
+
+GOAL = {"metric": "retrieval_map", "target": 0.85, "direction": "maximize"}
+SPEED = {"metric": "latency_ms", "target": 40, "direction": "minimize"}
+ANALYZE = {"workflow": {"intent": {"analyze": True}}}
+TRAIN = {"workflow": {"intent": {"train": "training"}}, "roles": ("proxy", "training", "benchmark")}
+TRAIN_AND_KEEP = {**TRAIN, "workflow": {"intent": {"train": "training", "keep": "better"}}}
+MINE = {"workflow": {"intent": {"mine": True}}}
+
+
+def judged(value, goal=GOAL):
+    """A target with its measured value."""
+    met = None if goal["target"] is None else value is not None and value >= goal["target"]
+    return {**goal, "value": value, "met": met}
+
+
+def round_(before=0.5, after=0.61, rows=12, cause=None):
+    """The record of the second round."""
+    return {
+        "iteration": 2,
+        "action": {"trained_rows": rows},
+        "effect": {
+            "metric_before": {} if before is None else {"retrieval_map": before},
+            "metric_after": {} if after is None else {"retrieval_map": after},
+            "check": {"cause": cause, "reasons": []},
+        },
+    }
+
+
+def delivery(**changes):
+    """The delivery of a loop that has missed its target after two rounds."""
+    return {
+        "directory": "/work/plan-1/delivery",
+        "model": "/work/plan-1/delivery/siglip2-pas.model",
+        "model_size": {"bytes": 1_200_000_000, "text": "1.2 GB"},
+        "files": ["siglip2-pas.model", "gap_report.json"],
+        "stop": "max_rounds",
+        "round": "r2",
+        "targets": {"kpi": judged(0.61)},
+        "kpi_change": {"baseline": 0.5},
+        "test": {"test_set": "0.600 on the benchmark", "score": SCORED},
+        "gpu_hours": {"used": 3.456, "budget": 5, "test_set": 0.25},
+        "outcome": None,
+        "next": ["allow more rounds"],
+        "rounds": [
+            {"round": "start"},
+            {"round": "r1", "choice": ["mine"], "kept": True},
+            {"round": "r2", "choice": ["mine"], "kept": True},
+        ],
+        **changes,
+    }
+
+
+SCORED = {"metric": "retrieval_map", "winner": 0.6, "baseline": 0.49}
+
+
+def ended(desk, *, status=PlanStatus.EXHAUSTED, request=None, **changes):
+    """The two paragraphs about a plan that has ended."""
+    facts = desk.facts(desk.plan(**(request or {})), status=status, delivery=delivery(**changes))
+    return ended_text(facts.plan, desk.work(**(request or {}))).split("\n\n")
+
+
+# ---- while the plan runs -----------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("made", "text"),
+    [
+        (
+            round_(),
+            "round 2 of 2 has trained a model on 12 rows, which reaches retrieval_map 0.610 on the proxy set;"
+            " the best one before it had 0.500",
+        ),
+        (
+            round_(before=None),
+            "round 2 of 2 has trained a model on 12 rows, which reaches retrieval_map 0.610 on the proxy set",
+        ),
+        (
+            round_(after=None, cause="no_data_left"),
+            "round 2 of 2 has trained no model, because no new row was found to train on",
+        ),
+        (round_(after=None), "round 2 of 2 has trained no model"),
+    ],
+    ids=["better", "nothing before", "no new rows", "no model"],
+)
+def test_a_round_in_one_sentence(desk, made, text):
+    assert round_text(desk.work(), "done", made) == text
+
+
+def test_a_failed_round_does_not_end_the_plan(desk):
+    text = round_text(desk.work(), "failed", round_(after=None))
+    assert text == "round 2 of 2 has failed, and the plan goes on with the best model so far"
+
+
+def test_a_gear_says_why_it_ended_and_how_good_its_model_is(desk):
+    work = desk.work(decisions={"no_gain_patience": 2})
+    assert gear_text(work, "siglip2-pas", "no_gain", {"kpi": judged(0.61)}) == (
+        "the work with the model siglip2-pas has ended, because the last 2 rounds brought no better model:"
+        " its best model reaches retrieval_map 0.610 on the proxy set, and the target is 0.85 or more"
+    )
+    analysis = desk.work(**ANALYZE)
+    assert gear_text(analysis, "siglip2-pas", "completed", {"kpi": judged(None)}) == (
+        "the work with the model siglip2-pas has ended, because every step has run"
+    )
+
+
+def test_a_model_that_was_compared_with_nothing_is_not_called_the_best_one(desk):
+    text = gear_text(desk.work(**TRAIN), "siglip2-pas", "completed", {"kpi": judged(0.55)})
+    assert text.endswith(
+        "because every step has run: its trained model reaches retrieval_map 0.550 on the proxy"
+        " set, and the target is 0.85 or more"
+    )
+    result, _ = ended(desk, request=TRAIN, targets={"kpi": judged(None)}, stop="completed")
+    assert "The trained model was not scored on the proxy set. On the test set" in result
+    assert "which has decided nothing, the trained model has retrieval_map 0.600" in result
+
+
+def test_a_reason_that_a_step_card_adds_can_be_said_too(desk):
+    assert why("license_expired", desk.work()) == "a step of the workflow said so (license expired)"
+    assert why("no_gain", desk.work()) == "the last round brought no better model"
+
+
+# ---- the end -----------------------------------------------------------------------------------------------
+def test_a_plan_that_missed_its_target_says_what_it_has_and_what_can_be_done(desk):
+    result, rest = ended(desk)
+    assert result == (
+        "Plan plan-7f3a91 has ended after 2 rounds, because every round has run. **The target was not met:**"
+        " the best model reaches retrieval_map 0.610 on the proxy set, and the target is 0.85 or more. The"
+        " start model had 0.500. On the test set, which has decided nothing, the best model has retrieval_map"
+        " 0.600, and the start model 0.490."
+    )
+    assert rest == (
+        "It used 3.46 of 5 GPU-hours, plus 0.25 for the test set. The model (1.2 GB), the report and the"
+        " other files are in the folder /work/plan-1/delivery. What you can do next: allow more rounds."
+    )
+
+
+def test_training_once_is_no_round_of_a_loop(desk):
+    result, _ = ended(desk, request=TRAIN_AND_KEEP, round="r1")
+    assert result.startswith(
+        "Plan plan-7f3a91 has ended, because every step has run. **The target was not met:** the best model"
+    )
+
+
+def test_a_target_that_was_met_is_said_once(desk):
+    met = {"targets": {"kpi": judged(0.9)}, "stop": "target_met", "next": []}
+    result, rest = ended(desk, status=PlanStatus.CANDIDATE_FOUND, **met)
+    assert result.startswith(
+        "Plan plan-7f3a91 has ended after 2 rounds. **The target was met:** the best model reaches"
+        " retrieval_map 0.900"
+    )
+    assert "What you can do next" not in rest
+
+
+def test_a_limit_that_nobody_measured_keeps_the_target_from_being_met(desk):
+    result, _ = ended(desk, targets={"kpi": judged(0.9), "latency": {**SPEED, "value": None, "met": False}})
+    assert "**The target was not met:** the best model reaches retrieval_map 0.900" in result
+    assert "Its latency_ms was not measured, and the target is 40 or less." in result
+
+
+def test_a_loop_without_a_gain_hands_out_the_start_model_and_says_so(desk):
+    result, _ = ended(desk, round="start", stop="no_gain", targets={"kpi": judged(0.5)})
+    assert "because the last round brought no better model" in result
+    assert "That is the start model: no training has made a better one." in result
+    assert "The start model had" not in result
+
+
+def test_a_stopped_plan_has_no_reason_to_explain(desk):
+    test = {"test_set": "not scored (the plan was stopped before its model was scored)", "score": None}
+    result, _ = ended(desk, status=PlanStatus.STOPPED, stop="user_stop", test=test)
+    assert result.startswith("Plan plan-7f3a91 was stopped after 2 rounds. **The target was not met:**")
+    assert result.endswith("Test set: not scored (the plan was stopped before its model was scored).")
+
+
+@pytest.mark.parametrize(
+    ("stop", "said"),
+    [
+        ("budget", "after 1 round, because the GPU budget is used up"),
+        ("no_failures", "after 2 rounds, because the gap analysis found nothing left to fix"),
+    ],
+)
+def test_a_round_that_was_cut_off_is_not_counted(desk, stop, said):
+    """In both plans round 2 has judged no model. Only in the first one that is because it was not over."""
+    rounds = [
+        {"round": "r1", "choice": ["mine"], "kept": True},
+        {"round": "r2", "choice": None, "kept": None},
+    ]
+    result, _ = ended(desk, stop=stop, rounds=[{"round": "start"}, *rounds])
+    assert result.startswith(f"Plan plan-7f3a91 has ended {said}.")
+
+
+def test_a_failed_plan_only_says_what_there_is(desk):
+    """The chat has said already that it failed, and how the user can resume it."""
+    nothing = {"model": None, "model_size": None, "files": [], "rounds": [], "targets": {"kpi": judged(None)}}
+    test = {"test_set": "not scored (no benchmark was given)", "score": None}
+    hours = {"used": 0.0, "budget": 5, "test_set": 0.0}
+    status = PlanStatus.FAILED
+    result, rest = ended(desk, status=status, stop="not_repaired", test=test, gpu_hours=hours, **nothing)
+    assert result == "It has made no model."
+    assert rest == "It used 0.00 of 5 GPU-hours. The report is in the folder /work/plan-1/delivery."
+
+
+def test_a_gap_analysis_says_how_many_groups_it_found(desk):
+    found = {"gap_analysis": {"failure_groups": 7}}
+    nothing = {
+        "model": None,
+        "model_size": None,
+        "files": ["gap_report.json"],
+        "round": "start",
+        "rounds": [],
+    }
+    result, rest = ended(
+        desk,
+        request=ANALYZE,
+        status=PlanStatus.COMPLETED,
+        stop="completed",
+        targets={"kpi": judged(0.5, {**GOAL, "target": None})},
+        outcome=found,
+        test={"test_set": "not scored (no benchmark was given)", "score": None},
+        **nothing,
+    )
+    assert result == (
+        "Plan plan-7f3a91 has ended, because every step has run. The model reaches retrieval_map 0.500 on the"
+        " proxy set. The gap analysis found 7 groups of failures."
+    )
+    assert "The report and the other files are in the folder" in rest
+
+
+@pytest.mark.parametrize(("checkpoint", "whose"), [("start", "the start model"), ("r1", "the trained model")])
+def test_a_gap_analysis_beside_a_training_says_whose_failures_it_found(desk, checkpoint, whose):
+    found = {"gap_analysis": {"failure_groups": 1, "checkpoint": checkpoint}}
+    result, _ = ended(desk, request=TRAIN, stop="completed", outcome=found)
+    assert f"The gap analysis of {whose} found 1 group of failures." in result
+
+
+def test_mined_rows_are_counted(desk):
+    result, _ = ended(desk, request=MINE, stop="completed", outcome={"mining": {"mined": 12_345}}, rounds=[])
+    assert result.count("It has mined 12,345 rows from the data pool.") == 1

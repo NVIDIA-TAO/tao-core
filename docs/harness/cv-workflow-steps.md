@@ -1,11 +1,12 @@
 # Computer-vision steps of the workflow engine
 
 The [workflow engine](workflow-engine.md) knows no computer vision. This page is about the part that does: the step
-cards of the DEFT skills, what KHAI adds to them, and which data each step may read.
+cards of the DEFT skills, what KHAI adds to them, and which data each step may read. How a request becomes a plan with
+such files, and what the user gets, is on [the page of the plans](cv-workflow-plans.md).
 
 Status: implemented for the Data Gear (score, gap analysis, mining, generation, training, keep the best model). The
 files run from start to end in the tests with the real worker program (`khai-op`) and a made-up model. No GPU Job has
-run through them yet, and no plan uses them yet: plans still run through the CV service (`harness/cv/loop/`).
+run through them yet, and no plan of a user uses them yet: plans still run through the CV service (`harness/cv/loop/`).
 
 | Where | What |
 | --- | --- |
@@ -85,7 +86,9 @@ These rules hold whatever a workflow file or an outside skill says (`roles.py`):
    always gives the same key, so after a restart the worker finds the Job again.
 3. The model uses the GPUs that were booked for the step, numbered from 0. A method calls the site's own servers only.
    When the site has another server now than the approved plan, the step is refused: create a new plan.
-4. The answer is checked against the contract. Every file that the Job lists is checked and saved in the file store.
+4. The answer is checked against the contract. Every file that the Job lists is checked and saved in the file store. A
+   data set is saved with the places of its files there, not with the places that the program saw. So the same rows are
+   the same data set in every plan, and a plan that takes the place of another one does not train again.
 5. `job/` in the step's folder keeps `job.json`, `result.json` and `operation.log`.
 
 When a Job fails, its own error is shown. `vlm_rate_limited` counts as `rate_limited`, so the card's `retry` can repeat

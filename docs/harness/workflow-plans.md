@@ -2,10 +2,11 @@
 
 A **plan** is what the user approved. It has one or more **gears**, and each gear is one run of the
 [workflow engine](workflow-engine.md). This page is about the part between the user, the agents and the engine:
-`khai.harness.workflow.plans`. It knows no computer vision: a field of work plugs in (`PlanDomain`, below).
+`khai.harness.workflow.plans`. It knows no computer vision: a field of work plugs in (`PlanDomain`, below). The one for
+computer vision has [its own page](cv-workflow-plans.md).
 
-Status: implemented and tested with a made-up field of work. No plan of KHAI uses it yet: plans still run through the
-CV service (`harness/cv/loop/`).
+Status: implemented and tested, with a made-up field of work and with computer vision. No plan of a user runs on it
+yet: plans still run through the CV service (`harness/cv/loop/`).
 
 ## The life of a plan
 
@@ -13,13 +14,15 @@ CV service (`harness/cv/loop/`).
 | --- | --- | --- |
 | (no plan yet) | An agent proposes a request (`propose`). KHAI completes and checks it, and shows it | The user approves it, or not |
 | `queued` | The plan is created exactly as it was shown (`approve`) | The plan threads start it (`start`) |
-| `awaiting_decision` | The next gear needs a workflow file, or a step has failed | The plan supervisor |
-| `running` | KHAI drives the run of the gear | Nobody |
+| `awaiting_decision` | The next gear needs a workflow file, or a step has failed. The reason says which | The plan supervisor |
+| `running` | KHAI gets what the next gear needs, or drives the run of a gear | Nobody |
 | `awaiting_answer` | The supervisor asked the user a question | The user, until the plan's time is up |
 | `stopping` | What runs is being stopped | Nobody |
-| `candidate_found`, `exhausted`, `completed` | The plan has ended with its result | Nobody |
+| `candidate_found` | The plan has ended: its target is met | Nobody |
+| `exhausted` | The plan has ended: its target is not met, and nothing more may run | Nobody |
+| `completed` | The plan has ended: its work is done, and it has no target to judge | Nobody |
 | `stopped` | The user stopped it, or a changed plan took its place. What was made is kept | Nobody |
-| `failed` | It cannot go on by itself. The reason is the raw error | The user can resume it |
+| `failed` | It cannot go on by itself. The reason is the raw error. What was made is delivered | The user can resume it |
 
 What a plan ends as is judged from its results by code (`PlanDomain.verdict`). The supervisor can only say that the plan
 is to end.
@@ -36,7 +39,7 @@ is to end.
 | `finish` | Supervisor | Ends the plan with the best result so far |
 | `post_command` | Intake | The user wants a change (the supervisor is woken), or a stop (KHAI does it at once, with no agent) |
 | `replan` | Supervisor | A new plan takes the place of this one, see below |
-| `resume` | Intake | A failed plan goes on. The step that failed runs again, or the supervisor decides again |
+| `resume` | Intake | A failed plan goes on. The step that failed runs again when the supervisor had given up on it; else the supervisor decides again. A plan that waits for a problem outside KHAI tries at once |
 
 **Changing a plan** (`replan`). When the new plan only does less, it starts at once and gets what is left of the old
 limits. When it can cost more or does something new, the user has to approve it first, and the old plan goes on until
@@ -60,15 +63,20 @@ then. Steps that the old plan has finished are not repeated.
 `PlanDriver` looks every two seconds, and at once after a call, for plans that KHAI can do something for. Each one gets
 a thread of its own.
 
+- **Before a gear** it gets what the gear needs, such as the files of a model (`PlanDomain.prepare`). The supervisor is
+  woken when that is there. What was found is kept with the plan, so a restart does not begin again.
 - It drives the run of the gear.
 - **A problem outside KHAI** (a lost worker, a failed image pull, a rate limit): nobody has to decide. The plan waits 1,
   5, 15 and then 30 minutes between two tries, no longer than the plan's time. The user is told once, and can have it
   tried at once (`resume`).
 - **Any other failure:** the plan waits for the supervisor.
 - **A gear has ended:** the supervisor is asked for the next one. When the target is met, when no gear is left, or when the
-  budget or the time is used up, code ends the plan.
+  budget or the time is used up, code ends the plan. The plan names a limit as its reason only when that limit really
+  ended it.
+- **The report** is written again after each round, so the user can read it while the plan runs.
 - **The end:** what runs is stopped, the test set is scored with the best model, the result is delivered and the report is
-  written. A test set that cannot be scored does not hold up the delivery.
+  written. A test set that cannot be scored does not hold up the delivery. A plan that was stopped or has failed is
+  delivered too, with what it has.
 - **A mistake in KHAI itself** holds up only its own plan. It is tried again later, and the user is told.
 
 ## What the user hears (`messages.py`)
@@ -88,7 +96,8 @@ and `step_logs` look into a gear.
 | Method of `PlanDomain` | What it answers |
 | --- | --- |
 | `draft`, `stale`, `create`, `changed`, `costs_more`, `terms` | What a request is, and how it becomes a plan |
-| `choices` | Which gears may run next |
+| `choices` | Which gears may run next: the skill, the ready file, the steps to leave out and what else to change in it |
+| `prepare` | Gets what the next gear needs, and says what the user can read meanwhile |
 | `approved` | What a gear's file may use, for the compile step |
 | `verdict` | How good the results are, and which run has the best one |
 | `view`, `report`, `deliver` | What is shown, the report, and the folder with what the user gets |

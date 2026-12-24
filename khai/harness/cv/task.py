@@ -265,7 +265,11 @@ class PlanCompiler:
     registered, each with the GPUs it reported) gives every TaskSpec its GPU type (``gpu_type``,
     ``_with_gpu_type``): one a registered worker has, else ``gpu_type_unavailable``; without one, the
     first registered worker's; ``no_gpu_worker`` when no registered worker lists a GPU. None: no GPU
-    type is checked or chosen."""
+    type is checked or chosen.
+
+    ``fixed_gpus``: a request that says nothing of the number of GPUs gets it now, once and for all
+    (``_gpu_count``), for the workflow engine, which books that many for each step on whatever worker is
+    free. Without it, such a plan gets every GPU of the worker that each of its gear sessions starts on."""
 
     def __init__(
         self,
@@ -273,8 +277,11 @@ class PlanCompiler:
         defaults: SiteDefaults | None = None,
         vlm_check: Callable[[str, str], None] | None = None,
         workers: Callable[[], Sequence[WorkerRegistration]] | None = None,
+        *,
+        fixed_gpus: bool = False,
     ) -> None:
         self._context = context
+        self._fixed_gpus = fixed_gpus
         self._defaults = defaults or SiteDefaults()
         self._vlm_check = vlm_check
         self._workers = workers
@@ -583,7 +590,8 @@ class PlanCompiler:
         ``basis``: the request's ``gpu_count`` (``gpu_count``), as many as its ``gpu_devices``
         (``gpu_devices``), else every GPU of the worker it runs on (``every_gpu_of_worker``: the GPUs of
         the first registered worker with its GPU type now, None without ``workers``; a gear session
-        counts those of the worker it starts on)."""
+        counts those of the worker it starts on). With ``fixed_gpus`` it is the number of GPUs of the plan's
+        type that this first worker has (``gpus_of_first_worker``), whatever worker a step runs on."""
         if task.get("gpu_count"):
             return {"count": task["gpu_count"], "basis": "gpu_count"}
         if task.get("gpu_devices"):
@@ -597,9 +605,13 @@ class PlanCompiler:
             ),
             None,
         )
+        if first is not None and self._fixed_gpus:
+            count, basis = len(gpu_indexes(first, wanted)), "gpus_of_first_worker"
+        else:
+            count, basis = len(first.gpus) if first is not None else None, "every_gpu_of_worker"
         return {
-            "count": len(first.gpus) if first is not None else None,
-            "basis": "every_gpu_of_worker",
+            "count": count,
+            "basis": basis,
             **({"worker": first.worker_id} if first is not None else {}),
         }
 

@@ -11,7 +11,8 @@ task:
 inputs:
   gaps: {format: khai.gap-analysis}
 params:
-  kinds: {type: array, added_by: khai}  # the kinds of failure of this model
+  kinds: {type: array, added_by: khai}  # the kinds of failure that may be mined for
+  only_kinds: {type: array, required: false, added_by: khai}  # the plan is about these kinds alone
   generate: {type: boolean, added_by: khai}  # whether a step of the file generates for this one
   groups: {type: array, added_by: khai}  # the groups of failures that it can generate for
 outputs:

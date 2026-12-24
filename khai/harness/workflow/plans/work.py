@@ -2,26 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """What KHAI does for a plan by itself, with no agent.
 
-``carry_on`` does all of it that can be done now, in the calling thread. It drives the run of the gear, tries
-a step again after a problem outside KHAI, and brings a plan to its end: it stops what runs, scores the test
-set, delivers the best result and writes the report. Everything that it goes by is saved, so after a restart
-it goes on at the same place, and calling it once more does no harm.
+``carry_on`` does all of it that can be done now, in the calling thread. It gets what the next gear needs,
+drives the run of the gear, tries again after a problem outside KHAI, and brings a plan to its end: it stops
+what runs, scores the test set, delivers the best result and writes the report. Everything that it goes by is
+saved, so after a restart it goes on at the same place, and calling it once more does no harm.
 """
 
 import logging
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
+from khai.core.errors import KhaiError, ProviderError
 from khai.core.workflow.names import Cause, PlanStatus, Reason, RunState
 from khai.harness.logs import log_event
-from khai.harness.workflow.plans.parts import RUN_OVER, PlanParts
+from khai.harness.workflow.plans.domain import PlanFacts
+from khai.harness.workflow.plans.parts import PREPARING, RUN_OVER, PlanParts
 from khai.harness.workflow.plans.records import CODE, USER, Decision, Plan
 from khai.harness.workflow.store import FINAL, OPEN, RunBusy, RunRecord
 
 _LOGGER = logging.getLogger(__name__)
 _WAITING = (PlanStatus.AWAITING_DECISION, PlanStatus.AWAITING_ANSWER)
 _ACTIVE = (PlanStatus.RUNNING, PlanStatus.STOPPING, *_WAITING)
+_LIMITS = {Reason.BUDGET: "the GPU budget is used up", Reason.WALL_CLOCK: "the time is up"}
+
+
+class _Interrupted(Exception):
+    """The preparation of a gear has to stop: the plan is to end, its time is up, or the gateway closes."""
 
 
 class PlanWork:
@@ -30,6 +39,8 @@ class PlanWork:
     def __init__(self, parts: PlanParts) -> None:
         self.parts, self.store, self.engine = parts, parts.store, parts.engine
         self._reported: dict[str, int] = {}  # how many rounds the last report of a plan has
+        self._reporting = threading.Lock()  # held while the report of a plan that goes on is written
+        self._unready: dict[str, int] = {}  # how often in a row a gear of a plan could not be prepared
 
     def due(self) -> list[str]:
         """The plans that KHAI can do something for now, oldest first."""
@@ -72,53 +83,126 @@ class PlanWork:
                 round.state != OPEN for run in runs for round in self.engine.store.rounds(run.run_id)
             )
             if rounds != self._reported.get(plan.plan_id, 0):
-                self._reported[plan.plan_id] = (
-                    rounds  # first, so a report that fails waits for the next round
-                )
-                self.parts.domain(plan.plan_id).report(self.parts.facts(plan))
+                # first, so a report that fails waits for the next round
+                self._reported[plan.plan_id] = rounds
+                self._write_report(plan.plan_id)
         self._reported = {plan.plan_id: self._reported.get(plan.plan_id, 0) for plan in active}
 
-    # ---- a gear that runs --------------------------------------------------------------------------------
+    def _write_report(self, plan_id: str) -> None:
+        """Write the report of a plan, unless the plan is about to end: then the last report is on its
+        way."""
+        with self._reporting:
+            plan = self.store.plan(plan_id)
+            if plan.decision is None:
+                self.parts.domain(plan_id).report(self.parts.facts(plan))
+
+    # ---- one gear after the other --------------------------------------------------------------------------
     def _drive(self, plan: Plan) -> Plan:
-        """Drive the run of the newest gear until it rests; the plan as it is then."""
-        run = self.engine.store.runs(plan.plan_id)[-1]
+        """Go on with a plan until it has to wait: drive the run of its newest gear until it rests, and when
+        that gear is over, get ready for the next one. The plan as it is then."""
+        run = next(reversed(self.engine.store.runs(plan.plan_id)), None)
+        if run is not None and run.state not in RUN_OVER:
+            try:
+                run = self._advance(plan, run)
+            except RunBusy:
+                return self.store.plan(plan.plan_id)
+            plan = self._take_in(plan.plan_id, run)
+            if run.state not in RUN_OVER:
+                return plan
+        return plan if plan.decision is not None else self._next_gear(plan, run)
+
+    def _advance(self, plan: Plan, run: RunRecord) -> RunRecord:
+        """Drive a run until it rests, with the plan's limits as they are now."""
         with self.store.transaction():
             self.engine.store.update_run(run.run_id, limits=self.parts.limits(plan))
             if plan.retry_at is not None:
                 self.store.update(plan.plan_id, retry_at=None)
                 if run.state is RunState.ATTENTION and _outside(run.detail["failures"]):
                     self.engine.retry(run.run_id, repair=False)
-        try:
-            if run.stop_request is not None and run.state is RunState.ATTENTION:
-                run = self.engine.stop(run.run_id, Reason(run.stop_request))
-            else:
-                run = self.engine.advance(run.run_id)
-        except RunBusy:
-            return self.store.plan(plan.plan_id)
-        return self._take_in(plan.plan_id, run)
+        if run.stop_request is not None and run.state is RunState.ATTENTION:
+            return self.engine.stop(run.run_id, Reason(run.stop_request))
+        return self.engine.advance(run.run_id)
 
     def _take_in(self, plan_id: str, run: RunRecord) -> Plan:
-        """Save what a run that rests means for its plan."""
+        """Save what a run that stands still means for its plan."""
+
+        def stands_still(plan: Plan) -> Plan:
+            if run.state is not RunState.ATTENTION:
+                return plan  # the gear is over, or the gateway closes
+            failures = run.detail["failures"]
+            if _outside(failures):
+                return self._wait(plan, run, failures)
+            reason = f"a step of the gear {run.gear} has failed: {failures_text(failures)}"
+            return self.store.update(plan_id, status=PlanStatus.AWAITING_DECISION, reason=reason)
+
+        return self._unless_ended(plan_id, stands_still)
+
+    def _next_gear(self, plan: Plan, last: RunRecord | None) -> Plan:
+        """Get what the next gear needs, and wake the supervisor for it. With no gear left to run, the plan
+        ends."""
+        plan_id = plan.plan_id
+        over = f"the gear {last.gear} has ended ({last.reason})" if last else "no gear has run"
+        facts = self.parts.facts(plan)
+        if not self.parts.choices(facts):
+            limit = self._limit(facts)
+            decision = Decision(CODE, _LIMITS.get(limit, f"{over}, and no other gear is left"), limit=limit)
+            return self._unless_ended(plan_id, lambda now: self.parts.end(now, decision))
+        begun = {"reason": PREPARING, "retry_at": None}
+        self._unless_ended(plan_id, lambda now: self.store.update(plan_id, **begun))
+        try:
+            prepared = self.parts.domain(plan_id).prepare(facts, self._progress_of(plan_id))
+        except _Interrupted:
+            plan = self.store.plan(plan_id)
+            stop = plan.decision is not None or self.engine.closed
+            return plan if stop else self._next_gear(plan, last)  # its time is up, so it ends now
+        except KhaiError as error:
+            return self._unless_ended(plan_id, partial(self._not_ready, error=error))
+        self._unready.pop(plan_id, None)
+        first = "it needs the workflow file of its first gear"
+        ready = {
+            "status": PlanStatus.AWAITING_DECISION,
+            "reason": f"{over}. What runs next?" if last else first,
+            "prepared": prepared,
+        }
+        return self._unless_ended(plan_id, lambda now: self.store.update(plan_id, **ready))
+
+    def _limit(self, facts: PlanFacts) -> Reason | None:
+        """The limit that ends a plan which runs no other gear: it cut off the last one, or it leaves no room
+        for the one that would be next. None: the plan is done."""
+        if facts.last is not None and facts.last.reason in _LIMITS:
+            return Reason(facts.last.reason)
+        more = self.parts.domain(facts.plan.plan_id).choices(facts)
+        return self.parts.used_up(facts.plan) if more else None
+
+    def _progress_of(self, plan_id: str) -> Callable[[str], None]:
+        """What the preparation of a gear calls to say how far it is. It raises when the work has to stop."""
+
+        def report(text: str) -> None:
+            plan = self.store.plan(plan_id)
+            late = plan.deadline is not None and plan.deadline <= self.store.clock()
+            if plan.decision is not None or late or self.engine.closed:
+                raise _Interrupted
+            if text != plan.reason:
+                self._unless_ended(plan_id, lambda now: self.store.update(plan_id, reason=text))
+
+        return report
+
+    def _not_ready(self, plan: Plan, error: KhaiError) -> Plan:
+        """What the next gear needs could not be had: wait when the problem lies outside KHAI, else the plan
+        has failed."""
+        if not isinstance(error, ProviderError):
+            reason = f"KHAI could not get what the next gear needs: {error.message}"
+            return self.parts.end(plan, Decision(CODE, reason, PlanStatus.FAILED, score=False))
+        times = self._unready[plan.plan_id] = self._unready.get(plan.plan_id, 0) + 1
+        return self._try_later(plan, times - 1, error.message)
+
+    def _unless_ended(self, plan_id: str, change: Callable[[Plan], Plan]) -> Plan:
+        """``change`` the plan as it is now, unless somebody has ended it meanwhile."""
         with self.store.transaction():
             plan = self.store.plan(plan_id)
-            if plan.decision is not None or run.state in (RunState.READY, RunState.RUNNING):
-                return plan  # somebody ended the plan meanwhile, or the gateway closes
-            if run.state is RunState.ATTENTION:
-                failures = run.detail["failures"]
-                if _outside(failures):
-                    return self._wait(plan, run, failures)
-                reason = f"a step of the gear {run.gear} has failed: {failures_text(failures)}"
-                return self.store.update(plan_id, status=PlanStatus.AWAITING_DECISION, reason=reason)
-            facts = self.parts.facts(plan)
-            if self.parts.choices(facts):
-                reason = f"the gear {run.gear} has ended ({run.reason}). What runs next?"
-                return self.store.update(plan_id, status=PlanStatus.AWAITING_DECISION, reason=reason)
-            used_up = self.parts.used_up(plan)
-            why = {Reason.BUDGET: "the GPU budget is used up", Reason.WALL_CLOCK: "the time is up"}.get(
-                used_up, f"the gear {run.gear} has ended ({run.reason}), and no other gear is left to run"
-            )
-            return self.parts.end(plan, Decision(CODE, why))
+            return plan if plan.decision is not None else change(plan)
 
+    # ---- a problem outside KHAI ----------------------------------------------------------------------------
     def _wait(self, plan: Plan, run: RunRecord, failures: Sequence[Mapping[str, Any]]) -> Plan:
         """Try the failed steps again later: the problem lies outside KHAI, so nobody has to decide."""
         failed = [(failure["step"], failure["round"]) for failure in failures]
@@ -127,24 +211,30 @@ class PlanWork:
             for event in self.engine.store.events(run.run_id, limit=100_000)
             if event["kind"] == "tried_again"
         ]
+        return self._try_later(plan, max(tried.count(one) for one in failed), failures_text(failures))
+
+    def _try_later(self, plan: Plan, tried: int, problem: str) -> Plan:
+        """Go on with the plan after a pause. The more often it was ``tried`` again already, the longer the
+        pause, but the plan never waits beyond its time."""
         waits = self.parts.options.waits
-        pause = waits[min(max(tried.count(one) for one in failed), len(waits) - 1)]
-        at = self.store.clock() + pause
+        at = self.store.clock() + waits[min(tried, len(waits) - 1)]
         if plan.deadline is not None:
             at = min(at, plan.deadline)
-        reason = f"it waits for a problem outside KHAI: {failures_text(failures)}"
+        reason = f"it waits for a problem outside KHAI: {problem}"
         log_event(_LOGGER, "plan.waits", plan_id=plan.plan_id, session_id=plan.owner, reason=reason, at=at)
         return self.store.update(plan.plan_id, retry_at=at, reason=reason)
 
     def _time_is_up(self, plan: Plan) -> Plan:
         """End a plan whose time ran out while it waited for the supervisor or the user."""
         whom = "the user's answer" if plan.status is PlanStatus.AWAITING_ANSWER else "a decision"
-        return self.parts.end(plan, Decision(CODE, f"the time is up while it waited for {whom}"))
+        why = f"the time is up while it waited for {whom}"
+        return self.parts.end(plan, Decision(CODE, why, limit=Reason.WALL_CLOCK))
 
     # ---- the end of a plan ---------------------------------------------------------------------------------
     def _end(self, plan: Plan) -> None:
         """Bring a plan to its end, as its decision says. It takes several calls when it has to wait."""
         plan_id, decision = plan.plan_id, plan.decision
+        self._unready.pop(plan_id, None)
         if decision.status is not PlanStatus.FAILED and not self._stop_runs(plan):
             return
         domain = self.parts.domain(plan_id)
@@ -160,6 +250,8 @@ class PlanWork:
             reason = f"{reason}: {verdict.reason}"
         now = self.store.clock()
         ended = replace(plan, status=status, reason=reason, ended_at=now)
+        with self._reporting:
+            pass  # a report that is being written now would take the place of the last one
         delivery = domain.deliver(replace(facts, plan=ended), verdict)
         with self.store.transaction():
             if self.store.plan(plan_id).decision != decision:

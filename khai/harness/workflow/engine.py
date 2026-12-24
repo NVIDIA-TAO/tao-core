@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from khai.core.errors import ConflictError
-from khai.core.workflow.files import LockedStep, LockedWorkflow, parse_lock
+from khai.core.workflow.files import LockedStep, parse_lock
 from khai.core.workflow.names import Reason, RunState, StepState, StepType
 from khai.harness.workflow.documents import write_yaml
 from khai.harness.workflow.driver import Driver, DriverOptions, DriverParts
@@ -156,7 +156,7 @@ class WorkflowEngine:
         steps keep their results, and failed ones run again in their new form."""
         run = self._standing_still(run_id)
         workflow = parse_lock(lock)
-        steps = {step.name for step in _every_step(workflow)}
+        steps = {step.name for step in workflow.every_step}
         failed = [record for record in self._failed(run) if record.key.step in steps]
         self._count_repairs(run, failed, "change")
         version = self.store.add_version(run_id, source, lock, note)
@@ -253,6 +253,11 @@ class WorkflowEngine:
         with self._lock:
             return list(self._drivers)
 
+    @property
+    def closed(self) -> bool:
+        """Whether it drives nothing any more, because the gateway stops."""
+        return self._closed
+
     def close(self) -> None:
         """Stop driving. Running steps stay on their workers; the next ``advance`` finds them again."""
         with self._lock:
@@ -260,10 +265,6 @@ class WorkflowEngine:
             drivers = list(self._drivers.values())
         for driver in drivers:
             driver.detach()
-
-
-def _every_step(workflow: LockedWorkflow) -> list[LockedStep]:
-    return [*workflow.before_loop, *(workflow.loop.steps if workflow.loop else ()), *workflow.final]
 
 
 def _step_view(step: LockedStep, round: int, record: TryRecord | None) -> dict[str, Any]:
