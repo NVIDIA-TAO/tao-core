@@ -45,6 +45,14 @@ class NoPlace:
     waiting_for: str
 
 
+@dataclass(frozen=True)
+class _PassedOver:
+    """A worker that is not asked again before ``until``, and what the step waits for there."""
+
+    until: float
+    waiting_for: str
+
+
 class Placer:
     """Chooses workers and books GPUs in ``store``, for every run of the gateway."""
 
@@ -52,7 +60,7 @@ class Placer:
         self, store: WorkflowStore, fleet: Fleet, *, clock: Callable[[], float] = time.monotonic
     ) -> None:
         self.store, self.fleet, self.clock = store, fleet, clock
-        self._avoided: dict[tuple[str, str], float] = {}  # (step of a run, worker) -> passed over until then
+        self._avoided: dict[tuple[str, str], _PassedOver] = {}  # (step of a run, worker) -> until when
 
     def place(self, key: StepKey, step: LockedStep, near: Sequence[str] = ()) -> Placement | NoPlace:
         """A worker for the try ``key``, with its GPUs booked. ``near``: the workers that already have files
@@ -76,27 +84,31 @@ class Placer:
                 order[name],
             )
 
+        waiting_for = None
         for worker in sorted(fitting, key=rank):
-            if self._avoided.get((place, worker.worker_id), 0.0) > now:
-                continue
             free = _free_gpus(worker, wanted, booked.get(worker.worker_id, {}))
             if len(free) < step.gpus:
+                continue
+            passed_over = self._avoided.get((place, worker.worker_id))
+            if passed_over is not None and passed_over.until > now:
+                waiting_for = waiting_for or passed_over.waiting_for
                 continue
             gpus = free[: step.gpus]
             if self.store.book(key, worker.worker_id, gpus):
                 return Placement(worker.worker_id, gpus)
-        return NoPlace(_busy(wanted, step.gpus))
+        return NoPlace(waiting_for or _busy(wanted, step.gpus))
 
     def release(self, key: StepKey) -> None:
         """Free the GPUs of a try that has ended."""
         self.store.release(key)
 
-    def avoid(self, key: StepKey, worker_id: str, seconds: float) -> None:
-        """Pass over a worker for this step for ``seconds``: it was lost, or it could not take the step. After
-        that the step takes any other worker first, for ``REMEMBER_SECONDS``."""
+    def avoid(self, key: StepKey, worker_id: str, seconds: float, waiting_for: str) -> None:
+        """Pass over a worker for this step for ``seconds``: it was lost, or it could not take the step.
+        ``waiting_for``: what the step waits for when no other worker is free. After that the step takes any
+        other worker first, for ``REMEMBER_SECONDS``."""
         now = self.clock()
-        kept = {place: until for place, until in self._avoided.items() if until + REMEMBER_SECONDS > now}
-        self._avoided = {**kept, (_place_key(key), worker_id): now + seconds}
+        kept = {place: one for place, one in self._avoided.items() if one.until + REMEMBER_SECONDS > now}
+        self._avoided = {**kept, (_place_key(key), worker_id): _PassedOver(now + seconds, waiting_for)}
 
     def connected(self, worker_id: str) -> bool:
         """Whether the worker is registered now."""

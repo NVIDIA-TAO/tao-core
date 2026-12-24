@@ -463,7 +463,7 @@ def test_credentials_name_variables_and_join_the_identity_only_when_declared(spe
     payload = spec.to_dict()
     for name in ("pre_transfers", "post_transfers", "links"):
         del payload[name]
-    for name in ("data_dir_mount", "data_mounts", "credentials"):
+    for name in ("data_dir_mount", "data_mounts", "data_scratch", "credentials"):
         del payload["container"][name]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     assert job_spec_digest(spec) == hashlib.sha256(encoded.encode("utf-8")).hexdigest()

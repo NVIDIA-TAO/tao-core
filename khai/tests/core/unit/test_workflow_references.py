@@ -96,17 +96,24 @@ def test_fill_refuses_text_around_an_empty_value():
     assert refused.value.code == "empty_reference"
 
 
-def test_fill_hands_each_whole_value_to_bare():
-    dataset = {"uri": "file:///x", "sha256": "0" * 64, "schema": "khai.dataset.v1", "role": "proxy"}
-    scope = {"inputs": {"dataset": dataset}}
-    template = {"dataset": "${inputs.dataset}", "role": "${inputs.dataset.role}", "none": "${inputs.other}"}
+def test_fill_puts_in_what_given_makes_of_each_value():
+    scope = {"inputs": {"pool": {"uri": "file:///x", "role": "pool"}, "top": 5}}
+    template = {
+        "whole": "${inputs.pool}",
+        "in text": "--pool=${inputs.pool}",
+        "part": "${inputs.pool.role}",
+        "number": "--top=${inputs.top}",
+        "none": "${inputs.other}",
+    }
 
-    def bare(value):
-        return {name: item for name, item in value.items() if name != "role"} if value is dataset else value
+    def given(reference, value):
+        return f"/files/{reference.path[-1]}" if isinstance(value, dict) else value
 
-    assert fill(template, scope, bare=bare) == {
-        "dataset": {"uri": "file:///x", "sha256": "0" * 64, "schema": "khai.dataset.v1"},
-        "role": "proxy",
+    assert fill(template, scope, given=given) == {
+        "whole": "/files/pool",
+        "in text": "--pool=/files/pool",
+        "part": "pool",
+        "number": "--top=5",
     }
 
 

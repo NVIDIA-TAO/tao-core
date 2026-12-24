@@ -55,8 +55,8 @@ from khai.harness.cv.loop import request_trace, run_record
 from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.loop.records import Plan, Stage
 from khai.harness.cv.registries.workflows import resolve_workflow
-from khai.harness.cv.runner.operations import masked_json
 from khai.harness.cv.targets import ACCURACY, targets
+from khai.harness.masking import masked_json
 
 SCHEMA_VERSION = 2  # 2: plan_config and the CONFIG_COLUMNS
 TABLE = "plans"

@@ -50,7 +50,7 @@ from khai.core.cv.vocab import (
     operation_component,
 )
 from khai.harness.cv.runner.engine.graph import is_link, output_of, stop_when, value_at
-from khai.harness.cv.runner.operations import mask_secrets
+from khai.harness.masking import mask_secrets
 
 SCHEMA_VERSION = 1
 SEGMENT_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")

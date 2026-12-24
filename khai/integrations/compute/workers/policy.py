@@ -3,12 +3,16 @@
 
 """Explicit target-side authorization for generic container images and mounts."""
 
+import shutil
 import stat
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from khai.core.contracts.jobs import BindMount, ContainerSpec
 from khai.core.errors import CapabilityError, ValidationError
+
+SET_ASIDE_FOLDER = ".khai-deleted"  # in the data directory: folders on their way to deletion
 
 
 def _valid_path(path: Path) -> bool:
@@ -106,6 +110,33 @@ class LaunchPolicy:
             raise ValidationError(
                 "mount_source_unavailable", "Cannot create a folder in the worker's data directory"
             ) from None
+
+    def set_aside(self, container: ContainerSpec) -> Path | None:
+        """Move the folder that belonged to ``container`` alone (``ContainerSpec.data_scratch``) out of the
+        way, once the container is gone: a rename, however many files it holds, so a later container that
+        uses the name starts with an empty folder. Returns where it is now, for ``delete_set_aside``, or
+        None when there is nothing to delete."""
+        if container.data_scratch is None or self.data_dir is None:
+            return None
+        folder, aside = self.data_dir / container.data_scratch, self.data_dir / SET_ASIDE_FOLDER
+        try:
+            root = self.data_dir.resolve(strict=True)
+            if folder.is_symlink() or not folder.resolve(strict=True).is_relative_to(root):
+                return None
+            aside.mkdir(exist_ok=True)
+            return folder.rename(aside / uuid.uuid4().hex)
+        except (OSError, RuntimeError):
+            return None
+
+    def delete_set_aside(self, folder: Path | None = None) -> None:
+        """Delete ``folder``, or everything that is still set aside, as far as this account may: a
+        container can leave files that belong to another user. Slow for many files."""
+        try:
+            folders = [folder] if folder else list((self._data_dir() / SET_ASIDE_FOLDER).iterdir())
+        except (CapabilityError, OSError):
+            return
+        for one in folders:
+            shutil.rmtree(one, ignore_errors=True)
 
     def _data_dir(self) -> Path:
         if self.data_dir is None:

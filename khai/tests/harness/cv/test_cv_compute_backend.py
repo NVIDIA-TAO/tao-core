@@ -264,13 +264,17 @@ class FakeController:
     # the real controller's methods over this fake's Projects and Jobs
     wait_project_ready = ComputeController.wait_project_ready
     open_project = ComputeController.open_project
+    prepare_open = ComputeController.prepare_open
+    newest_generation = ComputeController.newest_generation
     submit_when_dispatched = ComputeController.submit_when_dispatched
     start_job = ComputeController.start_job
+    submit_open = ComputeController.submit_open
     find_job = ComputeController.find_job
     cancel_generations = ComputeController.cancel_generations
     close_plan = ComputeController.close_plan
     cancel_plan = ComputeController.cancel_plan
     _generations = ComputeController._generations
+    _close_or_cancel = ComputeController._close_or_cancel
 
     async def lookup(self, key, submission_key):
         if self.uncertain:

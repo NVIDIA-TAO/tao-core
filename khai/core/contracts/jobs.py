@@ -9,8 +9,9 @@ worker before and after it, or transfers alone. Providers resolve targets,
 enforce resource support, operate the container runtime and interpret object
 URLs. All records use schema version one; ``JobSpec.pre_transfers``,
 ``JobSpec.post_transfers``, ``JobSpec.links``, ``ContainerSpec.data_dir_mount``,
-``ContainerSpec.data_mounts`` and ``ContainerSpec.credentials`` are compatible
-additions whose empty values leave Job and Project identities unchanged.
+``ContainerSpec.data_mounts``, ``ContainerSpec.data_scratch`` and
+``ContainerSpec.credentials`` are compatible additions whose empty values leave Job
+and Project identities unchanged.
 """
 
 import hashlib
@@ -39,7 +40,12 @@ _FIRST_PRINTABLE = 0x20
 _DELETE_CONTROL = 0x7F
 _OPTIONAL_JOB_FIELDS = ("pre_transfers", "post_transfers", "links")  # left out of the digest while empty
 # ContainerSpec fields added later, by their unset wire value: left out of identity digests while unset.
-_OPTIONAL_CONTAINER_FIELDS = {"data_dir_mount": None, "data_mounts": [], "credentials": []}
+_OPTIONAL_CONTAINER_FIELDS = {
+    "data_dir_mount": None,
+    "data_mounts": [],
+    "data_scratch": None,
+    "credentials": [],
+}
 
 
 def _text(name: str, value: str) -> None:
@@ -54,6 +60,18 @@ def _absolute_path(name: str, value: str) -> None:
     if not path.is_absolute() or ".." in path.parts or value.startswith("//"):
         raise ValidationError(
             "invalid_job_path", "Expected an absolute POSIX path without parent traversal", {"field": name}
+        )
+
+
+def _data_folder(name: str, value: str) -> None:
+    """Check a folder that is named relative to the worker's data directory."""
+    _text(name, value)
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts or str(path) != value or not path.parts:
+        raise ValidationError(
+            "invalid_job_path",
+            "Expected a folder inside the data directory, without parent traversal",
+            {"field": name},
         )
 
 
@@ -133,14 +151,7 @@ class DataMount(WireRecord):
     read_only: bool = True
 
     def _validate(self) -> None:
-        _text("folder", self.folder)
-        path = PurePosixPath(self.folder)
-        if path.is_absolute() or ".." in path.parts or str(path) != self.folder or not path.parts:
-            raise ValidationError(
-                "invalid_job_path",
-                "Expected a folder inside the data directory, without parent traversal",
-                {"field": "folder"},
-            )
+        _data_folder("folder", self.folder)
         _absolute_path("target", self.target)
 
 
@@ -198,7 +209,9 @@ class ContainerSpec(WireRecord):
     The worker chooses that directory, so the request never names a worker path.
     It is part of the persistent container's profile, like ``mounts``. ``data_mounts``
     mounts single folders of that directory instead, so a container sees only the
-    files it was given; it cannot be combined with ``data_dir_mount``.
+    files it was given; it cannot be combined with ``data_dir_mount``. ``data_scratch``
+    names the folder of that directory that belongs to this container alone: the
+    provider deletes it, as far as it may, once the container has ended.
 
     ``credentials`` names the environment variables that hold the operation's
     secrets (an API key): distinct names, none also given a value in
@@ -218,6 +231,7 @@ class ContainerSpec(WireRecord):
     mounts: tuple[BindMount, ...] = ()
     data_dir_mount: str | None = None
     data_mounts: tuple[DataMount, ...] = ()
+    data_scratch: str | None = None
     resources: ResourceRequirements = field(default_factory=ResourceRequirements)
     workdir: str | None = None
     docker_options: Mapping[str, Any] = field(default_factory=dict, repr=False)
@@ -256,6 +270,8 @@ class ContainerSpec(WireRecord):
                 "A container mounts the whole data directory or folders of it, not both",
                 {"field": "data_mounts"},
             )
+        if self.data_scratch is not None:
+            _data_folder("data_scratch", self.data_scratch)
         if self.data_dir_mount is not None:
             _absolute_path("data_dir_mount", self.data_dir_mount)
             if len(PurePosixPath(self.data_dir_mount).parts) < 2:
@@ -539,8 +555,8 @@ def job_spec_digest(spec: JobSpec) -> str:
     Object keys are sorted and non-ASCII characters are JSON-escaped. Equivalent
     mapping insertion orders produce the same digest; sequence order remains
     significant. The digest binds all version envelopes and execution settings.
-    Empty ``pre_transfers`` and ``post_transfers`` lists, unset ``links`` and
-    ``data_dir_mount``, and empty ``data_mounts`` and ``credentials`` are left out, so Jobs
+    Empty ``pre_transfers`` and ``post_transfers`` lists, unset ``links``, ``data_dir_mount``
+    and ``data_scratch``, and empty ``data_mounts`` and ``credentials`` are left out, so Jobs
     keep the digests they had before those fields existed, and stored identities stay valid.
     """
     if not isinstance(spec, JobSpec):

@@ -344,6 +344,44 @@ def test_a_worker_without_a_data_directory_has_no_folders_to_give(policy):
     policy.make_folders(container())  # a container that names none needs none
 
 
+def test_the_folder_of_one_container_is_moved_away_and_deleted(policy, tmp_path):
+    data_dir = policy.allowed_mount_roots[0] / "work"
+    (data_dir / "steps/a/job").mkdir(parents=True)
+    (data_dir / "steps/a/job/output").write_text("made")
+    (data_dir / "objects").mkdir()
+    (data_dir / "objects/kept").write_text("for others")
+    configured = replace(policy, data_dir=data_dir)
+    owner = replace(container(), data_scratch="steps/a")
+    aside = configured.set_aside(owner)
+    assert not (data_dir / "steps/a").exists()
+    assert (aside / "job/output").read_text() == "made"
+    assert configured.set_aside(owner) is None  # nothing is left of it
+    configured.delete_set_aside(aside)
+    assert not aside.exists()
+    # What a stopped service left behind goes too, and nothing else.
+    (data_dir / "steps/a").mkdir()
+    left = configured.set_aside(owner)
+    configured.delete_set_aside()
+    assert not left.exists()
+    assert (data_dir / "objects/kept").read_text() == "for others"
+
+
+def test_a_folder_outside_the_data_directory_is_never_moved_or_deleted(policy, tmp_path):
+    data_dir = policy.allowed_mount_roots[0] / "work"
+    data_dir.mkdir()
+    outside = tmp_path / "outside"
+    (outside / "a").mkdir(parents=True)
+    (data_dir / "steps").symlink_to(outside)
+    (data_dir / "link").symlink_to(outside)
+    configured = replace(policy, data_dir=data_dir)
+    for folder in ("steps/a", "link"):
+        assert configured.set_aside(replace(container(), data_scratch=folder)) is None
+    configured.delete_set_aside()
+    assert (outside / "a").is_dir()
+    assert policy.set_aside(replace(container(), data_scratch="steps/a")) is None  # no data directory
+    policy.delete_set_aside()
+
+
 def test_check_source_returns_the_folder_a_project_would_mount(policy):
     root = policy.allowed_mount_roots[0]
     folder = root / "jobs"

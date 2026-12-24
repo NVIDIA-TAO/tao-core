@@ -4,9 +4,10 @@ The engine runs a **workflow file**: steps, at most one loop, stop rules and the
 other. Each step uses a **step card**, a `skill.yaml` file in a skill's folder. One workflow run is one gear of
 a plan.
 
-Status: the formats (`khai.core.workflow`) and the engine (`khai.harness.workflow`) are implemented and tested
-with stand-ins for containers. No plan uses them yet: plans still run through the CV service
-(`harness/cv/loop/`).
+Status: the formats (`khai.core.workflow`), the engine and its container steps (`khai.harness.workflow`) are
+implemented. They are tested with KHAI's real worker service, but with local processes in place of Docker and a
+stand-in for object storage: no GPU program has run through them yet. No plan uses them yet either: plans still run
+through the CV service (`harness/cv/loop/`).
 
 ## The three files
 
@@ -75,5 +76,103 @@ step, the rounds, the booked GPUs and the events. A database of a newer KHAI is 
 A step type is one class with four calls: `start`, `poll`, `cancel` and `outputs` (`steps/__init__.py`).
 
 - `code` (`steps/code.py`): a fixed rule inside KHAI, a Python function that the site registers by name.
+- `docker` (`steps/docker.py`): a program in a container on a worker. See the next section.
+- `agent` steps are not implemented yet.
 
-`docker` steps and `agent` steps are not implemented yet.
+A failure has a cause, and the card says with which causes a step is tried again (`retry: {on: [...]}`):
+
+| Cause | What happened |
+| --- | --- |
+| `program_error` | The program ended with another exit code than 0. The message has its last lines |
+| `killed` | The program was killed (exit code 137), most likely because the memory was full |
+| `timeout` | It ran longer than the card's `timeout` |
+| `bad_output` | An output is missing or wrong |
+| `bad_request` | An input or a setting does not fit |
+| `worker_lost` | The worker does not answer any more, or it cannot say what came of the program |
+| `worker_not_ready` | The worker cannot run steps now: its disk is full, it does not have the files, no GPU works |
+| `image_pull_failed` | The worker cannot pull the image |
+
+## Container steps (`steps/docker.py`)
+
+Every try has a container of its own on the worker that the engine chose. It goes like this:
+
+1. **Is the worker ready?** The image, the GPUs and the free space on its disk are checked before anything starts.
+   A GPU that a program outside KHAI uses is waited for; that does not use up a try.
+2. **Open the container.** Nothing runs in it yet. The worker pulls a missing image first, and the plan's status says
+   so (`waiting_for`).
+3. **Give it the files**, see below.
+4. **Start the program**, once. When the gateway cannot tell whether a worker got the program, it does not send it
+   again: after 30 seconds the try is `worker_lost`, its container is stopped and the card decides about another try.
+5. **Bring back the outputs**, check them, save them, and close the container.
+
+A program goes on when the gateway or the worker's service starts again; both find it afterwards. When the worker
+cannot reach the gateway for 15 minutes, it stops the container by itself.
+
+**What the container may do.** It gets the booked GPUs only, no network unless the card names a server, few rights
+(`KEPT_CAPABILITIES`), and `shm`, `memory` and `cpus` as the card says. The program counts its GPUs from 0.
+
+### The files
+
+A container sees the same paths on every worker (`files.py`):
+
+| Path in the container | What it is |
+| --- | --- |
+| `<roots>/jobs/<step>/` | The step's own folder, the only one it can write to |
+| `<roots>/jobs/<step>/inputs/` | The files it was given, read-only |
+| `<roots>/jobs/<step>/outputs/` | What the program writes |
+| `<roots>/data/…`, `<roots>/models/…` | The folders of the site that the step names, read-only |
+
+There are two ways to a worker. The gateway finds out which one works, once each time a worker starts: it writes a
+random token into each folder and asks the worker to read it.
+
+- **Shared folders:** the worker has the gateway's folders under the same paths. They are mounted.
+- **Object storage** (`storage_url`): the files go to `<url>objects/<sha256>`, and the worker keeps each one once, so a
+  data set is sent to a worker only once. The program's outputs are packed into one archive after it has ended, and the
+  worker uploads that. When the storage does not answer, the upload is tried again for about six minutes; the
+  program does not run again for it.
+
+A worker with neither starts no step (`worker_not_ready`, with the reason for each folder).
+
+### `command:` steps (`steps/command.py`)
+
+`command:` runs any program in any image of the site. The program needs to know nothing of KHAI. What it gets:
+
+| In the command or `env` | What the program sees |
+| --- | --- |
+| A text, a number, `true` or `false` | The value |
+| An input with `format: folder` | The path of the folder |
+| Any other input with a `format:` | The path of the file. If the file is a list of further files (a data set names its images), each of them is `${step.inputs}/<its sha256>` |
+| An input that is a JSON value | The path of a JSON file with the value. Each stored file in it has its path as `uri` (`file://…`) |
+| `${skill.dir}` | A folder with the skill's own files, such as its scripts |
+| `${step.inputs}`, `${step.outputs}` | The folders with its files, and for what it writes |
+
+- An argument that is one empty reference is left out. An empty reference inside a longer text is a mistake
+  (`bad_request`).
+- Start a script with its interpreter (`python3 ${skill.dir}/scripts/check.py`): over object storage a file does
+  not keep its right to be executed.
+- `HOME` is not set. A program that writes there needs `env: {HOME: "${step.outputs}"}` or another folder.
+
+The program writes one file for each output of the card. For an output with a `type:` it is JSON with the value. For
+one with a `format:` it is the file itself; a format whose values KHAI keeps as JSON is checked when it comes back. A
+JSON output names a file that the program wrote as `{"path": "rows.jsonl", "schema": "<format>"}`, and a file that it
+was given by the reference it found.
+
+**Servers** (`services.py`). A card names the servers its program calls (`network: [vision_model]`), and the keys it
+needs (`secrets: [vision_model]`). The program finds them in `VISION_MODEL_URL`, `VISION_MODEL_MODEL` and
+`VISION_MODEL_KEY_ENV` (the name of the variable with the key). The gateway gives the key to the worker only when the
+program starts. It is in no request, file or log.
+
+**Skill files** (`skills.py`). A skill's folder has a fingerprint, saved when the workflow is compiled. When its files
+have changed since then, the step is refused, and the workflow has to be compiled again.
+
+### What is kept, and what is deleted
+
+- With the plan, in `<run folder>/steps/<step>/`: the request, the result or the error, and `log.txt` with the last
+  lines the program printed. Values that look like keys are masked.
+- In the file store: every output file, by its SHA-256.
+- The step's own folder: its inputs are deleted when the step ends, and its outputs too once they are saved. A try that
+  failed keeps its outputs folder for a look at it.
+- On a worker with object storage: the step's folder goes with its container. The objects stay, so that the next step
+  does not need to download them. An administrator may empty that folder while no plan runs.
+- In the object storage nothing is deleted by KHAI. Set a lifecycle rule for `<url>steps/`; a file that is gone from
+  `<url>objects/` is uploaded again when a step needs it.

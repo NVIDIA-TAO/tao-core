@@ -53,8 +53,8 @@ from khai.harness.cv.runner.engine.graph import (
     round_of,
 )
 from khai.harness.cv.runner.gears.common.decisions.parking import check_answer, parked
-from khai.harness.cv.runner.operations import mask_secrets
 from khai.harness.logs import log_event
+from khai.harness.masking import mask_secrets
 
 _LOGGER = logging.getLogger(__name__)
 

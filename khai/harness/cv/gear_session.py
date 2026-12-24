@@ -132,8 +132,6 @@ from khai.harness.cv.runner.operations import (
     job_id,
     job_usage,
     killed_job,
-    loggable,
-    masked_tail,
 )
 from khai.harness.cv.runner.run_spec import WorkflowSources, revision_run_id, run_key
 from khai.harness.cv.runner.staging import StagingContext, check_datasets, pin_gpus, stage_datasets
@@ -150,10 +148,11 @@ from khai.harness.cv.vlm_check import (
     VLM_CHECK_SECONDS,
     VLM_CHECK_TIMEOUT,
     VLM_PROBE,
-    container_url,
     vlm_check_reason,
 )
 from khai.harness.logs import bind, log_event
+from khai.harness.masking import loggable, masked_tail
+from khai.harness.workflow.services import container_url
 
 if TYPE_CHECKING:
     from khai.harness.cv.loop.session import GearExecution

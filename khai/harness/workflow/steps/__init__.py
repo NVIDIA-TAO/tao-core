@@ -12,7 +12,7 @@ retries, what is saved).
 """
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -31,7 +31,7 @@ class StepCall:
     references read (``loop``). ``folder``: the try's folder in the plan's folder, for its request, its log
     and its result. ``placement``: its worker and its GPUs, for a step that runs on one. ``limit_seconds``:
     how long its program may run. ``stopping`` is set when the step has to stop: a call that waits (for an
-    image, for a rate limit) looks at it.
+    image, for a rate limit) looks at it, and tells the user with ``say`` what it waits for.
     """
 
     key: StepKey
@@ -45,6 +45,7 @@ class StepCall:
     limit_seconds: float
     placement: Placement | None = None
     stopping: threading.Event = field(default_factory=threading.Event, compare=False)
+    say: Callable[[str], None] = field(default=lambda waiting_for: None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -52,13 +53,14 @@ class StepStatus:
     """Where a try is, as its runner sees it. ``state``: ``RUNNING``, ``SUCCEEDED``, ``FAILED`` or
     ``CANCELLED``; ``WAITING`` means that nothing of the try was ever started, so it can start now.
     ``program_seconds``: how long its program has run (0 for a step whose time does not count).
-    ``uncertain``: the time is a lower bound."""
+    ``uncertain``: the time is a lower bound. ``waiting_for``: what a running try waits for before its
+    program can work."""
 
     state: StepState
     program_seconds: float = 0.0
     uncertain: bool = False
     error: "StepFailed | None" = None
-    note: str = ""
+    waiting_for: str | None = None
 
 
 class StepFailed(Exception):

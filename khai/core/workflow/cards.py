@@ -306,6 +306,12 @@ def _body_problems(body: Mapping[str, Any], where: str) -> list[str]:
                 found.append(f"{prefix}{side}.{key}: must have either a format or a type")
     found += _output_problems(body, prefix)
     found += _reference_problems(body, prefix)
+    network = body.get("requirements", {}).get("network", NO_NETWORK)
+    found += [
+        f"{prefix}requirements.secrets: the step gets the key of {name}, so its network must list {name}"
+        for name in body.get("requirements", {}).get("secrets", [])
+        if network == NO_NETWORK or name not in network
+    ]
     for key, rule in body.get("params", {}).items():
         if not rule.get("required", True) and "default" in rule:
             found.append(f"{prefix}params.{key}: a setting with a default is never empty, so drop required")

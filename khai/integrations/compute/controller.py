@@ -219,15 +219,26 @@ class ComputeController:
     async def open_project(
         self, project: ProjectSpec, *, ready_seconds: float, poll_seconds: float
     ) -> ProjectHandle:
-        """The open generation of ``project`` (the next one when the latest ended), prepared and
-        awaited until ready (``wait_project_ready``)."""
-        generations = await self._generations(project.key)
-        number = len(generations) or 1
-        if generations and (await self.get_project(generations[-1])).state.terminal:
-            number += 1
-        handle = await self.prepare_project(replace(project, key=_generation(project.key, number)))
+        """The open generation of ``project``, prepared (``prepare_open``) and awaited until ready
+        (``wait_project_ready``)."""
+        handle = await self.prepare_open(project)
         await self.wait_project_ready(handle, timeout_seconds=ready_seconds, poll_seconds=poll_seconds)
         return handle
+
+    async def prepare_open(self, project: ProjectSpec) -> ProjectHandle:
+        """Prepare the open generation of ``project`` (the next one when the latest ended), without
+        waiting for its container."""
+        number = len(await self._generations(project.key)) or 1
+        newest = await self.newest_generation(project.key)
+        if newest is not None and newest.state.terminal:
+            number += 1
+        return await self.prepare_project(replace(project, key=_generation(project.key, number)))
+
+    async def newest_generation(self, key: ProjectKey) -> ProjectSnapshot | None:
+        """The newest generation of a base Project ``key`` as its worker sees it now (``get_project``);
+        None when none was ever prepared."""
+        generations = await self._generations(key)
+        return await self.get_project(generations[-1]) if generations else None
 
     @observed("controller.job.start", component="compute_controller")
     async def start_job(
@@ -239,10 +250,15 @@ class ComputeController:
         submit_seconds: float,
         poll_seconds: float,
     ) -> JobHandle:
-        """Run ``job`` in the open generation of ``project`` (``open_project``), submitted while the
-        worker is busy (``submit_when_dispatched``). ``job``'s key names ``project``'s base Project id."""
+        """Run ``job`` in the open generation of ``project`` (``open_project``, ``submit_open``).
+        ``job``'s key names ``project``'s base Project id."""
         await self.open_project(project, ready_seconds=ready_seconds, poll_seconds=poll_seconds)
-        number = len(await self._generations(project.key))
+        return await self.submit_open(job, submit_seconds=submit_seconds, poll_seconds=poll_seconds)
+
+    async def submit_open(self, job: JobSpec, *, submit_seconds: float, poll_seconds: float) -> JobHandle:
+        """Submit ``job`` in the newest generation of its base Project, again while the worker is busy
+        (``submit_when_dispatched``)."""
+        number = len(await self._generations(project_key(job.key)))
         key, submission_key = _in_generation(job.key, job.submission_key, number)
         return await self.submit_when_dispatched(
             replace(job, key=key, submission_key=submission_key),
@@ -258,22 +274,31 @@ class ComputeController:
                 return handle
         return None
 
-    async def cancel_generations(self, key: ProjectKey) -> None:
-        """Cancel every generation of a base Project ``key`` that has not ended."""
-        for handle in await self._generations(key):
-            await self.cancel_project(handle)
+    async def cancel_generations(self, key: ProjectKey) -> tuple[ProjectSnapshot, ...]:
+        """Cancel every generation of a base Project ``key`` that has not ended; each one's snapshot. One
+        that is not terminal has not confirmed its stop: cancel again."""
+        return tuple([await self.cancel_project(handle) for handle in await self._generations(key)])
+
+    async def close_generations(self, key: ProjectKey) -> tuple[ProjectSnapshot, ...]:
+        """Close every generation of a base Project ``key`` that has not ended, as ``close_plan`` closes a
+        plan's; each one's snapshot, as ``cancel_generations`` gives it."""
+        return tuple([await self._close_or_cancel(handle) for handle in await self._generations(key)])
+
+    async def _close_or_cancel(self, handle: ProjectHandle) -> ProjectSnapshot:
+        """Close a Project, or cancel it while it still runs a Job."""
+        try:
+            return await self.close_project(handle)
+        except ConflictError as error:
+            if error.code != "project_has_active_job":
+                raise
+            return await self.cancel_project(handle)
 
     @observed("controller.plan.close", component="compute_controller")
     async def close_plan(self, plan_id: str) -> None:
         """Close the plan's Projects on this controller's targets that have not ended; one still running
         a Job is cancelled."""
         for handle in await self._open_plan_projects(plan_id):
-            try:
-                await self.close_project(handle)
-            except ConflictError as error:
-                if error.code != "project_has_active_job":
-                    raise
-                await self.cancel_project(handle)
+            await self._close_or_cancel(handle)
 
     @observed("controller.plan.cancel", component="compute_controller")
     async def cancel_plan(self, plan_id: str) -> None:

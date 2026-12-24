@@ -262,6 +262,7 @@ _LOCKED_STEP = _mapping(
         },
         "inputs": _VALUES,
         "skip_if_empty": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+        "folders": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
         "with": _VALUES,
         "runtime": _VALUES,
         "check_with": _VALUES,
@@ -345,10 +346,11 @@ class LockedStep:
 
     ``id`` is the short id, ``name`` the full one (``rounds.mine``). ``needs``: the short ids of the steps
     that end before this one starts; the engine adds nothing to it. ``skip_if_empty``: the inputs without
-    which the step is skipped. ``check_with``: the rules (``type``, ``enum``, ``min``, ``max``) of the
-    settings whose value is known only when the step starts. ``runtime``: settings that cannot change the
-    result, so they are no part of its fingerprint. ``reuse``: whether a saved result of the same work may
-    be taken from any plan, from the same plan only, or never.
+    which the step is skipped. ``folders``: the inputs that name folders of this site, which the step reads
+    where they are. ``check_with``: the rules (``type``, ``enum``, ``min``, ``max``) of the settings whose
+    value is known only when the step starts. ``runtime``: settings that cannot change the result, so they
+    are no part of its fingerprint. ``reuse``: whether a saved result of the same work may be taken from any
+    plan, from the same plan only, or never.
     """
 
     id: str
@@ -360,6 +362,7 @@ class LockedStep:
     requirements: Mapping[str, Any]
     inputs: Mapping[str, Any]
     skip_if_empty: tuple[str, ...]
+    folders: tuple[str, ...]
     settings: Mapping[str, Any]
     runtime: Mapping[str, Any]
     check_with: Mapping[str, Mapping[str, Any]]
@@ -486,6 +489,7 @@ def _locked_step(step: Mapping[str, Any]) -> LockedStep:
         requirements=step["requirements"],
         inputs=dict(step.get("inputs", {})),
         skip_if_empty=tuple(step.get("skip_if_empty", [])),
+        folders=tuple(step.get("folders", [])),
         settings=dict(step.get("with", {})),
         runtime=dict(step.get("runtime", {})),
         check_with=dict(step.get("check_with", {})),

@@ -46,7 +46,8 @@ _RESTING = (RunState.ENDED, RunState.CANCELLED, RunState.ATTENTION)  # nothing h
 
 class WorkflowEngine:
     """Runs workflows on ``fleet`` and in the gateway. ``runners``: one for each step type the site has.
-    ``earlier_plans(plan_id)``: the plans whose saved results the plan may use besides its own."""
+    ``earlier_plans(plan_id)``: the plans whose saved results the plan may use besides its own.
+    ``holds(outputs)``: whether the files that saved outputs name still exist (``ObjectStore.holds``)."""
 
     def __init__(
         self,
@@ -57,9 +58,10 @@ class WorkflowEngine:
         options: DriverOptions = DriverOptions(),
         clock: Callable[[], float] = time.time,
         earlier_plans: Callable[[str], Sequence[str]] = lambda plan_id: (),
+        holds: Callable[[Mapping[str, Any]], bool] = lambda outputs: True,
     ) -> None:
         self.store = store
-        self._parts = DriverParts(store, runners, Placer(store, fleet), options, clock, earlier_plans)
+        self._parts = DriverParts(store, runners, Placer(store, fleet), options, clock, earlier_plans, holds)
         self._drivers: dict[str, Driver] = {}
         self._lock = threading.Lock()
         self._closed = False
@@ -266,7 +268,7 @@ def _step_view(step: LockedStep, round: int, record: TryRecord | None) -> dict[s
     if record.gpus:
         view["gpus"] = list(record.gpus)
         view["gpu_hours"] = round_hours(record.gpu_seconds)
-    if record.waiting_for and record.state is StepState.WAITING:
+    if record.waiting_for:  # also a running step: its worker still pulls the image, or gets the files
         view["waiting_for"] = record.waiting_for
     if record.reused_from:
         view["taken_from"] = dict(record.reused_from)

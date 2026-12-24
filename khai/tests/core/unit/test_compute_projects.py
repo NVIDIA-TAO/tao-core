@@ -178,6 +178,7 @@ def test_project_digest_is_canonical_and_preserves_startup_settings(spec):
     del payload["exclusive_gpus"]  # Left out while not asked for.
     del payload["container"]["data_dir_mount"]  # Left out while unset.
     del payload["container"]["data_mounts"]  # Left out while empty.
+    del payload["container"]["data_scratch"]  # Left out while unset.
     del payload["container"]["credentials"]  # Left out while empty.
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     assert handle.request_digest == hashlib.sha256(encoded).hexdigest()

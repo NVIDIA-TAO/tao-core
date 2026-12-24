@@ -336,3 +336,15 @@ def test_a_container_that_names_folders_of_the_data_directory_sees_only_those():
 def test_a_named_folder_lies_inside_the_data_directory(folder):
     with pytest.raises(ValidationError):
         DataMount(folder=folder, target="/khai/work")
+    with pytest.raises(ValidationError):
+        replace(_container_spec().container, data_scratch=folder)
+
+
+def test_the_folder_of_one_container_joins_the_identity_only_when_it_is_named():
+    spec = _container_spec()
+    named = replace(spec, container=replace(spec.container, data_scratch="steps/a"))
+    assert JobSpec.from_dict(named.to_dict()) == named
+    assert job_spec_digest(named) != job_spec_digest(spec)
+    stored = spec.to_dict()
+    del stored["container"]["data_scratch"]  # A record written before the field existed.
+    assert JobSpec.from_dict(stored) == spec

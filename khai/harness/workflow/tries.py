@@ -11,7 +11,7 @@ import queue
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from khai.core.workflow.names import Cause, StepState
@@ -24,7 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Progress:
-    """A try still runs; ``status`` has the time its program has run."""
+    """A try still runs; ``status`` has the time its program has run, and what it waits for."""
 
     key: StepKey
     status: StepStatus
@@ -58,7 +58,8 @@ class TryThread(threading.Thread):
         grace_seconds: float,
     ) -> None:
         super().__init__(name=f"khai-step {call.key}", daemon=True)
-        self.runner, self.call, self.events, self.resumed = runner, call, events, resumed
+        self.runner, self.events, self.resumed = runner, events, resumed
+        self.call = replace(call, say=self._say)
         self.poll_seconds, self.grace_seconds = poll_seconds, grace_seconds
         self._detached = threading.Event()
         self._status = StepStatus(StepState.WAITING)
@@ -70,6 +71,9 @@ class TryThread(threading.Thread):
     def detach(self) -> None:
         """End the thread and leave the step as it is: the gateway is closing, and finds it again later."""
         self._detached.set()
+
+    def _say(self, waiting_for: str) -> None:
+        self.events.put(Progress(self.call.key, StepStatus(StepState.RUNNING, waiting_for=waiting_for)))
 
     def run(self) -> None:
         """Drive the try to its end."""

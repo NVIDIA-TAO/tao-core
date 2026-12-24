@@ -304,7 +304,7 @@ def test_project_and_job_lifecycles_are_logged_by_identifier(tmp_path, project, 
     ]
 
 
-def _forwarded_lines(chunks, secrets=(), *, clock=None):
+def _forwarded_lines(chunks, *, clock=None):
     """What ``_forwarded`` logs of a Job's output ``chunks``; it passes every chunk on unchanged."""
     handle = SimpleNamespace(
         key=SimpleNamespace(
@@ -322,9 +322,9 @@ def _forwarded_lines(chunks, secrets=(), *, clock=None):
     ):
         if clock is not None:
             with mock.patch.object(entrypoint_module.time, "monotonic", clock):
-                passed = list(entrypoint_module._forwarded(handle, iter(chunks), secrets))
+                passed = list(entrypoint_module._forwarded(handle, iter(chunks)))
         else:
-            passed = list(entrypoint_module._forwarded(handle, iter(chunks), secrets))
+            passed = list(entrypoint_module._forwarded(handle, iter(chunks)))
     assert passed == list(chunks)
     return [record.removeprefix("Job plan/project/run/job output: ") for record in records]
 
@@ -346,10 +346,15 @@ def test_a_jobs_output_reaches_the_log_line_by_line_as_a_terminal_shows_it():
     ]
 
 
-def test_the_credentials_a_job_got_are_masked_in_its_forwarded_output():
-    output = f"env KHAI_LLM_API_KEY={SECRET}\nkey again {SECRET}{SECRET}\n".encode()
-    lines = _forwarded_lines([output], [SECRET, ""])
-    assert lines == ["env KHAI_LLM_API_KEY=[masked]", "key again [masked][masked]"]
+def test_a_secret_is_masked_also_when_two_chunks_share_it():
+    output = f"env KHAI_LLM_API_KEY={SECRET}\nkey again {SECRET}{SECRET}\nhost-sec".encode()
+    wanted = b"env KHAI_LLM_API_KEY=[masked]\nkey again [masked][masked]\nhost-sec"
+    for size in (1, 7, len(output)):
+        chunks = [output[start : start + size] for start in range(0, len(output), size)]
+        assert b"".join(entrypoint_module._masked(iter(chunks), [SECRET, ""])) == wanted
+    # nothing waits that cannot become a secret, and without secrets the output passes as it is
+    assert next(entrypoint_module._masked(iter([b"progress 5% ho", b"st-"]), [SECRET])) == b"progress 5% "
+    assert list(entrypoint_module._masked(iter([b"a", b"b"]), [])) == [b"a", b"b"]
 
 
 def test_a_long_line_is_cut_and_a_chatty_job_is_capped_per_minute():
@@ -476,6 +481,38 @@ def test_a_project_that_names_folders_of_the_data_directory_gets_them_made_and_m
     asyncio.run(scenario())
     assert runtime.launched.mounts == (BindMount(source=str(data_dir / "steps/a"), target="/khai/data"),)
     assert [path.name for path in (data_dir / "steps").iterdir()] == ["a"]
+
+
+def test_the_folder_of_a_container_goes_with_it_unless_another_project_has_it(tmp_path, project):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    policy = LaunchPolicy(
+        allowed_mount_roots=(tmp_path,), docker_socket=tmp_path / "docker.sock", data_dir=data_dir
+    )
+    own = DataMount(folder="steps/a/job", target="/khai/jobs/a", read_only=False)
+    first = replace(
+        project, container=replace(project.container, data_mounts=(own,), data_scratch="steps/a")
+    )
+    second = replace(first, key=replace(first.key, project_id="the-next-try"))
+    executor = worker(tmp_path, first, FakeRuntime(), launch_policy=policy)
+
+    async def scenario():
+        await executor.start()
+        try:
+            opened = [await executor.prepare_project(spec) for spec in (first, second)]
+            (data_dir / "steps/a/job/output").write_text("made")
+            await executor.cancel_project(opened[0])
+            assert (data_dir / "steps/a/job/output").read_text() == "made"
+            await executor.close_project(opened[1])
+            assert not (data_dir / "steps/a").exists()
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    deadline = time.monotonic() + 10
+    while list((data_dir / ".khai-deleted").iterdir()):
+        assert time.monotonic() < deadline, "the folder that was set aside was not deleted"
+        time.sleep(0.01)
 
 
 def on_gpus(project, name, *gpus, alone=True):
@@ -3017,15 +3054,19 @@ def test_cancelling_the_project_cancels_its_running_transfer(tmp_path, project):
     assert (final.state, final.cancel_requested) == (JobState.CANCELLED, True)
 
 
-def test_a_transfer_interrupted_by_a_restart_becomes_unknown_and_is_not_resumed(tmp_path, project):
+@pytest.mark.parametrize("operation", [True, False], ids=["with an operation", "only transfers"])
+def test_a_transfer_interrupted_by_a_restart_is_not_resumed(tmp_path, project, operation):
+    """Nobody can say what came of a Job with an operation: it is UNKNOWN, and its Project takes no other. A
+    Job that only moves files has failed, and the Project takes another one that moves them again."""
     first, second = FakeTransfers(), FakeTransfers()
+    runtime = FakeRuntime()
 
     async def interrupted():
-        executor = worker(tmp_path, project, FakeRuntime(), transfers=first)
+        executor = worker(tmp_path, project, runtime, transfers=first)
         await executor.start()
         try:
             await executor.prepare_project(project)
-            handle = await executor.submit(transfer_job(project))
+            handle = await executor.submit(staged_job(project) if operation else transfer_job(project))
             await asyncio.wait_for(first.started.wait(), 1)
             # The service dies while transferring: the task ends without an outcome.
             executor._tasks[handle.request_digest].cancel()
@@ -3034,19 +3075,28 @@ def test_a_transfer_interrupted_by_a_restart_becomes_unknown_and_is_not_resumed(
         finally:
             await executor.shutdown()
 
-    async def restarted(handle, runtime):
+    async def restarted(handle):
         executor = worker(tmp_path, project, runtime, transfers=second)
         await executor.start()
         try:
-            return await executor.get(handle)
+            snapshot = await executor.get(handle)
+            assert second.runs == []
+            again = transfer_job(project, "again")
+            if operation:
+                with pytest.raises(ConflictError, match="Only one active Job") as refused:
+                    await executor.submit(again)
+                assert refused.value.info.details == {"request_admission": "not_dispatched"}
+            else:
+                second.release.set()
+                assert (await terminal(executor, await executor.submit(again))).state is JobState.SUCCEEDED
+            return snapshot
         finally:
             await executor.shutdown()
 
-    runtime = FakeRuntime()
-    handle = asyncio.run(interrupted())
-    snapshot = asyncio.run(restarted(handle, runtime))
-    assert (snapshot.state, snapshot.error.code) == (JobState.UNKNOWN, "job_transfer_uncertain")
-    assert second.runs == []
+    snapshot = asyncio.run(restarted(asyncio.run(interrupted())))
+    state = JobState.UNKNOWN if operation else JobState.FAILED
+    assert (snapshot.state, snapshot.error.code) == (state, "job_transfer_uncertain")
+    assert snapshot.error.retryable is not operation
 
 
 def stored(url):
@@ -4063,13 +4113,15 @@ def test_an_operation_gets_its_credentials_from_the_host_in_its_environment_only
             await executor.prepare_project(project)
             handle = await executor.submit(credential_job(project))
             await wait_for(lambda: "exec-1" in runtime.outputs)
-            runtime.finish("exec-1")
-            return handle, (await terminal(executor, handle)).state
+            runtime.finish("exec-1", text=f"the key is {SECRET}\n".encode())
+            state = (await terminal(executor, handle)).state
+            return handle, state, (await executor.logs(handle, tail=10, max_bytes=1000)).text
         finally:
             await executor.shutdown()
 
-    handle, state = asyncio.run(scenario())
+    handle, state, printed = asyncio.run(scenario())
     assert state is JobState.SUCCEEDED
+    assert printed == "the key is [masked]\n"  # an operation that prints its own key
     assert credentials.asked == [(handle, "KHAI_LLM_API_KEY")]
     assert runtime.secrets["exec-1"] == {"KHAI_LLM_API_KEY": SECRET}
     assert runtime.operations["exec-1"].credentials == ("KHAI_LLM_API_KEY",)

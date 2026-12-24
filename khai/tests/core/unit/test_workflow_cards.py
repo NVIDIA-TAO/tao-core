@@ -120,6 +120,10 @@ def test_all_mistakes_are_listed_at_once():
         (changed(retry__on=["bad_luck"]), "must be one of worker_lost"),
         (changed(on_error={"use": {"other": 1}}), "on_error.use.other: the step has no such output"),
         (changed(requirements__gpu=-1), "requirements.gpu: must be a number of GPUs, or plan"),
+        (
+            changed(requirements={"network": ["vision_model"], "secrets": ["image_checker"]}),
+            "the step gets the key of image_checker, so its network must list image_checker",
+        ),
         ("text", "the file must be a mapping"),
     ],
 )

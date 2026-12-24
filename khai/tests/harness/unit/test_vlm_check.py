@@ -32,10 +32,9 @@ from khai.harness.cv.vlm_check import (
     VLM_CHECK_MODEL,
     VLM_CHECK_TIMEOUT,
     VLM_PROBE,
-    container_url,
-    loopback_url,
     vlm_check_reason,
 )
+from khai.harness.workflow.services import container_url, loopback_url
 
 KEY = "KHAI_DEFT_API_KEY"
 

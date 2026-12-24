@@ -132,14 +132,31 @@ OUTPUT_MASK = "[masked]"
 _TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]")
 
 
-def _forwarded(handle: JobHandle, stream: Iterable[bytes], secrets: Iterable[str]) -> Iterator[bytes]:
+def _masked(stream: Iterable[bytes], secrets: Iterable[str]) -> Iterator[bytes]:
+    """``stream`` with each of the ``secrets`` in it replaced by ``OUTPUT_MASK``. The end of a chunk that may
+    be the beginning of a secret waits for the next chunk."""
+    values = sorted({value.encode() for value in secrets if value}, key=len, reverse=True)
+    pending = b""
+    for chunk in stream:
+        text = pending + chunk
+        for value in values:
+            text = text.replace(value, OUTPUT_MASK.encode())
+        starts = (size for value in values for size in range(1, len(value)) if text.endswith(value[:size]))
+        shown = len(text) - max(starts, default=0)
+        pending = text[shown:]
+        if shown:
+            yield text[:shown]
+    if pending:
+        yield pending
+
+
+def _forwarded(handle: JobHandle, stream: Iterable[bytes]) -> Iterator[bytes]:
     """``stream``'s chunks, unchanged, each line of them written to ``JOB_OUTPUT`` on the way (see
-    ``ExecutionWorker``): ``Job <plan>/<project>/<run>/<job> output: <line>``, the ``secrets``
-    masked; the lines past ``MAX_OUTPUT_LINES_PER_MINUTE`` are counted and their number logged."""
+    ``ExecutionWorker``): ``Job <plan>/<project>/<run>/<job> output: <line>``; the lines past
+    ``MAX_OUTPUT_LINES_PER_MINUTE`` are counted and their number logged."""
     execution = handle.key.execution
     ids = (execution.plan_id, execution.project_id, execution.run_id, execution.job_id)
     name = "/".join(str(part or "-") for part in ids)
-    masks = sorted({value for value in secrets if value}, key=len, reverse=True)
     pending, window, sent, left_out = b"", time.monotonic(), 0, 0
 
     def report_left_out() -> None:
@@ -158,8 +175,6 @@ def _forwarded(handle: JobHandle, stream: Iterable[bytes], secrets: Iterable[str
         text = _TERMINAL_CODES.sub("", text).rstrip()
         if not text:
             return
-        for value in masks:
-            text = text.replace(value, OUTPUT_MASK)
         now = time.monotonic()
         if now - window >= 60:
             report_left_out()
@@ -327,7 +342,8 @@ class ExecutionWorker:
     active Job throughout and stops with the Project. Transfers are never resumed
     or started after a worker restart: a Job interrupted in a transfer phase, or
     whose container operation ends after a restart with post transfers pending,
-    becomes UNKNOWN.
+    becomes UNKNOWN. One without a container operation has FAILED instead: its
+    transfers can be made again, and its Project takes further Jobs.
 
     A container operation with credentials (``ContainerSpec.credentials``) gets their values from
     ``credentials``, which asks the host for each when the operation starts (bound to
@@ -340,12 +356,12 @@ class ExecutionWorker:
     of this worker may use one of them (``worker_gpu_busy``) or a program this worker did not start
     holds memory there (``gpu_in_use``), and other Projects are refused those GPUs until it ends.
 
-    A container operation's output (its stdout and stderr) is kept with its Job, bounded (``logs``),
-    and with ``forward_output`` also written to this service's log line by line (``JOB_OUTPUT``,
-    ``_forwarded``), so ``journalctl -u khai-worker`` shows it next to the Job's states: each line
-    after the Job's ids, as a terminal would show it (a line a progress bar redrew, its last state;
-    no colour codes), cut at ``MAX_OUTPUT_LINE_CHARS``, at most ``MAX_OUTPUT_LINES_PER_MINUTE`` a
-    minute per Job (the rest counted), and the operation's credential values masked.
+    A container operation's output (its stdout and stderr) is kept with its Job, bounded (``logs``) and
+    with the operation's credential values masked (``_masked``). With ``forward_output`` it is also
+    written to this service's log line by line (``JOB_OUTPUT``, ``_forwarded``), so ``journalctl -u
+    khai-worker`` shows it next to the Job's states: each line after the Job's ids, as a terminal would
+    show it (a line a progress bar redrew, its last state; no colour codes), cut at
+    ``MAX_OUTPUT_LINE_CHARS``, at most ``MAX_OUTPUT_LINES_PER_MINUTE`` a minute per Job (the rest counted).
     """
 
     def __init__(
@@ -651,6 +667,8 @@ class ExecutionWorker:
             job_state(self.telemetry, entry.snapshot, entry.snapshot.state)
             if entry.start_requested and entry.snapshot.state.terminal and self.accounting is not None:
                 await self._observe_execution_timing(entry.handle)
+        if self.launch_policy.data_dir is not None:
+            self._delete_set_aside()  # what an earlier run of this service had no time to delete
         _LOGGER.info(
             "Worker state recovered: %d active Projects, %d unfinished Jobs",
             sum(not entry.snapshot.state.terminal for entry in projects),
@@ -875,7 +893,7 @@ class ExecutionWorker:
                     )
                     # The rejected create had no container effect; there is no
                     # cleanup left to keep this diagnostic membership active.
-                    await self._finish_resource_project(project_identity(entry.handle.key))
+                    await self._container_gone(entry)
                 elif error.code == "docker_configuration_warning":
                     await self._project_update(
                         entry.handle,
@@ -1244,8 +1262,7 @@ class ExecutionWorker:
             entry.snapshot.container_id or "khai-project-" + project_identity(entry.handle.key)[:40],
         )
         if observation is None:
-            self._cleanup_pending.pop(entry.handle.request_digest, None)
-            await self._finish_resource_project(project_identity(entry.handle.key))
+            await self._container_gone(entry)
             return
         self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
         if observation.running:
@@ -1255,16 +1272,46 @@ class ExecutionWorker:
             )
             observation = await asyncio.to_thread(self.runtime.inspect_container, observation.container_id)
             if observation is None:
-                self._cleanup_pending.pop(entry.handle.request_digest, None)
-                await self._finish_resource_project(project_identity(entry.handle.key))
+                await self._container_gone(entry)
                 return
             self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
             if observation.running:
                 raise ProviderError("project_cleanup_pending", "Owned stale container has not stopped")
         await self._capture_exit(entry, observation)
         await asyncio.to_thread(self.runtime.remove_container, observation.container_id)
+        await self._container_gone(entry)
+
+    async def _container_gone(self, entry: ProjectEntry) -> None:
+        """What waited until a Project has no container any more."""
         self._cleanup_pending.pop(entry.handle.request_digest, None)
+        await asyncio.to_thread(self._discard_scratch, entry)
         await self._finish_resource_project(project_identity(entry.handle.key))
+
+    def _discard_scratch(self, entry: ProjectEntry) -> None:
+        """Delete the folder that belonged to the Project's container alone, unless another Project has it
+        by now. The deletion itself does not hold up the worker: it may take minutes."""
+        scratch = entry.spec.container.data_scratch if entry.spec else None
+        data_dir = self.launch_policy.data_dir
+        if scratch is None or data_dir is None or not (data_dir / scratch).exists():
+            return
+        if any(
+            other.handle.key != entry.handle.key
+            and other.spec is not None
+            and other.spec.container.data_scratch == scratch
+            for other in self.projects.active_entries()
+        ):
+            return
+        folder = self.launch_policy.set_aside(entry.spec.container)
+        if folder is not None:
+            self._delete_set_aside(folder)
+
+    def _delete_set_aside(self, folder: Path | None = None) -> None:
+        threading.Thread(
+            target=self.launch_policy.delete_set_aside,
+            args=(folder,),
+            name="khai-delete-folder",
+            daemon=True,
+        ).start()
 
     async def _project_jobs(self, key: ProjectKey) -> list[JobEntry]:
         """The Project's Jobs, read through the journal's ``project`` index."""
@@ -1536,6 +1583,7 @@ class ExecutionWorker:
             spec.container.mounts,
             spec.container.data_dir_mount,
             spec.container.data_mounts,
+            spec.container.data_scratch,
             spec.container.resources,
             spec.container.docker_options,
         ) != (
@@ -1543,6 +1591,7 @@ class ExecutionWorker:
             profile.mounts,
             profile.data_dir_mount,
             profile.data_mounts,
+            profile.data_scratch,
             profile.resources,
             profile.docker_options,
         ):
@@ -1838,10 +1887,11 @@ class ExecutionWorker:
     def _consume(
         self, handle: JobHandle, stream: Iterator[bytes], secrets: Mapping[str, str] | None = None
     ) -> None:
-        """Keep the operation's output with its Job, and with ``forward_output`` write it to this
-        service's log too, ``secrets``' values masked (``_forwarded``)."""
+        """Keep the operation's output with its Job, ``secrets``' values masked (``_masked``), and with
+        ``forward_output`` write it to this service's log too (``_forwarded``)."""
+        stream = _masked(stream, (secrets or {}).values())
         if self.forward_output:
-            stream = _forwarded(handle, stream, (secrets or {}).values())
+            stream = _forwarded(handle, stream)
         for chunk in stream:
             self.journal.append_logs(handle, chunk)
 
@@ -2257,9 +2307,12 @@ class ExecutionWorker:
         if entry.exec_id is None:
             if handle.request_digest in self._tasks:
                 return entry.snapshot
+            if entry.spec is not None and entry.spec.container is None:
+                cut_off = _error("job_transfer_uncertain", "The transfers were interrupted", retryable=True)
+                return (await self._job_update(handle, JobState.FAILED, error=cut_off)).snapshot
             interrupted = (
                 _error("job_transfer_uncertain", "Interrupted transfers are never resumed")
-                if entry.spec is not None and (entry.spec.pre_transfers or entry.spec.container is None)
+                if entry.spec is not None and entry.spec.pre_transfers
                 else _error("job_start_uncertain", "Interrupted Job admission requires Project cancellation")
             )
             return (await self._job_update(handle, JobState.UNKNOWN, error=interrupted)).snapshot

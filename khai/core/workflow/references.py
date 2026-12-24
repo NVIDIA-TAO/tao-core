@@ -31,7 +31,7 @@ SOURCES = {
     "with": "a setting of the step (on a step card only)",
     "outputs": "an output of the step (on a step card only)",
     "skill": "the skill's folder: ${skill.dir} (on a step card only)",
-    "step": "the step's own folder: ${step.outputs} (on a step card only)",
+    "step": "the step's own folders: ${step.inputs}, ${step.outputs} (on a step card only)",
 }
 CARD_SOURCES = frozenset({"plan", "loop", "inputs", "with", "outputs", "skill", "step"})
 FILE_SOURCES = frozenset({"plan", "steps", "vars", "gears", "loop"})
@@ -51,6 +51,9 @@ class Reference:
     def __str__(self) -> str:
         """The reference as it is written."""
         return "${" + ".".join((self.source, *self.path)) + "}"
+
+
+Given = Callable[[Reference, Any], Any]
 
 
 def references(value: Any) -> Iterator[Reference]:
@@ -110,25 +113,24 @@ def look_up(value: Any, path: tuple[str, ...]) -> Any:
     return value
 
 
-def fill(template: Any, scope: Mapping[str, Any], *, bare: Callable[[Any], Any] | None = None) -> Any:
-    """``template`` with its references replaced by their values in ``scope`` (by source). ``bare`` is
-    applied to each value a whole reference gives, for example to leave out fields that only other
-    references read. ``ValidationError`` (``empty_reference``) when a reference inside a longer string has no
-    value, because the text around it would not mean anything."""
+def fill(template: Any, scope: Mapping[str, Any], *, given: Given | None = None) -> Any:
+    """``template`` with its references replaced by their values in ``scope`` (by source). ``given`` makes
+    of each value that a reference has what is put in its place, for example the path of a file.
+    ``ValidationError`` (``empty_reference``) when a reference inside a longer string has no value, because
+    the text around it would not mean anything."""
     if isinstance(template, str):
         reference = whole(template)
         if reference is not None:
-            value = look_up(scope.get(reference.source), reference.path)
-            return bare(value) if bare and value is not None else value
-        return _MARK.sub(lambda match: _text(match[1], template, scope), template)
+            return _value(reference, scope, given)
+        return _MARK.sub(lambda match: _text(match[1], template, scope, given), template)
     if isinstance(template, Mapping):
         if set(template) == _FALLBACK:
-            value = fill(template["value"], scope, bare=bare)
-            return fill(template["or"], scope, bare=bare) if value is None else value
-        filled = {name: fill(value, scope, bare=bare) for name, value in template.items()}
+            value = fill(template["value"], scope, given=given)
+            return fill(template["or"], scope, given=given) if value is None else value
+        filled = {name: fill(value, scope, given=given) for name, value in template.items()}
         return {name: value for name, value in filled.items() if value is not None}
     if isinstance(template, (list, tuple)):
-        items = (fill(item, scope, bare=bare) for item in template)
+        items = (fill(item, scope, given=given) for item in template)
         return [item for item in items if item is not None]
     return template
 
@@ -152,9 +154,14 @@ def fill_known(template: Any, scope: Mapping[str, Any]) -> Any:
     return template
 
 
-def _text(path: str, template: str, scope: Mapping[str, Any]) -> str:
-    reference = _parse(path)
+def _value(reference: Reference, scope: Mapping[str, Any], given: Given | None) -> Any:
     value = look_up(scope.get(reference.source), reference.path)
+    return value if value is None or given is None else given(reference, value)
+
+
+def _text(path: str, template: str, scope: Mapping[str, Any], given: Given | None = None) -> str:
+    reference = _parse(path)
+    value = _value(reference, scope, given)
     if value is None:
         raise ValidationError(
             "empty_reference",

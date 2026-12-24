@@ -153,7 +153,7 @@ from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
 from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, Workflow, resolve_workflow
 from khai.harness.cv.runner.mining import mining_method
-from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets, masked_json
+from khai.harness.cv.runner.operations import killed_job
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.segment_session import SegmentSessions, plan_methods, segment_job_id
 from khai.harness.cv.segments import BUILTINS, OP_MODULES, OPS
@@ -168,6 +168,7 @@ from khai.harness.cv.task import (
     Replan,
 )
 from khai.harness.logs import log_event
+from khai.harness.masking import loggable, mask_secrets, masked_json
 from khai.harness.runs.bridge import StageRunner
 from khai.harness.runs.supervisor import (
     WALL_TIME_REASON,

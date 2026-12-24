@@ -14,25 +14,7 @@ from khai.core.cv.validation import digest
 from khai.core.workflow.files import LockedStep
 from khai.core.workflow.names import StepType
 from khai.core.workflow.references import fill_known
-
-ARTIFACT_FIELDS = frozenset({"uri", "sha256", "schema"})
-
-
-def is_artifact(value: Any) -> bool:
-    """Whether ``value`` names a stored file by its checksum: ``uri``, ``sha256`` and ``schema``, and perhaps
-    more fields that only references read (a data set's ``role``)."""
-    return isinstance(value, Mapping) and ARTIFACT_FIELDS <= value.keys()
-
-
-def bare(value: Any) -> Any:
-    """``value`` with every artifact in it cut down to its three fields, as a request needs it."""
-    if is_artifact(value):
-        return {name: value[name] for name in ("uri", "sha256", "schema")}
-    if isinstance(value, Mapping):
-        return {name: bare(child) for name, child in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [bare(child) for child in value]
-    return value
+from khai.harness.workflow.objects import is_artifact
 
 
 def content(value: Any) -> Any:
@@ -66,4 +48,4 @@ def step_fingerprint(
     )
 
 
-__all__ = ["bare", "content", "is_artifact", "step_fingerprint"]
+__all__ = ["content", "step_fingerprint"]

@@ -86,6 +86,8 @@ class DriverParts:
     clock: Callable[[], float] = time.time
     # the plans whose saved results a plan may use besides its own
     earlier_plans: Callable[[str], Sequence[str]] = lambda plan_id: ()
+    # whether the files that saved outputs name still exist
+    holds: Callable[[Mapping[str, Any]], bool] = lambda outputs: True
 
 
 class _Turn(Enum):
@@ -576,7 +578,7 @@ class Driver:
             return False
         plans = self.parts.earlier_plans(self.run.plan_id)
         saved = self.store.saved_result(fingerprint, plans, self.run.plan_id)
-        if saved is None:
+        if saved is None or not self.parts.holds(saved.outputs):
             return False
         now = self.parts.clock()
         source = {
@@ -634,10 +636,14 @@ class Driver:
 
     # ---- news of a step ----------------------------------------------------------------------------------
     def _progress(self, event: Progress) -> None:
-        gpus = len(self.tries[(event.key.step, event.key.round)].gpus)
+        record = self.tries[(event.key.step, event.key.round)]
+        if event.status.waiting_for:
+            self._wait(record, event.status.waiting_for)
+        elif record.waiting_for:
+            self._save(replace(record, waiting_for=None))
         seconds = event.status.program_seconds
         if seconds > 0:
-            self.store.use_time(event.key, seconds, seconds * gpus)
+            self.store.use_time(event.key, seconds, seconds * len(record.gpus))
 
     def _ended(self, event: Ended) -> None:
         thread = self.threads.pop(event.key)
@@ -648,11 +654,14 @@ class Driver:
             program_seconds=seconds,
             gpu_seconds=seconds * len(record.gpus),
             uncertain=event.status.uncertain,
+            waiting_for=None,
         )
         self.store.release(event.key)
         if event.state is StepState.WAITING:
             if record.worker_id:
-                self.parts.placer.avoid(event.key, record.worker_id, self.options.avoid_seconds)
+                self.parts.placer.avoid(
+                    event.key, record.worker_id, self.options.avoid_seconds, event.waiting_for
+                )
             else:
                 self.pauses[(event.key.step, event.key.round)] = time.monotonic() + self.options.tick_seconds
             self._save(
@@ -753,7 +762,8 @@ class Driver:
             replace(record, state=StepState.FAILED, ended_at=self.parts.clock(), error=error.to_dict())
         )
         if record.worker_id and error.cause.outside:
-            self.parts.placer.avoid(key, record.worker_id, self.options.avoid_seconds)
+            recovery = f"the worker {record.worker_id}, which just had a problem ({error.cause})"
+            self.parts.placer.avoid(key, record.worker_id, self.options.avoid_seconds, recovery)
         if error.cause is Cause.RATE_LIMITED:
             self.pauses[(key.step, key.round)] = time.monotonic() + self.options.rate_limit_pause_seconds
         again = StepKey(key.run_id, key.step, key.round, key.attempt + 1)

@@ -680,6 +680,34 @@ def test_open_project_readies_the_open_generation_once_and_the_next_after_it_end
     asyncio.run(scenario())
 
 
+def test_a_container_is_prepared_and_a_job_submitted_in_separate_calls(setup):
+    """A caller that must not block while an image is pulled prepares first, and submits once it is ready."""
+    controller, plugin, spec = setup
+    job = job_spec(spec)
+    waits = {"submit_seconds": 5, "poll_seconds": 0.01}
+
+    async def scenario():
+        assert await controller.newest_generation(spec.key) is None
+        assert await controller.close_generations(spec.key) == ()
+        first = await controller.prepare_open(spec)
+        assert await controller.prepare_open(spec) == first
+        assert (await controller.newest_generation(spec.key)).handle == first
+        started = await controller.submit_open(job, **waits)
+        assert (started.key.execution.project_id, started.submission_key) == ("project.1", "submission")
+        running = controller.journal.load(started).snapshot
+        plugin.jobs[started] = replace(running, state=JobState.RUNNING, version=1)
+        # The Job still runs, so closing cancels, and the caller sees whether the stop is confirmed.
+        (stopping,) = await controller.close_generations(spec.key)
+        assert (stopping.handle, stopping.state.terminal) == (first, False)
+        assert controller.projects.load(first).stop_kind == "cancel"
+        ended(plugin, first)
+        assert (await controller.prepare_open(spec)).key.project_id == "project.2"
+        closed = [snapshot.handle for snapshot in await controller.close_generations(spec.key)]
+        assert [controller.projects.load(handle).stop_kind for handle in closed] == ["cancel", "close"]
+
+    asyncio.run(scenario())
+
+
 def test_a_project_the_worker_refused_ends_failed_so_the_plans_others_are_still_stopped(setup):
     """A worker without room refuses a Project before recording it: its reservation must not block the
     plan's cleanup, which still stops the plan's open containers, nor the key's next generation."""

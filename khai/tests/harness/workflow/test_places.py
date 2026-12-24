@@ -86,8 +86,9 @@ def test_no_worker_at_all(tmp_path):
 def test_a_worker_that_could_not_take_a_step_is_passed_over_and_then_comes_last(tmp_path):
     desk = Desk(tmp_path, worker("w1", RTX))
     key = StepKey("run-1", "train", 0, 1)
-    desk.placer.avoid(key, "w1", 60.0)
-    assert desk.place() == NoPlace("a free GPU")
+    desk.placer.avoid(key, "w1", 60.0, "a GPU that another program uses")
+    assert desk.place() == NoPlace("a GPU that another program uses")
+    assert desk.place(gpu=2) == NoPlace("a worker with 2 GPUs (none of the connected workers has that)")
     assert desk.place("another").worker_id == "w1"  # other steps still use it
     desk.placer.release(StepKey("run-1", "another", 0, 1))
     desk.clock.now += 61
