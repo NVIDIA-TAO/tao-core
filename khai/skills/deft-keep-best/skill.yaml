@@ -1,0 +1,36 @@
+# The step cards of this skill: what KHAI runs for a step that uses deft-keep-best/check or deft-keep-best/keep.
+# SKILL.md says what the steps mean and when to use them.
+apiVersion: khai.skill/v1
+name: deft-keep-best
+version: 1.0.0
+description: Compare models by the approved target, and keep the better one. Both steps are fixed rules.
+steps:
+  check:
+    description: Whether a model already reaches the target. Then no round starts.
+    task:
+      type: code
+      function: deft.check_target
+      request: {target: "${plan.target}"}
+    inputs:
+      evaluation: {format: khai.evaluation}
+    outputs:
+      target_met: {type: boolean}
+    stop_if:
+      - {value: "${outputs.target_met}", equals: true, reason: target_met}
+  keep:
+    description: Keep the new model when it is better than the best one so far.
+    task:
+      type: code
+      function: deft.keep_best
+      request: {target: "${plan.target}"}
+    inputs:
+      best: {format: khai.evaluation}
+      candidate: {format: khai.evaluation}
+    outputs:
+      best: {format: khai.evaluation}
+      accepted: {type: boolean}  # whether the new model is the better one
+      target_met: {type: boolean}
+    stop_if:
+      - {value: "${outputs.target_met}", equals: true, reason: target_met}
+      # an empty patience turns this rule off
+      - {value: "${outputs.accepted}", equals: false, in_a_row: "${plan.patience}", reason: no_gain}

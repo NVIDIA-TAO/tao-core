@@ -5,9 +5,11 @@ other. Each step uses a **step card**, a `skill.yaml` file in a skill's folder. 
 a plan.
 
 Status: the formats (`khai.core.workflow`), the compile step, the engine and its container steps
-(`khai.harness.workflow`) are implemented. They are tested with KHAI's real worker service, but with local processes in place of Docker and a
-stand-in for object storage: no GPU program has run through them yet. No plan uses them yet either: plans still run
-through the CV service (`harness/cv/loop/`).
+(`khai.harness.workflow`) are implemented. They are tested with KHAI's real worker service, but with local processes in
+place of Docker and a stand-in for object storage: no GPU program has run through them yet. No plan uses them yet
+either: plans still run through the CV service (`harness/cv/loop/`).
+
+The step cards and the rules of computer vision have [a page of their own](cv-workflow-steps.md).
 
 ## The three files
 
@@ -18,7 +20,8 @@ through the CV service (`harness/cv/loop/`).
 | `workflow.lock.yaml` (`khai.workflow.lock/v1`) | The compile step | The same workflow with every image, command, limit and setting filled in. The engine reads only this one, with `parse_lock` |
 
 - YAML is read with `harness/workflow/documents.py` (`read_yaml`), never with `yaml.safe_load`. It follows YAML
-  1.2, so `on:` is a name and not `true`. It refuses a key that is given twice.
+  1.2, so `on:` is a name and not `true`. It refuses a key that is given twice. `write_yaml` writes a large value that
+  many steps hold, such as the settings of a model, once (`&id001`), and the other places point to it (`*id001`).
 - A **reference** such as `${steps.train.outputs.model}` is a path of plain names. There are no formulas.
   `core/workflow/references.py` lists where a reference can point, and fills it.
 - Each reader lists every problem of a file at once, with the names of the steps.
@@ -59,7 +62,8 @@ waits for every earlier step that has a stop rule. What the steps of the loop ne
 
 **What it fills in:** the pinned image, every setting, the GPU count, the GPU type and the worker of the plan, time
 limits, retries, stop rules, the skill's fingerprint, the kind of each delivered value (`delivers`), and what the kit
-connects itself. A card marks such an input or setting with `added_by: khai`, and a file cannot write it.
+connects itself. A card marks such an input or setting with `added_by: khai`, and a file cannot write it. A `code` step
+also gets the inputs that the file leaves out, as empty values.
 
 **What a kit does** (`Kit`): `settings` gives the settings of the method that the card chose, `fields` says what can be
 read inside a format (`${vars.best.checkpoint}`), and `finish` looks at the whole file: it connects what KHAI adds,

@@ -43,7 +43,7 @@ WRITTEN_FILE = {"path", "schema"}  # how a program names a file that it wrote, i
 
 class CommandTask:
     """Runs the command of a card. ``formats``: the formats whose values are JSON, each with a check that
-    raises ``ValueError`` for a value that is not of the format."""
+    raises ``ValidationError`` for a value that is not of the format."""
 
     report = None  # the program's log says why it failed
 
@@ -127,26 +127,22 @@ class CommandTask:
         if form is not None and form not in self.formats and form not in self.store.CONTAINERS:
             return {**self.store.put_file(file, form), "name": file.name}
         try:
-            value = self._stored(json.loads(file.read_bytes()), folder)
+            value = self.store.located(self._stored(json.loads(file.read_bytes()), folder))
             if form in self.formats:
                 self.formats[form](value)
             return self.store.put_json(value, form) if form in self.store.CONTAINERS else value
-        except ValueError as error:
-            raise _bad_output(f"The output {name} is wrong: {file.name}: {error}") from None
+        except (ValidationError, ValueError) as error:
+            text = error.message if isinstance(error, ValidationError) else str(error)
+            raise _bad_output(f"The output {name} is wrong: {file.name}: {text}") from None
 
     def _stored(self, value: Any, folder: Path) -> Any:
-        """A JSON value of the program with every file in it as a stored one."""
+        """A JSON value of the program with every file that it wrote as a stored one."""
         if isinstance(value, dict):
             if value.keys() == WRITTEN_FILE:
                 file = output_file(folder, str(value["path"]))
                 if file is None:
                     raise ValueError(f"it names the file {value['path']}, which the program did not write")
                 return self.store.put_file(file, value["schema"])
-            if is_artifact(value):
-                held = self.store.held(str(value["sha256"]), value["schema"])
-                if held is None:
-                    raise ValueError(f"it names the file {value['sha256']}, which KHAI does not have")
-                return {**value, **held}
             return {key: self._stored(child, folder) for key, child in value.items()}
         return [self._stored(child, folder) for child in value] if isinstance(value, list) else value
 

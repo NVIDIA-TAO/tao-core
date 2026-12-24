@@ -93,8 +93,6 @@ from khai.core.cv.defaults import with_methods
 from khai.core.cv.validation import atomic_json, file_sha256
 from khai.core.cv.vocab import (
     ErrorCode,
-    Method,
-    Module,
     Operation,
     RunState,
     StepState,
@@ -111,9 +109,11 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.telemetry import TelemetryRecorder
-from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
+from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import RunCancelled, fail
 from khai.harness.cv.gear_models import prepare_models
+from khai.harness.cv.jobs import pin_gpus
+from khai.harness.cv.methods import method_endpoints
 from khai.harness.cv.planner.feasibility import dataset_folder_issues
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.runner.compose import default_registry, register_model
@@ -134,7 +134,7 @@ from khai.harness.cv.runner.operations import (
     killed_job,
 )
 from khai.harness.cv.runner.run_spec import WorkflowSources, revision_run_id, run_key
-from khai.harness.cv.runner.staging import StagingContext, check_datasets, pin_gpus, stage_datasets
+from khai.harness.cv.runner.staging import StagingContext, check_datasets, stage_datasets
 from khai.harness.cv.runner.workflows import round_of
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import merged, schema_issues
@@ -2703,62 +2703,6 @@ class GearSessions:
                 yield False
                 return
             yield True
-
-
-def pin_vlm(context: CvContext, methods: dict[str, Any]) -> Mapping[str, Any]:
-    """Astra's VLM endpoint (the gateway's, else the CV defaults'), pinned into ``methods`` (changed in
-    place) when their gap analysis runs Astra: the worker's route and its credential reference then stay
-    the same across gateway restarts."""
-    gap = with_methods(context.defaults, methods)["methods"]["gap_analysis"]
-    astra = context.vlm_endpoint or gap[Method.ASTRA_ATTRIBUTE]
-    if gap["default"] == Method.ASTRA_ATTRIBUTE:
-        params = methods.get("gap_analysis", {}).get("params", {})
-        methods["gap_analysis"] = {
-            "name": Method.ASTRA_ATTRIBUTE.value,
-            "params": {**params, **{key: astra[key] for key in ENDPOINT_PARAMS}},
-        }
-    return astra
-
-
-def method_endpoints(params: Mapping[str, Any]) -> list[tuple[str | None, Mapping[str, Any]]]:
-    """Every endpoint a method's params name, as ``(param name, endpoint)``: the params themselves when
-    they name a ``base_url`` or ``api_key_env`` (name None, as Astra's VLM), and each param that is an
-    endpoint object (as the synthetic method's ``generator``, ``verifier`` and ``vlm``)."""
-    found: list[tuple[str | None, Mapping[str, Any]]] = []
-    if "base_url" in params or "api_key_env" in params:
-        found.append((None, params))
-    for name, value in params.items():
-        if isinstance(value, Mapping) and ("base_url" in value or "api_key_env" in value):
-            found.append((name, value))
-    return found
-
-
-def pin_sdg(context: CvContext, methods: dict[str, Any]) -> None:
-    """The synthetic method's services pinned into ``methods`` (changed in place) when it runs
-    ``zimage_t2i_v2``: the generator and verifier of the gateway's SDG profile (``/model sdg``; left
-    out while it has none) and, for the follow-up checks, the DEFT profile's VLM. Endpoints already
-    pinned are kept, as Astra's: a plan's Jobs call the services it started with."""
-    synthetic = methods.get(Module.SYNTHETIC.value)
-    if not isinstance(synthetic, Mapping) or synthetic.get("name") != Method.ZIMAGE_T2I_V2:
-        return
-    params = dict(synthetic.get("params") or {})
-    for name, endpoint in (context.sdg_endpoint or {}).items():
-        params.setdefault(name, dict(endpoint))
-    if context.vlm_endpoint:
-        params.setdefault("vlm", {key: context.vlm_endpoint[key] for key in ENDPOINT_PARAMS})
-    methods[Module.SYNTHETIC.value] = {**synthetic, "params": params}
-
-
-def astra_endpoint(defaults: Mapping[str, Any], methods: Mapping[str, Any]) -> Mapping[str, str] | None:
-    """The VLM endpoint a session checks from inside its containers (``GearSite.check_vlm``) when
-    ``methods``' gap analysis runs Astra with its VLM checks (``verify``); None otherwise."""
-    gap = with_methods(defaults, methods)["methods"]["gap_analysis"]
-    if gap["default"] != Method.ASTRA_ATTRIBUTE:
-        return None
-    params = gap[Method.ASTRA_ATTRIBUTE.value]
-    if params.get("verify") is False or not all(params.get(key) for key in ("model", "base_url")):
-        return None
-    return {key: str(params.get(key) or "") for key in ENDPOINT_PARAMS}
 
 
 PREPARE_REPORT_SECONDS = 2.0  # how often a download's progress is saved to the session record

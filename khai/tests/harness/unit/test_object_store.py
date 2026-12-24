@@ -64,6 +64,16 @@ def test_verify_tree_reads_each_container_once_however_often_it_is_named(store):
     assert [ref["sha256"] for ref in store.references(graph)] == [bundle["sha256"], image["sha256"]]
 
 
+def test_a_file_that_a_program_names_is_found_in_the_store(store):
+    """A program names a file by the place where it saw it, and may keep other fields beside it."""
+    held = store.put_json({"value": 1}, "rows")
+    seen = {**held, "uri": "file:///khai/jobs/try/inputs/x", "role": "proxy"}
+    here = {**held, "role": "proxy"}
+    assert store.located({"rows": [seen, 3], "text": "x"}) == {"rows": [here, 3], "text": "x"}
+    with pytest.raises(ValueError, match="which KHAI does not have"):
+        store.located([{**seen, "sha256": "a" * 64}])
+
+
 def test_the_engines_reference_is_the_one_of_the_cv_contracts():
     contract = json_schema(CacheRef)
     assert objects.REFERENCE_FIELDS == set(contract["required"]) == set(contract["properties"])

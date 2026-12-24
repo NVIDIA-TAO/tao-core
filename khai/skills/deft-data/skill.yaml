@@ -1,0 +1,51 @@
+# The step cards of this skill: what KHAI runs for a step that uses deft-data/snapshot or
+# deft-data/check_disjoint. SKILL.md says what the steps mean and when to use them.
+apiVersion: khai.skill/v1
+name: deft-data
+version: 1.0.0
+description: Freeze the folders of the plan, and prove that no two of them share an image.
+steps:
+  snapshot:
+    description: Freeze the folder of one role, so that every step reads the same rows.
+    task:
+      type: docker
+      image: data_services
+      job:
+        operation: snapshot
+        request:
+          location: ${inputs.folder}
+          role: ${with.role}
+          format: ${plan.data_format}
+    requirements: {gpu: 0, network: none}
+    inputs:
+      folder: {format: folder}
+    params:
+      role: {type: string, enum: [proxy, mining_pool, training, benchmark]}
+    outputs:
+      dataset: {format: khai.dataset.v1, from: result.dataset}
+    timeout: 2h
+    retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}
+  check_disjoint:
+    description: Prove that no two of the frozen data sets share an image.
+    task:
+      type: docker
+      image: data_services
+      job:
+        operation: check_disjoint
+        request:
+          datasets:
+            proxy: ${inputs.proxy}
+            mining_pool: ${inputs.mining_pool}
+            training: ${inputs.training}
+            benchmark: ${inputs.benchmark}
+          format: ${plan.data_format}
+    requirements: {gpu: 0, network: none}
+    inputs:
+      proxy: {format: khai.dataset.v1}
+      mining_pool: {format: khai.dataset.v1, required: false}
+      training: {format: khai.dataset.v1, required: false}
+      benchmark: {format: khai.dataset.v1, required: false}
+    outputs:
+      profile: {type: json, from: result}
+    timeout: 1h
+    retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

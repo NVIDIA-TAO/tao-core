@@ -17,6 +17,7 @@ from khai.core.errors import ValidationError
 
 MAX_BYTES = 256 * 1024
 MAX_NODES = 100_000  # after every alias is followed, so a small file cannot unfold into a huge one
+LARGE = 50  # values in a mapping that is written once, though several places hold it
 
 
 class _Loader(yaml.SafeLoader):
@@ -47,12 +48,16 @@ def _number(loader: _Loader, node: yaml.ScalarNode) -> float:
 
 
 def _mapping(loader: _Loader, node: yaml.MappingNode) -> dict[Any, Any]:
-    names = [loader.construct_object(key, deep=True) for key, _ in node.value if key.tag != _MERGE]
-    for number, name in enumerate(names):
+    names = set()
+    for key, _ in node.value:
+        if key.tag == _MERGE:
+            continue
+        name = loader.construct_object(key, deep=True)
         if not isinstance(name, Hashable):
-            raise yaml.constructor.ConstructorError(None, None, "a key must be plain text", node.start_mark)
-        if name in names[:number]:
-            raise yaml.constructor.ConstructorError(None, None, f'"{name}" is there twice', node.start_mark)
+            raise yaml.constructor.ConstructorError(None, None, "a key must be plain text", key.start_mark)
+        if name in names:
+            raise yaml.constructor.ConstructorError(None, None, f'"{name}" is there twice', key.start_mark)
+        names.add(name)
     loader.flatten_mapping(node)
     return {
         loader.construct_object(key, deep=True): loader.construct_object(value, deep=True)
@@ -67,10 +72,11 @@ _Loader.add_constructor("tag:yaml.org,2002:map", _mapping)
 
 
 class _Dumper(yaml.SafeDumper):
-    """Block style, and no anchors: a reader sees each value where it is used."""
+    """Block style, and each value where it is used. Only a ``LARGE`` mapping that several places hold (one
+    object, such as the settings of a model that many steps run) is written once: the others point to it."""
 
     def ignore_aliases(self, data: Any) -> bool:
-        return True
+        return not (isinstance(data, dict) and _count(data, LARGE) >= LARGE)
 
 
 def read_yaml(text: str, name: str) -> Any:
@@ -94,6 +100,18 @@ def write_yaml(value: Mapping[str, Any], *, comment: str = "") -> str:
     lines = "".join(f"# {line}\n" for line in comment.splitlines())
     text = yaml.dump(value, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=100)
     return lines + text
+
+
+def _count(value: Any, enough: int) -> int:
+    """How many plain values are in ``value``, counted up to ``enough``."""
+    if not isinstance(value, (dict, list, tuple)):
+        return 1
+    found = 0
+    for child in value.values() if isinstance(value, dict) else value:
+        found += _count(child, enough - found)
+        if found >= enough:
+            break
+    return found
 
 
 def _check_size(value: Any, name: str) -> None:

@@ -145,8 +145,9 @@ class StepFiles:
         )
 
     def translated(self, value: Any) -> Any:
-        """A JSON ``value`` with each path of this site in it (``site``) as the program sees it. References to
-        stored files stay as they are, and so does a path that is one in a container already."""
+        """A JSON ``value`` with each path of this site in it (``site``) as the program sees it. A path that
+        an earlier program saw in its container stays the same, and this container gets what is there as well.
+        References to stored files stay as they are."""
         if isinstance(value, Mapping):
             if "sha256" in value:
                 return dict(value)
@@ -155,10 +156,13 @@ class StepFiles:
             return [self.translated(child) for child in value]
         if not (isinstance(value, str) and value.startswith("/")):
             return value
-        inside = (self.folder, *(folder.target for folder in self.folders))
-        here = any(Path(value).is_relative_to(folder.source) for folder in self.folders)
-        if not here and any(PurePosixPath(value).is_relative_to(root) for root in inside):
+        path = PurePosixPath(value)
+        if path.is_relative_to(self.folder):
             return value
+        if not any(Path(value).is_relative_to(folder.source) for folder in self.folders):
+            for folder in self.folders:
+                if path.is_relative_to(folder.target):
+                    return self.site(folder.source / path.relative_to(folder.target))
         return self.site(value)
 
 

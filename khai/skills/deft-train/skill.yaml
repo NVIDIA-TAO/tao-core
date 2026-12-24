@@ -1,0 +1,77 @@
+# The step cards of this skill: what KHAI runs for a step that uses deft-train/accumulate, deft-train/train or
+# deft-train/train_on_set. SKILL.md says what the steps mean and when to use them.
+apiVersion: khai.skill/v1
+name: deft-train
+version: 1.0.0
+description: Collect the rows of all rounds, and train on them.
+steps:
+  accumulate:
+    description: Add the rows of this round to those of all rounds before.
+    task:
+      type: code
+      function: deft.accumulate
+    inputs:
+      pool: {format: khai.dataset.v1}
+      before: {format: khai.training-rows, required: in_loop}
+      mined: {format: khai.selection, required: false}
+      generated: {format: khai.generated-rows, required: false}
+    outputs:
+      rows: {format: khai.training-rows, required: false}  # empty: there is no row at all
+      added: {type: integer}
+    stop_if:
+      - {value: "${outputs.added}", equals: 0, reason: no_data_left}
+  train:
+    description: Train the model on the rows of all rounds.
+    task:
+      type: docker
+      image: pytorch
+      job:
+        operation: train
+        component: train.${plan.model}
+        request:
+          checkpoint: ${inputs.checkpoint}
+          validation: ${inputs.validation}
+          pool: ${inputs.pool}
+          selection: ${inputs.rows.selection}
+          generated: ${inputs.rows.generated}
+          epochs: ${with.epochs}
+          hyperparameters: ${with.hyperparameters}
+    requirements: &gpu {gpu: plan, shm: 16g, network: none}
+    after: [deft-data/check_disjoint]
+    inputs:
+      checkpoint: {format: model-checkpoint}  # the start model, in every round
+      validation: {format: khai.dataset.v1}
+      pool: {format: khai.dataset.v1}
+      rows: {format: khai.training-rows}
+    params: &params
+      epochs: {type: integer, min: 1, max: 1000, default: "${plan.epochs}", required: false}
+      hyperparameters: {type: object, required: false}  # empty: the settings of the plan
+    outputs: &outputs
+      checkpoint: {format: model-checkpoint, from: result.checkpoint}
+      log: {type: json, from: result.artifacts, required: false}
+    timeout: 24h
+    retry: &retry {max_attempts: 2, on: [worker_lost, image_pull_failed]}
+  train_on_set:
+    description: Train the model on a training set that the user has.
+    task:
+      type: docker
+      image: pytorch
+      job:
+        operation: train
+        component: train.${plan.model}
+        request:
+          checkpoint: ${inputs.checkpoint}
+          validation: ${inputs.validation}
+          training: ${inputs.training}
+          epochs: ${with.epochs}
+          hyperparameters: ${with.hyperparameters}
+    requirements: *gpu
+    after: [deft-data/check_disjoint]
+    inputs:
+      checkpoint: {format: model-checkpoint}
+      validation: {format: khai.dataset.v1}
+      training: {format: khai.dataset.v1}
+    params: *params
+    outputs: *outputs
+    timeout: 24h
+    retry: *retry

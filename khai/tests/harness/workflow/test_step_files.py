@@ -76,12 +76,25 @@ def test_paths_of_the_site_become_paths_in_the_container(files, data):
     }
     for path, words in (
         (data / "missing", "does not exist"),
+        ("/khai/data/missing", "does not exist"),
         ("/etc", "is outside the folders"),
+        ("/khai/other", "is outside the folders"),
         (data / ".." / "file", "is outside the folders"),
     ):
         with pytest.raises(StepFailed, match=words) as failed:
             files.translated([str(path)])
         assert failed.value.cause == "bad_request"
+
+
+def test_a_path_that_another_container_saw_is_here_as_well(files, data, tmp_path):
+    """A program can answer with the path of a folder as it saw it, and the next program reads the folder."""
+    (data / "words").mkdir()
+    own = f"{files.folder}/outputs"
+    assert files.translated(["/khai/data/words", own]) == ["/khai/data/words", own]
+    assert mounts(files, tmp_path) == {
+        "/khai/models": tmp_path / "models",
+        "/khai/data/words": data / "words",
+    }
 
 
 def test_a_container_gets_what_the_step_names_and_nothing_twice(files, data, tmp_path):

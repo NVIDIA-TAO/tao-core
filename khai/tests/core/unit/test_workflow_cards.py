@@ -94,7 +94,7 @@ def test_all_mistakes_are_listed_at_once():
     text = "\n".join(found)
     assert 'there is no field "owner" here' in text
     assert "version: 1 is not a valid name or value here" in text
-    assert "timeout: must be a duration such as 90s, 30m or 2h" in text
+    assert "timeout: must be a duration such as 90s, 30m or 2h, not 2 hours" in text
 
 
 @pytest.mark.parametrize(

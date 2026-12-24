@@ -46,9 +46,8 @@ from khai.harness.cv.gear_session import (
     GearSessions,
     SessionCancel,
     SessionState,
-    astra_endpoint,
-    pin_vlm,
 )
+from khai.harness.cv.methods import astra_endpoint, pin_vlm, plan_methods
 from khai.harness.cv.recipes import StageInputs, Step, StepOutput, held_out, staged_role
 from khai.harness.cv.registries.workflows import MINED_SELECTION, resolve_workflow
 from khai.harness.cv.runner.gears import BoundRunner
@@ -74,7 +73,7 @@ from khai.harness.cv.runner.staging import (
 from khai.harness.cv.runner.workflows import WorkflowSources
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
-from khai.harness.cv.segment_session import GAP_REPORT, TRAINING_ARTIFACTS, plan_methods
+from khai.harness.cv.segment_session import GAP_REPORT, TRAINING_ARTIFACTS
 
 PART = "Data Gear"
 

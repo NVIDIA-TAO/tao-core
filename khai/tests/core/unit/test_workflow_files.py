@@ -68,8 +68,21 @@ def test_mistakes_name_the_step_and_not_its_position():
     text = "\n".join(mistakes(document))
     assert 'rounds.gap: there is no field "use" here' in text
     assert 'rounds.gap: "uses" is missing' in text
-    assert "proxy.inputs.folder: /data/proxy is not a valid name or value here" in text
-    assert "rounds.max_rounds: must be a whole number, or one reference" in text
+    assert (
+        "proxy.inputs.folder: must be one reference such as ${steps.<id>.outputs.<name>}, not /data/proxy"
+    ) in text
+    assert (
+        "rounds.max_rounds: must be a whole number, or one reference such as ${plan.rounds}, not two"
+    ) in text
+
+
+def test_a_name_that_is_no_name_is_told_what_one_looks_like():
+    document = copy.deepcopy(FILE)
+    document["steps"][0]["id"] = "Proxy Set"
+    assert any(
+        "must be a short name of small letters, digits, - and _, not Proxy Set" in one
+        for one in mistakes(document)
+    )
 
 
 def test_ids_are_unique_in_the_whole_file():
@@ -141,11 +154,12 @@ def loop(name, needs, *steps):
 
 
 def test_a_compiled_file_gives_the_engine_typed_steps():
-    inner = step("rounds.b", ["a"], inputs={"x": "${vars.best}"}, skip_if_empty=["x"], runtime={"workers": 4})
+    runtime = {"workers": 4, "dataset.train.num_workers": 2}  # a place in a model's config is a name too
+    inner = step("rounds.b", ["a"], inputs={"x": "${vars.best}"}, skip_if_empty=["x"], runtime=runtime)
     workflow = parse_lock(lock(step("a"), loop("rounds", ["a"], inner), final=[step("end", ["a", "b"])]))
     b = workflow.loop.steps[0]
     assert (b.id, b.name, b.needs, b.type, b.gpus) == ("b", "rounds.b", ("a",), StepType.CODE, 0)
-    assert b.skip_if_empty == ("x",) and b.runtime == {"workers": 4}
+    assert b.skip_if_empty == ("x",) and b.runtime == runtime
     assert b.reads_round_before and not workflow.before_loop[0].reads_round_before
     assert (b.max_attempts, b.retry_on, b.on_error, b.reuse) == (1, (), None, "always")
 

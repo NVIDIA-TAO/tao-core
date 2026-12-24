@@ -1,0 +1,23 @@
+# The step card of this skill: what KHAI runs for a step that uses deft-route. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: deft-route
+version: 1.0.0
+description: Send each group of failures to mining or to generation, by a fixed rule.
+task:
+  type: code
+  function: deft.route
+  request: {miner: "mine.${plan.model}"}
+inputs:
+  gaps: {format: khai.gap-analysis}
+params:
+  kinds: {type: array, added_by: khai}  # the kinds of failure of this model
+  generate: {type: boolean, added_by: khai}  # whether a step of the file generates for this one
+  groups: {type: array, added_by: khai}  # the groups of failures that it can generate for
+outputs:
+  to_mine: {format: khai.routing, required: false}  # empty: nothing to mine
+  to_generate: {format: khai.routing, required: false}  # empty: nothing to generate
+  status: {type: string}
+stop_if:
+  - {value: "${outputs.status}", equals: no_action, reason: no_failures}
+  - {value: "${outputs.status}", equals: needs_review, reason: needs_review}

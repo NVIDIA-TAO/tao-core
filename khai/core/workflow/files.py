@@ -32,12 +32,20 @@ MAX_STEPS = 100
 MAX_ROUNDS = 1000
 MAX_AT_ONCE = 64
 
-_REFERENCE = {"type": "string", "pattern": r"^\$\{[^{}]+\}$"}
+_REFERENCE = {
+    "type": "string",
+    "pattern": r"^\$\{[^{}]+\}$",
+    "description": "must be one reference such as ${steps.<id>.outputs.<name>}",
+}
 _COUNT = {
     "anyOf": [{"type": "integer", "minimum": 0}, _REFERENCE],
     "description": "must be a whole number, or one reference such as ${plan.rounds}",
 }
-_ID = {"type": "string", "pattern": f"^{STEP_NAME}$"}
+_ID = {
+    "type": "string",
+    "pattern": f"^{STEP_NAME}$",
+    "description": "must be a short name of small letters, digits, - and _",
+}
 _VALUES = {"type": "object", "propertyNames": {"pattern": f"^{VALUE_NAME}$"}}
 _REFERENCES = {**_VALUES, "additionalProperties": _REFERENCE}
 _VARS = {
@@ -264,7 +272,7 @@ _LOCKED_STEP = _mapping(
         "skip_if_empty": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
         "folders": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
         "with": _VALUES,
-        "runtime": _VALUES,
+        "runtime": {"type": "object"},  # its names can be places in a model's config: ``train.num_workers``
         "check_with": _VALUES,
         "outputs": {**_VALUES, "minProperties": 1},
         "stop_if": {"type": "array", "items": {"type": "object", "required": ["value", "equals", "reason"]}},

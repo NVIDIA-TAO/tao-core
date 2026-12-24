@@ -145,14 +145,37 @@ class DraftStep:
     on_error: dict[str, Any] | None
     checks: dict[str, dict[str, Any]] = field(default_factory=dict)
 
+    @property
+    def operation(self) -> str | None:
+        """What the step's Job does; None for a step that runs none."""
+        return self.task.get("job", {}).get("operation")
+
+    def connected(self, value: Any) -> Any:
+        """A line of the card by what the file says for this step: ``${inputs.best.checkpoint}`` is
+        ``${vars.best.checkpoint}`` when the file connects ``best`` to ``${vars.best}``. None for an input
+        or a setting that is empty."""
+        reference = whole(value)
+        if reference is None or reference.source not in ("inputs", "with"):
+            return value
+        name, *inside = reference.path
+        given = (self.inputs if reference.source == "inputs" else self.settings).get(name)
+        source = whole(given)
+        if source is None:
+            return look_up(given, tuple(inside))
+        return str(Reference(source.source, (*source.path, *inside)))
+
 
 @dataclass
 class Draft:
-    """The whole file while it is compiled: every step whose card is known, in the order of the file."""
+    """The whole file while it is compiled: every step whose card is known, in the order of the file.
+    ``deliver``: the lines that hand a value on, and ``delivers`` the kind of each one that is right.
+    ``variables``: the kind of each value that the loop carries."""
 
     steps: list[DraftStep]
     loop: FileLoop | None
     deliver: Mapping[str, str]
+    delivers: Mapping[str, str] = field(default_factory=dict)
+    variables: Mapping[str, str | None] = field(default_factory=dict)
 
     def step(self, id: str) -> DraftStep | None:
         """The step with this id."""
@@ -267,7 +290,7 @@ class _Compiler:
             self._read_step(step, _Reader(Part.FINAL, seen, looped, step.id))
             seen |= {step.id}
         self._read_deliver(_Reader(Part.MAIN, seen, looped))
-        draft = Draft(self.steps, self.loop, self.file.deliver)
+        draft = Draft(self.steps, self.loop, self.file.deliver, self.delivers, self.variables)
         self.found += self.kit.finish(draft, self.approved)
         for step in self.steps:
             self._check_site(step)
@@ -616,13 +639,16 @@ class _Compiler:
         if not own.runtime:
             self._add(place, f"{card.uses} has no {RUNTIME} settings. Leave the line out")
             return {}
+        allowed = {}
         for name, value in written.items():
             if name not in own.runtime:
                 text = f"{name} can change the result, so it must be in the approved plan"
                 self._add(place, f"{text}. The {RUNTIME} settings are {_listed(sorted(own.runtime))}")
             elif has_reference(value):
                 self._add(f"{place}.{name}", "must be a plain value")
-        return dict(written)
+            else:
+                allowed[name] = value
+        return allowed
 
     # ---- references ----------------------------------------------------------------------------------------
     def _plan_value(self, reference: Reference) -> Any:
@@ -851,7 +877,9 @@ class _Compiler:
         if card.skill not in self.fingerprints:
             self.fingerprints[card.skill] = self.offer.fingerprint(card.skill)
         folders = [name for name in step.inputs if rules[name].get("format") == FOLDER_FORMAT]
+        inputs = fill_known(step.inputs, self.scope)
         if card.type is StepType.CODE:
+            inputs = {name: inputs.get(name) for name in rules}  # also the ones that the file leaves out
             reuse = REUSE_NEVER  # it takes no time, and it may write a file that belongs to its plan
         else:
             reuse = REUSE_SAME_PLAN if folders else REUSE_ALWAYS
@@ -862,7 +890,7 @@ class _Compiler:
             "needs": needs,
             "task": step.task,
             "requirements": step.requirements,
-            "inputs": fill_known(step.inputs, self.scope),
+            "inputs": inputs,
             "skip_if_empty": [name for name in step.inputs if rules[name]["required"] is True],
             "folders": folders,
             "with": step.settings,

@@ -27,7 +27,8 @@ _TYPES = {
 
 
 def problems(value: Any, schema: Mapping[str, Any], where: str = "") -> list[str]:
-    """Each place in ``value`` that ``schema`` refuses, as ``<where>.<place>: <what is wrong>``."""
+    """Each place in ``value`` that ``schema`` refuses, as ``<where>.<place>: <what is wrong>``. A
+    ``description`` in the schema, which starts with "must", says what the place takes."""
     found = sorted(
         Draft202012Validator(schema).iter_errors(value),
         key=lambda mistake: [str(part) for part in mistake.path],
@@ -54,6 +55,9 @@ def _line(where: str, text: str) -> str:
 
 def _texts(mistake: SchemaMistake) -> list[str]:
     value, rule = mistake.instance, mistake.validator_value
+    wanted = mistake.schema.get("description") if isinstance(mistake.schema, Mapping) else None
+    if mistake.validator in ("type", "pattern", "anyOf") and wanted:
+        return [f"{wanted}, not {_shown(value)}"]
     if mistake.validator == "required":
         return [f'"{name}" is missing' for name in rule if name not in value]
     if mistake.validator == "additionalProperties" and isinstance(value, Mapping):
@@ -76,7 +80,7 @@ def _texts(mistake: SchemaMistake) -> list[str]:
     if mistake.validator == "pattern":
         return [f"{_shown(value)} is not a valid name or value here"]
     if mistake.validator == "anyOf":
-        return [mistake.schema.get("description") or f"{_shown(value)} is not allowed here"]
+        return [f"{_shown(value)} is not allowed here"]
     return [mistake.message[:200]]
 
 

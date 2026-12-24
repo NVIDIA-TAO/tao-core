@@ -23,13 +23,14 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
-from workflow_support import FAST, Site, step, until
+from workflow_support import FAST, RTX, Site, step, until
 
 from khai.core.contracts.jobs import ContainerSpec
 from khai.core.contracts.scope import AccessScope
@@ -226,21 +227,25 @@ class LocalDocker:
         mounts = self.containers[program["container"]]["profile"].mounts
         paths = sorted(((mount.target, mount.source) for mount in mounts), key=lambda pair: -len(pair[0]))
         spec = program["spec"]
-        argv = [_real(argument, paths) for argument in spec.argv]
-        program["process"] = subprocess.Popen(
+        environment = {
+            "PATH": os.environ["PATH"],
+            PATHS: json.dumps(paths),
+            **{name: _real(value, paths) for name, value in spec.environment.items()},
+            **program["secrets"],
+        }
+        program["process"] = self.process([_real(argument, paths) for argument in spec.argv], environment)
+        return _Output(program["process"])
+
+    def process(self, argv: list[str], environment: dict[str, str]) -> Any:
+        """The process that does what ``argv`` does in a container, in a session of its own."""
+        return subprocess.Popen(
             [sys.executable if argument == "python" else argument for argument in argv],
-            env={
-                "PATH": os.environ["PATH"],
-                PATHS: json.dumps(paths),
-                **{name: _real(value, paths) for name, value in spec.environment.items()},
-                **program["secrets"],
-            },
+            env=environment,
             cwd=self.folder,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        return _Output(program["process"])
 
     def inspect_exec(self, exec_id: str) -> ExecObservation:
         program = self.programs[exec_id]
@@ -374,11 +379,20 @@ class _Loop:
 
 class Machine:
     """A worker machine with one GPU of each name. ``shared``: it has the gateway's folders. ``here``: it is
-    the gateway's own machine. ``stop`` ends its worker service and leaves its programs running, as a real
-    one (``killed``: in the middle of what it does); ``start`` starts it again."""
+    the gateway's own machine. ``runtime``: its container engine. ``stop`` ends its worker service and leaves
+    its programs running, as a real one (``killed``: in the middle of what it does); ``start`` starts it
+    again."""
 
-    def __init__(self, worker_id: str, *gpus: str, shared: bool = True, here: bool = True) -> None:
+    def __init__(
+        self,
+        worker_id: str,
+        *gpus: str,
+        shared: bool = True,
+        here: bool = True,
+        runtime: type[LocalDocker] = LocalDocker,
+    ) -> None:
         self.worker_id, self.gpus, self.shared, self.here = worker_id, gpus, shared, here
+        self.runtime = runtime
         self.scope = AccessScope(user_id="user", workspace_id="workspace")
         self.worker: ExecutionWorker | None = None
 
@@ -386,7 +400,7 @@ class Machine:
         """Put the machine beside the gateway and start its worker service."""
         self.bench, self.folder = bench, bench.folder / self.worker_id
         (self.folder / "data").mkdir(parents=True)
-        self.docker = LocalDocker(self.folder)
+        self.docker = self.runtime(self.folder)
         self.start()
 
     def start(self) -> None:
@@ -459,6 +473,8 @@ class Bench(Site):
     ``keys``: the environment variables whose values the gateway gives to workers. ``formats``: the checks of
     the formats whose value is JSON."""
 
+    FILE_STORE = ObjectStore
+
     def __init__(
         self,
         folder: Path,
@@ -479,7 +495,7 @@ class Bench(Site):
         self.shared_folders = (self.data, self.models, folder / "state")
         self.storage, self.keys, self.site_options = storage, keys, dict(site or {})
         self.services = services or Services()
-        self.objects = ObjectStore(folder / "state" / "objects")
+        self.objects = self.FILE_STORE(folder / "state" / "objects")
         self.formats = dict(formats or {})
         self.bucket, self.loop, self.port = Bucket(), _Loop(), 0
         self._listen()
@@ -513,18 +529,25 @@ class Bench(Site):
             ),
             "storage_url": STORAGE_URL if self.storage else None,
         }
-        command = CommandTask(self.objects, SkillFolders(self.skills), self.services, self.formats)
         self.steps = DockerSteps(
-            self.computes, ContainerSite(**{**settings, **self.site_options}), {"command": command}
+            self.computes, ContainerSite(**{**settings, **self.site_options}), self.tasks()
         )
         return WorkflowEngine(
             self.store,
-            {StepType.DOCKER: self.steps},
+            self.runners(),
             self.computes,
             options=self.options,
             clock=self.clock,
             holds=self.objects.holds,
         )
+
+    def tasks(self) -> dict[str, Any]:
+        """What the containers of this site can run, by the word on a step card."""
+        return {"command": CommandTask(self.objects, SkillFolders(self.skills), self.services, self.formats)}
+
+    def runners(self) -> dict[StepType, Any]:
+        """The runner of each type of step."""
+        return {StepType.DOCKER: self.steps}
 
     def restart(self) -> None:
         """Stop the gateway and start it again: its engine, its computes and its listener. The workers connect
@@ -566,6 +589,27 @@ class Bench(Site):
         """Why a step failed."""
         record = next(one for one in reversed(self.store.tries("run-1")) if one.key.step == name)
         return dict(record.error or {})
+
+
+@contextmanager
+def benches(
+    fallback: Path, kind: type[Bench] = Bench, machine: Callable[[], Machine] = lambda: Machine("w1", RTX)
+) -> Iterator[Callable[..., Bench]]:
+    """Makes benches of one ``kind``, each with one worker (``machine``) unless told otherwise, and closes
+    them in the end. ``fallback``: see ``fast_folder``."""
+    opened = []
+
+    def make(*machines: Machine, **options: Any) -> Bench:
+        folder, clean = fast_folder(fallback)
+        opened.append((kind(folder, *(machines or (machine(),)), **options), clean))
+        return opened[-1][0]
+
+    try:
+        yield make
+    finally:
+        for one, clean in opened:
+            one.close()
+            clean()
 
 
 def fast_folder(fallback: Path) -> tuple[Path, Any]:

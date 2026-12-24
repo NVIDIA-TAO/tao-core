@@ -33,11 +33,11 @@ from khai.core.cv.vocab import (
     StepState,
 )
 from khai.harness.cv.context import CvContext
+from khai.harness.cv.contracts import MINE_REQUEST_SCHEMA
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import SESSIONS_DIR, SessionState
 from khai.harness.cv.registries.workflows import default_workflows
 from khai.harness.cv.runner import default_models
-from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA
 from khai.harness.cv.runner.engine.components import ComponentRegistry
 from khai.harness.cv.runner.engine.graph import output_of
 from khai.harness.cv.runner.gears import BoundRunner

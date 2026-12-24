@@ -139,6 +139,18 @@ class ObjectStore:
             return None
         return {"uri": (self.root / sha256).as_uri(), "sha256": sha256, "schema": str(schema)}
 
+    def located(self, value: Any) -> Any:
+        """``value`` with the place of each stored file in this store: a program names a file by the place
+        where it saw it. ``ValueError`` for a file that the store does not hold."""
+        if is_artifact(value):
+            held = self.held(str(value["sha256"]), value["schema"])
+            if held is None:
+                raise ValueError(f"it names the file {value['sha256']}, which KHAI does not have")
+            return {**value, **held}
+        if isinstance(value, Mapping):
+            return {name: self.located(child) for name, child in value.items()}
+        return [self.located(child) for child in value] if isinstance(value, (list, tuple)) else value
+
     def holds(self, value: Any) -> bool:
         """Whether the store still has every file that ``value`` names (``artifacts``; not verified)."""
         return not self.missing(one["sha256"] for one in artifacts(value))

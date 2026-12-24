@@ -22,9 +22,9 @@ from khai.harness.workflow.store import StepKey
 
 @dataclass(frozen=True)
 class RuleCall:
-    """What a rule gets: ``inputs`` by name (None for an empty one), ``settings`` (the step's ``with``),
-    ``request`` (what the card gives it, which no workflow file can change), the round (0 outside a loop) and
-    a folder for files it writes."""
+    """What a rule gets: every input of its card by name (None for one that is empty, or that the workflow
+    file leaves out), ``settings`` (the step's ``with``), ``request`` (what the card gives it, which no
+    workflow file can change), the round (0 outside a loop) and a folder for files it writes."""
 
     inputs: Mapping[str, Any]
     settings: Mapping[str, Any]

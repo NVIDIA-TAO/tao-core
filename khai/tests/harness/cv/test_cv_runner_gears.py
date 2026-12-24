@@ -73,6 +73,8 @@ def test_gear_packages_only_import_the_allowed_harness_and_stdlib():
         "khai.harness.cv.documents", "khai.harness.cv.errors",
         "khai.harness.cv.runner.engine", "khai.harness.cv.runner.engine.components",
         "khai.harness.cv.registries.packaged", "khai.harness.cv.runner.gears.common",
+        # DEFT's fixed rules, which the steps of the workflow engine use as well
+        "khai.harness.cv.deft.best", "khai.harness.cv.deft.routing", "khai.harness.cv.deft.rows",
     }
     # the host needs no numeric, model or GPU library (the deployment steps never name TensorRT/pycuda)
     banned_roots = {"numpy", "torch", "PIL", "scipy", "cv2", "tensorrt", "pycuda"}

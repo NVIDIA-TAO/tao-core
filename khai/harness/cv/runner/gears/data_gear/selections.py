@@ -15,11 +15,11 @@ from typing import Any
 
 from khai.core.cv.schema import ComponentDescriptor, kind_schemas
 from khai.core.cv.schema.components import ComponentSchemas
-from khai.core.cv.vocab import COMPONENT_VERSION, ArtifactSchema, ComponentId, ComponentKind
+from khai.core.cv.vocab import COMPONENT_VERSION, ComponentId, ComponentKind
+from khai.harness.cv.deft.rows import joined_selection
 from khai.harness.cv.documents import SCHEMA_VERSION
 
 ACCUMULATE_COMPONENT = ComponentId.ACCUMULATOR.value
-MANIFEST_NAME = "training-samples.jsonl"
 
 
 def accumulate_schemas() -> ComponentSchemas:
@@ -55,31 +55,9 @@ class AccumulatedSelection:
         """The joined selection. ``ValueError`` when the two selections name different pools or
         share a sample (the mine step excludes what was trained, so they never should).
         """
-        current, previous = request["selection"], request["previous"]
-        if previous is None or not previous["count"]:
-            return {**current, "provenance": {**current["provenance"], "iterations": 1}}
-        if previous["pool"] != current["pool"]:
-            raise ValueError("Accumulated selections must come from one mining pool")
-        ids = list(previous["sample_ids"]) + list(current["sample_ids"])
-        if len(set(ids)) != len(ids):
-            raise ValueError("This iteration's selection repeats a sample already selected")
-        manifest = Path(context.workspace) / MANIFEST_NAME
-        with manifest.open("w") as output:
-            for part in (previous, current):
-                text = context.artifacts.path(part["training_manifest"]).read_text()
-                output.write(text if not text or text.endswith("\n") else text + "\n")
-        return {
-            "schema_version": current["schema_version"],
-            "count": len(ids),
-            "sample_ids": ids,
-            "pool": current["pool"],
-            "training_manifest": context.artifacts.put_file(manifest, ArtifactSchema.TRAINING_SAMPLES),
-            "provenance": {
-                **current["provenance"],
-                "iterations": previous["provenance"].get("iterations", 1) + 1,
-                "previous_count": previous["count"],
-            },
-        }
+        return joined_selection(
+            request["previous"], request["selection"], context.artifacts, Path(context.workspace)
+        )
 
 
 __all__ = ["ACCUMULATE_COMPONENT", "AccumulatedSelection", "accumulate_schemas"]

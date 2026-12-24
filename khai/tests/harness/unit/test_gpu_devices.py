@@ -25,7 +25,8 @@ from khai.core.errors import ProviderError, ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions, _with_gpus
 from khai.harness.cv.gear_session import GearSite
-from khai.harness.cv.runner.staging import _check_gpus, pin_gpus
+from khai.harness.cv.jobs import pin_gpus
+from khai.harness.cv.runner.staging import _check_gpus
 from khai.harness.cv.task import PlanCompiler
 
 RTX, A100 = "NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA A100 80GB PCIe"

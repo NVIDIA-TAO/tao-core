@@ -96,6 +96,50 @@ def test_a_value_that_a_step_gives_is_checked_when_it_is_there():
     }
 
 
+def test_a_fixed_rule_gets_every_input_of_its_card():
+    """It finds an input empty that the file leaves out. A program is not told about it."""
+    document = workflow()
+    del inner(document, "collect")["inputs"]["found"]
+    del inner(document, "compare")["inputs"]["other"]
+    steps = steps_of(compiled(document))
+    assert steps["rounds.collect"].inputs == {"before": "${vars.rows}", "found": None}
+    assert steps["compare"].inputs == {"one": "${steps.train_set.outputs.data}"}
+
+
+def test_a_kit_sees_what_the_file_says_for_each_line_of_a_card():
+    seen = {}
+
+    class Looks(ToyKit):
+        def finish(self, draft, approved):
+            find, collect = draft.step("find"), draft.step("collect")
+            seen.update(
+                names=(find.name, find.part.value, find.operation),
+                whole=find.connected("${inputs.score}"),
+                field=find.connected("${inputs.score.model}"),
+                setting=(find.connected("${with.method}"), find.connected("${with.max_rows}")),
+                nothing=(find.connected("${with.depth}"), collect.connected("${inputs.found.count}")),
+                words=(find.connected("a word"), find.connected("${plan.model}")),
+                origins=[str(one) for one in draft.origins("${vars.best.model}")],
+                nobody=draft.step("nobody"),
+            )
+            return super().finish(draft, approved)
+
+    document = workflow()
+    del inner(document, "collect")["inputs"]["found"]
+    compiled(document, kit=Looks())
+    assert seen == {
+        "names": ("rounds.find", "loop", None),
+        "whole": "${vars.best}",
+        "field": "${vars.best.model}",
+        "setting": ("near", "${steps.advice.outputs.max_rows}"),
+        "nothing": (None, None),
+        "words": ("a word", "${plan.model}"),
+        # a value of the loop comes from its start and from the step that makes the next one
+        "origins": ["${steps.baseline.outputs.score.model}", "${steps.keep.outputs.best.model}"],
+        "nobody": None,
+    }
+
+
 def test_the_kit_connects_what_the_file_cannot():
     steps = steps_of(compiled(workflow()))
     assert steps["rounds.find"].inputs["held_out"] == "${steps.test_set.outputs.data}"

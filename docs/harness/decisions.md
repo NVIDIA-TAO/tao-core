@@ -294,7 +294,7 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   one. The mine step excludes every sample mined before, so no sample is selected twice. A rejected
   iteration's samples stay in the joined selection.
 - **Mining method.** The run's `methods.mining.default` (khai.core's CV defaults with the request's
-  `methods` on top; `runner/mining.py`) picks how every mine step mines. Both `knn_embedding`
+  `methods` on top; `harness/cv/mining.py`) picks how every mine step mines. Both `knn_embedding`
   (khai.core's default) and `hybrid_mining` run the bound model's own `mine.<model>` Job (khai.cv's
   `MineOp`), seeded by the accepted checkpoint's proxy failures; the model encodes the proxy and the
   pool itself, so no data carries embeddings. It returns a khai.core `Selection`. Its request names the

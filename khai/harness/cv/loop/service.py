@@ -149,13 +149,14 @@ from khai.harness.cv.loop.records import (
     StepStatus,
 )
 from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
+from khai.harness.cv.methods import plan_methods
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
 from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, Workflow, resolve_workflow
 from khai.harness.cv.runner.mining import mining_method
 from khai.harness.cv.runner.operations import killed_job
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
-from khai.harness.cv.segment_session import SegmentSessions, plan_methods, segment_job_id
+from khai.harness.cv.segment_session import SegmentSessions, segment_job_id
 from khai.harness.cv.segments import BUILTINS, OP_MODULES, OPS
 from khai.harness.cv.targets import ACCURACY, JUDGED_GEARS, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (

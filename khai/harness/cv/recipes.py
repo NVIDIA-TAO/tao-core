@@ -32,7 +32,8 @@ from khai.core.cv.schema.packs import (
     PackResult,
 )
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import FINAL_BENCHMARK_STEP, Method, PoolSource, Role, SearchMethod
+from khai.core.cv.vocab import FINAL_BENCHMARK_STEP, Method, Role, SearchMethod
+from khai.harness.cv.plan.data import location
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.workflows import Workflow
 from khai.harness.cv.schema import TEXT_SCHEMA, merged, require_schema
@@ -102,15 +103,6 @@ FINAL_BENCHMARK_RESULT_SCHEMA = {
 }
 MODEL_GEAR_RESULT_SCHEMA = json_schema(ModelGearResult)
 CATALOG_SEARCH = [{"method": SearchMethod.CATALOG.value}]
-
-
-def location(dataset: Any) -> str:
-    """A request dataset's location: a bare URI, ``{uri}``, or a mining pool's real source."""
-    if isinstance(dataset, str):
-        return dataset
-    if "uri" in dataset:
-        return dataset["uri"]
-    return location(dataset.get(PoolSource.REAL.value) or next(iter(dataset.values())))
 
 
 def pack_dataset(dataset: Any) -> dict[str, str]:

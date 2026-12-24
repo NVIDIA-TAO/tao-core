@@ -8,10 +8,9 @@ reads label files is khai.op's (``core/runtime/pool.py``).
 
 from copy import deepcopy
 
-from khai.core.cv import kpi as M
 from khai.core.cv.schema import ComponentDescriptor
-from khai.core.cv.schema.components import COMPARABLE_PROVENANCE
 from khai.core.cv.vocab import COMPONENT_VERSION, ComponentId, ComponentKind
+from khai.harness.cv.deft.best import is_better
 from khai.harness.cv.documents import SCHEMA_VERSION
 
 
@@ -22,13 +21,7 @@ def choose_checkpoint(request):
     ``ValueError`` otherwise.
     """
     previous, candidate = request["previous"], request["candidate"]
-    for key in COMPARABLE_PROVENANCE:
-        if previous["provenance"][key] != candidate["provenance"][key]:
-            raise ValueError(f"Checkpoint comparison requires matching {key}")
-    if previous["protocol"] != candidate["protocol"]:
-        raise ValueError("Checkpoint comparison requires the same evaluation protocol")
-    task = request["kpi"]["objectives"][0]["task"]
-    accepted = M.better({task: candidate["metrics"]}, {task: previous["metrics"]}, request["kpi"])
+    accepted = is_better(previous, candidate, request["kpi"])
     selected = candidate if accepted else previous
     return {
         "schema_version": SCHEMA_VERSION,

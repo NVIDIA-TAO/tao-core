@@ -28,13 +28,15 @@ from khai.core.cv.schema.gears import DataGearRequest, ModelGearRequest
 from khai.core.errors import CapabilityError, KhaiError, ValidationError
 from khai.harness.cv.data_gear import DataGearSession, DataGearSessions, run_job
 from khai.harness.cv.defaults import SiteDefaults
-from khai.harness.cv.gear_session import GearSite, pin_sdg
+from khai.harness.cv.gear_session import GearSite
 from khai.harness.cv.gears import GearsContext, Teachers
 from khai.harness.cv.loop.session import endpoint_defaults
+from khai.harness.cv.methods import pin_sdg
 from khai.harness.cv.model_gear import ModelGearSession
 from khai.harness.cv.model_gear import run_job as run_model_gear_job
+from khai.harness.cv.plan.data import location
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
-from khai.harness.cv.recipes import StageInputs, location
+from khai.harness.cv.recipes import StageInputs
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.task import COMPILER_VERSION, GENERATION_RULE, PAS_SDG_STEPS, PlanCompiler, PlanHeader
 

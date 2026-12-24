@@ -44,13 +44,13 @@ from khai.core.cv.container import (
     RESULT_FILE,
     JobState,
 )
-from khai.core.cv.defaults import method_params, with_methods
+from khai.core.cv.defaults import with_methods
 from khai.core.cv.runs import RUN_FILE, RUNS_DIR
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.schema.request import GpuCount, GpuDevices, GpuType
 from khai.core.cv.validation import atomic_json, json_schema
-from khai.core.cv.vocab import ErrorCode, Method, Module, Operation, Role, RunState
+from khai.core.cv.vocab import ErrorCode, Module, Operation, Role, RunState
 from khai.core.errors import NotFoundError
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import (
@@ -59,12 +59,9 @@ from khai.harness.cv.gear_session import (
     SessionCancel,
     SessionState,
     _worker_of,
-    astra_endpoint,
-    pin_sdg,
-    pin_vlm,
     routes,
 )
-from khai.harness.cv.recipes import location
+from khai.harness.cv.methods import astra_endpoint, pin_sdg, pin_vlm
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.runner.cache import CONTAINERS, is_reference
 from khai.harness.cv.runner.engine import RunLimits
@@ -148,51 +145,6 @@ SEGMENT_JOB_SCHEMA = {
         "workflow": {"oneOf": [TEXT_SCHEMA, _OBJECT]},
     },
 }
-
-
-# The gap analysis methods that read the dataset's PAS vocabulary (``vocab_dir``).
-VOCABULARY_METHODS = (Method.ASTRA_ATTRIBUTE, Method.DETERMINISTIC_V2)
-
-
-def plan_methods(
-    gears: Mapping[str, Any], binding: Any, mining_method: str
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The methods a plan's runs use and the teacher's configuration, from the plan's ``gears``:
-
-    - methods (``{module: {name, params}}``): ``mining_method``, then the teacher's catalog methods
-      (``binding``'s manifest), then the plan's own, each valid over khai.core's params contract and with
-      only the params it gives (the run completes them over the site's CV defaults, ``with_methods``: e.g.
-      the gateway's VLM for Astra);
-    - the configuration (the Data Gear's ``config``), which points a gap analysis that reads the dataset's
-      PAS vocabulary at it (``gap_options.vocab_dir``); a synthetic method that writes PAS rows gets the
-      same folder (``vocab_dir``).
-    """
-    config = dict(gears["data_gear"].get("config") or {})
-    own = binding.binding.spec.manifest.get("methods") or {}
-    chosen = {
-        Module.MINING.value: {"name": mining_method},
-        **{module: {"name": name} for module, name in own.items()},
-        **(gears.get("methods") or {}),
-    }
-    if chosen.get(Module.GAP_ANALYSIS.value, {}).get("name") in VOCABULARY_METHODS:
-        vocab = {"vocab_dir": vocab_dir(gears["datasets"])}
-        config = {**config, "gap_options": {**vocab, **config.get("gap_options", {})}}
-    synthetic = chosen.get(Module.SYNTHETIC.value)
-    if synthetic is not None and synthetic["name"] == Method.ZIMAGE_T2I_V2:
-        params = {"vocab_dir": vocab_dir(gears["datasets"]), **(synthetic.get("params") or {})}
-        chosen[Module.SYNTHETIC.value] = {**synthetic, "params": params}
-    for module, spec in chosen.items():
-        method_params(module, spec["name"], spec.get("params"))
-    methods = {
-        module: {"name": spec["name"], "params": dict(spec.get("params") or {})}
-        for module, spec in chosen.items()
-    }
-    return methods, config
-
-
-def vocab_dir(datasets: Mapping[str, Any]) -> str:
-    """The PAS vocabulary a dataset carries: ``vocab/`` beside its proxy role's folder."""
-    return str(PurePosixPath(location(datasets[Role.PROXY.value]).removeprefix("file://")).parent / "vocab")
 
 
 def segment_job_id(plan_id: str, revision: int, segment: str) -> str:
