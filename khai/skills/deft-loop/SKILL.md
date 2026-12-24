@@ -62,7 +62,8 @@ the round's checkpoint was kept and gives the kept checkpoint's metrics. The att
    - the attempt's GPU hours used (the last line of the reason) plus what the last round used still
      fit in its allowance: a round that passes it is cancelled midway, its work lost. A round uses
      about the difference between its segment's `attempt_gpu_hours` and the one before;
-   - the rounds still help: stop after two rounds in a row that kept the previous checkpoint.
+   - the rounds still help: stop once a round kept the previous checkpoint (KHAI's default patience is
+     one round).
 4. Otherwise this teacher is done: the next teacher (the `next-teacher` skill) when the catalog has an
    untried one that could fit, else `finish` with `exhausted`.
 

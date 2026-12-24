@@ -40,6 +40,7 @@ from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.session import endpoint_defaults, load_site
 from khai.harness.cv.loop.store import LoopStore, Proposal
 from khai.harness.cv.registries.packaged import model_manifests
+from khai.harness.cv.runner.run_spec import no_gain_patience
 from khai.harness.logs import CorrelationFilter, TextFormatter
 from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
@@ -287,6 +288,16 @@ def test_the_plan_supervisor_starts_the_model_gear_and_tries_the_next_teacher_af
         assert "`model_gear_due`" in text and "`model_gear`" in text
     assert "A gear stage failed on the teacher's model files" in instructions
     assert "`attempt <n> data gear failed`" in instructions
+
+
+def test_the_deft_loop_skill_stops_after_as_many_rounds_without_a_gain_as_the_code_does():
+    """One round, KHAI's default patience: a supervisor that writes its rounds stops where the fixed DEFT
+    workflow stops."""
+    deft_loop = " ".join(load_skills().skills["deft-loop"].instructions.split())
+
+    assert no_gain_patience({}) == 1
+    assert "stop once a round kept the previous checkpoint" in deft_loop
+    assert "two rounds in a row" not in deft_loop
 
 
 def test_a_role_without_instructions_gets_only_the_tool_rules():
