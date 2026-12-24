@@ -14,7 +14,6 @@ from harness_support import dataset_folder
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.loop.session import load_site
 from khai.harness.cv.planner.feasibility import (
     _same_filesystem,
     dataset_folder_issues,
@@ -22,6 +21,7 @@ from khai.harness.cv.planner.feasibility import (
     dataset_location_issues,
 )
 from khai.harness.cv.registries.workflows import resolve_workflow
+from khai.harness.cv.site import load_site
 from khai.harness.cv.stores import ContainerPaths, Stores
 
 ROOTS = load_cv_defaults()["packs"]["container"]["roots"]

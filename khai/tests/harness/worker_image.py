@@ -55,6 +55,7 @@ from khai.op.datasets import DatasetOverlap, dataset_index, dataset_rows, get_fo
 PATHS = "KHAI_TEST_PATHS"  # container path -> path on this machine, as JSON (container_support.PATHS)
 FAILURE = "KHAI_TEST_FAILURE"  # the error that this Job ends with, as JSON; ``killed``: as if out of memory
 PROTOCOL = "khai-retrieval-cosine-map.v2"
+OPEN_SERVER = "http://open.example/v1"  # a server that takes no key
 MANIFEST, VOCABULARY = "annotations.jsonl", "attribute_vocab.json"
 
 
@@ -206,7 +207,7 @@ class Work:
             if not (here(options["vocab_dir"]) / VOCABULARY).is_file():
                 raise ValueError(f"No vocabulary in {options['vocab_dir']}")
             if method.params["verify"]:
-                self.key(method.params)
+                self.call(method.params)
             before = options.get("previous_ledger")
             earlier = self.artifacts.read_json(before)["rounds"] if before else []
             advice = {group["name"]: group["advice"] if earlier else Operation.MINE for group in groups}
@@ -292,7 +293,7 @@ class Work:
         """New images for each cause that the round generates for."""
         params, choice = self.resolved.method(Module.SYNTHETIC).params, request["routing"]["choice"]
         for name in ("generator", "verifier", "vlm"):
-            self.key(params[name])
+            self.call(params[name])
         if not (here(params["vocab_dir"]) / VOCABULARY).is_file() or not here(params["detector"]).is_file():
             raise ValueError("The vocabulary or the person detector is not here")
         folder, rows = self.context.workspace / "made", []
@@ -349,12 +350,12 @@ class Work:
         }
 
     @staticmethod
-    def key(endpoint: Mapping[str, Any]) -> str:
-        """The key of a server, which must be in the environment under the name that the params say."""
+    def call(endpoint: Mapping[str, Any]) -> None:
+        """Call a server. Every one but the ``OPEN_SERVER`` wants its key, which must be in the environment
+        under the name that the params say."""
         name = endpoint["api_key_env"]
-        if not os.environ.get(name):
+        if endpoint["base_url"] != OPEN_SERVER and not os.environ.get(name):
             raise KhaiError("op_failed", f"The key {name} of {endpoint['base_url']} is not here")
-        return os.environ[name]
 
 
 # ---- the program -------------------------------------------------------------------------------------------

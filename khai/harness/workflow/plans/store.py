@@ -308,7 +308,7 @@ def _fields(row: sqlite3.Row, *json_columns: str) -> dict[str, Any]:
 
 
 def _plan(row: sqlite3.Row) -> Plan:
-    one = _fields(row, "spec", "limits", "settings", "prepared", "decision", "delivery")
+    one = _fields(row, "spec", "limits", "servers", "settings", "prepared", "decision", "delivery")
     one["status"], one["limits"] = PlanStatus(one["status"]), PlanLimits(**one["limits"])
     if one["decision"] is not None:
         one["decision"] = _decision(one["decision"])

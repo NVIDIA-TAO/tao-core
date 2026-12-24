@@ -82,7 +82,7 @@ FETCH_PAUSES = (10.0, 60.0, 300.0)  # seconds between tries to bring the outputs
 KILLED = 137  # the exit code of a program that was killed
 OUT_OF_TIME = "budget_exhausted"  # why the worker stopped the container: its program ran too long
 
-_UNITS = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
+_UNITS = {"b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
 
 
 @dataclass(frozen=True)
@@ -92,8 +92,8 @@ class ContainerSite:
     ``jobs``: the tries' own folders here, which a container sees below ``inside``. ``folders``: the site's
     folders that steps may read. ``storage_url``: the object URL prefix through which a worker without these
     folders gets its files (None: such a worker cannot run steps). ``user``: the account that programs run
-    as (None: the image's). ``shm``: their shared memory, unless the card says how much they need.
-    ``min_free_bytes``: a worker with less free disk space starts no step."""
+    as (None: the image's). ``shm``: the shared memory that each of them gets; one whose card asks for more
+    gets that. ``min_free_bytes``: a worker with less free disk space starts no step."""
 
     jobs: Path
     folders: tuple[SiteFolder, ...] = ()
@@ -280,8 +280,8 @@ class DockerSteps:
             "security_opt": ["no-new-privileges:true"],
             "pids_limit": MAX_PROCESSES,
         }
-        if shm := wanted.get("shm") or self.site.shm:
-            options["shm_size"] = shm
+        if shm := [size for size in (wanted.get("shm"), self.site.shm) if size]:
+            options["shm_size"] = max(shm, key=_bytes)
         if self.site.user:
             options["user"] = self.site.user
         if wanted.get("network", NO_NETWORK) == NO_NETWORK:
@@ -297,7 +297,7 @@ class DockerSteps:
             credentials=program.secrets,
             resources=ResourceRequirements(
                 cpu_millis=round(cpus * 1000) if cpus else None,
-                memory_bytes=int(memory[:-1]) * _UNITS[memory[-1]] if memory else None,
+                memory_bytes=_bytes(memory) if memory else None,
                 gpu_devices=tuple(str(index) for index in gpus),
             ),
             docker_options=options,
@@ -525,6 +525,12 @@ class DockerSteps:
             if isinstance(told, StepFailed) and told.cause is Cause.WORKER_LOST:
                 self._lost.add(call.key)
             raise told from error
+
+
+def _bytes(size: str) -> int:
+    """A size as cards and site files write it (``16g``, ``512M``, ``4096``) in bytes."""
+    number, unit = (size[:-1], size[-1].lower()) if size[-1].isalpha() else (size, "b")
+    return int(number) * _UNITS[unit]
 
 
 def _status(call: StepCall, seen: Seen, state: StepState, error: StepFailed | None = None) -> StepStatus:

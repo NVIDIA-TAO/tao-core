@@ -87,7 +87,8 @@ class CvBench(Bench):
 
     def tasks(self) -> dict[str, Any]:
         """``command:`` and ``job:``."""
-        return {**super().tasks(), "job": JobTask(self.objects, self.services, default_models())}
+        job = JobTask(self.objects, lambda plan_id: self.services, default_models())
+        return {**super().tasks(), "job": job}
 
     def runners(self) -> dict[StepType, Any]:
         """Container steps, and the fixed rules of DEFT."""

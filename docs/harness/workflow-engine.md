@@ -44,7 +44,7 @@ It gets three things besides the file:
 | What | What is in it |
 | --- | --- |
 | `Approved` | What the approved plan allows this file: the values behind `${plan.…}`, the skills, the GPUs, what earlier gears handed on |
-| `Offer` | What the site has: the step cards, the pinned images, the servers, the rules of `code` steps, the workers |
+| `Offer` | What the site has for the plan: the step cards, the pinned images, the plan's servers, the rules of `code` steps, the workers |
 | `Kit` | The rules of one field of work. The compile step itself knows no computer vision |
 
 **Settings (`with:`).** Each setting has an expected value: the one the user approved, else the default of the card or of
@@ -159,7 +159,8 @@ A program goes on when the gateway or the worker's service starts again; both fi
 cannot reach the gateway for 15 minutes, it stops the container by itself.
 
 **What the container may do.** It gets the booked GPUs only, no network unless the card names a server, few rights
-(`KEPT_CAPABILITIES`), and `shm`, `memory` and `cpus` as the card says. The program counts its GPUs from 0.
+(`KEPT_CAPABILITIES`), `memory` and `cpus` as the card says, and as `shm` the larger of what the card asks for and
+what the site gives to every container (`shm_size`). The program counts its GPUs from 0.
 
 ### The files
 
@@ -208,9 +209,9 @@ JSON output names a file that the program wrote as `{"path": "rows.jsonl", "sche
 was given by the reference it found.
 
 **Servers** (`services.py`). A card names the servers its program calls (`network: [vision_model]`), and the keys it
-needs (`secrets: [vision_model]`). The program finds them in `VISION_MODEL_URL`, `VISION_MODEL_MODEL` and
-`VISION_MODEL_KEY_ENV` (the name of the variable with the key). The gateway gives the key to the worker only when the
-program starts. It is in no request, file or log.
+needs (`secrets: [vision_model]`). They are the servers that the plan was approved with. The program finds them in
+`VISION_MODEL_URL`, `VISION_MODEL_MODEL` and `VISION_MODEL_KEY_ENV` (the name of the variable with the key). The gateway
+gives the key to the worker only when the program starts. It is in no request, file or log.
 
 **Skill files** (`skills.py`). A skill's folder has a fingerprint, saved when the workflow is compiled. When its files
 have changed since then, the step is refused, and the workflow has to be compiled again.

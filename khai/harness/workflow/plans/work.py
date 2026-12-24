@@ -244,6 +244,7 @@ class PlanWork:
             if not self._score(plan, verdict.run_id):
                 return
             facts = self.parts.facts(plan)
+        self.parts.close(plan_id)
         status = decision.status or verdict.status
         reason = decision.reason
         if decision.status is None and verdict.reason != reason:

@@ -1,38 +1,40 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A gateway with CV plans: the plan layer and KHAI's CV domain, on a site that runs the files (``CvBench``).
+"""A gateway with CV plans, on a site that runs the workflow files (``GatewayBench``).
 
-Everything from the request to the delivery is KHAI's own. Only the model is made up (``worker_image``), and
-the place where its files come from (``ModelFolder``). ``CvGateway.write`` plays the plan supervisor: it makes
-the file of the next gear exactly as the status of the plan says.
+Everything from the request to the delivery is KHAI's own, and so is how the parts are put together
+(``CvPlans``). Only the model is made up (``worker_image``), and the place where its files come from
+(``ModelFolder``). ``CvGateway.write`` plays the plan supervisor: it makes the file of the next gear exactly
+as the status of the plan says.
 """
 
+import json
 import re
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import worker_image
+from container_support import STORAGE_URL, Machine
 from cv_bench_support import CvBench
-from cv_plan_support import CARDS, FILES, IMAGES, SKILLS, drop, inner, workflow_file
-from cv_request_support import cv_context, cv_request
+from cv_plan_support import FILES, SITE_CONFIG, drop, endpoint, inner, workflow_file
+from cv_request_support import cv_request
 from plan_support import ANNA, PlanBench
 
 from khai.core.errors import KhaiError
-from khai.harness.cv.defaults import SiteDefaults
-from khai.harness.cv.deft.steps import deft_rules
-from khai.harness.cv.methods import site_servers
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.methods import IMAGE_CHECKER, IMAGE_GENERATOR, VISION_MODEL
 from khai.harness.cv.plan.data import VOCABULARY
-from khai.harness.cv.plan.domain import CvDomain, CvSite
-from khai.harness.cv.report.delivery import PlanReports
-from khai.harness.workflow.compile import Offer
+from khai.harness.cv.plan.gateway import CvPlans
+from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
+from khai.harness.cv.site import CvConfig
 from khai.harness.workflow.documents import read_yaml
-from khai.harness.workflow.plans.backend import WorkflowPlanBackend
-from khai.harness.workflow.plans.parts import PlanOptions, PlanParts
-from khai.harness.workflow.plans.service import PlanService
-from khai.harness.workflow.plans.store import PlanStore
-from khai.harness.workflow.plans.work import PlanWork
+from khai.harness.workflow.engine import WorkflowEngine
+from khai.harness.workflow.plans.parts import PlanOptions
+
+STORES = ("data", "models")
 
 
 @dataclass
@@ -58,7 +60,7 @@ class ModelFolder:
     ``play``: what happens at each of them (its URI, and how KHAI hears of the progress)."""
 
     folder: Path
-    content: bytes
+    content: bytes = b""
     asked: list[str] = field(default_factory=list)
     play: Callable[[str, Callable[..., None]], None] = lambda uri, progress: None
 
@@ -71,51 +73,97 @@ class ModelFolder:
         return MadeUpRelease(folder, self.content)
 
 
-class CvGateway(PlanBench):
-    """The plans of a gateway on ``site``. The clock runs, because the workers are real ones."""
+class _Plans(CvPlans):
+    """The plans of a gateway whose catalog has more models than KHAI's own (``bindings``)."""
 
-    def __init__(self, site: CvBench, *, options: PlanOptions = PlanOptions(), **context: Any) -> None:
-        self.site, self.options, self.clock = site, options, site.clock
+    bindings: Sequence[Mapping[str, Any]] = ()
+
+    def context(self, servers: Mapping[str, Any]) -> CvContext:
+        """The site, with the models of the test."""
+        context = super().context(servers)
+        if not self.bindings:
+            return context
+        models = context.models
+        catalog = BindingCatalog(
+            models, [*catalog_bindings(models), *self.bindings], defaults=context.defaults
+        )
+        return replace(context, bindings=catalog)
+
+
+def site_config(folder: Path, *, stores: bool = True, **data_gear: Any) -> CvConfig:
+    """KHAI's own configuration for a site in ``folder``, with the site file as an admin writes it.
+    ``stores``: it names the folders for data and models. ``data_gear``: that section of the file."""
+    site: dict[str, Any] = {"data_gear": data_gear}
+    if stores:
+        site["stores"] = {name: {"backend": "local", "root": str(folder / name)} for name in STORES}
+    (folder / "site.json").write_text(json.dumps(site))
+    return CvConfig.load(SITE_CONFIG, folder)
+
+
+class GatewayBench(CvBench):
+    """A site whose engine belongs to the plans of its gateway (``plans``). ``servers``: what the gateway's
+    settings name now. ``used``: what a plan has used of the planning model. ``files``: where model files come
+    from. ``bindings``: more models for the catalog. ``execution``: what the site file says about containers.
+    ``plan_options``: see ``PlanOptions``."""
+
+    STATE, JOBS = "gears", "steps"  # as KHAI's own configuration has it
+
+    def __init__(
+        self,
+        folder: Path,
+        *machines: Machine,
+        plan_options: PlanOptions = PlanOptions(),
+        bindings: Sequence[Mapping[str, Any]] = (),
+        execution: Mapping[str, Any] | None = None,
+        **options: Any,
+    ) -> None:
+        self.plan_options, self.bindings, self.execution = plan_options, bindings, dict(execution or {})
+        self.used: dict[str, int] | None = None
+        self.files = ModelFolder(folder / "models")
+        self.servers = SimpleNamespace(
+            llm_endpoint=None,
+            vlm_endpoint=endpoint(VISION_MODEL),
+            sdg_endpoint={"generator": endpoint(IMAGE_GENERATOR), "verifier": endpoint(IMAGE_CHECKER)},
+            vlm_check=None,
+        )
+        super().__init__(folder, *machines, **options)
+        (self.data / VOCABULARY).mkdir()
+        (self.data / VOCABULARY / worker_image.VOCABULARY).write_text("{}")
+        self.files.content = self.objects.path(self.start_model).read_bytes()
+
+    def _engine(self) -> WorkflowEngine:
+        storage = {"transfers_url": STORAGE_URL} if self.storage else {}
+        config = site_config(self.folder, execution={"min_free_gb": 0, **storage, **self.execution})
+        self.computes = self._computes()
+        self.plans = plans = _Plans(
+            config,
+            self.computes,
+            lambda: self.servers,
+            lambda: self.keys,
+            model_store=lambda root, sources: self.files,
+            usage=lambda plan_id: self.used,
+            clock=self.clock,
+            options=self.plan_options,
+            driver=self.options,
+        )
+        plans.bindings = self.bindings
+        self.store, self.steps, self.objects = plans.engine_store, plans.steps, plans.objects
+        return plans.engine
+
+
+class CvGateway(PlanBench):
+    """The plans of the gateway on ``site``. The clock runs, because the workers are real ones."""
+
+    def __init__(self, site: GatewayBench) -> None:
+        self.site, self.options, self.clock = site, site.plan_options, site.clock
         self.calls, self.driven = 0, False
-        (site.data / VOCABULARY).mkdir(exist_ok=True)
-        (site.data / VOCABULARY / worker_image.VOCABULARY).write_text("{}")
-        self.context = cv_context(site.data, site.models, **context)
-        self.files = ModelFolder(site.models, site.objects.path(site.start_model).read_bytes())
         self._open()
 
     def _open(self) -> None:
-        self.engine_store, self.engine = self.site.store, self.site.engine
-        self.store = PlanStore(self.engine_store)
-        self.site.earlier_plans = self.store.replaces
-        reports = PlanReports(self.engine_store, self.site.objects, clock=self.clock)
-        workers = self.site.listener.workers
-        self.domain = CvDomain(
-            self.context,
-            SiteDefaults({}),
-            CvSite(self.engine_store, self.site.objects, reports, self.files, workers),
-        )
-        self.parts = PlanParts(
-            self.store,
-            self.engine,
-            lambda plan_id: self.domain,
-            self.offer,
-            self.site.folder / "plans",
-            self.options,
-        )
-        self.work = PlanWork(self.parts)
-        self.service = PlanService(self.parts)
-        self.backend = WorkflowPlanBackend(self.service)
-
-    def offer(self) -> Offer:
-        """What the site has for a workflow file."""
-        return Offer(
-            cards=CARDS,
-            fingerprint=SKILLS.fingerprint,
-            images=IMAGES,
-            servers=frozenset(site_servers(self.context)),
-            rules=frozenset(deft_rules(self.site.objects)),
-            workers=tuple(self.site.listener.workers()),
-        )
+        plans = self.plans = self.site.plans
+        self.engine_store, self.engine, self.store = plans.engine_store, plans.engine, plans.store
+        self.parts, self.work = plans.parts, plans.work
+        self.service, self.backend = plans.service, plans.backend
 
     def restart(self) -> None:
         """Close the gateway and start it again."""
@@ -190,4 +238,4 @@ def _change(document: dict[str, Any], sentence: str) -> None:
         raise AssertionError(f"nobody knows how to do this: {sentence}")
 
 
-__all__ = ["CvGateway", "MadeUpRelease", "ModelFolder", "follow"]
+__all__ = ["CvGateway", "GatewayBench", "MadeUpRelease", "ModelFolder", "follow", "site_config"]

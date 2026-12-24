@@ -471,9 +471,11 @@ class Machine:
 class Bench(Site):
     """A site whose steps run on worker machines, as they do at a user's. ``storage``: it has object storage.
     ``keys``: the environment variables whose values the gateway gives to workers. ``formats``: the checks of
-    the formats whose value is JSON."""
+    the formats whose value is JSON. ``STATE``: the folder for what the gateway and its workers share besides
+    the data and the models, and ``JOBS``: the one in it for the steps that run."""
 
     FILE_STORE = ObjectStore
+    STATE, JOBS = "state", "jobs"
 
     def __init__(
         self,
@@ -487,15 +489,15 @@ class Bench(Site):
         **options: Any,
     ) -> None:
         self.data, self.skills = folder / "data", folder / "skills"
-        self.models = folder / "models"
-        for one in (self.data, self.skills, self.models, folder / "state"):
+        self.models, state = folder / "models", folder / self.STATE
+        for one in (self.data, self.skills, self.models, state):
             one.mkdir(parents=True, exist_ok=True)
         self.folder = folder
-        self.jobs = folder / "state" / "jobs"
-        self.shared_folders = (self.data, self.models, folder / "state")
+        self.jobs = state / self.JOBS
+        self.shared_folders = (self.data, self.models, state)
         self.storage, self.keys, self.site_options = storage, keys, dict(site or {})
         self.services = services or Services()
-        self.objects = self.FILE_STORE(folder / "state" / "objects")
+        self.objects = self.FILE_STORE(state / "objects")
         self.formats = dict(formats or {})
         self.bucket, self.loop, self.port = Bucket(), _Loop(), 0
         self._listen()
@@ -514,13 +516,17 @@ class Bench(Site):
         self.listener = self.loop.run(listen())
         self.port = self.listener.bound_port
 
+    def _computes(self) -> WorkerComputes:
+        """The gateway's workers, as its engine calls them."""
+        moves = (self.bucket.uploads, self.bucket.downloads) if self.storage else (None, None)
+        journals = self.folder / self.STATE / "journals"
+        computes = WorkerComputes(self.listener, journals, None, TIMINGS, *moves)
+        computes.start(self.loop.loop)
+        return computes
+
     def _engine(self) -> WorkflowEngine:
         self.store = WorkflowStore(self.folder / "engine.sqlite", clock=self.clock)
-        moves = (self.bucket.uploads, self.bucket.downloads) if self.storage else (None, None)
-        self.computes = WorkerComputes(
-            self.listener, self.folder / "state" / "journals", None, TIMINGS, *moves
-        )
-        self.computes.start(self.loop.loop)
+        self.computes = self._computes()
         settings = {
             "jobs": self.jobs,
             "folders": (
@@ -548,7 +554,8 @@ class Bench(Site):
 
     def tasks(self) -> dict[str, Any]:
         """What the containers of this site can run, by the word on a step card."""
-        return {"command": CommandTask(self.objects, SkillFolders(self.skills), self.services, self.formats)}
+        services = lambda plan_id: self.services  # noqa: E731
+        return {"command": CommandTask(self.objects, SkillFolders(self.skills), services, self.formats)}
 
     def runners(self) -> dict[StepType, Any]:
         """The runner of each type of step."""

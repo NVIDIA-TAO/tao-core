@@ -8,7 +8,7 @@ import pytest
 from compute_jobs import close_all, close_since, open_count
 from container_support import benches
 from cv_bench_support import KEYS, CvBench, machine
-from cv_gateway_support import CvGateway
+from cv_gateway_support import CvGateway, GatewayBench
 from cv_request_support import CvDesk
 from workflow_support import RTX, worker
 
@@ -28,25 +28,25 @@ def _close_every_compute_job():
 
 
 @pytest.fixture
-def cv_site(tmp_path, monkeypatch):
-    """Makes sites that run CV workflow files from start to end, with a made-up model (``CvBench``)."""
+def server_keys(monkeypatch):
+    """The keys of the site's servers, in the gateway's environment."""
     for name in KEYS:
         monkeypatch.setenv(name, f"the value of {name}")
+
+
+@pytest.fixture
+def cv_site(tmp_path, server_keys):
+    """Makes sites that run CV workflow files from start to end, with a made-up model (``CvBench``)."""
     with benches(tmp_path, CvBench, machine) as make:
         yield make
 
 
 @pytest.fixture
-def cv_gateway(cv_site):
-    """Makes gateways with CV plans on a site of their own (``CvGateway``). ``model`` changes what the
-    made-up model can do, ``machines`` the workers, ``clock`` the time; everything else changes the
-    gateway."""
-
-    def make(*machines, model=None, clock=None, **options):
-        site = {"clock": clock} if clock else {}
-        return CvGateway(cv_site(*machines, model=model, **site), **options)
-
-    return make
+def cv_gateway(tmp_path, server_keys):
+    """Makes gateways with CV plans, each on a site of its own (``CvGateway``). ``options`` change the site:
+    ``model`` what the made-up model can do, ``clock`` the time; see ``GatewayBench``."""
+    with benches(tmp_path, GatewayBench, machine) as make:
+        yield lambda *machines, **options: CvGateway(make(*machines, **options))
 
 
 @pytest.fixture

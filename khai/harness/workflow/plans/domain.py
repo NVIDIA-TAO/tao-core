@@ -35,11 +35,12 @@ class Header:
 class NewPlan:
     """A checked request as a plan. ``spec``: what was approved; it has the request itself (``source_task``)
     with its digest (``task_digest``) and what KHAI added to it (``defaults_applied``). ``resolved``: what the
-    plan leaves to the site, as it is now; it is kept in the plan's record."""
+    plan leaves to the site, as it is now; it is kept in the plan's record. ``servers``: see ``Plan``."""
 
     spec: Mapping[str, Any]
     limits: PlanLimits
     resolved: Mapping[str, Any] = field(default_factory=dict)
+    servers: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

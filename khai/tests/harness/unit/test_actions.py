@@ -37,10 +37,10 @@ from khai.harness.agents.khai_cv_tool import (
     khai_cv_tool_refs,
 )
 from khai.harness.cv.loop.actions import run_action
-from khai.harness.cv.loop.session import endpoint_defaults, load_site
 from khai.harness.cv.loop.store import LoopStore, Proposal
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.cv.runner.run_spec import no_gain_patience
+from khai.harness.cv.site import endpoint_defaults, load_site
 from khai.harness.logs import CorrelationFilter, TextFormatter
 from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher

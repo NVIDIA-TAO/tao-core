@@ -105,9 +105,9 @@ at least `min_free_gb` (default 200) GB free on its disk, then how it gets the s
 the plan, which Intake resumes once the user fixed the worker), then opens
 a container of each image on a GPU worker through ComputeController, once it is known how the worker gets
 the site's files: the folders it shares, else through S3 at `transfers_url`; the application injects that backend), optional `gpus`: the GPUs the Jobs can use, checked against each
-teacher's `train.num_gpus`; see `cv/loop/session.py`). An optional
+teacher's `train.num_gpus`; see `cv/site.py`). An optional
 `decision_overdue_seconds` (default 600) is how long a plan may wait for the plan supervisor's
-decision after a gear stage ended before the user is told; see `cv/loop/session.py`.
+decision after a gear stage ended before the user is told; see `cv/site.py`.
 
 ## CI
 

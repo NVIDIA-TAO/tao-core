@@ -58,11 +58,12 @@ class Decision:
 class Plan:
     """One approved plan.
 
-    ``spec``: what was approved, as its domain writes it. ``settings``: the settings of single steps that the
-    user agreed to since, by step card. ``prepared``: what KHAI got for the gears that may run next, such as
-    where the files of a model are. ``since``: when it got its status. ``retry_at``: when KHAI tries again
-    what failed for a reason outside KHAI. ``lost_seconds``: how long the plan stood still as a failed one,
-    which its time limit does not count.
+    ``spec``: what was approved, as its domain writes it. ``servers``: the site's servers that it was approved
+    with, also as its domain writes them; its steps call these, whatever the site has now. ``settings``: the
+    settings of single steps that the user agreed to since, by step card. ``prepared``: what KHAI got for the
+    gears that may run next, such as where the files of a model are. ``since``: when it got its status.
+    ``retry_at``: when KHAI tries again what failed for a reason outside KHAI. ``lost_seconds``: how long the
+    plan stood still as a failed one, which its time limit does not count.
     """
 
     plan_id: str
@@ -73,6 +74,7 @@ class Plan:
     limits: PlanLimits
     created_at: float
     since: float
+    servers: Mapping[str, Any] = field(default_factory=dict)
     settings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     prepared: Mapping[str, Any] = field(default_factory=dict)
     parent_plan_id: str | None = None

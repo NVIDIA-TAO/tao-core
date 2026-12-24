@@ -164,14 +164,13 @@ class Requests:
             wall_seconds=budget.get("wall_clock_s"),
             final_gpu_seconds=test_hours * SECONDS_PER_HOUR,
         )
-        resolved = {
-            **self.compiler.resolved(spec["gears"]),
+        servers = {
             "llm_endpoint": context.llm_endpoint,
             "vlm_endpoint": context.vlm_endpoint,
             "sdg_endpoint": context.sdg_endpoint,
-            "cv_defaults": context.defaults,
         }
-        return NewPlan(spec, limits, resolved)
+        resolved = {**self.compiler.resolved(spec["gears"]), **servers, "cv_defaults": context.defaults}
+        return NewPlan(spec, limits, resolved, servers)
 
     # ---- a changed plan ----------------------------------------------------------------------------------
     def changed(self, draft: Mapping[str, Any], change: Any) -> dict[str, Any]:

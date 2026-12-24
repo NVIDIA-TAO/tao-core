@@ -132,7 +132,8 @@ class ToyDomain:
             spec |= {"parent_plan_id": header.replaces["plan_id"], "replan_reason": header.replaces["reason"]}
         hours = task["hours"]
         limits = PlanLimits(task["gpu_hours"] * 3600, hours and hours * 3600, 3600.0)
-        return NewPlan(spec, limits, {"server": self.site.get("server", "one")})
+        servers = {"server": self.site.get("server", "one")}
+        return NewPlan(spec, limits, servers, servers)
 
     def changed(self, draft: Mapping[str, Any], change: Mapping[str, Any]) -> Any:
         """The request with the change. What KHAI had added is left to the defaults again."""
@@ -261,7 +262,8 @@ class ToyDomain:
 class PlanBench:
     """The plans of a gateway: its folder, its workers and its programs. ``restart`` closes everything and
     opens it again on the same folder. The clock stands still until a test moves it. ``driven``: a
-    ``PlanDriver`` does the work; without one, the test calls ``carry_on``."""
+    ``PlanDriver`` does the work; without one, the test calls ``carry_on``. ``closed``: the plans that were
+    closed on the workers, each with its status and the programs that ran at that moment."""
 
     def __init__(
         self, folder: Path, *, options: PlanOptions = PlanOptions(), clock: Any = None, **plays: Any
@@ -270,6 +272,7 @@ class PlanBench:
         self.programs = Programs(**{**PLAYS, **plays})
         self.workers = Workers(worker("w1", RTX, RTX), worker("w2", RTX, RTX))
         self.site: dict[str, Any] = {}
+        self.closed: list[tuple[str, str, list[str]]] = []
         self.calls, self.driven = 0, False
         self._open()
 
@@ -289,9 +292,10 @@ class PlanBench:
             self.store,
             self.engine,
             lambda plan_id: self.domain,
-            lambda: replace(OFFER, workers=tuple(self.workers.workers())),
+            lambda plan_id: replace(OFFER, workers=tuple(self.workers.workers())),
             self.folder / "work",
             self.options,
+            lambda plan_id: self.closed.append((plan_id, self.status(plan_id), self.programs.running())),
         )
         self.work = PlanWork(self.parts)
         self.service = PlanService(self.parts)

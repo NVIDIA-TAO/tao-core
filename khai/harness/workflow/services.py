@@ -28,7 +28,7 @@ from khai.harness.workflow.steps import StepFailed
 @dataclass(frozen=True)
 class Service:
     """One server: its base URL, the model it serves, and the name of the environment variable that holds its
-    key (None: it takes none)."""
+    key (None: it is called without one)."""
 
     url: str
     model: str | None = None
@@ -36,7 +36,7 @@ class Service:
 
 
 class Services:
-    """The servers of a site, by the name that cards use. ``machine_id``: the gateway's machine
+    """The servers that a plan calls, by the name that cards use. ``machine_id``: the gateway's machine
     (``machine_identity``), whose own servers only containers on the same machine reach."""
 
     def __init__(self, services: Mapping[str, Service] | None = None, machine_id: str | None = None) -> None:

@@ -1,0 +1,253 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The CV plans of a gateway, with everything that runs them.
+
+``CvPlans`` puts the parts together: the database, the file store, the steps, the engine, the CV domain and
+the plans on top of them. What the site is like is in its configuration (``khai.harness.cv.site``). The rest
+only the gateway knows, so it hands that in: its workers, its settings, and where model files come from.
+
+    <folder of db>/plans.sqlite       the plans, their runs and every step
+    <workspace>/<plan>/               a plan's own folder: its record, its workflow files, its steps, and what
+                                      the user gets
+    <data_gear root>/objects/         what the steps have made, by checksum
+    <data_gear root>/steps/           the folders of the steps that run now, as their containers see them
+    <data_gear root>/files.sqlite     which files the object storage and the workers have
+
+The site's folders stay as they are until the gateway starts again. Its servers can change at any time
+(``/model``): a request takes the ones of that moment, and a plan keeps those that it was approved with.
+"""
+
+import json
+import threading
+import time
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
+from typing import Any, Protocol
+
+from khai.core.contracts.worker_channels import machine_identity
+from khai.core.cv.container import Root
+from khai.core.cv.defaults import load as load_cv_defaults
+from khai.core.errors import ValidationError
+from khai.core.workflow.names import StepType
+from khai.harness.cv.context import CvContext
+from khai.harness.cv.defaults import SiteDefaults
+from khai.harness.cv.deft.steps import deft_rules
+from khai.harness.cv.formats import json_formats
+from khai.harness.cv.jobs import JobTask
+from khai.harness.cv.methods import site_servers
+from khai.harness.cv.objects import ObjectStore
+from khai.harness.cv.plan.domain import CvDomain, CvSite
+from khai.harness.cv.plan.prepare import ModelFiles
+from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
+from khai.harness.cv.report.delivery import PlanReports, Usage
+from khai.harness.cv.site import CvConfig, site_context, site_stores
+from khai.harness.cv.stores import Stores
+from khai.harness.skills import SKILLS_ROOT
+from khai.harness.workflow.compile import Offer
+from khai.harness.workflow.containers import Computes
+from khai.harness.workflow.driver import DriverOptions
+from khai.harness.workflow.engine import WorkflowEngine
+from khai.harness.workflow.files import SiteFolder
+from khai.harness.workflow.plans.backend import WorkflowPlanBackend
+from khai.harness.workflow.plans.driver import PlanDriver
+from khai.harness.workflow.plans.parts import PlanOptions, PlanParts
+from khai.harness.workflow.plans.service import PlanService
+from khai.harness.workflow.plans.store import PlanStore
+from khai.harness.workflow.plans.work import PlanWork
+from khai.harness.workflow.services import Services
+from khai.harness.workflow.skills import SkillFolders
+from khai.harness.workflow.steps.code import CodeSteps
+from khai.harness.workflow.steps.command import CommandTask
+from khai.harness.workflow.steps.docker import ContainerSite, DockerSteps
+from khai.harness.workflow.store import WorkflowStore
+
+DATABASE = "plans.sqlite"
+OBJECTS_FOLDER, STEPS_FOLDER = "objects", "steps"
+_GB = 1e9
+
+ModelStore = Callable[[Path, Mapping[str, Any]], ModelFiles]
+
+
+class ServerSettings(Protocol):
+    """The servers of the gateway as its settings name them now. The endpoints: see ``site_context``.
+    ``vlm_check`` raises a ``KhaiError`` for a vision model that the user may not or cannot use."""
+
+    llm_endpoint: Mapping[str, str] | None
+    vlm_endpoint: Mapping[str, str] | None
+    sdg_endpoint: Mapping[str, Any] | None
+    vlm_check: Callable[[str, str], None] | None
+
+
+class CvPlans:
+    """The plans of the site that ``config`` describes.
+
+    ``computes``: the gateway's workers. ``settings``: its servers now. ``keys``: the environment variables
+    whose values it gives to workers; a server whose key is not among them is called without one.
+    ``model_store``: makes the folder of model files, with the places where they come from. ``usage``: what a
+    plan has used of the planning model. ``driver``: how often the engine looks at what runs."""
+
+    def __init__(
+        self,
+        config: CvConfig,
+        computes: Computes,
+        settings: Callable[[], ServerSettings],
+        keys: Callable[[], Collection[str]],
+        *,
+        model_store: ModelStore | None = None,
+        usage: Usage | None = None,
+        clock: Callable[[], float] = time.time,
+        options: PlanOptions | None = None,
+        driver: DriverOptions = DriverOptions(),
+    ) -> None:
+        self.stores, self._defaults = _checked(config)
+        self._computes, self._settings, self._keys = computes, settings, keys
+        self._images, self._machine_id = config.gear_execution.images, machine_identity()
+        self._domains: dict[str, CvDomain] = {}  # of the plans, by the servers that they were approved with
+        self._lock = threading.Lock()
+        self._skills = SkillFolders(SKILLS_ROOT)
+        self._cards = self._skills.cards()
+
+        self.objects = ObjectStore(config.data_gear_root / OBJECTS_FOLDER)
+        self.engine_store = WorkflowStore(config.db.with_name(DATABASE), clock=clock)
+        self.store = PlanStore(self.engine_store)
+        self._rules = deft_rules(self.objects)
+        self.steps = DockerSteps(computes, _container_site(config, self.stores), self._tasks())
+        self.engine = WorkflowEngine(
+            self.engine_store,
+            {StepType.DOCKER: self.steps, StepType.CODE: CodeSteps(self._rules)},
+            computes,
+            options=driver,
+            clock=clock,
+            earlier_plans=self.store.replaces,
+            holds=self.objects.holds,
+        )
+        self._site = CvSite(
+            self.engine_store,
+            self.objects,
+            PlanReports(self.engine_store, self.objects, usage, clock),
+            model_store(self.stores.models, self.stores.sources) if model_store else None,
+            computes.workers,
+        )
+        self.parts = PlanParts(
+            self.store,
+            self.engine,
+            self.domain,
+            self.offer,
+            config.workspace,
+            options or PlanOptions(overdue_seconds=config.decision_overdue_seconds),
+            self.steps.close_plan,
+        )
+        self.work = PlanWork(self.parts)
+        self.driver = PlanDriver(self.work)
+        self.service = PlanService(self.parts, changed=self.driver.wake)
+        self.backend = WorkflowPlanBackend(self.service)
+
+    def close(self) -> None:
+        """Close the database. Nothing may use the plans any more."""
+        self.engine_store.close()
+
+    # ---- the site, for a request or for a plan -------------------------------------------------------------
+    def domain(self, plan_id: str | None) -> CvDomain:
+        """The CV domain: for a request (None) with the gateway's servers as they are now, for a plan with
+        those that it was approved with."""
+        if plan_id is None:
+            now = self._settings()
+            servers = {
+                "llm_endpoint": now.llm_endpoint,
+                "vlm_endpoint": now.vlm_endpoint,
+                "sdg_endpoint": now.sdg_endpoint,
+            }
+            return CvDomain(self.context(servers), self._defaults, self._site, now.vlm_check)
+        servers = self.store.plan(plan_id).servers
+        same = json.dumps(servers, sort_keys=True)
+        with self._lock:
+            if same not in self._domains:
+                self._domains[same] = CvDomain(self.context(servers), self._defaults, self._site)
+            return self._domains[same]
+
+    def context(self, servers: Mapping[str, Any]) -> CvContext:
+        """The site with these ``servers``."""
+        return site_context(self.stores, **servers)
+
+    def services(self, plan_id: str) -> Services:
+        """The servers that the steps of a plan call."""
+        keys = self._keys()
+        servers = site_servers(self.domain(plan_id).context)
+        found = {
+            name: replace(server, key=server.key if server.key in keys else None)
+            for name, server in servers.items()
+        }
+        return Services(found, self._machine_id)
+
+    def offer(self, plan_id: str) -> Offer:
+        """What the site has for a workflow file of a plan."""
+        return Offer(
+            cards=self._cards,
+            fingerprint=self._skills.fingerprint,
+            images=self._images,
+            servers=frozenset(site_servers(self.domain(plan_id).context)),
+            rules=frozenset(self._rules),
+            workers=tuple(self._computes.workers()),
+        )
+
+    def _tasks(self) -> dict[str, Any]:
+        """What runs in the containers, by the word on a step card."""
+        models = ModelRegistry(catalog_specs(), defaults=load_cv_defaults())
+        return {
+            "command": CommandTask(self.objects, self._skills, self.services, json_formats()),
+            "job": JobTask(self.objects, self.services, models),
+        }
+
+
+def _checked(config: CvConfig) -> tuple[Stores, SiteDefaults]:
+    """The folders and the task defaults of a site that can run plans as workflows. ``ValidationError`` for
+    any other site, and for a setting that would have no effect."""
+    if config.data_gear_root is None or config.gear_execution is None:
+        raise ValidationError(
+            "invalid_config", "Plans that run as workflows need the data_gear section of the CV config"
+        )
+    stores = site_stores(config.site)
+    if stores is None:
+        raise ValidationError(
+            "compute_mounts_need_stores",
+            f"The containers of a plan see the site's data and model folders. Name them in {config.site}, as"
+            " its stores",
+            {"path": str(config.site)},
+        )
+    defaults = SiteDefaults.load(config.defaults) if config.defaults else SiteDefaults()
+    if defaults.teacher_wall_clock_s is not None:
+        raise ValidationError(
+            "invalid_config",
+            f"Remove teacher.wall_clock_s from {config.defaults}. A plan that runs as workflows has one time"
+            " limit for all its gears, budget.wall_clock_s",
+            {"path": str(config.defaults)},
+        )
+    if config.gpus is not None:
+        raise ValidationError(
+            "invalid_config",
+            f"Remove data_gear.gpus from {config.site}. A worker says itself how many GPUs it has, and a plan"
+            " how many of them each step gets",
+            {"path": str(config.site)},
+        )
+    return stores, defaults
+
+
+def _container_site(config: CvConfig, stores: Stores) -> ContainerSite:
+    """How the containers of this site are made, and which of its folders they see."""
+    execution, roots = config.gear_execution, load_cv_defaults()["packs"]["container"]["roots"]
+    return ContainerSite(
+        jobs=config.data_gear_root / STEPS_FOLDER,
+        folders=(
+            SiteFolder(stores.data, PurePosixPath(roots[Root.DATA.value])),
+            SiteFolder(stores.models, PurePosixPath(roots[Root.MODELS.value]), whole=True),
+        ),
+        inside=PurePosixPath(roots[Root.JOBS.value]),
+        storage_url=execution.transfers_url,
+        user=execution.container_user,
+        shm=execution.shm_size,
+        min_free_bytes=execution.min_free_gb * _GB,
+    )
+
+
+__all__ = ["CvPlans", "ModelStore", "ServerSettings"]

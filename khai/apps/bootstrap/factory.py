@@ -47,7 +47,8 @@ from khai.harness.context.retrieval import RetrievalPorts
 from khai.harness.cv.knowledge import catalog_policy, ingest_catalog
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.backend import CvPlanBackend
-from khai.harness.cv.loop.session import SessionConfig, model_catalog, storage_paths
+from khai.harness.cv.loop.session import storage_paths
+from khai.harness.cv.site import CvConfig, model_catalog
 from khai.harness.logs import log_event
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatService
@@ -290,7 +291,7 @@ class ApplicationFactory:
 
                 agents = await asyncio.to_thread(build, llm, cv)
 
-                workspace = SessionConfig.load(Path(cv.config_path), cv.work_dir).workspace if live and cv else None
+                workspace = CvConfig.load(Path(cv.config_path), cv.work_dir).workspace if live and cv else None
                 first_runtime = plans is None
                 runtime = plans or _plan_runtime(cv, agents, config.plans, recorder, live.profiles if live else None)
 
@@ -415,7 +416,7 @@ def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
     from khai.integrations.sandbox import LocalSandbox, LocalSandboxSettings
 
     try:
-        paths = storage_paths(SessionConfig.load(config.cv.config_path, config.cv.work_dir))
+        paths = storage_paths(CvConfig.load(config.cv.config_path, config.cv.work_dir))
     except KhaiError:  # the CV service reports it where it loads its config
         paths = {}
     writable = _derived_folder(Path(config.cv.work_dir))
@@ -461,7 +462,7 @@ def _log_paths(config: AppConfig, execution: Any) -> None:
     if cv is not None:
         paths |= {"work_dir": cv.work_dir, "logs": cv.log_dir, "cv_config": cv.config_path}
         try:
-            paths |= storage_paths(SessionConfig.load(cv.config_path, cv.work_dir))
+            paths |= storage_paths(CvConfig.load(cv.config_path, cv.work_dir))
         except KhaiError as error:  # the CV service reports it where it loads its config
             paths["cv_state"] = f"unknown ({error.code})"
         if execution is not None:
@@ -731,6 +732,4 @@ def _gear_execution(cv: Any) -> Any:
     """The khai-cv config's ``data_gear.execution`` (``GearExecution``); None without one."""
     if cv is None or not Path(cv.config_path).is_file():
         return None
-    from khai.harness.cv.loop.session import SessionConfig
-
-    return SessionConfig.load(Path(cv.config_path), cv.work_dir).gear_execution
+    return CvConfig.load(Path(cv.config_path), cv.work_dir).gear_execution

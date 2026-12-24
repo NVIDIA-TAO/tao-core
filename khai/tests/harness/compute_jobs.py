@@ -33,7 +33,7 @@ from khai.core.cv.container import JOB_FILE
 from khai.core.cv.defaults import load as load_defaults
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSite
-from khai.harness.cv.loop.session import GearExecution
+from khai.harness.cv.site import GearExecution
 from khai.harness.cv.stores import ContainerPaths, Stores
 from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection

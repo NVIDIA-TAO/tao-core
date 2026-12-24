@@ -36,7 +36,7 @@ class Site:
 
     def __init__(self, folder, document=None, *, services=SERVERS, machine=None, **plan):
         self.folder, self.objects = folder, ObjectStore(folder / "objects")
-        self.task = JobTask(self.objects, Services(services, machine), default_models())
+        self.task = JobTask(self.objects, lambda plan_id: Services(services, machine), default_models())
         locked = cv_plan(**plan).compile(document or workflow_file("deft", "generate")).workflow
         steps = [*locked.before_loop, *(locked.loop.steps if locked.loop else ()), *locked.final]
         self.steps = {step.id: step for step in steps}
@@ -315,9 +315,9 @@ def test_a_server_on_the_gateways_machine_is_reached_from_the_container(tmp_path
 
 
 @pytest.mark.parametrize(
-    "now, words",
+    "approved, words",
     [
-        (None, "this site has none now"),
+        (None, "was approved with none"),
         (
             Service("http://other.example/v1", "a-vision-model", "VISION_KEY"),
             "a-vision-model at http://other",
@@ -327,14 +327,23 @@ def test_a_server_on_the_gateways_machine_is_reached_from_the_container(tmp_path
     ],
     ids=["no server", "another address", "another model", "another key"],
 )
-def test_a_plan_never_calls_another_server_than_the_approved_one(tmp_path, now, words):
+def test_a_plan_never_calls_another_server_than_the_approved_one(tmp_path, approved, words):
     """And a key goes to no other address than the one that the site's admin wrote."""
-    services = {name: one for name, one in {**SERVERS, VISION: now}.items() if one is not None}
+    services = {name: one for name, one in {**SERVERS, VISION: approved}.items() if one is not None}
     site = Site(tmp_path, chosen=methods("astra_attribute"), services=services)
     failed = site.refused(analysis(site))
     assert failed.cause is Cause.BAD_REQUEST and words in failed.message
-    text = "The approved plan calls the vision_model a-vision-model at http://vision.example/v1, but this"
+    text = "The step calls the vision_model a-vision-model at http://vision.example/v1, but the plan was"
     assert failed.message.startswith(text)
+
+
+def test_a_server_whose_key_the_gateway_does_not_have_is_called_without_one(tmp_path):
+    """Not every server needs a key. The worker would refuse a program that asks for one that is not there."""
+    services = {**SERVERS, VISION: replace(SERVERS[VISION], key=None)}
+    site = Site(tmp_path, chosen=methods("astra_attribute"), services=services)
+    program, _, job = site.program(analysis(site))
+    assert program.secrets == ()
+    assert job["payload"]["options"]["methods"]["gap_analysis"]["params"]["base_url"] == SERVERS[VISION].url
 
 
 # ---- the answer --------------------------------------------------------------------------------------------

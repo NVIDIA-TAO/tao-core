@@ -347,7 +347,7 @@ class PlanService:
             lock, notes, problems = None, (), ()
             try:
                 compiled = compile_workflow(
-                    read_yaml(workflow, WORKFLOW_FILE), approved, self.parts.offer(), kit
+                    read_yaml(workflow, WORKFLOW_FILE), approved, self.parts.offer(plan_id), kit
                 )
                 lock, notes = compiled.document, compiled.notes
             except ValidationError as error:
@@ -617,6 +617,7 @@ class PlanService:
             limits=new.limits,
             created_at=now,
             since=now,
+            servers=new.servers,
             parent_plan_id=(proposal.replaces or {}).get("plan_id"),
         )
         return plan, new
@@ -742,8 +743,9 @@ class PlanService:
             if not choices:
                 return ["no gear may run any more"]
             gear = choices[0].gear
-        approved, kit = self.parts.domain(facts.plan.plan_id).approved(facts, gear)
-        return settings_problems(settings, approved, self.parts.offer(), kit)
+        plan_id = facts.plan.plan_id
+        approved, kit = self.parts.domain(plan_id).approved(facts, gear)
+        return settings_problems(settings, approved, self.parts.offer(plan_id), kit)
 
 
 def _as_draft(spec: Mapping[str, Any]) -> dict[str, Any]:

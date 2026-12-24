@@ -42,8 +42,9 @@ WRITTEN_FILE = {"path", "schema"}  # how a program names a file that it wrote, i
 
 
 class CommandTask:
-    """Runs the command of a card. ``formats``: the formats whose values are JSON, each with a check that
-    raises ``ValidationError`` for a value that is not of the format."""
+    """Runs the command of a card. ``services``: the servers that a plan calls, by its id. ``formats``: the
+    formats whose values are JSON, each with a check that raises ``ValidationError`` for a value that is not
+    of the format."""
 
     report = None  # the program's log says why it failed
 
@@ -51,7 +52,7 @@ class CommandTask:
         self,
         store: ObjectStore,
         skills: SkillFolders,
-        services: Services,
+        services: Callable[[str], Services],
         formats: Mapping[str, Callable[[Any], None]] | None = None,
     ) -> None:
         self.store, self.skills, self.services = store, skills, services
@@ -72,7 +73,7 @@ class CommandTask:
             filled = fill(task, scope, given=lambda reference, value: self._handed(reference, value, files))
         except ValidationError as error:
             raise StepFailed(Cause.BAD_REQUEST, error.message) from None
-        told, keys = self.services.environment(call.step.requirements, worker)
+        told, keys = self.services(call.plan_id).environment(call.step.requirements, worker)
         return Program(tuple(filled["command"]), {**told, **filled["env"]}, keys)
 
     def outputs(self, call: StepCall, folder: Path) -> dict[str, Any]:

@@ -92,7 +92,7 @@ def test_a_value_that_is_kept_as_json_is_checked():
 def test_what_a_program_of_another_skill_writes_is_checked_the_same_way(tmp_path):
     """A wrong value is the program's fault, and it says what is wrong with it."""
     store = ObjectStore(tmp_path / "objects")
-    task = CommandTask(store, SkillFolders(tmp_path), Services(), json_formats())
+    task = CommandTask(store, SkillFolders(tmp_path), lambda plan_id: Services(), json_formats())
     stored = store.put_json("a file")
     rule = {"rows": {"format": SELECTION, "path": "rows.json"}}
     call = SimpleNamespace(step=SimpleNamespace(outputs=rule))

@@ -31,7 +31,8 @@ from khai.harness.cv.loop.service import (
     REPORT_EVENTS,
     CvService,
 )
-from khai.harness.cv.loop.session import SessionConfig, service_session
+from khai.harness.cv.loop.session import service_session
+from khai.harness.cv.site import CvConfig
 from khai.harness.cv.task_schema import draft_input_schema
 from khai.harness.logs import elapsed_ms, log_event
 
@@ -585,7 +586,7 @@ def _run(
     values: Mapping[str, Any],
     **providers: Any,
 ) -> Any:
-    with service_session(SessionConfig.load(config_path, base), owner, **providers) as service:
+    with service_session(CvConfig.load(config_path, base), owner, **providers) as service:
         if action.reconciles:
             service.reconcile()
         result = action.handler(service, values)

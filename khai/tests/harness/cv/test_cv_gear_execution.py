@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The gear sessions' execution config (``cv/loop/session.py``): images and routing, the injected
+"""The gear sessions' execution config (``cv/site.py``): images and routing, the injected
 compute, opening a session's containers, and releasing a plan's compute Projects when its session
 ends."""
 
@@ -22,8 +22,9 @@ from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSessions, GearSite, SessionState, _preparation_phase
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.records import DEFAULT_OWNER
-from khai.harness.cv.loop.session import GearExecution, SessionConfig, service_session
+from khai.harness.cv.loop.session import service_session
 from khai.harness.cv.segment_session import SegmentSessions
+from khai.harness.cv.site import CvConfig, GearExecution
 from khai.harness.logs import FIELDS_ATTRIBUTE, CorrelationFilter
 
 PYTORCH = "registry.example/tao-pytorch@sha256:" + "a" * 64
@@ -57,7 +58,7 @@ def write_config(root: Path, data_gear: dict) -> Path:
 
 def load_error(root: Path, data_gear: dict) -> ValidationError:
     with pytest.raises(ValidationError) as raised:
-        SessionConfig.load(write_config(root, data_gear))
+        CvConfig.load(write_config(root, data_gear))
     return raised.value
 
 
@@ -85,7 +86,7 @@ def built_sites():
 
 def test_the_compute_backend_reads_its_images_and_routing(tmp_path):
     section = {**COMPUTE, "operation_images": {"probe": "data_services"}}
-    config = SessionConfig.load(write_config(tmp_path, {"execution": section, "gpus": 1}))
+    config = CvConfig.load(write_config(tmp_path, {"execution": section, "gpus": 1}))
     assert config.gpus == 1
     assert config.gear_execution == GearExecution(
         {"pytorch": PYTORCH, "data_services": DATA_SERVICES},
@@ -100,7 +101,7 @@ def test_the_compute_backend_reads_its_images_and_routing(tmp_path):
 
 def test_the_execution_names_the_worker_and_the_containers_user_and_shm(tmp_path):
     section = {**COMPUTE, "worker_id": "worker-1", "container_user": "1003:984", "shm_size": "16g"}
-    execution = SessionConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
+    execution = CvConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
     assert execution.worker_id == "worker-1"
     assert execution.docker_options() == {"init": True, "user": "1003:984", "shm_size": "16g"}
 
@@ -163,10 +164,10 @@ def test_the_actions_hand_the_injected_compute_the_configured_images(tmp_path):
 
 
 def test_the_free_space_a_workers_disk_needs_is_200_gb_unless_the_execution_says(tmp_path):
-    execution = SessionConfig.load(write_config(tmp_path, {"execution": COMPUTE})).gear_execution
+    execution = CvConfig.load(write_config(tmp_path, {"execution": COMPUTE})).gear_execution
     assert execution.min_free_gb == 200
     section = {**COMPUTE, "min_free_gb": 50.5}
-    execution = SessionConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
+    execution = CvConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
     assert execution.min_free_gb == 50.5
     for value in (-1, "200"):
         error = load_error(tmp_path, {"execution": {**COMPUTE, "min_free_gb": value}})
@@ -175,7 +176,7 @@ def test_the_free_space_a_workers_disk_needs_is_200_gb_unless_the_execution_says
 
 def test_the_execution_may_name_an_s3_location_for_the_transfers_check(tmp_path):
     section = {**COMPUTE, "transfers_url": "s3://khai-bucket/transfers/"}
-    execution = SessionConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
+    execution = CvConfig.load(write_config(tmp_path, {"execution": section})).gear_execution
     assert execution.transfers_url == "s3://khai-bucket/transfers/"
     for url in ("s3://khai-bucket/transfers", "ftp://host/bucket/", "s3://user@host/bucket/"):
         error = load_error(tmp_path, {"execution": {**COMPUTE, "transfers_url": url}})
@@ -208,10 +209,10 @@ def test_the_relative_paths_resolve_against_the_folder_given(tmp_path):
     config_folder, work = tmp_path / "config", tmp_path / "work"
     config_folder.mkdir(), work.mkdir()
     path = write_config(config_folder, {"execution": COMPUTE})
-    config = SessionConfig.load(path, work)
+    config = CvConfig.load(path, work)
     assert (config.db, config.site) == (work / "state" / "loop.sqlite", work / "site.json")
     assert config.gear_execution.root == work / "gears" / "compute"
-    assert SessionConfig.load(path).site == config_folder / "site.json"  # default: the file's own folder
+    assert CvConfig.load(path).site == config_folder / "site.json"  # default: the file's own folder
 
 
 def test_the_site_file_sets_this_machines_gear_values(tmp_path):
@@ -223,7 +224,7 @@ def test_the_site_file_sets_this_machines_gear_values(tmp_path):
         "min_free_gb": 50,
     }
     write_site_values(tmp_path, {"gpus": 4, "execution": values})
-    config = SessionConfig.load(path)
+    config = CvConfig.load(path)
     execution = config.gear_execution
     assert config.gpus == 4
     assert (execution.worker_id, execution.container_user, execution.transfers_url) == (
@@ -252,7 +253,7 @@ def test_the_site_file_cannot_change_the_images_or_set_invalid_values(tmp_path, 
     path = write_config(tmp_path, {"execution": COMPUTE})
     write_site_values(tmp_path, data_gear)
     with pytest.raises(ValidationError) as raised:
-        SessionConfig.load(path)
+        CvConfig.load(path)
     assert raised.value.code == "invalid_config"
     assert any(issue in item for item in raised.value.info.details["issues"]), raised.value.info.details
 
@@ -844,7 +845,7 @@ def test_each_image_project_receives_the_same_persisted_session_allowance(tmp_pa
 
 
 def test_production_plans_run_the_plan_supervisors_segments(tmp_path):
-    config = SessionConfig.load(write_config(tmp_path, {"execution": COMPUTE}))
+    config = CvConfig.load(write_config(tmp_path, {"execution": COMPUTE}))
     with service_session(config, DEFAULT_OWNER, compute=FakeCompute()) as service:
         assert isinstance(service._ports.segments, SegmentSessions)
 

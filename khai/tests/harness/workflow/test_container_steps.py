@@ -105,6 +105,17 @@ json.dump({name: os.environ.get(name) for name in names}, open(sys.argv[1] + "/r
         assert others == (set() if storage else {"/khai/models"})
 
 
+@pytest.mark.parametrize(
+    "of_the_site, given", [("8g", "16g"), ("32768M", "32768M"), ("34359738368", "34359738368")]
+)
+def test_shared_memory_is_what_the_card_asks_for_or_more_when_the_site_gives_more(bench, of_the_site, given):
+    site = bench(site={"shm": of_the_site})
+    write = 'json.dump({}, open(sys.argv[1] + "/report.json", "w"))'
+    site.run(lock(program("train", write, "${step.outputs}", requirements={"shm": "16g"})))
+    (container,) = site.docker().profiles.values()
+    assert container.docker_options["shm_size"] == given
+
+
 @both_ways
 def test_a_folder_of_the_user_is_read_where_it_is(bench, storage):
     site = bench(Machine("w1", RTX, shared=not storage), storage=storage)

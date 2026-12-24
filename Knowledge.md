@@ -361,7 +361,7 @@ gateway and its workers together, since each refuses the other's version.
 
 Every gear-session Job runs in a compute Project on a registered worker, through ComputeController;
 the harness never starts a process for a Job. The built-in khai-cv config's `data_gear.execution`
-names the images and which one each operation uses (khai.harness `cv/loop/session.py`). The working
+names the images and which one each operation uses (khai.harness `cv/site.py`). The working
 folder's `site.json` (`data_gear.execution`, see [Working folder](Architecture.md#working-folder)) may also name
 the one worker the gateway runs plans on (`worker_id`; by default every registered worker, each plan on
 one with a GPU of its type: see [Workers and GPU types](#workers-and-gpu-types)),

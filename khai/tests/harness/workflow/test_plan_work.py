@@ -543,6 +543,40 @@ def test_a_plan_that_stands_still_can_be_stopped(gateway, trouble):
     assert (bench.status(plan_id), bench.delivery(plan_id)["best"]) == ("stopped", 0.7)
 
 
+# ---- the workers when a plan ends --------------------------------------------------------------------------
+def test_a_plan_is_closed_on_its_workers_once_and_only_when_it_ends(gateway):
+    bench = gateway(**scores(0.5, 0.7))
+    plan_id = bench.start(gears=["data", "more"])
+    for gear in ("data", "more"):
+        assert bench.closed == []
+        bench.run(plan_id, gear)
+        bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "exhausted"
+    assert bench.closed == [(plan_id, "running", [])]  # the score of the test set is over too
+
+
+def test_a_stopped_plan_is_closed_on_its_workers_when_its_last_program_has_ended(gateway):
+    bench = gateway(**{**scores(0.5, 0.7), "rounds.train#2": runs})
+    plan_id = bench.start()
+    bench.run(plan_id)
+    with bench.background(plan_id):
+        bench.programs.program("rounds.train#2")
+        stop(bench, plan_id)
+    assert bench.closed == [(plan_id, "stopping", [])]
+
+
+def test_a_failed_plan_is_closed_on_its_workers_too(gateway):
+    bench = gateway(**scores(0.5, 0.95))
+    plan_id = bench.start()
+    wrong = workflow()
+    del wrong["deliver"]
+    for _ in range(bench.options.wrong_files):
+        assert bench.compile(plan_id, document=wrong)["version"] is None
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "failed"
+    assert bench.closed == [(plan_id, "running", [])]
+
+
 # ---- a restart ---------------------------------------------------------------------------------------------
 def test_a_restarted_gateway_goes_on_with_the_program_that_runs(gateway):
     bench = gateway(**{**scores(0.5, 0.95), "rounds.train#1": runs})

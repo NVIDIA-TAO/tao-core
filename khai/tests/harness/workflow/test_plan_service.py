@@ -65,6 +65,14 @@ def test_a_plan_is_created_exactly_as_it_was_shown(bench):
     assert trace["approval"]["request"]["message_id"] == "request:2"
 
 
+def test_a_plan_keeps_the_servers_that_the_site_had_when_it_was_approved(bench):
+    first = bench.approve()
+    bench.site["server"] = "two"
+    second = bench.approve()
+    kept = [bench.store.plan(plan_id).servers for plan_id in (first, second)]
+    assert kept == [{"server": "one"}, {"server": "two"}]
+
+
 def test_each_conversation_has_one_proposal_the_newest(bench):
     bench.service.propose(ANNA, "call-1", {"target": 0.8})
     bench.service.propose(ANNA, "call-2", {"target": 0.7})

@@ -155,7 +155,7 @@ from khai.harness.masking import loggable, masked_tail
 from khai.harness.workflow.services import container_url
 
 if TYPE_CHECKING:
-    from khai.harness.cv.loop.session import GearExecution
+    from khai.harness.cv.site import GearExecution
 
 _LOGGER = logging.getLogger(__name__)
 SESSIONS_DIR = "sessions"

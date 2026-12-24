@@ -43,10 +43,10 @@ CREATE INDEX events_run ON events(run_id, seq);
 _PLANS = """
 CREATE TABLE plans (
     plan_id TEXT PRIMARY KEY, owner TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
-    spec TEXT NOT NULL, limits TEXT NOT NULL, settings TEXT NOT NULL, prepared TEXT NOT NULL,
-    parent_plan_id TEXT, decision TEXT, delivery TEXT, executor_id TEXT, lease_until REAL, retry_at REAL,
-    since REAL NOT NULL, lost_seconds REAL NOT NULL, created_at REAL NOT NULL, started_at REAL,
-    ended_at REAL);
+    spec TEXT NOT NULL, limits TEXT NOT NULL, servers TEXT NOT NULL, settings TEXT NOT NULL,
+    prepared TEXT NOT NULL, parent_plan_id TEXT, decision TEXT, delivery TEXT, executor_id TEXT,
+    lease_until REAL, retry_at REAL, since REAL NOT NULL, lost_seconds REAL NOT NULL,
+    created_at REAL NOT NULL, started_at REAL, ended_at REAL);
 CREATE INDEX plans_owner ON plans(owner, created_at);
 CREATE UNIQUE INDEX plans_replaced_once ON plans(parent_plan_id) WHERE parent_plan_id IS NOT NULL;
 CREATE TABLE files (

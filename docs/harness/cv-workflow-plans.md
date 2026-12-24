@@ -10,6 +10,7 @@ plans still run through the CV service (`harness/cv/loop/`).
 
 | Where | What |
 | --- | --- |
+| `plan/gateway.py` (`CvPlans`) | The plans of a gateway: puts all parts together, from the site's files |
 | `plan/domain.py` (`CvDomain`, `CvSite`) | The answers to all questions of the plan layer |
 | `plan/request.py` (`Requests`) | From a request to the proposal, and from the proposal to the plan |
 | `plan/changes.py` | A request with the user's change in it, and whether the user has to approve it again |
@@ -23,6 +24,36 @@ plans still run through the CV service (`harness/cv/loop/`).
 | `report/delivery.py` (`PlanReports`) | The report while the plan runs, and the folder that the user gets |
 | `report/rounds.py`, `report/steps.py` | What each round did, read from what the engine has saved |
 | `report/record.py`, `report/root_causes.py` | `report.json` and `report.md`; the report on the root causes |
+
+## The plans of a gateway (`plan/gateway.py`)
+
+`CvPlans` needs KHAI's CV config with the site file (`CvConfig`, `cv/site.py`), and from the gateway its workers, its
+settings, the names of the keys that it has, the place where model files come from, and what a plan has used of the
+planning model. It makes the rest. `driver.start()` lets the plans go on by themselves; at the end, `driver.stop(timeout)`
+and then `close()`.
+
+| Where | What |
+| --- | --- |
+| `plans.sqlite`, beside the config's `db` | The plans, their runs and every step |
+| `<workspace>/<plan>/` | A plan's own folder: its record, its workflow files, its steps and what the user gets |
+| `<data_gear.root>/objects/` | What the steps have made, by checksum |
+| `<data_gear.root>/steps/` | The folders of the steps that run now, as their containers see them |
+| `<data_gear.root>/files.sqlite` | Which files the object storage and the workers have |
+
+**What the site says.** Each container runs as `container_user`. It gets `shm_size` as shared memory, or more when its
+step card asks for more. `transfers_url` carries the files to a worker that does not have the site's folders. A worker
+whose disk has less than `min_free_gb` free starts no step. `worker_id` limits KHAI to that worker. The step cards say
+which image a step runs in, so `default_image` and `operation_images` have no meaning here.
+
+**The site file is read once**, when the gateway starts. The servers are not in it: they are the gateway's settings
+(`/model`) and can change at any time. A request takes the servers of that moment. **A plan keeps the servers that it was
+approved with** (`Plan.servers`), also over a restart. A server whose key the gateway does not have is called without one.
+
+**Refused at the start**, because the setting would have no effect or every plan would fail:
+
+- a config without `data_gear`, and a site file without `stores`;
+- `data_gear.gpus` in the site file: a worker says itself how many GPUs it has, and a plan how many each step gets;
+- `teacher.wall_clock_s` in the task defaults: a plan has one time limit for all its gears, `budget.wall_clock_s`.
 
 ## From a request to a plan
 
@@ -110,6 +141,8 @@ taken away.
 ## How it is tested
 
 - `tests/harness/cv/test_cv_plans.py`: whole plans, each way to end, a second model, a restart, a plan that takes over.
+  They run on `CvPlans` with KHAI's own config file and a site file (`tests/harness/cv_gateway_support.py`).
+- `test_cv_plan_gateway.py`: the servers of a plan, the site's settings, and what is refused at the start.
 - `test_cv_plan_request.py`, `test_cv_plan_changes.py`, `test_cv_plan_choices.py`, `test_cv_plan_models.py`,
   `test_cv_plan_prepare.py`, `test_cv_plan_results.py`, `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule
   on this page.

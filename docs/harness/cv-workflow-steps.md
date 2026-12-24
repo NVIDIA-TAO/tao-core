@@ -84,8 +84,8 @@ These rules hold whatever a workflow file or an outside skill says (`roles.py`):
    never starts: the step fails with `bad_request` and the name of the wrong field.
 2. It writes `job.json` for `khai-op run`, with every stored file that the Job reads under its SHA-256. The same try
    always gives the same key, so after a restart the worker finds the Job again.
-3. The model uses the GPUs that were booked for the step, numbered from 0. A method calls the site's own servers only.
-   When the site has another server now than the approved plan, the step is refused: create a new plan.
+3. The model uses the GPUs that were booked for the step, numbered from 0. A method calls only the servers that the plan
+   was approved with, also when the site has others now. A step that names any other server is refused.
 4. The answer is checked against the contract. Every file that the Job lists is checked and saved in the file store. A
    data set is saved with the places of its files there, not with the places that the program saw. So the same rows are
    the same data set in every plan, and a plan that takes the place of another one does not train again.

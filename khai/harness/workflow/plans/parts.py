@@ -46,14 +46,17 @@ class PlanOptions:
 @dataclass(frozen=True)
 class PlanParts:
     """``domain``: the field of work, for a plan that exists (its id) or as the site is now (None). ``offer``:
-    what the site has for a workflow file at this moment. ``workspace``: the folder of the plans' folders."""
+    what the site has at this moment for a workflow file of a plan. ``workspace``: the folder of the plans'
+    folders. ``close``: closes what is still open of a plan on the workers, once nothing of it runs any
+    more."""
 
     store: PlanStore
     engine: WorkflowEngine
     domain: Callable[[str | None], PlanDomain]
-    offer: Callable[[], Offer]
+    offer: Callable[[str], Offer]
     workspace: Path
     options: PlanOptions = PlanOptions()
+    close: Callable[[str], None] = lambda plan_id: None
 
     def folder(self, plan_id: str) -> Path:
         """The folder of a plan."""

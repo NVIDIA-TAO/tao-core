@@ -19,9 +19,8 @@ answer. The worker decides nothing itself: every value it uses is in the Job.
 
 import json
 import shutil
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +56,7 @@ from khai.harness.cv.schema import merged
 from khai.harness.masking import mask_secrets, masked_json
 from khai.harness.workflow.files import INPUTS, StepFiles, output_file
 from khai.harness.workflow.objects import bare, is_artifact
-from khai.harness.workflow.services import Services
+from khai.harness.workflow.services import Service, Services
 from khai.harness.workflow.steps import StepCall, StepFailed
 from khai.harness.workflow.steps.docker import Program
 
@@ -87,12 +86,14 @@ _LISTING = {
 
 
 class JobTask:
-    """Runs the Job of a card. ``store``: where the steps' files are. ``services``: the servers of the site.
-    ``models``: the models that the site knows."""
+    """Runs the Job of a card. ``store``: where the steps' files are. ``services``: the servers that a plan
+    calls, by its id. ``models``: the models that the site knows."""
 
     report = RESULT_FILE
 
-    def __init__(self, store: ObjectStore, services: Services, models: ModelRegistry) -> None:
+    def __init__(
+        self, store: ObjectStore, services: Callable[[str], Services], models: ModelRegistry
+    ) -> None:
         self.store, self.services, self.models = store, services, models
 
     # ---- what the program gets ---------------------------------------------------------------------------
@@ -199,18 +200,19 @@ class JobTask:
         self, call: StepCall, module: str, params: Mapping[str, Any], worker: WorkerRegistration
     ) -> tuple[dict[str, Any], list[str]]:
         """``params`` with every server that the method calls at the address where the container reaches it,
-        and the names of their keys. A key goes to the site's own server only: a plan that names another one
-        does not run."""
+        and the names of their keys. A key goes only to the server that the user knows from the approval: a
+        method that names another one does not run."""
         wanted, params, keys = call.step.requirements, dict(params), []
+        servers = self.services(call.plan_id)
         for server, (name, endpoint) in called_servers(module, params).items():
-            service = self.services.services.get(server) if server in _network(wanted) else None
-            approved = as_service(endpoint)
-            if service is None or replace(service, url=service.url.rstrip("/")) != approved:
+            service = servers.services.get(server) if server in _network(wanted) else None
+            named = as_service(endpoint)
+            if service is None or not _same_server(service, named):
                 raise ValueError(
-                    f"The approved plan calls the {server} {approved.model or ''} at {approved.url}, but this"
-                    f" site has {_shown(service)} now. Create a new plan"
+                    f"The step calls the {server} {named.model or ''} at {named.url}, but the plan was"
+                    f" approved with {_shown(service)}. Create a new plan"
                 )
-            address = {**endpoint, "base_url": self.services.reached(service.url, worker)}
+            address = {**endpoint, "base_url": servers.reached(service.url, worker)}
             params.update(address if name is None else {name: address})
             if service.key and server in wanted.get("secrets", ()):
                 keys.append(service.key)
@@ -360,7 +362,14 @@ def _network(requirements: Mapping[str, Any]) -> tuple[str, ...]:
     return () if listed == NO_NETWORK else tuple(listed)
 
 
-def _shown(service: Any) -> str:
+def _same_server(service: Service, named: Service) -> bool:
+    """Whether a server of the plan is the one that a method names. It has no key when the gateway has none
+    for it."""
+    same = (service.url.rstrip("/"), service.model) == (named.url, named.model)
+    return same and service.key in (None, named.key)
+
+
+def _shown(service: Service | None) -> str:
     return "none" if service is None else f"{service.model or 'one'} at {service.url}"
 
 

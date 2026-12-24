@@ -54,7 +54,6 @@ from khai.harness.cv.gear_session import (
     _plan_project,
     _unpack,
 )
-from khai.harness.cv.loop.session import GearExecution
 from khai.harness.cv.runner.operations import (
     Job,
     OperationClient,
@@ -66,6 +65,7 @@ from khai.harness.cv.runner.operations import (
     job_usage,
 )
 from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.cv.site import GearExecution
 from khai.harness.cv.stores import ContainerPaths, Stores
 from khai.harness.cv.vlm_check import (
     EXIT_BUSY,

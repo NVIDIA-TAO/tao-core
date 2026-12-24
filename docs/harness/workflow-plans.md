@@ -74,9 +74,9 @@ a thread of its own.
   budget or the time is used up, code ends the plan. The plan names a limit as its reason only when that limit really
   ended it.
 - **The report** is written again after each round, so the user can read it while the plan runs.
-- **The end:** what runs is stopped, the test set is scored with the best model, the result is delivered and the report is
-  written. A test set that cannot be scored does not hold up the delivery. A plan that was stopped or has failed is
-  delivered too, with what it has.
+- **The end:** what runs is stopped, the test set is scored with the best model, what the plan still has open on the
+  workers is closed (`PlanParts.close`), the result is delivered and the report is written. A test set that cannot be
+  scored does not hold up the delivery. A plan that was stopped or has failed is delivered too, with what it has.
 - **A mistake in KHAI itself** holds up only its own plan. It is tried again later, and the user is told.
 
 ## What the user hears (`messages.py`)
@@ -104,7 +104,8 @@ and `step_logs` look into a gear.
 | `started_text`, `progress_text`, `ended_text` | The words for the chat |
 
 `PlanParts` (`parts.py`) puts the store, the engine, the domain and the site together, and `PlanOptions` has the numbers
-that a site may change.
+that a site may change. The site is asked for the domain and for the offer of the compile step by the plan's id, because
+a plan keeps the servers that it was approved with (`Plan.servers`), whatever the site has now.
 
 ## What is kept
 

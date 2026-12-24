@@ -168,6 +168,7 @@ from khai.harness.cv.runner.operations import killed_job
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
 from khai.harness.cv.segment_session import SegmentSessions, segment_job_id
 from khai.harness.cv.segments import BUILTINS, OP_MODULES, OPS
+from khai.harness.cv.site import DECISION_OVERDUE_SECONDS
 from khai.harness.cv.targets import ACCURACY, JUDGED_GEARS, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
     FROM_DEFAULT,
@@ -343,9 +344,6 @@ _SEGMENT_STATUS = {
 RATE_LIMIT_RESUME_SECONDS = 600.0
 WORKER_STOPPED_RESUME_SECONDS = 300.0
 MAX_AUTO_RESUMES = 3
-# How long a plan may wait for the plan supervisor's decision after a stage ended before the user is
-# told (once per stage).
-DECISION_OVERDUE_SECONDS = 600.0
 MAX_AGENT_RUNS = 50
 _LOGGER = logging.getLogger(__name__)
 VALUE_TOLERANCE = 1e-6
