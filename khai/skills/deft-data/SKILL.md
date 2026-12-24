@@ -7,8 +7,7 @@ description: Prepare the data for a DEFT run with three dataset ops in the data_
 
 **Container:** data_services (`ghcr.io/nvidia-tao/khai-data-services`). No GPU, no network.
 **Runs as:** dataset services. The Job has no `options.component`, and the service reads
-`options` directly. **Comes before:** the baseline evaluate. In KHAI these are staging Jobs
-(stage `planning`), not loop steps.
+`options` directly. **Comes before:** the baseline evaluate.
 
 ## When to use
 
@@ -18,6 +17,15 @@ description: Prepare the data for a DEFT run with three dataset ops in the data_
 - Again after a dataset folder changes. A snapshot is frozen by content, so a changed folder
   needs a new snapshot (`--force`), and then check-disjoint again.
 - When mine or train fail with `role_overlap`, or a Job cannot find a dataset file.
+
+## In KHAI
+
+Step cards (`skill.yaml`): `deft-data/snapshot` and `deft-data/check_disjoint`. There is none for probe.
+
+- One `snapshot` step for each folder of the plan that the file needs: `folder: ${plan.data.<role>}` with
+  `role: <role>`. It hands on `dataset`. Later steps read that, never the folder.
+- One `check_disjoint` step over all of them. KHAI refuses a file that mines or trains without it, and
+  a plan with a test set always has the test set in it.
 
 ## Inputs: the folder
 

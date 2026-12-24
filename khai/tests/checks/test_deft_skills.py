@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The portable DEFT skills in ``khai/skills/``: ``deft`` and its op skills, Agent Skills that run the
-DEFT loop outside the gateway with ``deft/scripts/deft.py``. No KHAI agent names them. Checks that
-KHAI's skill loader accepts them, that the pinned images match KHAI's ``khai-cv.json``, that every
-file a skill names exists, that deft.py runs as a script, and that its in-image code
-(``in_image.py``) still builds Jobs and host decisions with the current KHAI contracts."""
+"""The DEFT skills in ``khai/skills/``: ``deft`` and its op skills. KHAI's workflow engine runs their step
+cards and ready files, and other agent harnesses run the DEFT loop with ``deft/scripts/deft.py``. Checks
+that KHAI's skill loader accepts them, that the pinned images match KHAI's ``khai-cv.json``, that every
+file a skill names exists, that their "In KHAI" parts match the step cards and the ready files, that
+deft.py runs as a script, and that its in-image code (``in_image.py``) still builds Jobs and host
+decisions with the current KHAI contracts."""
 import hashlib
 import importlib.util
 import json
@@ -16,7 +17,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from khai.core.workflow.names import Reason
 from khai.harness.skills import load_skills
+from khai.harness.workflow.documents import read_yaml
+from khai.harness.workflow.skills import SkillFolders
 
 KHAI = Path(__file__).resolve().parents[2]
 SKILLS = KHAI / "skills"
@@ -78,6 +82,36 @@ def test_every_file_a_skill_names_exists_and_every_example_parses():
                 assert (path.parent / name).is_file(), f"{path.relative_to(SKILLS)} names {name}"
         for example in folder.glob("examples/*.json"):
             json.loads(example.read_text())
+
+
+def _in_khai(skill):
+    """The part of a skill that is for KHAI's own plan supervisor."""
+    text = (SKILLS / skill / "SKILL.md").read_text()
+    return re.search(r"^## In KHAI\n(.*?)^## ", text, re.MULTILINE | re.DOTALL).group(1)
+
+
+def test_each_op_skill_tells_khai_s_supervisor_about_its_step_cards():
+    cards = SkillFolders(SKILLS).cards()
+    for skill in DEFT[1:]:
+        own = [uses for uses, card in cards.items() if card.skill == skill]
+        assert own, f"{skill} has no step card"
+        for uses in own:
+            assert f"`{uses}`" in _in_khai(skill), uses
+
+
+def test_the_deft_skill_lists_every_ready_file_and_every_reason_for_which_its_loop_ends():
+    text = _in_khai("deft")
+    files = {path.relative_to(SKILLS / "deft").as_posix() for path in (SKILLS / "deft").rglob("*.yaml")}
+    assert set(re.findall(r"`(workflow\.yaml|workflows/[\w-]+\.yaml)`", text)) == files
+
+    cards = SkillFolders(SKILLS).cards()
+    document = read_yaml((SKILLS / "deft" / "workflow.yaml").read_text(), "workflow.yaml")
+    loop = next(step["loop"] for step in document["steps"] if "loop" in step)
+    used = {step["uses"] for step in (*document["steps"], *loop["steps"]) if "uses" in step}
+    own = {rule["reason"] for uses in used for rule in cards[uses].body.get("stop_if", ())}
+    of_engine = {Reason.MAX_ROUNDS.value, Reason.BUDGET.value, Reason.WALL_CLOCK.value}
+    first_cells = re.findall(r"^\| (`.*?) \|", text.split("**4. ")[1], re.MULTILINE)
+    assert set(re.findall(r"`(\w+)`", " ".join(first_cells))) == own | of_engine
 
 
 def _put(cas, data, schema):

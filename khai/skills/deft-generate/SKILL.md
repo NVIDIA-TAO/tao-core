@@ -21,6 +21,16 @@ in this method's `groups`, and a `generator` plus a `verifier` set in the synthe
 Run the generate step every round anyway. When route sent it nothing, it returns an empty
 result without a Job.
 
+## In KHAI
+
+Step card (`skill.yaml`): `deft-generate`. Input: `routing: ${steps.route.outputs.to_generate}`. It hands on
+`rows` and `count`.
+
+- It belongs in the loop only. KHAI names the new rows after the round.
+- Keep the step in every file of a plan that has a method for synthetic data. It is skipped in the
+  rounds where route sends it nothing. Take it out when the plan has no such method.
+- The services and their keys come from the site. A file never names them.
+
 ## Input: the request (`options.request`)
 
 | Field | Value |

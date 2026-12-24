@@ -18,6 +18,16 @@ CPU fallback). No network. **Component:** `evaluate.<model>` (`evaluate.siglip2-
 - **Once at the end:** evaluate the kept checkpoint with `--role benchmark`. A benchmark
   evaluation has no analysis request, and keep-best must never compare it.
 
+## In KHAI
+
+Step card (`skill.yaml`): `deft-evaluate`. Inputs: `checkpoint` and `dataset` (the frozen set of a
+`snapshot` step). It has no settings.
+
+- `evaluation` is the whole result. Later steps take it as it is, or a part of it:
+  `${vars.best.checkpoint}` is the model that was scored. `metrics` is only the scores.
+- The data set says which set is scored. The test set is scored under `final:` only. Score two models
+  there: the best one, and the start model to compare it with.
+
 ## Input: the request (`options.request`, EvaluateRequest)
 
 | Field | Required | Value |

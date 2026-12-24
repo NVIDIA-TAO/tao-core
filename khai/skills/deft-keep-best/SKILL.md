@@ -5,7 +5,7 @@ description: End a DEFT round by deciding which checkpoint to keep, with KHAI's 
 
 # deft-keep-best: keep the better checkpoint
 
-**Runs as:** a host step in KHAI (`choose_checkpoint` with `kpi.better`), not a Job. deft.py
+**Runs as:** a fixed rule in KHAI (`choose_checkpoint` with `kpi.better`), not a Job. deft.py
 runs KHAI's code inside the pytorch image with `--network none`. **Comes after:** the round's
 evaluate. **Feeds:** the next round (the kept checkpoint and the kept evaluation) and the stop
 check.
@@ -14,6 +14,16 @@ check.
 
 At the end of every round. The `previous` is the last keep-best step, or the baseline evaluate
 before round 1. The `candidate` is this round's evaluate. Never pass a benchmark evaluation.
+
+## In KHAI
+
+Step cards (`skill.yaml`): `deft-keep-best/check` and `deft-keep-best/keep`. Both read the target of the
+plan themselves.
+
+- `check` stands before the loop, on the baseline. When the start model reaches the target already, no
+  round starts (`target_met`).
+- `keep` ends each round: `best: ${vars.best}`, `candidate: ${steps.evaluate.outputs.evaluation}`. Its output
+  `best` is the `next` value of the loop's `best`. It ends the loop with `target_met` or `no_gain`.
 
 ## Inputs
 

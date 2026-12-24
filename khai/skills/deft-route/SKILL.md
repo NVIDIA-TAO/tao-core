@@ -5,7 +5,7 @@ description: Decide, for each failure group of a DEFT round's gap analysis, whet
 
 # deft-route: mine or generate?
 
-**Runs as:** a host step in KHAI (`route.failures`, `FailureRouter`), not a Job. It has no
+**Runs as:** a fixed rule in KHAI (`FailureRouter`), not a Job. It has no
 container of its own. deft.py runs KHAI's router code inside the pytorch image with
 `--network none` and no GPU, so the decision is KHAI's own. **Comes after:** analyze.
 **Feeds:** mine and generate (both receive the whole routing result), and the stop check.
@@ -14,6 +14,14 @@ container of its own. deft.py runs KHAI's router code inside the pytorch image w
 
 Every round, right after analyze. Route even when generation is not configured: route is also
 the step that turns an analysis with nothing to fix into a stop.
+
+## In KHAI
+
+Step card (`skill.yaml`): `deft-route`. Input: `gaps`. KHAI adds what else the rule needs: the kinds of
+failure of the model, whether the file has a `generate` step, and what it can generate.
+
+- `to_mine` goes to `mine`, `to_generate` to `generate`. When one of them is empty, its step is skipped.
+- It ends the loop with `no_failures` or `needs_review` (the two rows under "Stop rules").
 
 ## Inputs
 

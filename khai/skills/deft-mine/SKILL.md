@@ -15,6 +15,17 @@ accumulate and train (the selection), and the next round's mine (`exclude`).
 In every round that route sends anything to mine. Round 1 always mines. Run it on the **kept**
 checkpoint: the baseline's `start` in round 1, then the last keep-best step.
 
+## In KHAI
+
+Step card (`skill.yaml`): `deft-mine`. It hands on `selection` and `count`.
+
+- In a loop, connect `best: ${vars.best}`, `proxy`, `pool`, `gaps`, `routing: ${steps.route.outputs.to_mine}`
+  and `used: ${vars.rows}`: no row is picked twice. Outside a loop, leave `used` out.
+- Do not write `held_out`: KHAI connects the test set of the plan itself.
+- Leave the settings out. The method and `max_samples` come from the plan. Only a step of the file that
+  decides the number of rows may give `max_samples`, and only when the plan leaves it open.
+- When route sends it nothing, the step is skipped and hands on nothing.
+
 ## Input: the request (`options.request`)
 
 | Field | Required | Value |

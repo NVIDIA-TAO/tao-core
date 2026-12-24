@@ -16,10 +16,19 @@ needs no weights. **Comes after:** the kept evaluation (the baseline or the last
 
 ## When to use
 
-At the start of each round, on the **kept** evaluation: `@best.eval` in KHAI, and the last
+At the start of each round, on the **kept** evaluation: `${vars.best}` in KHAI, and the last
 keep-best step in deft.py (the baseline in round 1). The proxy evaluation must come from a
 model with the same task. The analysis reads its predictions, so `task_options.trace_depth`
 must be at least 1.
+
+## In KHAI
+
+Step card (`skill.yaml`): `deft-analyze`. It hands on `gaps` and, with `astra_attribute`, `ledger`.
+
+- In a loop, connect `evaluation: ${vars.best}`, `rows: ${vars.rows}` and `ledger: ${vars.ledger}`. KHAI
+  makes the round history of the request (below) from them. Outside a loop, connect only `evaluation`.
+- Leave `method` out. The plan has it: the user's choice, else the one on the model card (siglip2-pas:
+  `astra_attribute`), else `task_metrics`.
 
 ## Input: the request (AnalysisRequest)
 
@@ -39,7 +48,7 @@ The request is the evaluation's `analysis_request`, unchanged, with round option
 
 | Method | Use it for | Params (image defaults) |
 |---|---|---|
-| `task_metrics` (KHAI default) | Generic tasks | `minimum_support` 1, `hardness_threshold` 0.0. **On PAS it yields kind `attribute.weak_group`, which route cannot map, so the round stops with `routing_requires_review`. Do not use it for siglip2-pas** |
+| `task_metrics` (the default when neither you nor the model card names a method; deft.py does not read the card) | Generic tasks | `minimum_support` 1, `hardness_threshold` 0.0. **On PAS it yields kind `attribute.weak_group`, which route cannot map, so the round stops with `routing_requires_review`. Do not use it for siglip2-pas** |
 | `astra_attribute` | PAS (what KHAI's DEFT runs) | `selection` budget (or topk), `minimum_support` 20, `weak_group_count` 4, `target_rows` 4096, `rows_per_group` 256, `candidate_groups` 30, `samples_per_group` 20, `min_confirm` 0.2, `prior_strength` 5.0, `attribute_prior_strength` 0.0, `max_groups_per_attribute` 0 (no cap), `excluded_attributes` [], `verify` true, `max_calls` 800, `workers` 8, `model` `azure/openai/gpt-6-astra`, `base_url` `https://inference-api.nvidia.com/v1`, `api_key_env` `NVIDIA_API_KEY`, `max_output_tokens` 1024, `advice_max_output_tokens` 6000, `timeout_s` 180.0, `image_side` 512 |
 | `deterministic_v2` | PAS without a VLM: confusion groups from embeddings | `gap_fraction` 0.25, `max_gap_queries` 10000, `evidence_depth` 20 |
 

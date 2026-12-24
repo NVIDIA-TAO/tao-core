@@ -19,9 +19,18 @@ Once per round, after mine and generate. DEFT always trains **from the start che
 - the last round's accumulated selection plus this round's mine selection;
 - every generate result so far, including empty ones (those are skipped).
 
-Never train from the last round's checkpoint, and never on only this round's rows. KHAI's
-round template does the same: `"checkpoint": "@start", "selection": ["@trained", "@mine"],
-"generated": ["@generated", "@generate"]`.
+Never train from the last round's checkpoint, and never on only this round's rows.
+
+## In KHAI
+
+Step cards (`skill.yaml`): `deft-train/accumulate` (a fixed rule), `deft-train/train` and
+`deft-train/train_on_set`.
+
+- `accumulate` joins `before: ${vars.rows}` with what `mine` and `generate` gave in this round, and hands on
+  `rows`: the rows of all rounds. When a round adds nothing, it ends the loop with `no_data_left`.
+- `train` trains on these rows. Its `checkpoint` is `${plan.start_checkpoint}` in every round.
+- `train_on_set` trains on a training set that the user has. It needs no loop and no mining.
+- Leave the settings out. The epochs and the hyperparameters come from the plan.
 
 ## Step 1, accumulate (host)
 

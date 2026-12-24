@@ -5,10 +5,13 @@ data-gear loop. They teach an agent in any harness (Claude Code, Codex, an agent
 own loop) what DEFT is, what each op does, which gear container runs it, and when to stop.
 `scripts/deft.py` runs each step without the KHAI gateway.
 
-They live in `khai/skills/`, next to the skills of KHAI's own agents. `deft-loop` there is the
-KHAI plan supervisor's skill for writing workflow segments; it is not part of this set. The
-gateway loads every folder in `khai/skills/` at start-up, so these files follow its rules too
-(UTF-8 text, at most 32 KiB a file), but no KHAI agent names these skills.
+KHAI uses the same skills. Each op skill has a step card (`skill.yaml`), which says what KHAI's
+workflow engine runs for the step, and this folder has ready workflow files. `SKILL.md`, "In KHAI",
+says how to use them; an agent outside KHAI can skip these parts and files.
+
+The skills live in `khai/skills/`, next to the skills of KHAI's own agents. `deft-loop` there is for
+KHAI plans that still run as segments; it is not part of this set. The gateway loads every folder in
+`khai/skills/` at start-up, so these files follow its rules too (UTF-8 text, at most 32 KiB a file).
 
 ## Layout
 
@@ -17,6 +20,8 @@ khai/skills/
   deft/                     master skill: what DEFT is, the loop, the ops and their containers, stop rules, how to run it
     SKILL.md
     README.md               this file
+    workflow.yaml           KHAI: the whole loop as a workflow file
+    workflows/              KHAI: files that only score, analyze, mine or train
     scripts/deft.py         the commands an agent runs: stdlib Python on the host
     scripts/jobs.py         deft.py's work folder and containers (docker run, wait, collect)
     scripts/in_image.py     KHAI's own code, which deft.py runs inside the pytorch image
@@ -33,10 +38,11 @@ khai/skills/
   deft-keep-best/           keep-best and the KPI check            host step
 ```
 
-Each op skill has the same sections:
+Each op skill has a step card, `skill.yaml`, for KHAI's engine, and a `SKILL.md` with the same sections:
 
 - the front matter `description`, which says when to use it;
 - the container, component and neighbours;
+- "In KHAI": its step cards, what to connect in a workflow file, and what to leave out;
 - the input request (the data contract in);
 - the configuration (method params with the image defaults, and the binding config keys);
 - the output document (the data contract out);
@@ -94,6 +100,7 @@ Keep the nine folders together: the op skills run `../deft/scripts/deft.py` and 
   - the pins;
   - that every op skill names its op's container;
   - that every file a skill names exists;
+  - that the "In KHAI" parts name every step card, ready file and reason for which a loop ends;
   - that deft.py runs as a script (it imports jobs.py from its own folder);
   - that in_image.py still builds valid Jobs, and makes KHAI's keep-best and KPI decisions,
     with the current `khai` contracts;

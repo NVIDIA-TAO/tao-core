@@ -51,14 +51,20 @@ standard library, bash tools, no network, the datasets read-only, a working fold
 its limits and how to work in it. A long script result is summarized like any other long result
 (below), so the skill tells the agent to keep long output in a file and print only what it needs.
 
-The bundle also holds a portable DEFT skill set: `deft` and its op skills `deft-data`,
-`deft-evaluate`, `deft-analyze`, `deft-route`, `deft-mine`, `deft-generate`, `deft-train` and
-`deft-keep-best`. Other agent harnesses (Claude Code, Codex) use them to run the DEFT loop outside
-the gateway, with `deft/scripts/deft.py` (`khai/skills/deft/README.md`). No agent definition names
-them, so they are in no agent's index. Like any skill in the bundle, `skill_load` still serves them
-by name, its refusal of an unknown name lists them, and their files count in `Skills.digest`.
-`khai/tests/checks/test_deft_skills.py` checks that the loader accepts them and that they still match
-KHAI's contracts.
+The bundle also holds the DEFT skill set: `deft` and its op skills `deft-data`, `deft-evaluate`,
+`deft-analyze`, `deft-route`, `deft-mine`, `deft-generate`, `deft-train` and `deft-keep-best`. It has two
+uses:
+
+- **In KHAI**, the `skill.yaml` of an op skill is its step card for the workflow engine, and `deft` has
+  ready workflow files ([computer-vision steps](cv-workflow-steps.md)). The part "In KHAI" of each
+  `SKILL.md` says how to use them.
+- **Outside the gateway**, other agent harnesses (Claude Code, Codex) run the DEFT loop with
+  `deft/scripts/deft.py` (`khai/skills/deft/README.md`).
+
+While plans run as segments, no agent definition names these skills, so they are in no agent's index.
+Like any skill in the bundle, `skill_load` still serves them by name, its refusal of an unknown name
+lists them, and their files count in `Skills.digest`. `khai/tests/checks/test_deft_skills.py` checks that
+the loader accepts them and that they still match KHAI's contracts, step cards and ready files.
 
 ## Long tool results and skills in a run's context
 

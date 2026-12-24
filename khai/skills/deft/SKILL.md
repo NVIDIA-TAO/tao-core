@@ -1,6 +1,6 @@
 ---
 name: deft
-description: Run KHAI's DEFT data-gear loop for a computer-vision model (the built-in one today is siglip2-pas, text-to-person retrieval) without the KHAI gateway. Explains what DEFT is, the purpose of each op in a round (evaluate, analyze, route, mine, generate/SDG, train, keep-best) and of the data setup before it (probe, snapshot, check_disjoint), which gear container runs each op, and when the loop must stop. Drives the loop one step at a time with scripts/deft.py, which builds each op's job.json with KHAI's own code and runs it with `khai-op run` in the pinned image. Use when asked to improve a model with mined or synthetic data, to run, resume or judge a DEFT round, to decide whether to stop, or to find which op skill (deft-data, deft-evaluate, deft-analyze, deft-route, deft-mine, deft-generate, deft-train, deft-keep-best) covers a step.
+description: DEFT, KHAI's data-gear loop, improves a computer-vision model on its own failures (the built-in model today is siglip2-pas, text-to-person retrieval). Explains what DEFT is, the purpose of each op in a round (evaluate, analyze, route, mine, generate/SDG, train, keep-best) and of the data setup before it (snapshot, check_disjoint), which gear container runs each op, and when the loop stops. In KHAI, it holds the ready workflow files of the Data Gear and says which steps to take out. Outside KHAI, scripts/deft.py runs the loop step by step in the pinned images. Use when asked to improve a model with mined or synthetic data, to write the workflow file of a Data Gear, to run, resume or judge a DEFT round, to decide whether to stop, or to find which op skill (deft-data, deft-evaluate, deft-analyze, deft-route, deft-mine, deft-generate, deft-train, deft-keep-best) covers a step.
 ---
 
 # DEFT: the data-gear loop
@@ -8,13 +8,17 @@ description: Run KHAI's DEFT data-gear loop for a computer-vision model (the bui
 DEFT improves a model on its own failures. Each round finds where the kept checkpoint fails on
 the proxy set, gets more data for those failures (it mines similar rows from a pool of real
 data, or generates synthetic ones), trains on all that data, evaluates the result, and keeps the
-new checkpoint only if it scores better on the KPI. In KHAI the plan supervisor runs this loop
-as workflow segments (`khai/skills/deft-loop`). This skill set runs the same ops by hand or from
-any agent harness. The code does not expand the name "DEFT".
+new checkpoint only if it scores better on the KPI. The code does not expand the name "DEFT".
 
-**What you need to provide:** a model id (`siglip2-pas`), a start checkpoint, three data roles,
-a KPI (objectives on the task's metrics), and limits (number of rounds, epochs, GPU time).
-**What you get:** the kept checkpoint and its evaluation, in `results/<name>-best.json`.
+There are two ways to run it. They run the same ops with the same rules:
+
+- **In KHAI**, the loop is one workflow file, and KHAI runs it. See "In KHAI" below. You never run
+  an op yourself there, and never `deft.py`.
+- **Outside KHAI**, `scripts/deft.py` runs the ops one by one, by hand or from any agent harness.
+
+**What a run needs:** a model id (`siglip2-pas`), a start checkpoint, three data roles, a KPI
+(objectives on the task's metrics), and limits (number of rounds, epochs, GPU time).
+**What it gives:** the kept checkpoint and its evaluation.
 
 ## The loop
 
@@ -67,20 +71,63 @@ The images are pinned by digest: `data_services` is `ghcr.io/nvidia-tao/khai-dat
 
 ## When to stop
 
-Check after every keep-best and every route step, in this order.
+In KHAI, code checks this ("In KHAI", below). With deft.py you check it yourself, after every keep-best
+and every route step, in this order.
 
 | Stop when | You see | Then |
 |---|---|---|
 | The KPI is met: every objective reached, every in-task guard held | keep-best prints `KPI met: True` | Stop and deliver the kept checkpoint (with `system` guards, see the last row) |
 | Rounds used up | n equals the agreed limit (KHAI default: 1 round) | Stop with the kept checkpoint |
 | No proxy failures | route prints `STOP this round: no_proxy_failures` (status `no_action`) | Stop: there is nothing left to fix |
-| A failure cannot be routed | route prints `STOP this round: routing_requires_review` (status `needs_review`) | Stop and ask a person. On PAS, the default analysis `task_metrics` causes this (deft-analyze) |
+| A failure cannot be routed | route prints `STOP this round: routing_requires_review` (status `needs_review`) | Stop and ask a person. On PAS, the analysis method `task_metrics` causes this (deft-analyze) |
 | No progress | the round's keep-best kept the previous checkpoint (KHAI's default patience: 1 round) | Stop, or change the start checkpoint |
 | Nothing new to train on | mine count 0 and generate count 0 | Stop: the pool has nothing more near these failures |
 | Budget spent (GPU hours, wall time) | `deft.py usage` (every ended Job's wall time and GPU hours, and their totals) | `deft.py cancel` the running Job, then stop with the kept checkpoint |
 | Start checkpoint unusable | the baseline evaluate fails on the checkpoint | Stop: KHAI calls this `invalid_checkpoint` |
 | A Job fails twice | exit 2 (fix the job or config), 20 (read the error), 3 (method not built) | Fix and retry once under a new name. A second failure ends the run |
 | KPI met, and the KPI has `system` guards (latency, memory) | keep-best `KPI met: True` | Hand the kept checkpoint over to the Model Gear (export, compile, measure). It is not part of these skills |
+
+## In KHAI
+
+The Data Gear of a plan is one workflow file. Copy a ready file, fit it to the approved plan, and KHAI
+runs it from start to end: the order of the steps, the images, the settings, the budget and the stop
+rules are KHAI's work. (While a site still runs its plans as segments, the skill `deft-loop` applies
+instead.)
+
+**1. Take the ready file that fits the plan.**
+
+| The plan | File | Take out |
+|---|---|---|
+| improves a model in rounds | `workflow.yaml` | `generate`, when the plan has no method for synthetic data. `benchmark` and `final:`, when it has no test set |
+| only scores a model | `workflows/score-only.yaml` | |
+| only looks where a model fails | `workflows/gap-only.yaml` | |
+| only picks rows for the user | `workflows/mining-only.yaml` | `benchmark`, when it has no test set |
+| trains on a training set of the user | `workflows/train-only.yaml` | `benchmark` and `final:`, when it has no test set |
+
+When you take out a step, also take out every line that reads it, such as
+`generated: ${steps.generate.outputs.rows}`.
+
+**2. Keep what makes it DEFT.** Rules 1 to 5 above are the wiring of the ready file, so do not rewire
+it: `train` starts from `${plan.start_checkpoint}` with the rows of all rounds, `gap` and `mine` read
+`${vars.best}`, and `route` decides what is mined and what is generated. Never choose between `mine`
+and `generate` yourself: keep both steps, and the one that gets nothing is skipped.
+
+**3. Leave the settings out.** Methods, epochs, rounds and the mining settings come from the approved
+plan. KHAI refuses a file that changes them. It also connects the test set to the mining step.
+
+**4. How the loop ends.** The run gives one of these reasons. The best model so far is always handed on.
+
+| Reason | Meaning |
+|---|---|
+| `target_met` | The best model reaches the target. Without any round: the start model does already |
+| `max_rounds` | Every round of the plan ran |
+| `no_gain` | No better model for as many rounds in a row as the plan's patience says (KHAI's default is 1) |
+| `no_failures` | The gap analysis found nothing that is left to fix |
+| `needs_review` | No rule says what to do with a kind of failure. A person has to look: name the kind, from the result of `gap` |
+| `no_data_left` | A round found no new row to train on |
+| `budget`, `wall_clock` | The GPU-hours or the time of the plan are used up |
+
+A failed step is no reason to end the loop: see the skill `workflow-yaml`.
 
 ## Running it with scripts/deft.py
 
@@ -183,7 +230,7 @@ results/<step>.json  each step's result document
   collect), `in_image.py` (KHAI's code that builds each Job and makes the route, accumulate and
   keep-best decisions), `images.json` (the pinned images).
 - `README.md`: the set's layout, how to install it in a harness, and how it is kept current.
-- KHAI sources (tao-core `khai/`): `harness/cv/segments.py` (how a round compiles),
-  `harness/cv/runner/operations.py` (Job building), `harness/cv/runner/gears/data_gear/`
-  (routing and accumulation), `core/cv/defaults.py` (method defaults),
-  `skills/deft-loop/SKILL.md` (the supervisor's view of the loop).
+- `workflow.yaml` and `workflows/`: the ready workflow files for KHAI. Each op skill has the step
+  card of its steps, `skill.yaml`.
+- KHAI sources (tao-core `khai/`): `harness/cv/deft/` (routing, accumulation, the better model),
+  `harness/cv/jobs.py` (how a step becomes a Job), `core/cv/defaults.py` (method defaults).
