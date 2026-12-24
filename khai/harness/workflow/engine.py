@@ -111,7 +111,7 @@ class WorkflowEngine:
                 run = self.store.update_run(run_id, part=FINAL, state=RunState.READY)
             elif run.state is RunState.ENDED:
                 for record in self._failed(run):
-                    self._next_try(record)
+                    self._next_try(record, by_itself=True)
                 run = self.store.update_run(run_id, state=RunState.READY)
             return self._drive(run)
 
@@ -142,13 +142,13 @@ class WorkflowEngine:
     def retry(self, run_id: str, *, repair: bool = True) -> RunRecord:
         """Prepare a new try of every failed step; ``advance`` runs it. ``repair``: the plan supervisor asked,
         which it may do ``MAX_REPAIRS`` times for the same step (``repair_limit``). KHAI itself also asks,
-        after a problem outside the step: that does not count."""
+        after a problem outside the step, and so does the user who resumes a plan: that does not count."""
         run = self._standing_still(run_id)
         failed = self._failed(run)
         if repair:
             self._count_repairs(run, failed, "retry")
         for record in failed:
-            self._next_try(record)
+            self._next_try(record, by_itself=not repair)
         return self.store.update_run(run_id, state=RunState.READY, detail={})
 
     def change(self, run_id: str, source: str, lock: Mapping[str, Any], note: str = "") -> RunRecord:
@@ -185,8 +185,11 @@ class WorkflowEngine:
             and not (record.error or {}).get("details", {}).get("round_left_out")
         ]
 
-    def _next_try(self, record: TryRecord) -> None:
+    def _next_try(self, record: TryRecord, *, by_itself: bool = False) -> None:
+        """Let a failed step run once more. ``by_itself``: no agent asked for it."""
         key = record.key
+        if by_itself:
+            self.store.add_event(key.run_id, "tried_again", step=key.step, round=key.round)
         again = StepKey(key.run_id, key.step, key.round, key.attempt + 1)
         self.store.save_try(TryRecord(again, record.part, StepState.WAITING, reuse=record.reuse))
 
@@ -210,6 +213,13 @@ class WorkflowEngine:
             )
 
     # ---- what the user and the supervisor see --------------------------------------------------------------
+    def results(self, run_id: str) -> Mapping[str, Any]:
+        """What the run hands on: its results, or those it has so far when it has not ended yet."""
+        run = self.store.run(run_id)
+        if run.delivered is not None:
+            return run.delivered
+        return Driver(self._parts, run, parse_lock(self.store.lock_document(run_id))).results()
+
     def status(self, run_id: str) -> dict[str, Any]:
         """The run and its steps, for people and agents: each step's state, worker, round and GPU time, what a
         waiting step waits for, and what failed."""

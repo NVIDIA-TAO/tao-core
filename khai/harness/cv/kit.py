@@ -37,6 +37,7 @@ from khai.harness.cv.schema import merged
 from khai.harness.workflow.compile import Approved, Draft, DraftStep, OwnSettings, Part
 
 BEST = "best"  # under ``deliver``: the best model, with its score
+HYPERPARAMETERS = "hyperparameters"  # the setting of a training step that changes the model's configuration
 NAMESPACE_CHARS = 32  # of the name that keeps the rows of one generation apart from all others
 # What a step that made rows hands on, when nothing trains on them
 _ROWS_OF = {Operation.MINE: (SELECTION, "picks"), Operation.GENERATE: (GENERATED, "makes")}
@@ -121,11 +122,21 @@ class CvKit:
         if step.part is Part.FINAL and operation == Operation.EVALUATE:
             job["stage"] = Stage.FINAL_BENCHMARK.value
         self._complete_request(step, job)
-        if step.runtime:
-            try:
-                spec.configure(merged(self.config, as_config(step.runtime)))
-            except ValueError as error:
-                yield str(error)
+        if step.runtime and (problem := self._config_problem(step.runtime)):
+            yield problem
+
+    def settings_problem(self, card: StepCard, settings: Mapping[str, Any]) -> str | None:
+        """Whether the model takes the training settings of a step (``hyperparameters``)."""
+        changes = settings.get(HYPERPARAMETERS)
+        return self._config_problem(changes) if changes else None
+
+    def _config_problem(self, changes: Mapping[str, Any]) -> str | None:
+        """What is wrong with changes of the model's configuration, given by dotted name."""
+        try:
+            self.binding.spec.configure(merged(self.config, as_config(changes)))
+        except ValueError as error:
+            return str(error)
+        return None
 
     def _complete_methods(self, step: DraftStep, job: dict[str, Any]) -> Iterator[str]:
         """Which settings of the step belong to the Job's own method, and which servers that method calls."""

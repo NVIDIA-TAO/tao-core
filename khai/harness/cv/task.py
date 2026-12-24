@@ -16,7 +16,7 @@ builds revision 1, the original plan, with the first teacher's gears; each later
 agent's ``decision`` and ``revised_at``, and a ``propose`` decision brings the next teacher's gears.
 Earlier gears stay in earlier revisions; each attempt names the revision it ran. A plan that replaces
 another (a goal change) records ``parent_plan_id`` and ``replan_reason``. Every plan records the user
-requests it came from (``trace``: their message ids, ``loop/request_trace.py``).
+requests it came from (``trace``: their message ids, ``workflow/plans/trace.py``).
 """
 
 import posixpath
@@ -132,7 +132,7 @@ GEARS_SCHEMA = {
     },
 }
 
-# The user requests a plan came from (``loop/request_trace.py``): their message ids (``request:<id>``),
+# The user requests a plan came from (``workflow/plans/trace.py``): their message ids (``request:<id>``),
 # oldest first, the one whose turn proposed it and the one whose turn approved it, the change commands a
 # replan came from and where the plan's whole request trace is (relative to the plan's folder).
 TRACE_SCHEMA = {

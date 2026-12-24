@@ -131,7 +131,7 @@ from khai.harness.cv.documents import plain
 from khai.harness.cv.errors import fail
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
-from khai.harness.cv.loop import plan_index, request_trace, root_cause_report, run_record
+from khai.harness.cv.loop import plan_index, root_cause_report, run_record
 from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.loop.records import (
     DEFAULT_OWNER,
@@ -177,6 +177,7 @@ from khai.harness.runs.supervisor import (
     gpu_stop_reason,
     past_deadline,
 )
+from khai.harness.workflow.plans import trace as request_trace
 
 QUEUED_REASON = "waiting for the plan executor"
 # A proposal made with another DEFT VLM than /model deft names now: refused at approval, flagged when shown.

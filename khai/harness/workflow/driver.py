@@ -142,6 +142,10 @@ class Driver:
         self.detached = True
         self.wake()
 
+    def results(self) -> dict[str, Any]:
+        """What the run would hand on if it ended now."""
+        return fill(self.workflow.deliver, self._scope(0))
+
     # ---- the pass ----------------------------------------------------------------------------------------
     def go(self) -> RunRecord:
         """Drive the run until it ends, stands still for someone's decision, or the gateway closes."""
@@ -491,7 +495,8 @@ class Driver:
             failed = error if isinstance(error, StepFailed) else StepFailed(Cause.BAD_REQUEST, error.message)
             self._fail(step, record, failed)
             return _Turn.OVER
-        if self._take_saved(step, record, fingerprint):
+        request = {"inputs": inputs, "with": settings, "runtime": runtime}
+        if self._take_saved(step, replace(record, fingerprint=fingerprint, request=request)):
             return _Turn.OVER
         same = self._running_with(fingerprint)
         if same is not None:
@@ -507,7 +512,7 @@ class Driver:
             if isinstance(placement, NoPlace):
                 self._wait(record, placement.waiting_for)
                 return _Turn.WAITS
-        request = {"inputs": inputs, "with": settings, "runtime": runtime, **_limit_fields(limit)}
+        request |= _limit_fields(limit)
         started = replace(
             record,
             state=StepState.RUNNING,
@@ -572,12 +577,12 @@ class Driver:
                 found.append(record.worker_id)
         return found
 
-    def _take_saved(self, step: LockedStep, record: TryRecord, fingerprint: str) -> bool:
+    def _take_saved(self, step: LockedStep, record: TryRecord) -> bool:
         """Take the saved result of the same work, if there is one."""
         if step.reuse == REUSE_NEVER:
             return False
         plans = self.parts.earlier_plans(self.run.plan_id)
-        saved = self.store.saved_result(fingerprint, plans, self.run.plan_id)
+        saved = self.store.saved_result(record.fingerprint, plans, self.run.plan_id)
         if saved is None or not self.parts.holds(saved.outputs):
             return False
         now = self.parts.clock()
@@ -591,7 +596,6 @@ class Driver:
             replace(
                 record,
                 state=StepState.SUCCEEDED,
-                fingerprint=fingerprint,
                 outputs=saved.outputs,
                 reused_from=source,
                 waiting_for=None,
@@ -599,9 +603,9 @@ class Driver:
                 ended_at=now,
             )
         )
-        atomic_json(
-            self._folder(record.key) / "result.json", {"outputs": saved.outputs, "reused_from": source}
-        )
+        folder = self._folder(record.key)
+        atomic_json(folder / "request.json", record.request)
+        atomic_json(folder / "result.json", {"outputs": saved.outputs, "reused_from": source})
         self._event("step_reused", step=step.name, round=record.key.round, source=source)
         return True
 
@@ -859,7 +863,7 @@ class Driver:
             "ended_at": self.parts.clock(),
         }
         if self.part == MAIN:
-            changes["delivered"] = fill(self.workflow.deliver, self._scope(0))
+            changes["delivered"] = self.results()
         self.run = self.store.update_run(self.run.run_id, **changes)
         self._event("run_ended", part=self.part, state=state.value, reason=reason)
         return self.run
@@ -885,12 +889,7 @@ class Driver:
         return self._cost(done[-1]) if done else None
 
     def _folder(self, key: StepKey) -> Path:
-        """The folder of a try: ``steps/<step>/r<round>/``, and ``try-2`` below it for the second one."""
-        folder = self.run.folder / "steps" / key.step
-        if key.round:
-            folder /= f"r{key.round}"
-        if key.attempt > 1:
-            folder /= f"try-{key.attempt}"
+        folder = key.folder(self.run.folder)
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 

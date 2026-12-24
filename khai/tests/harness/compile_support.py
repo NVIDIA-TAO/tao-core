@@ -264,6 +264,11 @@ class ToyKit:
                     found.append(f"{step.name}: the test set may not enter this step")
         return found
 
+    def settings_problem(self, card: StepCard, settings: Mapping[str, Any]) -> str | None:
+        """An odd width does not go with a depth."""
+        odd = settings.get("width", 0) % 2 == 1
+        return "an odd width takes no depth" if odd and "depth" in settings else None
+
 
 def workflow() -> dict[str, Any]:
     """The workflow file that is right, to be changed."""

@@ -5,7 +5,7 @@
 from dataclasses import replace
 
 import pytest
-from container_support import IMAGE, REPORT, Machine, both_ways, program
+from container_support import IMAGE, PROBLEM_SECONDS, REPORT, Machine, both_ways, program
 from workflow_support import A100, FAST, RTX, lock, until
 
 from khai.core.errors import ProviderError
@@ -248,24 +248,27 @@ def test_a_step_moves_to_another_worker_when_its_own_is_gone(bench):
 def test_a_program_that_the_worker_may_have_is_never_sent_again(bench, monkeypatch):
     site = bench()
     look = containers.Container.look
-    asked = []
+    since_the_start = []
 
     def unsure(container):
-        asked.append(container.name)
-        if site.docker().started() and len(asked) < 5:
+        if site.docker().started():
+            since_the_start.append(container.name)
+        if len(since_the_start) < 5:
             raise containers.NotConfirmed
         return look(container)
 
     monkeypatch.setattr(containers.Container, "look", unsure)
+    monkeypatch.setattr(docker, "UNCONFIRMED_SECONDS", PROBLEM_SECONDS)
     train = Waiting(site)
     train.end()
     assert site.run(lock(train.step())).state is RunState.ENDED
-    assert len(asked) >= 5 and len(site.docker().started()) == 1
+    assert len(since_the_start) >= 5 and len(site.docker().started()) == 1
 
     def never(container):
         raise containers.NotConfirmed
 
     monkeypatch.setattr(containers.Container, "look", never)
+    monkeypatch.setattr(docker, "UNCONFIRMED_SECONDS", 0.2)
     site.run(lock(Waiting(site, "other").step()), run_id="run-2", number=2)
     error = site.store.tries("run-2")[0].error
     assert error["cause"] == "worker_lost"

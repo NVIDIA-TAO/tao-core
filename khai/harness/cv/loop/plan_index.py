@@ -51,12 +51,13 @@ from typing import Any
 
 from khai.core.cv.schema import workflow_id
 from khai.core.errors import KhaiError, ValidationError
-from khai.harness.cv.loop import request_trace, run_record
+from khai.harness.cv.loop import run_record
 from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.loop.records import Plan, Stage
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.targets import ACCURACY, targets
 from khai.harness.masking import masked_json
+from khai.harness.workflow.plans import trace as request_trace
 
 SCHEMA_VERSION = 2  # 2: plan_config and the CONFIG_COLUMNS
 TABLE = "plans"

@@ -9,7 +9,8 @@ Status: the formats (`khai.core.workflow`), the compile step, the engine and its
 place of Docker and a stand-in for object storage: no GPU program has run through them yet. No plan uses them yet
 either: plans still run through the CV service (`harness/cv/loop/`).
 
-The step cards and the rules of computer vision have [a page of their own](cv-workflow-steps.md).
+The step cards and the rules of computer vision have [a page of their own](cv-workflow-steps.md), and so do the
+[plans](workflow-plans.md) that the runs belong to.
 
 ## The three files
 
@@ -116,8 +117,8 @@ A run is `ready`, `running`, `attention` (it stands still until someone decides)
   it off (`reuse`).
 - **One driver for each run**, by a file lock.
 
-The database (`store.py`, SQLite, schema version 1) has the runs, the versions of their files, every try of every
-step, the rounds, the booked GPUs and the events. A database of a newer KHAI is refused.
+The database (`store.py` and `schema.py`, SQLite, schema version 1) has the runs, the versions of their files, every try
+of every step, the rounds, the booked GPUs, the events and the plans. A database of a newer KHAI is refused.
 
 ## Step types
 

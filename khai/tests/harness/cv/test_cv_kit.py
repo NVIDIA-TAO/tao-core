@@ -10,6 +10,7 @@ from cv_plan_support import CARDS, METRIC, MODEL, SERVERS, cv_plan, drop, inner,
 from khai.core.cv.container import Stage
 from khai.core.cv.resolved import EMBEDDING_SPACE, SCORING, Uses, resolve
 from khai.core.cv.vocab import Module
+from khai.harness.workflow.compile import settings_problems
 
 VISION, DRAWS, CHECKS = "vision_model", "image_generator", "image_checker"
 NO_TEST_SET = ("proxy", "mining_pool")
@@ -244,8 +245,28 @@ def test_a_file_may_set_what_the_model_card_calls_a_runtime_setting():
 def test_a_runtime_setting_has_a_value_that_the_model_takes():
     document = changed(loop(), "train", "with", runtime={"dataset.train.num_workers": "many"})
     assert cv_plan().problems(document) == [
-        f"rounds.train: Invalid {MODEL} configuration: 'many' is not of type 'integer'"
+        f"rounds.train: Invalid {MODEL} configuration: dataset.train.num_workers: 'many' is not of type"
+        " 'integer'"
     ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "problem"),
+    [
+        ({"dataset.train.batch_size": 16}, None),
+        ({"train.optim.vision_lr": 0.0001, "train.num_epochs": 2}, None),
+        ({"dataset.train.batch_size": "many"}, "dataset.train.batch_size: 'many' is not of type 'integer'"),
+        (
+            {"train.optim.lr": 0.0001},
+            "train.optim: Additional properties are not allowed ('lr' was unexpected)",
+        ),
+    ],
+)
+def test_training_settings_are_checked_with_the_model_before_the_user_is_asked(changes, problem):
+    plan = cv_plan()
+    settings = {"deft-train/train": {"hyperparameters": changes}}
+    found = settings_problems(settings, plan.approved, plan.offer, plan.kit)
+    assert (problem in found[0]) if problem else found == []
 
 
 def test_a_step_without_a_model_has_no_runtime_settings():

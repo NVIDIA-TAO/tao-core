@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A plan's request trace: what its confirmed TaskSpec came from, recorded when the plan is created.
+"""A plan's request trace: what its confirmed request came from, recorded when the plan is created.
 
-The trace links a plan, and the TaskSpec it runs, to the user's requests (each chat turn's prompt, named
-by its message id ``request:<request id>``, the id the chat response gives the turn) and to the intent
-Intake wrote for the CV agent:
+The trace links a plan, and the request (its TaskSpec) that it runs, to the user's requests (each chat turn's
+prompt, named by its message id ``request:<request id>``, the id the chat response gives the turn) and to the
+intent Intake wrote for the agent that proposed the plan:
 
-- a plan the user approved: the request of the turn whose CV agent proposed it, the intent that agent
+- a plan the user approved: the request of the turn whose agent proposed it, the intent that agent
   was handed and the TaskSpec it wrote from it (``proposal``), the request of the turn that approved it
   (``approval``), and every user request since the owner's plan before (``requests``);
 - a replan: the plan it replaces and the user's change commands that plan had pending, each with the
@@ -21,8 +21,7 @@ shown; the plan's record (``plan.json``) and its delivery folder (``delivery/req
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from khai.harness.cv.loop.records import PlanCommand
-from khai.harness.cv.loop.store import Proposal
+from khai.harness.workflow.plans.records import PlanCommand, Proposal
 
 SCHEMA_VERSION = "khai.request-trace.v1"
 TRACE_FILE = "request_trace.json"

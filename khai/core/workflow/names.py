@@ -114,11 +114,61 @@ class Cause(_Name):
 
 _OUTSIDE = frozenset({Cause.WORKER_LOST, Cause.WORKER_NOT_READY, Cause.IMAGE_PULL_FAILED, Cause.RATE_LIMITED})
 
+
+class PlanStatus(_Name):
+    """Where a plan is.
+
+    ``QUEUED``: approved, not started. ``RUNNING``: a workflow runs, or waits for a problem outside KHAI to be
+    fixed, or the test set is scored. ``AWAITING_DECISION``: the plan supervisor has to act.
+    ``AWAITING_ANSWER``: the user has to answer a question. ``STOPPING``: running steps are being stopped.
+
+    The others are the ways to end. ``CANDIDATE_FOUND``: the target is met. ``EXHAUSTED``: it is not, and
+    nothing more may run. ``COMPLETED``: all work is done, and the plan had no target. ``STOPPED``: by the
+    user. ``FAILED``: it cannot go on by itself, but the user can resume it.
+    """
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    AWAITING_DECISION = "awaiting_decision"
+    AWAITING_ANSWER = "awaiting_answer"
+    STOPPING = "stopping"
+    CANDIDATE_FOUND = "candidate_found"
+    EXHAUSTED = "exhausted"
+    COMPLETED = "completed"
+    STOPPED = "stopped"
+    FAILED = "failed"
+
+    @property
+    def ended(self) -> bool:
+        """Whether nothing more happens to the plan by itself."""
+        return self in _ENDS
+
+
+_ENDS = frozenset(
+    {
+        PlanStatus.CANDIDATE_FOUND,
+        PlanStatus.EXHAUSTED,
+        PlanStatus.COMPLETED,
+        PlanStatus.STOPPED,
+        PlanStatus.FAILED,
+    }
+)
+
+
+class CommandKind(_Name):
+    """What the user wants of a plan that exists already."""
+
+    CHANGE = "change"
+    STOP = "stop"
+
+
 __all__ = [
     "CARD_NAME",
     "CARD_VERSION",
     "Cause",
+    "CommandKind",
     "LOCK_VERSION",
+    "PlanStatus",
     "Reason",
     "RunState",
     "SKILL_NAME",

@@ -210,6 +210,10 @@ class Kit(Protocol):
         file shows. The file may have other problems too, so an input or a step can be missing."""
         ...
 
+    def settings_problem(self, card: StepCard, settings: Mapping[str, Any]) -> str | None:
+        """What is wrong with the values of a step's settings, though each one fits its rule."""
+        ...
+
 
 @dataclass(frozen=True)
 class Compiled:
@@ -224,6 +228,29 @@ def compile_workflow(document: Any, approved: Approved, offer: Offer, kit: Kit) 
     """The compiled file of ``document``, a workflow file already read as YAML. ``ValidationError``
     (``invalid_workflow_file``) lists every problem. Nothing was started then."""
     return _Compiler(parse_workflow(document), approved, offer, kit).compile()
+
+
+def settings_problems(
+    settings: Mapping[str, Mapping[str, Any]], approved: Approved, offer: Offer, kit: Kit
+) -> list[str]:
+    """What is wrong with ``settings``, by step card, before the user is asked to add them to those that the
+    plan has already (``Approved.settings``)."""
+    found = []
+    for uses, values in settings.items():
+        card = offer.cards.get(uses)
+        if card is None or card.skill not in approved.skills:
+            found.append(f"{uses} is no step that this plan can use")
+            continue
+        rules = _setting_rules(card, kit.settings(card, approved))
+        together = {**approved.settings.get(uses, {}), **values}
+        for name, value in values.items():
+            if name not in rules:
+                found.append(f"{uses} has no setting {name}. It has {_listed(rules)}")
+            elif problem := value_problem(value, rules[name]):
+                found.append(f"{uses}: {name} {problem}")
+        if not found and (problem := kit.settings_problem(card, together)):
+            found.append(f"{uses}: {problem}")
+    return found
 
 
 # ---- the work ----------------------------------------------------------------------------------------------
@@ -555,9 +582,8 @@ class _Compiler:
         rule is a problem of the plan."""
         given = self.approved.settings.get(card.uses, {})
         known = {}
-        for name in dict.fromkeys((*card.params, *own.rules)):
+        for name, rule in _setting_rules(card, own).items():
             on_card, of_method = card.params.get(name), own.rules.get(name, {})
-            rule = {**of_method, **(on_card or {})}
             value, approved, name_in_plan = rule.get("default"), False, None
             if name in given:
                 value, approved = given[name], True
@@ -945,6 +971,13 @@ def _can_stop(step: DraftStep) -> bool:
     return any("in_a_row" not in rule or rule["in_a_row"] is not None for rule in step.stop_if)
 
 
+def _setting_rules(card: StepCard, own: OwnSettings) -> dict[str, dict[str, Any]]:
+    """The rule of every setting of a step: those of its card, and those of its method. Where both have one,
+    the card says more."""
+    names = dict.fromkeys((*card.params, *own.rules))
+    return {name: {**own.rules.get(name, {}), **card.params.get(name, {})} for name in names}
+
+
 def _has(value: Any, path: Iterable[str]) -> bool:
     """Whether there is a value at ``path``, be it empty."""
     for name in path:
@@ -1004,4 +1037,5 @@ __all__ = [
     "OwnSettings",
     "Part",
     "compile_workflow",
+    "settings_problems",
 ]

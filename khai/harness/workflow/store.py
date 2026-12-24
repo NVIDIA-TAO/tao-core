@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The engine's SQLite database: workflow runs and their versions, every try of every step, the rounds of the
-loop, the booked GPUs and the events.
+"""The engine's part of its SQLite database: workflow runs and their versions, every try of every step, the
+rounds of the loop, the booked GPUs and the events.
 
-One process owns the file; its threads share one connection behind a lock. Every method is one transaction.
-A run is driven by one driver at a time (``driving``), so only bookings are ever contested: two rows can never
-hold the same GPU of a worker, whichever plans they belong to.
+One process owns the file; its threads share one connection behind a lock. Every method is one transaction,
+or a part of the one that the caller holds (``transaction``). A run is driven by one driver at a time
+(``driving``), so only bookings are ever contested: two rows can never hold the same GPU of a worker,
+whichever plans they belong to.
 """
 
 import fcntl
@@ -21,41 +22,13 @@ from typing import Any
 
 from khai.core.errors import ConflictError, NotFoundError, SchemaVersionError
 from khai.core.workflow.names import Cause, RunState, StepState
+from khai.harness.workflow.schema import SCHEMA_VERSION, STATEMENTS
 
-SCHEMA_VERSION = 1
 LOCKS_DIR = "locks"
+# How a transaction begins, is undone and is saved: on its own, and inside another one
+_OUTER = ("BEGIN IMMEDIATE", ("ROLLBACK",), "COMMIT")
+_INNER = ("SAVEPOINT part", ("ROLLBACK TO part", "RELEASE part"), "RELEASE part")
 MAIN, FINAL = "main", "final"  # the part of a file a step belongs to; ``final`` has its own GPU allowance
-
-_TABLES = """
-CREATE TABLE runs (
-    run_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, gear TEXT NOT NULL, number INTEGER NOT NULL,
-    state TEXT NOT NULL, reason TEXT, detail TEXT, part TEXT NOT NULL, version INTEGER NOT NULL,
-    folder TEXT NOT NULL, limits TEXT NOT NULL, handed TEXT NOT NULL, stop_request TEXT,
-    delivered TEXT, created_at REAL NOT NULL, started_at REAL, ended_at REAL,
-    UNIQUE (plan_id, number));
-CREATE TABLE versions (
-    run_id TEXT NOT NULL REFERENCES runs(run_id), version INTEGER NOT NULL, source TEXT NOT NULL,
-    lock TEXT NOT NULL, note TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (run_id, version));
-CREATE TABLE step_tries (
-    run_id TEXT NOT NULL REFERENCES runs(run_id), step TEXT NOT NULL, round INTEGER NOT NULL,
-    attempt INTEGER NOT NULL, part TEXT NOT NULL, state TEXT NOT NULL, worker_id TEXT, gpus TEXT NOT NULL,
-    fingerprint TEXT, reuse TEXT NOT NULL, reused_from TEXT, request TEXT, outputs TEXT, error TEXT,
-    waiting_for TEXT, program_seconds REAL NOT NULL DEFAULT 0, gpu_seconds REAL NOT NULL DEFAULT 0,
-    uncertain INTEGER NOT NULL DEFAULT 0, started_at REAL, ended_at REAL,
-    PRIMARY KEY (run_id, step, round, attempt));
-CREATE INDEX step_tries_fingerprint ON step_tries(fingerprint) WHERE state = 'succeeded';
-CREATE TABLE rounds (
-    run_id TEXT NOT NULL REFERENCES runs(run_id), round INTEGER NOT NULL, state TEXT NOT NULL,
-    vars TEXT, counts TEXT NOT NULL, stop TEXT, started_at REAL NOT NULL, ended_at REAL,
-    PRIMARY KEY (run_id, round));
-CREATE TABLE bookings (
-    worker_id TEXT NOT NULL, gpu INTEGER NOT NULL, run_id TEXT NOT NULL, step TEXT NOT NULL,
-    round INTEGER NOT NULL, attempt INTEGER NOT NULL, since REAL NOT NULL, PRIMARY KEY (worker_id, gpu));
-CREATE TABLE events (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(run_id),
-    kind TEXT NOT NULL, step TEXT, round INTEGER, at REAL NOT NULL, data TEXT NOT NULL);
-CREATE INDEX events_run ON events(run_id, seq);
-"""
 
 
 class RunBusy(RuntimeError):
@@ -112,6 +85,13 @@ class StepKey:
         where = f", round {self.round}" if self.round else ""
         again = f", try {self.attempt}" if self.attempt > 1 else ""
         return f"{self.step}{where}{again}"
+
+    def folder(self, run_folder: Path) -> Path:
+        """The folder of the try: ``steps/<step>/r<round>``, and ``try-2`` below it for the second one."""
+        folder = run_folder / "steps" / self.step
+        if self.round:
+            folder /= f"r{self.round}"
+        return folder / f"try-{self.attempt}" if self.attempt > 1 else folder
 
 
 @dataclass(frozen=True)
@@ -200,13 +180,13 @@ class WorkflowStore:
     def create_run(self, new: NewRun) -> RunRecord:
         """Save a run with its first version. The same run again returns what is saved; a run id with other
         content is a ``ConflictError``."""
-        with self._write() as db:
+        with self.transaction() as db:
             saved = db.execute("SELECT * FROM runs WHERE run_id = ?", (new.run_id,)).fetchone()
             if saved is not None:
                 first = db.execute(
                     "SELECT lock FROM versions WHERE run_id = ? AND version = 1", (new.run_id,)
                 ).fetchone()
-                if first["lock"] != _dump(new.lock) or saved["plan_id"] != new.plan_id:
+                if first["lock"] != dump(new.lock) or saved["plan_id"] != new.plan_id:
                     raise ConflictError("run_conflict", f"The run {new.run_id} exists with another workflow")
                 return _run(saved)
             now = self.clock()
@@ -221,8 +201,8 @@ class WorkflowStore:
                     RunState.READY.value,
                     MAIN,
                     str(new.folder),
-                    _dump(vars(new.limits)),
-                    _dump(new.handed),
+                    dump(vars(new.limits)),
+                    dump(new.handed),
                     now,
                 ),
             )
@@ -231,18 +211,18 @@ class WorkflowStore:
 
     def run(self, run_id: str) -> RunRecord:
         """The run; ``NotFoundError`` for an unknown one."""
-        with self._read() as db:
+        with self.reading() as db:
             return self._run(db, run_id)
 
     def runs(self, plan_id: str) -> list[RunRecord]:
         """Every run of a plan, in the order of its gears."""
-        with self._read() as db:
+        with self.reading() as db:
             rows = db.execute("SELECT * FROM runs WHERE plan_id = ? ORDER BY number", (plan_id,))
             return [_run(row) for row in rows]
 
     def unfinished_runs(self) -> list[RunRecord]:
         """Every run a driver was working on when the gateway stopped, oldest first."""
-        with self._read() as db:
+        with self.reading() as db:
             rows = db.execute(
                 "SELECT * FROM runs WHERE state = ? ORDER BY created_at", (RunState.RUNNING.value,)
             )
@@ -252,7 +232,7 @@ class WorkflowStore:
         """Change fields of a run: ``state``, ``reason``, ``detail``, ``part``, ``limits``, ``handed``,
         ``delivered``, ``started_at``, ``ended_at``."""
         columns = {name: _column(value) for name, value in changes.items()}
-        with self._write() as db:
+        with self.transaction() as db:
             self._run(db, run_id)
             assignments = ", ".join(f"{name} = ?" for name in columns)
             db.execute(f"UPDATE runs SET {assignments} WHERE run_id = ?", (*columns.values(), run_id))
@@ -260,7 +240,7 @@ class WorkflowStore:
 
     def request_stop(self, run_id: str, reason: str) -> RunRecord:
         """Save that the run has to stop, before anything is stopped. The first request stands."""
-        with self._write() as db:
+        with self.transaction() as db:
             db.execute(
                 "UPDATE runs SET stop_request = ? WHERE run_id = ? AND stop_request IS NULL", (reason, run_id)
             )
@@ -268,13 +248,13 @@ class WorkflowStore:
 
     def clear_stop(self, run_id: str) -> RunRecord:
         """Forget a stop request that has been carried out, so that the run can go on."""
-        with self._write() as db:
+        with self.transaction() as db:
             db.execute("UPDATE runs SET stop_request = NULL WHERE run_id = ?", (run_id,))
             return self._run(db, run_id)
 
     def add_version(self, run_id: str, source: str, lock: Mapping[str, Any], note: str) -> int:
         """Save the next version of a run's workflow and make it the one that runs; its number."""
-        with self._write() as db:
+        with self.transaction() as db:
             version = self._run(db, run_id).version + 1
             self._add_version(db, run_id, version, source, lock, note, self.clock())
             db.execute("UPDATE runs SET version = ? WHERE run_id = ?", (version, run_id))
@@ -282,7 +262,7 @@ class WorkflowStore:
 
     def lock_document(self, run_id: str, version: int | None = None) -> Mapping[str, Any]:
         """The compiled workflow of a run: its newest version, or ``version``."""
-        with self._read() as db:
+        with self.reading() as db:
             wanted = version or self._run(db, run_id).version
             row = db.execute(
                 "SELECT lock FROM versions WHERE run_id = ? AND version = ?", (run_id, wanted)
@@ -294,7 +274,7 @@ class WorkflowStore:
     def versions(self, run_id: str) -> list[dict[str, Any]]:
         """Every version of a run's workflow: ``version``, ``source`` (the file's text), ``note``,
         ``created_at``."""
-        with self._read() as db:
+        with self.reading() as db:
             rows = db.execute(
                 "SELECT version, source, note, created_at FROM versions WHERE run_id = ? ORDER BY version",
                 (run_id,),
@@ -320,13 +300,13 @@ class WorkflowStore:
     # ---- tries -------------------------------------------------------------------------------------------
     def tries(self, run_id: str) -> list[TryRecord]:
         """Every try of every step of a run, in the order they started."""
-        with self._read() as db:
+        with self.reading() as db:
             rows = db.execute("SELECT * FROM step_tries WHERE run_id = ? ORDER BY rowid", (run_id,))
             return [_try(row) for row in rows]
 
     def last_try(self, run_id: str, step: str, round: int) -> TryRecord | None:
         """The newest try of one step in one round."""
-        with self._read() as db:
+        with self.reading() as db:
             row = db.execute(
                 "SELECT * FROM step_tries WHERE run_id = ? AND step = ? AND round = ?"
                 " ORDER BY attempt DESC LIMIT 1",
@@ -336,12 +316,12 @@ class WorkflowStore:
 
     def save_try(self, record: TryRecord) -> None:
         """Save a try as it is now."""
-        with self._write() as db:
+        with self.transaction() as db:
             self._save_try(db, record)
 
     def use_time(self, key: StepKey, program_seconds: float, gpu_seconds: float) -> None:
         """Save how long a running try's program has run. The time never goes back."""
-        with self._write() as db:
+        with self.transaction() as db:
             db.execute(
                 "UPDATE step_tries SET program_seconds = MAX(program_seconds, ?),"
                 " gpu_seconds = MAX(gpu_seconds, ?)"
@@ -351,7 +331,7 @@ class WorkflowStore:
 
     def gpu_seconds(self, plan_id: str, part: str = MAIN) -> float:
         """The GPU time a plan has used so far, on all workers: finished and running steps."""
-        with self._read() as db:
+        with self.reading() as db:
             row = db.execute(
                 "SELECT COALESCE(SUM(t.gpu_seconds), 0) AS used FROM step_tries t JOIN runs r USING (run_id)"
                 " WHERE r.plan_id = ? AND t.part = ?",
@@ -363,7 +343,7 @@ class WorkflowStore:
         """The newest finished try of the same work: in ``own_plan``, or in another of ``plan_ids`` when its
         card lets other plans use it."""
         plans = [own_plan, *(plan for plan in plan_ids if plan != own_plan)]
-        with self._read() as db:
+        with self.reading() as db:
             row = db.execute(
                 "SELECT t.* FROM step_tries t JOIN runs r USING (run_id) WHERE t.fingerprint = ?"
                 f" AND t.state = 'succeeded' AND r.plan_id IN ({', '.join('?' * len(plans))})"
@@ -376,15 +356,15 @@ class WorkflowStore:
     # ---- rounds ------------------------------------------------------------------------------------------
     def rounds(self, run_id: str) -> list[RoundRecord]:
         """Every round that has started, in order."""
-        with self._read() as db:
+        with self.reading() as db:
             rows = db.execute("SELECT * FROM rounds WHERE run_id = ? ORDER BY round", (run_id,))
             return [
                 RoundRecord(
                     round=row["round"],
                     state=row["state"],
-                    variables=_load(row["vars"]),
+                    variables=load(row["vars"]),
                     counts=json.loads(row["counts"]),
-                    stop=_load(row["stop"]),
+                    stop=load(row["stop"]),
                     started_at=row["started_at"],
                     ended_at=row["ended_at"],
                 )
@@ -393,7 +373,7 @@ class WorkflowStore:
 
     def save_round(self, run_id: str, record: RoundRecord) -> None:
         """Save a round as it is now."""
-        with self._write() as db:
+        with self.transaction() as db:
             db.execute(
                 "INSERT OR REPLACE INTO rounds"
                 " (run_id, round, state, vars, counts, stop, started_at, ended_at)"
@@ -403,7 +383,7 @@ class WorkflowStore:
                     record.round,
                     record.state,
                     _column(record.variables),
-                    _dump(record.counts),
+                    dump(record.counts),
                     _column(record.stop),
                     record.started_at,
                     record.ended_at,
@@ -414,7 +394,7 @@ class WorkflowStore:
     def book(self, key: StepKey, worker_id: str, gpus: Iterable[int]) -> bool:
         """Book ``gpus`` of a worker for a try, all of them or none. False when one is booked already."""
         try:
-            with self._write() as db:
+            with self.transaction() as db:
                 db.executemany(
                     "INSERT INTO bookings (worker_id, gpu, run_id, step, round, attempt, since)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -429,7 +409,7 @@ class WorkflowStore:
 
     def release(self, key: StepKey) -> None:
         """Free the GPUs a try has booked."""
-        with self._write() as db:
+        with self.transaction() as db:
             db.execute(
                 "DELETE FROM bookings WHERE run_id = ? AND step = ? AND round = ? AND attempt = ?",
                 (key.run_id, key.step, key.round, key.attempt),
@@ -437,7 +417,7 @@ class WorkflowStore:
 
     def booked(self) -> dict[str, dict[int, StepKey]]:
         """Every booked GPU by worker, and the try that has it."""
-        with self._read() as db:
+        with self.reading() as db:
             found: dict[str, dict[int, StepKey]] = {}
             for row in db.execute("SELECT * FROM bookings"):
                 key = StepKey(row["run_id"], row["step"], row["round"], row["attempt"])
@@ -446,7 +426,7 @@ class WorkflowStore:
 
     def busy_workers(self) -> dict[str, int]:
         """How many steps run on each worker now, with and without GPUs."""
-        with self._read() as db:
+        with self.reading() as db:
             rows = db.execute(
                 "SELECT worker_id, COUNT(*) AS steps FROM step_tries"
                 " WHERE state = ? AND worker_id IS NOT NULL GROUP BY worker_id",
@@ -457,7 +437,7 @@ class WorkflowStore:
     def release_ended(self) -> int:
         """Free every GPU whose step is not running any more (the gateway stopped between the two writes);
         how many."""
-        with self._write() as db:
+        with self.transaction() as db:
             return db.execute(
                 "DELETE FROM bookings WHERE NOT EXISTS (SELECT 1 FROM step_tries t WHERE t.run_id ="
                 " bookings.run_id AND t.step = bookings.step AND t.round = bookings.round"
@@ -470,15 +450,15 @@ class WorkflowStore:
         self, run_id: str, kind: str, *, step: str | None = None, round: int | None = None, **data: Any
     ) -> int:
         """Append one event; its number."""
-        with self._write() as db:
+        with self.transaction() as db:
             return db.execute(
                 "INSERT INTO events (run_id, kind, step, round, at, data) VALUES (?, ?, ?, ?, ?, ?)",
-                (run_id, kind, step, round, self.clock(), _dump(data)),
+                (run_id, kind, step, round, self.clock(), dump(data)),
             ).lastrowid
 
     def events(self, run_id: str, after: int = 0, limit: int = 500) -> list[dict[str, Any]]:
         """The events of a run after number ``after``, oldest first."""
-        with self._read() as db:
+        with self.reading() as db:
             rows = db.execute(
                 "SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?",
                 (run_id, after, limit),
@@ -497,7 +477,7 @@ class WorkflowStore:
 
     # ---- the database itself ------------------------------------------------------------------------------
     def _prepare(self) -> None:
-        with self._write() as db:
+        with self.transaction() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise SchemaVersionError(
@@ -506,24 +486,29 @@ class WorkflowStore:
                     f" {SCHEMA_VERSION})",
                 )
             if version == 0:
-                for statement in _TABLES.split(";\n"):
-                    if statement.strip():
-                        db.execute(statement)
+                for statement in STATEMENTS:
+                    db.execute(statement)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Save everything that is written inside, by this store or by the plans' one, or nothing of it. Other
+        threads wait meanwhile, so do no slow work inside. Inside another one it is a part of that one."""
         with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
+            inner = self._db.in_transaction  # the lock is held, so the outer one is this thread's
+            begin, undo, save = _INNER if inner else _OUTER
+            self._db.execute(begin)
             try:
                 yield self._db
             except BaseException:
-                self._db.execute("ROLLBACK")
+                for statement in undo:
+                    self._db.execute(statement)
                 raise
-            self._db.execute("COMMIT")
+            self._db.execute(save)
 
     @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection]:
+    def reading(self) -> Iterator[sqlite3.Connection]:
+        """The connection, for one reading query at a time."""
         with self._lock:
             yield self._db
 
@@ -546,7 +531,7 @@ class WorkflowStore:
         db.execute(
             "INSERT INTO versions (run_id, version, source, lock, note, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
-            (run_id, version, source, _dump(lock), note, now),
+            (run_id, version, source, dump(lock), note, now),
         )
 
     @staticmethod
@@ -573,7 +558,7 @@ class WorkflowStore:
                 record.part,
                 record.state.value,
                 record.worker_id,
-                _dump(record.gpus),
+                dump(record.gpus),
                 record.fingerprint,
                 record.reuse,
                 _column(record.reused_from),
@@ -590,20 +575,22 @@ class WorkflowStore:
         )
 
 
-def _dump(value: Any) -> str:
+def dump(value: Any) -> str:
+    """``value`` as a column holds it."""
     return json.dumps(value, sort_keys=False, separators=(",", ":"), allow_nan=False)
 
 
-def _load(text: str | None) -> Any:
+def load(text: str | None) -> Any:
+    """The value of a column that ``dump`` wrote; None for an empty one."""
     return None if text is None else json.loads(text)
 
 
 def _column(value: Any) -> Any:
     """A value as its column holds it: mappings and lists as JSON, names as text."""
     if isinstance(value, RunLimits):
-        return _dump(vars(value))
+        return dump(vars(value))
     if isinstance(value, (Mapping, list, tuple)):
-        return _dump(value)
+        return dump(value)
     return str(value) if isinstance(value, (Path, RunState, StepState)) else value
 
 
@@ -622,7 +609,7 @@ def _run(row: sqlite3.Row) -> RunRecord:
         limits=RunLimits(**json.loads(row["limits"])),
         handed=json.loads(row["handed"]),
         stop_request=row["stop_request"],
-        delivered=_load(row["delivered"]),
+        delivered=load(row["delivered"]),
         created_at=row["created_at"],
         started_at=row["started_at"],
         ended_at=row["ended_at"],
@@ -638,10 +625,10 @@ def _try(row: sqlite3.Row) -> TryRecord:
         gpus=tuple(json.loads(row["gpus"])),
         fingerprint=row["fingerprint"],
         reuse=row["reuse"],
-        reused_from=_load(row["reused_from"]),
-        request=_load(row["request"]),
-        outputs=_load(row["outputs"]),
-        error=_load(row["error"]),
+        reused_from=load(row["reused_from"]),
+        request=load(row["request"]),
+        outputs=load(row["outputs"]),
+        error=load(row["error"]),
         waiting_for=row["waiting_for"],
         program_seconds=row["program_seconds"],
         gpu_seconds=row["gpu_seconds"],
