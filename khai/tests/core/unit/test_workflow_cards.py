@@ -124,11 +124,34 @@ def test_all_mistakes_are_listed_at_once():
             changed(requirements={"network": ["vision_model"], "secrets": ["image_checker"]}),
             "the step gets the key of image_checker, so its network must list image_checker",
         ),
+        (
+            changed(params__width={"type": "integer", "default": 25, "required": False}),
+            "params.width: a setting with a default is never empty, so drop required",
+        ),
+        (
+            changed(params__runtime={"type": "object"}),
+            "params.runtime: a setting cannot have the name runtime",
+        ),
         ("text", "the file must be a mapping"),
     ],
 )
 def test_a_wrong_card_says_what_to_change(card, expected):
     assert any(expected in line for line in mistakes(card)), mistakes(card)
+
+
+def test_a_setting_that_takes_a_value_of_the_plan_may_be_empty():
+    epochs = {"type": "integer", "default": "${plan.epochs}", "required": False}
+    (card,) = parse_cards(changed(params__epochs=epochs), "deft-mine")
+    assert card.params["epochs"] == epochs
+
+
+def test_a_setting_can_be_left_to_khai():
+    (card,) = parse_cards(changed(params__generate={"type": "boolean", "added_by": "khai"}), "deft-mine")
+    assert card.params["generate"]["added_by"] == "khai"
+    assert any(
+        "params.generate.added_by: must be khai" in line
+        for line in mistakes(changed(params__generate={"type": "boolean", "added_by": "me"}))
+    )
 
 
 def test_a_command_names_the_files_its_outputs_are_in():

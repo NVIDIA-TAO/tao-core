@@ -4,8 +4,8 @@ The engine runs a **workflow file**: steps, at most one loop, stop rules and the
 other. Each step uses a **step card**, a `skill.yaml` file in a skill's folder. One workflow run is one gear of
 a plan.
 
-Status: the formats (`khai.core.workflow`), the engine and its container steps (`khai.harness.workflow`) are
-implemented. They are tested with KHAI's real worker service, but with local processes in place of Docker and a
+Status: the formats (`khai.core.workflow`), the compile step, the engine and its container steps
+(`khai.harness.workflow`) are implemented. They are tested with KHAI's real worker service, but with local processes in place of Docker and a
 stand-in for object storage: no GPU program has run through them yet. No plan uses them yet either: plans still run
 through the CV service (`harness/cv/loop/`).
 
@@ -22,6 +22,50 @@ through the CV service (`harness/cv/loop/`).
 - A **reference** such as `${steps.train.outputs.model}` is a path of plain names. There are no formulas.
   `core/workflow/references.py` lists where a reference can point, and fills it.
 - Each reader lists every problem of a file at once, with the names of the steps.
+
+## The compile step (`compile.py`)
+
+`compile_workflow(document, approved, offer, kit)` turns `workflow.yaml` into `workflow.lock.yaml`. It starts nothing.
+When something is wrong, it raises one error with every problem, numbered, in words that say what to change:
+
+```text
+3 problems found. Nothing was started.
+1. rounds.mine: input "used" is missing. Inside a loop it must be connected. Add this line:  used: ${vars.rows}
+2. rounds.train: epochs is 3, but the approved plan says 1. Use ${plan.epochs}
+3. rounds.evaluate: the test set may not enter this step
+```
+
+It gets three things besides the file:
+
+| What | What is in it |
+| --- | --- |
+| `Approved` | What the approved plan allows this file: the values behind `${plan.…}`, the skills, the GPUs, what earlier gears handed on |
+| `Offer` | What the site has: the step cards, the pinned images, the servers, the rules of `code` steps, the workers |
+| `Kit` | The rules of one field of work. The compile step itself knows no computer vision |
+
+**Settings (`with:`).** Each setting has an expected value: the one the user approved, else the default of the card or of
+the method. The file may leave the line out or repeat that value. Another value is a problem.
+
+- A setting without a default is the file's own choice, such as the `role` of a data set.
+- A step may give a setting its value (`${steps.review.outputs.max_samples}`) when the card lists the setting and the
+  plan does not say its value. The value is checked against the card when the step starts.
+- `runtime:` holds the settings that cannot change a result, such as the number of loader processes. They are free.
+
+**References.** The formats of both sides must fit. A step reads only steps before it. What a step of the loop makes
+leaves the loop only through `vars`. `final` steps are read by nobody.
+
+**The order.** A step waits for the steps it reads, and for the ones its card names under `after:`. In the loop it also
+waits for every earlier step that has a stop rule. What the steps of the loop need from outside, the loop waits for.
+
+**What it fills in:** the pinned image, every setting, the GPU count, the GPU type and the worker of the plan, time
+limits, retries, stop rules, the skill's fingerprint, the kind of each delivered value (`delivers`), and what the kit
+connects itself. A card marks such an input or setting with `added_by: khai`, and a file cannot write it.
+
+**What a kit does** (`Kit`): `settings` gives the settings of the method that the card chose, `fields` says what can be
+read inside a format (`${vars.best.checkpoint}`), and `finish` looks at the whole file: it connects what KHAI adds,
+completes the tasks and lists the problems of the field, such as a test set where it may not be.
+
+`Compiled.notes` tells what stops nothing, for example that no connected worker has the right GPU now.
 
 ## How a run goes
 

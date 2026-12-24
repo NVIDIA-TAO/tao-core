@@ -328,6 +328,7 @@ _LOCK = _mapping(
         },
         "final": {"type": "array", "items": _LOCKED_STEP},
         "deliver": {**_REFERENCES, "minProperties": 1},
+        "delivers": {**_VALUES, "additionalProperties": {"type": "string"}},
     },
     "apiVersion",
     "kind",
@@ -406,12 +407,14 @@ class LockedLoop:
 
 @dataclass(frozen=True)
 class LockedWorkflow:
-    """The compiled file. ``document`` is the file itself, as it is saved."""
+    """The compiled file. ``delivers``: the format or the type of each value under ``deliver``, by which the
+    next gear's file is checked. ``document`` is the file itself, as it is saved."""
 
     metadata: Mapping[str, Any]
     steps: tuple[LockedStep | LockedLoop, ...]
     final: tuple[LockedStep, ...]
     deliver: Mapping[str, str]
+    delivers: Mapping[str, str]
     document: Mapping[str, Any]
 
     @property
@@ -442,6 +445,7 @@ def parse_lock(document: Any) -> LockedWorkflow:
         ),
         final=tuple(_locked_step(step) for step in document["final"]),
         deliver=dict(document["deliver"]),
+        delivers=dict(document.get("delivers", {})),
         document=document,
     )
     refuse("invalid_workflow_lock", "The compiled workflow file has problems:", _order_problems(workflow))

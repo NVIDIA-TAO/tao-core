@@ -26,13 +26,14 @@ from khai.core.workflow.names import (
     StepType,
 )
 from khai.core.workflow.problems import problems, refuse
-from khai.core.workflow.references import CARD_SOURCES, reference_problems, references
+from khai.core.workflow.references import CARD_SOURCES, has_reference, reference_problems, references
 
 GPUS_OF_PLAN = "plan"  # ``gpu: plan``: as many GPUs as the plan says
 NO_NETWORK = "none"
 IN_LOOP = "in_loop"  # an input that must be connected inside a loop, though it may be empty in round 1
-ADDED_BY_KHAI = "khai"  # an input that code connects; a workflow file cannot
+ADDED_BY_KHAI = "khai"  # an input or a setting that code fills in; a workflow file cannot
 FOLDER_FORMAT = "folder"  # an input that is a folder of the user: its files can change between plans
+RUNTIME = "runtime"  # under ``with:``, the settings that cannot change a result, so no setting has this name
 VALUE_TYPES = ("string", "integer", "number", "boolean", "object", "array", "json")
 RETRY_CAUSES = tuple(
     cause.value
@@ -96,7 +97,13 @@ _INPUT = _mapping(
     {**_VALUE, "required": {"enum": [True, False, IN_LOOP]}, "added_by": {"const": ADDED_BY_KHAI}}
 )
 _PARAM = _mapping(
-    {**_LIMITS, "type": {"enum": list(VALUE_TYPES)}, "default": _TEMPLATE, "required": {"type": "boolean"}},
+    {
+        **_LIMITS,
+        "type": {"enum": list(VALUE_TYPES)},
+        "default": _TEMPLATE,
+        "required": {"type": "boolean"},
+        "added_by": {"const": ADDED_BY_KHAI},
+    },
     "type",
 )
 _OUTPUT = _mapping({**_VALUE, **_LIMITS, "from": _TEXT, "path": _TEXT, "required": {"type": "boolean"}})
@@ -313,8 +320,11 @@ def _body_problems(body: Mapping[str, Any], where: str) -> list[str]:
         if network == NO_NETWORK or name not in network
     ]
     for key, rule in body.get("params", {}).items():
-        if not rule.get("required", True) and "default" in rule:
+        # a value of the plan can be empty, so a setting that takes it may be optional
+        if not rule.get("required", True) and "default" in rule and not has_reference(rule["default"]):
             found.append(f"{prefix}params.{key}: a setting with a default is never empty, so drop required")
+        if key == RUNTIME:
+            found.append(f"{prefix}params.{key}: a setting cannot have the name {RUNTIME}")
     if body.get("on_error") is not None:
         found += [
             f"{prefix}on_error.use.{key}: the step has no such output"
@@ -402,6 +412,7 @@ __all__ = [
     "GPUS_OF_PLAN",
     "IN_LOOP",
     "NO_NETWORK",
+    "RUNTIME",
     "StepCard",
     "VALUE_TYPES",
     "parse_cards",

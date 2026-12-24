@@ -150,6 +150,11 @@ def test_a_compiled_file_gives_the_engine_typed_steps():
     assert (b.max_attempts, b.retry_on, b.on_error, b.reuse) == (1, (), None, "always")
 
 
+def test_a_compiled_file_can_say_what_kind_of_values_it_hands_on():
+    assert parse_lock(lock(step("a"))).delivers == {}  # a file of an earlier version
+    assert parse_lock({**lock(step("a")), "delivers": {"value": "integer"}}).delivers == {"value": "integer"}
+
+
 def test_a_compiled_file_needs_only_steps_before():
     with pytest.raises(ValidationError) as refused:
         parse_lock(lock(step("a", ["b"]), step("b")))
