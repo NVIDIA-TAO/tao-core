@@ -893,7 +893,7 @@ def test_segments_run_one_after_another_on_the_plans_open_containers(sessions):
     # containers stay open until the plan closes them
     assert (segments.staging, segments.checked) == (1, 1)
     assert (site.checked, site.released) == ([PLAN, PLAN], [])
-    segments.close(job_id)
+    segments.close([job_id])
     assert site.released == [SessionState.SUCCEEDED]
 
 
@@ -944,6 +944,22 @@ def test_the_plans_rounds_are_recorded_as_the_run_record_reads_them(sessions):
     assert first["root_causes"]["analyzed_queries"] == 10
     assert first["root_causes"]["failures"][0]["failing"] == 2
     assert first["cost"] == {"gpu_seconds": 180.0, "execution_seconds": 120.0}
+
+
+def test_a_round_records_the_gpus_its_budget_counted_on_its_worker(sessions):
+    """The run record's GPU-hours by round are its execution hours times them (``run_record._hours``)."""
+    segments, _, envelope, _ = sessions
+    ended(segments, "baseline", request(envelope, BASELINE))
+    ended(segments, "round-1", request(envelope, round_segment(1), after=["baseline"]))
+    assert "gpus" not in segments.rounds(segment_job_id(PLAN, REVISION, "round-1"))[0]["cost"]  # wall time
+    job_id = segment_job_id(PLAN, REVISION, "round-1")
+    record = segments._load(job_id)
+    segments._save(job_id, {**record, "job": {**record["job"], "budget_gpus": 4}})
+
+    ended(segments, "round-2", request(envelope, round_segment(2), after=["baseline", "round-1"]))
+
+    first, second = segments.rounds(segment_job_id(PLAN, REVISION, "round-2"))
+    assert first["cost"]["gpus"] == 4 and "gpus" not in second["cost"]
 
 
 def test_the_plan_delivers_the_kept_trainings_files_and_its_last_gap_report(sessions):

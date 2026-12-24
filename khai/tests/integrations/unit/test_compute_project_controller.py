@@ -855,3 +855,44 @@ def test_session_usage_includes_all_images_and_generations_but_excludes_other_pl
         assert await controller.execution_usage("plan", "project") == 20.0  # repeat reads never double charge
 
     asyncio.run(scenario())
+
+
+def test_a_workers_controller_counts_and_stops_only_the_plans_projects_on_its_worker(setup):
+    """Every worker's controller reads one journal (the gateway's), and a plan's rounds may run on several
+    workers: each controller counts, settles and stops the plan's Projects on its own worker, and never
+    fails over those on another."""
+    controller, plugin, spec = setup
+    elsewhere = ProjectPlugin(controller.projects)
+    second = ComputeController(
+        scope=spec.key.scope,
+        plugins={"target-2": elsewhere},
+        journal=controller.journal,
+        projects=controller.projects,
+    )
+
+    async def scenario():
+        here = await controller.prepare_project(spec)
+        there = await second.prepare_project(replace(spec, key=replace(spec.key, target_id="target-2")))
+        for owner, handle, seconds in ((plugin, here, 30.0), (elsewhere, there, 12.0)):
+            owner.snapshots[handle] = replace(
+                owner.snapshots[handle], version=2, state=ProjectState.RUNNING, execution_seconds=seconds
+            )
+        assert await controller.execution_usage("plan", "project") == 30.0
+        assert await second.execution_usage("plan", "project") == 12.0
+
+        elsewhere.snapshots[there] = replace(
+            elsewhere.snapshots[there], version=3, state=ProjectState.CLOSED
+        )
+        assert await second.execution_settled("plan", "project")
+        assert not await controller.execution_settled("plan", "project")
+
+        again = await second.prepare_project(
+            replace(spec, key=replace(spec.key, target_id="target-2", project_id="project.2"))
+        )
+        await second.cancel_plan("plan")
+        assert controller.projects.load(again).stop_kind == "cancel"
+        assert controller.projects.load(here).stop_kind is None
+        await controller.close_plan("plan")
+        assert controller.projects.load(here).stop_kind == "close"
+
+    asyncio.run(scenario())

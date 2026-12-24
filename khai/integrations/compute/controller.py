@@ -265,7 +265,8 @@ class ComputeController:
 
     @observed("controller.plan.close", component="compute_controller")
     async def close_plan(self, plan_id: str) -> None:
-        """Close the plan's Projects that have not ended; one still running a Job is cancelled."""
+        """Close the plan's Projects on this controller's targets that have not ended; one still running
+        a Job is cancelled."""
         for handle in await self._open_plan_projects(plan_id):
             try:
                 await self.close_project(handle)
@@ -276,7 +277,8 @@ class ComputeController:
 
     @observed("controller.plan.cancel", component="compute_controller")
     async def cancel_plan(self, plan_id: str) -> None:
-        """Cancel the plan's Projects that have not ended, a running Job included."""
+        """Cancel the plan's Projects on this controller's targets that have not ended, a running Job
+        included."""
         for handle in await self._open_plan_projects(plan_id):
             await self.cancel_project(handle)
 
@@ -288,8 +290,8 @@ class ComputeController:
         return handles
 
     async def execution_settled(self, plan_id: str, project_id: str) -> bool:
-        """Whether every image/generation is terminal, so its usage is final."""
-        for entry in await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id):
+        """Whether every image/generation on this controller's targets is terminal, so its usage is final."""
+        for entry in await self._plan_entries(plan_id):
             key = entry.handle.key
             if key.project_id == project_id or key.project_id.startswith(project_id + "."):
                 if not (await self.get_project(entry.handle)).state.terminal:
@@ -297,16 +299,23 @@ class ComputeController:
         return True
 
     async def execution_usage(self, plan_id: str, project_id: str) -> float:
-        """Active Job seconds of a base Project, its images and every retained generation."""
+        """Active Job seconds of a base Project, its images and every retained generation, on this
+        controller's targets."""
         total = 0.0
-        for entry in await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id):
+        for entry in await self._plan_entries(plan_id):
             key = entry.handle.key
             if key.project_id == project_id or key.project_id.startswith(project_id + "."):
                 total += (await self.get_project(entry.handle)).execution_seconds
         return total
 
-    async def _open_plan_projects(self, plan_id: str) -> list[ProjectHandle]:
+    async def _plan_entries(self, plan_id: str) -> list[ProjectEntry]:
+        """The plan's Projects on this controller's targets. Controllers of other workers may share the
+        journal and hold the plan's other Projects, which only they can observe or stop."""
         entries = await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id)
+        return [entry for entry in entries if entry.handle.key.target_id in self.plugins]
+
+    async def _open_plan_projects(self, plan_id: str) -> list[ProjectHandle]:
+        entries = await self._plan_entries(plan_id)
         handles = sorted(
             (entry.handle for entry in entries),
             key=lambda handle: (handle.key.project_id, handle.key.target_id),

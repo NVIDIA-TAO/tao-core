@@ -324,6 +324,7 @@ WORKER_STOPPED = ErrorCode.WORKER_ACCOUNTING_UNAVAILABLE.value
 # the failed steps resume_plan runs again
 RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED, WORKER_STOPPED)
 SEGMENT_OPS = (*OPS, *BUILTINS)  # the op and builtin kinds a plan's segments may use
+SEGMENT_GPU_FIELDS = ("gpu_count", "budget_counts_gpus")  # an attempt's segments all have its first one's
 FIRST_SEGMENT = "attempt {attempt} started: run its baseline segment"  # the reason it waits at first
 _SEGMENT_STATUS = {
     JobState.SUCCEEDED: StepStatus.SUCCEEDED,
@@ -2518,7 +2519,7 @@ class CvService:
     def _segment_request(self, plan: Plan, attempt: Attempt, segment: Mapping[str, Any]) -> dict[str, Any]:
         """The session request of ``segment`` in ``attempt`` (``segment_session.SEGMENT_JOB_SCHEMA``): the
         attempt's teacher, data, KPI, methods and configuration, its earlier segments, its GPU allowance,
-        the plan's round limit and GPUs."""
+        the plan's round limit and GPUs, and whether its budget counts each of them (``_segment_gpus``)."""
         gears = attempt.gears
         chosen = ((gears.get("methods") or {}).get(Module.MINING.value) or {}).get("name")
         mining = chosen or mining_method(self._context.defaults)
@@ -2545,6 +2546,20 @@ class CvService:
             "workflow": task["workflow"],
             **({"gpu_type": task["gpu_type"]} if task.get("gpu_type") else {}),
             **({"gpu_devices": list(devices)} if devices else {}),
+            **self._segment_gpus(plan, earlier),
+        }
+
+    def _segment_gpus(self, plan: Plan, earlier: Sequence[Segment]) -> dict[str, Any]:
+        """How many GPUs the plan's containers get (``gpu_count``, when the plan gives it) and whether its
+        GPU-hours count each of them (``budget_counts_gpus``), as its gear stages get them (``_inputs``).
+        An attempt's later segments go on as its first one started: its open containers have those GPUs
+        and that allowance (a first segment from before segments counted GPUs has neither)."""
+        if earlier:
+            return {key: earlier[0].job[key] for key in SEGMENT_GPU_FIELDS if key in earlier[0].job}
+        count = plan.spec["source_task"].get("gpu_count")
+        return {
+            **({"gpu_count": count} if count else {}),
+            **({"budget_counts_gpus": True} if _budget_counts_gpus(plan) else {}),
         }
 
     def _attempt_allowance(self, plan: Plan, attempt: Attempt) -> float:
@@ -2731,24 +2746,26 @@ class CvService:
         )
 
     def _close_segments(self, plan_id: str) -> None:
-        """Once a plan run in segments stopped (once no segment runs): close its open containers and keep
-        what its segments made, the partial artifacts of its completed Jobs (US-064)."""
+        """Once a plan run in segments stopped (once no segment runs): close its open containers, on every
+        worker its segments ran on, and keep what its segments made, the partial artifacts of its completed
+        Jobs (US-064)."""
         segments = self._store.segments(plan_id)
         if segments:
-            self._segment_sessions().close(segments[-1].job_id)
+            self._segment_sessions().close([segment.job_id for segment in segments])
 
     def _end_segments(self, plan_id: str) -> None:
         """Once a plan run in segments ended for good (``finish``, or a failed plan a replan replaced): close
-        its open containers and remove the large files its segments made (``SegmentSessions.clean``, which
-        keeps every file up to the CV defaults' ``planner.plan.clean_keep_bytes`` as the evidence of what
-        ran), keeping each attempt's kept checkpoint. The checkpoint ``finish`` copied into the delivery
+        its open containers, as ``_close_segments`` does, and remove the large files its segments made
+        (``SegmentSessions.clean``, which keeps every file up to the CV defaults'
+        ``planner.plan.clean_keep_bytes`` as the evidence of what ran), keeping each attempt's kept
+        checkpoint. The checkpoint ``finish`` copied into the delivery
         folder is not kept in the runner's cache: the cache names an object by its sha256, which the model
         card records for the delivered file."""
         segments = self._store.segments(plan_id)
         if not segments:
             return
         sessions = self._segment_sessions()
-        sessions.close(segments[-1].job_id)
+        sessions.close([segment.job_id for segment in segments])
         directory = self._workspace / plan_id / DELIVERY_DIR
         card = _delivered_json(directory, MODEL_CARD) or {}
         delivered = card.get("sha256") if card.get("file") and (directory / card["file"]).is_file() else None

@@ -344,7 +344,8 @@ the number of its `gpu_devices`, else every GPU of the worker the session runs o
 allowance (`execution_budget_seconds`) is the session's GPU-hours over those GPUs, in wall seconds. The
 proposal's `execution_constraints.budget` says so (`multiplied_by_gpu_count`, `gpu_count`,
 `gpu_count_basis`), and the plan's status, run record (`constraints.budget`) and each round's GPU-hours
-count the same way. A plan approved before the budget counted GPUs (its constraints say
+count the same way. The workflow segments of a plan share its allowance, also when they ran on several
+workers: the gateway adds up what each one used and stops the plan's running segment once it is spent. A plan approved before the budget counted GPUs (its constraints say
 `multiplied_by_gpu_count: false`, or have none) and a session saved before keep counting wall time.
 
 Each site bounds what a request may ask for in the CV defaults' `limits`: `max_gpu_hours` (10000

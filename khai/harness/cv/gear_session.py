@@ -2049,7 +2049,8 @@ class GearSessions:
 
     def _usage(self, record: Mapping[str, Any]) -> float:
         """Worker duration across every image/generation, including active and failed Jobs, times the
-        GPUs the session's budget counts (``BUDGET_GPUS``; 1 for a session whose budget counts none)."""
+        GPUs the session's budget counts (``BUDGET_GPUS``; 1 for a session whose budget counts none), and
+        what its allowance was used for on other workers (``_used_elsewhere``)."""
         saved = float(record.get("gpu_seconds", 0.0))
         job = record["job"]
         if (
@@ -2068,7 +2069,12 @@ class GearSessions:
         except KhaiError:
             # Preserve known usage while disconnected; the worker still owns the bound.
             return saved
-        return max(saved, measured * job.get(BUDGET_GPUS, 1))
+        return max(saved, measured * job.get(BUDGET_GPUS, 1) + self._used_elsewhere(record))
+
+    def _used_elsewhere(self, record: Mapping[str, Any]) -> float:
+        """The GPU seconds of the session's allowance used on workers other than its own: none, as a
+        gear's one session runs on one worker (a plan's segments share theirs: ``SegmentSessions``)."""
+        return 0.0
 
     def progress(self, job_id: str) -> dict[str, Any] | None:
         """Where the session's run is, for a status view: ``state``; before the run exists, its

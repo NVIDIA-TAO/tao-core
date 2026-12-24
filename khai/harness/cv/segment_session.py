@@ -18,7 +18,9 @@ analysis uses it, and prepares the model files, each time it starts or resumes. 
   step's error, the worker or a refusal ended before ``finished`` ran.
 
 A segment that ends keeps the plan's containers open for the next one: only a failed or cancelled one stops
-them. ``close`` closes them when the plan ends.
+them. ``close`` closes them when the plan ends, on every worker its segments ran on: each segment chooses its
+worker when it starts, and the GPU-hours the attempt's segments used on another one count too
+(``_used_elsewhere``).
 """
 
 import glob
@@ -28,6 +30,7 @@ import os
 import re
 import shutil
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
@@ -45,18 +48,21 @@ from khai.core.cv.defaults import method_params, with_methods
 from khai.core.cv.runs import RUN_FILE, RUNS_DIR
 from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.packs import CheckpointSource
-from khai.core.cv.schema.request import GpuDevices, GpuType
+from khai.core.cv.schema.request import GpuCount, GpuDevices, GpuType
 from khai.core.cv.validation import atomic_json, json_schema
 from khai.core.cv.vocab import ErrorCode, Method, Module, Operation, Role, RunState
 from khai.core.errors import NotFoundError
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import (
+    BUDGET_GPUS,
     GearSessions,
     SessionCancel,
     SessionState,
+    _worker_of,
     astra_endpoint,
     pin_sdg,
     pin_vlm,
+    routes,
 )
 from khai.harness.cv.recipes import location
 from khai.harness.cv.registries.workflows import resolve_workflow
@@ -135,6 +141,9 @@ SEGMENT_JOB_SCHEMA = {
         "rounds": {"type": "integer", "minimum": 0},
         "gpu_type": json_schema(GpuType),
         "gpu_devices": json_schema(GpuDevices),
+        "gpu_count": json_schema(GpuCount),
+        # the GPU-hours count each GPU the plan's containers get (GPUs x hours); wall time when left out
+        "budget_counts_gpus": {"type": "boolean"},
         # the plan's workflow (a predefined id or a composed config), which the run spec pins (US-090)
         "workflow": {"oneOf": [TEXT_SCHEMA, _OBJECT]},
     },
@@ -380,8 +389,10 @@ class SegmentSessions(GearSessions):
     def rounds(self, job_id: str) -> list[dict[str, Any]]:
         """The plan's rounds once the segment ``job_id`` ended, as the run record reads them
         (``runner.report.iteration_records`` over ``segments.round_results``): each segment that trained,
-        its cost its session's GPU and execution seconds by step, and how long its last generate step took
-        (the wall seconds its run's step state keeps); empty for an unknown segment."""
+        its cost its session's GPU and execution seconds by step and the GPUs its budget counted on its
+        worker (``cost.gpus``, as the Data Gear's rounds have; none when it counted wall time), and how long
+        its last generate step took (the wall seconds its run's step state keeps); empty for an unknown
+        segment."""
         record = self._load(job_id)
         if record is None:
             return []
@@ -393,8 +404,10 @@ class SegmentSessions(GearSessions):
         usage: dict[str, float] = {}
         execution: dict[str, float | None] = {}
         generation: dict[str, float] = {}
+        gpus: dict[int, int | None] = {}
         for number, name in enumerate(names, start=1):
             ran = self._load(segment_job_id(job["plan_id"], job["revision"], name)) or {}
+            gpus[number] = (ran.get("job") or {}).get(BUDGET_GPUS)
             usage.update({f"i{number}_{step}": s for step, s in (ran.get("gpu_by_step") or {}).items()})
             execution.update(
                 {f"i{number}_{step}": s for step, s in (ran.get("execution_by_step") or {}).items()}
@@ -403,13 +416,37 @@ class SegmentSessions(GearSessions):
             state = ((self._run_of(ran) or {}).get("steps") or {}).get(made[-1]) if made else None
             if state and state.get("duration_seconds") is not None:
                 generation[f"i{number}_generate"] = state["duration_seconds"]
-        return iteration_records(results, bound.runner.artifacts.read_json, (), usage, execution, generation)
+        read = bound.runner.artifacts.read_json
+        return [
+            {**entry, "cost": {**entry["cost"], "gpus": gpus[entry["iteration"]]}}
+            if "cost" in entry and gpus.get(entry["iteration"])
+            else entry
+            for entry in iteration_records(results, read, (), usage, execution, generation)
+        ]
 
-    def close(self, job_id: str) -> None:
-        """Close the plan's containers once it ends: the worker of its last segment, ``job_id``."""
-        record = self._load(job_id)
-        if record is not None:
-            self._on_worker(record).release(record["job"]["plan_id"], SessionState.SUCCEEDED)
+    def close(self, job_ids: Sequence[str]) -> None:
+        """Close the plan's containers once it ends, on every worker its segments (``job_ids``, in the order
+        they ran) ran on, the last one's first. An earlier worker that is not connected is passed by: a call
+        would wait for it, and a worker without its gateway stops its containers by itself (its
+        ``host_disconnect_timeout_seconds``)."""
+        records = [record for job_id in reversed(job_ids) if (record := self._load(job_id)) is not None]
+        if not records:
+            return
+        plan_id, compute = records[0]["job"]["plan_id"], self._site.compute
+        if not routes(compute):
+            self._site.release(plan_id, SessionState.SUCCEEDED)
+            return
+        workers = list(dict.fromkeys(worker for record in records if (worker := _worker_of(record))))
+        for worker in workers:
+            if worker != workers[0] and worker not in {item.worker_id for item in compute.workers()}:
+                _LOGGER.warning(
+                    "worker %s is not connected: the containers plan %s left there are not closed now",
+                    worker,
+                    plan_id,
+                )
+                continue
+            on_worker = replace(self._site, compute=compute.for_worker(worker))
+            on_worker.release(plan_id, SessionState.SUCCEEDED)
 
     def clean(
         self, job_ids: Sequence[str], keep: Collection[str] = (), limit: int | None = None
@@ -478,6 +515,21 @@ class SegmentSessions(GearSessions):
     def _settled(self, record: Mapping[str, Any]) -> bool:
         """A segment that ran ends with its containers open: its plan's usage is final only once it ends."""
         return record["state"] == SessionState.SUCCEEDED or super()._settled(record)
+
+    def _used_elsewhere(self, record: Mapping[str, Any]) -> float:
+        """The GPU seconds the attempt's earlier segments used on workers other than the segment's own: an
+        attempt's segments share one allowance. Segments run one at a time and each one's record keeps the
+        attempt's total at its end, so what a segment added to the total before it was used on its worker;
+        that worker, which may be gone, is not asked again."""
+        job, worker = record["job"], _worker_of(record)
+        total = elsewhere = 0.0
+        for name in job.get("after") or ():
+            earlier = self._load(segment_job_id(job["plan_id"], job["revision"], name))
+            used = float((earlier or {}).get("gpu_seconds", 0.0))
+            if used > total:
+                elsewhere += used - total if _worker_of(earlier) != worker else 0.0
+                total = used
+        return elsewhere
 
     def _staged_data(
         self,
